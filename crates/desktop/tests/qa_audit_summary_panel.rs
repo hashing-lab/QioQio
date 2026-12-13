@@ -1360,3 +1360,47 @@ fn ui_summary_panel_todo_checklist_completed_toggle_clear_and_slash_todo(cx: &mu
     ui.render(cx);
     ui.assert_absent(cx, "summary-sec-next");
 }
+
+#[gpui_kit::test]
+fn ui_summary_header_native_button_retains_context_menu(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, PlatformInput};
+
+    let ui = UiDriver::launch(cx);
+    ui.seed_completed_turn(cx, "Review docs", "Checked the draft");
+    let before = ui.store_read(cx, |s| s.config.summary_panel_mode);
+    let at = ui.bounds(cx, "hdr-toggle-summary").center();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Right,
+                position: at,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    ui.assert_visible(cx, "ctx-item-sum-menu-expanded");
+    assert_eq!(ui.store_read(cx, |s| s.config.summary_panel_mode), before);
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "ctx-item-sum-menu-expanded");
+    ui.click(cx, "hdr-toggle-summary");
+    let clicked = ui.store_read(cx, |s| s.config.summary_panel_mode);
+    assert_ne!(clicked, before);
+    for _ in 0..80 {
+        if ui.find(cx, "hdr-toggle-summary").focused() == Some(true) {
+            break;
+        }
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.focus_next(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    assert_eq!(ui.find(cx, "hdr-toggle-summary").focused(), Some(true));
+    ui.press(cx, "enter");
+    assert_ne!(ui.store_read(cx, |s| s.config.summary_panel_mode), clicked);
+}

@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, bubble_divider, style_floating_bubble,
+    FLOATING_BUBBLE_PADDING, bubble_divider, style_floating_bubble,
 };
 use crate::ui::motion;
 
@@ -100,7 +100,7 @@ fn render_leaf_item_row(
         .py(px(4.5))
         .gap(px(9.0))
         .items_center()
-        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+        .map(crate::ui::controls::style_menu_row)
         .bg(if is_selected {
             hover_bg
         } else {
@@ -415,7 +415,7 @@ pub fn render_active_context_menu_overlay(
                                 .py(px(4.5))
                                 .gap(px(9.0))
                                 .items_center()
-                                .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                                .map(crate::ui::controls::style_menu_row)
                                 .bg(if is_selected {
                                     pal.bg_row_hover
                                 } else {

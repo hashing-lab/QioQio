@@ -348,6 +348,21 @@ pub struct DesktopPalette {
 }
 
 impl DesktopPalette {
+    /// Shared backdrop for task-blocking desktop overlays (including Kit dialogs).
+    pub fn modal_scrim(&self) -> Hsla {
+        rgba(if self.is_dark { 0x00000088 } else { 0x00000058 }).into()
+    }
+
+    /// Search dims the workspace less than a dialog that blocks the current task.
+    pub fn search_scrim(&self) -> Hsla {
+        rgba(if self.is_dark { 0x00000070 } else { 0x00000038 }).into()
+    }
+
+    /// Keep image pixels legible regardless of the app theme or image luminance.
+    pub fn lightbox_scrim(&self) -> Hsla {
+        rgba(0x000000c2).into()
+    }
+
     pub fn for_mode(mode: ThemePreference) -> Self {
         Self::for_preference(mode, false)
     }
@@ -971,7 +986,7 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
     };
     let switch_thumb: Hsla = rgb(0xFFFFFF).into();
     Theme::update(cx, |theme| {
-        theme.radius = px(6.0);
+        theme.radius = p.controls.radius_md;
         theme.window_radius = px(10.0);
         theme.shadow = false;
         theme.colors.background = p.bg_canvas;
@@ -989,6 +1004,7 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
         theme.colors.title_bar = p.bg_titlebar;
         theme.colors.title_bar_border = p.border_subtle;
         theme.colors.group_box = p.bg_surface;
+        theme.colors.overlay = p.modal_scrim();
         theme.colors.group_box_foreground = p.text_primary;
         theme.colors.popover = p.bg_surface_elevated;
         theme.colors.popover_foreground = p.text_primary;

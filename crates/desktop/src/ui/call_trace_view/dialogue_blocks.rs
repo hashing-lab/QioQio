@@ -46,21 +46,9 @@ pub(super) fn render_highlighted_text(
     pal: &DesktopPalette,
 ) -> AnyElement {
     let segments = split_highlight_segments(text, query, active_match_index);
-    let match_bg: Hsla = if pal.is_dark {
-        Hsla::from(rgb(0xF59E0B)).opacity(0.28)
-    } else {
-        Hsla::from(rgb(0xF59E0B)).opacity(0.26)
-    };
-    let active_bg: Hsla = if pal.is_dark {
-        Hsla::from(rgb(0xF59E0B)).opacity(0.62)
-    } else {
-        Hsla::from(rgb(0xF59E0B)).opacity(0.55)
-    };
-    let active_fg: Hsla = if pal.is_dark {
-        Hsla::from(rgb(0x111318))
-    } else {
-        pal.text_primary
-    };
+    let match_bg = pal.accent_soft;
+    let active_bg = pal.accent;
+    let active_fg = pal.on_accent;
 
     let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = segments
         .into_iter()
@@ -217,7 +205,7 @@ pub(super) fn render_dialogue_block_card(
     };
 
     let border_color = if has_active_hit {
-        Hsla::from(rgb(0xF59E0B)).opacity(0.85)
+        pal.accent.opacity(0.85)
     } else if block.is_error {
         pal.danger.opacity(0.50)
     } else {
@@ -281,14 +269,10 @@ pub(super) fn render_dialogue_block_card(
                             .px_1p5()
                             .py(px(1.0))
                             .rounded_sm()
-                            .bg(Hsla::from(rgb(0xF59E0B)).opacity(if pal.is_dark { 0.24 } else { 0.18 }))
+                            .bg(pal.accent_soft)
                             .text_size(pal.fonts.micro)
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(if pal.is_dark {
-                                Hsla::from(rgb(0xFBBF24))
-                            } else {
-                                Hsla::from(rgb(0xB45309))
-                            })
+                            .text_color(pal.accent)
                             .child(match locale {
                                 Locale::ZhCn => format!("{hit_count} 命中"),
                                 Locale::EnUs => format!("{hit_count} hits"),
@@ -586,7 +570,7 @@ fn block_title_color(kind: DialogueBlockKind, is_error: bool, pal: &DesktopPalet
         }
         DialogueBlockKind::ToolCallInput => {
             if pal.is_dark {
-                Hsla::from(rgb(0xFBBF24))
+                pal.warning
             } else {
                 Hsla::from(rgb(0xD97706))
             }

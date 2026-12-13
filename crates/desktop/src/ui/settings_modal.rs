@@ -5,7 +5,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{UiDensity, catalog_models};
@@ -34,7 +34,7 @@ pub fn render_settings_modal(
         .id("settings-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000088))
+        .bg(palette.modal_scrim())
         .flex()
         .items_center()
         .justify_center()
@@ -739,10 +739,7 @@ fn render_settings_tab_body(
                     vec![
                         div()
                             .p_2p5()
-                            .rounded_lg()
-                            .bg(palette.bg_surface)
-                            .border_1()
-                            .border_color(palette.border_subtle)
+                            .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                             .text_size(palette.fonts.xs)
                             .text_color(palette.text_muted)
                             .child(if locale == Locale::ZhCn {

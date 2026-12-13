@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Selectable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ElementId, FocusHandle, Hsla, InteractiveElement as _,
@@ -80,42 +80,61 @@ pub fn action_button(
     palette: &DesktopPalette,
 ) -> Button {
     let label_str: SharedString = label.into();
+    let font_size = if size == ControlSize::Compact { palette.fonts.xs } else { palette.fonts.sm };
+    control_button(id, tone, size, palette)
+        .accessibility_label(label_str.clone())
+        .child(
+            optical_text_align(
+                div().min_w_0().whitespace_nowrap().text_ellipsis().text_size(font_size),
+                label_str.as_ref(),
+                font_size,
+                palette,
+            )
+            .child(label_str),
+        )
+}
+
+/// Native button chrome for composed content such as navigation rows and
+/// non-text triggers. Set an accessible label at the call site.
+#[must_use]
+pub fn control_button(
+    id: impl Into<ElementId>,
+    tone: ControlTone,
+    size: ControlSize,
+    palette: &DesktopPalette,
+) -> Button {
     let m = palette.controls;
-    let mut btn = Button::new(id);
-    btn = match tone {
+    let btn = Button::new(id);
+    let btn = match tone {
         ControlTone::Primary => btn.primary(),
         ControlTone::Secondary => btn.secondary(),
         ControlTone::Ghost => btn.ghost(),
         ControlTone::Danger => btn.danger(),
     };
-    let (h, radius, font_sz, kit_size) = match size {
-        ControlSize::Compact => (m.compact_h, m.radius_sm, palette.fonts.xs, gpui_kit::component::Size::Small),
-        ControlSize::Default => (m.default_h, m.radius_md, palette.fonts.sm, gpui_kit::component::Size::Medium),
-        ControlSize::Large => (m.large_h, m.radius_md, palette.fonts.sm, gpui_kit::component::Size::Large),
+    use gpui_kit::component::Size;
+    let (height, radius, kit_size) = match size {
+        ControlSize::Compact => (m.compact_h, m.radius_sm, Size::Small),
+        ControlSize::Default => (m.default_h, m.radius_md, Size::Medium),
+        ControlSize::Large => (m.large_h, m.radius_md, Size::Large),
     };
-    let styled = btn
-        .with_size(kit_size)
-        .rounded(ButtonRounded::Size(radius))
-        .h(h)
-        .accessibility_label(label_str.clone())
-        .child(
-            optical_text_align(
-                div()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(font_sz),
-                label_str.as_ref(),
-                font_sz,
-                palette,
-            )
-            .child(label_str),
-        );
+    let button = btn.with_size(kit_size).rounded(ButtonRounded::Size(radius)).h(height);
     match size {
-        ControlSize::Compact => styled.px_2p5(),
-        ControlSize::Default => styled.px_3(),
-        ControlSize::Large => styled.px_4(),
+        ControlSize::Compact => button.px_2p5(),
+        ControlSize::Default => button.px_3(),
+        ControlSize::Large => button.px_4(),
     }
+}
+
+/// Composer's primary circular action, shared by parent and child views.
+#[must_use]
+pub fn send_button(id: impl Into<ElementId>, icon: LucideIcon, palette: &DesktopPalette) -> Button {
+    let side = palette.controls.default_h;
+    control_button(id, ControlTone::Primary, ControlSize::Default, palette)
+        .with_size(gpui_kit::component::Size::Size(side))
+        .rounded(ButtonRounded::Size(side))
+        .size(side)
+        .p_0()
+        .icon(Icon::new(icon))
 }
 
 /// Returns an icon-only `Ghost` button with balanced square hit area (`compact_h` or `default_h`).
@@ -127,33 +146,15 @@ pub fn icon_button(
     palette: &DesktopPalette,
 ) -> Button {
     let m = palette.controls;
-    let (box_sz, icon_sz, radius, kit_size) = match size {
-        ControlSize::Compact => (
-            m.compact_h,
-            m.icon_sm,
-            m.radius_sm,
-            gpui_kit::component::Size::Small,
-        ),
-        ControlSize::Default => (
-            m.default_h,
-            m.icon_md,
-            m.radius_md,
-            gpui_kit::component::Size::Medium,
-        ),
-        ControlSize::Large => (
-            m.large_h,
-            m.icon_md,
-            m.radius_md,
-            gpui_kit::component::Size::Large,
-        ),
+    let (side, icon_size) = match size {
+        ControlSize::Compact => (m.compact_h, m.icon_sm),
+        ControlSize::Default => (m.default_h, m.icon_md),
+        ControlSize::Large => (m.large_h, m.icon_md),
     };
-    Button::new(id)
-        .ghost()
-        .with_size(kit_size)
-        .rounded(ButtonRounded::Size(radius))
+    control_button(id, ControlTone::Ghost, size, palette)
         .p_0()
-        .size(box_sz)
-        .icon(Icon::new(icon).size(icon_sz))
+        .size(side)
+        .icon(Icon::new(icon).size(icon_size))
 }
 
 /// Native desktop form/settings Select trigger (`default_h`, subtle border, trailing chevron).
@@ -317,7 +318,7 @@ pub fn bubble_menu_row(
         .py(px(4.5))
         .gap_2()
         .items_center()
-        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+        .map(style_menu_row)
         .bg(if selected {
             pal.bg_row_active
         } else {
@@ -407,17 +408,13 @@ pub fn segmented_control(
         ControlSize::Large => m.large_h,
     };
     let on_select = std::rc::Rc::new(on_select);
-    let active_bg = if pal.is_dark {
-        pal.bg_surface_elevated
-    } else {
-        pal.bg_canvas
-    };
-    let item_radius = (f32::from(m.radius_sm) - 1.0).max(4.0);
+    let inset = px(2.0);
+    let item_radius = (m.radius_md - inset).max(px(0.0));
 
     h_flex()
         .id(track_id)
         .h(h)
-        .p(px(2.0))
+        .p(inset)
         .gap(px(2.0))
         .items_center()
         .flex_shrink_0()
@@ -428,49 +425,15 @@ pub fn segmented_control(
         .children(options.into_iter().enumerate().map(|(idx, opt)| {
             let active = idx == selected_index;
             let cb = on_select.clone();
-            let fg = if active {
-                pal.text_primary
-            } else {
-                pal.text_secondary
-            };
-            h_flex()
-                .id(opt.id)
-                .cursor_pointer()
+            action_button(opt.id, opt.label, ControlTone::Ghost, size, &pal)
                 .h_full()
-                .px_2p5()
-                .gap_1p5()
-                .items_center()
-                .justify_center()
-                .rounded(px(item_radius))
-                .when(active, |s| {
-                    s.bg(active_bg).border_1().border_color(pal.border_subtle)
-                })
-                .when(!active, |s| {
-                    s.hover(move |h| h.text_color(pal.text_primary).bg(pal.bg_surface.opacity(0.45)))
+                .rounded(ButtonRounded::Size(item_radius))
+                .selected(active)
+                .toggled(active)
+                .when_some(opt.icon, |btn, icon| {
+                    btn.icon(Icon::new(icon).size(m.icon_sm))
                 })
                 .on_click(move |_, window, cx| cb(idx, window, cx))
-                .when_some(opt.icon, |s, ic| {
-                    s.child(Icon::new(ic).size(m.icon_sm).text_color(fg))
-                })
-                .child(
-                    optical_text_align(
-                        div()
-                            .whitespace_nowrap()
-                            .line_height(gpui_kit::relative(1.3))
-                            .text_size(pal.fonts.xs)
-                            .font_weight(if active {
-                                gpui_kit::FontWeight::MEDIUM
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(fg),
-                        opt.label.as_ref(),
-                        pal.fonts.xs,
-                        &pal,
-                    )
-                    .child(opt.label),
-                )
-                .test_support()
         }))
         .test_support()
         .into_any_element()
@@ -790,4 +753,68 @@ pub fn bubble_section_heading(
         .text_color(palette.text_muted)
         .child(label.into())
         .into_any_element()
+}
+
+/// A quiet, hairline-separated settings or inspector section. No card nesting.
+#[must_use]
+pub fn style_flat_section<E: gpui_kit::Styled>(element: E, palette: &DesktopPalette) -> E {
+    element.border_t_1().border_color(palette.border_subtle)
+}
+
+/// Standard embedded group/table surface. Overflow is owned by the caller.
+#[must_use]
+pub fn style_surface_card<E: gpui_kit::Styled>(element: E, palette: &DesktopPalette) -> E {
+    element
+        .rounded(palette.controls.radius_lg)
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+}
+
+/// Larger floating inspector/search surface, distinct from a compact popup.
+#[must_use]
+pub fn style_floating_panel<E: gpui_kit::Styled>(element: E, palette: &DesktopPalette) -> E {
+    const PANEL_RADIUS: f32 = 14.0;
+    style_floating_bubble(element, palette).rounded(px(PANEL_RADIUS))
+}
+
+/// Shared menu-item silhouette. Search and completion retain their row heights
+/// because they contain richer result metadata than context menu choices.
+#[must_use]
+pub fn style_menu_row<E: gpui_kit::Styled>(element: E) -> E {
+    element.rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+}
+
+/// Text-only empty state for an embedded collection; product welcomes can add
+/// their own actions instead of pretending to be missing data.
+#[must_use]
+pub fn empty_state(message: impl Into<SharedString>) -> gpui_kit::component::empty::Empty {
+    use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader};
+    Empty::new().border_0().flex_none().header(
+        EmptyHeader::new().description(EmptyDescription::new().child(message.into())),
+    )
+}
+
+/// Stable, non-interactive status presentation. Text is always present so
+/// differences do not depend on color or a legend.
+#[must_use]
+pub fn status_label(
+    text: impl Into<SharedString>,
+    foreground: Hsla,
+    dot: Hsla,
+    palette: &DesktopPalette,
+) -> gpui_kit::Div {
+    h_flex()
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .child(div().flex_shrink_0().size_1p5().rounded_full().bg(dot))
+        .child(div().min_w_0().truncate().text_size(palette.fonts.xs).text_color(foreground).child(text.into()))
+}
+
+/// Common modal body styling for screens that still own their overlay state.
+/// Native Dialog and AlertDialog remain preferred for new ordinary dialogs.
+#[must_use]
+pub fn style_dialog_panel<E: gpui_kit::Styled>(element: E, palette: &DesktopPalette) -> E {
+    style_floating_panel(element, palette).border_color(palette.border)
 }

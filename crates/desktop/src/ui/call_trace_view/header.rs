@@ -549,10 +549,7 @@ fn render_display_options_strip(
         .gap_1p5()
         .px_2p5()
         .py_1p5()
-        .rounded_lg()
-        .bg(pal.bg_surface)
-        .border_1()
-        .border_color(pal.border_subtle)
+        .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
         .child(
             div()
                 .text_size(pal.fonts.micro)

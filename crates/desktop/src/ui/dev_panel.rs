@@ -133,10 +133,7 @@ fn render_presets_tab(
                 .gap_3()
                 .items_center()
                 .justify_between()
-                .rounded_lg()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                 .on_click(move |_, _, cx| {
                     st_toggle_row.update(cx, |s, cx| {
                         s.store.dev_mock_mode = !s.store.dev_mock_mode;

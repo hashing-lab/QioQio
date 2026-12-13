@@ -545,7 +545,7 @@ pub(super) fn build_mode_popover(
                                                     .cursor_pointer()
                                                     .px_2()
                                                     .py_0p5()
-                                                    .rounded(px(5.0))
+                                                    .rounded(palette.controls.radius_sm)
                                                     .bg(if !cur_adaptive {
                                                         palette.bg_row_active
                                                     } else {
@@ -579,7 +579,7 @@ pub(super) fn build_mode_popover(
                                                     .py_0p5()
                                                     .gap_1()
                                                     .items_center()
-                                                    .rounded(px(5.0))
+                                                    .rounded(palette.controls.radius_sm)
                                                     .bg(if cur_adaptive {
                                                         palette.bg_row_active
                                                     } else {

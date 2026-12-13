@@ -1,6 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{Align, Placement, TestSupportExt as _};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -362,10 +361,7 @@ pub fn render_sidebar(
                         .w_full()
                         .h(px(36.0))
                         .px_3()
-                        .rounded_lg()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                         .items_center()
                         .justify_between()
                         .hover(|s| {
@@ -405,7 +401,7 @@ pub fn render_sidebar(
                                     .id("sb-shortcut-new-thread")
                                     .px_1p5()
                                     .py(px(1.0))
-                                    .rounded(px(5.0))
+                                    .rounded(palette.controls.radius_sm)
                                     .bg(palette.bg_sidebar)
                                     .child(
                                         inline_label(new_shortcut, palette.fonts.micro, palette)
@@ -417,8 +413,7 @@ pub fn render_sidebar(
                         .test_support(),
                 )
                 .child(
-                    Button::new("sb-schedules")
-                    .ghost()
+                    crate::ui::controls::control_button("sb-schedules", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)
                     .w_full()
                     .accessibility_label(tr(locale, "Schedules", "定时计划"))
                     .selected(active_mode == PrimaryMode::Schedules)

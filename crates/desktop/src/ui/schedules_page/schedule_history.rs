@@ -242,10 +242,7 @@ pub(super) fn render_schedule_history(
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .rounded_lg()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                 .overflow_y_scroll()
                 .test_support()
                 .when(wide && count > 0, |table| {
@@ -398,21 +395,12 @@ pub(super) fn render_schedule_history(
                                 )
                                 .when(wide, |row| {
                                     row.child(
-                                        h_flex()
-                                            .w(status_width)
-                                            .flex_shrink_0()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                div().size(px(6.0)).rounded_full().bg(status_color),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(palette.fonts.xs)
-                                                    .text_color(status_color)
-                                                    .child(run_status_label(record.status, locale)),
-                                            ),
+                                        crate::ui::controls::status_label(
+                                            run_status_label(record.status, locale),
+                                            status_color,
+                                            status_color,
+                                            palette,
+                                        ).w(status_width).flex_shrink_0(),
                                     )
                                     .child(
                                         div()

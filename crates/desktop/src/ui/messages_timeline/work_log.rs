@@ -445,19 +445,16 @@ fn render_subtle_copy_button(
     palette: &DesktopPalette,
 ) -> impl IntoElement {
     let state = app_state.clone();
-    let fg_idle = palette.text_muted.opacity(0.68);
-    let fg_hover = palette.text_primary;
-    h_flex()
-        .id(ElementId::Name(copy_id.into()))
+    crate::ui::controls::icon_button(
+        ElementId::Name(copy_id.into()),
+        LucideIcon::Copy,
+        crate::ui::controls::ControlSize::Compact,
+        palette,
+    )
         .size(px(22.0))
         .flex_shrink_0()
-        .cursor_pointer()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .text_color(fg_idle)
-        .hover(move |s| s.bg(palette.bg_row_hover).text_color(fg_hover))
-        .tooltip(move |window, cx| Tooltip::new(copy_label).build(window, cx))
+        .accessibility_label(copy_label)
+        .tooltip(copy_label)
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
@@ -467,8 +464,6 @@ fn render_subtle_copy_button(
                 cx.notify();
             });
         })
-        .child(Icon::new(LucideIcon::Copy).size(palette.icon(11.5)))
-        .test_support()
 }
 
 fn truncate_preview_output(raw: &str, max_lines: usize, max_chars: usize) -> String {

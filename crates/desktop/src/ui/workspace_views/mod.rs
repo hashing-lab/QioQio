@@ -8,7 +8,7 @@ use crate::ui::popover::FloatingPopover;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Selectable as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, Entity, FocusHandle, InteractiveElement as _,
@@ -144,53 +144,23 @@ fn render_page_subtabs<T: Copy + PartialEq + 'static>(
         .children(items.iter().map(|&(item, label)| {
             let selected = item == active;
             let cb = on_select.clone();
-            div()
-                .id(ElementId::Name(format!("subnav-{title}-{label}").into()))
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .flex_shrink_0()
-                .px_3()
-                .pt_1p5()
-                .pb_2p5()
-                .rounded_t_md()
-                .border_b_2()
-                .border_color(if selected {
-                    palette.accent
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .text_size(palette.fonts.sm)
-                .font_weight(if selected {
-                    gpui_kit::FontWeight::SEMIBOLD
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(if selected {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                })
-                .hover(|s| {
-                    if selected {
-                        s.text_color(palette.text_primary)
-                    } else {
-                        s.bg(palette.bg_row_hover.opacity(0.55))
-                            .text_color(palette.text_primary)
-                    }
-                })
-                .on_click(move |_, _, cx| cb(item, cx))
-                .child(label)
-                .test_support()
+            action_button(
+                ElementId::Name(format!("subnav-{title}-{label}").into()),
+                label,
+                ControlTone::Ghost,
+                ControlSize::Compact,
+                palette,
+            )
+            .flex_shrink_0()
+            .selected(selected)
+            .toggled(selected)
+            .on_click(move |_, _, cx| cb(item, cx))
         }))
 }
 
 /// Flat hairline-separated list container (zero rounded box / card-in-card borders).
 fn settings_group_card(palette: &DesktopPalette) -> gpui_kit::Div {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .border_t_1()
-        .border_color(palette.border_subtle)
+    crate::ui::controls::style_flat_section(v_flex().w_full().min_w_0(), palette)
 }
 
 fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &DesktopPalette) -> impl IntoElement {
@@ -326,10 +296,7 @@ fn metric_col(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoEl
         .min_w_0()
         .p_3p5()
         .gap_1()
-        .rounded_xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
+        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
         .child(
             div()
                 .text_size(palette.fonts.micro)

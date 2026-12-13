@@ -8,7 +8,7 @@ use super::*;
 use crate::ui::composer::popup_items::{
     ComposerPopupItem, build_popup_items, commit_composer_popup_item,
 };
-use crate::ui::controls::{FLOATING_BUBBLE_ROW_RADIUS, style_floating_bubble};
+use crate::ui::controls::{style_floating_bubble};
 
 /// Strict height cap for the entire autocomplete popover (header + scrollable list + footer).
 pub(crate) const COMPOSER_POPUP_MAX_HEIGHT: f32 = 292.0;
@@ -192,7 +192,7 @@ fn render_popup_row(
         .gap_2()
         .items_center()
         .justify_between()
-        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+        .map(crate::ui::controls::style_menu_row)
         .bg(row_bg)
         .hover(move |s| s.bg(row_hover_bg))
         .on_hover(move |hovered, _, cx| {
@@ -362,7 +362,7 @@ fn render_popup_row(
                     .flex_shrink_0()
                     .px_1p5()
                     .py(px(1.5))
-                    .rounded(px(5.0))
+                    .rounded(palette.controls.radius_sm)
                     .bg(palette.bg_surface)
                     .border_1()
                     .border_color(palette.border_subtle)

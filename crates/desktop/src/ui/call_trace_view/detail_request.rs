@@ -56,10 +56,7 @@ pub(super) fn render_request_tab(
                 .gap_3()
                 .px_3()
                 .py_2()
-                .rounded_lg()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
                 .children(params.into_iter().map(|(k, v)| kv_inline(k, v, pal))),
         );
     }
@@ -72,10 +69,7 @@ pub(super) fn render_request_tab(
         col = col.child(
             v_flex()
                 .w_full()
-                .rounded_lg()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
                 .overflow_hidden()
                 .child(
                     h_flex()
@@ -198,10 +192,7 @@ pub(super) fn render_request_tab(
         col = col.child(
             div()
                 .p_3()
-                .rounded_lg()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
                 .text_size(pal.fonts.xs)
                 .text_color(pal.text_muted)
                 .child(tr(
@@ -257,10 +248,7 @@ fn render_message_card(
     v_flex()
         .w_full()
         .min_w_0()
-        .rounded_lg()
-        .bg(pal.bg_surface)
-        .border_1()
-        .border_color(pal.border_subtle)
+        .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
         .overflow_hidden()
         .child(
             h_flex()
@@ -496,10 +484,7 @@ pub(super) fn render_tools_tab(
     if call.request.tools.is_empty() && call.request.visible_tools.is_empty() {
         return div()
             .p_4()
-            .rounded_lg()
-            .bg(pal.bg_surface)
-            .border_1()
-            .border_color(pal.border_subtle)
+            .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
             .text_size(pal.fonts.xs)
             .text_color(pal.text_muted)
             .child(tr(
@@ -553,10 +538,7 @@ pub(super) fn render_tools_tab(
         col = col.child(
             v_flex()
                 .w_full()
-                .rounded_lg()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
                 .overflow_hidden()
                 .child(
                     h_flex()

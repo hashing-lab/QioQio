@@ -36,10 +36,7 @@ pub(super) fn render_remote_hub_settings_section(
         .min_w_0()
         .p_4()
         .gap_3()
-        .rounded_xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
+        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
         .child(
             h_flex()
                 .w_full()

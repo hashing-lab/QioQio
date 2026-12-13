@@ -7,7 +7,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
-    rgba,
 };
 
 use crate::domain::{PresetId, RightDockTab, SessionStatus, Thread, TimelineItem};
@@ -16,7 +15,7 @@ use crate::infra::config::DesktopConfig;
 use crate::state::{AppState, DesktopStore, PrimaryMode, SettingsTab};
 use crate::theme::{DesktopPalette, apply_desktop_theme};
 use crate::ui::controls::{
-    ControlSize, FLOATING_BUBBLE_ROW_RADIUS, icon_button, style_floating_bubble,
+    ControlSize, icon_button,
 };
 use crate::ui::motion::{self, SessionDotKind};
 use crate::ui::sidebar::format_sidebar_age;
@@ -894,11 +893,7 @@ pub fn render_command_palette(
         .id("cmd-palette-backdrop")
         .absolute()
         .inset_0()
-        .bg(if palette.is_dark {
-            rgba(0x0000_0070)
-        } else {
-            rgba(0x0000_0038)
-        })
+        .bg(palette.search_scrim())
         .flex()
         .items_start()
         .justify_center()
@@ -911,7 +906,7 @@ pub fn render_command_palette(
             });
         })
         .child(motion::animate_modal_card(
-            style_floating_bubble(
+            crate::ui::controls::style_floating_panel(
                 v_flex()
                     .id("cmd-palette-card")
                     .w(width)
@@ -992,8 +987,7 @@ pub fn render_command_palette(
                     )
                     .test_support(),
                 palette,
-            )
-            .rounded(px(14.0)),
+            ),
             "anim-cmd-palette-card",
         ))
 }
@@ -1072,7 +1066,7 @@ fn render_quick_search_row(
         .px_2p5()
         .gap_2p5()
         .items_center()
-        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+        .map(crate::ui::controls::style_menu_row)
         .bg(if selected {
             palette.bg_row_active
         } else {

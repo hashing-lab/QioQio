@@ -8,7 +8,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::ExecutionLocationKind;
@@ -202,10 +202,7 @@ pub fn render_new_project_modal(
                                 .gap_2p5()
                                 .items_center()
                                 .justify_between()
-                                .rounded_lg()
-                                .bg(palette.bg_surface)
-                                .border_1()
-                                .border_color(palette.border_subtle)
+                                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                                 .child(
                                     h_flex()
                                         .flex_1()
@@ -480,7 +477,7 @@ pub fn render_new_project_modal(
         .id("new-proj-modal-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000070))
+        .bg(palette.modal_scrim())
         .flex()
         .items_center()
         .justify_center()

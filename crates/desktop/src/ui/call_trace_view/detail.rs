@@ -422,10 +422,7 @@ fn render_response_tab(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .rounded_xl()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
                 .border_l_2()
                 .overflow_hidden()
                 .child(
@@ -488,10 +485,7 @@ fn render_response_tab(
         v_flex()
             .w_full()
             .min_w_0()
-            .rounded_xl()
-            .bg(pal.bg_surface)
-            .border_1()
-            .border_color(pal.border_subtle)
+            .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
             .overflow_hidden()
             .child(
                 h_flex()

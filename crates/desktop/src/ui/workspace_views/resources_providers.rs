@@ -243,28 +243,7 @@ pub(super) fn render_providers_tab(
             )
         })
         .children(live_err.map(|err| {
-            h_flex()
-                .px_3()
-                .py_2()
-                .gap_2()
-                .items_center()
-                .rounded_xl()
-                .bg(palette.danger_soft)
-                .border_1()
-                .border_color(palette.danger.opacity(0.3))
-                .child(
-                    Icon::new(LucideIcon::CircleAlert)
-                        .size(palette.icon(13.5))
-                        .text_color(palette.danger),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.danger)
-                        .child(err),
-                )
+            gpui_kit::component::alert::Alert::error("providers-load-error", err)
         }))
         // Recessed Rounded Search Bar + Framed Provider Surface Card
         .child(
@@ -308,19 +287,11 @@ pub(super) fn render_providers_tab(
 
             v_flex()
                 .w_full()
-                .rounded_xl()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                 .overflow_hidden()
                 .when(filtered_providers.is_empty(), |this| {
                     this.child(
-                        div()
-                            .py_8()
-                            .text_center()
-                            .text_size(palette.fonts.sm)
-                            .text_color(palette.text_muted)
-                            .child(t(locale, UiText::ProvidersEmptyHint)),
+                        crate::ui::controls::empty_state(t(locale, UiText::ProvidersEmptyHint)),
                     )
                 })
                 .children(filtered_providers.into_iter().enumerate().map(|(row_idx, prov)| {
@@ -875,10 +846,7 @@ pub(super) fn render_providers_tab(
                 .min_w_0()
                 .p_3p5()
                 .gap_2p5()
-                .rounded_xl()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                 .child(
                     v_flex()
                         .gap(px(2.0))

@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{ButtonRounded};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, window_corner_radii};
@@ -374,10 +374,9 @@ pub(super) fn render_settings_sidebar(
                                 _ => None,
                             };
 
-                            Button::new(ElementId::Name(
+                            crate::ui::controls::control_button(ElementId::Name(
                                 format!("subnav-{settings_mode_title}-{label}").into(),
-                            ))
-                                .ghost()
+                            ), crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)
                                 .selected(selected)
                                 .accessibility_label(label)
                                 .rounded(ButtonRounded::Size(palette.controls.radius_md))

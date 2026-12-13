@@ -1,6 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -12,6 +11,7 @@ use crate::domain::{ToastLevel, ToastMessage};
 use crate::i18n::{UiText, t};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
+use crate::ui::controls::{ControlSize, icon_button};
 use crate::ui::motion;
 
 /// Fixed width of the floating toast notification stack across Workspace and secondary views.
@@ -288,67 +288,39 @@ pub fn render_toast_stack(
                                             .when_some(copy_payload, |row, payload| {
                                                 let tid_copy = toast.id.clone();
                                                 row.child(
-                                                    h_flex()
-                                                        .id(ElementId::Name(
-                                                            format!("toast-copy-{tid_copy}").into(),
-                                                        ))
-                                                        .cursor_pointer()
-                                                        .size(px(22.0))
-                                                        .rounded_md()
-                                                        .opacity(0.75)
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .hover(|s| {
-                                                            s.opacity(1.0).bg(palette.bg_row_hover)
-                                                        })
-                                                        .tooltip(move |window, cx| {
-                                                            Tooltip::new(copy_tip).build(window, cx)
-                                                        })
-                                                        .on_click(move |_, _, cx| {
+                                                    icon_button(
+                                                        ElementId::Name(format!("toast-copy-{tid_copy}").into()),
+                                                        LucideIcon::Copy,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
+                                                    .accessibility_label(copy_tip)
+                                                    .tooltip(copy_tip)
+                                                    .on_click(move |_, _, cx| {
                                                             cx.write_to_clipboard(
                                                                 ClipboardItem::new_string(
                                                                     payload.clone(),
                                                                 ),
                                                             );
-                                                        })
-                                                        .child(
-                                                            Icon::new(LucideIcon::Copy)
-                                                                .size(palette.icon(12.0))
-                                                                .text_color(palette.text_muted),
-                                                        )
-                                                        .test_support(),
+                                                        }),
                                                 )
                                             })
                                             .child(
-                                                h_flex()
-                                                    .id(ElementId::Name(
-                                                        format!("toast-x-{}", toast.id).into(),
-                                                    ))
-                                                    .cursor_pointer()
-                                                    .size(px(22.0))
-                                                    .rounded_md()
-                                                    .opacity(0.75)
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .hover(|s| {
-                                                        s.opacity(1.0).bg(palette.bg_row_hover)
-                                                    })
-                                                    .tooltip(move |window, cx| {
-                                                        Tooltip::new(dismiss_tip).build(window, cx)
-                                                    })
+                                                icon_button(
+                                                        ElementId::Name(format!("toast-x-{}", toast.id).into()),
+                                                        LucideIcon::X,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
+                                                    .accessibility_label(dismiss_tip)
+                                                    .tooltip(dismiss_tip)
                                                     .on_click(move |_, _, cx| {
                                                         let id = tid_dismiss.clone();
                                                         st_dismiss.update(cx, |s, cx| {
                                                             s.store.dismiss_toast(&id);
                                                             cx.notify();
                                                         });
-                                                    })
-                                                    .child(
-                                                        Icon::new(LucideIcon::X)
-                                                            .size(palette.icon(13.0))
-                                                            .text_color(palette.text_muted),
-                                                    )
-                                                    .test_support(),
+                                                    }),
                                             ),
                                     ),
                             )

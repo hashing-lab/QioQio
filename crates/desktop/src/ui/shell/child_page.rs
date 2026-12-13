@@ -3,9 +3,8 @@
 use super::*;
 use crate::state::app_state::child_threads::{ChildEvent, ChildKey, ChildStatus};
 use gpui_kit::AppContext as _;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea};
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::Disableable as _;
 
 pub(super) struct ChildPage {
     pub(super) key: ChildKey,
@@ -159,8 +158,7 @@ impl ChildPage {
                     .gap_2()
                     .text_size(p.fonts.xs)
                     .text_color(p.text_secondary)
-                    .child(div().size_1p5().rounded_full().bg(status_dot))
-                    .child(status)
+                    .child(crate::ui::controls::status_label(status, p.text_secondary, status_dot, &p))
                     .when_some(step.filter(|_| active), |row, step| {
                         row.child(match locale {
                             Locale::ZhCn => format!("· 第 {step} 步"),
@@ -338,12 +336,7 @@ impl ChildPage {
                     )
                     .when(child.status == ChildStatus::Live, |row| {
                         row.child(
-                            Button::new("child-send")
-                                .primary()
-                                .with_size(gpui_kit::component::Size::Size(p.controls.default_h))
-                                .rounded(ButtonRounded::Size(p.controls.default_h))
-                                .p_0()
-                                .icon(Icon::new(LucideIcon::ArrowUp))
+                            crate::ui::controls::send_button("child-send", LucideIcon::ArrowUp, &p)
                                 .accessibility_label(send_label)
                                 .tooltip(send_label)
                                 .disabled(!editable || child.draft.trim().is_empty())

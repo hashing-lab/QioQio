@@ -569,10 +569,7 @@ pub fn render_schedules_page(
     let list = v_flex()
         .id("schedule-plans")
         .w_full()
-        .rounded_lg()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
+        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
         .overflow_hidden()
         .when(wide && plan_count > 0, |table| {
             table.child(
@@ -719,29 +716,12 @@ pub fn render_schedules_page(
                             .child(next_lbl),
                     )
                     .child(
-                        h_flex()
-                            .w(status_width)
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(
-                                if sched.enabled {
-                                    status_color
-                                } else {
-                                    palette.text_muted
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(palette.fonts.xs)
-                                    .text_color(if sched.enabled {
-                                        status_color
-                                    } else {
-                                        palette.text_secondary
-                                    })
-                                    .child(status_label),
-                            ),
+                        crate::ui::controls::status_label(
+                            status_label,
+                            if sched.enabled { status_color } else { palette.text_secondary },
+                            if sched.enabled { status_color } else { palette.text_muted },
+                            palette,
+                        ).w(status_width).flex_shrink_0(),
                     )
                 })
                 .child(

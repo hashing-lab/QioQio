@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::InputState;
@@ -345,10 +346,7 @@ fn render_empty_trace_state(
                 .p_6()
                 .gap_3()
                 .items_center()
-                .rounded_xl()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
                 .child(
                     Icon::new(LucideIcon::Activity)
                         .size(pal.icon(28.0))

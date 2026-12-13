@@ -1,7 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{InputContent, Position};
 use gpui_kit::base::{Align, Placement, TestSupportExt as _};
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -801,20 +800,9 @@ pub fn render_composer(
                                                     palette,
                                                 )
                                             } else {
-                                                Button::new(id)
-                                                    .primary()
-                                                    .with_size(gpui_kit::component::Size::Size(
-                                                        palette.controls.default_h,
-                                                    ))
-                                                    .rounded(ButtonRounded::Size(
-                                                        palette.controls.default_h,
-                                                    ))
-                                                    .p_0()
-                                                    .icon(Icon::new(if queue_followup {
-                                                        LucideIcon::Layers
-                                                    } else {
-                                                        LucideIcon::ArrowUp
-                                                    }))
+                                                crate::ui::controls::send_button(
+                                                    id, LucideIcon::ArrowUp, palette,
+                                                )
                                             };
                                             row.child(
                                                 button

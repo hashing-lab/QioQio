@@ -61,7 +61,7 @@ pub(super) fn render_agent_switch_modal(
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::rgba(0x00000058))
+        .bg(palette.modal_scrim())
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.cancel_agent_backend_switch();
@@ -390,7 +390,7 @@ pub(super) fn render_undo_confirm_modal(
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::rgba(0x00000066))
+        .bg(palette.modal_scrim())
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.cancel_pending_undo();

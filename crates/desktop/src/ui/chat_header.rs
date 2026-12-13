@@ -1,21 +1,20 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, TitleBar, h_flex, window_paddings};
+use gpui_kit::component::{Selectable as _, Icon, TitleBar, h_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{RightDockTab, SummaryPanelMode};
+use crate::domain::RightDockTab;
 use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_brand_wordmark;
 use crate::ui::context_menu::open_context_menu;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
-use crate::ui::motion;
 use crate::ui::sidebar::project_folder_icon;
 use crate::ui::summary_panel::build_summary_context_menu;
 use crate::ui::window_drag::use_unified_top_titlebar;
@@ -451,23 +450,14 @@ pub fn render_chat_header(
                         })
                         .when(pending_approvals > 0 || approvals_open, |row| {
                             row.child(
-                                h_flex()
-                                    .id("hdr-approvals-btn")
-                                    .cursor_pointer()
-                                    .h(px(26.0))
+                                icon_button("hdr-approvals-btn", LucideIcon::Bell, ControlSize::Compact, palette)
+                                    .w_auto()
                                     .px_2()
-                                    .gap_1()
-                                    .items_center()
-                                    .rounded_md()
-                                    .bg(if approvals_open {
-                                        palette.warning_soft
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
+                                    .selected(approvals_open)
+                                    .toggled(approvals_open)
+                                    .aria_expanded(approvals_open)
+                                    .accessibility_label(tr(locale, "Approvals", "审批"))
+                                    .tooltip(tr(locale, "Approvals", "审批"))
                                     .on_click(move |_, _, cx| {
                                         st_appr.update(cx, |s, cx| {
                                             s.store.approvals_drawer_open =
@@ -475,14 +465,6 @@ pub fn render_chat_header(
                                             cx.notify();
                                         });
                                     })
-                                    .child(motion::animate_pulse(
-                                        Icon::new(LucideIcon::Bell)
-                                            .size(palette.icon(13.5))
-                                            .text_color(palette.warning),
-                                        "anim-hdr-approvals-bell",
-                                        0.45,
-                                        1200,
-                                    ))
                                     .when(pending_approvals > 0, |this| {
                                         this.child(
                                             div()
@@ -491,8 +473,7 @@ pub fn render_chat_header(
                                                 .text_color(palette.warning)
                                                 .child(pending_approvals.to_string()),
                                         )
-                                    })
-                                    .test_support(),
+                                    }),
                             )
                         })
                         .when(primary_mode == PrimaryMode::Workspace && !sidebar_open, |row| {
@@ -515,26 +496,9 @@ pub fn render_chat_header(
                         })
                         .when(primary_mode == PrimaryMode::Workspace, |this| {
                             this.child(
-                                h_flex()
-                                    .id("hdr-toggle-summary")
+                                div()
+                                    .id("hdr-summary-context")
                                     .relative()
-                                    .cursor_pointer()
-                                    .size(px(28.0))
-                                    .rounded_md()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(if summary_visible {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(summary_tip).build(window, cx)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
                                     .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                                         let menu = build_summary_context_menu(
                                             &st_summary_ctx,
@@ -551,22 +515,18 @@ pub fn render_chat_header(
                                         );
                                         cx.stop_propagation();
                                     })
-                                    .on_click(move |_, _, cx| {
-                                        st_summary.update(cx, |s, cx| {
-                                            s.store.toggle_summary_panel_visibility();
-                                            cx.notify();
-                                        });
-                                    })
                                     .child(
-                                        Icon::new(LucideIcon::ListTodo)
-                                            .size(palette.icon(14.5))
-                                            .text_color(if summary_mode == SummaryPanelMode::Expanded {
-                                                palette.text_primary
-                                            } else if summary_mode == SummaryPanelMode::Pill {
-                                                palette.accent
-                                            } else {
-                                                palette.text_muted
-                                            }),
+                                        icon_button("hdr-toggle-summary", LucideIcon::ListTodo, ControlSize::Compact, palette)
+                                            .selected(summary_visible)
+                                            .toggled(summary_visible)
+                                            .accessibility_label(tr(locale, "Toggle summary", "切换摘要"))
+                                            .tooltip(summary_tip)
+                                            .on_click(move |_, _, cx| {
+                                                st_summary.update(cx, |s, cx| {
+                                                    s.store.toggle_summary_panel_visibility();
+                                                    cx.notify();
+                                                });
+                                            })
                                     )
                                     .when(summary_has_badge, |btn| {
                                         btn.child(
@@ -582,25 +542,12 @@ pub fn render_chat_header(
                                     .test_support(),
                             )
                             .child(
-                                h_flex()
-                                    .id("hdr-term")
-                                    .cursor_pointer()
-                                    .size(px(28.0))
-                                    .rounded_md()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(if terminal_open {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(term_tip).build(window, cx)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
+                                icon_button("hdr-term", LucideIcon::PanelBottom, ControlSize::Compact, palette)
+                                    .selected(terminal_open)
+                                    .toggled(terminal_open)
+                                    .aria_expanded(terminal_open)
+                                    .accessibility_label(tr(locale, "Toggle terminal", "切换终端"))
+                                    .tooltip(term_tip)
                                     .on_click(move |_, _, cx| {
                                         st_term.update(cx, |s, cx| {
                                             s.store.toggle_terminal_drawer();
@@ -609,38 +556,15 @@ pub fn render_chat_header(
                                             }
                                             cx.notify();
                                         });
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::PanelBottom)
-                                            .size(palette.icon(14.5))
-                                            .text_color(if terminal_open {
-                                                palette.text_primary
-                                            } else {
-                                                palette.text_muted
-                                            }),
-                                    )
-                                    .test_support(),
+                                    }),
                             )
                             .child(
-                                h_flex()
-                                    .id("hdr-toggle-right-dock")
-                                    .cursor_pointer()
-                                    .size(px(28.0))
-                                    .rounded_md()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(if right_dock_open {
-                                        palette.bg_row_active
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(right_dock_tip).build(window, cx)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
+                                icon_button("hdr-toggle-right-dock", LucideIcon::PanelRight, ControlSize::Compact, palette)
+                                    .selected(right_dock_open)
+                                    .toggled(right_dock_open)
+                                    .aria_expanded(right_dock_open)
+                                    .accessibility_label(tr(locale, "Toggle right sidebar", "切换右侧栏"))
+                                    .tooltip(right_dock_tip)
                                     .on_click(move |_, _, cx| {
                                         st_right_dock.update(cx, |s, cx| {
                                             s.store.right_dock_open = !s.store.right_dock_open;
@@ -667,17 +591,7 @@ pub fn render_chat_header(
                                             }
                                             cx.notify();
                                         });
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::PanelRight)
-                                            .size(palette.icon(14.5))
-                                            .text_color(if right_dock_open {
-                                                palette.text_primary
-                                            } else {
-                                                palette.text_muted
-                                            }),
-                                    )
-                                    .test_support(),
+                                    }),
                             )
                         }),
                         ),
