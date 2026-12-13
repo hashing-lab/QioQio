@@ -893,6 +893,9 @@ pub fn render_command_palette(
         .id("cmd-palette-backdrop")
         .absolute()
         .inset_0()
+        // Match a native modal: descendants still receive wheel events, but
+        // neither a list at its edge nor the scrim scrolls the covered view.
+        .occlude()
         .bg(palette.search_scrim())
         .flex()
         .items_start()

@@ -667,6 +667,13 @@ fn ui_shortcut_hints_follow_modifier_press_release_and_focus(cx: &mut TestAppCon
     set_modifiers(cx, held);
     ui.assert_visible(cx, "sb-shortcut-new-thread");
     ui.assert_visible(cx, "sb-shortcut-settings");
+    let settings_right = ui.bounds(cx, "sb-shortcut-settings").right();
+    let new_right = ui.bounds(cx, "sb-shortcut-new-thread").right();
+    assert!((settings_right - new_right).abs() <= px(0.5));
+    if ui.exists(cx, "sb-shortcut-search") {
+        let search_right = ui.bounds(cx, "sb-shortcut-search").right();
+        assert!((search_right - settings_right).abs() <= px(0.5));
+    }
     set_modifiers(cx, Modifiers::default());
     ui.assert_absent(cx, "sb-shortcut-new-thread");
     ui.assert_absent(cx, "sb-shortcut-settings");
@@ -4917,6 +4924,82 @@ fn ui_quick_search_reveals_keyboard_selection_in_compact_window(cx: &mut TestApp
         ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
         Some("th-acme-stripe")
     );
+}
+
+#[gpui_kit::test]
+fn ui_settings_back_button_has_comfortable_hit_area(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::ZhCn));
+    ui.click(cx, "rail-mode-Settings");
+    let back = ui.bounds(cx, "rail-mode-Workspace");
+    assert!(back.size.height >= px(34.0) && back.size.width >= px(84.0), "{back:?}");
+    ui.click(cx, "rail-mode-Workspace");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_wheel_isolates_background_timeline(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, InputEvent as _, ScrollDelta, ScrollEvent, point};
+
+    let ui = UiDriver::launch_with_size(cx, size(px(1040.0), px(560.0)));
+    ui.store_update(cx, |s| {
+        s.apply_preset(PresetId::IdleWorkspace);
+        s.clear_toasts();
+    });
+    let mut last_user = String::new();
+    for turn in 0..10 {
+        (last_user, _) = ui.seed_completed_turn(
+            cx,
+            &format!("Review note {turn}"),
+            "The first line of the review.\n\nThe second paragraph has more detail.",
+        );
+    }
+    let marker = ElementId::Name(format!("usr-bubble-{last_user}").into());
+    // Guarantee a known timeline position that can scroll upward.
+    if ui.exists(cx, "tl-scroll-bottom") {
+        ui.click(cx, "tl-scroll-bottom");
+    }
+    ui.click(cx, "sb-search-toggle");
+    let unchanged_y = ui.bounds(cx, marker.clone()).top();
+
+    // First entry is at the top: this upward wheel cannot move the results
+    // list, and must not hand off to the scrollable conversation behind it.
+    ui.scroll(cx, "cmd-pal-scroll", 700.0);
+    assert_eq!(
+        ui.bounds(cx, marker.clone()).top(), unchanged_y,
+        "scrolling past the top of search results moved the conversation",
+    );
+
+    let first_y = ui.bounds(cx, "act-new-thread").top();
+    ui.scroll(cx, "cmd-pal-scroll", -250.0);
+    assert!(ui.bounds(cx, "act-new-thread").top() < first_y,
+        "the modal must not swallow its own results scroll");
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), unchanged_y);
+
+    // Wheel directly over the dimmed timeline outside the search card.
+    let card = ui.bounds(cx, "cmd-palette-card");
+    let at = point(card.right() + px(20.0), card.top() + px(170.0));
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(700.0))),
+                modifiers: window.modifiers(),
+                ..Default::default()
+            }.to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    }).expect("wheel on search backdrop");
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), unchanged_y);
+    ui.assert_visible(cx, "cmd-palette-card");
+
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmd-palette-card");
+    ui.scroll(cx, marker.clone(), 700.0);
+    assert_ne!(ui.bounds(cx, marker).top(), unchanged_y,
+        "conversation wheel scrolling must resume after dismissal");
 }
 
 /// Verifies All Projects sidebar grouping, collapsible project folders, per-project `Show more`

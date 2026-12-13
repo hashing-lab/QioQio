@@ -190,10 +190,11 @@ pub(super) fn render_settings_sidebar(
         "rail-mode-Workspace",
         t(locale, UiText::ActionBack),
         ControlTone::Ghost,
-        ControlSize::Compact,
+        ControlSize::Large,
         palette,
     )
-    .icon(Icon::new(LucideIcon::ArrowLeft))
+    .min_w(px(84.0))
+    .icon(Icon::new(LucideIcon::ArrowLeft).size(palette.controls.icon_md))
     .tooltip(back_tip)
     .on_click(move |_, window, cx| {
         search_in_back.update(cx, |i, cx| i.set_value("", window, cx));
@@ -215,7 +216,7 @@ pub(super) fn render_settings_sidebar(
     let collapse_btn = icon_button(
         "sb-collapse",
         LucideIcon::PanelLeft,
-        ControlSize::Compact,
+        ControlSize::Default,
         palette,
     )
     .tooltip(collapse_tooltip)
@@ -445,11 +446,11 @@ pub(super) fn render_settings_sidebar(
                                                 }),
                                         )
                                         .child(
-                                            inline_label(label, palette.fonts.sm, palette)
+                                            inline_label(label, palette.fonts.body, palette)
                                                 .min_w_0()
                                                 .truncate()
                                                 .font_weight(if selected {
-                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                    gpui_kit::FontWeight::MEDIUM
                                                 } else {
                                                     gpui_kit::FontWeight::NORMAL
                                                 })
