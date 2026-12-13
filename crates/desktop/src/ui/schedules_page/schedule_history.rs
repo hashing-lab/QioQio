@@ -293,6 +293,8 @@ pub(super) fn render_schedule_history(
                         == Some(record_key.as_str())
                         || (store.schedule_history.selected.is_none() && is_current);
                     let state = app_state.clone();
+                    let review = matches!(origin, Origin::Local)
+                        .then(|| store.schedule_review(&record.schedule_id, &record.id)).flatten();
                     let status_color = match record.status {
                         ScheduleRunStatus::Failed => palette.danger,
                         ScheduleRunStatus::Missed => palette.warning,
@@ -383,9 +385,37 @@ pub(super) fn render_schedule_history(
                                     ),
                                 ),
                         )
-                        .when(expanded, |row| {
-                            row.child(render_run_details(record, locale, palette))
-                        })
+                    .when(expanded, |row| {
+                        row.child(render_run_details(record, locale, palette))
+                            .when_some(review, |row, link| {
+                                let state = app_state.clone();
+                                let schedule_id = record.schedule_id.clone();
+                                let run_id = record.id.clone();
+                                row.child(h_flex().items_center().flex_wrap().gap_2()
+                                    .child(action_button(
+                                        format!("sched-review-{}", record.id),
+                                        if link.checkpoint.is_some() { tr(locale, "Review changes", "查看本次差异") }
+                                        else { tr(locale, "Open run conversation", "在会话查看") },
+                                        ControlTone::Ghost, ControlSize::Compact, palette,
+                                    ).on_click(move |_, _, cx| state.update(cx, |s, cx| {
+                                        s.store.open_schedule_review(&schedule_id, &run_id, None);
+                                        cx.notify();
+                                    })))
+                                    .children(link.artifacts.iter().enumerate().map(|(index, path)| {
+                                        let state = app_state.clone();
+                                        let schedule_id = record.schedule_id.clone();
+                                        let run_id = record.id.clone();
+                                        let path = path.clone();
+                                        action_button(format!("sched-artifact-{}-{index}", record.id),
+                                            path.clone(), ControlTone::Ghost, ControlSize::Compact, palette)
+                                            .on_click(move |_, _, cx| state.update(cx, |s, cx| {
+                                                s.store.open_schedule_review(&schedule_id, &run_id, Some(&path));
+                                                cx.notify();
+                                            }))
+                                    }))
+                                )
+                            })
+                    })
                         .test_support()
                 }))
                 .when(count > limit, |col| {

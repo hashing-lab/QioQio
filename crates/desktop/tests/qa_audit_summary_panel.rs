@@ -415,6 +415,53 @@ fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut Te
 /// Verifies Schedule Modal creation via `...` menu when schedules section is hidden, multi-schedule
 /// inline expand/collapse, `/schedule` & `/task` & `/milestone` slash commands, and busy-queue safety.
 #[gpui_kit::test]
+fn ui_schedule_review_line_goes_to_unsent_draft(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, PlatformInput};
+    use qioqio_desktop::domain::{DiffHunk, DiffLine, DiffLineKind, DiffFile, FileChangeStatus};
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.store_update(cx, |s| {
+        let thread = s.active_thread_id.clone().unwrap();
+        s.diffs.insert(thread, vec![DiffFile {
+            id: "fixture-review".into(), path: "notes.md".into(), staged: false,
+            language: "markdown".into(), added: 1, removed: 0, checkpoint_turn: None,
+            status: FileChangeStatus::Modified,
+            hunks: vec![DiffHunk { id: "fixture-hunk".into(), staged: false, header: "@@".into(),
+                lines: vec![DiffLine { kind: DiffLineKind::Added, old_line: None,
+                    new_line: Some(17), content: "Fixture note".into() }] }],
+        }]);
+        s.diff_view_mode = qioqio_desktop::domain::DiffViewMode::Unified;
+        s.diff_scope = qioqio_desktop::domain::DiffScope::Uncommitted;
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Diff;
+        s.selected_diff_file_id = Some("fixture-review".into());
+    });
+    ui.set_composer_text(cx, "Existing draft");
+    let timeline_count = ui.store_read(cx, |s| s.active_timeline().len());
+    let at = ui.bounds(cx, "diff-uline-fixture-review-fixture-hunk-0").center();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Right, position: at, modifiers: Modifiers::default(),
+            click_count: 1, first_mouse: false,
+        }), cx);
+        window.render_frame(cx);
+    }).unwrap();
+    ui.click(cx, "ctx-item-diff-review-line");
+    let shell = ui.shell.clone();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        shell.read(cx).review_note_input().update(cx, |input, cx| {
+            input.set_value("Explain this sentence.", window, cx);
+        });
+        window.render_frame(cx);
+    }).unwrap();
+    ui.click(cx, "diff-review-draft");
+    let draft = ui.composer_text(cx);
+    assert!(draft.starts_with("Existing draft"));
+    assert!(draft.contains("notes.md:L17"));
+    assert!(draft.contains("Explain this sentence."));
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), timeline_count);
+}
+
+#[gpui_kit::test]
 fn ui_schedule_summary_opens_only_the_current_run_and_waits_for_its_record(cx: &mut TestAppContext) {
     use qioqio_desktop::domain::ScheduleRunRecord;
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);

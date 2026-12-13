@@ -267,6 +267,8 @@ impl DesktopStore {
             scheduled_tasks: initial_scheduled_tasks,
             schedule_recent_runs: Vec::new(),
             schedule_local_recent_runs: local_schedule_runs,
+            schedule_review_links: HashMap::new(),
+            review_line: None,
             schedule_history_endpoint: None,
             schedule_history: ScheduleHistoryViewState::default(),
             schedule_daemon_confirmed: false,
@@ -656,6 +658,7 @@ impl DesktopStore {
             store.calibrate_local_missed_schedules(Utc::now().timestamp_millis());
             store.refresh_local_schedule_history();
         }
+        store.schedule_review_links = store.db.load_schedule_review_links().unwrap_or_default();
         store.refresh_local_skills();
         store.refresh_discovered_sessions();
         if let Some(tid) = store.active_thread_id.clone() {

@@ -526,6 +526,8 @@ pub struct DesktopStore {
     pub scheduled_tasks: Vec<ScheduledTask>,
     pub schedule_recent_runs: Vec<ScheduleRunRecord>,
     pub schedule_local_recent_runs: Vec<ScheduleRunRecord>,
+    pub(crate) schedule_review_links: HashMap<String, ScheduleReviewLink>,
+    pub(crate) review_line: Option<ReviewLineAnchor>,
     pub(crate) schedule_history_endpoint: Option<String>,
     pub(crate) schedule_history: ScheduleHistoryViewState,
     pub schedule_daemon_confirmed: bool,
@@ -846,6 +848,8 @@ pub use composer_and_handoff::{
 };
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
+mod schedule_review;
+pub(crate) use schedule_review::{ReviewLineAnchor, ScheduleReviewLink};
 pub(crate) use summary_and_schedule::{ScheduleHistoryFilter, ScheduleHistoryScope, ScheduleHistoryViewState, SchedulePage};
 pub use summary_and_schedule::{
     ScheduleDraftState, ScheduleScope, ScheduleTriggerKind, SummaryPanelExpandState,

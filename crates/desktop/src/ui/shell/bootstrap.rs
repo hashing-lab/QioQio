@@ -165,6 +165,7 @@ impl DesktopShell {
             InputState::new(window, cx)
                 .placeholder(t(initial_locale, UiText::DiffFilterPlaceholder))
         });
+        let diff_review_note_input = cx.new(|cx| InputState::new(window, cx));
         let trace_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -529,6 +530,7 @@ impl DesktopShell {
             modules_search_input,
             file_tree_search_input,
             diff_filter_input,
+            diff_review_note_input,
             trace_search_input,
             summary_quick_add_input,
             schedule_title_input,

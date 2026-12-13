@@ -1716,6 +1716,9 @@ impl AppState {
         let Some((schedule_id, run_id)) = self.store.active_schedule_turns.remove(turn_id) else {
             return;
         };
+        if let Some(id) = run_id.as_deref().filter(|id| id.starts_with("local-run-")) {
+            self.store.save_observed_schedule_review(&schedule_id, id, thread_id, turn_id);
+        }
         match outcome {
             Ok(()) => {
                 let snippet = self

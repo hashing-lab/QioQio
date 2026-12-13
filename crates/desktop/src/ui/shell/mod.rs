@@ -116,6 +116,7 @@ pub struct DesktopShell {
     modules_search_input: Entity<InputState>,
     file_tree_search_input: Entity<InputState>,
     diff_filter_input: Entity<InputState>,
+    diff_review_note_input: Entity<InputState>,
     trace_search_input: Entity<InputState>,
     summary_quick_add_input: Entity<InputState>,
     schedule_title_input: Entity<InputState>,
@@ -147,6 +148,11 @@ pub struct DesktopShell {
 }
 
 impl DesktopShell {
+    #[doc(hidden)]
+    pub fn review_note_input(&self) -> Entity<InputState> {
+        self.diff_review_note_input.clone()
+    }
+
     /// Returns the current text inside the workspace composer input (useful for UI automation tests).
     #[must_use]
     pub fn composer_value(&self, cx: &App) -> String {

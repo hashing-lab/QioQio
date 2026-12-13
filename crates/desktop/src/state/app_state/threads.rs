@@ -25,6 +25,7 @@ impl DesktopStore {
 
     pub fn select_thread(&mut self, thread_id: &str) {
         if self.threads.iter().any(|t| t.id == thread_id) {
+            self.review_line = None;
             self.switch_composer_thread(Some(thread_id.to_string()));
             self.primary_mode = PrimaryMode::Workspace;
             self.page_nav_stack.clear();

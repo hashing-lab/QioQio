@@ -297,6 +297,8 @@ impl DesktopShell {
                             RightDockTab::Diff => render_diff_panel(
                                 &self.app_state,
                                 &self.diff_filter_input,
+                                &self.diff_review_note_input,
+                                &self.composer_input,
                                 palette,
                                 window,
                                 cx,

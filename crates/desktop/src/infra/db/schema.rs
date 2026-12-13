@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 15;
+const SCHEMA_VERSION: i32 = 16;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -268,6 +268,11 @@ impl DesktopDb {
                     run_id TEXT PRIMARY KEY NOT NULL,
                     started_at_ms INTEGER NOT NULL,
                     payload_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS schedule_review_links (
+                    run_id TEXT PRIMARY KEY NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS desktop_schedule_owners (
                     schedule_id TEXT PRIMARY KEY NOT NULL,
