@@ -5624,7 +5624,11 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
         ui.click(cx, "ctx-sub-thread-copy");
         ui.assert_visible(cx, "qioqio-context-submenu");
         ui.assert_visible(cx, *item_id);
+        let toasts_before = ui.store_read(cx, |s| s.toasts.len());
         ui.click(cx, *item_id);
+        if *item_id == "ctx-item-thread-copy-session-id" {
+            assert_eq!(ui.store_read(cx, |s| s.toasts.len()), toasts_before);
+        }
         ui.assert_absent(cx, "qioqio-context-menu");
         let clip = cx
             .read_from_clipboard()
@@ -5787,6 +5791,38 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
         ui.store_read(cx, |s| s.trace_inspector.as_ref().map(|t| t.detail_tab)),
         Some(CallTraceDetailTab::Response)
     );
+    // Copy A, change the clipboard elsewhere, and immediately recopy A via the
+    // still-focused native button while its success mark is visible.
+    let copy = "trace-copy-resp-content";
+    let clipboard = |cx: &mut gpui_kit::TestAppContext| {
+        cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default()
+    };
+    ui.store_update(cx, |s| s.clear_toasts());
+    let original = ui.bounds(cx, copy);
+    ui.click(cx, copy);
+    assert_eq!(clipboard(cx), "I will read thread_row.rs next.");
+    assert_eq!(ui.bounds(cx, copy), original);
+    let focus = cx.update_window(ui.handle.into(), |_, window, cx| window.focused(cx))
+        .expect("read copy focus").expect("native copy button has focus");
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("B".into())));
+    assert_eq!(clipboard(cx), "B");
+    assert_eq!(ui.find(cx, copy).focused(), Some(true));
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+        let keystroke = Keystroke::parse("enter").unwrap();
+        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        }), cx);
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    }).expect("activate focused button with Enter");
+    ui.render(cx);
+    assert_eq!(clipboard(cx), "I will read thread_row.rs next.");
+    assert!(cx.update_window(ui.handle.into(), |_, window, _| focus.is_focused(window))
+        .expect("copy focus remains after feedback"));
+    assert!(ui.store_read(cx, |s| s.toasts.is_empty()));
+
     ui.click(cx, "trace-detail-tab-2");
     assert_eq!(
         ui.store_read(cx, |s| s.trace_inspector.as_ref().map(|t| t.detail_tab)),

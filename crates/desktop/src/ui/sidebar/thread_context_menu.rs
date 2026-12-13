@@ -24,7 +24,6 @@ fn append_copy_items(
     let st_proj = app_state.clone();
     let st_sess = app_state.clone();
     let st_log = app_state.clone();
-    let st_id = app_state.clone();
     let st_trace = app_state.clone();
 
     builder
@@ -89,14 +88,6 @@ fn append_copy_items(
             Some(LucideIcon::Hash),
             move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(session_id.clone()));
-                st_id.update(cx, |s, cx| {
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        tr(locale, "Copied session ID", "已复制会话 ID"),
-                        Some(session_id.clone()),
-                    );
-                    cx.notify();
-                });
             },
         )
         .separator()

@@ -509,14 +509,13 @@ fn render_response_tab(
                             .text_color(pal.text_primary)
                             .child(tr(locale, "Assistant Content", "模型回复正文")),
                     )
-                    .child(copy_chip_button(
-                        "trace-copy-resp-content",
-                        app_state,
-                        content_text.clone(),
-                        tr(locale, "Copied assistant content", "已复制模型回复"),
+                    .child(super::quiet_copy::QuietCopy {
+                        id: "trace-copy-resp-content",
+                        state_id: ElementId::Name(format!("trace-copy-reply-state-{}", call.id).into()),
+                        value: content_text.clone(),
                         locale,
-                        pal,
-                    )),
+                        palette: *pal,
+                    }),
             )
             .child(div().w_full().min_w_0().p_3().child(
                 render_markdown_or_highlighted(

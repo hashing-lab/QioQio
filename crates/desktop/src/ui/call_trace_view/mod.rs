@@ -34,6 +34,7 @@ mod detail;
 mod detail_request;
 mod dialogue_blocks;
 mod header;
+mod quiet_copy;
 mod rail;
 mod stream;
 
