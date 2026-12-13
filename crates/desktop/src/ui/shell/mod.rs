@@ -236,11 +236,15 @@ impl Render for DesktopShell {
         let locale = store.active_locale();
         let primary_mode = store.primary_mode;
         let sidebar_open = store.sidebar_open;
-        // Keep the parent's layout intact while the child owns the workspace.
-        let in_child = store.active_child().is_some();
-        let terminal_open = store.terminal_open && !in_child;
-        let right_dock_open = store.right_dock_open && !in_child;
-        let right_dock_tab = store.right_dock_tab;
+        let terminal_open = store.terminal_open;
+        let right_dock_open = store.right_dock_open;
+        let right_dock_tab = if store.right_dock_tab == RightDockTab::ChildConversation
+            && store.selected_child().is_none()
+        {
+            RightDockTab::Files
+        } else {
+            store.right_dock_tab
+        };
         let diff_review_expanded = primary_mode == PrimaryMode::Workspace
             && right_dock_open
             && right_dock_tab == RightDockTab::Diff
@@ -300,11 +304,7 @@ impl Render for DesktopShell {
 
         let st_chat_drop = self.app_state.clone();
         let chat_drop_accent = palette.accent;
-        let chat_pane = if let Some(page) = &self.child_page
-            && store.active_child() == Some(&page.key)
-        {
-            page.render(&self.app_state, &palette, window, cx)
-        } else if is_empty_thread {
+        let chat_pane = if is_empty_thread {
             v_flex()
                 .id("ws-chat-drop-zone")
                 .flex_1()

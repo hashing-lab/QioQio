@@ -1,7 +1,8 @@
 # Desktop delegated conversations
 
-A real delegation in a main conversation can open a separate child conversation.
-There is no manual child creation. For an eligible local native delegation
+A real delegation opens its child conversation in the resizable right sidebar,
+alongside the main conversation. There is no manual child creation. The Files
+and Child chat tabs switch that sidebar only; the main composer stays available. For an eligible local native delegation
 that is still running, the child page sends directly to its loop through the
 Desktop's existing local host. It cannot route messages by a role name, to the
 parent, or to a replacement session.

@@ -3,9 +3,12 @@ use super::*;
 impl DesktopStore {
     /// Atomically exchanges draft attachments whenever navigation changes the target session.
     fn switch_composer_thread(&mut self, next: Option<ThreadId>) {
-        self.children.selected = None;
         if self.active_thread_id == next {
             return;
+        }
+        self.children.selected = None;
+        if self.right_dock_tab == RightDockTab::ChildConversation {
+            self.right_dock_tab = RightDockTab::Files;
         }
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;

@@ -235,10 +235,16 @@ impl DesktopShell {
         subs.push(cx.observe_in(&app_state, window, |this, app, window, cx| {
             let store = &app.read(cx).store;
             if store.active_child() != this.child_page.as_ref().map(|page| &page.key) {
-                let leaving = this.child_page.take().is_some();
+                let leaving_focused_child = this
+                    .child_page
+                    .take()
+                    .is_some_and(|page| page.is_focused(window, cx));
                 if let Some(key) = store.active_child().cloned() {
                     this.child_page = Some(super::child_page::ChildPage::new(key, &app, window, cx));
-                } else if leaving && store.primary_mode == crate::state::PrimaryMode::Workspace {
+                } else if leaving_focused_child
+                    && !store.right_dock_open
+                    && store.primary_mode == crate::state::PrimaryMode::Workspace
+                {
                     this.composer_input.update(cx, |input, cx| input.focus(window, cx));
                 }
             } else if let Some(page) = &mut this.child_page {

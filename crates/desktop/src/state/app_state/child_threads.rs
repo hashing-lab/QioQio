@@ -357,15 +357,27 @@ impl DesktopStore {
                 .insert(key.clone(), saved.unwrap_or_default());
         }
         self.children.selected = Some(key);
+        self.right_dock_open = true;
+        self.right_dock_tab = RightDockTab::ChildConversation;
+        self.diff_review_expanded = false;
+        self.blackboard_expanded = false;
         true
     }
 
-    pub(crate) fn active_child(&self) -> Option<&ChildKey> {
+    pub(crate) fn selected_child(&self) -> Option<&ChildKey> {
         self.children.selected.as_ref().filter(|key| {
             self.primary_mode == PrimaryMode::Workspace
                 && self.active_thread_id.as_ref() == Some(&key.parent)
                 && key.entry(self).is_some()
         })
+    }
+
+    pub(crate) fn active_child(&self) -> Option<&ChildKey> {
+        (self.right_dock_open
+            && self.right_dock_tab == RightDockTab::ChildConversation
+            && !self.approvals_drawer_open)
+            .then(|| self.selected_child())
+            .flatten()
     }
 
     pub(crate) fn edit_child(&mut self, key: &ChildKey, text: String) {

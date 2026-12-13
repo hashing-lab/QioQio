@@ -392,7 +392,7 @@ fn capture_headless_showcase_screenshots() {
         && let Some(binary) = std::env::var_os("QIOQIO_HARNESS_BIN")
     {
         let mut h = HeadlessHarness::launch(
-            size(px(1200.), px(790.)),
+            size(px(1440.), px(900.)),
             ThemePreference::QioQioCream,
             PresetId::IdleWorkspace,
         );
@@ -403,6 +403,7 @@ fn capture_headless_showcase_screenshots() {
             store.add_project_from_path(&dir);
             store.create_thread(None, Some("校对入门指南".to_owned()));
             delegations::native(store, &dir, binary);
+            store.sidebar_open = true;
         });
         h.type_composer_text("请核对入门指南的目录和文档索引。");
         h.click("cmp-send-circle");
@@ -455,15 +456,15 @@ fn capture_headless_showcase_screenshots() {
             (ThemePreference::QioQioMidnight, "midnight"),
         ] {
             let mut h =
-                HeadlessHarness::launch(size(px(1200.), px(790.)), theme, PresetId::IdleWorkspace);
+                HeadlessHarness::launch(size(px(1440.), px(900.)), theme, PresetId::IdleWorkspace);
             let dir = h._tmp.path().join("Docs");
             std::fs::create_dir_all(&dir).unwrap();
             h.update_store(|store| {
                 store.set_language(LanguagePreference::ZhCn);
                 store.add_project_from_path(&dir);
                 store.create_thread(None, Some("整理产品文档".to_owned()));
-                store.sidebar_open = false;
                 delegations::configure(store, &dir);
+                store.sidebar_open = true;
             });
             h.type_composer_text("请整理新版产品文档，先核对入门指南和术语表。");
             h.click("cmp-send-circle");
@@ -504,7 +505,7 @@ fn capture_headless_showcase_screenshots() {
                     .unwrap()
             );
             h.capture_png(&out_dir.join(format!("02-child-{name}.png")));
-            h.click("hdr-page-back");
+            h.click("dock-close");
             h.click(legacy);
             h.capture_png(&out_dir.join(format!("03-log-{name}.png")));
         }

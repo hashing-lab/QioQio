@@ -38,30 +38,47 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     ui.click(cx, summary);
     ui.assert_visible(cx, "child-timeline");
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "hdr-page-back");
+    ui.click(cx, "dock-close");
     ui.click(cx, legacy);
     ui.assert_visible(cx, "child-timeline");
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "hdr-page-back");
+    ui.click(cx, "dock-close");
     ui.click(cx, index.clone());
     ui.assert_visible(cx, "child-composer");
-    ui.assert_absent(cx, "cmp-card");
-    ui.assert_absent(cx, "sb-nav-back");
-    ui.assert_absent(cx, "hdr-nav-back");
-    ui.assert_absent(cx, "hdr-new-thread");
-    ui.assert_absent(cx, "hdr-toggle-summary");
+    ui.assert_visible(cx, "ws-right-dock");
+    let parent_bubble = ui.store_read(cx, |s| {
+        s.active_timeline().iter().find_map(|item| match item {
+            TimelineItem::UserMessage { id, .. } =>
+                Some(gpui_kit::ElementId::Name(format!("usr-bubble-{id}").into())),
+            _ => None,
+        }).unwrap()
+    });
+    ui.assert_visible(cx, parent_bubble);
+    ui.assert_visible(cx, "cmp-card");
+    ui.assert_visible(cx, "hdr-toggle-summary");
+    ui.assert_absent(cx, "hdr-page-back");
     ui.input(cx, "Index first");
-    ui.click(cx, "hdr-page-back");
+    ui.click(cx, "dock-tab-files");
+    ui.assert_absent(cx, "child-timeline");
+    ui.assert_visible(cx, "cmp-card");
+    ui.assert_visible(cx, "ws-right-dock");
+    assert_eq!(ui.composer_text(cx), "parent draft");
+    ui.click(cx, "dock-tab-child");
+    ui.assert_visible(cx, "child-timeline");
+    ui.click(cx, "dock-close");
+    ui.assert_absent(cx, "ws-right-dock");
     assert_eq!(ui.composer_text(cx), "parent draft");
     ui.click(cx, terms.clone());
     ui.input(cx, "Keep names");
     ui.press(cx, "escape");
+    ui.assert_absent(cx, "ws-right-dock");
+    ui.assert_visible(cx, "cmp-card");
     ui.click(cx, index.clone());
     ui.press(cx, "enter");
     assert!(ui.wait_until(cx,Duration::from_secs(6),|s|s.active_timeline().iter().any(|it|matches!(
         it,TimelineItem::AssistantTurn { work_log, .. } if work_log.iter().any(|e|e.id=="index" && e.summary.ends_with('2'))))));
     ui.assert_visible(cx, "child-received");
-    ui.click(cx, "hdr-page-back");
+    ui.click(cx, "dock-close");
     assert_eq!(ui.composer_text(cx), "parent draft");
     let history = ui.store_read(cx, |s| format!("{:?}", s.active_timeline()));
     assert!(!history.contains("Index first"));
@@ -73,7 +90,7 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
         !s.is_local_session_busy(s.active_thread_id.as_deref().unwrap())
     }));
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "hdr-page-back");
+    ui.click(cx, "dock-close");
     ui.click(cx, index);
     ui.assert_visible(cx, "child-received");
     ui.assert_absent(cx, "child-send");
@@ -131,7 +148,7 @@ fn ui_delegated_child_real_native_session(cx: &mut TestAppContext) {
         ui.store_read(cx, |s| s.active_timeline().to_vec())
     );
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "hdr-page-back");
+    ui.click(cx, "dock-close");
     assert_eq!(ui.composer_text(cx), "Unsent parent draft");
     let history = ui.store_read(cx, |s| format!("{:?}", s.active_timeline()));
     assert!(!history.contains("21874"));

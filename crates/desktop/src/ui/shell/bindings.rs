@@ -153,10 +153,7 @@ pub(super) fn with_shell_actions(
         }))
         .on_action(cx.listener(|this, _: &NavigatePageBack, _, cx| {
             this.app_state.update(cx, |s, cx| {
-                if s.store.active_child().is_some() {
-                    s.store.children.selected = None;
-                    cx.notify();
-                } else if s.store.navigate_page_back().is_some() {
+                if s.store.navigate_page_back().is_some() {
                     cx.notify();
                 }
             });
@@ -235,7 +232,7 @@ pub(super) fn with_shell_actions(
             if !had_overlay {
                 if this.app_state.read(cx).store.active_child().is_some() {
                     this.app_state.update(cx, |s, cx| {
-                        s.store.children.selected = None;
+                        s.store.right_dock_open = false;
                         cx.notify();
                     });
                     return;

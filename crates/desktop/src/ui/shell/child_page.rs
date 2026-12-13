@@ -2,7 +2,6 @@
 //! It never calls the main composer's submit, slash or attachment paths.
 use super::*;
 use crate::state::app_state::child_threads::{ChildEvent, ChildKey, ChildStatus};
-use crate::ui::messages_timeline::CHAT_MAX_WIDTH;
 use gpui_kit::AppContext as _;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea};
@@ -14,7 +13,6 @@ pub(super) struct ChildPage {
     scroll: ScrollHandle,
     _subscription: Subscription,
     event_count: usize,
-    writable: bool,
 }
 
 impl ChildPage {
@@ -62,10 +60,22 @@ impl ChildPage {
             scroll: ScrollHandle::new(),
             _subscription: subscription,
             event_count: 0,
-            writable: false,
         };
         page.sync(app, window, cx);
+        if app
+            .read(cx)
+            .store
+            .children
+            .get(&page.key)
+            .is_some_and(|c| c.accepts_input())
+        {
+            page.input.update(cx, |input, cx| input.focus(window, cx));
+        }
         page
+    }
+
+    pub(super) fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
     pub(super) fn sync(
@@ -77,23 +87,15 @@ impl ChildPage {
         let Some(child) = app.read(cx).store.children.get(&self.key) else {
             return;
         };
-        let writable = child.accepts_input();
         let count = child.events.len();
         let clear = child.draft.is_empty() && !self.input.read(cx).value().is_empty();
         if count > self.event_count {
             self.event_count = count;
             self.scroll.scroll_to_bottom();
         }
-        if clear || writable != self.writable {
-            self.writable = writable;
-            self.input.update(cx, |input, cx| {
-                if clear {
-                    input.set_value("", window, cx);
-                }
-                if writable {
-                    input.focus(window, cx);
-                }
-            });
+        if clear {
+            self.input
+                .update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 
@@ -128,48 +130,29 @@ impl ChildPage {
             ChildStatus::Failed => tr(locale, "Stopped · Read-only", "已停止，只读"),
             ChildStatus::Disconnected => tr(locale, "Disconnected · Read-only", "连接已断开，只读"),
         };
-        let title = tr(locale, "Subagent", "子代理");
         let mut timeline = v_flex()
             .w_full()
-            .max_w(px(CHAT_MAX_WIDTH))
-            .gap_4()
-            .py_5()
+            .min_w_0()
+            .gap_3()
+            .py_4()
             .flex_shrink_0()
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(Icon::new(LucideIcon::Workflow).size(p.controls.icon_md))
-                    .child(
-                        div()
-                            .text_size(p.fonts.lg)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(title),
-                    )
-                    .when_some(child.session_id.clone(), |row, id| {
-                        row.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(p.text_muted)
-                                .text_size(p.fonts.xs)
-                                .child(id),
-                        )
-                    }),
-            )
-            .child(
                 v_flex()
+                    .min_w_0()
                     .gap_1()
                     .child(
                         div()
-                            .text_size(p.fonts.sm)
+                            .text_size(p.fonts.xs)
                             .text_color(p.text_muted)
                             .child(tr(locale, "Task from parent", "主会话委派")),
                     )
-                    .child(if log.target.is_empty() {
-                        log.title.clone()
-                    } else {
-                        log.target.clone()
-                    }),
+                    .child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(
+                        if log.target.is_empty() {
+                            log.title.clone()
+                        } else {
+                            log.target.clone()
+                        },
+                    )),
             );
         let last_message = child
             .events
@@ -298,7 +281,7 @@ impl ChildPage {
         let composer = v_flex()
             .id("child-composer")
             .w_full()
-            .max_w(px(CHAT_MAX_WIDTH))
+            .min_w_0()
             .bg(p.bg_surface)
             .rounded_2xl()
             .border_1()
@@ -376,7 +359,7 @@ impl ChildPage {
                             .min_h_0()
                             .w_full()
                             .items_center()
-                            .px_5()
+                            .px_3()
                             .child(timeline)
                             .test_support(),
                     )
@@ -387,7 +370,7 @@ impl ChildPage {
                     .flex_shrink_0()
                     .w_full()
                     .items_center()
-                    .px_5()
+                    .px_3()
                     .pb_4()
                     .pt_2()
                     .child(composer),

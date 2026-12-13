@@ -48,6 +48,8 @@ impl DesktopShell {
             blackboard_unread,
             locale,
         } = frame;
+        let has_child = self.app_state.read(cx).store.selected_child().is_some();
+        let st_dock_child = self.app_state.clone();
         let st_dock_files = self.app_state.clone();
         let st_dock_diff = self.app_state.clone();
         let st_dock_bb = self.app_state.clone();
@@ -80,15 +82,39 @@ impl DesktopShell {
                         h_flex()
                             .items_center()
                             .gap_1()
+                            .when(has_child, |row| {
+                                let label = tr(locale, "Child chat", "子会话");
+                                row.child(
+                                    action_button(
+                                        "dock-tab-child",
+                                        label,
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::Workflow))
+                                    .selected(right_dock_tab == RightDockTab::ChildConversation)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            st_dock_child.update(cx, |s, cx| {
+                                                s.store.right_dock_tab =
+                                                    RightDockTab::ChildConversation;
+                                                s.store.diff_review_expanded = false;
+                                                s.store.blackboard_expanded = false;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                )
+                            })
                             .child(
-                                action_button(
+                                dock_tab_button(
                                     "dock-tab-files",
                                     t(locale, UiText::HeaderFiles),
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
+                                    LucideIcon::FolderOpen,
+                                    has_child,
                                     palette,
                                 )
-                                .icon(Icon::new(LucideIcon::FolderOpen))
                                 .selected(right_dock_tab == RightDockTab::Files)
                                 .on_click(move |_, _, cx| {
                                     st_dock_files.update(cx, |s, cx| {
@@ -101,14 +127,13 @@ impl DesktopShell {
                                 }),
                             )
                             .child(
-                                action_button(
+                                dock_tab_button(
                                     "dock-tab-diff",
                                     t(locale, UiText::HeaderDiff),
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
+                                    LucideIcon::Diff,
+                                    has_child,
                                     palette,
                                 )
-                                .icon(Icon::new(LucideIcon::Diff))
                                 .selected(right_dock_tab == RightDockTab::Diff)
                                 .on_click(move |_, _, cx| {
                                     st_dock_diff.update(cx, |s, cx| {
@@ -120,7 +145,7 @@ impl DesktopShell {
                                 }),
                             )
                             .child(
-                                action_button(
+                                dock_tab_button(
                                     "dock-tab-blackboard",
                                     if blackboard_unread > 0 {
                                         format!(
@@ -130,11 +155,10 @@ impl DesktopShell {
                                     } else {
                                         tr(locale, "Board", "黑板").to_owned()
                                     },
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
+                                    LucideIcon::Database,
+                                    has_child,
                                     palette,
                                 )
-                                .icon(Icon::new(LucideIcon::Database))
                                 .selected(right_dock_tab == RightDockTab::Blackboard)
                                 .on_click(move |_, _, cx| {
                                     st_dock_bb.update(cx, |s, cx| {
@@ -145,14 +169,13 @@ impl DesktopShell {
                                 }),
                             )
                             .child(
-                                action_button(
+                                dock_tab_button(
                                     "dock-tab-tree",
                                     tr(locale, "Tree", "事件树"),
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
+                                    LucideIcon::GitBranch,
+                                    has_child,
                                     palette,
                                 )
-                                .icon(Icon::new(LucideIcon::GitBranch))
                                 .selected(right_dock_tab == RightDockTab::SessionTree)
                                 .on_click(move |_, _, cx| {
                                     st_dock_tree.update(cx, |s, cx| {
@@ -166,14 +189,13 @@ impl DesktopShell {
                             )
                             .when(show_dev_tools, |row| {
                                 row.child(
-                                    action_button(
+                                    dock_tab_button(
                                         "dock-tab-dev",
                                         t(locale, UiText::StatusDev),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
+                                        LucideIcon::Bug,
+                                        has_child,
                                         palette,
                                     )
-                                    .icon(Icon::new(LucideIcon::Bug))
                                     .selected(right_dock_tab == RightDockTab::DevPanel)
                                     .on_click(
                                         move |_, _, cx| {
@@ -246,13 +268,15 @@ impl DesktopShell {
                                     )
                                     .accessibility_label(label)
                                     .tooltip(label)
-                                    .on_click(move |_, _, cx| {
-                                        st_bb_review.update(cx, |s, cx| {
-                                            s.store.blackboard_expanded =
-                                                !s.store.blackboard_expanded;
-                                            cx.notify();
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            st_bb_review.update(cx, |s, cx| {
+                                                s.store.blackboard_expanded =
+                                                    !s.store.blackboard_expanded;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
                                 )
                             })
                             .child(
@@ -262,6 +286,12 @@ impl DesktopShell {
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .accessibility_label(tr(
+                                    locale,
+                                    "Close right sidebar",
+                                    "关闭右侧栏",
+                                ))
+                                .tooltip(tr(locale, "Close right sidebar", "关闭右侧栏"))
                                 .on_click(move |_, _, cx| {
                                     st_dock_close.update(cx, |s, cx| {
                                         s.store.right_dock_open = false;
@@ -281,6 +311,17 @@ impl DesktopShell {
                     .overflow_hidden()
                     .child(motion::animate_drawer_right(
                         match right_dock_tab {
+                            RightDockTab::ChildConversation => self
+                                .child_page
+                                .as_ref()
+                                .filter(|page| {
+                                    self.app_state.read(cx).store.active_child() == Some(&page.key)
+                                })
+                                .map(|page| {
+                                    page.render(&self.app_state, palette, window, cx)
+                                        .into_any_element()
+                                })
+                                .unwrap_or_else(|| gpui_kit::div().into_any_element()),
                             RightDockTab::SurfacePicker => {
                                 render_surface_picker(&self.app_state, palette, window, cx)
                                     .into_any_element()
@@ -329,5 +370,23 @@ impl DesktopShell {
                         ElementId::Name(format!("anim-dock-{right_dock_tab:?}").into()),
                     )),
             )
+    }
+}
+
+fn dock_tab_button(
+    id: &'static str,
+    label: impl Into<gpui_kit::SharedString>,
+    icon: LucideIcon,
+    compact: bool,
+    palette: &DesktopPalette,
+) -> gpui_kit::component::button::Button {
+    let label = label.into();
+    if compact {
+        icon_button(id, icon, ControlSize::Compact, palette)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+    } else {
+        action_button(id, label, ControlTone::Ghost, ControlSize::Compact, palette)
+            .icon(Icon::new(icon))
     }
 }
