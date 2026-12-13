@@ -530,6 +530,7 @@ pub struct DesktopStore {
     pub(crate) review_line: Option<ReviewLineAnchor>,
     pub(crate) schedule_history_endpoint: Option<String>,
     pub(crate) schedule_history: ScheduleHistoryViewState,
+    pub(crate) schedule_notices: ScheduleNoticeState,
     pub schedule_daemon_confirmed: bool,
     pub schedule_receipts_waiting: usize,
     schedule_claim_in_flight: bool,
@@ -849,6 +850,8 @@ pub use composer_and_handoff::{
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
 mod schedule_review;
+mod schedule_notices;
+use schedule_notices::ScheduleNoticeState;
 pub(crate) use schedule_review::{ReviewLineAnchor, ScheduleReviewLink};
 pub(crate) use summary_and_schedule::{ScheduleHistoryFilter, ScheduleHistoryScope, ScheduleHistoryViewState, SchedulePage};
 pub use summary_and_schedule::{

@@ -271,6 +271,7 @@ impl DesktopStore {
             review_line: None,
             schedule_history_endpoint: None,
             schedule_history: ScheduleHistoryViewState::default(),
+            schedule_notices: ScheduleNoticeState::default(),
             schedule_daemon_confirmed: false,
             schedule_receipts_waiting: 0,
             schedule_claim_in_flight: false,

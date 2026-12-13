@@ -719,6 +719,7 @@ impl DesktopStore {
         let mut merged = schedules;
         merged.extend(pending_push.iter().cloned());
         self.scheduled_tasks = merged;
+        self.observe_daemon_schedule_failures(endpoint, &recent_runs);
         self.schedule_history_endpoint = endpoint.map(str::to_owned);
         self.schedule_recent_runs = recent_runs;
         pending_push
@@ -884,6 +885,7 @@ impl DesktopStore {
         if changes.iter().any(|(prior, next)| {
             next.active_run_id.as_deref().or(prior.active_run_id.as_deref())
                 .is_some_and(|id| id.starts_with("local-run-"))
+                || (next.last_status == ScheduleRunStatus::Missed && next.next_run_at_ms != prior.next_run_at_ms)
         }) {
             self.refresh_local_schedule_history();
         }
@@ -1473,6 +1475,7 @@ impl AppState {
     /// - `qioqiod` 在线：发送 `/api/schedules/client-lease` 心跳并认领活跃对话的到期任务；
     /// - `qioqiod` 离线：运行本地 SQLite 到期检查并安全派发。
     pub fn tick_schedules_live(&mut self, cx: &mut Context<Self>) {
+        self.check_readme_notices_live(cx);
         if let Some(gateway) = self.store.http_client.gateway_config() {
             if self.store.schedule_claim_in_flight {
                 return;
@@ -1815,6 +1818,9 @@ impl AppState {
             })
         {
             record.summary = summary;
+            if status == ScheduleRunStatus::Failed {
+                self.store.push_schedule_failure_notice(1);
+            }
         }
         cx.notify();
     }
@@ -2192,11 +2198,12 @@ pub(crate) fn parse_schedule_add_slash(
                 .ok_or_else(|| "Usage: /schedule add cron @daily <prompt>".to_owned())?
         } else {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 6 {
+            let fields = if parts.first().is_some_and(|part| part.starts_with("CRON_TZ=")) { 6 } else { 5 };
+            if parts.len() <= fields {
                 return Err("Usage: /schedule add cron \"0 9 * * 1-5\" <prompt>".to_owned());
             }
-            let joined_expr = parts[..5].join(" ");
-            let prompt = parts[5..].join(" ");
+            let joined_expr = parts[..fields].join(" ");
+            let prompt = parts[fields..].join(" ");
             let trig = ScheduleTrigger::Cron { expr: joined_expr };
             trig.validate()?;
             return Ok((trig, prompt));

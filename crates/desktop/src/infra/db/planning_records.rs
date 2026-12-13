@@ -302,6 +302,23 @@ impl DesktopDb {
                      ON CONFLICT(run_id) DO UPDATE SET payload_json=excluded.payload_json",
                     params![run, started, serde_json::to_string(&record)?],
                 )?;
+            } else if prior.active_run_id.is_none()
+                && next.active_run_id.is_none()
+                && next.last_status == qioqio_contract::ScheduleRunStatus::Missed
+                && let Some(due) = prior.next_run_at_ms
+                && next.next_run_at_ms != Some(due)
+            {
+                let record = qioqio_contract::ScheduleRunRecord {
+                    id: format!("local-missed-{}-{due}", next.id), schedule_id: next.id.clone(),
+                    started_at_ms: due, finished_at_ms: Some(next.updated_at_ms),
+                    status: qioqio_contract::ScheduleRunStatus::Missed, executor: "desktop".to_owned(),
+                    trigger_origin: Some(qioqio_contract::ScheduleRunOrigin::Timer),
+                    summary: None, error: None,
+                };
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_schedule_runs(run_id, started_at_ms, payload_json) VALUES (?1, ?2, ?3)",
+                    params![record.id, due, serde_json::to_string(&record)?],
+                )?;
             }
         }
         tx.execute(
@@ -401,6 +418,29 @@ mod schedule_durability_tests {
         b.lock_conn().unwrap().execute_batch("PRAGMA query_only = ON").unwrap();
         assert!(b.update_local_schedule_states(&[(&first, &second)], Some(qioqio_contract::ScheduleRunOrigin::Manual)).is_err());
         assert_eq!(a.load_scheduled_tasks().unwrap(), vec![first]);
+    }
+
+    #[test]
+    fn schedule_missed_local_occurrence_is_persisted_without_claiming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        let db = DesktopDb::open_file(&path).unwrap();
+        let mut task = schedule();
+        task.next_run_at_ms = Some(1_000);
+        db.upsert_scheduled_task(&task).unwrap();
+        let mut skipped = task.clone();
+        skipped.last_status = ScheduleRunStatus::Missed;
+        skipped.updated_at_ms = 500_000;
+        skipped.next_run_at_ms = Some(800_000);
+        db.update_local_schedule_states(&[(&task, &skipped)], None).unwrap();
+        db.update_local_schedule_states(&[(&skipped, &skipped)], None).unwrap();
+        let db = DesktopDb::open_file(&path).unwrap();
+        let runs = db.load_local_schedule_runs().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].started_at_ms, 1_000);
+        assert_eq!(runs[0].status, ScheduleRunStatus::Missed);
+        assert_eq!(runs[0].trigger_origin, Some(qioqio_contract::ScheduleRunOrigin::Timer));
+        assert_eq!(db.load_scheduled_tasks().unwrap()[0].run_count, 0);
     }
 
     #[test]

@@ -7022,6 +7022,7 @@ dependencies = [
 name = "qioqio-contract"
 version = "0.8.0"
 dependencies = [
+ "jiff 0.2.46",
  "serde",
  "serde_json",
 ]

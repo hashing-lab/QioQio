@@ -382,12 +382,13 @@ pub struct SchedulesSnapshot {
 }
 
 // ============================================================================
-// 零依赖 5 字段 Cron 解析器与触发时间计算器
+// 5 字段 Cron 解析器与触发时间计算器
 // ============================================================================
 
 /// 标准 5 字段 Cron 表达式解析结果（`min hour dom mon dow`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CronSpec {
+    time_zone: Option<String>,
     minutes: [bool; 60],
     hours: [bool; 24],
     days_of_month: [bool; 32], // 1..=31
@@ -405,7 +406,17 @@ impl CronSpec {
     /// 字段数不为 5、存在越界/非法语法或永远无法匹配任何公历日期时返回错误说明。
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let expanded = expand_cron_macro(trimmed).unwrap_or(trimmed);
+        let (time_zone, expression) = if let Some(spec) = trimmed.strip_prefix("CRON_TZ=") {
+            let (name, expression) = spec.split_once(char::is_whitespace)
+                .ok_or_else(|| "Enter a Cron expression after CRON_TZ=Region/City".to_owned())?;
+            if name.is_empty() || name.len() > 128 || jiff::tz::TimeZone::get(name).is_err() {
+                return Err("Unknown IANA time zone. Use UTC or a name such as Asia/Shanghai.".to_owned());
+            }
+            (Some(name.to_owned()), expression.trim())
+        } else {
+            (None, trimmed)
+        };
+        let expanded = expand_cron_macro(expression).unwrap_or(expression);
         let parts: Vec<&str> = expanded.split_whitespace().collect();
         if parts.len() != 5 {
             return Err(format!(
@@ -445,6 +456,7 @@ impl CronSpec {
         }
 
         let spec = Self {
+            time_zone,
             minutes,
             hours,
             days_of_month,
@@ -504,6 +516,34 @@ impl CronSpec {
     /// 在严格晚于 `after_ms` 的时刻中寻找下一个匹配时间戳（UTC 毫秒，最多向前搜索 4 年含闰年）。
     #[must_use]
     pub fn next_after_ms(&self, after_ms: i64, tz_offset_secs: i32) -> Option<i64> {
+        if let Some(name) = self.time_zone.as_deref() {
+            // Do not silently fall back to the desktop's current offset if zone
+            // data is unavailable on the host which owns this schedule.
+            let zone = jiff::tz::TimeZone::get(name).ok()?;
+            let utc = jiff::tz::Offset::UTC;
+            let after = jiff::Timestamp::from_millisecond(after_ms).ok()?;
+            let mut wall = utc.to_timestamp(zone.to_datetime(after)).ok()?.as_millisecond();
+            let limit = wall.checked_add(1_466 * 86_400_000)?;
+            // Search on the civil-time axis. Nonexistent times are skipped,
+            // and repeated wall-clock minutes are evaluated only at the first occurrence.
+            for _ in 0..=2_880 {
+                let next = self.next_after_fixed_ms(wall, 0)?;
+                if next > limit { return None; }
+                wall = next;
+                let civil = utc.to_datetime(jiff::Timestamp::from_millisecond(next).ok()?);
+                let timestamp = zone.to_ambiguous_timestamp(civil);
+                if matches!(timestamp.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
+                    continue;
+                }
+                let candidate = timestamp.earlier().ok()?.as_millisecond();
+                if candidate > after_ms { return Some(candidate); }
+            }
+            return None;
+        }
+        self.next_after_fixed_ms(after_ms, tz_offset_secs)
+    }
+
+    fn next_after_fixed_ms(&self, after_ms: i64, tz_offset_secs: i32) -> Option<i64> {
         let offset_secs = i64::from(tz_offset_secs);
         let after_secs = after_ms.div_euclid(1000);
         // 严格晚于 after_ms 的下一个整分钟（本地时间轴）
@@ -1089,5 +1129,37 @@ mod tests {
         assert_eq!(compute_retry_backoff_ms(2, Some(60)), 120_000);
         assert_eq!(compute_retry_backoff_ms(3, Some(60)), 240_000);
         assert_eq!(compute_retry_backoff_ms(10, Some(600)), 3_600_000);
+    }
+}
+
+#[cfg(test)]
+mod named_zone_tests {
+    use super::*;
+
+    fn ms(text: &str) -> i64 {
+        text.parse::<jiff::Timestamp>().unwrap().as_millisecond()
+    }
+
+    #[test]
+    fn named_cron_skips_dst_gap_and_does_not_repeat_the_fold() {
+        let gap = CronSpec::parse("CRON_TZ=America/New_York 30 2 * * *").unwrap();
+        assert_eq!(gap.next_after_ms(ms("2026-03-08T05:00:00Z"), 0),
+            Some(ms("2026-03-09T06:30:00Z")));
+        let fold = CronSpec::parse("CRON_TZ=America/New_York 30 1 * * *").unwrap();
+        let first = ms("2026-11-01T05:30:00Z");
+        assert_eq!(fold.next_after_ms(ms("2026-11-01T04:00:00Z"), 0), Some(first));
+        assert_eq!(fold.next_after_ms(first, 0), Some(ms("2026-11-02T06:30:00Z")));
+        assert_eq!(fold.next_after_ms(ms("2026-11-01T06:10:00Z"), 0),
+            Some(ms("2026-11-02T06:30:00Z")));
+    }
+
+    #[test]
+    fn named_cron_overrides_fixed_offset_without_changing_legacy_schedules() {
+        let from = ms("2026-12-11T00:00:00Z");
+        let named = CronSpec::parse("CRON_TZ=Asia/Shanghai 0 9 * * *").unwrap();
+        assert_eq!(named.next_after_ms(from, -7 * 3600), Some(ms("2026-12-11T01:00:00Z")));
+        let fixed = CronSpec::parse("0 9 * * *").unwrap();
+        assert_eq!(fixed.next_after_ms(from, 0), Some(ms("2026-12-11T09:00:00Z")));
+        assert!(CronSpec::parse("CRON_TZ=Not/AZone 0 9 * * *").is_err());
     }
 }

@@ -415,6 +415,39 @@ fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut Te
 /// Verifies Schedule Modal creation via `...` menu when schedules section is hidden, multi-schedule
 /// inline expand/collapse, `/schedule` & `/task` & `/milestone` slash commands, and busy-queue safety.
 #[gpui_kit::test]
+fn ui_schedule_failure_notices_are_opt_in_and_deduplicated(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ScheduleRunRecord;
+    use qioqio_desktop::infra::http_client::GatewayEndpointConfig;
+    let ui = UiDriver::launch_empty_thread(cx);
+    let now = Utc::now().timestamp_millis();
+    let run = |id: &str, status| ScheduleRunRecord {
+        id: id.into(), schedule_id: "synthetic-alert".into(),
+        started_at_ms: now - 100, finished_at_ms: (status == ScheduleRunStatus::Failed).then_some(now),
+        status, executor: "fixture".into(), trigger_origin: None, summary: None, error: None,
+    };
+    ui.store_update(cx, |s| {
+        s.http_client.configure_gateway(Some(GatewayEndpointConfig::loopback(0, None)));
+        s.clear_toasts();
+        assert!(!s.config.schedule_failure_notices);
+        s.apply_daemon_schedules_snapshot(Vec::new(), vec![run("prior", ScheduleRunStatus::Failed)]);
+        assert!(s.toasts.is_empty());
+        s.config.schedule_failure_notices = true;
+        s.apply_daemon_schedules_snapshot(Vec::new(), vec![
+            run("prior", ScheduleRunStatus::Failed), run("fresh", ScheduleRunStatus::Running),
+        ]);
+        assert!(s.toasts.is_empty());
+        let completed = vec![run("prior", ScheduleRunStatus::Failed), run("fresh", ScheduleRunStatus::Failed)];
+        s.apply_daemon_schedules_snapshot(Vec::new(), completed.clone());
+        assert_eq!(s.toasts.len(), 1);
+        s.apply_daemon_schedules_snapshot(Vec::new(), completed);
+        assert_eq!(s.toasts.len(), 1);
+        s.http_client.configure_gateway(Some(GatewayEndpointConfig::loopback(1, None)));
+        s.apply_daemon_schedules_snapshot(Vec::new(), vec![run("other", ScheduleRunStatus::Failed)]);
+        assert_eq!(s.toasts.len(), 1, "changing endpoint must not notify about old failures");
+    });
+}
+
+#[gpui_kit::test]
 fn ui_schedule_review_line_goes_to_unsent_draft(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, PlatformInput};
     use qioqio_desktop::domain::{DiffHunk, DiffLine, DiffLineKind, DiffFile, FileChangeStatus};

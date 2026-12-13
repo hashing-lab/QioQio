@@ -120,14 +120,20 @@ pub fn render_schedules_page(
         ),
         ScheduleTriggerKind::Cron => tr(
             locale,
-            "5-field Cron (e.g. 0 9 * * MON-FRI) or macro (@hourly, @daily, @weekly)",
-            "5 字段 Cron（如 0 9 * * MON-FRI）或宏（@hourly、@daily、@weekly）",
+            "Example: CRON_TZ=Asia/Shanghai 0 9 * * MON-FRI. Without a zone, uses a fixed offset.",
+            "例如 CRON_TZ=Asia/Shanghai 0 9 * * MON-FRI。不填时区时沿用固定时差。",
         ),
     };
 
     let inp_trig_kind = trigger_input.clone();
     let st_new = app_state.clone();
     let st_back = app_state.clone();
+    let st_notices = app_state.clone();
+    let failure_notices = store.config.schedule_failure_notices;
+    let readme_project = store.active_project().filter(|project| !project.is_remote()
+        && !project.root_path.is_empty() && project.id != crate::domain::NO_PROJECT_ID)
+        .map(|project| (project.id.clone(), store.config.readme_notice_projects.contains(&project.id)));
+
     let st_tab = app_state.clone();
     let advanced_state = app_state.clone();
     let option_label = tr(locale, "More options", "更多选项");
@@ -482,6 +488,9 @@ pub fn render_schedules_page(
                     )
                 }),
         )
+        .child(div().text_size(palette.fonts.xs).text_color(palette.text_secondary)
+            .child(tr(locale, "Runs missed by more than five minutes are skipped.",
+                "错过超过 5 分钟的执行会被跳过。")))
         .test_support();
 
     let editor_footer = h_flex()
@@ -856,7 +865,32 @@ pub fn render_schedules_page(
                         .child(title),
                 )
                 .when(!is_editor, |row| {
-                    row.child(
+                    row.child(action_button(
+                        "sched-notices-menu", tr(locale, "Notices", "提醒"),
+                        ControlTone::Ghost, ControlSize::Compact, palette,
+                    ).on_click(move |ev, window, cx| {
+                        let state = st_notices.clone();
+                        let mut menu = ContextMenuBuilder::new("schedule-notices")
+                            .item("schedule-notice-failures",
+                                if failure_notices { tr(locale, "Turn off failure notices", "关闭失败提醒") }
+                                else { tr(locale, "Show failure notices in Desktop", "开启桌面失败提醒") },
+                                None, move |_, cx| state.update(cx, |s, cx| {
+                                    s.store.config.schedule_failure_notices = !s.store.config.schedule_failure_notices;
+                                    s.store.save_config();
+                                    cx.notify();
+                                }));
+                        if let Some((project_id, enabled)) = readme_project.clone() {
+                            let state = st_notices.clone();
+                            menu = menu.item("schedule-notice-readme",
+                                if enabled { tr(locale, "Stop watching this project's README", "停止提醒本项目 README 变更") }
+                                else { tr(locale, "Watch this project's README for changes", "提醒本项目 README 变更") },
+                                None, move |_, cx| state.update(cx, |s, cx| {
+                                    s.store.toggle_readme_notice(&project_id);
+                                    cx.notify();
+                                }));
+                        }
+                        open_context_menu(&st_notices, ev.position(), menu, window, cx);
+                    })).child(
                         action_button(
                             "sched-new",
                             tr(locale, "New schedule", "新建计划"),
