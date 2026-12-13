@@ -6,10 +6,10 @@ use async_trait::async_trait;
 use qioqio_core::{
     AgentRunOutcome, AgentStartContext, CacheHint, ChatMessage, CoreError, CoreResult, Durability,
     HarnessPlugin, HookDecision, LlmRequest, LlmResponse, ModelCallNext, ModelHookContext,
-    PluginContext, PluginMetadata, SandboxKind, SessionId, ToolCallNext, ToolCallSpec,
+    PluginContext, PluginMetadata, Role, SandboxKind, SessionId, ToolCallNext, ToolCallSpec,
     ToolContext, ToolOutput,
 };
-use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
+use qioqio_plugins::m02_progressive_skills::{ProgressiveSkillsPlugin, append_ephemeral_tail};
 use qioqio_profiles::ProfileConfig;
 use serde_json::Value;
 
@@ -367,8 +367,19 @@ impl HarnessPlugin for RuntimePolicyPlugin {
                     .filter(|spec| tools.visible(&profile, spec))
                     .map(|spec| spec.name.clone())
                     .collect();
-            if allowed.contains("mux_session") {
-                model_ctx.messages.push(ChatMessage::user(qioqio_tools::INTERACTIVE_TERMINAL_RULE));
+            if allowed.contains("mux_session")
+                && !model_ctx
+                    .static_system_prefix
+                    .contains(qioqio_tools::INTERACTIVE_TERMINAL_RULE)
+                && !model_ctx.messages.last().is_some_and(|m| {
+                    matches!(m.role, Role::User)
+                        && m.content.contains(qioqio_tools::INTERACTIVE_TERMINAL_RULE)
+                })
+            {
+                append_ephemeral_tail(
+                    model_ctx.messages,
+                    &[qioqio_tools::INTERACTIVE_TERMINAL_RULE.to_owned()],
+                );
             }
             *model_ctx.visible_tool_mask = Some(allowed);
         }

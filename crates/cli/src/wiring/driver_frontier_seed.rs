@@ -133,6 +133,7 @@ pub(super) async fn run_cold_seed_probe(
     };
     let seed_agent = AgentId::from_string("frontier-seed-wave0");
     let pm = Arc::new(PluginManager::new(1));
+    let shared_static_skill_guard = driver.pump().static_skill_guard();
     for base in driver.seed_plugins() {
         let pid = base.metadata().id.as_str();
         // Exclude M02/M04/M11/M14 so Wave 0 shares the exact frozen static_system_prefix
@@ -142,9 +143,16 @@ pub(super) async fn run_cold_seed_probe(
             && pid != "m11_multi_agent_orchestrator"
             && pid != "m14_frontier_ledger"
         {
+            if pid == "m02_static_skill_cmd_guard" && shared_static_skill_guard.is_some() {
+                continue;
+            }
             let mut tmp = ToolRegistry::new();
             let _ = pm.mount(Arc::clone(base), &mut tmp);
         }
+    }
+    if let Some(sg) = &shared_static_skill_guard {
+        let mut tmp = ToolRegistry::new();
+        let _ = pm.mount(Arc::clone(sg) as Arc<dyn qioqio_core::HarnessPlugin>, &mut tmp);
     }
     let aspect_choices = AnalysisAspect::ALL
         .iter()
@@ -164,7 +172,11 @@ pub(super) async fn run_cold_seed_probe(
         )
         .with_gear_controller(Arc::clone(&seed_gear))
         .with_inference_profiles(driver.pump().pump_config().inference_profiles.clone(), None)
+        .with_reasoning_prohibitions(driver.pump().reasoning_prohibitions().to_vec())
         .with_expected_json(ProbeExpectedJson::AnyJsonObject);
+        if let Some(sg) = shared_static_skill_guard {
+            seed_guard = seed_guard.with_static_skill_guard(sg);
+        }
         if let Some(tracker) = &seed_liveness {
             seed_guard = seed_guard.with_liveness_tracker(Arc::clone(tracker));
         }

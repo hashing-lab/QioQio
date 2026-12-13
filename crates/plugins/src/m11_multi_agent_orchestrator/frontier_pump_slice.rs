@@ -8,13 +8,18 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    ChatMessage, CoreResult, Durability, EventEnvelope, EventLog, EventPayload, ExecutorKind,
+    AgentStartContext, CoreResult, Durability, EventEnvelope, EventLog, EventPayload, ExecutorKind,
     HarnessPlugin, HookDecision, LlmRequest, LlmResponse, ModelCallNext, ModelHookContext,
     PluginContext, PluginMetadata, ReasoningEffort, SessionState, StopContext, ToolCallNext,
     ToolCallSpec, ToolContext, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::m02_progressive_skills::{
+    CompiledImprintRule, StaticSkillCommandGuardPlugin, append_ephemeral_tail,
+    effective_visible_tool_names,
+};
 
 use crate::m14_frontier_ledger::artifacts::ArtifactKind;
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
@@ -29,10 +34,12 @@ use crate::m14_frontier_ledger::sink::{
 };
 
 use super::frontier_pump_gear::{
-    ActiveLlmCallGuard, FrontierInferenceProfiles, InferenceRole, SlotGear, SlotGearController,
+    ActiveLlmCallGuard, FrontierInferenceProfiles, InferenceRole, SlotGearController,
     StepBudgetDecision,
 };
-use super::reasoning_imprint::ReasoningImprintTracker;
+use super::reasoning_imprint::{
+    ProbeImprintBridge, ReasoningImprintTracker, format_slice_budget_clock,
+};
 use super::step_activity::ToolStepObservation;
 use super::slice_projection::{
     DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook, SliceProjectionConfig,
@@ -540,6 +547,7 @@ pub struct ProbeRuntimeGuardPlugin {
     reasoning_effort_override: Option<ReasoningEffort>,
     liveness: Option<Arc<crate::state_bridge::LivenessTracker>>,
     reasoning_imprint: ReasoningImprintTracker,
+    imprint_bridge: ProbeImprintBridge,
 }
 
 impl ProbeRuntimeGuardPlugin {
@@ -572,11 +580,22 @@ impl ProbeRuntimeGuardPlugin {
             reasoning_effort_override: None,
             liveness: None,
             reasoning_imprint: ReasoningImprintTracker::default(),
+            imprint_bridge: ProbeImprintBridge::default(),
         }
     }
 
     pub fn with_reasoning_prohibitions(mut self, prohibitions: Vec<String>) -> Self {
         self.reasoning_imprint = self.reasoning_imprint.with_prohibitions(prohibitions);
+        self
+    }
+
+    pub fn with_static_skill_guard(mut self, guard: Arc<StaticSkillCommandGuardPlugin>) -> Self {
+        self.imprint_bridge = ProbeImprintBridge::from_shared(guard);
+        self
+    }
+
+    pub fn with_skill_imprints(mut self, rules: Vec<CompiledImprintRule>) -> Self {
+        self.imprint_bridge = ProbeImprintBridge::from_local(rules);
         self
     }
 
@@ -682,9 +701,18 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         &self.meta
     }
 
+    async fn before_agent(
+        &self,
+        ctx: &PluginContext,
+        _start: &mut AgentStartContext,
+    ) -> CoreResult<HookDecision> {
+        self.imprint_bridge.on_before_agent(&ctx.session_id);
+        Ok(HookDecision::Continue)
+    }
+
     async fn before_model(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
         self.current_step.store(model_ctx.step, Ordering::SeqCst);
@@ -695,70 +723,32 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         }
         let wrapping = self.should_wrap_up(model_ctx.step);
         let mut injected_parts: Vec<String> = Vec::new();
+        let mut active_gear = None;
+        let mut loop_stall_steps = 0usize;
         if let Some(ctrl) = &self.gear_controller {
             let snap = ctrl.snapshot(model_ctx.step);
-            let step_budget_label = if snap.step_budget == 0 {
-                "unlimited".to_owned()
-            } else {
-                snap.step_budget.to_string()
-            };
-            let rem_secs = snap.target_wall_secs.saturating_sub(snap.elapsed_secs);
-            let mut clock_line = format!(
-                "[Slice Budget: gear={} · step {}/{} · elapsed {}s/{}s · remaining {}s · mode={}",
-                snap.gear.as_str(),
-                snap.step,
-                step_budget_label,
-                snap.elapsed_secs,
-                snap.target_wall_secs,
-                rem_secs,
-                snap.competition_mode.as_str()
-            );
-            if let Some(loop_lim) = snap.hard_loop_stall_limit
-                && snap.loop_stall_steps > 0
-            {
-                clock_line.push_str(&format!(
-                    " · loop_stall {}/{}",
-                    snap.loop_stall_steps, loop_lim
-                ));
-            }
-            if snap.gear == SlotGear::Focus
-                && snap.competition_mode == super::step_activity::QueueCompetitionMode::Competitive
-                && let Some(yield_lim) = snap.competitive_yield_limit
-                && snap.distinct_since_delta > 0
-            {
-                clock_line.push_str(&format!(
-                    " · no_delta {}/{}",
-                    snap.distinct_since_delta, yield_lim
-                ));
-            }
-            if snap.gear == SlotGear::Focus
-                && let Some(stag_lim) = snap.stagnation_limit
-                && stag_lim > 0
-            {
-                clock_line.push_str(&format!(" · stagnant {}/{}", snap.stagnant_steps, stag_lim));
-            }
-            clock_line.push(']');
-            injected_parts.push(clock_line);
+            active_gear = Some(snap.gear);
+            loop_stall_steps = snap.loop_stall_steps;
+            injected_parts.push(format_slice_budget_clock(snap));
         }
         if let Some(imprint) = self.reasoning_imprint.next_turn_directive(wrapping) {
             injected_parts.push(imprint);
         }
+        let visible_tools =
+            effective_visible_tool_names(model_ctx.tools, model_ctx.visible_tool_mask.as_ref());
+        injected_parts.extend(self.imprint_bridge.render_before_model(
+            &ctx.session_id,
+            model_ctx.step,
+            active_gear,
+            loop_stall_steps,
+            model_ctx.messages,
+            wrapping,
+            visible_tools.as_ref(),
+        ));
         if wrapping {
             injected_parts.push(self.wrap_up_prompt.clone());
         }
-        if !injected_parts.is_empty() {
-            let suffix = injected_parts.join("\n");
-            if let Some(last) = model_ctx.messages.last_mut()
-                && matches!(last.role, qioqio_core::Role::User)
-            {
-                if !last.content.ends_with('\n') {
-                    last.content.push('\n');
-                }
-                last.content.push_str(&suffix);
-            } else {
-                model_ctx.messages.push(ChatMessage::user(suffix));
-            }
-        }
+        append_ephemeral_tail(model_ctx.messages, &injected_parts);
         Ok(HookDecision::Continue)
     }
 
@@ -906,6 +896,7 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 }
             }
         }
+        let mut loop_stall_steps = 0usize;
         if let Some(ctrl) = &self.gear_controller {
             let obs = ToolStepObservation::from_call_and_output(
                 step_now,
@@ -917,7 +908,17 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 step_ledger_delta,
             );
             let _ = ctrl.record_tool_activity(obs);
+            loop_stall_steps = ctrl.activity_snapshot().loop_stall_steps;
         }
+        self.imprint_bridge.on_tool_completed(
+            &ctx.session_id,
+            call_id.as_str(),
+            &tool_name,
+            &args_for_activity,
+            &out,
+            step_ledger_delta,
+            loop_stall_steps,
+        );
         if let Some(parent) = &self.parent_session {
             let mut summary_out = out.clone();
             summary_out.content = clip_probe_output(&out.content, 2_048);

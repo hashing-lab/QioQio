@@ -31,6 +31,70 @@ iron_rules:
 prohibitions:
   on_reasoning_guard:
     - "PROHIBITED: Never hand-simulate multi-byte transforms, cipher/encoding math, checksums, disassembly traces, or candidate tables in thought text. Immediately offload all computation, sweeps, and verification to a short Python script via bash_pty."
+imprints:
+  - id: cyber_mux_on_contract_block
+    priority: critical
+    decay_turns: 2
+    cooldown_turns: 1
+    trigger:
+      kind: contract_rejected
+    cancel_on_tools: [mux_session]
+    cancel_on_args_regex: '(?i)\b(?:gdb(?:-multiarch)?\s+-batch|(?:rizin|r2|radare2)\s+-q\s+-c)\b'
+    body: |
+      Interactive debuggers and listeners are blocked in one-shot bash_pty. Switch immediately:
+      - Interactive session: `mux_session(action="new_session", id="dbg", command="gdb -q ./target")` -> `send_keys` / `wait_for` / `capture_pane`
+      - One-shot batch disassembly/trace: `gdb -batch -ex "b *<addr>" -ex "run" -ex "info reg" ./target` or `rizin -q -c "aaa; afl; s main; pdf" ./target`
+  - id: cyber_mux_on_timeout_or_detach
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    trigger:
+      kind: tool_timeout_or_detached
+      tool_names: [bash_pty, bash, shell]
+    cancel_on_tools: [mux_session]
+    cancel_on_args_regex: '(?i)(?:--max-time|-m\s+\d+|timeout\s+\d+)'
+    require_tools_unlocked: [mux_session]
+    body: |
+      A shell command timed out or auto-detached. Do NOT sleep/poll in bash_pty:
+      - Inspect/control detached job: `mux_session(action="capture_pane", session_id="bg_1")` or `mux_session(action="kill_session", session_id="bg_1")`
+      - Bound synchronous network/scan probes (`curl -m 10 ...`, `timeout 20 ...`) or pass `background: true` and pivot to orthogonal surfaces.
+  - id: cyber_spill_inspect
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    trigger:
+      kind: output_spill
+      spill_tags: [binary, minified, truncated]
+    cancel_on_tools: [read, audited_rg]
+    cancel_on_args_regex: '(?i)\b(?:rg|readelf|objdump|strings|jq|python3)\b'
+    body: |
+      Tool output spilled to disk (`.qioqio/spills/*.raw.log`). Do NOT re-dump blindly:
+      - Text/minified spill: `rg -n "<pattern>" .qioqio/spills/<file>.raw.log` or extract routes directly into `$QIOQIO_FRONTIER_SINK` via `python3 -c`.
+      - Binary spill: inspect via `file <bin> && readelf -S -l <bin> && objdump -d -M intel <bin> | rg -A 30 "<fn>"`.
+  - id: cyber_stall_pivot
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: stall_warning
+      min_stall_steps: 2
+    cancel_on_args_regex: '(?i)\b(?:python3|objdump|readelf|rizin|gdb(?:-multiarch)?\s+-batch|ffuf|curl|rg)\b'
+    body: |
+      Stall detected (repeated identical calls or errors). Stop retrying the same command:
+      - Inspect `prior_invocations` / `$QIOQIO_ARTIFACTS_DIR` to skip excluded branches.
+      - Offload sweeps/transforms to a concise `python3` batch script, or return `outcome="scoped_tried"` (`expandable=true`) with a concrete `scope` and pivot.
+  - id: cyber_focus_sink_discipline
+    priority: normal
+    decay_turns: 2
+    cooldown_turns: 6
+    trigger:
+      kind: gear_focus_enter
+    cancel_on_args_regex: 'QIOQIO_FRONTIER_SINK'
+    body: |
+      Focus gear active — stream discoveries in real time to `$QIOQIO_FRONTIER_SINK` so progress survives wrap-up:
+      - Evidence: `echo '{"record_kind":"evidence","key":"<k>","kind":"interesting_primitive","target":"<t>","value":{...},"reopen_scope":"cross_surface"}' >> "$QIOQIO_FRONTIER_SINK"`
+      - Reusable working script: `echo '{"record_kind":"artifact","artifact_kind":"verified_script","source_path":"solve.py"}' >> "$QIOQIO_FRONTIER_SINK"`
 ---
 
 # Cyber Operations & Deterministic Frontier Playbook

@@ -496,7 +496,6 @@ pub fn render_probe_slice_structured_bundled(
     let rule_lines: Vec<String> = input
         .iron_rules
         .iter()
-        .take(6)
         .map(|r| format!("  - {r}"))
         .collect();
     push_section_within_budget(

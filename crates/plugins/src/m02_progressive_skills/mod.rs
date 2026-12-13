@@ -1,4 +1,5 @@
 pub mod enforcer;
+pub mod imprints;
 pub mod rules;
 pub mod sha256;
 pub mod telemetry;
@@ -29,11 +30,19 @@ use tokio::sync::RwLock;
 use crate::error::PluginResult;
 
 pub use enforcer::{
-    ActiveSkillContract, SessionContractStore, check_forbidden_command,
-    extract_explicit_skill_mentions, extract_iron_rules, messages_contain_forced_skill_sha,
-    propagate_iron_rules_to_subagent, strip_untrusted_user_blocks,
+    ActiveSkillContract, SessionContractStore, StaticSkillCommandGuardPlugin,
+    check_forbidden_command, check_forbidden_command_with_skill, extract_explicit_skill_mentions,
+    extract_iron_rules, messages_contain_forced_skill_sha, propagate_iron_rules_to_subagent,
+    strip_untrusted_user_blocks,
 };
 use enforcer::compile_skill_contract;
+pub use imprints::{
+    CompactionObserver, CompiledImprintRule, DEFAULT_COOLDOWN_TURNS, DEFAULT_DECAY_TURNS,
+    DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, ImprintCoordinatorConfig,
+    ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome, ImprintTriggerSpec,
+    RecencyImprintCoordinator, SkillImprintSpec, append_ephemeral_tail, compile_skill_imprints,
+    effective_visible_tool_names,
+};
 
 pub use rules::{
     DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, discover_skills,
@@ -177,6 +186,9 @@ pub struct SkillFrontmatter {
     /// Optional structured runtime prohibitions reinforced on guard triggers.
     #[serde(default, skip_serializing_if = "SkillProhibitions::is_empty")]
     pub prohibitions: SkillProhibitions,
+    /// Optional structured recency imprint cards triggered dynamically by runtime signals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imprints: Vec<SkillImprintSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +211,12 @@ struct M02RuntimeState {
     dynamic_rules: Vec<RuleDoc>,
 }
 
+#[derive(Debug, Default)]
+struct SessionImprintState {
+    coordinator: RecencyImprintCoordinator,
+    compaction: CompactionObserver,
+}
+
 pub struct ProgressiveSkillsPlugin {
     meta: PluginMetadata,
     config: ProgressiveSkillsConfig,
@@ -212,6 +230,7 @@ pub struct ProgressiveSkillsPlugin {
     activations: Arc<SkillActivationLedger>,
     contracts: Arc<RwLock<SessionContractStore>>,
     unlocked_tools_cache: StdRwLock<BTreeMap<SessionId, BTreeSet<String>>>,
+    imprints: StdRwLock<BTreeMap<SessionId, SessionImprintState>>,
     /// When set, `before_agent` keeps this skills snapshot instead of re-scanning, so a
     /// skill written mid-session (e.g. `/distill`) only enters the index at the next
     /// session boundary and the KV-cache prefix stays byte-stable. Rule/trust evaluation
@@ -221,56 +240,16 @@ pub struct ProgressiveSkillsPlugin {
 
 /// Static epoch-0 bundle of profile-level `force_enable` skills baked once before launching
 /// stateless cold workers (e.g. `FrontierDriver` + `FrontierPump`) so workers inherit skill
-/// playbooks, pinned `iron_rules`, and `forbid_cmd_regex` guards with zero runtime prefix drift.
+/// playbooks, pinned `iron_rules`, `forbid_cmd_regex` guards, and recency imprints with zero
+/// runtime prefix drift.
 #[derive(Clone, Debug, Default)]
 pub struct ForcedSkillsStaticBundle {
     pub prefix_block: String,
     pub iron_rules: Vec<String>,
     pub reasoning_prohibitions: Vec<String>,
     pub contracts: Vec<ActiveSkillContract>,
+    pub imprints: Vec<CompiledImprintRule>,
     pub loaded_skills: Vec<String>,
-}
-
-/// Zero-prompt-mutation command guard enforcing compiled `forbid_cmd_regex` contracts from static
-/// `force_enable` skills inside stateless cold workers (never touches `before_model` or KV-cache).
-pub struct StaticSkillCommandGuardPlugin {
-    meta: PluginMetadata,
-    contracts: Vec<ActiveSkillContract>,
-}
-
-impl StaticSkillCommandGuardPlugin {
-    pub fn new(contracts: Vec<ActiveSkillContract>) -> Self {
-        Self {
-            meta: PluginMetadata {
-                id: "m02_static_skill_cmd_guard".to_owned(),
-                name: "static_skill_command_guard".to_owned(),
-                version: "0.1.0".to_owned(),
-                durability: Durability::Substrate,
-                description: "Enforces compiled forbid_cmd_regex contracts from baked force_enable skills in cold workers without mutating model messages or prefixes.".to_owned(),
-            },
-            contracts,
-        }
-    }
-}
-
-#[async_trait]
-impl HarnessPlugin for StaticSkillCommandGuardPlugin {
-    fn metadata(&self) -> &PluginMetadata {
-        &self.meta
-    }
-
-    async fn wrap_tool_call<'a>(
-        &self,
-        _ctx: &PluginContext,
-        _tool_ctx: &ToolContext,
-        call: ToolCallSpec,
-        next: ToolCallNext<'a>,
-    ) -> CoreResult<ToolOutput> {
-        if let Some(block_msg) = check_forbidden_command(&self.contracts, &call) {
-            return Ok(ToolOutput::err(block_msg));
-        }
-        next.call(call).await
-    }
 }
 
 impl ProgressiveSkillsPlugin {
@@ -298,6 +277,7 @@ impl ProgressiveSkillsPlugin {
             activations: Arc::new(SkillActivationLedger::default()),
             contracts: Arc::new(RwLock::new(SessionContractStore::default())),
             unlocked_tools_cache: StdRwLock::new(BTreeMap::new()),
+            imprints: StdRwLock::new(BTreeMap::new()),
             frozen_skills: Arc::new(RwLock::new(None)),
         }
     }
@@ -468,6 +448,8 @@ impl ProgressiveSkillsPlugin {
         let mut reasoning_prohibitions = Vec::new();
         let mut seen_prohibitions = BTreeSet::new();
         let mut contracts = Vec::new();
+        let mut imprints = Vec::new();
+        let mut seen_imprint_ids = BTreeSet::new();
         let mut loaded_skills = Vec::new();
         let mut seen_names = BTreeSet::new();
         for requested in &force_names {
@@ -510,6 +492,11 @@ impl ProgressiveSkillsPlugin {
                     reasoning_prohibitions.push(prohib.clone());
                 }
             }
+            for rule in &contract.imprints {
+                if seen_imprint_ids.insert(rule.spec.id.clone()) {
+                    imprints.push(rule.clone());
+                }
+            }
             loaded_skills.push(contract.name.clone());
             contracts.push(contract);
         }
@@ -518,6 +505,7 @@ impl ProgressiveSkillsPlugin {
             iron_rules,
             reasoning_prohibitions,
             contracts,
+            imprints,
             loaded_skills,
         }
     }
@@ -673,6 +661,18 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
+        // Detect compaction on raw incoming messages before M02 adds ephemeral sections.
+        let compaction_detected = self
+            .imprints
+            .write()
+            .map(|mut map| {
+                map.entry(ctx.session_id.clone())
+                    .or_default()
+                    .compaction
+                    .observe(model_ctx.messages)
+            })
+            .unwrap_or(false);
+
         if self.policy_dirty.swap(false, Ordering::AcqRel) {
             let untrusted = self.is_untrusted_repo();
             self.refresh_index_with_trust(&ctx.workspace_root, &ctx.work_dir, untrusted)
@@ -736,10 +736,10 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             model_ctx.visible_tool_mask,
         )
         .await?;
-        let unlocked_union: BTreeSet<String> = contracts_guard
-            .active_for_session(&ctx.session_id)
-            .into_iter()
-            .flat_map(|c| c.unlock_tools)
+        let active_session_contracts = contracts_guard.active_for_session(&ctx.session_id);
+        let unlocked_union: BTreeSet<String> = active_session_contracts
+            .iter()
+            .flat_map(|c| c.unlock_tools.iter().cloned())
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
             .collect();
@@ -749,6 +749,29 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             } else {
                 cache.insert(ctx.session_id.clone(), unlocked_union);
             }
+        }
+        let compiled_imprints: Vec<CompiledImprintRule> = active_session_contracts
+            .iter()
+            .flat_map(|c| c.imprints.iter().cloned())
+            .collect();
+        drop(contracts_guard);
+
+        let visible_tools =
+            effective_visible_tool_names(model_ctx.tools, model_ctx.visible_tool_mask.as_ref());
+        let is_wrapup = model_ctx
+            .messages
+            .last()
+            .is_some_and(|m| m.content.contains("[FINAL WRAP-UP STEP]"));
+        if let Ok(mut map) = self.imprints.write() {
+            let slot = map.entry(ctx.session_id.clone()).or_default();
+            slot.coordinator.sync_rules(compiled_imprints);
+            if compaction_detected {
+                slot.coordinator.on_post_compaction();
+            }
+            let rendered = slot
+                .coordinator
+                .render_for_turn(is_wrapup, visible_tools.as_ref());
+            append_ephemeral_tail(model_ctx.messages, &rendered);
         }
 
         Ok(HookDecision::Continue)
@@ -763,7 +786,15 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
     ) -> CoreResult<ToolOutput> {
         let active_contracts = self.contracts.read().await.active_for_session(&ctx.session_id);
         if !active_contracts.is_empty() {
-            if let Some(blocked_msg) = check_forbidden_command(&active_contracts, &call) {
+            if let Some((skill_name, blocked_msg)) =
+                check_forbidden_command_with_skill(&active_contracts, &call)
+            {
+                if let Ok(mut map) = self.imprints.write() {
+                    map.entry(ctx.session_id.clone())
+                        .or_default()
+                        .coordinator
+                        .on_contract_rejected(&skill_name, &call.name, &blocked_msg);
+                }
                 return Ok(ToolOutput::err(blocked_msg));
             }
             propagate_iron_rules_to_subagent(&active_contracts, &mut call);
@@ -772,6 +803,20 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         let tool_name = call.name.clone();
         let args = call.arguments.clone();
         let mut output = next.call(call).await?;
+        if let Ok(mut map) = self.imprints.write()
+            && let Some(slot) = map.get_mut(&ctx.session_id)
+            && !slot.coordinator.is_empty()
+        {
+            slot.coordinator.on_tool_executed(ImprintToolOutcome {
+                tool_name: &tool_name,
+                arguments: &args,
+                output_content: &output.content,
+                output_metadata: &output.metadata,
+                offloaded_path: output.offloaded_path.as_deref(),
+                is_error: output.is_error,
+                ledger_delta: false,
+            });
+        }
         if output.is_error || !rules::is_rule_target_tool(&tool_name) {
             return Ok(output);
         }
@@ -835,6 +880,9 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         self.contracts.write().await.clear_session(&ctx.session_id);
         if let Ok(mut cache) = self.unlocked_tools_cache.write() {
             cache.remove(&ctx.session_id);
+        }
+        if let Ok(mut map) = self.imprints.write() {
+            map.remove(&ctx.session_id);
         }
         Ok(())
     }

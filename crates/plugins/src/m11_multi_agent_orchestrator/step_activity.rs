@@ -11,7 +11,7 @@
 //!   window, protocol-level tool error (`is_error && exit_code.is_none()`), or consecutive
 //!   identical error output digest -> increments `loop_stall_steps`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use qioqio_core::{canonicalize_json_value, fnv1a_hex};
 use serde::{Deserialize, Serialize};
@@ -139,6 +139,8 @@ pub struct StepActivityMonitor {
     window_size: usize,
     recent_calls: VecDeque<(String, String)>,
     last_error_sig: Option<(String, String)>,
+    last_non_delta_tool_streak: Option<(String, usize)>,
+    tool_error_streaks: BTreeMap<String, usize>,
     last_step_recorded: Option<usize>,
     last_step_kind: StepActivityKind,
     distinct_since_delta: usize,
@@ -153,6 +155,8 @@ impl StepActivityMonitor {
             window_size: cap,
             recent_calls: VecDeque::with_capacity(cap),
             last_error_sig: None,
+            last_non_delta_tool_streak: None,
+            tool_error_streaks: BTreeMap::new(),
             last_step_recorded: None,
             last_step_kind: StepActivityKind::DistinctAction,
             distinct_since_delta: 0,
@@ -167,6 +171,22 @@ impl StepActivityMonitor {
         self.distinct_since_delta = 0;
         self.loop_stall_steps = 0;
         self.last_error_sig = None;
+        self.last_non_delta_tool_streak = None;
+    }
+
+    /// Consecutive calls to `tool_name` without an objective ledger delta (resets on tool
+    /// switch or ledger delta).
+    pub fn consecutive_non_delta_for_tool(&self, tool_name: &str) -> usize {
+        match &self.last_non_delta_tool_streak {
+            Some((name, count)) if name == tool_name => *count,
+            _ => 0,
+        }
+    }
+
+    /// Consecutive error outcomes recorded for `tool_name` (resets on any non-error outcome
+    /// for `tool_name`).
+    pub fn consecutive_errors_for_tool(&self, tool_name: &str) -> usize {
+        self.tool_error_streaks.get(tool_name).copied().unwrap_or(0)
     }
 
     /// Classifies a completed tool invocation and updates per-step diversity/loop counters.
@@ -195,6 +215,28 @@ impl StepActivityMonitor {
                 StepActivityKind::DistinctAction
             }
         };
+
+        if obs.ledger_delta {
+            self.last_non_delta_tool_streak = None;
+        } else {
+            match &mut self.last_non_delta_tool_streak {
+                Some((prev_tool, count)) if prev_tool == &obs.tool_name => {
+                    *count = count.saturating_add(1);
+                }
+                _ => {
+                    self.last_non_delta_tool_streak = Some((obs.tool_name.clone(), 1));
+                }
+            }
+        }
+        if obs.is_error {
+            let entry = self
+                .tool_error_streaks
+                .entry(obs.tool_name.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        } else {
+            self.tool_error_streaks.remove(&obs.tool_name);
+        }
 
         self.push_call(call_sig);
         self.last_error_sig = if call_kind == StepActivityKind::LedgerDelta {
@@ -350,5 +392,53 @@ mod tests {
         assert_eq!(kind, StepActivityKind::LedgerDelta);
         assert_eq!(mon.snapshot().loop_stall_steps, 0);
         assert_eq!(mon.snapshot().distinct_since_delta, 0);
+    }
+
+    #[test]
+    fn per_tool_non_delta_and_error_streaks_track_and_reset_cleanly() {
+        let mut mon = StepActivityMonitor::new(DEFAULT_ACTIVITY_WINDOW_SIZE);
+        for step in 0..3 {
+            mon.record_tool_observation(ToolStepObservation::from_call_and_output(
+                step,
+                "alpha_tool",
+                &json!({"n": step}),
+                Some(1),
+                true,
+                &format!("err-{step}"),
+                false,
+            ));
+        }
+        assert_eq!(mon.consecutive_non_delta_for_tool("alpha_tool"), 3);
+        assert_eq!(mon.consecutive_errors_for_tool("alpha_tool"), 3);
+        assert_eq!(mon.consecutive_non_delta_for_tool("beta_tool"), 0);
+
+        // Switching tools resets non-delta streak for alpha_tool while keeping its error streak
+        // until alpha_tool itself succeeds.
+        mon.record_tool_observation(ToolStepObservation::from_call_and_output(
+            3,
+            "beta_tool",
+            &json!({"n": 0}),
+            Some(0),
+            false,
+            "ok",
+            false,
+        ));
+        assert_eq!(mon.consecutive_non_delta_for_tool("alpha_tool"), 0);
+        assert_eq!(mon.consecutive_non_delta_for_tool("beta_tool"), 1);
+        assert_eq!(mon.consecutive_errors_for_tool("alpha_tool"), 3);
+
+        // Successful call on alpha_tool with ledger_delta resets both counters.
+        mon.record_tool_observation(ToolStepObservation::from_call_and_output(
+            4,
+            "alpha_tool",
+            &json!({"n": 99}),
+            Some(0),
+            false,
+            "ok",
+            true,
+        ));
+        assert_eq!(mon.consecutive_errors_for_tool("alpha_tool"), 0);
+        assert_eq!(mon.consecutive_non_delta_for_tool("alpha_tool"), 0);
+        assert_eq!(mon.consecutive_non_delta_for_tool("beta_tool"), 0);
     }
 }

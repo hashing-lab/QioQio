@@ -484,6 +484,20 @@ impl SlotGearController {
             .snapshot()
     }
 
+    pub fn consecutive_non_delta_for_tool(&self, tool_name: &str) -> usize {
+        self.activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consecutive_non_delta_for_tool(tool_name)
+    }
+
+    pub fn consecutive_errors_for_tool(&self, tool_name: &str) -> usize {
+        self.activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consecutive_errors_for_tool(tool_name)
+    }
+
     pub fn gear(&self) -> SlotGear {
         SlotGear::from_u8(self.gear.load(Ordering::SeqCst))
     }

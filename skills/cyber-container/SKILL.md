@@ -4,6 +4,58 @@ description: "Containerized Kali Linux authorized cybersecurity & CTF operating 
 tags: [cyber, container, kali, pentest, ctf, offline, exploit]
 triggers: [kali, /opt/INDEX.md, cyber-container, ctf, pentest, flag]
 pinned: true
+imprints:
+  - id: container_arsenal_rg_lookup
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 5
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: fallback_tool_streak
+      tool_names: [bash_pty, bash, shell]
+      min_streak: 4
+    cancel_on_tools: [audited_rg, mux_session]
+    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\brg\b|\bnuclei\b)'
+    body: |
+      Query the preinstalled offline Kali arsenal before ad-hoc shell trial-and-error:
+      - Local PoCs & templates: `rg -il "<product>" /opt/pocs /root/nuclei-templates` (run matched `nuclei -t <tpl> -u <target>`)
+      - Payloads & playbooks: `rg -i "<topic>" /opt/cheatsheet`
+      - Tool inventory (never `head`-truncate): `read` full `/opt/INDEX.md` (note `rizin`, `binwalk3`, `fdfind`).
+  - id: container_re_disasm_crosscheck
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      regex: '(?i)(?:while\s*\([^)]*\)\s*\{\s*\}|//\s*WARNING:.*(?:Removing unreachable|Could not recover|Bad instruction)|UNRECOVERED_JUMPTABLE|rz-ghidra.*(?:failed|empty))'
+    cancel_on_args_regex: '(?i)\b(?:objdump\s+-d|rizin\s+-q\s+-c\s+["''][^"'']*pdf|gdb(?:-multiarch)?\s+-batch|readelf\s+-S)\b'
+    body: |
+      Decompiler pseudo-C showed empty loops, dead-code elimination warnings, or unrecovered control flow. Cross-check raw disassembly & runtime state immediately:
+      - `objdump -d -M intel <bin> | rg -A 60 "<fn>:"`
+      - `rizin -q -c "aaa; s <fn>; pdf" <bin>`
+      - `gdb -batch -ex "b *<addr>" -ex "run" -ex "x/16gx $rsp" -ex "info reg" <bin>`
+  - id: container_binary_spill_layout
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    trigger:
+      kind: output_spill
+      spill_tags: [binary]
+    cancel_on_args_regex: '(?i)\b(?:readelf|objdump|strings|file|checksec|rizin|binwalk3)\b'
+    body: |
+      Binary output spilled — run a single structured layout audit instead of raw dumps:
+      `file <bin> && checksec --file=<bin> 2>&1; readelf -S -l <bin> && rizin -q -c "aaa; afl" <bin>`
+  - id: container_cold_start_hygiene
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    trigger:
+      kind: worker_cold_start
+    cancel_on_tools: [read]
+    cancel_on_args_regex: '(?i)(?:QIOQIO_ARTIFACTS_DIR|/opt/INDEX\.md)'
+    body: |
+      Container worker hygiene: write all scratch scripts/files strictly in `.` or `$TMPDIR` (NEVER shared `/tmp/`). Check `$QIOQIO_ARTIFACTS_DIR` and `prior_invocations` before re-downloading or re-probing.
 ---
 
 # Containerized Kali Cyber Operations Contract

@@ -20,6 +20,53 @@ iron_rules:
 prohibitions:
   on_reasoning_guard:
     - "PROHIBITED: Never trace deep multi-hop dataflow, state transitions, or byte/format math purely in thought text. Immediately verify via targeted code reads, search tools, or a minimal reproduction script."
+imprints:
+  - id: audit_structured_search_first
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: fallback_tool_streak
+      tool_names: [bash_pty, bash, shell]
+      min_streak: 3
+    cancel_on_tools: [audited_rg, ast_grep_wrapper, read]
+    require_tools_unlocked: [audited_rg]
+    body: |
+      Prefer structured code-search tools over repeated shell loops so findings bind cleanly to exact `path:line` citations:
+      - Exact symbol/callsite lookup: `audited_rg(pattern="<symbol>", path="<dir>")`
+      - Structural AST pattern match (if unlocked): `ast_grep_wrapper(pattern="<ast>", lang="<lang>")`
+      - Targeted verification: `read(path="<file>", offset=<line>, limit=120)`
+  - id: audit_spill_targeted_read
+    priority: normal
+    decay_turns: 2
+    cooldown_turns: 4
+    trigger:
+      kind: output_spill
+      spill_tags: [truncated, minified]
+    cancel_on_tools: [read, audited_rg]
+    body: |
+      Output spilled/truncated. Use `audited_rg` on the spill file or target path, then `read` exact line ranges around matched sinks instead of re-running wide dumps.
+  - id: audit_post_compaction_resync
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    trigger:
+      kind: post_compaction
+    cancel_on_tools: [read, audited_rg, frontier_record_evidence]
+    body: |
+      Context compacted — re-verify every reported `path:line` citation via `read`/`audited_rg` before emitting findings, keep unverified single-branch checks as `scoped_tried(expandable=true)`, and register verified build/middleware invariants via `frontier_register_invariant`.
+  - id: audit_stall_narrow_hypothesis
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 4
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: stall_warning
+      min_stall_steps: 2
+    cancel_on_tools: [audited_rg, ast_grep_wrapper, read]
+    body: |
+      Repeated identical check detected. Inspect `prior_invocations` or read the concrete callee definition, or record `outcome="scoped_tried"` (`expandable=true`) with the exact checked scope and advance to the next uncovered entry point.
 ---
 
 # White-Box Code Audit & M14 Frontier Playbook

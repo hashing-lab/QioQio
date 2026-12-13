@@ -13,14 +13,22 @@
 //!   `on_stop_check`, and propagates active iron rules into `spawn_subagent`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock as StdRwLock};
 
+use async_trait::async_trait;
 use qioqio_core::{
-    ChatMessage, CoreResult, PluginContext, Role, SessionId, ToolCallSpec,
+    AgentRunOutcome, ChatMessage, CoreResult, Durability, HarnessPlugin, HookDecision,
+    ModelHookContext, PluginContext, PluginMetadata, Role, SessionId, ToolCallNext, ToolCallSpec,
+    ToolContext, ToolOutput,
 };
 use regex::Regex;
 use serde_json::{Value, json};
 
+use super::imprints::{
+    CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
+    RecencyImprintCoordinator, append_ephemeral_tail, compile_skill_imprints,
+    effective_visible_tool_names,
+};
 use super::rules::parse_skill_md;
 use super::sha256::sha256_hex;
 use super::telemetry::{SkillActivation, SkillActivationLedger};
@@ -36,6 +44,7 @@ pub struct ActiveSkillContract {
     pub on_stop_check: Vec<String>,
     pub iron_rules: Vec<String>,
     pub reasoning_prohibitions: Vec<String>,
+    pub imprints: Vec<CompiledImprintRule>,
 }
 
 #[derive(Default, Debug)]
@@ -217,6 +226,7 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
+    let imprints = compile_skill_imprints(&entry.frontmatter.name, &entry.frontmatter.imprints);
     ActiveSkillContract {
         name: entry.frontmatter.name.clone(),
         sha256,
@@ -232,6 +242,7 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         on_stop_check: entry.frontmatter.on_stop_check.clone(),
         iron_rules,
         reasoning_prohibitions,
+        imprints,
     }
 }
 
@@ -367,11 +378,13 @@ pub async fn enforce_skills_before_model(
     Ok(())
 }
 
-/// Checks active forced-skill `forbid_cmd_regex` patterns against shell tool invocations.
-pub fn check_forbidden_command(
+/// Checks active forced-skill `forbid_cmd_regex` patterns against shell tool invocations,
+/// returning `(skill_name, block_message)` when a command is blocked.
+/// Strictly scoped to `bash_pty | bash | shell` (never blocks `mux_session`).
+pub fn check_forbidden_command_with_skill(
     contracts: &[ActiveSkillContract],
     call: &ToolCallSpec,
-) -> Option<String> {
+) -> Option<(String, String)> {
     if !matches!(call.name.as_str(), "bash_pty" | "bash" | "shell") {
         return None;
     }
@@ -382,14 +395,269 @@ pub fn check_forbidden_command(
                 let guidance = contract.forbid_cmd_hint.as_deref().unwrap_or(
                     "Interactive commands and listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST run this via `mux_session` (`action=\"new_session\"`, `id=\"...\"`, `command=\"...\"`, then `send_keys`/`capture_pane`/`wait_for`), OR pass explicit non-interactive batch flags (`-batch`, `-q -c`). Do NOT retry this interactive command in `bash_pty`.",
                 );
-                return Some(format!(
-                    "[M02 Skill Contract Block: skill='{}'] Command blocked by forbid_cmd_regex `{pat_str}`. {guidance}",
-                    contract.name
+                return Some((
+                    contract.name.clone(),
+                    format!(
+                        "[M02 Skill Contract Block: skill='{}'] Command blocked by forbid_cmd_regex `{pat_str}`. {guidance}",
+                        contract.name
+                    ),
                 ));
             }
         }
     }
     None
+}
+
+/// Checks active forced-skill `forbid_cmd_regex` patterns against shell tool invocations.
+pub fn check_forbidden_command(
+    contracts: &[ActiveSkillContract],
+    call: &ToolCallSpec,
+) -> Option<String> {
+    check_forbidden_command_with_skill(contracts, call).map(|(_, msg)| msg)
+}
+
+#[derive(Debug)]
+struct StaticGuardSession {
+    coordinator: RecencyImprintCoordinator,
+    compaction: CompactionObserver,
+    cold_start_fired: bool,
+    delegated_render: bool,
+    last_observed_step: Option<usize>,
+    ledger_delta_calls: BTreeSet<String>,
+}
+
+/// Static command guard & per-worker recency imprint coordinator for cold Frontier workers
+/// (`force_enable` skills baked at epoch 0). Enforces `forbid_cmd_regex` without mutating
+/// `static_system_prefix` or `tools`, and renders active skill imprints either directly
+/// (standalone mode) or delegated through `ProbeRuntimeGuardPlugin` into ONE coalesced tail.
+pub struct StaticSkillCommandGuardPlugin {
+    meta: PluginMetadata,
+    contracts: Vec<ActiveSkillContract>,
+    compiled_imprints: Vec<CompiledImprintRule>,
+    sessions: StdRwLock<BTreeMap<SessionId, StaticGuardSession>>,
+}
+
+impl StaticSkillCommandGuardPlugin {
+    pub fn new(contracts: Vec<ActiveSkillContract>) -> Self {
+        let mut compiled_imprints = Vec::new();
+        let mut seen = BTreeSet::new();
+        for c in &contracts {
+            for rule in &c.imprints {
+                if seen.insert(rule.spec.id.clone()) {
+                    compiled_imprints.push(rule.clone());
+                }
+            }
+        }
+        Self {
+            meta: PluginMetadata {
+                id: "m02_static_skill_cmd_guard".to_owned(),
+                name: "static_skill_command_guard".to_owned(),
+                version: "0.2.0".to_owned(),
+                durability: Durability::Substrate,
+                description: "Enforces compiled forbid_cmd_regex contracts and per-worker recency imprints from baked force_enable skills without prefix drift.".to_owned(),
+            },
+            contracts,
+            compiled_imprints,
+            sessions: StdRwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn compiled_imprints(&self) -> &[CompiledImprintRule] {
+        &self.compiled_imprints
+    }
+
+    fn with_session_mut<R>(
+        &self,
+        session_id: &SessionId,
+        f: impl FnOnce(&mut StaticGuardSession) -> R,
+    ) -> R {
+        let mut guard = self
+            .sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = guard
+            .entry(session_id.clone())
+            .or_insert_with(|| StaticGuardSession {
+                coordinator: RecencyImprintCoordinator::new(
+                    self.compiled_imprints.clone(),
+                    ImprintCoordinatorConfig::default(),
+                ),
+                compaction: CompactionObserver::default(),
+                cold_start_fired: false,
+                delegated_render: false,
+                last_observed_step: None,
+                ledger_delta_calls: BTreeSet::new(),
+            });
+        f(slot)
+    }
+
+    /// Marks `session_id` as delegated so an inner runtime guard renders all imprints in ONE
+    /// coalesced ephemeral tail alongside slice clock and reasoning discipline directives.
+    pub fn register_delegated_session(&self, session_id: &SessionId) {
+        self.with_session_mut(session_id, |slot| {
+            slot.delegated_render = true;
+        });
+    }
+
+    /// Marks a tool `call_id` as having produced an objective ledger delta so post-M13 tool
+    /// observation receives accurate `ledger_delta` attribution.
+    pub fn mark_ledger_delta(&self, session_id: &SessionId, call_id: &str) {
+        if self.compiled_imprints.is_empty() {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            slot.ledger_delta_calls.insert(call_id.to_owned());
+        });
+    }
+
+    pub fn on_worker_cold_start(&self, session_id: &SessionId) {
+        if self.compiled_imprints.is_empty() {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            if !slot.cold_start_fired {
+                slot.cold_start_fired = true;
+                slot.coordinator.on_worker_cold_start();
+            }
+        });
+    }
+
+    pub fn on_gear_focus_enter(&self, session_id: &SessionId) {
+        if self.compiled_imprints.is_empty() {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            slot.coordinator.on_gear_focus_enter();
+        });
+    }
+
+    pub fn on_stall_warning(&self, session_id: &SessionId, loop_stall_steps: usize) {
+        if self.compiled_imprints.is_empty() || loop_stall_steps == 0 {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            slot.coordinator.on_stall_warning(loop_stall_steps);
+        });
+    }
+
+    /// Renders active skill imprints for a delegated worker turn after ensuring compaction
+    /// and cold-start signals have been evaluated for `step`.
+    pub fn render_delegated_turn(
+        &self,
+        session_id: &SessionId,
+        step: usize,
+        messages: &[ChatMessage],
+        is_wrapup: bool,
+        visible_tools: Option<&BTreeSet<String>>,
+    ) -> Vec<String> {
+        if self.compiled_imprints.is_empty() {
+            return Vec::new();
+        }
+        self.with_session_mut(session_id, |slot| {
+            if slot.last_observed_step != Some(step) {
+                slot.last_observed_step = Some(step);
+                if slot.compaction.observe(messages) {
+                    slot.coordinator.on_post_compaction();
+                }
+            }
+            if !slot.cold_start_fired {
+                slot.cold_start_fired = true;
+                slot.coordinator.on_worker_cold_start();
+            }
+            slot.coordinator.render_for_turn(is_wrapup, visible_tools)
+        })
+    }
+}
+
+#[async_trait]
+impl HarnessPlugin for StaticSkillCommandGuardPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.meta
+    }
+
+    async fn before_model(
+        &self,
+        ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        if self.compiled_imprints.is_empty() {
+            return Ok(HookDecision::Continue);
+        }
+        let visible_tools =
+            effective_visible_tool_names(model_ctx.tools, model_ctx.visible_tool_mask.as_ref());
+        let is_wrapup = model_ctx
+            .messages
+            .last()
+            .is_some_and(|m| m.content.contains("[FINAL WRAP-UP STEP]"));
+        let blocks = self.with_session_mut(&ctx.session_id, |slot| {
+            if slot.last_observed_step != Some(model_ctx.step) {
+                slot.last_observed_step = Some(model_ctx.step);
+                if slot.compaction.observe(model_ctx.messages) {
+                    slot.coordinator.on_post_compaction();
+                }
+            }
+            if slot.delegated_render {
+                return Vec::new();
+            }
+            if !slot.cold_start_fired {
+                slot.cold_start_fired = true;
+                slot.coordinator.on_worker_cold_start();
+            }
+            slot.coordinator
+                .render_for_turn(is_wrapup, visible_tools.as_ref())
+        });
+        append_ephemeral_tail(model_ctx.messages, &blocks);
+        Ok(HookDecision::Continue)
+    }
+
+    async fn wrap_tool_call<'a>(
+        &self,
+        ctx: &PluginContext,
+        _tool_ctx: &ToolContext,
+        call: ToolCallSpec,
+        next: ToolCallNext<'a>,
+    ) -> CoreResult<ToolOutput> {
+        if let Some((skill_name, block_msg)) = check_forbidden_command_with_skill(&self.contracts, &call)
+        {
+            if !self.compiled_imprints.is_empty() {
+                self.with_session_mut(&ctx.session_id, |slot| {
+                    slot.coordinator
+                        .on_contract_rejected(&skill_name, &call.name, &block_msg);
+                });
+            }
+            return Ok(ToolOutput::err(block_msg));
+        }
+        let call_id = call.call_id.as_str().to_owned();
+        let tool_name = call.name.clone();
+        let args = call.arguments.clone();
+        let out = next.call(call).await?;
+        if !self.compiled_imprints.is_empty() {
+            self.with_session_mut(&ctx.session_id, |slot| {
+                let ledger_delta = slot.ledger_delta_calls.remove(&call_id);
+                slot.coordinator.on_tool_executed(ImprintToolOutcome {
+                    tool_name: &tool_name,
+                    arguments: &args,
+                    output_content: &out.content,
+                    output_metadata: &out.metadata,
+                    offloaded_path: out.offloaded_path.as_deref(),
+                    is_error: out.is_error,
+                    ledger_delta,
+                });
+            });
+        }
+        Ok(out)
+    }
+
+    async fn after_agent(
+        &self,
+        ctx: &PluginContext,
+        _outcome: &mut AgentRunOutcome,
+    ) -> CoreResult<()> {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.remove(&ctx.session_id);
+        }
+        Ok(())
+    }
 }
 
 /// Propagates active forced-skill core iron rules into `spawn_subagent` `context_notes`.

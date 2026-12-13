@@ -227,3 +227,79 @@ async fn rate_limit_tracker_concurrent_updates_thread_safe() {
     assert_eq!(tracker.total_429(), 200);
     assert_eq!(tracker.consecutive_429(), 200);
 }
+
+#[tokio::test]
+async fn failover_pool_rate_limit_backoff_recovers_single_tier_without_tripping_breaker() {
+    let primary = Arc::new(MockLlmProvider::new("single-tier"));
+    let tracker = Arc::new(RateLimitTracker::new());
+    let pool = FailoverProviderPool::from_providers(
+        "pool-rl-backoff",
+        vec![primary.clone()],
+        FailoverConfig {
+            cooldown: Duration::from_secs(30),
+            fail_over_on_all_model_errors: false,
+        },
+    )
+    .unwrap()
+    .with_rate_limit_tracker(Arc::clone(&tracker))
+    .with_rate_limit_backoff(3, Duration::from_millis(5), Duration::from_millis(20));
+
+    // complete(): two transient 429s followed by success recover seamlessly.
+    primary.push_rate_limit("burst-1");
+    primary.push_rate_limit("burst-2");
+    primary.push_text("ok-after-backoff");
+    let resp = pool.complete(base_request("m")).await.unwrap();
+    assert_eq!(resp.content, "ok-after-backoff");
+    assert!(!pool.is_in_cooldown(0));
+    assert_eq!(tracker.consecutive_429(), 0);
+    assert_eq!(tracker.total_429(), 2);
+
+    // stream(): two transient 429s followed by stream chunk recover seamlessly.
+    primary.push_stream_chunks(vec![Err(CoreError::Model(
+        "[transient:429] stream burst 1".to_owned(),
+    ))]);
+    primary.push_stream_chunks(vec![Err(CoreError::Model(
+        "[transient:429] stream burst 2".to_owned(),
+    ))]);
+    primary.push_stream_chunks(vec![Ok(LlmStreamChunk::TextDelta(
+        "stream-ok".to_owned(),
+    ))]);
+    let mut s = pool.stream(base_request("m")).await.unwrap();
+    assert_eq!(
+        s.recv().await.unwrap().unwrap(),
+        LlmStreamChunk::TextDelta("stream-ok".to_owned())
+    );
+    assert!(!pool.is_in_cooldown(0));
+    assert_eq!(tracker.consecutive_429(), 0);
+    assert_eq!(tracker.total_429(), 4);
+}
+
+#[tokio::test]
+async fn rate_limit_tracker_aimd_steps_down_and_recovers_after_clean_window() {
+    let tracker = RateLimitTracker::new();
+    assert_eq!(tracker.adaptive_concurrency(3), 3);
+
+    // First 429 steps down concurrency from 3 -> 2 (subsequent instant 429s within debounce stay at 2).
+    tracker.observe_429();
+    tracker.observe_429();
+    assert_eq!(
+        tracker.adaptive_concurrency_with_policy(3, Duration::from_millis(25), 2),
+        2
+    );
+
+    // Clean successes before recovery window expires do NOT recover early.
+    tracker.observe_success();
+    tracker.observe_success();
+    assert_eq!(
+        tracker.adaptive_concurrency_with_policy(3, Duration::from_millis(25), 2),
+        2
+    );
+
+    // Once clean window elapses with >= 2 clean successes, AIMD steps back up +1 (2 -> 3).
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert_eq!(
+        tracker.adaptive_concurrency_with_policy(3, Duration::from_millis(25), 2),
+        3
+    );
+    assert_eq!(tracker.throttle_steps(), 0);
+}

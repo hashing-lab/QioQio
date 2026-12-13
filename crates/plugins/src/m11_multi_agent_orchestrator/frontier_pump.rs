@@ -26,7 +26,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::m02_progressive_skills::PLUGIN_ID as M02_PLUGIN_ID;
+use crate::m02_progressive_skills::{PLUGIN_ID as M02_PLUGIN_ID, StaticSkillCommandGuardPlugin};
 use crate::m04_state_blackboard::PLUGIN_ID as M04_PLUGIN_ID;
 use crate::m14_frontier_ledger::artifacts::{
     ARTIFACTS_DIR_ENV_VAR, ensure_artifacts_dir, load_artifacts_for_host,
@@ -77,33 +77,13 @@ pub const DEFAULT_FRONTIER_PUMP_CONCURRENCY: usize = 3;
 pub const DEFAULT_FRONTIER_PROBE_MAX_STEPS: usize = 6;
 pub const DEFAULT_FRONTIER_PROBE_TIMEOUT_SECS: u64 = 60;
 
-fn default_max_probe_slice_chars() -> usize {
-    DEFAULT_MAX_PROBE_SLICE_BYTES
-}
-
-fn default_extension_steps() -> usize {
-    DEFAULT_PROBE_EXTENSION_STEPS
-}
-
-fn default_extension_timeout_secs() -> u64 {
-    DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS
-}
-
-fn default_max_extensions() -> u8 {
-    DEFAULT_PROBE_MAX_EXTENSIONS
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_evidence_clip_chars() -> usize {
-    DEFAULT_EVIDENCE_CLIP_CHARS
-}
-
-fn default_lease_health_timeout_ms() -> u64 {
-    DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS
-}
+fn default_max_probe_slice_chars() -> usize { DEFAULT_MAX_PROBE_SLICE_BYTES }
+fn default_extension_steps() -> usize { DEFAULT_PROBE_EXTENSION_STEPS }
+fn default_extension_timeout_secs() -> u64 { DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS }
+fn default_max_extensions() -> u8 { DEFAULT_PROBE_MAX_EXTENSIONS }
+fn default_true() -> bool { true }
+fn default_evidence_clip_chars() -> usize { DEFAULT_EVIDENCE_CLIP_CHARS }
+fn default_lease_health_timeout_ms() -> u64 { DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrontierPumpConfig {
@@ -284,6 +264,14 @@ impl FrontierPump {
 
     pub fn pump_config(&self) -> &FrontierPumpConfig {
         &self.pump_config
+    }
+
+    pub fn reasoning_prohibitions(&self) -> &[String] {
+        &self.options.reasoning_prohibitions
+    }
+
+    pub fn static_skill_guard(&self) -> Option<Arc<StaticSkillCommandGuardPlugin>> {
+        self.options.static_skill_guard.clone()
     }
 
     /// Returns the dedicated cold-probe LLM provider (sharing its `PrefixStabilityGuard` across
@@ -801,6 +789,9 @@ impl FrontierPump {
                     .with_gear_controller(Arc::clone(&gear_controller))
                     .with_inference_profiles(profiles, wave_opts.reasoning_effort_override)
                     .with_reasoning_prohibitions(self.options.reasoning_prohibitions.clone());
+                    if let Some(sg) = &self.options.static_skill_guard {
+                        guard = guard.with_static_skill_guard(Arc::clone(sg));
+                    }
                     if let Some(tracker) = &self.options.liveness_tracker {
                         guard = guard.with_liveness_tracker(Arc::clone(tracker));
                     }

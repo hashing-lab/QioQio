@@ -1,0 +1,715 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use qioqio_core::{ChatMessage, Role, ToolSpec};
+use serde_json::json;
+
+use super::*;
+
+fn make_rule(id: &str, priority: ImprintPriority, trigger: ImprintTriggerSpec, body: &str) -> SkillImprintSpec {
+    SkillImprintSpec {
+        id: id.to_owned(),
+        priority,
+        trigger,
+        body: body.to_owned(),
+        decay_turns: DEFAULT_DECAY_TURNS,
+        cooldown_turns: DEFAULT_COOLDOWN_TURNS,
+        max_fires_per_session: None,
+        suppress_during_wrapup: None,
+        suppress_on_ledger_delta: false,
+        cancel_on_tools: Vec::new(),
+        cancel_on_args_regex: None,
+        require_tools_unlocked: Vec::new(),
+    }
+}
+
+#[test]
+fn yaml_round_trip_all_triggers_and_relaxed_defaults() {
+    let yaml = r#"
+- id: r_contract
+  priority: critical
+  trigger:
+    kind: contract_rejected
+  body: "Switch to interactive tool."
+- id: r_err
+  trigger:
+    kind: tool_error
+    tool_names: [exec_tool]
+    min_consecutive: 2
+  body: "Check arguments after errors."
+- id: r_timeout
+  priority: high
+  trigger:
+    kind: tool_timeout_or_detached
+    tool_names: [exec_tool]
+  cancel_on_tools: [session_mux]
+  require_tools_unlocked: [session_mux]
+  body: "Inspect background session."
+- id: r_spill
+  trigger:
+    kind: output_spill
+    spill_tags: [binary, minified, truncated]
+  body: "Inspect spill path directly."
+- id: r_regex
+  trigger:
+    kind: tool_output_regex
+    tool_names: [exec_tool]
+    regex: "SIGNAL_[0-9]+"
+  cancel_on_args_regex: "mode=structured"
+  body: "Run structured mode."
+- id: r_streak
+  trigger:
+    kind: fallback_tool_streak
+    tool_names: [exec_tool]
+    min_streak: 4
+  suppress_on_ledger_delta: true
+  body: "Pivot away from fallback tool."
+- id: r_stall
+  trigger:
+    kind: stall_warning
+    min_stall_steps: 2
+  body: "Break stall loop."
+- id: r_focus
+  trigger:
+    kind: gear_focus_enter
+  body: "Focus mode guidance."
+- id: r_compact
+  trigger:
+    kind: post_compaction
+  body: "Post-compaction recovery."
+- id: r_cold
+  trigger:
+    kind: worker_cold_start
+  decay_turns: 10
+  body: "Cold start checklist."
+"#;
+    let specs: Vec<SkillImprintSpec> = yaml_serde::from_str(yaml).expect("valid yaml");
+    assert_eq!(specs.len(), 10);
+    assert_eq!(specs[0].priority, ImprintPriority::Critical);
+    assert_eq!(specs[0].decay_turns, 2);
+    assert_eq!(specs[0].cooldown_turns, 4);
+    assert_eq!(specs[0].max_fires_per_session, None);
+    assert!(!specs[0].effective_suppress_during_wrapup());
+    assert!(specs[1].effective_suppress_during_wrapup());
+    assert!(specs[2].effective_suppress_during_wrapup());
+    assert!(!specs[1].suppress_on_ledger_delta);
+    assert!(specs[5].suppress_on_ledger_delta);
+    // No arbitrary upper clamp on decay_turns.
+    assert_eq!(specs[9].effective_decay_turns(), 10);
+
+    let serialized = yaml_serde::to_string(&specs).expect("serialize");
+    let reparsed: Vec<SkillImprintSpec> = yaml_serde::from_str(&serialized).expect("reparse");
+    assert_eq!(specs, reparsed);
+}
+
+#[test]
+fn verbatim_long_body_is_never_truncated() {
+    let long_body = format!(
+        "step 1: run command\n{}\nstep 99: verify final output",
+        "arg=value ".repeat(300)
+    );
+    assert!(long_body.len() > 2_500);
+    let compiled = compile_skill_imprints(
+        "demo_skill",
+        &[make_rule("long_card", ImprintPriority::Normal, ImprintTriggerSpec::WorkerColdStart, &long_body)],
+    );
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+    coord.on_worker_cold_start();
+    let rendered = coord.render_for_turn(false, None);
+    assert_eq!(rendered.len(), 1);
+    assert!(rendered[0].contains(&long_body));
+}
+
+#[test]
+fn decay_cooldown_and_unlimited_session_refires_work_across_long_sessions() {
+    let mut spec = make_rule("refire_rule", ImprintPriority::High, ImprintTriggerSpec::ContractRejected, "Use alternate tool");
+    spec.decay_turns = 2;
+    spec.cooldown_turns = 3;
+    spec.max_fires_per_session = None;
+    let compiled = compile_skill_imprints("skill_a", &[spec]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+
+    for cycle in 1..=5u32 {
+        coord.on_contract_rejected("skill_a", "exec_tool", "blocked");
+        let t1 = coord.render_for_turn(false, None);
+        assert_eq!(t1.len(), 1, "cycle {cycle} turn 1");
+        assert!(t1[0].contains("turns_left=\"2\""));
+        let t2 = coord.render_for_turn(false, None);
+        assert_eq!(t2.len(), 1, "cycle {cycle} turn 2");
+        assert!(t2[0].contains("turns_left=\"1\""));
+
+        // During cooldown (3 turns), re-triggers are ignored.
+        for _ in 0..3 {
+            coord.on_contract_rejected("skill_a", "exec_tool", "blocked during cooldown");
+            assert!(coord.render_for_turn(false, None).is_empty());
+        }
+        assert_eq!(coord.rule_states()[0].fire_count, cycle);
+    }
+}
+
+#[test]
+fn explicit_max_fires_per_session_and_max_active_per_turn_are_respected() {
+    let mut r1 = make_rule("r_high", ImprintPriority::High, ImprintTriggerSpec::GearFocusEnter, "High body");
+    r1.decay_turns = 1;
+    r1.cooldown_turns = 0;
+    r1.max_fires_per_session = Some(1);
+    let mut r2 = make_rule("r_crit", ImprintPriority::Critical, ImprintTriggerSpec::GearFocusEnter, "Crit body");
+    r2.decay_turns = 1;
+    r2.cooldown_turns = 0;
+
+    // Unlimited default renders both ordered Critical -> High.
+    let compiled = compile_skill_imprints("s", &[r1.clone(), r2.clone()]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+    coord.on_gear_focus_enter();
+    let out = coord.render_for_turn(false, None);
+    assert_eq!(out.len(), 2);
+    assert!(out[0].contains("id=\"r_crit\""));
+    assert!(out[1].contains("id=\"r_high\""));
+
+    // Second trigger: r_high is capped at 1 fire; r_crit fires again.
+    coord.on_gear_focus_enter();
+    let out2 = coord.render_for_turn(false, None);
+    assert_eq!(out2.len(), 1);
+    assert!(out2[0].contains("id=\"r_crit\""));
+
+    // Explicit max_active_per_turn = Some(1) keeps highest priority.
+    let compiled_cap = compile_skill_imprints("s", &[r1, r2]);
+    let mut coord_cap = RecencyImprintCoordinator::new(
+        compiled_cap,
+        ImprintCoordinatorConfig {
+            max_active_per_turn: Some(1),
+            ..ImprintCoordinatorConfig::default()
+        },
+    );
+    coord_cap.on_gear_focus_enter();
+    let capped = coord_cap.render_for_turn(false, None);
+    assert_eq!(capped.len(), 1);
+    assert!(capped[0].contains("id=\"r_crit\""));
+}
+
+#[test]
+fn critical_fires_during_wrapup_while_high_and_normal_defer() {
+    let r_crit = make_rule("crit_card", ImprintPriority::Critical, ImprintTriggerSpec::ContractRejected, "Critical fix");
+    let r_high = make_rule("high_card", ImprintPriority::High, ImprintTriggerSpec::ContractRejected, "High hint");
+    let compiled = compile_skill_imprints("s", &[r_high, r_crit]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+
+    coord.on_contract_rejected("s", "exec_tool", "blocked");
+    let during_wrapup = coord.render_for_turn(true, None);
+    assert_eq!(during_wrapup.len(), 1);
+    assert!(during_wrapup[0].contains("id=\"crit_card\""));
+
+    // High card did not lose its decay turns during wrapup.
+    let after = coord.render_for_turn(false, None);
+    assert_eq!(after.len(), 2);
+}
+
+#[test]
+fn early_cancellation_supports_native_tool_and_args_regex_and_ledger_delta() {
+    let mut r_tool = make_rule(
+        "cancel_tool",
+        ImprintPriority::High,
+        ImprintTriggerSpec::ToolTimeoutOrDetached {
+            tool_names: vec!["exec_tool".to_owned()],
+        },
+        "Use session_mux",
+    );
+    r_tool.cancel_on_tools = vec!["session_mux".to_owned()];
+
+    let mut r_args = make_rule(
+        "cancel_args",
+        ImprintPriority::High,
+        ImprintTriggerSpec::ToolOutputRegex {
+            tool_names: vec!["exec_tool".to_owned()],
+            regex: "NEED_ALT_FLAG".to_owned(),
+        },
+        "Pass --structured",
+    );
+    r_args.cancel_on_args_regex = Some(r"--structured\b".to_owned());
+
+    let mut r_delta = make_rule(
+        "cancel_delta",
+        ImprintPriority::Normal,
+        ImprintTriggerSpec::StallWarning { min_stall_steps: 2 },
+        "Break stall",
+    );
+    r_delta.suppress_on_ledger_delta = true;
+
+    let compiled = compile_skill_imprints("s", &[r_tool, r_args, r_delta]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+
+    let mut timeout_meta = BTreeMap::new();
+    timeout_meta.insert("timed_out".to_owned(), json!(true));
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "slow_job"}),
+        output_content: "NEED_ALT_FLAG observed",
+        output_metadata: &timeout_meta,
+        offloaded_path: None,
+        is_error: true,
+        ledger_delta: false,
+    });
+    coord.on_stall_warning(2);
+    assert_eq!(coord.render_for_turn(false, None).len(), 3);
+
+    // 1) Native tool cancel clears r_tool only.
+    let empty_meta = BTreeMap::new();
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "session_mux",
+        arguments: &json!({"action": "new_session"}),
+        output_content: "started",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    // 2) Args regex cancel clears r_args only.
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "runner --structured input"}),
+        output_content: "ok",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    // 3) Ledger delta cancels opt-in r_delta.
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "save_result"}),
+        output_content: "ok",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: true,
+    });
+
+    assert!(coord.render_for_turn(false, None).is_empty());
+}
+
+#[test]
+fn output_regex_scans_8kb_head_and_8kb_tail_safely_with_multibyte_utf8() {
+    let r_head = make_rule(
+        "head_hit",
+        ImprintPriority::Normal,
+        ImprintTriggerSpec::ToolOutputRegex {
+            tool_names: vec![],
+            regex: "HEAD_MARKER_7000".to_owned(),
+        },
+        "Found near 7KB",
+    );
+    let r_tail = make_rule(
+        "tail_hit",
+        ImprintPriority::Normal,
+        ImprintTriggerSpec::ToolOutputRegex {
+            tool_names: vec![],
+            regex: "TAIL_MARKER_END".to_owned(),
+        },
+        "Found near tail",
+    );
+    let compiled = compile_skill_imprints("s", &[r_head, r_tail]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+
+    let mut blob = "x".repeat(7_000);
+    blob.push_str("HEAD_MARKER_7000");
+    blob.push_str(&"中".repeat(6_000)); // 18KB of multi-byte UTF-8 in the middle
+    blob.push_str("TAIL_MARKER_END");
+    blob.push_str(&"y".repeat(2_000));
+
+    let empty_meta = BTreeMap::new();
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({}),
+        output_content: &blob,
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    let out = coord.render_for_turn(false, None);
+    assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn output_spill_and_explicit_background_vs_auto_detach() {
+    let r_bin = make_rule(
+        "spill_bin",
+        ImprintPriority::High,
+        ImprintTriggerSpec::OutputSpill {
+            spill_tags: vec!["binary".to_owned()],
+        },
+        "Handle binary spill",
+    );
+    let r_det = make_rule(
+        "det_rule",
+        ImprintPriority::High,
+        ImprintTriggerSpec::ToolTimeoutOrDetached {
+            tool_names: vec!["exec_tool".to_owned()],
+        },
+        "Handle unexpected detach",
+    );
+    let compiled = compile_skill_imprints("s", &[r_bin, r_det]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+
+    // Intentional background=true must NOT fire ToolTimeoutOrDetached.
+    let mut bg_meta = BTreeMap::new();
+    bg_meta.insert("auto_detached".to_owned(), json!(true));
+    bg_meta.insert("explicit_background".to_owned(), json!(true));
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "long_task", "background": true}),
+        output_content: "[BACKGROUNDED -> mux_session=\"bg_1\"]",
+        output_metadata: &bg_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert!(coord.render_for_turn(false, None).is_empty());
+
+    // Unexpected auto-detach + binary spill tag both trigger cleanly.
+    let mut meta = BTreeMap::new();
+    meta.insert("auto_detached".to_owned(), json!(true));
+    meta.insert("explicit_background".to_owned(), json!(false));
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "dump_blob"}),
+        output_content: "preview\n[Spill: .qioqio/spills/c1.raw.log | 90000B | 400L | binary]",
+        output_metadata: &meta,
+        offloaded_path: Some(Path::new(".qioqio/spills/c1.raw.log")),
+        is_error: false,
+        ledger_delta: false,
+    });
+    let out = coord.render_for_turn(false, None);
+    assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn require_tools_unlocked_and_fallback_streak_and_tool_error() {
+    let mut r_req = make_rule(
+        "needs_special",
+        ImprintPriority::High,
+        ImprintTriggerSpec::FallbackToolStreak {
+            tool_names: vec!["basic_tool".to_owned()],
+            min_streak: 3,
+        },
+        "Use special_tool",
+    );
+    r_req.require_tools_unlocked = vec!["special_tool".to_owned()];
+
+    let r_err = make_rule(
+        "err_twice",
+        ImprintPriority::Normal,
+        ImprintTriggerSpec::ToolError {
+            tool_names: vec!["basic_tool".to_owned()],
+            min_consecutive: 2,
+        },
+        "Fix consecutive errors",
+    );
+
+    let compiled = compile_skill_imprints("s", &[r_req, r_err]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+    let empty_meta = BTreeMap::new();
+
+    for i in 0..3 {
+        coord.on_tool_executed(ImprintToolOutcome {
+            tool_name: "basic_tool",
+            arguments: &json!({"n": i}),
+            output_content: "err",
+            output_metadata: &empty_meta,
+            offloaded_path: None,
+            is_error: i >= 1,
+            ledger_delta: false,
+        });
+    }
+
+    // Without special_tool unlocked, only err_twice renders.
+    let masked: BTreeSet<String> = ["basic_tool".to_owned()].into_iter().collect();
+    let out1 = coord.render_for_turn(false, Some(&masked));
+    assert_eq!(out1.len(), 1);
+    assert!(out1[0].contains("id=\"err_twice\""));
+
+    // Once special_tool is visible, needs_special renders immediately.
+    let unlocked: BTreeSet<String> = ["basic_tool".to_owned(), "special_tool".to_owned()]
+        .into_iter()
+        .collect();
+    let out2 = coord.render_for_turn(false, Some(&unlocked));
+    assert_eq!(out2.len(), 2);
+    assert!(out2[0].contains("id=\"needs_special\""));
+}
+
+#[test]
+fn compaction_observer_and_ephemeral_tail_preserve_prefix_stability() {
+    let mut obs = CompactionObserver::default();
+    let msgs_turn1 = vec![
+        ChatMessage::user("m1"),
+        ChatMessage::assistant("a1"),
+        ChatMessage::user("m2"),
+        ChatMessage::assistant("a2"),
+        ChatMessage::user("m3"),
+    ];
+    assert!(!obs.observe(&msgs_turn1));
+
+    // Compaction summary message triggers PostCompaction once per distinct summary.
+    let msgs_compacted = vec![
+        ChatMessage::system("Compaction summary:\n[Pinned Constraints]\n(none)\nCompacted 4 messages"),
+        ChatMessage::user("continue"),
+    ];
+    assert!(obs.observe(&msgs_compacted));
+    assert!(!obs.observe(&msgs_compacted));
+
+    // Ephemeral tail merges into trailing Role::User without adding a new message or touching System.
+    let mut msgs = vec![
+        ChatMessage::system("FROZEN_SYSTEM"),
+        ChatMessage::user("user turn"),
+    ];
+    append_ephemeral_tail(&mut msgs, &["<skill_imprint id=\"a\">A</skill_imprint>".to_owned()]);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].role, Role::System);
+    assert_eq!(msgs[0].content, "FROZEN_SYSTEM");
+    assert!(msgs[1].content.starts_with("user turn\n<skill_imprint"));
+
+    // Effective visible tool names respects deferred tools when mask is None.
+    let tools = vec![
+        ToolSpec {
+            name: "read".to_owned(),
+            description: String::new(),
+            parameters_schema: BTreeMap::new(),
+            deferred: false,
+            read_only: true,
+            tags: Vec::new(),
+        },
+        ToolSpec {
+            name: "deferred_tool".to_owned(),
+            description: String::new(),
+            parameters_schema: BTreeMap::new(),
+            deferred: true,
+            read_only: true,
+            tags: Vec::new(),
+        },
+    ];
+    let vis = effective_visible_tool_names(&tools, None).expect("visible set");
+    assert!(vis.contains("read"));
+    assert!(!vis.contains("deferred_tool"));
+}
+
+#[tokio::test]
+async fn m02_plugin_triggers_contract_rejected_and_post_compaction_into_ephemeral_tail() {
+    use std::sync::Arc;
+    use qioqio_core::{
+        AgentId, BudgetLimits, DefaultSessionState, EventLog, ExecutorKind, HarnessPlugin,
+        InMemoryBlackboardStore, InMemoryEventLog, ModelHookContext, PluginContext, SessionId,
+        SessionState, ToolCallId, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    };
+    use tempfile::TempDir;
+
+    use crate::m02_progressive_skills::{
+        M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let skill_dir = dir.path().join("skills/demo_imprint_skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        r#"---
+name: demo_imprint_skill
+description: "Synthetic imprint contract skill"
+forbid_cmd_regex:
+  - '(?m)^\s*blocked_interactive_cmd\b'
+imprints:
+  - id: demo_block_card
+    priority: critical
+    decay_turns: 2
+    cooldown_turns: 1
+    trigger:
+      kind: contract_rejected
+    cancel_on_tools: [mux_session]
+    body: "Switch to mux_session after contract block."
+  - id: demo_compact_card
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 2
+    trigger:
+      kind: post_compaction
+    body: "Reload state after compaction."
+---
+# Demo
+Body text.
+"#,
+    )
+    .unwrap();
+
+    let m02 = ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+        skill_roots: vec![dir.path().join("skills")],
+        ..ProgressiveSkillsConfig::default()
+    })
+    .with_policy_options(
+        M02PolicyOptions::default()
+            .with_force_enable(vec!["demo_imprint_skill".to_owned()])
+            .with_interactive_terminal_rule(false),
+    );
+    m02.refresh_index(dir.path(), dir.path()).await;
+
+    let sid = SessionId::new();
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let ctx = PluginContext {
+        session_id: sid.clone(),
+        agent_id: AgentId::from_string("agent"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: dir.path().to_path_buf(),
+        work_dir: dir.path().to_path_buf(),
+        session,
+        event_log: log,
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(sid.clone(), AgentId::from_string("agent"), dir.path().to_path_buf());
+
+    // Turn 1 activates forced skill contract.
+    let mut msgs = vec![ChatMessage::user("start")];
+    let mut mask = None;
+    let mut mctx = ModelHookContext {
+        step: 0,
+        static_system_prefix: "STATIC_PREFIX",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    m02.before_model(&ctx, &mut mctx).await.unwrap();
+
+    // Forbidden command in bash_pty is blocked and fires ContractRejected imprint.
+    let blocked = m02
+        .wrap_tool_call(
+            &ctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("c1"),
+                "bash_pty",
+                json!({"command": "blocked_interactive_cmd arg"}),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("nope")) })),
+        )
+        .await
+        .unwrap();
+    assert!(blocked.is_error);
+
+    // Same command in mux_session is NEVER blocked by forbid_cmd_regex.
+    let mut msgs2 = vec![ChatMessage::user("next step")];
+    let mut mask2 = None;
+    let mut mctx2 = ModelHookContext {
+        step: 1,
+        static_system_prefix: "STATIC_PREFIX",
+        messages: &mut msgs2,
+        tools: &[],
+        visible_tool_mask: &mut mask2,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    m02.before_model(&ctx, &mut mctx2).await.unwrap();
+    let tail = msgs2.last().unwrap();
+    assert_eq!(tail.role, Role::User);
+    assert!(tail.content.contains("id=\"demo_block_card\""));
+
+    // Calling mux_session succeeds and cancels the active imprint early.
+    let allowed = m02
+        .wrap_tool_call(
+            &ctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("c2"),
+                "mux_session",
+                json!({"action": "new_session", "command": "blocked_interactive_cmd arg"}),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("started")) })),
+        )
+        .await
+        .unwrap();
+    assert!(!allowed.is_error);
+
+    // Next turn with Compaction summary triggers PostCompaction (and block card stayed cancelled).
+    let mut msgs3 = vec![
+        ChatMessage::system("Compaction summary:\n[Pinned Constraints]\n(none)\nCompacted 5 messages"),
+        ChatMessage::user("resume"),
+    ];
+    let mut mask3 = None;
+    let mut mctx3 = ModelHookContext {
+        step: 2,
+        static_system_prefix: "STATIC_PREFIX",
+        messages: &mut msgs3,
+        tools: &[],
+        visible_tool_mask: &mut mask3,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    m02.before_model(&ctx, &mut mctx3).await.unwrap();
+    let tail3 = msgs3.last().unwrap();
+    assert_eq!(tail3.role, Role::User);
+    assert!(tail3.content.contains("id=\"demo_compact_card\""));
+    assert!(!tail3.content.contains("id=\"demo_block_card\""));
+}
+
+#[test]
+fn all_repo_skill_md_files_parse_and_compile_imprints_cleanly() {
+    let skills_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    assert!(skills_root.is_dir(), "repo skills/ directory must exist");
+
+    let mut parsed_skills = 0usize;
+    let mut skills_with_imprints = 0usize;
+    for entry in std::fs::read_dir(&skills_root).expect("read skills dir") {
+        let entry = entry.expect("dir entry");
+        let skill_md = entry.path().join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&skill_md).expect("read SKILL.md");
+        let (fm, _body) =
+            crate::m02_progressive_skills::parse_skill_md(&raw).unwrap_or_else(|e| {
+                panic!("failed to parse {}: {e}", skill_md.display())
+            });
+        parsed_skills += 1;
+        if fm.imprints.is_empty() {
+            continue;
+        }
+        skills_with_imprints += 1;
+        let compiled = compile_skill_imprints(&fm.name, &fm.imprints);
+        assert_eq!(
+            compiled.len(),
+            fm.imprints.len(),
+            "skill '{}' had malformed or duplicate imprint cards",
+            fm.name
+        );
+        for rule in &compiled {
+            if rule
+                .spec
+                .cancel_on_args_regex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                assert!(
+                    rule.cancel_on_args_re.is_some(),
+                    "skill '{}' rule '{}' has invalid cancel_on_args_regex",
+                    fm.name,
+                    rule.spec.id
+                );
+            }
+        }
+        // Verify RegexSet compiles across all rules in the skill.
+        let coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+        assert_eq!(coord.rule_count(), fm.imprints.len());
+    }
+    assert!(parsed_skills >= 4);
+    assert!(
+        skills_with_imprints >= 4,
+        "expected >= 4 repo skills with compiled imprints, got {skills_with_imprints}"
+    );
+}

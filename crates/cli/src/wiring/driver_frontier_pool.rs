@@ -232,8 +232,11 @@ pub(super) async fn run_continuous_frontier_pool(
                 .unwrap_or(1)
             }
         };
+        let adapted_capacity = driver
+            .rate_limit_tracker()
+            .map_or(capacity, |t| t.adaptive_concurrency(capacity));
         let effective_capacity = effective_pool_concurrency(
-            capacity,
+            adapted_capacity,
             active_carriers_for_cap,
             single_carrier_focus_enabled,
         );

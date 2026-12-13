@@ -599,7 +599,13 @@ pub(super) async fn exec_run_inner(
         } else {
             effective_default_role.as_str()
         };
-        let raw_synth_llm = build_llm_for_role(&profile, synth_role, mock_script.as_ref())?;
+        let shared_rl_tracker = orch.rate_limit_tracker();
+        let (raw_synth_llm, _) = super::llm::build_llm_for_role_with_guard_and_tracker(
+            &profile,
+            synth_role,
+            mock_script.as_ref(),
+            Some(Arc::clone(&shared_rl_tracker)),
+        )?;
         let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> =
             Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
                 raw_synth_llm,
@@ -629,7 +635,8 @@ pub(super) async fn exec_run_inner(
             assembled_frontier_ledger,
         )
         .with_seed_plugins(frontier_seed_plugins)
-        .with_progress(Arc::clone(&progress));
+        .with_progress(Arc::clone(&progress))
+        .with_rate_limit_tracker(shared_rl_tracker);
         driver.run(&args.prompt, &base_ctx).await?
     } else {
         SessionDriver::run(SessionDriverInput {

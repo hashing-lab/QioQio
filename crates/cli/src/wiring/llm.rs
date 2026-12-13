@@ -268,6 +268,14 @@ fn wrap_with_failover(
         let targets = std::iter::once(FailoverTarget::new(primary))
             .chain(fallbacks)
             .collect();
+        let rl_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3);
+        let rl_initial_ms: u64 = std::env::var("QIOQIO_LLM_429_BACKOFF_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if cfg!(test) { 10 } else { 1_500 });
         let mut pool = FailoverProviderPool::new(
             pool_name,
             targets,
@@ -275,7 +283,12 @@ fn wrap_with_failover(
                 cooldown: std::time::Duration::from_secs(profile.model.failover.cooldown_secs),
                 fail_over_on_all_model_errors: false,
             },
-        )?;
+        )?
+        .with_rate_limit_backoff(
+            rl_retries,
+            std::time::Duration::from_millis(rl_initial_ms),
+            std::time::Duration::from_secs(if cfg!(test) { 1 } else { 12 }),
+        );
         if let Some(tracker) = rate_limit_tracker {
             pool = pool.with_rate_limit_tracker(tracker);
         }

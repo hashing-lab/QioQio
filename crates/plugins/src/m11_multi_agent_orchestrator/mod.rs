@@ -385,7 +385,7 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
         if rendered.chars().count() > 8_192 {
             rendered = format!("{}\n... [truncated]", rendered.chars().take(8_192).collect::<String>());
         }
-        model_ctx.messages.insert(0, ChatMessage::system(rendered));
+        crate::m02_progressive_skills::append_ephemeral_tail(model_ctx.messages, &[rendered]);
         Ok(HookDecision::Continue)
     }
 

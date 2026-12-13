@@ -7,11 +7,23 @@
 //! short decaying prohibition line into the dynamic `turn_messages` tail for the next
 //! `DEFAULT_IMPRINT_DECAY_TURNS` turns (`PrefixStabilityGuard` epoch 0, zero history bloat).
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use qioqio_core::{ChatMessage, SessionId, ToolOutput};
 use qioqio_llm::{
     ReasoningSalvageHook, SalvageTrigger, effective_reasoning_prohibitions,
 };
+use serde_json::Value;
+
+use crate::m02_progressive_skills::{
+    CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
+    RecencyImprintCoordinator, StaticSkillCommandGuardPlugin,
+};
+
+use super::frontier_pump_gear::{SliceBudgetSnapshot, SlotGear};
+use super::step_activity::QueueCompetitionMode;
 
 /// Number of subsequent turns after a `ReasoningPhaseGuard` salvage that carry the dynamic
 /// recency prohibition before automatically decaying away.
@@ -95,6 +107,193 @@ impl ReasoningImprintTracker {
             ))
         }
     }
+}
+
+#[derive(Debug)]
+struct LocalProbeImprints {
+    coordinator: RecencyImprintCoordinator,
+    compaction: CompactionObserver,
+    cold_start_fired: bool,
+}
+
+#[derive(Default)]
+enum ProbeImprintBackend {
+    #[default]
+    None,
+    Shared(Arc<StaticSkillCommandGuardPlugin>),
+    Local(Mutex<LocalProbeImprints>),
+}
+
+/// Bridges cold-worker runtime signals (`WorkerColdStart`, `GearFocusEnter`, `StallWarning`,
+/// `PostCompaction`, `ledger_delta`, and tool outcomes) into either a shared
+/// [`StaticSkillCommandGuardPlugin`] or a standalone local [`RecencyImprintCoordinator`] so
+/// `ProbeRuntimeGuardPlugin` renders ONE coalesced ephemeral tail.
+#[derive(Default)]
+pub(crate) struct ProbeImprintBridge {
+    backend: ProbeImprintBackend,
+    focus_announced: AtomicBool,
+}
+
+impl ProbeImprintBridge {
+    pub(crate) fn from_shared(guard: Arc<StaticSkillCommandGuardPlugin>) -> Self {
+        Self {
+            backend: ProbeImprintBackend::Shared(guard),
+            focus_announced: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn from_local(rules: Vec<CompiledImprintRule>) -> Self {
+        if rules.is_empty() {
+            return Self::default();
+        }
+        Self {
+            backend: ProbeImprintBackend::Local(Mutex::new(LocalProbeImprints {
+                coordinator: RecencyImprintCoordinator::new(
+                    rules,
+                    ImprintCoordinatorConfig::default(),
+                ),
+                compaction: CompactionObserver::default(),
+                cold_start_fired: false,
+            })),
+            focus_announced: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn on_before_agent(&self, session_id: &SessionId) {
+        if let ProbeImprintBackend::Shared(guard) = &self.backend {
+            guard.register_delegated_session(session_id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_tool_completed(
+        &self,
+        session_id: &SessionId,
+        call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        out: &ToolOutput,
+        ledger_delta: bool,
+        loop_stall_steps: usize,
+    ) {
+        match &self.backend {
+            ProbeImprintBackend::None => {}
+            ProbeImprintBackend::Shared(guard) => {
+                if ledger_delta {
+                    guard.mark_ledger_delta(session_id, call_id);
+                }
+                if loop_stall_steps > 0 {
+                    guard.on_stall_warning(session_id, loop_stall_steps);
+                }
+            }
+            ProbeImprintBackend::Local(mtx) => {
+                let mut local = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                local.coordinator.on_tool_executed(ImprintToolOutcome {
+                    tool_name,
+                    arguments: args,
+                    output_content: &out.content,
+                    output_metadata: &out.metadata,
+                    offloaded_path: out.offloaded_path.as_deref(),
+                    is_error: out.is_error,
+                    ledger_delta,
+                });
+                if loop_stall_steps > 0 {
+                    local.coordinator.on_stall_warning(loop_stall_steps);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_before_model(
+        &self,
+        session_id: &SessionId,
+        step: usize,
+        gear: Option<SlotGear>,
+        loop_stall_steps: usize,
+        messages: &[ChatMessage],
+        is_wrapup: bool,
+        visible_tools: Option<&BTreeSet<String>>,
+    ) -> Vec<String> {
+        let entered_focus =
+            gear == Some(SlotGear::Focus) && !self.focus_announced.swap(true, Ordering::SeqCst);
+        match &self.backend {
+            ProbeImprintBackend::None => Vec::new(),
+            ProbeImprintBackend::Shared(guard) => {
+                guard.register_delegated_session(session_id);
+                if entered_focus {
+                    guard.on_gear_focus_enter(session_id);
+                }
+                if loop_stall_steps > 0 {
+                    guard.on_stall_warning(session_id, loop_stall_steps);
+                }
+                guard.render_delegated_turn(session_id, step, messages, is_wrapup, visible_tools)
+            }
+            ProbeImprintBackend::Local(mtx) => {
+                let mut local = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if local.compaction.observe(messages) {
+                    local.coordinator.on_post_compaction();
+                }
+                if !local.cold_start_fired {
+                    local.cold_start_fired = true;
+                    local.coordinator.on_worker_cold_start();
+                }
+                if entered_focus {
+                    local.coordinator.on_gear_focus_enter();
+                }
+                if loop_stall_steps > 0 {
+                    local.coordinator.on_stall_warning(loop_stall_steps);
+                }
+                local.coordinator.render_for_turn(is_wrapup, visible_tools)
+            }
+        }
+    }
+}
+
+/// Renders the compact `[Slice Budget: ...]` telemetry line appended to cold-worker turns.
+pub(crate) fn format_slice_budget_clock(snap: SliceBudgetSnapshot) -> String {
+    let step_budget_label = if snap.step_budget == 0 {
+        "unlimited".to_owned()
+    } else {
+        snap.step_budget.to_string()
+    };
+    let rem_secs = snap.target_wall_secs.saturating_sub(snap.elapsed_secs);
+    let mut clock_line = format!(
+        "[Slice Budget: gear={} · step {}/{} · elapsed {}s/{}s · remaining {}s · mode={}",
+        snap.gear.as_str(),
+        snap.step,
+        step_budget_label,
+        snap.elapsed_secs,
+        snap.target_wall_secs,
+        rem_secs,
+        snap.competition_mode.as_str()
+    );
+    if let Some(loop_lim) = snap.hard_loop_stall_limit
+        && snap.loop_stall_steps > 0
+    {
+        clock_line.push_str(&format!(
+            " · loop_stall {}/{}",
+            snap.loop_stall_steps, loop_lim
+        ));
+    }
+    if snap.gear == SlotGear::Focus
+        && snap.competition_mode == QueueCompetitionMode::Competitive
+        && let Some(yield_lim) = snap.competitive_yield_limit
+        && snap.distinct_since_delta > 0
+    {
+        clock_line.push_str(&format!(
+            " · no_delta {}/{}",
+            snap.distinct_since_delta, yield_lim
+        ));
+    }
+    if snap.gear == SlotGear::Focus
+        && let Some(stag_lim) = snap.stagnation_limit
+        && stag_lim > 0
+    {
+        clock_line.push_str(&format!(" · stagnant {}/{}", snap.stagnant_steps, stag_lim));
+    }
+    clock_line.push(']');
+    clock_line
 }
 
 #[cfg(test)]

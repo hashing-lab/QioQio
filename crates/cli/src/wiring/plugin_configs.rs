@@ -685,12 +685,14 @@ pub(crate) struct BakedFrontierSkills {
     pub static_prefix: String,
     pub iron_rules: Vec<String>,
     pub reasoning_prohibitions: Vec<String>,
+    pub static_skill_guard: Option<Arc<StaticSkillCommandGuardPlugin>>,
     pub cmd_guard: Option<Arc<dyn qioqio_core::HarnessPlugin>>,
 }
 
 /// Bakes profile-level `force_enable` skills once at epoch 0 into an immutable static prefix
 /// for `FrontierDriver` + `FrontierPump` cold workers, alongside pinned `iron_rules`,
-/// `prohibitions.on_reasoning_guard`, and a zero-prompt-mutation `forbid_cmd_regex` command guard.
+/// `prohibitions.on_reasoning_guard`, and a zero-prompt-mutation `forbid_cmd_regex` & recency
+/// imprint command guard.
 pub(crate) fn bake_frontier_static_skills(
     base_prefix: &str,
     m02: Option<&ProgressiveSkillsPlugin>,
@@ -701,6 +703,7 @@ pub(crate) fn bake_frontier_static_skills(
             static_prefix: base_prefix.to_owned(),
             iron_rules: Vec::new(),
             reasoning_prohibitions: Vec::new(),
+            static_skill_guard: None,
             cmd_guard: None,
         };
     };
@@ -710,14 +713,16 @@ pub(crate) fn bake_frontier_static_skills(
     } else {
         format!("{base_prefix}\n\n{}", bundle.prefix_block)
     };
-    let cmd_guard = (!bundle.contracts.is_empty()).then(|| {
-        Arc::new(StaticSkillCommandGuardPlugin::new(bundle.contracts))
-            as Arc<dyn qioqio_core::HarnessPlugin>
-    });
+    let static_skill_guard =
+        (!bundle.contracts.is_empty()).then(|| Arc::new(StaticSkillCommandGuardPlugin::new(bundle.contracts)));
+    let cmd_guard = static_skill_guard
+        .as_ref()
+        .map(|g| Arc::clone(g) as Arc<dyn qioqio_core::HarnessPlugin>);
     BakedFrontierSkills {
         static_prefix: combined_prefix,
         iron_rules: bundle.iron_rules,
         reasoning_prohibitions: bundle.reasoning_prohibitions,
+        static_skill_guard,
         cmd_guard,
     }
 }

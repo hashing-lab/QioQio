@@ -222,6 +222,7 @@ pub struct FrontierDriver {
     lease_manager: Arc<DetachedLeaseManager>,
     seed_plugins: Vec<Arc<dyn qioqio_core::HarnessPlugin>>,
     progress: Option<Arc<ProgressReporter>>,
+    rate_limit_tracker: Option<Arc<qioqio_llm::RateLimitTracker>>,
 }
 
 impl FrontierDriver {
@@ -245,6 +246,7 @@ impl FrontierDriver {
             lease_manager,
             seed_plugins: Vec::new(),
             progress: None,
+            rate_limit_tracker: None,
         }
     }
 
@@ -323,6 +325,18 @@ impl FrontierDriver {
     pub fn with_progress(mut self, progress: Arc<ProgressReporter>) -> Self {
         self.progress = Some(progress);
         self
+    }
+
+    pub fn with_rate_limit_tracker(
+        mut self,
+        tracker: Arc<qioqio_llm::RateLimitTracker>,
+    ) -> Self {
+        self.rate_limit_tracker = Some(tracker);
+        self
+    }
+
+    pub(crate) fn rate_limit_tracker(&self) -> Option<&Arc<qioqio_llm::RateLimitTracker>> {
+        self.rate_limit_tracker.as_ref()
     }
 
     /// Executes the pure Rust IoC cold-instance exploration loop and returns an objective

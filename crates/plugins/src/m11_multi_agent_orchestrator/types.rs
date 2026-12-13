@@ -13,6 +13,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::frontier_pump::FrontierPumpConfig;
+use crate::m02_progressive_skills::StaticSkillCommandGuardPlugin;
 use crate::m04_state_blackboard::{DeliverableRecord, StateBlackboardPlugin};
 use crate::m07_deterministic_verifier::VerifierCommand;
 use crate::m08_clean_critic::{DevilsAdvocateVerifier, FalsificationReport};
@@ -236,6 +237,8 @@ pub struct OrchestratorRuntimeOptions {
     pub liveness_tracker: Option<Arc<crate::state_bridge::LivenessTracker>>,
     /// Skill-declared prohibitions reinforced dynamically after `ReasoningPhaseGuard` salvages.
     pub reasoning_prohibitions: Vec<String>,
+    /// Shared epoch-0 static skill command & recency imprint guard mounted in cold workers.
+    pub static_skill_guard: Option<Arc<StaticSkillCommandGuardPlugin>>,
     pub ctf_verifier_command: Option<VerifierCommand>,
     pub ctf_deliverable_verifier: Option<Arc<dyn CtfDeliverableVerifier>>,
 }
@@ -260,6 +263,7 @@ impl Default for OrchestratorRuntimeOptions {
             lease_manager: None,
             liveness_tracker: None,
             reasoning_prohibitions: Vec::new(),
+            static_skill_guard: None,
             ctf_verifier_command: None,
             ctf_deliverable_verifier: None,
         }
@@ -348,6 +352,11 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_reasoning_prohibitions(mut self, prohibitions: Vec<String>) -> Self {
         self.reasoning_prohibitions = prohibitions;
+        self
+    }
+
+    pub fn with_static_skill_guard(mut self, guard: Arc<StaticSkillCommandGuardPlugin>) -> Self {
+        self.static_skill_guard = Some(guard);
         self
     }
 

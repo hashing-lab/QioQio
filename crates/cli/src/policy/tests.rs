@@ -415,3 +415,101 @@ async fn event_enriching_session_turn_clock_overrides_and_resets_elapsed_secs() 
         usage_after_reset.elapsed_secs
     );
 }
+
+#[tokio::test]
+async fn runtime_policy_merges_interactive_terminal_rule_into_trailing_user_message() {
+    use qioqio_core::{
+        AgentId, ChatMessage, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog, Role,
+        ToolSpec,
+    };
+
+    let tmp = PolicyTempDir::new("mux_rule_merge");
+    let profile = ProfileConfig::default();
+    let reg = Arc::new(RwLock::new(ToolRegistry::new()));
+    let mux_spec = ToolSpec {
+        name: "mux_session".to_owned(),
+        description: "interactive mux".to_owned(),
+        parameters_schema: BTreeMap::new(),
+        deferred: false,
+        read_only: false,
+        tags: Vec::new(),
+    };
+    struct DummyMuxTool(ToolSpec);
+    #[async_trait::async_trait]
+    impl qioqio_core::Tool for DummyMuxTool {
+        fn spec(&self) -> ToolSpec {
+            self.0.clone()
+        }
+        async fn execute(
+            &self,
+            _args: Value,
+            _ctx: &ToolContext,
+        ) -> qioqio_core::CoreResult<ToolOutput> {
+            Ok(ToolOutput::ok("ok"))
+        }
+    }
+    reg.write()
+        .unwrap()
+        .register_builtin(Arc::new(DummyMuxTool(mux_spec.clone())))
+        .unwrap();
+
+    let plan = Arc::new(crate::interactive::plan_lease::PlanModePlugin::new());
+    let plugin = RuntimePolicyPlugin::new(profile)
+        .with_hosted_tools(super::hosted_tools::HostedTools::new(&reg, plan));
+
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("sess-mux-merge"),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = PluginContext {
+        session_id: session.session_id().clone(),
+        agent_id: AgentId::from_string("worker"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: tmp.path().to_path_buf(),
+        work_dir: tmp.path().to_path_buf(),
+        session,
+        event_log: log,
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+
+    let mut messages = vec![ChatMessage::user("user task")];
+    let mut mask = None;
+    let tools = vec![mux_spec];
+    let mut mctx = ModelHookContext {
+        step: 0,
+        static_system_prefix: "FROZEN",
+        messages: &mut messages,
+        tools: &tools,
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx).await.unwrap();
+    assert_eq!(messages.len(), 1, "must merge into trailing Role::User instead of pushing extra message");
+    assert_eq!(messages[0].role, Role::User);
+    assert!(messages[0].content.contains("user task"));
+    assert!(messages[0].content.contains(qioqio_tools::INTERACTIVE_TERMINAL_RULE));
+
+    // When static_system_prefix already carries INTERACTIVE_TERMINAL_RULE, do not duplicate in user tail.
+    let mut messages2 = vec![ChatMessage::user("user task 2")];
+    let mut mask2 = None;
+    let prefix_with_rule = format!("FROZEN\n{}", qioqio_tools::INTERACTIVE_TERMINAL_RULE);
+    let mut mctx2 = ModelHookContext {
+        step: 1,
+        static_system_prefix: &prefix_with_rule,
+        messages: &mut messages2,
+        tools: &tools,
+        visible_tool_mask: &mut mask2,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx2).await.unwrap();
+    assert_eq!(messages2.len(), 1);
+    assert!(!messages2[0].content.contains(qioqio_tools::INTERACTIVE_TERMINAL_RULE));
+}

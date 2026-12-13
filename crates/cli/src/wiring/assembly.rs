@@ -251,6 +251,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
     let mut output_compressor_opt: Option<Arc<OutputCompressorPlugin>> = None;
     let mut context_hygiene_opt: Option<Arc<ContextHygienePlugin>> = None;
+    let mut baked_frontier_opt = None;
     let spill_registry = Arc::new(qioqio_plugins::SpillRegistry::new());
     let rate_limit_tracker = Arc::new(RateLimitTracker::new());
     let effective_untrusted = crate::interactive::mode_switch::is_untrusted_env()
@@ -719,17 +720,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .static_system_prefix
                     .clone()
                     .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
-                let baked_skills = if m14_enabled && !is_hosted {
-                    bake_frontier_static_skills(
-                        &base_prefix,
-                        progressive_skills_opt.as_deref(),
-                        workspace_root,
-                    )
-                } else {
-                    bake_frontier_static_skills(&base_prefix, None, workspace_root)
-                };
-                let worker_prefix = baked_skills.static_prefix;
-                let skill_cmd_guard = baked_skills.cmd_guard;
+                let baked_skills = bake_frontier_static_skills(
+                    &base_prefix,
+                    (m14_enabled && !is_hosted).then_some(progressive_skills_opt.as_deref()).flatten(),
+                    workspace_root,
+                );
+                let worker_prefix = baked_skills.static_prefix.clone();
+                let skill_cmd_guard = baked_skills.cmd_guard.clone();
+                let static_skill_guard = baked_skills.static_skill_guard.clone();
+                let baked_prohibs = baked_skills.reasoning_prohibitions.clone();
+                baked_frontier_opt = Some(baked_skills);
                 let cfg = MultiAgentOrchestratorConfig {
                     default_model: profile.model.default_model.clone(),
                     default_static_prefix: worker_prefix,
@@ -758,8 +758,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     mock_script,
                     llm_trace,
                     is_standby && !is_hosted,
-                    &baked_skills.reasoning_prohibitions,
+                    &baked_prohibs,
                 );
+                if let Some(sg) = static_skill_guard {
+                    rt_opts = rt_opts.with_static_skill_guard(sg);
+                }
                 if let Some(runtime) = &mut rt_opts.native_runtime {
                     runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(Arc::clone(&session))));
                     if let Some(guard) = &safety_guard_opt {
@@ -951,28 +954,19 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         *shared_guard = reg.clone();
     }
 
-    if let Some(m03) = deferred_plugin_opt {
+    if let Some(m03) = deferred_plugin_opt
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
         let specs = reg.all_specs();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let m03_clone = Arc::clone(&m03);
-            tokio::task::block_in_place(|| {
-                handle.block_on(async move {
-                    m03_clone.seed_catalog(specs).await;
-                });
-            });
-        }
+        let m03_clone = Arc::clone(&m03);
+        tokio::task::block_in_place(|| handle.block_on(async move { m03_clone.seed_catalog(specs).await }));
     }
 
-    let base_prefix = profile
-        .model
-        .static_system_prefix
-        .clone()
-        .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
-    let baked = if m14_enabled && !is_hosted {
-        bake_frontier_static_skills(&base_prefix, progressive_skills_opt.as_deref(), workspace_root)
-    } else {
-        bake_frontier_static_skills(&base_prefix, None, workspace_root)
-    };
+    let baked = baked_frontier_opt.unwrap_or_else(|| {
+        let base_prefix = profile.model.static_system_prefix.as_deref().unwrap_or(DEFAULT_STATIC_PREFIX);
+        let m02_ref = (m14_enabled && !is_hosted).then_some(progressive_skills_opt.as_deref()).flatten();
+        bake_frontier_static_skills(base_prefix, m02_ref, workspace_root)
+    });
 
     Ok(AssembledPlugins {
         plugins: pm,

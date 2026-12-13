@@ -185,6 +185,10 @@ pub struct ReasoningPhaseGuardConfig {
     pub wrapup: ReasoningPhaseLimits,
     pub salvage_head_chars: usize,
     pub salvage_tail_chars: usize,
+    /// Brief settle pause after dropping a runaway upstream stream before opening the salvage
+    /// stream so rate-limited gateways cleanly release the aborted connection slot first.
+    #[serde(default = "default_salvage_settle_delay_ms")]
+    pub salvage_settle_delay_ms: u64,
     #[serde(default)]
     pub repetition: RepetitionDetectorConfig,
     /// Optional domain prohibitions sourced from active `SKILL.md` frontmatter
@@ -213,11 +217,16 @@ impl Default for ReasoningPhaseGuardConfig {
             },
             salvage_head_chars: DEFAULT_SALVAGE_HEAD_CHARS,
             salvage_tail_chars: DEFAULT_SALVAGE_TAIL_CHARS,
+            salvage_settle_delay_ms: default_salvage_settle_delay_ms(),
             repetition: RepetitionDetectorConfig::default(),
             prohibitions: Vec::new(),
             model_overrides: Vec::new(),
         }
     }
+}
+
+fn default_salvage_settle_delay_ms() -> u64 {
+    350
 }
 
 impl ReasoningPhaseGuardConfig {
@@ -547,6 +556,7 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         let metrics = Arc::clone(&self.metrics);
         let head_limit = eff_cfg.salvage_head_chars;
         let tail_limit = eff_cfg.salvage_tail_chars;
+        let settle_delay_ms = eff_cfg.salvage_settle_delay_ms;
         let repetition_cfg = eff_cfg.repetition;
         let prohibitions = eff_cfg.prohibitions;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -639,8 +649,12 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                 return;
             };
 
-            // Actively drop the runaway upstream stream before initiating the salvage call.
+            // Actively drop the runaway upstream stream before initiating the salvage call,
+            // allowing upstream gateways a brief settle pause to release the aborted slot.
             drop(primary_stream);
+            if settle_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(settle_delay_ms)).await;
+            }
             metrics.record_salvage(reason);
             if let Some(hook) = &call_hook {
                 hook.record(reason);

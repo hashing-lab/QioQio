@@ -325,3 +325,66 @@ fn m11_roster_preset_names_and_spawn_subagent_opt_in() {
     assert!(names.contains(&"steer_subagent".to_owned()));
     assert!(names.contains(&"wait_subagent".to_owned()));
 }
+
+#[tokio::test]
+async fn m11_blackboard_projection_merges_into_ephemeral_user_tail_without_system_mutation() {
+    use qioqio_core::{
+        BlackboardEntry, BlackboardEntryKind, BlackboardLayer, ChatMessage, ModelHookContext,
+        PluginContext, Role,
+    };
+
+    let reg = Arc::new(ExecutorRegistry::new());
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    bb.write(BlackboardEntry::new(
+        "fact/k1",
+        BlackboardLayer::Core,
+        BlackboardEntryKind::Fact,
+        serde_json::json!({"v": 42}),
+        AgentId::from_string("orch"),
+    ))
+    .await
+    .unwrap();
+
+    let cfg = MultiAgentOrchestratorConfig {
+        multi_agent_projection: true,
+        ..MultiAgentOrchestratorConfig::default()
+    };
+    let plugin = MultiAgentOrchestratorPlugin::new(cfg, reg, Some(Arc::clone(&bb)));
+    let exec_ctx = make_exec_ctx(Arc::clone(&bb));
+    let pctx = PluginContext {
+        session_id: exec_ctx.session_id,
+        agent_id: exec_ctx.agent_id,
+        executor_kind: ExecutorKind::Native,
+        workspace_root: exec_ctx.workspace_root,
+        work_dir: exec_ctx.work_dir,
+        session: exec_ctx.session,
+        event_log: exec_ctx.event_log,
+        blackboard: bb,
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+
+    let mut msgs = vec![
+        ChatMessage::system("FROZEN_SYS"),
+        ChatMessage::user("hello"),
+    ];
+    let mut mask = None;
+    let mut mctx = ModelHookContext {
+        step: 1,
+        static_system_prefix: "STATIC",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx).await.unwrap();
+
+    assert_eq!(msgs.len(), 2, "must merge into trailing Role::User without adding messages");
+    assert_eq!(msgs[0].role, Role::System);
+    assert_eq!(msgs[0].content, "FROZEN_SYS");
+    assert_eq!(msgs[1].role, Role::User);
+    assert!(msgs[1].content.contains("[Multi-Agent Blackboard Context]"));
+    assert!(msgs[1].content.contains("fact/k1"));
+}
