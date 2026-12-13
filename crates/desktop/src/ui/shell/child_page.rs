@@ -158,7 +158,7 @@ impl ChildPage {
                     .gap_2()
                     .text_size(p.fonts.xs)
                     .text_color(p.text_secondary)
-                    .child(crate::ui::controls::status_label(status, p.text_secondary, status_dot, &p))
+                    .child(crate::ui::controls::status_label(status, p.text_secondary, status_dot, p))
                     .when_some(step.filter(|_| active), |row, step| {
                         row.child(match locale {
                             Locale::ZhCn => format!("· 第 {step} 步"),
@@ -336,7 +336,7 @@ impl ChildPage {
                     )
                     .when(child.status == ChildStatus::Live, |row| {
                         row.child(
-                            crate::ui::controls::send_button("child-send", LucideIcon::ArrowUp, &p)
+                            crate::ui::controls::send_button("child-send", LucideIcon::ArrowUp, p)
                                 .accessibility_label(send_label)
                                 .tooltip(send_label)
                                 .disabled(!editable || child.draft.trim().is_empty())
