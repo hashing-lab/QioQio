@@ -45,11 +45,13 @@ use crate::progress::ProgressReporter;
 
 use super::DEFAULT_STATIC_PREFIX;
 use super::driver_frontier_helpers::{
-    DEFAULT_SYNTH_FINAL_TIMEOUT_SECS, DEFAULT_SYNTH_MAX_CELLS, DEFAULT_SYNTH_MAX_EVIDENCE,
-    DEFAULT_SYNTH_TIMEOUT_SECS, extract_fallback_root_surfaces, extract_goal_endpoints,
+    DEFAULT_SYNTH_FINAL_TIMEOUT_SECS, DEFAULT_SYNTH_INCREMENTAL_MAX_CELLS, DEFAULT_SYNTH_MAX_CELLS,
+    DEFAULT_SYNTH_MAX_EVIDENCE, DEFAULT_SYNTH_TIMEOUT_SECS, extract_fallback_root_surfaces,
+    extract_goal_endpoints,
 };
 use super::driver_frontier_pool::run_continuous_frontier_pool;
 use super::driver_frontier_seed::run_cold_seed_probe;
+use super::model_override::SynthesizerGearProfiles;
 use super::timeout_scale::{effective_probe_max_steps, effective_wall_secs_override};
 
 /// Configuration for [`FrontierDriver`] derived from `ProfileConfig` (`M11` + `M14` + `M07`).
@@ -64,6 +66,7 @@ pub struct FrontierDriverConfig {
     pub worker_model: String,
     pub synthesizer_model: String,
     pub synthesizer_effort: Option<qioqio_core::ReasoningEffort>,
+    pub synthesizer_gears: SynthesizerGearProfiles,
     pub concurrency: usize,
     pub max_steps_per_probe: usize,
     pub max_waves: usize,
@@ -74,7 +77,10 @@ pub struct FrontierDriverConfig {
     pub synthesizer_primitive_threshold: usize,
     pub max_slices_per_synthesis: usize,
     pub synth_max_cells: usize,
+    pub synth_incremental_max_cells: usize,
     pub synth_max_evidence: usize,
+    pub aspect_exhaustion_waves: u32,
+    pub aspect_exhaustion_invocations: usize,
     pub synthesizer_timeout_secs: u64,
     pub synthesizer_final_timeout_secs: u64,
     pub default_sink_dimensions: Vec<String>,
@@ -94,6 +100,7 @@ impl Default for FrontierDriverConfig {
             worker_model: "worker".to_owned(),
             synthesizer_model: "planner".to_owned(),
             synthesizer_effort: None,
+            synthesizer_gears: SynthesizerGearProfiles::default(),
             concurrency: 3,
             max_steps_per_probe: 6,
             max_waves: 16,
@@ -104,7 +111,10 @@ impl Default for FrontierDriverConfig {
             synthesizer_primitive_threshold: 2,
             max_slices_per_synthesis: 6,
             synth_max_cells: DEFAULT_SYNTH_MAX_CELLS,
+            synth_incremental_max_cells: DEFAULT_SYNTH_INCREMENTAL_MAX_CELLS,
             synth_max_evidence: DEFAULT_SYNTH_MAX_EVIDENCE,
+            aspect_exhaustion_waves: qioqio_plugins::m14_frontier_ledger::DEFAULT_ASPECT_EXHAUSTION_WAVES,
+            aspect_exhaustion_invocations: qioqio_plugins::m14_frontier_ledger::DEFAULT_ASPECT_EXHAUSTION_INVOCATIONS,
             synthesizer_timeout_secs: DEFAULT_SYNTH_TIMEOUT_SECS,
             synthesizer_final_timeout_secs: DEFAULT_SYNTH_FINAL_TIMEOUT_SECS,
             default_sink_dimensions: vec![
@@ -154,12 +164,25 @@ impl FrontierDriverConfig {
             .and_then(|r| r.model.clone())
             .unwrap_or_else(|| profile.model.default_model.clone());
 
-        let synthesizer_effort = super::model_override::resolve_synthesizer_effort_override(
-            profile,
-            &super::model_override::effective_active_model_for_role(profile, "planner"),
-        )
-        .or_else(|| {
-            super::model_override::resolve_synthesizer_effort_override(profile, &synthesizer_model)
+        let active_planner_model =
+            super::model_override::effective_active_model_for_role(profile, "planner");
+        let mut synthesizer_gears =
+            super::model_override::resolve_synthesizer_gear_profiles(profile, &active_planner_model);
+        if synthesizer_gears == SynthesizerGearProfiles::default() {
+            synthesizer_gears =
+                super::model_override::resolve_synthesizer_gear_profiles(profile, &synthesizer_model);
+        }
+        let synthesizer_effort = synthesizer_gears.incremental.effort.or_else(|| {
+            super::model_override::resolve_synthesizer_effort_override(
+                profile,
+                &active_planner_model,
+            )
+            .or_else(|| {
+                super::model_override::resolve_synthesizer_effort_override(
+                    profile,
+                    &synthesizer_model,
+                )
+            })
         });
 
         Self {
@@ -169,6 +192,7 @@ impl FrontierDriverConfig {
             worker_model,
             synthesizer_model,
             synthesizer_effort,
+            synthesizer_gears,
             concurrency: m11.frontier_pump_concurrency.max(1),
             max_steps_per_probe,
             max_waves,
@@ -179,7 +203,10 @@ impl FrontierDriverConfig {
             synthesizer_primitive_threshold: m14.synthesizer_primitive_threshold.max(1),
             max_slices_per_synthesis: m14.max_slices_per_synthesis.clamp(1, 20),
             synth_max_cells: m14.synth_max_cells.clamp(8, 200),
+            synth_incremental_max_cells: m14.synth_incremental_max_cells.clamp(6, 200),
             synth_max_evidence: m14.synth_max_evidence.clamp(8, 128),
+            aspect_exhaustion_waves: m14.aspect_exhaustion_waves,
+            aspect_exhaustion_invocations: m14.aspect_exhaustion_invocations,
             synthesizer_timeout_secs: m14.synthesizer_timeout_secs.clamp(15, 1_800),
             synthesizer_final_timeout_secs: m14.synthesizer_final_timeout_secs.clamp(15, 1_800),
             default_sink_dimensions: m14.default_sink_dimensions.clone(),
@@ -480,12 +507,14 @@ impl FrontierDriver {
             }
         }
 
+        let is_resumed_session = initial_summary.total > 0;
         let pool_res = run_continuous_frontier_pool(
             self,
             goal_prompt,
             base_ctx,
             &tool_ctx,
             &iron_rules,
+            is_resumed_session,
             started,
             &mut telemetry,
             &mut total_usage,

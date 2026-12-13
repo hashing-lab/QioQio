@@ -250,6 +250,7 @@ async fn probe_guard_coalesces_cold_start_focus_stall_and_contract_block_into_on
         forbid_cmd_hint: None,
         on_stop_check: Vec::new(),
         iron_rules: Vec::new(),
+        synthesizer_rules: Vec::new(),
         reasoning_prohibitions: Vec::new(),
         imprints: compile_skill_imprints("synthetic_skill", &specs),
     };
@@ -489,6 +490,7 @@ async fn cold_worker_context_gate_and_prior_invocation_history_suppression() {
         forbid_cmd_hint: None,
         on_stop_check: Vec::new(),
         iron_rules: Vec::new(),
+        synthesizer_rules: Vec::new(),
         reasoning_prohibitions: Vec::new(),
         imprints: compile_skill_imprints("synthetic_cold", &specs),
     };

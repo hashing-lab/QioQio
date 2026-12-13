@@ -13,8 +13,8 @@ use qioqio_plugins::m07_deterministic_verifier::VerifierCommand;
 use qioqio_plugins::m08_clean_critic::{CleanCriticConfig, Rubric, RubricCriterion};
 use qioqio_plugins::m09_model_router::{ModelRouterConfig, StageRouteConfig, WorkflowStage};
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FocusEscalationConfig, FrontierPumpConfig, NativeSubagentRuntime,
-    OrchestratorRuntimeOptions,
+    CampaignPacingBoard, FocusEscalationConfig, FrontierPumpConfig, NativeSubagentRuntime,
+    OrchestratorRuntimeOptions, SliceLayoutConfig,
 };
 use qioqio_plugins::m13_output_compressor::{
     OutputCompressorConfig, OutputCompressorPlugin, SlotClockConfig,
@@ -585,6 +585,9 @@ pub(crate) fn build_m11_runtime_options(
             competitive_yield_steps: m11
                 .frontier_pump_competitive_yield_steps
                 .filter(|&v| v > 0),
+            zero_variance_yield_steps: m11
+                .frontier_pump_zero_variance_yield_steps
+                .filter(|&v| v > 0),
             uncontested_focus_max_steps: m11.frontier_pump_uncontested_focus_max_steps,
             uncontested_focus_wall_secs: super::timeout_scale::scale_u64(
                 m11.frontier_pump_uncontested_focus_wall_secs.max(60),
@@ -610,6 +613,17 @@ pub(crate) fn build_m11_runtime_options(
             profile,
             &worker_model_for_override,
         );
+        let effort_policy =
+            super::model_override::resolve_effort_policy(profile, &worker_model_for_override);
+        let reasoning_pacing = super::model_override::resolve_reasoning_pacing_config(
+            profile,
+            &worker_model_for_override,
+        );
+        let slice_layout = SliceLayoutConfig {
+            max_expanded_evidence_items: m11.max_expanded_evidence_items,
+            max_mission_digest_chars: m11.max_mission_digest_chars,
+            ..SliceLayoutConfig::default()
+        };
         let pump_cfg = FrontierPumpConfig {
             default_concurrency: m11.frontier_pump_concurrency.max(1),
             default_max_steps_per_probe: super::timeout_scale::effective_probe_max_steps(
@@ -631,7 +645,16 @@ pub(crate) fn build_m11_runtime_options(
             focus_escalation,
             ..FrontierPumpConfig::default()
         };
-        opts = opts.with_frontier_pump_config(pump_cfg);
+        let pacing_enabled = reasoning_pacing.enabled;
+        opts = opts
+            .with_frontier_pump_config(pump_cfg)
+            .with_slice_layout(slice_layout)
+            .with_focus_slice_chars(m11.frontier_pump_focus_slice_chars)
+            .with_effort_policy(effort_policy)
+            .with_reasoning_pacing(reasoning_pacing);
+        if pacing_enabled {
+            opts = opts.with_pacing_board(Arc::new(CampaignPacingBoard::new()));
+        }
     }
     if let Some(sb) = sandbox_provider {
         opts = opts.with_sandbox_provider(sb);
@@ -684,6 +707,7 @@ pub(crate) fn build_m11_runtime_options(
 pub(crate) struct BakedFrontierSkills {
     pub static_prefix: String,
     pub iron_rules: Vec<String>,
+    pub synthesizer_rules: Vec<String>,
     pub reasoning_prohibitions: Vec<String>,
     pub static_skill_guard: Option<Arc<StaticSkillCommandGuardPlugin>>,
     pub cmd_guard: Option<Arc<dyn qioqio_core::HarnessPlugin>>,
@@ -691,8 +715,8 @@ pub(crate) struct BakedFrontierSkills {
 
 /// Bakes profile-level `force_enable` skills once at epoch 0 into an immutable static prefix
 /// for `FrontierDriver` + `FrontierPump` cold workers, alongside pinned `iron_rules`,
-/// `prohibitions.on_reasoning_guard`, and a zero-prompt-mutation `forbid_cmd_regex` & recency
-/// imprint command guard.
+/// `synthesizer_rules`, `prohibitions.on_reasoning_guard`, and a zero-prompt-mutation
+/// `forbid_cmd_regex` & recency imprint command guard.
 pub(crate) fn bake_frontier_static_skills(
     base_prefix: &str,
     m02: Option<&ProgressiveSkillsPlugin>,
@@ -702,6 +726,7 @@ pub(crate) fn bake_frontier_static_skills(
         return BakedFrontierSkills {
             static_prefix: base_prefix.to_owned(),
             iron_rules: Vec::new(),
+            synthesizer_rules: Vec::new(),
             reasoning_prohibitions: Vec::new(),
             static_skill_guard: None,
             cmd_guard: None,
@@ -721,6 +746,7 @@ pub(crate) fn bake_frontier_static_skills(
     BakedFrontierSkills {
         static_prefix: combined_prefix,
         iron_rules: bundle.iron_rules,
+        synthesizer_rules: bundle.synthesizer_rules,
         reasoning_prohibitions: bundle.reasoning_prohibitions,
         static_skill_guard,
         cmd_guard,

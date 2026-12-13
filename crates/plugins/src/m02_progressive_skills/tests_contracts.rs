@@ -56,6 +56,7 @@ async fn m02_m07_env_error_retry_exhaustion_allows_stop_without_budget_exhaustio
             forbid_cmd_hint: None,
             on_stop_check: vec!["frontier_completeness".to_owned()],
             iron_rules: Vec::new(),
+            synthesizer_rules: Vec::new(),
             reasoning_prohibitions: Vec::new(),
             imprints: Vec::new(),
         },

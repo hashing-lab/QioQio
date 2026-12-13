@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::state_bridge::{BridgeSinkRecord, BridgeSinkReport, FrontierSinkHandle};
 
+use super::alias_overlay::register_surface_alias_overlay;
 use super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact_in_workdir};
 use super::carrier::{is_relative_service_route};
 use super::dimensions::{WaitCondition, extract_target_host, normalize_host_key};
@@ -78,6 +79,8 @@ pub enum SinkRecordKind {
     Lease,
     #[serde(alias = "observed_endpoint")]
     ServiceIdentity,
+    #[serde(alias = "alias", alias = "overlay")]
+    AliasOverlay,
 }
 
 /// Canonical JSONL surface record accepted by `$QIOQIO_FRONTIER_SINK`, `M01` indexers, and `frontier_upsert`.
@@ -164,6 +167,18 @@ pub struct SinkServiceIdentityLine {
     pub mutability: Option<EndpointMutability>,
 }
 
+/// Typed append-only surface/carrier alias overlay line (`active_prefix` supersedes
+/// `supersedes_prefix` without deleting or mutating historical ledger records).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkAliasOverlayLine {
+    #[serde(alias = "active", alias = "new_prefix", alias = "into")]
+    pub active_prefix: String,
+    #[serde(alias = "supersedes", alias = "old_prefix", alias = "from")]
+    pub supersedes_prefix: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 fn default_lease_kind_str() -> String {
     "other".to_owned()
 }
@@ -193,11 +208,13 @@ pub struct FrontierSinkReport {
     pub services_rebound: usize,
     #[serde(default)]
     pub fences_released: usize,
+    #[serde(default)]
+    pub overlays_registered: usize,
 }
 
 impl FrontierSinkReport {
     /// Returns the total count of objective new discoveries (new surfaces, primitives,
-    /// deliverables, live leases, verified artifacts, or service rebinds) used by
+    /// deliverables, live leases, verified artifacts, service rebinds, or alias overlays) used by
     /// momentum-driven escalation.
     pub fn objective_gains(&self) -> usize {
         self.cells_created
@@ -206,6 +223,7 @@ impl FrontierSinkReport {
             .saturating_add(self.leases_registered)
             .saturating_add(self.artifacts_committed)
             .saturating_add(self.services_rebound)
+            .saturating_add(self.overlays_registered)
     }
 }
 
@@ -617,6 +635,32 @@ pub async fn ingest_frontier_sink_delta_extended(
                 match serde_json::from_value::<SinkServiceIdentityLine>(val) {
                     Ok(svc_line) if !svc_line.endpoint.trim().is_empty() => {
                         parsed_services.push(svc_line);
+                    }
+                    _ => report.malformed_skipped += 1,
+                }
+            }
+            SinkRecordKind::AliasOverlay => {
+                match serde_json::from_value::<SinkAliasOverlayLine>(val) {
+                    Ok(ov)
+                        if !ov.active_prefix.trim().is_empty()
+                            && !ov.supersedes_prefix.trim().is_empty() =>
+                    {
+                        if register_surface_alias_overlay(
+                            store,
+                            &ov.active_prefix,
+                            &ov.supersedes_prefix,
+                            ov.reason.as_deref(),
+                            Some(ev_fallback),
+                            author,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            report.records_ingested += 1;
+                            report.overlays_registered += 1;
+                        } else {
+                            report.malformed_skipped += 1;
+                        }
                     }
                     _ => report.malformed_skipped += 1,
                 }

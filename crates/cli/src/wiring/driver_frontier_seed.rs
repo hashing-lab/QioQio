@@ -14,7 +14,7 @@ use qioqio_core::{
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     FocusEscalationConfig, ProbeExpectedJson, ProbeProgressTracker, ProbeRuntimeGuardPlugin,
-    SlotGear, SlotGearController, build_cold_probe_scope_plugin,
+    SlotGear, SlotGearController, apply_probe_runtime_options, build_cold_probe_scope_plugin,
 };
 use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, ArtifactCommitRequest, EvidenceKind,
@@ -171,16 +171,17 @@ pub(super) async fn run_cold_seed_probe(
             Some(Arc::clone(&base_ctx.session)),
         )
         .with_gear_controller(Arc::clone(&seed_gear))
-        .with_inference_profiles(driver.pump().pump_config().inference_profiles.clone(), None)
-        .with_reasoning_prohibitions(driver.pump().reasoning_prohibitions().to_vec())
         .with_expected_json(ProbeExpectedJson::AnyJsonObject);
-        if let Some(sg) = shared_static_skill_guard {
-            seed_guard = seed_guard
-                .with_static_skill_guard(sg)
-                .with_initial_imprint_context(goal_prompt);
-        }
-        if let Some(tracker) = &seed_liveness {
-            seed_guard = seed_guard.with_liveness_tracker(Arc::clone(tracker));
+        seed_guard = apply_probe_runtime_options(
+            seed_guard,
+            driver.pump().runtime_options(),
+            driver.pump().pump_config().inference_profiles.clone(),
+            None,
+            &driver.config().worker_model,
+            SlotGear::Probe,
+        );
+        if shared_static_skill_guard.is_some() {
+            seed_guard = seed_guard.with_initial_imprint_context(goal_prompt);
         }
         pm.mount(Arc::new(seed_guard), &mut tmp)?;
     }

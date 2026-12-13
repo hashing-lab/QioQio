@@ -85,6 +85,14 @@
 | `model.reasoning_sandwich.verification` | `Enum` | `"high"` | `ReasoningEffort` |
 | `model.failover.cooldown_secs` | `u64` | `60` | 供应商容灾冷却窗口秒数 |
 | `model.failover.max_retries` | `usize` | `3` | 容灾最大重试次数 |
+| `model.model_overrides[]` | `Vec<ModelInferenceOverride>` | `[]` | 按 `model_pattern`（`*` 通配）声明模型族级推理治理覆盖（D9：未命中时保持旧默认行为） |
+| `...min_effort_floor` / `min_effort_floor_scope` | `Option<ReasoningEffort>` / `"all" \| "tool_turns"` | `None` / `"all"` | 最低档位保底及其作用范围；`"tool_turns"` 仅对可见工具非空的轮次托底，释放无工具 `WrapUp`（`Minimal` 熔断重试恒免托底） |
+| `...gateway_thinking_mode` | `"adapter_default" \| "anthropic_output_config_effort"` | `"adapter_default"` | 原生网关思考档位透传策略 |
+| `...role_efforts.{probe,focus,wrapup,synthesizer}` | `Option<ReasoningEffort>` | 全 `None` | 四角色独立推理强度 |
+| `...effort_policy.*` | `EffortPolicyOverride` | 全 `None`（关闭） | `focus_escalate_after_distinct_steps`、`focus_escalate_to`、`escalation_min_hold_turns`（迟滞）、`malformed_tool_retry`、`malformed_tool_sticky_turns`、`thinking_budget_tokens.{probe,focus,wrapup,synthesizer}`（网关拒收自动降级） |
+| `...reasoning_guard.{probe,focus,wrapup,synthesizer}` | `ReasoningGuardTierOverride` | 按档默认 | 各档位纯思考熔断上限 `max_reasoning_chars` / `max_reasoning_secs`（`0` 禁用对应轴），辅以 `salvage_head_chars`、`salvage_tail_chars`、`repetition_warmup_chars` |
+| `...reasoning_guard.soft_pacing.*` | `SoftPacingOverrideSpec` | 未配置（关闭） | 双水位软节拍与战役级 EMA：`probe_chars`/`probe_secs`/`focus_chars`/`focus_secs`、`watermark_unit`（`chars \| est_tokens`）、`ema_alpha_pct`、`soft_imprint_ttl_turns`、`hysteresis_clear_pct`、`hysteresis_clear_turns`、`cold_start_anchor` |
+| `...reasoning_guard.spin.*` | `SpinDetectorOverrideSpec` | `mode = "off"` | 内容级纯思考空转检测（S1 回显 / S2 符号密度 / S4 4-gram 新颖度）：`mode`（`off \| shadow \| enforce`）、`warmup_chars`、`window_chars`、`consecutive_windows`、`symbolic_density_min_pct`、`novelty_ratio_min_pct`、`context_echo_max_pct`、`min_cap_chars` |
 
 ### 2.3 `[scenario]`
 
@@ -240,6 +248,9 @@
 | | `max_debate_rounds` | `usize` | `2` | 校验硬约束：**必须 `<= 2`** |
 | | `max_concurrent_workers` | `usize` | `4` | 最大并发 Worker 数 |
 | | `allow_mixed_acp_native` | `bool` | `true` | 是否允许 Native 与 ACP 混合调度 |
+| | `frontier_pump_slice_chars` / `frontier_pump_focus_slice_chars` | `usize` / `Option<usize>` | `65536` / `None` | 冷 Worker `<frontier_probe_slice>` 字节预算（Focus 未设时沿用 Probe 预算） |
+| | `max_expanded_evidence_items` | `Option<usize>` | `None` | 倒金字塔切片中完整展开的高优证据条数上限，超出条目压为单行指针（`None` 全展开） |
+| | `max_mission_digest_chars` | `Option<usize>` | `None` | 任务描述超过此字符数时落盘 `mission_context.md`，切片仅保留摘要与路径 |
 | `m12_temporary_scaffolds` | `loop_detection_enabled` | `bool` | `true` | 重复工具调用检测 |
 | | `loop_window` | `usize` | `6` | 滑窗大小（运行期下限钳制为 `>= 2`） |
 | | `reflector_enabled` | `bool` | `true` | 纯文本犹豫与连续出错反思提示 |

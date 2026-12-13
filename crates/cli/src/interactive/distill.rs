@@ -341,8 +341,10 @@ pub fn build_distilled_skill_md(
         forbid_cmd_hint: None,
         on_stop_check: Vec::new(),
         iron_rules: Vec::new(),
+        synthesizer_rules: Vec::new(),
         prohibitions: Default::default(),
         imprints: Vec::new(),
+        imprint_files: Vec::new(),
     };
     let yaml_raw = yaml_serde::to_string(&fm)?;
     let yaml_clean = yaml_raw

@@ -739,6 +739,8 @@ async fn synthesizer_uses_streaming_heartbeat_path_with_uncapped_max_tokens_and_
             synth_prompt: "<synthesizer_input>check</synthesizer_input>".to_owned(),
             is_final: false,
             effort_override: None,
+            budget_tokens: None,
+            guard_limits: None,
             timeout_ms: 15_000,
             liveness: Some(&liveness),
         },

@@ -420,6 +420,15 @@ pub struct M11MultiAgentOrchestratorConfig {
     pub frontier_pump_timeout_secs: u64,
     #[serde(default = "default_frontier_pump_slice_chars")]
     pub frontier_pump_slice_chars: usize,
+    /// Optional larger slice budget for escalated `Focus` workers (`None` inherits `frontier_pump_slice_chars`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier_pump_focus_slice_chars: Option<usize>,
+    /// Optional cap on expanded evidence items in cold-worker slices; remaining items project as single-line pointers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expanded_evidence_items: Option<usize>,
+    /// Optional cap on inline `mission_context` chars before spilling the full text to `mission_context.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mission_digest_chars: Option<usize>,
     #[serde(default = "default_frontier_pump_extension_steps")]
     pub frontier_pump_extension_steps: usize,
     #[serde(default = "default_frontier_pump_extension_timeout_secs")]
@@ -440,6 +449,9 @@ pub struct M11MultiAgentOrchestratorConfig {
     pub frontier_pump_hard_loop_stall_limit: Option<usize>,
     #[serde(default = "default_frontier_pump_competitive_yield_steps")]
     pub frontier_pump_competitive_yield_steps: Option<usize>,
+    /// Optional consecutive zero-variance distinct non-delta steps before yielding a `Focus` slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontier_pump_zero_variance_yield_steps: Option<usize>,
     #[serde(default = "default_frontier_pump_uncontested_focus_max_steps")]
     pub frontier_pump_uncontested_focus_max_steps: usize,
     #[serde(default = "default_frontier_pump_uncontested_focus_wall_secs")]
@@ -472,6 +484,9 @@ impl Default for M11MultiAgentOrchestratorConfig {
             frontier_pump_max_steps: default_frontier_pump_max_steps(),
             frontier_pump_timeout_secs: default_frontier_pump_timeout_secs(),
             frontier_pump_slice_chars: default_frontier_pump_slice_chars(),
+            frontier_pump_focus_slice_chars: None,
+            max_expanded_evidence_items: None,
+            max_mission_digest_chars: None,
             frontier_pump_extension_steps: default_frontier_pump_extension_steps(),
             frontier_pump_extension_timeout_secs: default_frontier_pump_extension_timeout_secs(),
             frontier_pump_max_extensions: default_frontier_pump_max_extensions(),
@@ -482,6 +497,7 @@ impl Default for M11MultiAgentOrchestratorConfig {
             frontier_pump_focus_min_grace_steps: default_frontier_pump_focus_min_grace_steps(),
             frontier_pump_hard_loop_stall_limit: default_frontier_pump_hard_loop_stall_limit(),
             frontier_pump_competitive_yield_steps: default_frontier_pump_competitive_yield_steps(),
+            frontier_pump_zero_variance_yield_steps: None,
             frontier_pump_uncontested_focus_max_steps:
                 default_frontier_pump_uncontested_focus_max_steps(),
             frontier_pump_uncontested_focus_wall_secs:
@@ -633,6 +649,18 @@ fn default_synth_max_cells() -> usize {
     60
 }
 
+fn default_synth_incremental_max_cells() -> usize {
+    24
+}
+
+fn default_aspect_exhaustion_waves() -> u32 {
+    2
+}
+
+fn default_aspect_exhaustion_invocations() -> usize {
+    8
+}
+
 fn default_synth_max_evidence() -> usize {
     36
 }
@@ -684,8 +712,14 @@ pub struct M14FrontierLedgerConfig {
     pub max_slices_per_synthesis: usize,
     #[serde(default = "default_synth_max_cells")]
     pub synth_max_cells: usize,
+    #[serde(default = "default_synth_incremental_max_cells")]
+    pub synth_incremental_max_cells: usize,
     #[serde(default = "default_synth_max_evidence")]
     pub synth_max_evidence: usize,
+    #[serde(default = "default_aspect_exhaustion_waves")]
+    pub aspect_exhaustion_waves: u32,
+    #[serde(default = "default_aspect_exhaustion_invocations")]
+    pub aspect_exhaustion_invocations: usize,
     #[serde(default = "default_synthesizer_timeout_secs")]
     pub synthesizer_timeout_secs: u64,
     #[serde(default = "default_synthesizer_final_timeout_secs")]
@@ -719,7 +753,10 @@ impl Default for M14FrontierLedgerConfig {
             synthesizer_primitive_threshold: default_synthesizer_primitive_threshold(),
             max_slices_per_synthesis: default_max_slices_per_synthesis(),
             synth_max_cells: default_synth_max_cells(),
+            synth_incremental_max_cells: default_synth_incremental_max_cells(),
             synth_max_evidence: default_synth_max_evidence(),
+            aspect_exhaustion_waves: default_aspect_exhaustion_waves(),
+            aspect_exhaustion_invocations: default_aspect_exhaustion_invocations(),
             synthesizer_timeout_secs: default_synthesizer_timeout_secs(),
             synthesizer_final_timeout_secs: default_synthesizer_final_timeout_secs(),
             max_protocol_invariants: default_max_protocol_invariants(),

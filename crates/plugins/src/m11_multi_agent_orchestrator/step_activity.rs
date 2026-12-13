@@ -83,6 +83,32 @@ impl QueueCompetitionMode {
     }
 }
 
+/// Coarse domain-agnostic structural bucket `(exit_code, is_error, len_log2_bucket, line_log2_bucket)`
+/// used to detect homogeneous zero-variance probing across distinct tool arguments.
+pub type OutputStructureSig = (Option<i32>, bool, u8, u8);
+
+fn log2_bucket(n: usize) -> u8 {
+    if n == 0 {
+        0
+    } else {
+        (usize::BITS - n.leading_zeros()) as u8
+    }
+}
+
+pub fn compute_output_structure_sig(
+    exit_code: Option<i32>,
+    is_error: bool,
+    output_content: &str,
+) -> OutputStructureSig {
+    let trimmed = output_content.trim();
+    (
+        exit_code,
+        is_error,
+        log2_bucket(trimmed.len()),
+        log2_bucket(trimmed.lines().count()),
+    )
+}
+
 /// Pure observable tool invocation record fed into [`StepActivityMonitor`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolStepObservation {
@@ -92,6 +118,7 @@ pub struct ToolStepObservation {
     pub exit_code: Option<i32>,
     pub is_error: bool,
     pub output_digest: String,
+    pub output_structure_sig: OutputStructureSig,
     pub ledger_delta: bool,
 }
 
@@ -112,6 +139,7 @@ impl ToolStepObservation {
             exit_code,
             is_error,
             output_digest: fnv1a_hex(output_content.as_bytes()),
+            output_structure_sig: compute_output_structure_sig(exit_code, is_error, output_content),
             ledger_delta,
         }
     }
@@ -130,6 +158,7 @@ pub struct StepActivitySnapshot {
     pub last_kind: StepActivityKind,
     pub distinct_since_delta: usize,
     pub loop_stall_steps: usize,
+    pub homogeneous_non_delta_streak: usize,
     pub observed_steps: usize,
 }
 
@@ -139,12 +168,14 @@ pub struct StepActivityMonitor {
     window_size: usize,
     recent_calls: VecDeque<(String, String)>,
     last_error_sig: Option<(String, String)>,
+    last_output_structure_sig: Option<OutputStructureSig>,
     last_non_delta_tool_streak: Option<(String, usize)>,
     tool_error_streaks: BTreeMap<String, usize>,
     last_step_recorded: Option<usize>,
     last_step_kind: StepActivityKind,
     distinct_since_delta: usize,
     loop_stall_steps: usize,
+    homogeneous_non_delta_streak: usize,
     observed_steps: usize,
 }
 
@@ -155,12 +186,14 @@ impl StepActivityMonitor {
             window_size: cap,
             recent_calls: VecDeque::with_capacity(cap),
             last_error_sig: None,
+            last_output_structure_sig: None,
             last_non_delta_tool_streak: None,
             tool_error_streaks: BTreeMap::new(),
             last_step_recorded: None,
             last_step_kind: StepActivityKind::DistinctAction,
             distinct_since_delta: 0,
             loop_stall_steps: 0,
+            homogeneous_non_delta_streak: 0,
             observed_steps: 0,
         }
     }
@@ -170,7 +203,9 @@ impl StepActivityMonitor {
         self.last_step_kind = StepActivityKind::LedgerDelta;
         self.distinct_since_delta = 0;
         self.loop_stall_steps = 0;
+        self.homogeneous_non_delta_streak = 0;
         self.last_error_sig = None;
+        self.last_output_structure_sig = None;
         self.last_non_delta_tool_streak = None;
     }
 
@@ -254,13 +289,29 @@ impl StepActivityMonitor {
                 StepActivityKind::LedgerDelta => {
                     self.distinct_since_delta = 0;
                     self.loop_stall_steps = 0;
+                    self.homogeneous_non_delta_streak = 0;
+                    self.last_output_structure_sig = None;
                 }
                 StepActivityKind::DistinctAction => {
                     self.distinct_since_delta = self.distinct_since_delta.saturating_add(1);
                     self.loop_stall_steps = 0;
+                    if self.last_output_structure_sig == Some(obs.output_structure_sig) {
+                        self.homogeneous_non_delta_streak =
+                            self.homogeneous_non_delta_streak.saturating_add(1);
+                    } else {
+                        self.last_output_structure_sig = Some(obs.output_structure_sig);
+                        self.homogeneous_non_delta_streak = 1;
+                    }
                 }
                 StepActivityKind::RepeatedOrFailing => {
                     self.loop_stall_steps = self.loop_stall_steps.saturating_add(1);
+                    if self.last_output_structure_sig == Some(obs.output_structure_sig) {
+                        self.homogeneous_non_delta_streak =
+                            self.homogeneous_non_delta_streak.saturating_add(1);
+                    } else {
+                        self.last_output_structure_sig = Some(obs.output_structure_sig);
+                        self.homogeneous_non_delta_streak = 1;
+                    }
                 }
             }
         } else {
@@ -271,6 +322,8 @@ impl StepActivityMonitor {
                     self.last_step_kind = StepActivityKind::LedgerDelta;
                     self.distinct_since_delta = 0;
                     self.loop_stall_steps = 0;
+                    self.homogeneous_non_delta_streak = 0;
+                    self.last_output_structure_sig = None;
                 }
                 (StepActivityKind::RepeatedOrFailing, StepActivityKind::DistinctAction) => {
                     self.last_step_kind = StepActivityKind::DistinctAction;
@@ -289,6 +342,7 @@ impl StepActivityMonitor {
             last_kind: self.last_step_kind,
             distinct_since_delta: self.distinct_since_delta,
             loop_stall_steps: self.loop_stall_steps,
+            homogeneous_non_delta_streak: self.homogeneous_non_delta_streak,
             observed_steps: self.observed_steps,
         }
     }

@@ -22,28 +22,33 @@ use crate::m02_progressive_skills::{
 };
 
 use crate::m14_frontier_ledger::artifacts::ArtifactKind;
-use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::ledger::{
-    EvidenceKind, InvariantPriority, InvariantScope, ProtocolInvariant, ReopenScope,
+    EvidenceKind, InvariantPriority, InvariantScope, ReopenScope,
 };
-use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierUpdateKind};
-use crate::m14_frontier_ledger::policy::{FrontierWavePhase, ProbeDisposition, ScopeDescriptor};
+use crate::m14_frontier_ledger::matrix::FrontierUpdateKind;
+use crate::m14_frontier_ledger::policy::{ProbeDisposition, ScopeDescriptor};
 use crate::m14_frontier_ledger::scheduler::count_active_carriers;
 use crate::m14_frontier_ledger::sink::{
     FRONTIER_SINK_ENV_VAR, SinkIngestContext, ingest_frontier_sink_delta_extended,
 };
 
+use super::effort_policy::{EffortPolicyConfig, WorkerEffortController, role_to_guard_tier};
 use super::frontier_pump_gear::{
     ActiveLlmCallGuard, FrontierInferenceProfiles, InferenceRole, SlotGearController,
     StepBudgetDecision,
 };
 use super::reasoning_imprint::{
-    ProbeImprintBridge, ReasoningImprintTracker, format_slice_budget_clock,
+    ProbeImprintBridge, ReasoningImprintTracker, format_slice_budget_clock_with_think,
 };
+use super::reasoning_pacing::{CampaignPacingBoard, ReasoningPacingConfig};
 use super::step_activity::ToolStepObservation;
 use super::slice_projection::{
-    DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook, SliceProjectionConfig,
-    SliceProjectionInput, render_probe_slice_structured,
+    DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook,
+};
+pub use super::slice_projection::{
+    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
+    render_probe_slice_prompt_with_budget, render_probe_slice_prompt_with_facts,
+    render_probe_slice_prompt_with_invariants, render_probe_slice_prompt_with_workdir,
 };
 
 pub const MAX_PROBE_SLICE_CHARS: usize = DEFAULT_MAX_PROBE_SLICE_BYTES;
@@ -138,137 +143,6 @@ pub struct ProbeVerdict {
     pub expandable: Option<bool>,
     #[serde(default)]
     pub summary: String,
-}
-
-/// Renders the stateless ~1k-token `<frontier_probe_slice>` dynamic work order for a single
-/// `(surface_key, dimension)` probe without leaking global history or parent turns.
-pub fn render_probe_slice_prompt(
-    cell: &FrontierCell,
-    active_assets: &[AssetLeaseRecord],
-    iron_rules: &[String],
-    max_steps: usize,
-) -> String {
-    render_probe_slice_prompt_with_facts(cell, active_assets, &[], iron_rules, max_steps)
-}
-
-pub fn render_probe_slice_prompt_with_facts(
-    cell: &FrontierCell,
-    active_assets: &[AssetLeaseRecord],
-    core_facts: &[String],
-    iron_rules: &[String],
-    max_steps: usize,
-) -> String {
-    render_probe_slice_prompt_with_budget(
-        cell,
-        active_assets,
-        core_facts,
-        iron_rules,
-        max_steps,
-        MAX_PROBE_SLICE_CHARS,
-    )
-}
-
-pub fn render_probe_slice_prompt_with_budget(
-    cell: &FrontierCell,
-    active_assets: &[AssetLeaseRecord],
-    core_facts: &[String],
-    iron_rules: &[String],
-    max_steps: usize,
-    max_slice_chars: usize,
-) -> String {
-    render_probe_slice_prompt_for_phase(
-        cell,
-        FrontierWavePhase::BreadthFirst,
-        active_assets,
-        core_facts,
-        iron_rules,
-        max_steps,
-        max_slice_chars,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_probe_slice_prompt_for_phase(
-    cell: &FrontierCell,
-    phase: FrontierWavePhase,
-    active_assets: &[AssetLeaseRecord],
-    core_facts: &[String],
-    iron_rules: &[String],
-    max_steps: usize,
-    max_slice_chars: usize,
-) -> String {
-    render_probe_slice_prompt_with_invariants(
-        cell,
-        phase,
-        &[],
-        active_assets,
-        core_facts,
-        iron_rules,
-        max_steps,
-        max_slice_chars,
-    )
-}
-
-/// Renders the zero-free-text `<frontier_probe_slice>` injecting verified global
-/// [`ProtocolInvariant`] rules, `already_tried_scopes`, active assets, and objective evidence.
-#[allow(clippy::too_many_arguments)]
-pub fn render_probe_slice_prompt_with_invariants(
-    cell: &FrontierCell,
-    phase: FrontierWavePhase,
-    invariants: &[ProtocolInvariant],
-    active_assets: &[AssetLeaseRecord],
-    core_facts: &[String],
-    iron_rules: &[String],
-    max_steps: usize,
-    max_slice_chars: usize,
-) -> String {
-    render_probe_slice_prompt_with_workdir(
-        cell,
-        phase,
-        invariants,
-        active_assets,
-        core_facts,
-        iron_rules,
-        max_steps,
-        max_slice_chars,
-        None,
-    )
-}
-
-/// Same as [`render_probe_slice_prompt_with_invariants`] while optionally injecting the exact
-/// execution `work_dir` so cold workers never guess non-existent directories or waste step 1.
-#[allow(clippy::too_many_arguments)]
-pub fn render_probe_slice_prompt_with_workdir(
-    cell: &FrontierCell,
-    phase: FrontierWavePhase,
-    invariants: &[ProtocolInvariant],
-    active_assets: &[AssetLeaseRecord],
-    core_facts: &[String],
-    iron_rules: &[String],
-    max_steps: usize,
-    max_slice_chars: usize,
-    work_dir: Option<&std::path::Path>,
-) -> String {
-    render_probe_slice_structured(SliceProjectionInput {
-        cell,
-        phase,
-        mission_context: None,
-        invariants,
-        active_assets,
-        artifacts: &[],
-        prior_invocations: &[],
-        evidence: &[],
-        curations: &[],
-        fallback_core_facts: core_facts,
-        iron_rules,
-        max_steps,
-        work_dir,
-        artifacts_dir: None,
-        config: SliceProjectionConfig {
-            max_slice_bytes: max_slice_chars.max(256),
-            ..SliceProjectionConfig::default()
-        },
-    })
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -545,9 +419,11 @@ pub struct ProbeRuntimeGuardPlugin {
     gear_controller: Option<Arc<SlotGearController>>,
     inference_profiles: Option<FrontierInferenceProfiles>,
     reasoning_effort_override: Option<ReasoningEffort>,
+    effort_controller: Option<WorkerEffortController>,
     liveness: Option<Arc<crate::state_bridge::LivenessTracker>>,
     reasoning_imprint: ReasoningImprintTracker,
     imprint_bridge: ProbeImprintBridge,
+    is_resumed_session: bool,
 }
 
 impl ProbeRuntimeGuardPlugin {
@@ -578,10 +454,17 @@ impl ProbeRuntimeGuardPlugin {
             gear_controller: None,
             inference_profiles: None,
             reasoning_effort_override: None,
+            effort_controller: None,
             liveness: None,
             reasoning_imprint: ReasoningImprintTracker::default(),
             imprint_bridge: ProbeImprintBridge::default(),
+            is_resumed_session: false,
         }
+    }
+
+    pub fn with_session_resume(mut self, resumed: bool) -> Self {
+        self.is_resumed_session = resumed;
+        self
     }
 
     pub fn with_reasoning_prohibitions(mut self, prohibitions: Vec<String>) -> Self {
@@ -664,6 +547,33 @@ impl ProbeRuntimeGuardPlugin {
         self
     }
 
+    pub fn with_effort_policy(
+        mut self,
+        policy: EffortPolicyConfig,
+        profiles: FrontierInferenceProfiles,
+        reasoning_effort_override: Option<ReasoningEffort>,
+    ) -> Self {
+        self.effort_controller = Some(WorkerEffortController::new(
+            policy,
+            profiles.clone(),
+            reasoning_effort_override,
+        ));
+        self.inference_profiles = Some(profiles);
+        self.reasoning_effort_override = reasoning_effort_override;
+        self
+    }
+
+    pub fn with_reasoning_pacing(
+        mut self,
+        config: ReasoningPacingConfig,
+        model: impl Into<String>,
+        tier: qioqio_llm::ReasoningGuardTier,
+        board: Option<Arc<CampaignPacingBoard>>,
+    ) -> Self {
+        self.reasoning_imprint = self.reasoning_imprint.with_pacing(config, model, tier, board);
+        self
+    }
+
     fn should_wrap_up(&self, step: usize) -> bool {
         if let Some(ctrl) = &self.gear_controller {
             return ctrl.evaluate_step_boundary(step) == StepBudgetDecision::EnterWrapUp;
@@ -717,6 +627,9 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         _start: &mut AgentStartContext,
     ) -> CoreResult<HookDecision> {
         self.imprint_bridge.on_before_agent(&ctx.session_id);
+        if self.is_resumed_session {
+            self.imprint_bridge.on_session_resume(&ctx.session_id);
+        }
         Ok(HookDecision::Continue)
     }
 
@@ -735,13 +648,38 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         let mut injected_parts: Vec<String> = Vec::new();
         let mut active_gear = None;
         let mut loop_stall_steps = 0usize;
-        if let Some(ctrl) = &self.gear_controller {
-            let snap = ctrl.snapshot(model_ctx.step);
-            active_gear = Some(snap.gear);
-            loop_stall_steps = snap.loop_stall_steps;
-            injected_parts.push(format_slice_budget_clock(snap));
+        let mut zero_variance_streak = 0usize;
+        let mut distinct_since_delta = 0usize;
+        let snap = self.gear_controller.as_ref().map(|ctrl| {
+            let s = ctrl.snapshot(model_ctx.step);
+            active_gear = Some(s.gear);
+            loop_stall_steps = s.loop_stall_steps;
+            zero_variance_streak = ctrl.activity_snapshot().homogeneous_non_delta_streak;
+            distinct_since_delta = s.distinct_since_delta;
+            s
+        });
+        let role = if wrapping {
+            InferenceRole::WrapUp
+        } else {
+            self.gear_controller
+                .as_ref()
+                .map_or(InferenceRole::Probe, |c| c.active_role())
+        };
+        self.reasoning_imprint.set_tier(role_to_guard_tier(role));
+        let escalated = self
+            .effort_controller
+            .as_ref()
+            .is_some_and(|ec| ec.is_escalation_active_for(role, distinct_since_delta));
+        let pacing_directive = self
+            .reasoning_imprint
+            .next_turn_directive_for_step(model_ctx.step, wrapping, escalated);
+        if let Some(s) = snap {
+            injected_parts.push(format_slice_budget_clock_with_think(
+                s,
+                self.reasoning_imprint.last_think_telemetry(),
+            ));
         }
-        if let Some(imprint) = self.reasoning_imprint.next_turn_directive(wrapping) {
+        if let Some(imprint) = pacing_directive {
             injected_parts.push(imprint);
         }
         let visible_tools =
@@ -751,6 +689,7 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             model_ctx.step,
             active_gear,
             loop_stall_steps,
+            zero_variance_streak,
             model_ctx.messages,
             wrapping,
             visible_tools.as_ref(),
@@ -772,11 +711,21 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             .gear_controller
             .as_ref()
             .map(|c| ActiveLlmCallGuard::enter(c.llm_call_active_flag()));
-        if let Some(profiles) = &self.inference_profiles {
-            let role = self
+        let role = self
+            .gear_controller
+            .as_ref()
+            .map_or(InferenceRole::Probe, |c| c.active_role());
+        if let Some(ec) = &self.effort_controller {
+            let distinct = self
                 .gear_controller
                 .as_ref()
-                .map_or(InferenceRole::Probe, |c| c.active_role());
+                .map_or(0, |c| c.activity_snapshot().distinct_since_delta);
+            let hook = self.reasoning_imprint.hook();
+            return ec
+                .wrap_model_call_next(req, role, distinct, Some(&hook), next)
+                .await;
+        }
+        if let Some(profiles) = &self.inference_profiles {
             let prof = profiles.for_role(role);
             let eff = match role {
                 InferenceRole::WrapUp => prof.reasoning_effort,
@@ -785,8 +734,6 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                     .unwrap_or(prof.reasoning_effort),
             };
             req.reasoning_effort = Some(eff);
-            // Respect explicit profile max_tokens only if configured; default `None` leaves the
-            // model's full output ceiling uncapped.
             if let Some(mt) = prof.max_tokens {
                 req.max_tokens = Some(mt);
             }
@@ -794,9 +741,9 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 req.temperature = Some(temp);
             }
         }
-        qioqio_llm::scope_reasoning_salvage_hook(
-            self.reasoning_imprint.hook(),
-            next.call(req),
+        qioqio_llm::scope_reasoning_guard_tier(
+            role_to_guard_tier(role),
+            qioqio_llm::scope_reasoning_call_hook(self.reasoning_imprint.hook(), next.call(req)),
         )
         .await
     }
@@ -903,10 +850,14 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                     step_ledger_delta = true;
                     hook.progress.record_gains(gains, rep.cells_created);
                     hook.progress.record_gain_call_id(call_id.as_str());
+                    if let Some(ec) = &self.effort_controller {
+                        ec.record_ledger_delta();
+                    }
                 }
             }
         }
         let mut loop_stall_steps = 0usize;
+        let mut zero_variance_streak = 0usize;
         if let Some(ctrl) = &self.gear_controller {
             let obs = ToolStepObservation::from_call_and_output(
                 step_now,
@@ -918,7 +869,9 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 step_ledger_delta,
             );
             let _ = ctrl.record_tool_activity(obs);
-            loop_stall_steps = ctrl.activity_snapshot().loop_stall_steps;
+            let act_snap = ctrl.activity_snapshot();
+            loop_stall_steps = act_snap.loop_stall_steps;
+            zero_variance_streak = act_snap.homogeneous_non_delta_streak;
         }
         self.imprint_bridge.on_tool_completed(
             &ctx.session_id,
@@ -928,6 +881,7 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             &out,
             step_ledger_delta,
             loop_stall_steps,
+            zero_variance_streak,
         );
         if let Some(parent) = &self.parent_session {
             let mut summary_out = out.clone();

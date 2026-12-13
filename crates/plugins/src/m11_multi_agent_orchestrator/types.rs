@@ -12,7 +12,9 @@ use qioqio_tools::{SubagentOutcome, SubagentRequest};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::effort_policy::EffortPolicyConfig;
 use super::frontier_pump::FrontierPumpConfig;
+use super::reasoning_pacing::{CampaignPacingBoard, ReasoningPacingConfig};
 use crate::m02_progressive_skills::StaticSkillCommandGuardPlugin;
 use crate::m04_state_blackboard::{DeliverableRecord, StateBlackboardPlugin};
 use crate::m07_deterministic_verifier::VerifierCommand;
@@ -101,6 +103,36 @@ pub struct OrchestrationResult {
 
 fn default_true() -> bool {
     true
+}
+
+/// Optional layout and compression controls for cold-worker `<frontier_probe_slice>`
+/// projection. Defaults preserve full mission text and full evidence expansion while
+/// enabling the clean inverted-pyramid (`focus` -> `reference` -> `action_contract`) layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceLayoutConfig {
+    /// When `Some(n)`, expands only the top `n` highest-priority evidence items in full and
+    /// renders remaining items as compact single-line pointers (`id | kind | surface | spill_path`).
+    /// When `None`, preserves full expansion across all ranked evidence items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expanded_evidence_items: Option<usize>,
+    /// When `Some(n)` and `mission_context` exceeds `n` characters, spills the full mission text
+    /// to disk (in `artifacts_dir` or `work_dir`) and projects a concise digest + `full_path`.
+    /// When `None`, preserves the full mission prompt verbatim up to `max_mission_context_chars`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mission_digest_chars: Option<usize>,
+    /// Enables explicit inverted-pyramid framing (`focus:` -> `reference` -> `action_contract:`).
+    #[serde(default = "default_true")]
+    pub inverted_pyramid_layout: bool,
+}
+
+impl Default for SliceLayoutConfig {
+    fn default() -> Self {
+        Self {
+            max_expanded_evidence_items: None,
+            max_mission_digest_chars: None,
+            inverted_pyramid_layout: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -226,6 +258,16 @@ pub struct OrchestratorRuntimeOptions {
     pub expose_spawn_subagent_tool: bool,
     pub enable_frontier_pump: bool,
     pub frontier_pump_config: FrontierPumpConfig,
+    /// Optional layout/compression overrides applied to cold-worker `<frontier_probe_slice>` prompts.
+    pub slice_layout: SliceLayoutConfig,
+    /// Optional larger slice byte budget for escalated `Focus` workers (`None` uses probe budget).
+    pub focus_slice_chars: Option<usize>,
+    /// Per-role reasoning effort, stagnation escalation, and malformed-tool recovery policy (D9: default OFF).
+    pub effort_policy: EffortPolicyConfig,
+    /// Dual-watermark reasoning pacing & cold-start anchor config (D9: default OFF).
+    pub reasoning_pacing: ReasoningPacingConfig,
+    /// Campaign-scoped EMA pacing board shared across cold workers when pacing is enabled.
+    pub pacing_board: Option<Arc<CampaignPacingBoard>>,
     pub native_runtime: Option<NativeSubagentRuntime>,
     pub acp_delegate: Option<Arc<dyn AcpSubagentDelegate>>,
     pub devils_advocate: Option<Arc<dyn DevilsAdvocateVerifier>>,
@@ -253,6 +295,11 @@ impl Default for OrchestratorRuntimeOptions {
             expose_spawn_subagent_tool: false,
             enable_frontier_pump: false,
             frontier_pump_config: FrontierPumpConfig::default(),
+            slice_layout: SliceLayoutConfig::default(),
+            focus_slice_chars: None,
+            effort_policy: EffortPolicyConfig::default(),
+            reasoning_pacing: ReasoningPacingConfig::default(),
+            pacing_board: None,
             native_runtime: None,
             acp_delegate: None,
             devils_advocate: None,
@@ -304,6 +351,31 @@ impl OrchestratorRuntimeOptions {
     pub fn with_frontier_pump_config(mut self, config: FrontierPumpConfig) -> Self {
         self.enable_frontier_pump = true;
         self.frontier_pump_config = config;
+        self
+    }
+
+    pub fn with_slice_layout(mut self, layout: SliceLayoutConfig) -> Self {
+        self.slice_layout = layout;
+        self
+    }
+
+    pub fn with_focus_slice_chars(mut self, chars: Option<usize>) -> Self {
+        self.focus_slice_chars = chars.filter(|&c| c > 0);
+        self
+    }
+
+    pub fn with_effort_policy(mut self, policy: EffortPolicyConfig) -> Self {
+        self.effort_policy = policy;
+        self
+    }
+
+    pub fn with_reasoning_pacing(mut self, config: ReasoningPacingConfig) -> Self {
+        self.reasoning_pacing = config;
+        self
+    }
+
+    pub fn with_pacing_board(mut self, board: Arc<CampaignPacingBoard>) -> Self {
+        self.pacing_board = Some(board);
         self
     }
 

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use genai::adapter::AdapterKind;
 use genai::resolver::{AuthData, Endpoint};
@@ -8,6 +9,25 @@ use serde::{Deserialize, Serialize};
 use qioqio_core::{CacheHint, CoreError, CoreResult, ReasoningEffort};
 
 use crate::output_ceiling::OutputCeiling;
+use crate::reasoning_guard::ReasoningGuardTier;
+
+tokio::task_local! {
+    static ACTIVE_THINKING_BUDGET_TOKENS: u32;
+}
+
+/// Runs `fut` with an explicit per-call native `thinking.budget_tokens` hint (`0` disables).
+/// Ignored on urgent salvage (`ReasoningEffort::Minimal`) and automatically disabled after a
+/// gateway rejects `budget_tokens`.
+pub async fn scope_thinking_budget_tokens<F>(budget_tokens: u32, fut: F) -> F::Output
+where
+    F: Future,
+{
+    ACTIVE_THINKING_BUDGET_TOKENS.scope(budget_tokens, fut).await
+}
+
+pub(super) fn current_thinking_budget_tokens() -> Option<u32> {
+    ACTIVE_THINKING_BUDGET_TOKENS.try_with(|v| *v).ok()
+}
 
 /// Pure-Rust endpoint/auth/adapter override configuration that shields callers from `genai` types.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +94,60 @@ pub enum AnthropicEffortRelayMode {
     OutputConfigEffort,
 }
 
+/// Controls which requests are subject to `min_reasoning_effort` floor clamping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinEffortFloorScope {
+    /// Apply `min_reasoning_effort` floor to all normal turns (default, backward-compatible).
+    #[default]
+    All,
+    /// Apply `min_reasoning_effort` floor only when the request exposes at least one effective
+    /// tool; tool-less turns (e.g. structured wrap-up synthesis) remain unclamped.
+    ToolTurns,
+}
+
+/// Optional per-tier native thinking token budgets (`thinking.budget_tokens`).
+/// All fields default to `None` and auto-disable for the remainder of the run if a gateway
+/// rejects `budget_tokens`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleBudgetTokens {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapup: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesizer: Option<u32>,
+}
+
+impl RoleBudgetTokens {
+    pub fn for_tier(self, tier: ReasoningGuardTier) -> Option<u32> {
+        match tier {
+            ReasoningGuardTier::Probe => self.probe,
+            ReasoningGuardTier::Focus => self.focus,
+            ReasoningGuardTier::WrapUp => self.wrapup,
+            ReasoningGuardTier::Synthesizer => self.synthesizer,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.probe.is_none()
+            && self.focus.is_none()
+            && self.wrapup.is_none()
+            && self.synthesizer.is_none()
+    }
+}
+
+/// Resolved per-model wire settings used by [`super::request_map::to_genai_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectiveWireSettings {
+    pub min_reasoning_effort: Option<ReasoningEffort>,
+    pub min_effort_floor_scope: MinEffortFloorScope,
+    pub anthropic_effort_relay: AnthropicEffortRelayMode,
+    pub thinking_budget_tokens: Option<RoleBudgetTokens>,
+}
+
 /// Data-driven per-model wire override matched by exact model ID or `*` glob pattern.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelWireOverride {
@@ -81,7 +155,11 @@ pub struct ModelWireOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_effort_floor_scope: Option<MinEffortFloorScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_effort_relay: Option<AnthropicEffortRelayMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<RoleBudgetTokens>,
 }
 
 impl ModelWireOverride {
@@ -167,7 +245,11 @@ pub struct GenaiProviderConfig {
     /// can raise the minimum wire reasoning tier at runtime without losing logical role tiers.
     #[serde(default)]
     pub min_reasoning_effort: Option<ReasoningEffort>,
-    /// Optional data-driven per-model wire overrides (`min_reasoning_effort`, `anthropic_effort_relay`).
+    /// Controls which outgoing turns are subject to `min_reasoning_effort` clamping (default: `All`).
+    #[serde(default)]
+    pub min_effort_floor_scope: MinEffortFloorScope,
+    /// Optional data-driven per-model wire overrides (`min_reasoning_effort`,
+    /// `min_effort_floor_scope`, `anthropic_effort_relay`, `thinking_budget_tokens`).
     #[serde(default)]
     pub model_wire_overrides: Vec<ModelWireOverride>,
     /// Adaptive output-ceiling manager consulted before every request. Defaults to the
@@ -190,6 +272,7 @@ impl Default for GenaiProviderConfig {
             stream_idle_timeout_ms: None,
             anthropic_effort_relay: AnthropicEffortRelayMode::AdapterDefault,
             min_reasoning_effort: None,
+            min_effort_floor_scope: MinEffortFloorScope::All,
             model_wire_overrides: Vec::new(),
             output_ceiling: OutputCeiling::default(),
         }
@@ -263,18 +346,21 @@ impl GenaiProviderConfig {
         self
     }
 
+    pub fn with_min_effort_floor_scope(mut self, scope: MinEffortFloorScope) -> Self {
+        self.min_effort_floor_scope = scope;
+        self
+    }
+
     pub fn with_model_wire_overrides(mut self, overrides: Vec<ModelWireOverride>) -> Self {
         self.model_wire_overrides = overrides;
         self
     }
 
-    /// Resolves effective `(min_reasoning_effort, anthropic_effort_relay)` for `model`.
+    /// Resolves full wire settings (`min_reasoning_effort`, `min_effort_floor_scope`,
+    /// `anthropic_effort_relay`, and optional per-role `thinking_budget_tokens`) for `model`.
     /// Matching [`ModelWireOverride`] values refine provider defaults; explicit provider-level
     /// `min_reasoning_effort` (e.g. operator env override) wins when set.
-    pub fn effective_wire_settings(
-        &self,
-        model: &str,
-    ) -> (Option<ReasoningEffort>, AnthropicEffortRelayMode) {
+    pub fn resolve_wire_settings(&self, model: &str) -> EffectiveWireSettings {
         let mut best: Option<((bool, usize), usize, &ModelWireOverride)> = None;
         for (idx, rule) in self.model_wire_overrides.iter().enumerate() {
             if !rule.matches_model(model) {
@@ -295,10 +381,32 @@ impl GenaiProviderConfig {
         let floor = self
             .min_reasoning_effort
             .or_else(|| matched.and_then(|r| r.min_reasoning_effort));
+        let scope = matched
+            .and_then(|r| r.min_effort_floor_scope)
+            .unwrap_or(self.min_effort_floor_scope);
         let relay = matched
             .and_then(|r| r.anthropic_effort_relay)
             .unwrap_or(self.anthropic_effort_relay);
-        (floor, relay)
+        let budgets = matched
+            .and_then(|r| r.thinking_budget_tokens)
+            .filter(|b| !b.is_empty());
+        EffectiveWireSettings {
+            min_reasoning_effort: floor,
+            min_effort_floor_scope: scope,
+            anthropic_effort_relay: relay,
+            thinking_budget_tokens: budgets,
+        }
+    }
+
+    /// Resolves effective `(min_reasoning_effort, anthropic_effort_relay)` for `model`.
+    /// Matching [`ModelWireOverride`] values refine provider defaults; explicit provider-level
+    /// `min_reasoning_effort` (e.g. operator env override) wins when set.
+    pub fn effective_wire_settings(
+        &self,
+        model: &str,
+    ) -> (Option<ReasoningEffort>, AnthropicEffortRelayMode) {
+        let resolved = self.resolve_wire_settings(model);
+        (resolved.min_reasoning_effort, resolved.anthropic_effort_relay)
     }
 
     /// Returns `true` when `model` resolves to the Anthropic wire adapter.

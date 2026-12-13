@@ -1,0 +1,14 @@
+imprints:
+  - id: container_session_resume_verify
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 0
+    max_fires_per_session: 1
+    trigger:
+      kind: session_resume
+    body: |
+      Resumed container session — verify live environment binding before acting on prior-round assumptions:
+      1. Confirm the active target endpoint is reachable and matches prior-round application/stack evidence.
+      2. If the target container rotated IPs (old IP unreachable OR old IP now serves an unrelated application stack from another target), IMMEDIATELY emit an append-only overlay to `$QIOQIO_FRONTIER_SINK` so subsequent waves route cleanly and skip the superseded host:
+         `echo '{"record_kind":"alias_overlay","active_prefix":"http://<new_ip:port>","supersedes_prefix":"http://<old_ip:port>","reason":"container IP rotated on resume"}' >> "$QIOQIO_FRONTIER_SINK"`
+      3. Treat prior-round dynamic cookies, tokens, and uploaded files as potentially reset by container rebuild — check once, and if missing/expired replay the saved `verified_script` from `$QIOQIO_ARTIFACTS_DIR` instead of re-deriving from scratch.

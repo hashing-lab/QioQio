@@ -379,3 +379,292 @@ async fn pure_reasoning_time_cap_measures_from_first_reasoning_delta_not_ttft() 
     assert_eq!(final_resp.unwrap().content, "ready");
     assert_eq!(guard.salvaged_count(), 0);
 }
+
+#[tokio::test]
+async fn explicit_guard_tier_overrides_effort_classification_and_falls_back_when_unset() {
+    let make_salvage_resp = || {
+        vec![
+            LlmStreamChunk::TextDelta("salvaged".to_owned()),
+            LlmStreamChunk::Done(text_response("salvaged", "test-model")),
+        ]
+    };
+    // 100 chars exceeds probe(80) and synthesizer(90), but stays under focus(500).
+    let medium_thought = "R".repeat(100);
+    let make_primary = |thought: String| {
+        vec![
+            LlmStreamChunk::ReasoningDelta(thought),
+            LlmStreamChunk::TextDelta("ok".to_owned()),
+            LlmStreamChunk::Done(text_response("ok", "test-model")),
+        ]
+    };
+
+    let inner = Arc::new(ScriptedStreamProvider::new(
+        vec![
+            // Call 1: Probe + Medium -> hits probe cap (80) -> salvaged
+            make_primary(medium_thought.clone()),
+            make_salvage_resp(),
+            // Call 2: Synthesizer + High -> hits dedicated synth cap (90) -> salvaged
+            make_primary(medium_thought.clone()),
+            make_salvage_resp(),
+            // Call 3: Unset tier + Medium -> falls back to classify_request_tier -> Focus (500) -> passes
+            make_primary(medium_thought.clone()),
+        ],
+        Duration::ZERO,
+    ));
+
+    let guard_cfg = ReasoningPhaseGuardConfig {
+        enabled: true,
+        probe: ReasoningPhaseLimits {
+            max_reasoning_chars: 80,
+            max_reasoning_secs: 0,
+        },
+        focus: ReasoningPhaseLimits {
+            max_reasoning_chars: 500,
+            max_reasoning_secs: 0,
+        },
+        wrapup: ReasoningPhaseLimits {
+            max_reasoning_chars: 60,
+            max_reasoning_secs: 0,
+        },
+        synthesizer: Some(ReasoningPhaseLimits {
+            max_reasoning_chars: 90,
+            max_reasoning_secs: 0,
+        }),
+        salvage_settle_delay_ms: 0,
+        repetition: RepetitionDetectorConfig::disabled(),
+        ..ReasoningPhaseGuardConfig::default()
+    };
+    let guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner) as Arc<dyn LlmProvider>,
+        guard_cfg,
+    );
+
+    // 1. Scoped Probe with Medium effort MUST enforce Probe cap (80), not Focus (500).
+    let mut s1 = scope_reasoning_guard_tier(
+        ReasoningGuardTier::Probe,
+        guard.stream(sample_request(ReasoningEffort::Medium)),
+    )
+    .await
+    .unwrap();
+    while s1.recv().await.is_some() {}
+    assert_eq!(guard.salvaged_count(), 1);
+
+    // 2. Scoped Synthesizer with High effort MUST enforce Synthesizer cap (90), not Focus (500).
+    let mut s2 = scope_reasoning_guard_tier(
+        ReasoningGuardTier::Synthesizer,
+        guard.stream(sample_request(ReasoningEffort::High)),
+    )
+    .await
+    .unwrap();
+    while s2.recv().await.is_some() {}
+    assert_eq!(guard.salvaged_count(), 2);
+
+    // 3. Unset task-local falls back to classify_request_tier (Medium -> Focus cap 500 -> no salvage).
+    let mut s3 = guard
+        .stream(sample_request(ReasoningEffort::Medium))
+        .await
+        .unwrap();
+    let mut resp3 = None;
+    while let Some(item) = s3.recv().await {
+        if let LlmStreamChunk::Done(resp) = item.unwrap() {
+            resp3 = Some(resp);
+        }
+    }
+    assert_eq!(resp3.unwrap().content, "ok");
+    assert_eq!(guard.salvaged_count(), 2);
+
+    // 4. When synthesizer limits are unspecified, limits_for(Synthesizer) inherits Focus budget.
+    let inherited = ReasoningPhaseGuardConfig {
+        focus: ReasoningPhaseLimits {
+            max_reasoning_chars: 22_000,
+            max_reasoning_secs: 140,
+        },
+        synthesizer: None,
+        ..ReasoningPhaseGuardConfig::default()
+    };
+    assert_eq!(
+        inherited.limits_for(ReasoningGuardTier::Synthesizer),
+        inherited.limits_for(ReasoningGuardTier::Focus)
+    );
+}
+
+#[tokio::test]
+async fn reasoning_observation_computes_est_tokens_cjk_ratio_tps_and_substantive_completion() {
+    // 40 ASCII chars (est 10 tokens) + 20 CJK chars (est 20 tokens) = 60 chars, 30 est_tokens,
+    // cjk_ratio = 20 / 60 = 1/3.
+    let ascii_part = "a".repeat(40);
+    let cjk_part = "思".repeat(20);
+    let chunks = vec![
+        LlmStreamChunk::ReasoningDelta(ascii_part),
+        LlmStreamChunk::ReasoningDelta(cjk_part),
+        LlmStreamChunk::ToolCallDelta {
+            index: 0,
+            call_id: Some("call_obs_1".to_owned()),
+            name: Some("run_tool".to_owned()),
+            arguments_delta: r#"{"cmd":"check"}"#.to_owned(),
+        },
+        LlmStreamChunk::Done(LlmResponse {
+            content: String::new(),
+            reasoning_content: None,
+            tool_calls: vec![ToolCallSpec {
+                call_id: "call_obs_1".to_owned().into(),
+                name: "run_tool".to_owned(),
+                arguments: json!({"cmd": "check"}),
+                opaque_state: None,
+            }],
+            usage: TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 120,
+                cached_tokens: 512,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 30,
+            },
+            model: "test-model".to_owned(),
+            finish_reason: FinishReason::ToolCalls,
+            opaque_state: None,
+        }),
+    ];
+
+    let inner = Arc::new(ScriptedStreamProvider::new(
+        vec![chunks],
+        Duration::from_millis(10),
+    ));
+    let guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner) as Arc<dyn LlmProvider>,
+        ReasoningPhaseGuardConfig {
+            enabled: true,
+            salvage_settle_delay_ms: 0,
+            repetition: RepetitionDetectorConfig::disabled(),
+            ..ReasoningPhaseGuardConfig::default()
+        },
+    );
+
+    let hook = Arc::new(ReasoningCallHook::default());
+    let mut stream = scope_reasoning_call_hook(
+        Arc::clone(&hook),
+        scope_reasoning_guard_tier(
+            ReasoningGuardTier::Probe,
+            guard.stream(sample_request(ReasoningEffort::Medium)),
+        ),
+    )
+    .await
+    .unwrap();
+    while let Some(item) = stream.recv().await {
+        if matches!(item.unwrap(), LlmStreamChunk::Done(_)) {
+            break;
+        }
+    }
+
+    let obs = hook
+        .latest_observation()
+        .expect("observation must be recorded before Done is delivered");
+    assert_eq!(obs.tier, ReasoningGuardTier::Probe);
+    assert_eq!(obs.chars, 60);
+    assert_eq!(obs.est_tokens, 30);
+    assert!((obs.cjk_ratio - (20.0_f32 / 60.0_f32)).abs() < 1e-4);
+    assert!(obs.secs > 0.0, "expected positive elapsed secs, got {}", obs.secs);
+    assert!(obs.tps > 0.0 && obs.tps.is_finite());
+    assert!((obs.tps - (30.0_f32 / obs.secs)).abs() < 1.0);
+    assert_eq!(obs.ended_by, ReasoningEndedBy::Substantive);
+    assert_eq!(obs.spin, SpinObservation::default());
+    assert_eq!(obs.effort_wire.as_deref(), Some("medium"));
+    assert_eq!(obs.cache_read_tokens, Some(512));
+
+    let drained = hook.take_observations();
+    assert_eq!(drained, vec![obs.clone()]);
+    assert!(hook.take_observations().is_empty());
+    assert_eq!(hook.latest_observation(), Some(obs));
+}
+
+#[tokio::test]
+async fn reasoning_observation_reports_salvaged_and_stream_end_completions() {
+    let salvaged_primary = vec![
+        LlmStreamChunk::ReasoningDelta("x".repeat(80)),
+        LlmStreamChunk::ReasoningDelta("考".repeat(40)),
+        LlmStreamChunk::Done(text_response("never", "test-model")),
+    ];
+    let salvage_retry = vec![
+        LlmStreamChunk::TextDelta("salvaged-ok".to_owned()),
+        LlmStreamChunk::Done(text_response("salvaged-ok", "test-model")),
+    ];
+    let reasoning_only_done = vec![
+        LlmStreamChunk::ReasoningDelta("abcd".to_owned()),
+        LlmStreamChunk::Done(LlmResponse {
+            content: String::new(),
+            reasoning_content: Some("abcd".to_owned()),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                cached_tokens: 64,
+                ..TokenUsage::default()
+            },
+            model: "test-model".to_owned(),
+            finish_reason: FinishReason::Stop,
+            opaque_state: None,
+        }),
+    ];
+
+    let inner = Arc::new(ScriptedStreamProvider::new(
+        vec![salvaged_primary, salvage_retry, reasoning_only_done],
+        Duration::from_millis(5),
+    ));
+    let guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner) as Arc<dyn LlmProvider>,
+        ReasoningPhaseGuardConfig {
+            enabled: true,
+            wrapup: ReasoningPhaseLimits {
+                max_reasoning_chars: 100,
+                max_reasoning_secs: 0,
+            },
+            salvage_settle_delay_ms: 0,
+            repetition: RepetitionDetectorConfig::disabled(),
+            ..ReasoningPhaseGuardConfig::default()
+        },
+    );
+
+    let hook = Arc::new(ReasoningSalvageHook::default());
+    // 1. Salvaged call reports Salvaged(CharsExceeded) once (no duplicate for retry).
+    let mut s1 = scope_reasoning_salvage_hook(
+        Arc::clone(&hook),
+        scope_reasoning_guard_tier(
+            ReasoningGuardTier::WrapUp,
+            guard.stream(sample_request(ReasoningEffort::Low)),
+        ),
+    )
+    .await
+    .unwrap();
+    while s1.recv().await.is_some() {}
+
+    assert_eq!(hook.snapshot(), (1, Some(SalvageTrigger::CharsExceeded)));
+    let obs1 = hook.take_observations();
+    assert_eq!(obs1.len(), 1);
+    assert_eq!(obs1[0].tier, ReasoningGuardTier::WrapUp);
+    assert_eq!(obs1[0].chars, 120);
+    assert_eq!(obs1[0].est_tokens, 60); // 80/4 + 40
+    assert!((obs1[0].cjk_ratio - (40.0_f32 / 120.0_f32)).abs() < 1e-4);
+    assert_eq!(
+        obs1[0].ended_by,
+        ReasoningEndedBy::Salvaged(SalvageTrigger::CharsExceeded)
+    );
+    assert_eq!(obs1[0].effort_wire.as_deref(), Some("low"));
+    assert_eq!(obs1[0].cache_read_tokens, None);
+
+    // 2. Done without substantive delta reports StreamEnd with cache_read_tokens.
+    let mut s2 = scope_reasoning_call_hook(
+        Arc::clone(&hook),
+        scope_reasoning_guard_tier(
+            ReasoningGuardTier::WrapUp,
+            guard.stream(sample_request(ReasoningEffort::Low)),
+        ),
+    )
+    .await
+    .unwrap();
+    while s2.recv().await.is_some() {}
+
+    let obs2 = hook.take_observations();
+    assert_eq!(obs2.len(), 1);
+    assert_eq!(obs2[0].chars, 4);
+    assert_eq!(obs2[0].est_tokens, 1);
+    assert_eq!(obs2[0].cjk_ratio, 0.0);
+    assert_eq!(obs2[0].ended_by, ReasoningEndedBy::StreamEnd);
+    assert_eq!(obs2[0].cache_read_tokens, Some(64));
+}

@@ -122,6 +122,22 @@
   - `delta_tokens = without_scaffolds.total_tokens - baseline.total_tokens`（正值表示去掉脚手架后多耗费 Token，负值表示更省 Token）
   - `delta_latency_ms = without_scaffolds.latency_ms - baseline.latency_ms`
 
+### 2.3 强思考治理阶段闸门与过程质量护栏指标（G0–G5）
+
+针对强思考模型推理链治理的配对消融评估（配套离线脚本 `scripts/trace_think_share.py` 与 `scripts/trace_replay_effort.py`），除底线指标 **Pass@1 / 解题数**（按题配对允许波动 `±1` 内判为持平）外，同时监控速度指标与三项**过程质量护栏指标**（防智力断崖）：
+
+| 指标类别 | 指标名 | 定义 / 来源 | 闸门要求 |
+|---|---|---|---|
+| 思考占比与吞吐 | `think_share` | 纯思考耗时占 LLM 总耗时比例（按题配对中位数） | P0 上线（G2）较 G0 基线下降 `>= 20pp`；目标 `<= 40%` |
+| 冷启动思考量 | `cold_rc_p50` | `msgs == 1` 首轮纯思考字符数中位数 | 倒金字塔切片（G3）下降 `>= 50%` |
+| 缓存与稳定性 | `cache_read_pct` / `429_rate` | 缓存命中占比与网关限流率 | 保持高缓存命中；`429_rate <= 2%`（超限时优先降 `frontier_pump_concurrency` 至 `2`） |
+| 护栏 1 | `ledger_delta_rate` | 产生 M14 账本正向增量的工具调用占比 | 恶化不得超过 `15%` |
+| 护栏 2 | `steps_to_first_delta` | 冷 Worker 产出首个账本增量所需的步数 | 恶化（上升）不得超过 `15%` |
+| 护栏 3 | `loop_stall_rate` | 触发 `loop_stall` 或重复 `scope` 的比例 | 恶化（上升）不得超过 `15%` |
+| 空转精度 | `spin_precision` | Shadow 标注集（约 60 段）上 S1/S2/S4 空转判定的精确率 | 仅当 `precision >= 0.9`（G4）才允许由 `shadow` 切换至 `enforce`（G5） |
+
+若速度指标改善但任一过程质量护栏恶化超过 `15%`，判定为伤及有效推理，按配置回退对应开关（无需回滚代码）。
+
 ---
 
 ## 2.5 靶场资产（v0.7.0 `wt-bench-driven-skills` 合龙）

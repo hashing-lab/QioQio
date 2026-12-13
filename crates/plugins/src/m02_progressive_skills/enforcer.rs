@@ -43,6 +43,7 @@ pub struct ActiveSkillContract {
     pub forbid_cmd_hint: Option<String>,
     pub on_stop_check: Vec<String>,
     pub iron_rules: Vec<String>,
+    pub synthesizer_rules: Vec<String>,
     pub reasoning_prohibitions: Vec<String>,
     pub imprints: Vec<CompiledImprintRule>,
 }
@@ -196,6 +197,67 @@ pub fn messages_contain_forced_skill_sha(messages: &[ChatMessage], skill_name: &
     messages.iter().any(|m| m.content.contains(&needle))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ImprintFilePayload {
+    List(Vec<super::imprints::SkillImprintSpec>),
+    Wrapped {
+        imprints: Vec<super::imprints::SkillImprintSpec>,
+    },
+}
+
+fn load_modular_imprint_files(entry: &SkillEntry) -> Vec<super::imprints::SkillImprintSpec> {
+    if entry.frontmatter.imprint_files.is_empty() {
+        return Vec::new();
+    }
+    let Ok(canon_dir) = std::fs::canonicalize(&entry.skill_dir) else {
+        return Vec::new();
+    };
+    let mut loaded = Vec::new();
+    for rel in &entry.frontmatter.imprint_files {
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            tracing::warn!(
+                skill = %entry.frontmatter.name,
+                path = %rel.display(),
+                "ignoring unsafe imprint_files path escaping skill directory"
+            );
+            continue;
+        }
+        let candidate = entry.skill_dir.join(rel);
+        let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
+            tracing::warn!(
+                skill = %entry.frontmatter.name,
+                path = %rel.display(),
+                "imprint_files entry not found"
+            );
+            continue;
+        };
+        if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&canon_file) else {
+            continue;
+        };
+        match yaml_serde::from_str::<ImprintFilePayload>(&raw) {
+            Ok(ImprintFilePayload::List(items)) => loaded.extend(items),
+            Ok(ImprintFilePayload::Wrapped { imprints }) => loaded.extend(imprints),
+            Err(err) => {
+                tracing::warn!(
+                    skill = %entry.frontmatter.name,
+                    path = %rel.display(),
+                    error = %err,
+                    "ignoring malformed imprint_files YAML"
+                );
+            }
+        }
+    }
+    loaded
+}
+
 pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) -> ActiveSkillContract {
     let sha256 = sha256_hex(raw.as_bytes());
     let mut compiled = Vec::new();
@@ -217,6 +279,14 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         }
     }
     let iron_rules = extract_iron_rules(&entry.frontmatter, body);
+    let synthesizer_rules = entry
+        .frontmatter
+        .synthesizer_rules
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
     let reasoning_prohibitions = entry
         .frontmatter
         .prohibitions
@@ -226,7 +296,9 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let imprints = compile_skill_imprints(&entry.frontmatter.name, &entry.frontmatter.imprints);
+    let mut all_imprints = entry.frontmatter.imprints.clone();
+    all_imprints.extend(load_modular_imprint_files(entry));
+    let imprints = compile_skill_imprints(&entry.frontmatter.name, &all_imprints);
     ActiveSkillContract {
         name: entry.frontmatter.name.clone(),
         sha256,
@@ -241,6 +313,7 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
             .map(str::to_owned),
         on_stop_check: entry.frontmatter.on_stop_check.clone(),
         iron_rules,
+        synthesizer_rules,
         reasoning_prohibitions,
         imprints,
     }
@@ -562,6 +635,24 @@ impl StaticSkillCommandGuardPlugin {
         }
         self.with_session_mut(session_id, |slot| {
             slot.coordinator.on_stall_warning(loop_stall_steps);
+        });
+    }
+
+    pub fn on_zero_variance_streak(&self, session_id: &SessionId, streak: usize) {
+        if self.compiled_imprints.is_empty() || streak == 0 {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            slot.coordinator.on_zero_variance_streak(streak);
+        });
+    }
+
+    pub fn on_session_resume(&self, session_id: &SessionId) {
+        if self.compiled_imprints.is_empty() {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            slot.coordinator.on_session_resume();
         });
     }
 

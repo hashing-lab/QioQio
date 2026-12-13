@@ -1,0 +1,15 @@
+imprints:
+  - id: container_pivot_bridge_hypotheses
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: zero_variance_streak
+      min_steps: 6
+    require_context_regex: '(?i)(?:ssrf|url[_-]?fetch|redirect|127\.0\.0\.1|localhost|169\.254|postmessage|js[_-]?bridge|sandbox|prototype|vm2|isolated-vm|eval\(|iframe|electron|ipc)'
+    body: |
+      High-step zero variance on restricted fetch/sandbox surface — shift methodological dimension immediately:
+      - Restricted one-way GET / closed-port SSRF: test 302 redirect protocol/host switching, DNS/IP representation aliases (`0.0.0.0`, `[::ffff:127.0.0.1]`, octal/hex/decimal IP), CRLF header/request smuggling, alternative schemes (`file://`, `gopher://`, `dict://`, `http+unix://`), container/cloud metadata or local unix sockets & `/proc/self/{environ,cmdline,fd}`.
+      - JS runtime / bridge / sandbox boundary: inspect exposed host bindings, prototype chain traversal (`constructor.constructor`, `__proto__`, `Reflect`, `Error.prepareStackTrace`, `Symbol.hasInstance`), serialization/deserialization gadgets, and cross-origin `postMessage`/IPC origin checks.

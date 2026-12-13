@@ -771,6 +771,7 @@ async fn test_4_model_inference_override_decoupling_and_prefix_stability() {
                 probe: Some(ReasoningEffort::High),
                 focus: Some(ReasoningEffort::High),
                 synthesizer: Some(ReasoningEffort::High),
+                synthesizer_deep: None,
                 wrapup: Some(ReasoningEffort::Medium),
             },
             min_effort_floor: Some(ReasoningEffort::High),
@@ -789,7 +790,9 @@ async fn test_4_model_inference_override_decoupling_and_prefix_stability() {
                 salvage_head_chars: Some(12),
                 salvage_tail_chars: Some(12),
                 repetition_warmup_chars: None,
+                ..Default::default()
             }),
+            ..Default::default()
         },
         ModelInferenceOverride {
             model_pattern: "model-beta*".to_owned(),
@@ -797,6 +800,7 @@ async fn test_4_model_inference_override_decoupling_and_prefix_stability() {
                 probe: Some(ReasoningEffort::Low),
                 focus: Some(ReasoningEffort::Medium),
                 synthesizer: Some(ReasoningEffort::Low),
+                synthesizer_deep: None,
                 wrapup: Some(ReasoningEffort::Low),
             },
             min_effort_floor: None,
@@ -805,6 +809,7 @@ async fn test_4_model_inference_override_decoupling_and_prefix_stability() {
                 enabled: Some(false),
                 ..Default::default()
             }),
+            ..Default::default()
         },
     ];
     profile.validate().expect("override profile must validate");

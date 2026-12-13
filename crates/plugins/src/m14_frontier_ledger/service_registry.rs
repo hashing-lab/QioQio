@@ -369,6 +369,7 @@ pub async fn rebind_service_endpoints_batch(
                 }
                 // Rebinding directly satisfies the volatile rebind fence for this cell.
                 WaitCondition::AwaitingRebind { .. } | WaitCondition::None => WaitCondition::None,
+                other @ WaitCondition::AwaitingOrthogonalAspect { .. } => other,
             };
             changed = true;
         } else if matched_old.is_some()

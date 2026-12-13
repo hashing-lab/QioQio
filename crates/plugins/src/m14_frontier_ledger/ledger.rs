@@ -237,6 +237,23 @@ pub async fn record_evidence(
     }
 
     let storage_key = evidence_storage_key(key);
+    if input.kind == EvidenceKind::Deliverable {
+        let new_fp = canonical_deliverable_fingerprint(&input.value);
+        if !new_fp.is_empty()
+            && let Ok(existing_all) = load_active_evidence(store).await
+            && let Some(dup) = existing_all.into_iter().find(|r| {
+                r.kind == EvidenceKind::Deliverable
+                    && canonical_deliverable_fingerprint(&r.value) == new_fp
+            })
+        {
+            return Ok(EvidenceWriteOutcome {
+                storage_key: evidence_storage_key(&dup.key),
+                record: dup,
+                reopened_cells: Vec::new(),
+                superseded_keys: Vec::new(),
+            });
+        }
+    }
     let id = storage_key
         .strip_prefix(EVIDENCE_KEY_PREFIX)
         .unwrap_or(&storage_key)
@@ -331,6 +348,15 @@ pub async fn record_evidence(
     };
     if let Some(target) = target_surface.as_deref() {
         let _ = link_evidence_to_matching_cells(store, target, &record.id, &input.author).await;
+        if input.kind == EvidenceKind::Deliverable {
+            let _ = seal_deliverable_cells_for_surface(
+                store,
+                target,
+                evidence_event_id,
+                &input.author,
+            )
+            .await;
+        }
     }
     let unlocked = unlock_waiting_cells_on_evidence(
         store,
@@ -357,6 +383,49 @@ pub async fn record_evidence(
         reopened_cells,
         superseded_keys,
     })
+}
+
+async fn seal_deliverable_cells_for_surface(
+    store: &dyn BlackboardStore,
+    target_surface: &str,
+    evidence_event_id: &str,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    let target_norm = super::policy::normalize_surface_identity(target_surface);
+    if target_norm.is_empty() {
+        return Ok(0);
+    }
+    let cells = FrontierMatrix::load_all(store).await?;
+    let now = Utc::now();
+    let mut sealed = 0usize;
+    for mut cell in cells {
+        if super::policy::normalize_surface_identity(&cell.surface_key) != target_norm {
+            continue;
+        }
+        // Only seal already-evaluated cells (`ScopedTried` / `Verified`); never prematurely close
+        // unvisited `Uncovered` sibling aspects on the same surface or carrier.
+        if !matches!(
+            cell.state,
+            FrontierCellState::ScopedTried { .. } | FrontierCellState::Verified { .. }
+        ) {
+            continue;
+        }
+        if cell.is_sealed_deliverable() && matches!(cell.state, FrontierCellState::Verified { .. })
+        {
+            continue;
+        }
+        cell.set_sealed_deliverable(true);
+        if !matches!(cell.state, FrontierCellState::Verified { .. }) {
+            cell.state = FrontierCellState::Verified {
+                evidence_event_id: evidence_event_id.to_owned(),
+            };
+        }
+        cell.ledger_version = bump_ledger_version(store, author).await?;
+        cell.updated_at = now;
+        FrontierMatrix::write_cell(store, &cell, author).await?;
+        sealed += 1;
+    }
+    Ok(sealed)
 }
 
 fn is_root_only_surface(s: &str) -> bool {

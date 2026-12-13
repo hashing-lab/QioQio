@@ -23,16 +23,18 @@ pub use recommender::{
 };
 pub use schema::{
     AcpMcpInjectionMode, AcpPermissionPolicyConfig, AcpTemplate, BlackboardBackend,
-    BudgetProfileConfig, CURRENT_SCHEMA_VERSION, DriverKind, FailoverConfig, GatewayThinkingMode,
-    KNOWN_PLUGIN_IDS, M01ExactSearchConfig, M02ProgressiveSkillsConfig, M03DeferredToolsConfig,
-    M04StateBlackboardConfig, M05ContextHygieneConfig, M06SandboxIsolationConfig,
-    M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
-    M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
-    M13OutputCompressorConfig, M14FrontierLedgerConfig, ModelDefaultsConfig,
-    ModelInferenceOverride, NetworkPolicy, PluginConfigs, PluginsConfig, ProfileConfig,
-    ReasoningGuardOverride, ReasoningGuardTierOverride, ReasoningSandwichConfig, RoleBinding,
-    RoleEffortOverrides, SCAFFOLD_PLUGIN_IDS, SafetyConfig, SandboxConfig, ScenarioMetaConfig,
-    TopologyKind, UserAuxConfig, model_pattern_matches, select_model_override,
+    BudgetProfileConfig, CURRENT_SCHEMA_VERSION, DriverKind, EffortPolicyOverride, FailoverConfig,
+    GatewayThinkingMode, KNOWN_PLUGIN_IDS, M01ExactSearchConfig, M02ProgressiveSkillsConfig,
+    M03DeferredToolsConfig, M04StateBlackboardConfig, M05ContextHygieneConfig,
+    M06SandboxIsolationConfig, M07DeterministicVerifierConfig, M08CleanCriticConfig,
+    M09ModelRouterConfig, M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig,
+    M12TemporaryScaffoldsConfig, M13OutputCompressorConfig, M14FrontierLedgerConfig,
+    MinEffortFloorScope, ModelDefaultsConfig, ModelInferenceOverride, NetworkPolicy, PluginConfigs,
+    PluginsConfig, ProfileConfig, ReasoningGuardOverride, ReasoningGuardOverrideSpec,
+    ReasoningGuardTierOverride, ReasoningSandwichConfig, RoleBinding, RoleBudgetTokensOverride,
+    RoleEffortOverrides, RoleEffortsOverride, SCAFFOLD_PLUGIN_IDS, SafetyConfig, SandboxConfig,
+    ScenarioMetaConfig, SoftPacingOverrideSpec, SpinDetectorOverrideSpec, SpinMode, TopologyKind,
+    UserAuxConfig, WatermarkUnit, model_pattern_matches, select_model_override,
 };
 
 pub use qioqio_core::{

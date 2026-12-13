@@ -2,14 +2,18 @@ pub mod comm;
 pub mod comm_acp;
 pub mod comm_tools;
 pub mod delegate;
+pub mod effort_policy;
 pub mod frontier_pump;
 pub mod frontier_pump_commit;
 pub mod frontier_pump_gear;
 pub mod frontier_pump_slice;
+pub mod pacing_copy;
 pub mod reasoning_imprint;
+pub mod reasoning_pacing;
 pub mod roster_ctf;
 pub mod rosters;
 pub mod runtime;
+pub mod slice_layout;
 pub mod slice_projection;
 pub mod step_activity;
 pub mod tools;
@@ -52,10 +56,20 @@ pub use step_activity::{
     DEFAULT_UNCONTESTED_FOCUS_WALL_SECS, QueueCompetitionMode, StepActivityKind,
     StepActivityMonitor, StepActivitySnapshot, ToolStepObservation, canonical_args_digest,
 };
+pub use effort_policy::{
+    EffortPolicyConfig, RoleEffortPolicy, WorkerEffortController, WorkerEffortDecision,
+    resolve_synthesizer_decision, role_to_guard_tier,
+};
 pub use frontier_pump_slice::{
     ProbeExpectedJson, ProbeRuntimeGuardPlugin, compute_soft_wrap_after_secs,
 };
-pub use reasoning_imprint::{DEFAULT_IMPRINT_DECAY_TURNS, ReasoningImprintTracker};
+pub use reasoning_imprint::{
+    DEFAULT_IMPRINT_DECAY_TURNS, ReasoningImprintTracker, apply_probe_runtime_options,
+    format_slice_budget_clock_with_think,
+};
+pub use reasoning_pacing::{
+    CampaignPacingBoard, PacingLevel, ReasoningPacingConfig, WatermarkUnit,
+};
 
 /// Builds a `CompileExec`-scoped plugin for cold exploration probes (such as Wave 0 seed probes)
 /// so they execute direct tools without recursively invoking `spawn_subagent`.
@@ -75,13 +89,19 @@ pub use frontier_pump::{
     SliceProjectionConfig, SliceProjectionInput, parse_probe_verdict, render_probe_slice_prompt,
     render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_invariants,
     render_probe_slice_structured, render_probe_slice_structured_bundled,
+    render_probe_slice_structured_with_overlays,
+};
+pub use slice_layout::{
+    ACTION_CONTRACT_SECTION_HEADER, DEFAULT_PRIOR_INVOCATION_CONCLUSION_CHARS,
+    EXECUTION_DISCIPLINE_COPY, FOCUS_SECTION_HEADER, MISSION_CONTEXT_SPILL_FILENAME,
+    REFERENCE_SECTION_HEADER,
 };
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
     CtfVerificationOutcome, MultiAgentOrchestratorConfig, NativeSubagentRuntime,
     OrchestrationRequest, OrchestrationResult, OrchestrationTopology, OrchestratorRuntimeOptions,
-    PLUGIN_ID, RosterExecutionRequest, RosterExecutionResult, SubtaskSpec, TeamRosterPreset,
-    WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
+    PLUGIN_ID, RosterExecutionRequest, RosterExecutionResult, SliceLayoutConfig, SubtaskSpec,
+    TeamRosterPreset, WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
 };
 
 use comm_tools::{SteerSubagentTool, WaitSubagentTool};

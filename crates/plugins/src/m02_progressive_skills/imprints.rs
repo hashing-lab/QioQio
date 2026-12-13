@@ -246,6 +246,28 @@ impl RecencyImprintCoordinator {
         }
     }
 
+    pub fn on_session_resume(&mut self) {
+        for idx in 0..self.rules.len() {
+            if matches!(self.rules[idx].spec.trigger, ImprintTriggerSpec::SessionResume) {
+                self.activate_rule(idx, Some("session_resume".to_owned()));
+            }
+        }
+    }
+
+    pub fn on_zero_variance_streak(&mut self, streak: usize) {
+        if streak == 0 {
+            return;
+        }
+        for idx in 0..self.rules.len() {
+            if let ImprintTriggerSpec::ZeroVarianceStreak { min_steps } =
+                &self.rules[idx].spec.trigger
+                && streak >= (*min_steps).max(1)
+            {
+                self.activate_rule(idx, Some(format!("zero_variance_streak:{streak}")));
+            }
+        }
+    }
+
     pub fn on_gear_focus_enter(&mut self) {
         for idx in 0..self.rules.len() {
             if matches!(self.rules[idx].spec.trigger, ImprintTriggerSpec::GearFocusEnter) {
@@ -282,7 +304,8 @@ impl RecencyImprintCoordinator {
             .and_then(Value::as_str);
         let needs_serialized = self.rules.iter().any(|r| {
             r.suppress_on_history_re.is_some()
-                || (cmd_str.is_none() && r.cancel_on_args_re.is_some())
+                || (cmd_str.is_none()
+                    && (r.cancel_on_args_re.is_some() || r.trigger_args_re.is_some()))
         });
         let serialized_args = if needs_serialized {
             serde_json::to_string(outcome.arguments).unwrap_or_default()
@@ -362,9 +385,15 @@ impl RecencyImprintCoordinator {
             );
         }
 
-        // 3. Collect generic spill tags & timeout/detach signal once per tool outcome.
+        // 3. Collect generic spill tags, timeout/detach signal, and exit code once per outcome.
         let timed_out_or_detached = is_timeout_or_auto_detached(&outcome);
         let detected_spill_tags = collect_spill_tags(&outcome);
+        let exit_code: Option<i32> = outcome
+            .output_metadata
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let output_is_empty = outcome.output_content.trim().is_empty();
 
         // 4. Single-pass RegexSet scan over head+tail window for ToolOutputRegex triggers.
         let mut regex_matched_rules = vec![false; self.rules.len()];
@@ -471,10 +500,37 @@ impl RecencyImprintCoordinator {
                         should_fire = Some(format!("context_unlocked:{}", outcome.tool_name));
                     }
                 }
+                ImprintTriggerSpec::ToolCallOutcome {
+                    tool_names,
+                    exit_codes,
+                    empty_output,
+                    ..
+                } => {
+                    if !rule_busy && tool_name_matches(tool_names, outcome.tool_name) {
+                        let args_ok = self.rules[idx].trigger_args_re.as_ref().is_none_or(|re| {
+                            if let Some(cmd) = cmd_str {
+                                re.is_match(cmd)
+                            } else {
+                                !serialized_args.is_empty() && re.is_match(&serialized_args)
+                            }
+                        });
+                        let exit_ok = exit_codes.is_empty()
+                            || exit_code.is_some_and(|c| exit_codes.contains(&c));
+                        let empty_ok = empty_output.is_none_or(|want| output_is_empty == want);
+                        if args_ok && exit_ok && empty_ok {
+                            should_fire = Some(format!(
+                                "tool_call_outcome:{}:exit={:?}",
+                                outcome.tool_name, exit_code
+                            ));
+                        }
+                    }
+                }
                 ImprintTriggerSpec::ContractRejected
                 | ImprintTriggerSpec::StallWarning { .. }
                 | ImprintTriggerSpec::GearFocusEnter
-                | ImprintTriggerSpec::PostCompaction => {}
+                | ImprintTriggerSpec::PostCompaction
+                | ImprintTriggerSpec::SessionResume
+                | ImprintTriggerSpec::ZeroVarianceStreak { .. } => {}
             }
 
             if let Some(detail) = should_fire

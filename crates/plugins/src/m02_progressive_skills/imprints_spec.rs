@@ -17,6 +17,7 @@ pub const DEFAULT_OUTPUT_SCAN_TAIL_BYTES: usize = 8_192;
 pub const DEFAULT_MIN_CONSECUTIVE_ERRORS: usize = 1;
 pub const DEFAULT_MIN_FALLBACK_STREAK: usize = 3;
 pub const DEFAULT_MIN_STALL_STEPS: usize = 2;
+pub const DEFAULT_MIN_ZERO_VARIANCE_STEPS: usize = 6;
 
 fn default_decay_turns() -> u32 {
     DEFAULT_DECAY_TURNS
@@ -44,6 +45,10 @@ fn default_min_fallback_streak() -> usize {
 
 fn default_min_stall_steps() -> usize {
     DEFAULT_MIN_STALL_STEPS
+}
+
+fn default_min_zero_variance_steps() -> usize {
+    DEFAULT_MIN_ZERO_VARIANCE_STEPS
 }
 
 /// Priority ordering for active recency imprints (`Critical > High > Normal`).
@@ -117,6 +122,25 @@ pub enum ImprintTriggerSpec {
     /// Triggered once when a cold worker begins its slice (or when a context-gated cold-start
     /// card dynamically matches observed context mid-session).
     WorkerColdStart,
+    /// Triggered once at the start of a resumed session (when prior persisted ledger state exists).
+    SessionResume,
+    /// Triggered when a completed tool call matches `tool_names`, optional `args_regex`,
+    /// optional `exit_codes`, and/or `empty_output`.
+    ToolCallOutcome {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args_regex: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exit_codes: Vec<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        empty_output: Option<bool>,
+    },
+    /// Triggered when consecutive non-delta tool steps with homogeneous output structure reach `min_steps`.
+    ZeroVarianceStreak {
+        #[serde(default = "default_min_zero_variance_steps")]
+        min_steps: usize,
+    },
 }
 
 /// Declarative YAML-serializable recency imprint card authored in `SKILL.md`.
@@ -200,6 +224,7 @@ pub struct CompiledImprintRule {
     pub skill_name: String,
     pub spec: SkillImprintSpec,
     pub cancel_on_args_re: Option<Regex>,
+    pub trigger_args_re: Option<Regex>,
     pub require_context_re: Option<Regex>,
     pub suppress_on_history_re: Option<Regex>,
 }
@@ -259,6 +284,20 @@ pub fn compile_skill_imprints(
             );
             continue;
         }
+        let trigger_args_re = match &raw.trigger {
+            ImprintTriggerSpec::ToolCallOutcome { args_regex, .. } => {
+                match compile_strict_optional_regex(
+                    skill_name,
+                    &id,
+                    "trigger.args_regex",
+                    args_regex.as_deref(),
+                ) {
+                    Ok(re) => re,
+                    Err(()) => continue,
+                }
+            }
+            _ => None,
+        };
         let Ok(require_context_re) = compile_strict_optional_regex(
             skill_name,
             &id,
@@ -304,6 +343,7 @@ pub fn compile_skill_imprints(
             skill_name: skill_name.to_owned(),
             spec: normalized,
             cancel_on_args_re,
+            trigger_args_re,
             require_context_re,
             suppress_on_history_re,
         });
@@ -343,6 +383,21 @@ pub(crate) fn compute_rules_fingerprint(rules: &[CompiledImprintRule]) -> String
         buf.push(':');
         if let ImprintTriggerSpec::ToolOutputRegex { regex, .. } = &r.spec.trigger {
             buf.push_str(regex);
+        } else if let ImprintTriggerSpec::ToolCallOutcome {
+            args_regex,
+            exit_codes,
+            empty_output,
+            ..
+        } = &r.spec.trigger
+        {
+            if let Some(pat) = args_regex {
+                buf.push_str(pat);
+            }
+            buf.push_str(&format!("{exit_codes:?}:{empty_output:?}"));
+        } else if let ImprintTriggerSpec::ZeroVarianceStreak { min_steps } = &r.spec.trigger {
+            buf.push_str(&format!("zv:{min_steps}"));
+        } else if matches!(r.spec.trigger, ImprintTriggerSpec::SessionResume) {
+            buf.push_str("session_resume");
         }
         buf.push(':');
         if let Some(pat) = &r.spec.require_context_regex {

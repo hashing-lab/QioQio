@@ -1,0 +1,16 @@
+imprints:
+  - id: container_web_parser_quirks
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: zero_variance_streak
+      min_steps: 5
+    require_context_regex: '(?i)(?:https?://|\.php\b|x-powered-by|content-type|query\s*param|waf|filter|403|400|nginx|apache|flask|express|spring|next)'
+    body: |
+      Web/HTTP probing hit zero variance — stop tweaking identical payloads and test runtime/parser boundary differentials:
+      - PHP query/param mangling: `.` / space / `[` convert to `_` in `$_GET`/`$_POST`/`$_REQUEST` (e.g. `a.b=1` -> `a_b`, `a[b.c=1` preserves `.` after first `[` in PHP <8 / bypasses WAF matching `a_b` or `a.b`); test raw query vs `$_SERVER['QUERY_STRING']`.
+      - HPP & middleware differentials: duplicate parameter precedence (first vs last vs array across Nginx/WAF vs PHP/Node/Flask/Spring), `Content-Type` switching (`application/json` vs `x-www-form-urlencoded` vs `multipart/form-data`), path normalization (`..;/`, `%2f`, trailing dot/slash), and framework bypass headers (`X-Middleware-Subrequest`, `X-Original-URL`, `X-Forwarded-*`).
+      - Always verify underlying framework/runtime CVEs in `/opt/pocs` and `/root/nuclei-templates` instead of scraping static frontend bundles.

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,13 +18,16 @@ mod request_map;
 mod response_map;
 mod stream;
 mod stream_exec;
+#[cfg(test)]
+mod wire_policy_tests;
 
 pub use config::{
-    AnthropicEffortRelayMode, EndpointOverride, GenaiProviderConfig, ModelWireOverride,
+    AnthropicEffortRelayMode, EffectiveWireSettings, EndpointOverride, GenaiProviderConfig,
+    MinEffortFloorScope, ModelWireOverride, RoleBudgetTokens, scope_thinking_budget_tokens,
 };
 pub(crate) use config::model_glob_matches;
 use config::{apply_endpoint_override, longest_prefix_override};
-use request_map::{to_genai_options, to_genai_request};
+use request_map::{is_budget_tokens_unsupported_error, to_genai_options, to_genai_request};
 use response_map::from_genai_response;
 use stream_exec::hint_stream;
 
@@ -33,7 +37,10 @@ const OPAQUE_STATE_VERSION: u64 = 1;
 /// `CoreError`. The ceiling manager inspects the raw transport error to decide whether the
 /// same node can simply retry with a revised output cap.
 enum AttemptError {
-    Genai(genai::Error),
+    Genai {
+        err: genai::Error,
+        sent_budget_tokens: bool,
+    },
     Timeout(String),
     /// Already a `CoreError` with nothing left to learn from it.
     Surface(CoreError),
@@ -51,6 +58,7 @@ enum Next {
 pub struct GenaiLlmProvider {
     config: GenaiProviderConfig,
     client: Client,
+    budget_tokens_supported: AtomicBool,
 }
 
 impl std::fmt::Debug for GenaiLlmProvider {
@@ -100,7 +108,11 @@ impl GenaiLlmProvider {
         }
 
         let client = builder.build().map_err(map_genai_error)?;
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            client,
+            budget_tokens_supported: AtomicBool::new(true),
+        })
     }
 
     pub fn with_default_client() -> CoreResult<Self> {
@@ -109,6 +121,11 @@ impl GenaiLlmProvider {
 
     pub fn config(&self) -> &GenaiProviderConfig {
         &self.config
+    }
+
+    /// Returns `true` while `thinking.budget_tokens` has not been rejected by the upstream gateway.
+    pub fn budget_tokens_supported(&self) -> bool {
+        self.budget_tokens_supported.load(Ordering::Relaxed)
     }
 
     /// Adaptive output-ceiling manager consulted before every request.
@@ -215,9 +232,22 @@ impl GenaiLlmProvider {
             self.config.use_previous_response_id,
             coalesce_anthropic,
         );
-        let options = to_genai_options(request, &self.config, false, attempt.max_tokens);
+        let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
+        let built = to_genai_options(
+            request,
+            &self.config,
+            false,
+            attempt.max_tokens,
+            allow_budget,
+        );
+        let sent_budget_tokens = built.sent_budget_tokens;
+        if let Some(label) = &built.wire_effort_label {
+            crate::reasoning_guard::record_active_wire_effort(label);
+        }
 
-        let fut = self.client.exec_chat(model.as_str(), chat_req, Some(&options));
+        let fut = self
+            .client
+            .exec_chat(model.as_str(), chat_req, Some(&built.options));
         let resp = match deadline {
             Some(dl) => tokio::time::timeout_at(dl, fut)
                 .await
@@ -229,7 +259,10 @@ impl GenaiLlmProvider {
                 })?,
             None => fut.await,
         }
-        .map_err(AttemptError::Genai)?;
+        .map_err(|err| AttemptError::Genai {
+            err,
+            sent_budget_tokens,
+        })?;
 
         Ok(from_genai_response(resp, &model))
     }
@@ -245,6 +278,7 @@ impl LlmProvider for GenaiLlmProvider {
         let mut attempt = self.plan_request(&request).await;
         let (deadline, timeout_ms) = self.complete_deadline(&request);
         let mut budget = self.probe_budget();
+        let mut retried_budget_fallback = false;
         loop {
             match self.exec_complete(&request, &attempt, deadline, timeout_ms).await {
                 Ok(mut resp) => {
@@ -253,7 +287,23 @@ impl LlmProvider for GenaiLlmProvider {
                         .observe_response(&attempt, &mut resp);
                     return Ok(resp);
                 }
-                Err(AttemptError::Genai(err)) => {
+                Err(AttemptError::Genai {
+                    err,
+                    sent_budget_tokens,
+                }) => {
+                    if sent_budget_tokens
+                        && !retried_budget_fallback
+                        && is_budget_tokens_unsupported_error(&err)
+                    {
+                        self.budget_tokens_supported.store(false, Ordering::Relaxed);
+                        retried_budget_fallback = true;
+                        tracing::warn!(
+                            provider = %self.config.provider_id,
+                            model = %request.model,
+                            "gateway rejected thinking.budget_tokens; latching capability off and retrying effort-only"
+                        );
+                        continue;
+                    }
                     match self.handle_rejection(&request, &attempt, err, &mut budget)? {
                         Next::Retry(next) => attempt = next,
                         Next::Respond(resp) => return Ok(resp),
@@ -277,13 +327,30 @@ impl LlmProvider for GenaiLlmProvider {
             Self::deadline(&request)
         };
         let mut budget = self.probe_budget();
+        let mut retried_budget_fallback = false;
         let handshake = loop {
             match self
                 .open_stream(&request, &attempt, handshake_deadline, handshake_ms)
                 .await
             {
                 Ok(handshake) => break handshake,
-                Err(AttemptError::Genai(err)) => {
+                Err(AttemptError::Genai {
+                    err,
+                    sent_budget_tokens,
+                }) => {
+                    if sent_budget_tokens
+                        && !retried_budget_fallback
+                        && is_budget_tokens_unsupported_error(&err)
+                    {
+                        self.budget_tokens_supported.store(false, Ordering::Relaxed);
+                        retried_budget_fallback = true;
+                        tracing::warn!(
+                            provider = %self.config.provider_id,
+                            model = %request.model,
+                            "gateway rejected thinking.budget_tokens during stream handshake; latching capability off and retrying effort-only"
+                        );
+                        continue;
+                    }
                     match self.handle_rejection(&request, &attempt, err, &mut budget)? {
                         Next::Retry(next) => attempt = next,
                         Next::Respond(resp) => return Ok(hint_stream(resp)),

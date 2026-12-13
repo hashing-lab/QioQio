@@ -28,6 +28,7 @@ use tokio::task::JoinSet;
 
 use crate::m02_progressive_skills::{PLUGIN_ID as M02_PLUGIN_ID, StaticSkillCommandGuardPlugin};
 use crate::m04_state_blackboard::PLUGIN_ID as M04_PLUGIN_ID;
+use crate::m14_frontier_ledger::alias_overlay::load_surface_alias_overlays;
 use crate::m14_frontier_ledger::artifacts::{
     ARTIFACTS_DIR_ENV_VAR, ensure_artifacts_dir, load_artifacts_for_host,
 };
@@ -65,12 +66,16 @@ pub use super::frontier_pump_slice::{
     render_probe_slice_prompt_with_invariants, render_probe_slice_prompt_with_workdir,
 };
 use super::frontier_pump_slice::resolve_probe_evidence_id;
-use super::reasoning_imprint::{SliceImprintSeedInput, build_slice_imprint_seeds};
+use super::reasoning_imprint::{
+    SliceImprintSeedInput, apply_probe_runtime_options, build_slice_imprint_seeds,
+};
+use super::slice_layout::build_slice_projection_config;
 pub use super::slice_projection::{
     DEFAULT_EVIDENCE_CLIP_CHARS, DEFAULT_MAX_PROBE_SLICE_BYTES, DEFAULT_PROBE_EXTENSION_STEPS,
     DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, IsolatedWorkerDir,
     ProbeExtensionState, ProbeLiveSinkHook, ProbeProgressTracker, SliceProjectionConfig,
     SliceProjectionInput, render_probe_slice_structured, render_probe_slice_structured_bundled,
+    render_probe_slice_structured_with_overlays,
 };
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 
@@ -154,6 +159,9 @@ pub struct FrontierWaveOptions {
     /// Optional outer wall-clock ceiling (seconds) clamping Probe/Focus slot lifetimes so a single
     /// long Focus worker leaves headroom for Synthesizer curation before round budget exhaustion.
     pub max_wall_secs_cap: Option<u64>,
+    /// Marks the initial resumed wave when starting from a non-empty persisted `M14` ledger so
+    /// skill-declared `SessionResume` imprints activate once on resume.
+    pub is_resumed_session: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,6 +273,10 @@ impl FrontierPump {
 
     pub fn pump_config(&self) -> &FrontierPumpConfig {
         &self.pump_config
+    }
+
+    pub fn runtime_options(&self) -> &OrchestratorRuntimeOptions {
+        &self.options
     }
 
     pub fn reasoning_prohibitions(&self) -> &[String] {
@@ -504,6 +516,9 @@ impl FrontierPump {
             load_live_verified_assets(blackboard.as_ref(), health_timeout, &probe_agent).await?;
         let invariants = load_protocol_invariants(blackboard.as_ref()).await?;
         let evidence_items = load_active_evidence(blackboard.as_ref()).await?;
+        let alias_overlays = load_surface_alias_overlays(blackboard.as_ref())
+            .await
+            .unwrap_or_default();
         let raw_cell_host = extract_target_host(&cell.surface_key);
         let artifacts =
             load_artifacts_for_host(blackboard.as_ref(), raw_cell_host.as_deref()).await?;
@@ -598,7 +613,7 @@ impl FrontierPump {
         gear_controller.set_active_carriers(active_carriers);
         let effective_max_steps = gear_controller.current_step_budget();
 
-        let prompt = render_probe_slice_structured_bundled(
+        let prompt = render_probe_slice_structured_with_overlays(
             SliceProjectionInput {
                 cell: &cell,
                 phase,
@@ -614,37 +629,23 @@ impl FrontierPump {
                 max_steps: effective_max_steps,
                 work_dir: Some(&worker_cwd),
                 artifacts_dir: artifacts_dir.as_deref(),
-                config: SliceProjectionConfig {
-                    max_slice_bytes: self.pump_config.max_probe_slice_chars.max(512),
-                    evidence_clip_chars: self.pump_config.evidence_clip_chars.max(120),
-                    ..SliceProjectionConfig::default()
-                },
+                config: build_slice_projection_config(
+                    &self.pump_config,
+                    &self.options,
+                    gear_controller.gear(),
+                ),
             },
             &wave_opts.bundled_cells,
+            &alias_overlays,
         );
 
-        let mut parent_reads =
-            qioqio_tools::explicit_read_grants::list_session_read_grants(parent_session_id);
-        parent_reads.push(tool_ctx.workspace_root.clone());
-        if let Some(dir) = &artifacts_dir {
-            parent_reads.push(dir.clone());
-        }
-        qioqio_tools::explicit_read_grants::grant_session_read_paths(&probe_sid, parent_reads);
-        let mut parent_writes =
-            qioqio_tools::approved_write_scope::list_session_writable_roots(parent_session_id);
-        parent_writes.push(worker_cwd.clone());
-        qioqio_tools::approved_write_scope::grant_session_writable_roots(
-            &probe_sid,
-            parent_writes,
+        let _probe_grant_cleanup = super::slice_projection::ProbeSessionGrants::install(
+            parent_session_id,
+            probe_sid.clone(),
+            &tool_ctx.workspace_root,
+            artifacts_dir.as_deref(),
+            &worker_cwd,
         );
-        struct ProbeGrantCleanup(SessionId);
-        impl Drop for ProbeGrantCleanup {
-            fn drop(&mut self) {
-                qioqio_tools::explicit_read_grants::clear_session_read_grants(&self.0);
-                qioqio_tools::approved_write_scope::clear_session_writable_roots(&self.0);
-            }
-        }
-        let _probe_grant_cleanup = ProbeGrantCleanup(probe_sid.clone());
         let hard_deadlock_secs = gear_controller.deadlock_safety_cap_secs();
         let max_steps_ceiling = if max_steps == 0
             || (escalation_cfg.enabled
@@ -787,9 +788,15 @@ impl FrontierPump {
                         default_target_host: cell_host.clone(),
                         progress: Arc::clone(&progress_tracker),
                     })
-                    .with_gear_controller(Arc::clone(&gear_controller))
-                    .with_inference_profiles(profiles, wave_opts.reasoning_effort_override)
-                    .with_reasoning_prohibitions(self.options.reasoning_prohibitions.clone());
+                    .with_gear_controller(Arc::clone(&gear_controller));
+                    guard = apply_probe_runtime_options(
+                        guard,
+                        &self.options,
+                        profiles,
+                        wave_opts.reasoning_effort_override,
+                        &task.model,
+                        gear_controller.gear(),
+                    );
                     let (imprint_ctx, imprint_hist) =
                         build_slice_imprint_seeds(SliceImprintSeedInput {
                             mission_context: wave_opts.mission_context.as_deref(),
@@ -804,15 +811,10 @@ impl FrontierPump {
                             prior_invocations: &prior_invocations,
                             artifacts_dir: artifacts_dir.as_deref(),
                         });
-                    if let Some(sg) = &self.options.static_skill_guard {
-                        guard = guard.with_static_skill_guard(Arc::clone(sg));
-                    }
                     guard = guard
                         .with_initial_imprint_context(imprint_ctx)
-                        .with_initial_imprint_history(imprint_hist);
-                    if let Some(tracker) = &self.options.liveness_tracker {
-                        guard = guard.with_liveness_tracker(Arc::clone(tracker));
-                    }
+                        .with_initial_imprint_history(imprint_hist)
+                        .with_session_resume(wave_opts.is_resumed_session);
                     pm.mount(Arc::new(guard), &mut scope_reg)?;
                 }
 

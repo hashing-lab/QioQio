@@ -372,6 +372,7 @@ pub(super) async fn exec_run_inner(
     let assembled_frontier_ledger = assembled.frontier_ledger;
     let frontier_worker_static_prefix = assembled.frontier_worker_static_prefix;
     let forced_skill_iron_rules = assembled.forced_skill_iron_rules;
+    let forced_skill_synthesizer_rules = assembled.forced_skill_synthesizer_rules;
     let forced_skill_reasoning_prohibitions = assembled.forced_skill_reasoning_prohibitions;
     let mut frontier_seed_plugins: Vec<Arc<dyn qioqio_core::HarnessPlugin>> = Vec::new();
     if let Some(m02) = &assembled.progressive_skills {
@@ -623,7 +624,19 @@ pub(super) async fn exec_run_inner(
             let _ = base_ctx.session.pin_constraint(rule.clone()).await;
         }
         let mut driver_cfg = FrontierDriverConfig::from_profile(&profile);
-        let planning_prefix = driver_cfg.static_system_prefix.clone();
+        let planning_prefix = if forced_skill_synthesizer_rules.is_empty() {
+            driver_cfg.static_system_prefix.clone()
+        } else {
+            let rules_block = forced_skill_synthesizer_rules
+                .iter()
+                .map(|r| format!("- {r}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "{}\n\n<skill_synthesizer_rules>\n{rules_block}\n</skill_synthesizer_rules>",
+                driver_cfg.static_system_prefix
+            )
+        };
         driver_cfg.static_system_prefix = frontier_worker_static_prefix;
         driver_cfg.synthesizer_system_prefix = Some(planning_prefix);
         let driver = FrontierDriver::new(

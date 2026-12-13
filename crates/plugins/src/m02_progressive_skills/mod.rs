@@ -183,12 +183,18 @@ pub struct SkillFrontmatter {
     /// Optional concise iron rules pinned into M05 and propagated to subagents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub iron_rules: Vec<String>,
+    /// Optional domain planning rules baked into the stateless Synthesizer prefix at epoch 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synthesizer_rules: Vec<String>,
     /// Optional structured runtime prohibitions reinforced on guard triggers.
     #[serde(default, skip_serializing_if = "SkillProhibitions::is_empty")]
     pub prohibitions: SkillProhibitions,
     /// Optional structured recency imprint cards triggered dynamically by runtime signals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imprints: Vec<SkillImprintSpec>,
+    /// Optional relative YAML files inside the skill directory containing modular `SkillImprintSpec` cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imprint_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,6 +253,7 @@ pub struct ProgressiveSkillsPlugin {
 pub struct ForcedSkillsStaticBundle {
     pub prefix_block: String,
     pub iron_rules: Vec<String>,
+    pub synthesizer_rules: Vec<String>,
     pub reasoning_prohibitions: Vec<String>,
     pub contracts: Vec<ActiveSkillContract>,
     pub imprints: Vec<CompiledImprintRule>,
@@ -446,6 +453,8 @@ impl ProgressiveSkillsPlugin {
         let mut blocks = Vec::new();
         let mut iron_rules = Vec::new();
         let mut seen_rules = BTreeSet::new();
+        let mut synthesizer_rules = Vec::new();
+        let mut seen_synth_rules = BTreeSet::new();
         let mut reasoning_prohibitions = Vec::new();
         let mut seen_prohibitions = BTreeSet::new();
         let mut contracts = Vec::new();
@@ -488,6 +497,11 @@ impl ProgressiveSkillsPlugin {
                     iron_rules.push(pinned);
                 }
             }
+            for srule in &contract.synthesizer_rules {
+                if seen_synth_rules.insert(srule.clone()) {
+                    synthesizer_rules.push(srule.clone());
+                }
+            }
             for prohib in &contract.reasoning_prohibitions {
                 if seen_prohibitions.insert(prohib.clone()) {
                     reasoning_prohibitions.push(prohib.clone());
@@ -504,6 +518,7 @@ impl ProgressiveSkillsPlugin {
         ForcedSkillsStaticBundle {
             prefix_block: blocks.join("\n\n"),
             iron_rules,
+            synthesizer_rules,
             reasoning_prohibitions,
             contracts,
             imprints,

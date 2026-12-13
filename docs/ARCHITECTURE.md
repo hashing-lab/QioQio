@@ -148,7 +148,20 @@ External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with au
   - Legacy pre-`a085b06` embedded-history `UserInput` records (preserved verbatim on resume)
   - Gateway / Daemon large-file modularization governance
 
-## 9. Desktop and Gateway Implementation Map
+## 9. Reasoning Governance Architecture (Strong-Reasoning Models)
+
+To prevent runaway pure-reasoning chains without sacrificing KV-cache prefix hits (`PrefixStabilityGuard` epoch 0), `crates/core/` immutability, or domain-agnostic Rust invariants, reasoning governance is layered cleanly across `qioqio-llm`, `qioqio-plugins`, and `qioqio-profiles` (all new mechanisms default **OFF** per D9 and opt in declaratively via `[[model.model_overrides]]` or scenario profiles):
+
+1. **Explicit Guard Tier Decoupling (`crates/llm/src/reasoning_guard_obs.rs`, `reasoning_guard.rs`)**: Callers scope `ACTIVE_GUARD_TIER` (`Probe | Focus | WrapUp | Synthesizer`) via `scope_reasoning_guard_tier(...)` (falling back to legacy request classification only when absent). `ReasoningPhaseGuardProvider` enforces tier-specific pure-reasoning limits and emits structured `tracing` `reasoning_observation` events (`tier`, `chars`, `est_tokens`, `cjk_ratio`, `secs`, `tps`, `ended_by`, `spin{s1,s2,s4}`, `effort_wire`, `cache_read_tokens`) without mutating `events.jsonl`.
+2. **Scoped Effort Floor & Capability-Degrading Thinking Budgets (`crates/llm/src/genai_adapter/`)**: `MinEffortFloorScope::ToolTurns` protects tool-bearing turns against malformed tool calls while keeping tool-less WrapUp turns unclamped. Optional per-role `thinking_budget_tokens` degrades automatically via a per-provider `AtomicBool` capability latch if an upstream gateway rejects `thinking.budget_tokens`.
+3. **Per-Role Effort Policy & Hysteresis (`m11_multi_agent_orchestrator/effort_policy.rs`)**: `WorkerEffortController` assigns decoupled `probe / focus / wrapup / synthesizer` efforts, applies one-shot Focus stagnation escalation with `escalation_min_hold_turns` hysteresis (avoiding KV-cache message-prefix thrashing), self-heals unregistered tool names with bounded +1-effort retries + `visible_tools` ephemeral tail + sticky hold, and enforces single-recovery precedence (`scope_suppress_reasoning_salvage` prevents double-salvage).
+4. **Dual-Watermark Soft Pacing & Campaign EMA (`m11_multi_agent_orchestrator/{reasoning_pacing,pacing_copy}.rs`)**: `ReasoningPacingTracker` consumes `ReasoningCallHook` observations into levels `L0` (inline `think_last=X/budget=Y` on `[Slice Budget]`), `Cold` (`step==0` opening anchor coalesced into one tail block), `L1` (soft watermark numeric nudge with hysteresis clear), and `L2`/`L3` (post-salvage discipline). A campaign-scoped `CampaignPacingBoard` maintains `(model, tier)` EMA across cold workers while ignoring `Synthesizer`, `WrapUp`, errors, and gateway-degraded windows (`tps < 50%` baseline).
+5. **Inverted-Pyramid Cold Slices (`m11_multi_agent_orchestrator/slice_layout.rs`)**: Structures `<frontier_probe_slice>` top-to-bottom as `focus:` (exempt) -> `reference (consult on demand — do NOT summarize or restate):` (optional `mission_context.md` spill + top-N expanded evidence + compact pointers) -> `action_contract:` (exempt, domain-agnostic).
+6. **Content-Level Spin Detector (`crates/llm/src/reasoning_spin.rs`)**: Streaming fixed-memory `S1` context-echo, `S2` symbolic/numeric density (requiring digits/`0x` to avoid prose false positives), and `S4` 4-gram novelty checks run strictly during `PureReasoning` (immune once `TextDelta`/`ToolCallDelta` begins) in `Off | Shadow | Enforce` modes, defaulting to `Shadow` for precision calibration before enforcement.
+
+---
+
+## 10. Desktop and Gateway Implementation Map
 
 The public entry points stay stable. Add code beside the responsibility it extends rather than growing a facade.
 

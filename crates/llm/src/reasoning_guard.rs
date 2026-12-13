@@ -16,9 +16,8 @@
 //!   `ReasoningEffort::Minimal`, and dynamic tail prohibitions (skill-supplied or generic default).
 
 use std::collections::VecDeque;
-use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -29,7 +28,22 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub use crate::reasoning_guard_obs::{
+    ReasoningCallHook, ReasoningEndedBy, ReasoningGuardTier, ReasoningObservation,
+    ReasoningSalvageHook, SalvageTrigger, SpinObservation, current_reasoning_guard_tier,
+    current_reasoning_phase_limits, is_reasoning_salvage_suppressed, scope_reasoning_call_hook,
+    scope_reasoning_guard_tier, scope_reasoning_phase_limits, scope_reasoning_salvage_hook,
+    scope_suppress_reasoning_salvage,
+};
+pub(crate) use crate::reasoning_guard_obs::{effort_label, record_active_wire_effort};
+use crate::reasoning_guard_obs::{
+    ReasoningDeltaCounter, current_call_hook, emit_reasoning_observation, resolve_wire_effort,
+    scope_wire_effort_slot,
+};
 use crate::reasoning_repetition::{ReasoningRepetitionDetector, RepetitionDetectorConfig};
+use crate::reasoning_spin::{
+    ReasoningSpinDetector, SpinDetectorConfig, SpinDetectorOverride, SpinSignalKind,
+};
 
 pub const DEFAULT_PROBE_MAX_REASONING_CHARS: usize = 16_000;
 pub const DEFAULT_PROBE_MAX_REASONING_SECS: u64 = 90;
@@ -46,95 +60,12 @@ pub const DEFAULT_REASONING_PROHIBITION: &str = "PROHIBITED: Do NOT perform repe
 
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 
-tokio::task_local! {
-    static ACTIVE_SALVAGE_HOOK: Arc<ReasoningSalvageHook>;
-}
-
-/// Runs `fut` with a per-worker [`ReasoningSalvageHook`] bound in task-local scope so
-/// [`ReasoningPhaseGuardProvider::stream`] attributes salvage triggers accurately even when
-/// multiple concurrent workers share a single `Arc<dyn LlmProvider>`.
-pub async fn scope_reasoning_salvage_hook<F>(
-    hook: Arc<ReasoningSalvageHook>,
-    fut: F,
-) -> F::Output
-where
-    F: Future,
-{
-    ACTIVE_SALVAGE_HOOK.scope(hook, fut).await
-}
-
 /// Streaming output phase tracked per model call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamOutputPhase {
     PureReasoning,
     SubstantiveEmission,
-}
-
-/// Request tier selecting which pure-reasoning limits apply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningGuardTier {
-    Probe,
-    Focus,
-    WrapUp,
-}
-
-/// Reason why a pure-reasoning phase was cut short for salvage retry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SalvageTrigger {
-    CharsExceeded,
-    SecsExceeded,
-    RepetitiveSimulation,
-}
-
-impl SalvageTrigger {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CharsExceeded => "reasoning_chars_exceeded",
-            Self::SecsExceeded => "reasoning_secs_exceeded",
-            Self::RepetitiveSimulation => "reasoning_repetitive_simulation",
-        }
-    }
-
-    fn to_u8(self) -> u8 {
-        match self {
-            Self::CharsExceeded => 1,
-            Self::SecsExceeded => 2,
-            Self::RepetitiveSimulation => 3,
-        }
-    }
-
-    fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            1 => Some(Self::CharsExceeded),
-            2 => Some(Self::SecsExceeded),
-            3 => Some(Self::RepetitiveSimulation),
-            _ => None,
-        }
-    }
-}
-
-/// Per-worker atomic hook notified whenever a scoped [`ReasoningPhaseGuardProvider::stream`]
-/// call triggers salvage recovery.
-#[derive(Debug, Default)]
-pub struct ReasoningSalvageHook {
-    count: AtomicU64,
-    last_trigger: AtomicU8,
-}
-
-impl ReasoningSalvageHook {
-    pub fn record(&self, trigger: SalvageTrigger) {
-        self.last_trigger.store(trigger.to_u8(), Ordering::SeqCst);
-        self.count.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn snapshot(&self) -> (u64, Option<SalvageTrigger>) {
-        let count = self.count.load(Ordering::SeqCst);
-        let trigger = SalvageTrigger::from_u8(self.last_trigger.load(Ordering::SeqCst));
-        (count, trigger)
-    }
 }
 
 /// Soft pure-reasoning bounds for a single tier (`0` disables that axis).
@@ -151,7 +82,7 @@ impl ReasoningPhaseLimits {
 }
 
 /// Optional per-model override rule applied inside [`ReasoningPhaseGuardProvider`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningGuardModelOverride {
     pub model_pattern: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,20 +100,30 @@ pub struct ReasoningGuardModelOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapup_max_reasoning_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesizer_max_reasoning_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesizer_max_reasoning_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub salvage_head_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub salvage_tail_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repetition_warmup_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin: Option<SpinDetectorOverride>,
 }
 
 /// Typed configuration for [`ReasoningPhaseGuardProvider`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningPhaseGuardConfig {
     pub enabled: bool,
     pub probe: ReasoningPhaseLimits,
     pub focus: ReasoningPhaseLimits,
     pub wrapup: ReasoningPhaseLimits,
+    /// Optional dedicated limits for [`ReasoningGuardTier::Synthesizer`]; when `None`, inherits
+    /// [`Self::focus`] (including any matched model override on `focus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesizer: Option<ReasoningPhaseLimits>,
     pub salvage_head_chars: usize,
     pub salvage_tail_chars: usize,
     /// Brief settle pause after dropping a runaway upstream stream before opening the salvage
@@ -191,6 +132,8 @@ pub struct ReasoningPhaseGuardConfig {
     pub salvage_settle_delay_ms: u64,
     #[serde(default)]
     pub repetition: RepetitionDetectorConfig,
+    #[serde(default)]
+    pub spin: SpinDetectorConfig,
     /// Optional domain prohibitions sourced from active `SKILL.md` frontmatter
     /// (`prohibitions.on_reasoning_guard`); falls back to [`DEFAULT_REASONING_PROHIBITION`].
     #[serde(default)]
@@ -215,10 +158,12 @@ impl Default for ReasoningPhaseGuardConfig {
                 max_reasoning_chars: DEFAULT_WRAPUP_MAX_REASONING_CHARS,
                 max_reasoning_secs: DEFAULT_WRAPUP_MAX_REASONING_SECS,
             },
+            synthesizer: None,
             salvage_head_chars: DEFAULT_SALVAGE_HEAD_CHARS,
             salvage_tail_chars: DEFAULT_SALVAGE_TAIL_CHARS,
             salvage_settle_delay_ms: default_salvage_settle_delay_ms(),
             repetition: RepetitionDetectorConfig::default(),
+            spin: SpinDetectorConfig::default(),
             prohibitions: Vec::new(),
             model_overrides: Vec::new(),
         }
@@ -242,6 +187,7 @@ impl ReasoningPhaseGuardConfig {
             ReasoningGuardTier::Probe => self.probe,
             ReasoningGuardTier::Focus => self.focus,
             ReasoningGuardTier::WrapUp => self.wrapup,
+            ReasoningGuardTier::Synthesizer => self.synthesizer.unwrap_or(self.focus),
         }
     }
 
@@ -294,6 +240,18 @@ impl ReasoningPhaseGuardConfig {
         if let Some(v) = rule.wrapup_max_reasoning_secs {
             eff.wrapup.max_reasoning_secs = v;
         }
+        if rule.synthesizer_max_reasoning_chars.is_some()
+            || rule.synthesizer_max_reasoning_secs.is_some()
+        {
+            let mut synth = eff.synthesizer.unwrap_or(eff.focus);
+            if let Some(v) = rule.synthesizer_max_reasoning_chars {
+                synth.max_reasoning_chars = v;
+            }
+            if let Some(v) = rule.synthesizer_max_reasoning_secs {
+                synth.max_reasoning_secs = v;
+            }
+            eff.synthesizer = Some(synth);
+        }
         if let Some(v) = rule.salvage_head_chars {
             eff.salvage_head_chars = v;
         }
@@ -302,6 +260,9 @@ impl ReasoningPhaseGuardConfig {
         }
         if let Some(v) = rule.repetition_warmup_chars {
             eff.repetition.warmup_chars = v;
+        }
+        if let Some(spin_override) = rule.spin {
+            spin_override.apply_to(&mut eff.spin);
         }
         eff
     }
@@ -327,6 +288,7 @@ pub fn effective_reasoning_prohibitions(custom: &[String]) -> Vec<String> {
 pub struct ReasoningPhaseGuardMetrics {
     reasoning_phase_salvaged: AtomicU64,
     repetitive_simulation_salvaged: AtomicU64,
+    spin_salvaged: AtomicU64,
 }
 
 impl ReasoningPhaseGuardMetrics {
@@ -338,12 +300,22 @@ impl ReasoningPhaseGuardMetrics {
         self.repetitive_simulation_salvaged.load(Ordering::Relaxed)
     }
 
+    pub fn spin_salvaged_count(&self) -> u64 {
+        self.spin_salvaged.load(Ordering::Relaxed)
+    }
+
     fn record_salvage(&self, trigger: SalvageTrigger) {
         self.reasoning_phase_salvaged
             .fetch_add(1, Ordering::Relaxed);
-        if trigger == SalvageTrigger::RepetitiveSimulation {
-            self.repetitive_simulation_salvaged
-                .fetch_add(1, Ordering::Relaxed);
+        match trigger {
+            SalvageTrigger::RepetitiveSimulation => {
+                self.repetitive_simulation_salvaged
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            SalvageTrigger::SpinDetected => {
+                self.spin_salvaged.fetch_add(1, Ordering::Relaxed);
+            }
+            SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded => {}
         }
     }
 }
@@ -426,6 +398,35 @@ impl HeadTailAccumulator {
             head.to_owned()
         }
     }
+
+    /// Renders only the trailing reasoning excerpt (used when symbolic-density spin trips,
+    /// preserving any script or tool draft formed near the end of deliberation).
+    fn render_tail_only(&self) -> String {
+        if self.tail_limit == 0 {
+            return String::new();
+        }
+        let tail_str: String = if self.tail.len() >= self.tail_limit || self.head.is_empty() {
+            self.tail.iter().collect()
+        } else {
+            let need = self.tail_limit - self.tail.len();
+            let skip = self.head_chars.saturating_sub(need);
+            self.head
+                .chars()
+                .skip(skip)
+                .chain(self.tail.iter().copied())
+                .collect()
+        };
+        let tail = tail_str.trim();
+        if tail.is_empty() {
+            return String::new();
+        }
+        let omitted = self.total_chars.saturating_sub(tail.chars().count());
+        if omitted > 0 {
+            format!("[... {omitted} chars of earlier deliberation omitted ...]\n\n{tail}")
+        } else {
+            tail.to_owned()
+        }
+    }
 }
 
 /// Classifies an incoming [`LlmRequest`] into a [`ReasoningGuardTier`] using only typed request
@@ -468,6 +469,9 @@ fn build_salvage_request(
     let reason_summary = match reason {
         SalvageTrigger::RepetitiveSimulation => {
             "Your prior internal reasoning entered a repetitive manual calculation/simulation loop and was aborted early."
+        }
+        SalvageTrigger::SpinDetected => {
+            "Your prior internal reasoning stalled without forward progress and was aborted early."
         }
         SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded => {
             "Your prior internal deliberation exceeded the single-turn reasoning cap and was cut short."
@@ -541,32 +545,62 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
 
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
         let eff_cfg = self.config.effective_for_model(&request.model);
-        if !eff_cfg.enabled {
+        if !eff_cfg.enabled || is_reasoning_salvage_suppressed() {
             return self.inner.stream(request).await;
         }
-        let tier = classify_request_tier(&request);
-        let limits = eff_cfg.limits_for(tier);
-        if limits.is_unbounded() && !eff_cfg.repetition.is_enabled() {
+        let tier = current_reasoning_guard_tier().unwrap_or_else(|| classify_request_tier(&request));
+        let limits =
+            current_reasoning_phase_limits().unwrap_or_else(|| eff_cfg.limits_for(tier));
+        let call_hook = current_call_hook();
+        if limits.is_unbounded()
+            && !eff_cfg.repetition.is_enabled()
+            && !eff_cfg.spin.is_active()
+            && call_hook.is_none()
+        {
             return self.inner.stream(request).await;
         }
 
-        let call_hook = ACTIVE_SALVAGE_HOOK.try_with(Arc::clone).ok();
-        let mut primary_stream = self.inner.stream(request.clone()).await?;
+        let wire_effort_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let mut primary_stream = match scope_wire_effort_slot(
+            Arc::clone(&wire_effort_slot),
+            self.inner.stream(request.clone()),
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                let wire_effort = resolve_wire_effort(&wire_effort_slot, request.reasoning_effort);
+                let obs = ReasoningDeltaCounter::default().finish(
+                    tier,
+                    None,
+                    ReasoningEndedBy::Error,
+                    SpinObservation::default(),
+                    wire_effort,
+                    None,
+                );
+                emit_reasoning_observation(call_hook.as_deref(), obs);
+                return Err(err);
+            }
+        };
+        let wire_effort = resolve_wire_effort(&wire_effort_slot, request.reasoning_effort);
         let inner = Arc::clone(&self.inner);
         let metrics = Arc::clone(&self.metrics);
         let head_limit = eff_cfg.salvage_head_chars;
         let tail_limit = eff_cfg.salvage_tail_chars;
         let settle_delay_ms = eff_cfg.salvage_settle_delay_ms;
         let repetition_cfg = eff_cfg.repetition;
+        let mut spin_detector = ReasoningSpinDetector::new(eff_cfg.spin, &request.messages);
         let prohibitions = eff_cfg.prohibitions;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
         tokio::spawn(async move {
             let mut phase = StreamOutputPhase::PureReasoning;
             let mut acc = HeadTailAccumulator::new(head_limit, tail_limit);
+            let mut counter = ReasoningDeltaCounter::default();
             let mut rep_detector = ReasoningRepetitionDetector::new(repetition_cfg);
             let mut reasoning_started_at: Option<Instant> = None;
             let mut trigger: Option<SalvageTrigger> = None;
+            let mut frozen_obs: Option<ReasoningObservation> = None;
 
             loop {
                 let next_chunk = if phase == StreamOutputPhase::PureReasoning
@@ -596,12 +630,29 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                         if phase == StreamOutputPhase::PureReasoning && !delta.is_empty() {
                             let started = *reasoning_started_at.get_or_insert_with(Instant::now);
                             acc.push(&delta);
+                            counter.push(&delta);
                             let repetitive = rep_detector.push(&delta, acc.total_chars());
+                            let _ = spin_detector.push(&delta);
                             if tx.send(Ok(LlmStreamChunk::ReasoningDelta(delta))).await.is_err() {
+                                let obs = counter.finish(
+                                    tier,
+                                    reasoning_started_at,
+                                    ReasoningEndedBy::StreamEnd,
+                                    spin_detector.observation(),
+                                    wire_effort.clone(),
+                                    None,
+                                );
+                                emit_reasoning_observation(call_hook.as_deref(), obs);
                                 return;
                             }
                             if repetitive {
                                 trigger = Some(SalvageTrigger::RepetitiveSimulation);
+                                break;
+                            }
+                            if spin_detector
+                                .enforce_exceeded(limits.max_reasoning_chars, acc.total_chars())
+                            {
+                                trigger = Some(SalvageTrigger::SpinDetected);
                                 break;
                             }
                             if limits.max_reasoning_chars > 0
@@ -617,28 +668,106 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                 break;
                             }
                         } else if tx.send(Ok(LlmStreamChunk::ReasoningDelta(delta))).await.is_err() {
+                            let obs = frozen_obs.take().unwrap_or_else(|| {
+                                counter.finish(
+                                    tier,
+                                    reasoning_started_at,
+                                    ReasoningEndedBy::StreamEnd,
+                                    spin_detector.observation(),
+                                    wire_effort.clone(),
+                                    None,
+                                )
+                            });
+                            emit_reasoning_observation(call_hook.as_deref(), obs);
                             return;
                         }
                     }
                     Ok(LlmStreamChunk::TextDelta(text)) => {
-                        if !text.is_empty() {
+                        if !text.is_empty() && phase == StreamOutputPhase::PureReasoning {
                             phase = StreamOutputPhase::SubstantiveEmission;
+                            frozen_obs = Some(counter.finish(
+                                tier,
+                                reasoning_started_at,
+                                ReasoningEndedBy::Substantive,
+                                spin_detector.observation(),
+                                wire_effort.clone(),
+                                None,
+                            ));
                         }
                         if tx.send(Ok(LlmStreamChunk::TextDelta(text))).await.is_err() {
+                            let obs = frozen_obs.take().unwrap_or_else(|| {
+                                counter.finish(
+                                    tier,
+                                    reasoning_started_at,
+                                    ReasoningEndedBy::StreamEnd,
+                                    spin_detector.observation(),
+                                    wire_effort.clone(),
+                                    None,
+                                )
+                            });
+                            emit_reasoning_observation(call_hook.as_deref(), obs);
                             return;
                         }
                     }
                     Ok(chunk @ LlmStreamChunk::ToolCallDelta { .. }) => {
-                        phase = StreamOutputPhase::SubstantiveEmission;
+                        if phase == StreamOutputPhase::PureReasoning {
+                            phase = StreamOutputPhase::SubstantiveEmission;
+                            frozen_obs = Some(counter.finish(
+                                tier,
+                                reasoning_started_at,
+                                ReasoningEndedBy::Substantive,
+                                spin_detector.observation(),
+                                wire_effort.clone(),
+                                None,
+                            ));
+                        }
                         if tx.send(Ok(chunk)).await.is_err() {
+                            let obs = frozen_obs.take().unwrap_or_else(|| {
+                                counter.finish(
+                                    tier,
+                                    reasoning_started_at,
+                                    ReasoningEndedBy::StreamEnd,
+                                    spin_detector.observation(),
+                                    wire_effort.clone(),
+                                    None,
+                                )
+                            });
+                            emit_reasoning_observation(call_hook.as_deref(), obs);
                             return;
                         }
                     }
                     Ok(LlmStreamChunk::Done(resp)) => {
+                        let cache_read = Some(resp.usage.cached_tokens);
+                        let obs = match frozen_obs.take() {
+                            Some(mut obs) => {
+                                obs.cache_read_tokens = cache_read;
+                                obs
+                            }
+                            None => counter.finish(
+                                tier,
+                                reasoning_started_at,
+                                ReasoningEndedBy::StreamEnd,
+                                spin_detector.observation(),
+                                wire_effort.clone(),
+                                cache_read,
+                            ),
+                        };
+                        emit_reasoning_observation(call_hook.as_deref(), obs);
                         let _ = tx.send(Ok(LlmStreamChunk::Done(resp))).await;
                         return;
                     }
                     Err(err) => {
+                        let obs = frozen_obs.take().unwrap_or_else(|| {
+                            counter.finish(
+                                tier,
+                                reasoning_started_at,
+                                ReasoningEndedBy::Error,
+                                spin_detector.observation(),
+                                wire_effort.clone(),
+                                None,
+                            )
+                        });
+                        emit_reasoning_observation(call_hook.as_deref(), obs);
                         let _ = tx.send(Err(err)).await;
                         return;
                     }
@@ -646,8 +775,38 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             }
 
             let Some(reason) = trigger else {
+                let obs = frozen_obs.take().unwrap_or_else(|| {
+                    counter.finish(
+                        tier,
+                        reasoning_started_at,
+                        ReasoningEndedBy::StreamEnd,
+                        spin_detector.observation(),
+                        wire_effort.clone(),
+                        None,
+                    )
+                });
+                emit_reasoning_observation(call_hook.as_deref(), obs);
                 return;
             };
+
+            // Capture pure-reasoning telemetry BEFORE sleeping the gateway settle pause so
+            // `secs` and `tps` reflect upstream reasoning only.
+            let spin_obs = spin_detector.observation();
+            let spin_signal = if reason == SalvageTrigger::SpinDetected {
+                spin_detector
+                    .enforced_tripped()
+                    .or_else(|| spin_detector.tripped())
+            } else {
+                spin_detector.tripped()
+            };
+            let salvage_obs = counter.finish(
+                tier,
+                reasoning_started_at,
+                ReasoningEndedBy::Salvaged(reason),
+                spin_obs,
+                wire_effort.clone(),
+                None,
+            );
 
             // Actively drop the runaway upstream stream before initiating the salvage call,
             // allowing upstream gateways a brief settle pause to release the aborted slot.
@@ -659,17 +818,26 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             if let Some(hook) = &call_hook {
                 hook.record(reason);
             }
+            emit_reasoning_observation(call_hook.as_deref(), salvage_obs);
             tracing::warn!(
                 tier = ?tier,
                 trigger = reason.as_str(),
+                spin_signal = spin_signal.map(SpinSignalKind::as_str).unwrap_or("none"),
+                spin_score = spin_obs.spin_score,
                 reasoning_chars = acc.total_chars(),
                 "reasoning_phase_salvaged: aborting runaway PureReasoning stream and issuing low-effort salvage retry"
             );
 
-            let excerpt = if reason == SalvageTrigger::RepetitiveSimulation {
-                acc.render_head_only()
-            } else {
-                acc.render_excerpt()
+            let excerpt = match (reason, spin_signal) {
+                (SalvageTrigger::RepetitiveSimulation, _) => acc.render_head_only(),
+                (SalvageTrigger::SpinDetected, Some(SpinSignalKind::ContextEcho)) => String::new(),
+                (SalvageTrigger::SpinDetected, Some(SpinSignalKind::SymbolicDensity)) => {
+                    acc.render_tail_only()
+                }
+                (SalvageTrigger::SpinDetected, Some(SpinSignalKind::NoveltySaturation) | None)
+                | (SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded, _) => {
+                    acc.render_excerpt()
+                }
             };
             let salvage_req =
                 build_salvage_request(&request, tier, reason, &excerpt, &prohibitions);

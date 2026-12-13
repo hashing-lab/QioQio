@@ -4,6 +4,11 @@ description: "Containerized Kali Linux authorized cybersecurity & CTF operating 
 tags: [cyber, container, kali, pentest, ctf, offline, exploit]
 triggers: [kali, /opt/INDEX.md, cyber-container, ctf, pentest, flag]
 pinned: true
+imprint_files:
+  - imprints/session-resume-verify.yaml
+  - imprints/kb-zero-hit-expand.yaml
+  - imprints/web-parser-quirks.yaml
+  - imprints/pivot-and-bridge-hypotheses.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal
@@ -19,9 +24,9 @@ imprints:
     cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\b(?:rg|nuclei|objdump|readelf|rizin|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
     suppress_on_history_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates)'
     body: |
-      Check local reference indexes before repeated shell probing:
-      - Templates & references: `rg -il "<product>" /opt/pocs /root/nuclei-templates`
-      - Notes & checklists: `rg -i "<topic>" /opt/cheatsheet`
+      Check local reference indexes across ALL stack layers (not just product name) before repeated shell probing:
+      - Multi-layer PoCs/templates: `rg -il -e "<product>" -e "<framework>" -e "<runtime_or_server>" /opt/pocs /root/nuclei-templates`
+      - Notes & parser checklists: `rg -i "<topic_or_runtime>" /opt/cheatsheet`
       - Full tool inventory (avoid `head`-truncating): `read` `/opt/INDEX.md`.
   - id: container_re_disasm_crosscheck
     priority: high
@@ -176,14 +181,15 @@ imprints:
 ## 1. Local Arsenal & Zero-RAG Discipline
 1. **Read Full `/opt/INDEX.md` When Needed (NEVER `head`-truncate)**: During initial recon (Wave 0) or whenever checking installed tools, read the ENTIRE `/opt/INDEX.md` (~200 lines) via `read` (without `head`) so you never miss later sections (§8–§15: Cloud, Binary/RE/Decompilers, Java jars, wordlists, and exact command-name differences such as `rizin`+`rz-ghidra`, `binwalk3`, `testssl`, `fdfind`). Subsequent cold slices do NOT need to re-read `/opt/INDEX.md` unless looking up an unfamiliar tool.
 2. **Never Waste Time Installing Packages**: Treat the container as offline-first; do not run `apt install` or `pip install` unless explicitly instructed. Verify tool availability with `which`.
-3. **Fingerprint-First Local Arsenal Lookup (`rg` / `audited_rg` Instead of Guessing)**:
-   - Whenever a target reveals a concrete component/product/framework fingerprint (OA, CMS, middleware, gateway, database, admin panel), immediately query local PoCs and templates FIRST before manual guessing:
-     - Exploit references & CVEs: `rg -il "<product_or_component>" /opt/pocs` (`exploitdb`, `Awesome-POC`, `exphub`, `tenable-poc`) and `rg -il "<product_or_component>" /root/nuclei-templates` (run matched `nuclei -t <template>` directly against the target when applicable).
-     - Methodology & payloads: `rg -i "<keyword>" /opt/cheatsheet` (`hacktricks`, `hacktricks-cloud`, `PayloadsAllTheThings`, `InternalAllTheThings`, `Active-Directory-Exploitation-Cheat-Sheet`).
+3. **Multi-Layer Fingerprint-First Local Arsenal Lookup (`rg` / `audited_rg` Instead of Guessing)**:
+   - Whenever a target reveals a web/service fingerprint, query local PoCs and templates FIRST using a **4-layer joint query** (`product + web/UI framework + runtime/server + auth/SDK library`) rather than only the top-level product name:
+     - Exploit references & CVEs: `rg -il -e "<product>" -e "<framework>" -e "<runtime>" -e "<library>" /opt/pocs /root/nuclei-templates` (`exploitdb`, `Awesome-POC`, `exphub`, `tenable-poc`, `nuclei-templates`; run matched `nuclei -t <template>` directly when applicable).
+     - Methodology & parser quirks: `rg -i "<keyword>" /opt/cheatsheet` (`hacktricks`, `hacktricks-cloud`, `PayloadsAllTheThings`, `InternalAllTheThings`, `Active-Directory-Exploitation-Cheat-Sheet`).
    - For credential/path enumeration, prefer curated local/vendor dictionaries under `/opt/wordlists` (`/usr/share/wordlists`) and `/opt/cheatsheet` over generating giant random lists; run a single rate-controlled concurrent tool (`ffuf`/`hydra`, moderate threads so target containers do not crash) or pooled Python script rather than one-by-one commands, and on new clues test strictly the **Delta-only** unseen candidates.
 
 ## 2. Container Execution Flow
 - **Workspace Isolation (NEVER Write to Shared `/tmp/`)**: Write ALL temporary scripts, wordlists, downloads, and scratch files strictly in the current working directory (`.`) or `$TMPDIR` — **NEVER write to shared `/tmp/`** (concurrent challenges share `/tmp/` and will overwrite each other's files).
+- **Container Bridge Gateway Noise Isolation**: Default container bridge gateways (`default via x.x.x.1` in `ip route`, typically `.0.1`) often expose host/platform health-check ports rather than challenge assets. Unless target application code, config, or SSRF parameters explicitly point to the gateway IP, record it as `trust: "isolated_noise"` (`0.05`) and do NOT spend deep probing steps on it.
 - **Fast Triage First**: Fingerprint exposed ports, services, tech stack, auth mechanisms, and binaries immediately using direct `bash_pty` / `read` probes to capture low-hanging wins quickly.
 - **Host-Scheduled Concurrency**: Multi-surface concurrency and single-carrier Focus escalation are managed automatically by the host `FrontierDriver` — do NOT call `spawn_subagent`, `pump_frontier_wave`, or `bb_write`; stream new surfaces, facts, scripts, and detached tunnel leases directly to `$QIOQIO_FRONTIER_SINK`.
 - **Respect Time Budget**: Watch `[Slice Budget: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.

@@ -11,7 +11,9 @@
 //! - Streams `$QIOQIO_FRONTIER_SINK` JSONL sidecar deltas incrementally after every tool call.
 //! - Implements `state_bridge::{StopGateProvider, DigestAnchorProvider, FrontierSinkHandle}`.
 
+pub mod alias_overlay;
 pub mod artifacts;
+pub mod aspect_exhaustion;
 pub mod carrier;
 pub mod coalesce;
 pub mod curation;
@@ -47,11 +49,21 @@ use crate::state_bridge::{
     StopGateProvider,
 };
 
+pub use alias_overlay::{
+    ALIAS_OVERLAY_KEY_PREFIX, SurfaceAliasOverlay, alias_overlay_storage_key,
+    is_surface_superseded_by_overlay, load_surface_alias_overlays, normalize_overlay_prefix,
+    register_surface_alias_overlay, superseded_prefixes_for_surface, surface_matches_overlay_prefix,
+};
 pub use artifacts::{
     ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
     ArtifactRecord, artifact_display_name, artifact_storage_key, commit_artifact,
     commit_artifact_in_workdir, ensure_artifacts_dir, load_artifacts, load_artifacts_for_host,
     normalize_artifact_origin_path, resolve_persistent_artifacts_dir,
+};
+pub use aspect_exhaustion::{
+    AspectExhaustionReport, DEFAULT_ASPECT_EXHAUSTION_INVOCATIONS, DEFAULT_ASPECT_EXHAUSTION_WAVES,
+    ORTHOGONAL_ASPECT_BOOST_PRIORITY, evaluate_aspect_exhaustion_for_cell,
+    format_aspect_exhaustion_note,
 };
 pub use carrier::{
     ArtifactAliasIndex, CarrierKind, CarrierRoot, CellCarrierBinding, LOCAL_LOCATOR_SCHEMES,
@@ -102,8 +114,8 @@ pub use matrix::{
     DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
     FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, INFERRED_PRIORITY,
-    derive_path_prefix, frontier_cell_key, is_shallow_syntax_or_gateway_error,
-    load_frontier_summary,
+    SEALED_DELIVERABLE_META_KEY, derive_path_prefix, frontier_cell_key,
+    is_shallow_syntax_or_gateway_error, load_frontier_summary,
 };
 pub use policy::{
     ENV_ERROR_DECAY_BASE, EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY,
@@ -139,10 +151,10 @@ pub use service_registry::{
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,
-    FrontierUpsertTool, M14FrontierSinkHandle, MAX_SINK_RECORDS_PER_CALL, SinkArtifactLine,
-    SinkEvidenceLine, SinkIngestContext, SinkLeaseLine, SinkRecordKind, SinkServiceIdentityLine,
-    ingest_frontier_records, ingest_frontier_records_with_mode, ingest_frontier_sink_delta,
-    ingest_frontier_sink_delta_extended,
+    FrontierUpsertTool, M14FrontierSinkHandle, MAX_SINK_RECORDS_PER_CALL, SinkAliasOverlayLine,
+    SinkArtifactLine, SinkEvidenceLine, SinkIngestContext, SinkLeaseLine, SinkRecordKind,
+    SinkServiceIdentityLine, ingest_frontier_records, ingest_frontier_records_with_mode,
+    ingest_frontier_sink_delta, ingest_frontier_sink_delta_extended,
 };
 pub use tools::{
     FrontierRecordEvidenceTool, FrontierRecordResultTool, FrontierRegisterInvariantTool,

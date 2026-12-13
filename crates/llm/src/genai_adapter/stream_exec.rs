@@ -5,6 +5,8 @@
 //! manager can probe and re-open the stream on the same node before anything is handed to
 //! the caller. The final `End` event is likewise routed through the observer first.
 
+use std::sync::atomic::Ordering;
+
 use futures::StreamExt;
 use genai::chat::{ChatStream, ChatStreamEvent};
 
@@ -87,18 +89,32 @@ impl GenaiLlmProvider {
             self.config.use_previous_response_id,
             coalesce_anthropic,
         );
-        let options = to_genai_options(request, &self.config, true, attempt.max_tokens);
+        let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
+        let built = to_genai_options(
+            request,
+            &self.config,
+            true,
+            attempt.max_tokens,
+            allow_budget,
+        );
+        let sent_budget_tokens = built.sent_budget_tokens;
+        if let Some(label) = &built.wire_effort_label {
+            crate::reasoning_guard::record_active_wire_effort(label);
+        }
 
         let fut = self
             .client
-            .exec_chat_stream(model.as_str(), chat_req, Some(&options));
+            .exec_chat_stream(model.as_str(), chat_req, Some(&built.options));
         let stream_resp = match deadline {
             Some(dl) => tokio::time::timeout_at(dl, fut).await.map_err(|_| {
                 AttemptError::Timeout(handshake_timeout_message(timeout_ms))
             })?,
             None => fut.await,
         }
-        .map_err(AttemptError::Genai)?;
+        .map_err(|err| AttemptError::Genai {
+            err,
+            sent_budget_tokens,
+        })?;
 
         let resolved_model = {
             let name = stream_resp.model_iden.model_name.to_string();
@@ -118,7 +134,12 @@ impl GenaiLlmProvider {
             match item {
                 Some(Ok(ChatStreamEvent::Start | ChatStreamEvent::Heartbeat)) => continue,
                 Some(Ok(event)) => break event,
-                Some(Err(err)) => return Err(AttemptError::Genai(err)),
+                Some(Err(err)) => {
+                    return Err(AttemptError::Genai {
+                        err,
+                        sent_budget_tokens,
+                    });
+                }
                 None => {
                     return Err(AttemptError::Surface(CoreError::Model(
                         CLOSED_BEFORE_END.to_owned(),

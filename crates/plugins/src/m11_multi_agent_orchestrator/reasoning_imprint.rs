@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use qioqio_core::{ChatMessage, SessionId, ToolOutput};
 use qioqio_llm::{
-    ReasoningSalvageHook, SalvageTrigger, effective_reasoning_prohibitions,
+    ReasoningGuardTier, ReasoningSalvageHook, SalvageTrigger, effective_reasoning_prohibitions,
 };
 use serde_json::Value;
 
@@ -31,6 +31,9 @@ use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState};
 use crate::m14_frontier_ledger::provenance::PriorInvocationRecord;
 
 use super::frontier_pump_gear::{SliceBudgetSnapshot, SlotGear};
+use super::reasoning_pacing::{
+    CampaignPacingBoard, ReasoningPacingConfig, ReasoningPacingTracker,
+};
 use super::step_activity::QueueCompetitionMode;
 
 /// Number of subsequent turns after a `ReasoningPhaseGuard` salvage that carry the dynamic
@@ -44,14 +47,16 @@ struct ImprintState {
     last_trigger: Option<SalvageTrigger>,
 }
 
-/// Thread-safe per-worker tracker translating [`ReasoningSalvageHook`] notifications into concise
-/// dynamic tail directives for `ProbeRuntimeGuardPlugin::before_model`.
+/// Thread-safe per-worker tracker translating [`ReasoningSalvageHook`] notifications (and, when
+/// opted in via [`Self::with_pacing`], full [`qioqio_llm::ReasoningObservation`] telemetry) into
+/// concise dynamic tail directives for `ProbeRuntimeGuardPlugin::before_model`.
 #[derive(Debug)]
 pub struct ReasoningImprintTracker {
     hook: Arc<ReasoningSalvageHook>,
     prohibitions: Vec<String>,
     decay_turns: usize,
     state: Mutex<ImprintState>,
+    pacing: Option<ReasoningPacingTracker>,
 }
 
 impl Default for ReasoningImprintTracker {
@@ -67,6 +72,7 @@ impl ReasoningImprintTracker {
             prohibitions,
             decay_turns,
             state: Mutex::new(ImprintState::default()),
+            pacing: None,
         }
     }
 
@@ -75,16 +81,89 @@ impl ReasoningImprintTracker {
     }
 
     pub fn with_prohibitions(mut self, prohibitions: Vec<String>) -> Self {
+        if let Some(ref pacing) = self.pacing {
+            pacing.set_prohibitions(prohibitions.clone());
+        }
         self.prohibitions = prohibitions;
         self
     }
 
-    /// Consumes any new salvage trigger recorded on [`Self::hook`] and returns the dynamic tail
-    /// prohibition line for the upcoming turn, decrementing the decay counter.
+    /// Opts this worker into dual-watermark reasoning pacing (L0–L3, Cold anchor, campaign EMA).
+    ///
+    /// Per D9, when `config.enabled == false` (the default), pacing remains detached so legacy
+    /// salvage-only behavior is preserved identically.
+    pub fn with_pacing(
+        mut self,
+        config: ReasoningPacingConfig,
+        model: impl Into<String>,
+        tier: ReasoningGuardTier,
+        board: Option<Arc<CampaignPacingBoard>>,
+    ) -> Self {
+        if config.enabled {
+            self.pacing = Some(ReasoningPacingTracker::with_hook(
+                Arc::clone(&self.hook),
+                config,
+                model,
+                tier,
+                self.prohibitions.clone(),
+                board,
+            ));
+        } else {
+            self.pacing = None;
+        }
+        self
+    }
+
+    /// Updates the worker's active [`ReasoningGuardTier`] (e.g. `Probe` -> `Focus` gear shift).
+    pub fn set_tier(&self, tier: ReasoningGuardTier) {
+        if let Some(ref pacing) = self.pacing {
+            pacing.set_tier(tier);
+        }
+    }
+
+    /// Returns `true` when dual-watermark reasoning pacing is active on this tracker.
+    pub fn pacing_enabled(&self) -> bool {
+        self.pacing
+            .as_ref()
+            .is_some_and(ReasoningPacingTracker::is_enabled)
+    }
+
+    /// Returns `Some((last_volume, soft_budget))` for `L0` turns when pacing is enabled so
+    /// [`format_slice_budget_clock_with_think`] can append `· think_last=X/budget=Y`.
+    pub fn last_think_telemetry(&self) -> Option<(usize, usize)> {
+        self.pacing
+            .as_ref()
+            .and_then(ReasoningPacingTracker::last_think_telemetry)
+    }
+
+    /// Consumes any new salvage trigger (or [`qioqio_llm::ReasoningObservation`] when pacing is
+    /// enabled) recorded on [`Self::hook`] and returns the dynamic tail directive for the upcoming
+    /// turn.
     ///
     /// Returns `None` during `[FINAL WRAP-UP STEP]` (which forbids tool calls) or when no active
-    /// post-salvage window remains.
+    /// pacing/imprint window remains.
     pub fn next_turn_directive(&self, is_wrapup: bool) -> Option<String> {
+        if let Some(ref pacing) = self.pacing {
+            return pacing.next_turn_directive_auto_step(is_wrapup, false);
+        }
+        self.next_legacy_salvage_directive(is_wrapup)
+    }
+
+    /// Full step- and escalation-aware directive query used by dual-watermark pacing callers.
+    /// Falls back to legacy post-salvage imprint behavior when pacing is disabled (D9).
+    pub fn next_turn_directive_for_step(
+        &self,
+        step: usize,
+        is_wrapup: bool,
+        escalated_active: bool,
+    ) -> Option<String> {
+        if let Some(ref pacing) = self.pacing {
+            return pacing.next_turn_directive(step, is_wrapup, escalated_active);
+        }
+        self.next_legacy_salvage_directive(is_wrapup)
+    }
+
+    fn next_legacy_salvage_directive(&self, is_wrapup: bool) -> Option<String> {
         let (current_count, latest_trigger) = self.hook.snapshot();
         let mut st = self
             .state
@@ -237,6 +316,7 @@ impl ProbeImprintBridge {
         out: &ToolOutput,
         ledger_delta: bool,
         loop_stall_steps: usize,
+        zero_variance_streak: usize,
     ) {
         match &self.backend {
             ProbeImprintBackend::None => {}
@@ -246,6 +326,9 @@ impl ProbeImprintBridge {
                 }
                 if loop_stall_steps > 0 {
                     guard.on_stall_warning(session_id, loop_stall_steps);
+                }
+                if zero_variance_streak > 0 {
+                    guard.on_zero_variance_streak(session_id, zero_variance_streak);
                 }
             }
             ProbeImprintBackend::Local(mtx) => {
@@ -262,6 +345,23 @@ impl ProbeImprintBridge {
                 if loop_stall_steps > 0 {
                     local.coordinator.on_stall_warning(loop_stall_steps);
                 }
+                if zero_variance_streak > 0 {
+                    local.coordinator.on_zero_variance_streak(zero_variance_streak);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_session_resume(&self, session_id: &SessionId) {
+        match &self.backend {
+            ProbeImprintBackend::None => {}
+            ProbeImprintBackend::Shared(guard) => {
+                guard.register_delegated_session(session_id);
+                guard.on_session_resume(session_id);
+            }
+            ProbeImprintBackend::Local(mtx) => {
+                let mut local = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                local.coordinator.on_session_resume();
             }
         }
     }
@@ -273,6 +373,7 @@ impl ProbeImprintBridge {
         step: usize,
         gear: Option<SlotGear>,
         loop_stall_steps: usize,
+        zero_variance_streak: usize,
         messages: &[ChatMessage],
         is_wrapup: bool,
         visible_tools: Option<&BTreeSet<String>>,
@@ -289,6 +390,9 @@ impl ProbeImprintBridge {
                 }
                 if loop_stall_steps > 0 {
                     guard.on_stall_warning(session_id, loop_stall_steps);
+                }
+                if zero_variance_streak > 0 {
+                    guard.on_zero_variance_streak(session_id, zero_variance_streak);
                 }
                 guard.render_delegated_turn(session_id, step, messages, is_wrapup, visible_tools)
             }
@@ -311,6 +415,9 @@ impl ProbeImprintBridge {
                 }
                 if loop_stall_steps > 0 {
                     local.coordinator.on_stall_warning(loop_stall_steps);
+                }
+                if zero_variance_streak > 0 {
+                    local.coordinator.on_zero_variance_streak(zero_variance_streak);
                 }
                 local.coordinator.render_for_turn(is_wrapup, visible_tools)
             }
@@ -428,7 +535,16 @@ pub(crate) fn build_slice_imprint_seeds(input: SliceImprintSeedInput<'_>) -> (St
 }
 
 /// Renders the compact `[Slice Budget: ...]` telemetry line appended to cold-worker turns.
-pub(crate) fn format_slice_budget_clock(snap: SliceBudgetSnapshot) -> String {
+pub fn format_slice_budget_clock(snap: SliceBudgetSnapshot) -> String {
+    format_slice_budget_clock_with_think(snap, None)
+}
+
+/// Renders the compact `[Slice Budget: ...]` telemetry line, optionally appending
+/// `· think_last=X/budget=Y` on `L0` turns when dual-watermark reasoning pacing is enabled (§3.2).
+pub fn format_slice_budget_clock_with_think(
+    snap: SliceBudgetSnapshot,
+    think_telemetry: Option<(usize, usize)>,
+) -> String {
     let step_budget_label = if snap.step_budget == 0 {
         "unlimited".to_owned()
     } else {
@@ -469,8 +585,48 @@ pub(crate) fn format_slice_budget_clock(snap: SliceBudgetSnapshot) -> String {
     {
         clock_line.push_str(&format!(" · stagnant {}/{}", snap.stagnant_steps, stag_lim));
     }
+    if let Some((last_think, budget)) = think_telemetry
+        && budget > 0
+    {
+        clock_line.push_str(&format!(" · think_last={last_think}/budget={budget}"));
+    }
     clock_line.push(']');
     clock_line
+}
+
+/// Applies shared `OrchestratorRuntimeOptions` (effort policy, reasoning prohibitions,
+/// dual-watermark pacing + campaign EMA board, static skill guard, and liveness tracker) onto
+/// a cold worker's [`super::frontier_pump_slice::ProbeRuntimeGuardPlugin`].
+pub fn apply_probe_runtime_options(
+    mut guard: super::frontier_pump_slice::ProbeRuntimeGuardPlugin,
+    opts: &super::types::OrchestratorRuntimeOptions,
+    profiles: super::frontier_pump_gear::FrontierInferenceProfiles,
+    effort_override: Option<qioqio_core::ReasoningEffort>,
+    model: &str,
+    initial_gear: SlotGear,
+) -> super::frontier_pump_slice::ProbeRuntimeGuardPlugin {
+    guard = guard
+        .with_effort_policy(opts.effort_policy.clone(), profiles, effort_override)
+        .with_reasoning_prohibitions(opts.reasoning_prohibitions.clone());
+    if opts.reasoning_pacing.enabled {
+        let initial_tier = match initial_gear {
+            SlotGear::Focus => ReasoningGuardTier::Focus,
+            SlotGear::Probe => ReasoningGuardTier::Probe,
+        };
+        guard = guard.with_reasoning_pacing(
+            opts.reasoning_pacing.clone(),
+            model,
+            initial_tier,
+            opts.pacing_board.clone(),
+        );
+    }
+    if let Some(sg) = &opts.static_skill_guard {
+        guard = guard.with_static_skill_guard(Arc::clone(sg));
+    }
+    if let Some(tracker) = &opts.liveness_tracker {
+        guard = guard.with_liveness_tracker(Arc::clone(tracker));
+    }
+    guard
 }
 
 #[cfg(test)]

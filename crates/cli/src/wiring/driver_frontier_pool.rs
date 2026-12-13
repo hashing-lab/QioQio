@@ -16,11 +16,13 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
-    CurationKind, FrontierMatrix, FrontierWavePhase, claim_next_pool_cell_with_carriers,
-    count_active_carriers, count_interesting_primitives, current_ledger_version,
-    emit_m14_curation_event, emit_m14_ledger_log, extract_target_host, ingest_frontier_records,
-    load_active_evidence, load_protocol_invariants, merge_frontier_cells_versioned,
-    record_retirement_curation, register_protocol_invariant_scoped,
+    ARTIFACTS_DIR_ENV_VAR, CurationKind, FrontierCellState, FrontierMatrix, FrontierTrust,
+    FrontierWavePhase, claim_next_pool_cell_with_carriers, count_active_carriers,
+    count_interesting_primitives, current_ledger_version, emit_m14_curation_event,
+    emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
+    frontier_cell_key, ingest_frontier_records, load_active_evidence, load_protocol_invariants,
+    merge_frontier_cells_versioned, record_retirement_curation,
+    register_protocol_invariant_scoped, register_surface_alias_overlay,
     retire_frontier_cells_versioned, retire_protocol_invariant, supersede_evidence_versioned,
 };
 use serde_json::json;
@@ -28,7 +30,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
 use super::driver_frontier_helpers::{
-    SynthCallParams, SynthesizerDirective, SynthesizerPromptLimits,
+    SynthCallParams, SynthesizerDirective, SynthesizerGear, SynthesizerPromptLimits,
     complete_synthesizer_with_repair, normalize_relative_records_for_goal,
     render_synthesizer_prompt_delta, resolve_relative_surface_uri, resolve_single_goal_origin,
     resolve_single_seed_host,
@@ -85,6 +87,7 @@ pub(super) async fn run_continuous_frontier_pool(
     base_ctx: &ExecutionContext,
     tool_ctx: &ToolContext,
     iron_rules: &[String],
+    is_resumed_session: bool,
     started: Instant,
     telemetry: &mut FrontierDriverTelemetry,
     total_usage: &mut TokenUsage,
@@ -306,10 +309,12 @@ pub(super) async fn run_continuous_frontier_pool(
                     .pump_config()
                     .focus_escalation
                     .single_carrier_auto_focus;
-            let auto_focus = !slot.bundled_cells.is_empty()
-                || slot.cell.sub_anchors.len() >= 2
-                || (!slot.cell.sub_anchors.is_empty() && pre_total_cells <= 2)
-                || single_carrier_focus;
+            let confirmed_cell = slot.cell.effective_trust() == FrontierTrust::Confirmed;
+            let auto_focus = confirmed_cell
+                && (!slot.bundled_cells.is_empty()
+                    || slot.cell.sub_anchors.len() >= 2
+                    || (!slot.cell.sub_anchors.is_empty() && pre_total_cells <= 2)
+                    || single_carrier_focus);
             let initial_gear = if auto_focus {
                 SlotGear::Focus
             } else {
@@ -326,6 +331,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 bundled_cells: slot.bundled_cells,
                 mission_context: mission_context.clone(),
                 max_wall_secs_cap: driver.compute_slot_wall_budget_cap(started.elapsed()),
+                is_resumed_session: is_resumed_session && dispatches_total <= capacity,
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;
@@ -496,6 +502,44 @@ pub(super) async fn run_continuous_frontier_pool(
                 let post_summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
                 emit_slot_wave_event(base_ctx, completions_total, &done, &post_summary).await;
 
+                if matches!(done.outcome.new_state, FrontierCellState::ScopedTried { .. })
+                    && done.outcome.zero_gain_streak >= driver.config().aspect_exhaustion_waves
+                {
+                    let art_dir = tool_ctx.env.get(ARTIFACTS_DIR_ENV_VAR).map(std::path::PathBuf::from);
+                    let ckey = frontier_cell_key(&done.outcome.surface_key, &done.outcome.dimension);
+                    if let Ok(Some(exh)) = evaluate_aspect_exhaustion_for_cell(
+                        base_ctx.blackboard.as_ref(),
+                        &ckey,
+                        art_dir.as_deref(),
+                        driver.config().aspect_exhaustion_waves,
+                        driver.config().aspect_exhaustion_invocations,
+                        &base_ctx.agent_id,
+                    )
+                    .await
+                    {
+                        let next_dims: Vec<&str> = exh
+                            .activated_orthogonal_aspects
+                            .iter()
+                            .map(|a| a.as_str())
+                            .collect();
+                        emit_m14_ledger_log(
+                            base_ctx.session.as_ref(),
+                            &base_ctx.agent_id,
+                            "m14_aspect_exhaustion",
+                            format!(
+                                "paused ({}, {}) after {} zero-gain waves / {} zero-delta invocations; activated orthogonal {:?}",
+                                exh.surface_key,
+                                exh.exhausted_aspect.as_str(),
+                                exh.zero_gain_streak,
+                                exh.zero_delta_invocations,
+                                next_dims
+                            ),
+                            Vec::new(),
+                        )
+                        .await;
+                    }
+                }
+
                 let slot_gain = done.outcome.verified_facts_added > 0
                     || done.outcome.reopened_cells > 0
                     || done.outcome.invariants_added > 0
@@ -608,6 +652,11 @@ async fn spawn_background_synthesizer(
     let existing_cells = FrontierMatrix::load_all(base_ctx.blackboard.as_ref()).await?;
     let invariants = load_protocol_invariants(base_ctx.blackboard.as_ref()).await?;
     let evidence = load_active_evidence(base_ctx.blackboard.as_ref()).await?;
+    let gear = SynthesizerGear::for_trigger(trigger_reason);
+    let max_cells = match gear {
+        SynthesizerGear::Incremental => driver.config().synth_incremental_max_cells,
+        SynthesizerGear::DeepReplan => driver.config().synth_max_cells,
+    };
     let synth_prompt = render_synthesizer_prompt_delta(
         goal_prompt,
         trigger_reason,
@@ -617,9 +666,10 @@ async fn spawn_background_synthesizer(
         &evidence,
         last_synthesized_version,
         SynthesizerPromptLimits {
-            max_cells: driver.config().synth_max_cells,
+            max_cells,
             max_evidence: driver.config().synth_max_evidence,
             max_slices: driver.config().max_slices_per_synthesis,
+            gear,
         },
     );
     let is_final = trigger_reason == "frontier_exhausted_final_synthesis";
@@ -636,7 +686,13 @@ async fn spawn_background_synthesizer(
     let llm = Arc::clone(driver.synthesizer_llm());
     let session = Arc::clone(&base_ctx.session);
     let model = driver.config().synthesizer_model.clone();
-    let effort_override = driver.config().synthesizer_effort;
+    let gear_prof = match gear {
+        SynthesizerGear::Incremental => driver.config().synthesizer_gears.incremental,
+        SynthesizerGear::DeepReplan => driver.config().synthesizer_gears.deep,
+    };
+    let effort_override = gear_prof.effort.or(driver.config().synthesizer_effort);
+    let budget_tokens = gear_prof.budget_tokens;
+    let guard_limits = gear_prof.guard_limits;
     let static_prefix = driver.effective_synthesizer_prefix().to_owned();
     let reason = trigger_reason.to_owned();
     let liveness = driver.pump().liveness_tracker();
@@ -654,6 +710,8 @@ async fn spawn_background_synthesizer(
                 synth_prompt,
                 is_final,
                 effort_override,
+                budget_tokens,
+                guard_limits,
                 timeout_ms,
                 liveness: liveness.as_ref(),
             },
@@ -791,6 +849,31 @@ async fn handle_synth_output(
                 &synth_agent,
                 "m14_invariant",
                 format!("-invariant [{key}] retired"),
+                Vec::new(),
+            )
+            .await;
+        }
+    }
+
+    for ov in &directive.alias_overlays {
+        if let Ok(rec) = register_surface_alias_overlay(
+            base_ctx.blackboard.as_ref(),
+            &ov.active_prefix,
+            &ov.supersedes_prefix,
+            ov.reason.as_deref(),
+            Some(&synth_event_id),
+            &synth_agent,
+        )
+        .await
+        {
+            emit_m14_ledger_log(
+                base_ctx.session.as_ref(),
+                &synth_agent,
+                "m14_alias_overlay",
+                format!(
+                    "alias_overlay active='{}' supersedes='{}'",
+                    rec.active_prefix, rec.supersedes_prefix
+                ),
                 Vec::new(),
             )
             .await;

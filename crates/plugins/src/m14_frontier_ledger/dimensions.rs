@@ -226,6 +226,12 @@ pub enum WaitCondition {
     /// Surface is bound to a volatile endpoint persisted from a prior run; dispatch is fenced
     /// until live service fingerprint rebinding confirms or updates the endpoint address.
     AwaitingRebind { target_host: String },
+    /// Surface's current analysis aspect hit its zero-gain invocation ceiling and is paused until
+    /// an orthogonal aspect produces fresh evidence on this carrier.
+    AwaitingOrthogonalAspect {
+        exhausted_aspect: String,
+        zero_delta_invocations: usize,
+    },
 }
 
 impl WaitCondition {
@@ -235,7 +241,7 @@ impl WaitCondition {
 
     pub fn target_host(&self) -> Option<&str> {
         match self {
-            Self::None => None,
+            Self::None | Self::AwaitingOrthogonalAspect { .. } => None,
             Self::AwaitingReachability { target_host }
             | Self::AwaitingHigherPrivilege { target_host }
             | Self::AwaitingRebind { target_host } => Some(target_host.as_str()),

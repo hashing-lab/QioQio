@@ -11,8 +11,14 @@ use qioqio_core::{
     canonicalize_json_value,
 };
 
-use super::config::{AnthropicEffortRelayMode, GenaiProviderConfig};
 use super::OPAQUE_STATE_VERSION;
+use super::config::{
+    AnthropicEffortRelayMode, GenaiProviderConfig, MinEffortFloorScope,
+    current_thinking_budget_tokens,
+};
+use crate::reasoning_guard::{
+    classify_request_tier, current_reasoning_guard_tier, effort_label,
+};
 
 fn canonical_tool_schema(spec: &ToolSpec) -> Value {
     if spec.parameters_schema.is_empty() {
@@ -274,13 +280,18 @@ fn effort_rank(effort: ReasoningEffort) -> u8 {
     }
 }
 
-fn clamp_min_effort(
+pub(super) fn clamp_min_effort(
     effort: ReasoningEffort,
     floor: Option<ReasoningEffort>,
+    scope: MinEffortFloorScope,
+    has_tools: bool,
 ) -> ReasoningEffort {
     // `Minimal` is reserved for urgent salvage retries that must stay at low deliberation
     // even when a provider-level `min_reasoning_effort` floor is active for normal turns.
     if effort == ReasoningEffort::Minimal {
+        return effort;
+    }
+    if scope == MinEffortFloorScope::ToolTurns && !has_tools {
         return effort;
     }
     match floor {
@@ -318,6 +329,34 @@ fn map_cache_mode(mode: CacheMode) -> Option<CacheControl> {
     }
 }
 
+/// Returns `true` when a gateway rejection error indicates that `thinking.budget_tokens` is
+/// unsupported or disallowed on the target endpoint/model.
+pub(super) fn is_budget_tokens_unsupported_error(err: &genai::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    let mentions_budget =
+        lower.contains("thinking.budget_tokens") || lower.contains("budget_tokens");
+    if !mentions_budget {
+        return false;
+    }
+    lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("not allowed")
+        || lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("invalid")
+        || lower.contains("unexpected")
+        || lower.contains("cannot be")
+        || lower.contains("must be")
+}
+
+/// Constructed `ChatOptions` alongside wire metadata needed for capability fallback and
+/// observation attribution.
+pub(super) struct BuiltChatOptions {
+    pub options: ChatOptions,
+    pub sent_budget_tokens: bool,
+    pub wire_effort_label: Option<String>,
+}
+
 /// `max_tokens` is the output ceiling decided by the caller ([`crate::output_ceiling`]):
 /// `None` omits the field so the server applies the model's own maximum.
 pub(super) fn to_genai_options(
@@ -325,7 +364,8 @@ pub(super) fn to_genai_options(
     config: &GenaiProviderConfig,
     streaming: bool,
     max_tokens: Option<u32>,
-) -> ChatOptions {
+    budget_tokens_allowed: bool,
+) -> BuiltChatOptions {
     let mut opts = ChatOptions::default()
         .with_capture_reasoning_content(config.capture_reasoning_content)
         .with_normalize_reasoning_content(config.normalize_reasoning_content);
@@ -354,31 +394,104 @@ pub(super) fn to_genai_options(
     if let Some(max_tokens) = max_tokens {
         opts = opts.with_max_tokens(max_tokens);
     }
-    let (effective_min_effort, effective_relay) = config.effective_wire_settings(&req.model);
-    if let Some(raw_effort) = req.reasoning_effort.or(effective_min_effort) {
-        let effort = clamp_min_effort(raw_effort, effective_min_effort);
-        let relay_anthropic_effort = effective_relay
-            == AnthropicEffortRelayMode::OutputConfigEffort
-            && config.uses_anthropic_adapter(&req.model);
+
+    let wire = config.resolve_wire_settings(&req.model);
+    let has_tools = !req.effective_tools().is_empty();
+    let effective_floor = match wire.min_effort_floor_scope {
+        MinEffortFloorScope::All => wire.min_reasoning_effort,
+        MinEffortFloorScope::ToolTurns => has_tools.then_some(wire.min_reasoning_effort).flatten(),
+    };
+    let requested_budget_tokens = if req.reasoning_effort == Some(ReasoningEffort::Minimal) {
+        None
+    } else {
+        current_thinking_budget_tokens()
+            .or_else(|| {
+                let tier = current_reasoning_guard_tier()
+                    .unwrap_or_else(|| classify_request_tier(req));
+                wire.thinking_budget_tokens.and_then(|b| b.for_tier(tier))
+            })
+            .filter(|&tokens| tokens > 0)
+    };
+    let active_budget_tokens = if budget_tokens_allowed {
+        requested_budget_tokens
+    } else {
+        None
+    };
+
+    let relay_anthropic_effort = wire.anthropic_effort_relay
+        == AnthropicEffortRelayMode::OutputConfigEffort
+        && config.uses_anthropic_adapter(&req.model);
+    let mut sent_budget_tokens = false;
+    let mut wire_effort_label: Option<String> = None;
+
+    if let Some(raw_effort) = req.reasoning_effort.or(effective_floor) {
+        let effort = clamp_min_effort(
+            raw_effort,
+            effective_floor,
+            wire.min_effort_floor_scope,
+            has_tools,
+        );
         if relay_anthropic_effort {
-            // Avoid emitting `thinking: {"type": "disabled"}` (which mandatory-thinking
-            // Anthropic-compatible endpoints reject with HTTP 400) while always relaying standard
-            // `output_config.effort` on the wire.
-            let mapped = match effort {
-                ReasoningEffort::Zero => GenaiReasoningEffort::Low,
-                other => map_reasoning_effort(other),
-            };
-            opts = opts
-                .with_reasoning_effort(mapped)
-                .with_extra_body(json!({
+            let label = anthropic_effort_label(effort);
+            wire_effort_label = Some(label.to_owned());
+            if let Some(budget) = active_budget_tokens {
+                sent_budget_tokens = true;
+                opts = opts.with_extra_body(json!({
                     "output_config": {
-                        "effort": anthropic_effort_label(effort),
+                        "effort": label,
+                    },
+                    "thinking": {
+                        "type": "enabled",
+                        "budget_tokens": budget,
                     }
                 }));
+            } else if !budget_tokens_allowed {
+                // Gateway previously rejected `thinking.budget_tokens`; emit effort-only via
+                // `output_config.effort` without letting `genai` inject legacy `budget_tokens`.
+                opts = opts.with_extra_body(json!({
+                    "output_config": {
+                        "effort": label,
+                    }
+                }));
+            } else {
+                // Avoid emitting `thinking: {"type": "disabled"}` (which mandatory-thinking
+                // Anthropic-compatible endpoints reject with HTTP 400) while always relaying
+                // standard `output_config.effort` on the wire.
+                let mapped = match effort {
+                    ReasoningEffort::Zero => GenaiReasoningEffort::Low,
+                    other => map_reasoning_effort(other),
+                };
+                opts = opts
+                    .with_reasoning_effort(mapped)
+                    .with_extra_body(json!({
+                        "output_config": {
+                            "effort": label,
+                        }
+                    }));
+            }
         } else {
-            opts = opts.with_reasoning_effort(map_reasoning_effort(effort));
+            wire_effort_label = Some(effort_label(effort).to_owned());
+            if let Some(budget) = active_budget_tokens {
+                sent_budget_tokens = true;
+                opts = opts.with_reasoning_effort(GenaiReasoningEffort::Budget(budget));
+            } else {
+                opts = opts.with_reasoning_effort(map_reasoning_effort(effort));
+            }
+        }
+    } else if let Some(budget) = active_budget_tokens {
+        sent_budget_tokens = true;
+        if relay_anthropic_effort {
+            opts = opts.with_extra_body(json!({
+                "thinking": {
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }
+            }));
+        } else {
+            opts = opts.with_reasoning_effort(GenaiReasoningEffort::Budget(budget));
         }
     }
+
     if let Some(cache_hint) = req.cache_hint.as_ref().or(config.default_cache_hint.as_ref()) {
         if let Some(cc) = map_cache_mode(cache_hint.mode) {
             opts = opts.with_cache_control(cc);
@@ -388,5 +501,9 @@ pub(super) fn to_genai_options(
         }
     }
 
-    opts
+    BuiltChatOptions {
+        options: opts,
+        sent_budget_tokens,
+        wire_effort_label,
+    }
 }

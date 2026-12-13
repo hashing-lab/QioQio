@@ -42,6 +42,7 @@ use super::policy::{
 use super::scheduler::{boost_upstream_privilege_cells, claim_cells, pop_fair_wave_batch};
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
+pub const SEALED_DELIVERABLE_META_KEY: &str = "sealed_deliverable";
 pub const DEFAULT_PRIORITY: f64 = 1.0;
 pub const INFERRED_PRIORITY: f64 = 0.70;
 pub const DECOY_FLOOR: f64 = 0.05;
@@ -205,6 +206,27 @@ pub struct FrontierCell {
 }
 
 impl FrontierCell {
+    pub fn is_sealed_deliverable(&self) -> bool {
+        self.meta
+            .as_ref()
+            .and_then(|v| v.get(SEALED_DELIVERABLE_META_KEY))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_sealed_deliverable(&mut self, sealed: bool) {
+        let obj = self
+            .meta
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut();
+        if let Some(map) = obj {
+            map.insert(
+                SEALED_DELIVERABLE_META_KEY.to_owned(),
+                Value::Bool(sealed),
+            );
+        }
+    }
+
     pub fn effective_trust(&self) -> FrontierTrust {
         if self.is_decoy_candidate || self.trust == FrontierTrust::IsolatedNoise {
             FrontierTrust::IsolatedNoise

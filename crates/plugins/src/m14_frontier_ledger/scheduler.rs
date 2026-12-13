@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use chrono::Utc;
 use qioqio_core::{AgentId, BlackboardStore, CoreResult};
 
+use super::alias_overlay::{is_surface_superseded_by_overlay, load_surface_alias_overlays};
 use super::artifacts::load_artifacts;
 use super::carrier::{
     ArtifactAliasIndex, CarrierKind, CellCarrierBinding, count_active_carriers_with_provenance,
@@ -120,6 +121,15 @@ pub async fn count_active_carriers(
     phase: FrontierWavePhase,
 ) -> CoreResult<usize> {
     let cells = FrontierMatrix::load_all(store).await?;
+    let overlays = load_surface_alias_overlays(store).await.unwrap_or_default();
+    let cells: Vec<FrontierCell> = if overlays.is_empty() {
+        cells
+    } else {
+        cells
+            .into_iter()
+            .filter(|c| !is_surface_superseded_by_overlay(&c.surface_key, &overlays))
+            .collect()
+    };
     let artifacts = load_artifacts(store).await?;
     Ok(count_active_carriers_with_provenance(&cells, &artifacts, phase))
 }
@@ -195,6 +205,15 @@ pub async fn claim_next_pool_cell_with_carriers(
     block_phase2: bool,
 ) -> CoreResult<Option<ClaimedPoolCell>> {
     let cells = FrontierMatrix::load_all(store).await?;
+    let overlays = load_surface_alias_overlays(store).await.unwrap_or_default();
+    let cells: Vec<FrontierCell> = if overlays.is_empty() {
+        cells
+    } else {
+        cells
+            .into_iter()
+            .filter(|c| !is_surface_superseded_by_overlay(&c.surface_key, &overlays))
+            .collect()
+    };
     let artifacts = load_artifacts(store).await?;
     let aliases = ArtifactAliasIndex::from_records(&artifacts);
     let sole_host = sole_known_remote_host_from(&cells, &artifacts);
@@ -400,6 +419,9 @@ pub async fn unlock_waiting_cells_on_evidence(
     let mut unlocked = Vec::new();
     let now = Utc::now();
     for mut cell in cells {
+        if cell.is_sealed_deliverable() {
+            continue;
+        }
         let should_unlock = match &cell.wait_condition {
             WaitCondition::None => false,
             WaitCondition::AwaitingHigherPrivilege { target_host } => {
@@ -421,6 +443,19 @@ pub async fn unlock_waiting_cells_on_evidence(
                 rec_host
                     .as_deref()
                     .is_some_and(|h| !target_host.trim().is_empty() && hosts_match(h, target_host))
+            }
+            WaitCondition::AwaitingOrthogonalAspect { .. } => {
+                reopen_scope != ReopenScope::None
+                    && (is_cross
+                        || record.target_surface.as_deref().is_some_and(|t| {
+                            normalize_surface_identity(t)
+                                == normalize_surface_identity(&cell.surface_key)
+                        })
+                        || rec_host.as_deref().is_some_and(|h| {
+                            extract_target_host(&cell.surface_key)
+                                .as_deref()
+                                .is_some_and(|ch| hosts_match(ch, h))
+                        }))
             }
         };
         if !should_unlock {
@@ -478,9 +513,10 @@ pub async fn unlock_waiting_cells_on_lease(
                             .as_deref()
                             .is_some_and(|h| hosts_match(h, target_host)))
             }
-            // Volatile rebind fences are lifted strictly by live endpoint verification/rebinding,
-            // never by unrelated asset leases.
-            WaitCondition::AwaitingRebind { .. } => false,
+            // Volatile rebind fences & aspect-exhaustion waits are lifted strictly by live
+            // verification / orthogonal evidence, never by unrelated asset leases.
+            WaitCondition::AwaitingRebind { .. }
+            | WaitCondition::AwaitingOrthogonalAspect { .. } => false,
         };
         if !matches {
             continue;
@@ -712,6 +748,9 @@ impl FrontierMatrix {
         let now = Utc::now();
 
         for mut cell in cells {
+            if cell.is_sealed_deliverable() {
+                continue;
+            }
             let FrontierCellState::ScopedTried {
                 scopes, expandable, ..
             } = &cell.state

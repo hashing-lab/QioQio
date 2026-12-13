@@ -2,14 +2,17 @@
 //! `$PWD` isolation RAII guard, and progress-driven auto-extension state for `M11::FrontierPump`.
 //!
 //! Guarantees:
-//! 1. Header + trailing JSON output contract are rendered FIRST and their exact byte length is
-//!    reserved before filling context sections — the trailing JSON contract is NEVER truncated.
-//! 2. ALL active `Deliverable`s, live health-checked `AssetLeaseRecord`s, and shared read-only
-//!    `ArtifactRecord`s are pinned before lower-tier evidence.
+//! 1. Focus header and trailing `action_contract` + JSON output schema are rendered FIRST and
+//!    their exact byte length is reserved before filling reference sections — neither is EVER
+//!    truncated.
+//! 2. ALL active `Deliverable`s, live health-checked `AssetLeaseRecord`s, shared read-only
+//!    `ArtifactRecord`s, scoped `ProtocolInvariant`s, and `iron_rules` are prioritized ahead of
+//!    lower-tier evidence (and protected from eviction by large mission prompts).
 //! 3. `ProtocolInvariant`s are filtered to `Global` + matching `ServiceHost` and ranked by
 //!    `(exact host match > priority > newest updated_at)` with zero alphabetical `truncate(10)`.
 //! 4. `EvidenceRecord`s are recalled in strict 5-tier relevance order preserving up to
-//!    `evidence_clip_chars` (default `480`) chars plus `spill_path` pointers.
+//!    `evidence_clip_chars` (default `480`) chars plus `spill_path` pointers, with optional
+//!    `max_expanded_evidence_items` pointer compaction and `max_mission_digest_chars` spilling.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,28 +21,31 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use qioqio_core::BlackboardStore;
 
+use crate::m14_frontier_ledger::alias_overlay::{
+    SurfaceAliasOverlay, superseded_prefixes_for_surface, surface_matches_overlay_prefix,
+};
 use crate::m14_frontier_ledger::artifacts::ArtifactRecord;
 use crate::m14_frontier_ledger::carrier::{ArtifactAliasIndex, same_carrier_surface};
 use crate::m14_frontier_ledger::curation::{
-    DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, cell_merged_aliases,
-    format_curation_summary,
+    DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, format_curation_summary,
 };
-use crate::m14_frontier_ledger::dimensions::{AnalysisAspect, extract_target_host, hosts_match};
+use crate::m14_frontier_ledger::dimensions::{extract_target_host, hosts_match};
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
 use crate::m14_frontier_ledger::ledger::{
     EvidenceKind, EvidenceRecord, InvariantScope, ProtocolInvariant, ReopenScope,
 };
-use crate::m14_frontier_ledger::matrix::{
-    FrontierCell, FrontierCellState, FrontierTrust, FrontierUpdateKind,
-};
-use crate::m14_frontier_ledger::policy::{
-    FrontierWavePhase, ProbeDisposition, cell_tried_scope_keys, normalize_surface_identity,
-};
+use crate::m14_frontier_ledger::matrix::FrontierCell;
+use crate::m14_frontier_ledger::policy::{FrontierWavePhase, normalize_surface_identity};
 use crate::m14_frontier_ledger::provenance::PriorInvocationRecord;
-use crate::state_bridge::consts::{
-    DEFAULT_WORKER_SCRATCH_DIR_REL, ENV_ARTIFACTS_DIR, ENV_FRONTIER_SINK,
+use crate::state_bridge::consts::DEFAULT_WORKER_SCRATCH_DIR_REL;
+
+use super::slice_layout::{
+    REFERENCE_SECTION_HEADER, assemble_slice, format_evidence_entry, format_evidence_lines,
+    format_prior_invocation_line, prepare_mission_section, push_section_within_budget,
+    render_action_contract_footer, render_focus_header, section_byte_cost,
 };
+use super::types::SliceLayoutConfig;
 
 pub const DEFAULT_MAX_PROBE_SLICE_BYTES: usize = 65_536;
 pub const DEFAULT_MISSION_CONTEXT_MAX_CHARS: usize = 32_768;
@@ -64,10 +70,19 @@ pub struct SliceProjectionConfig {
     pub max_artifacts: usize,
     pub max_prior_invocations: usize,
     pub max_evidence_items: usize,
+    /// When `Some(n)`, expands only the top `n` highest-priority evidence items and emits compact
+    /// single-line pointers (`id | kind | surface | spill_path`) for remaining items.
+    pub max_expanded_evidence_items: Option<usize>,
+    /// When `Some(n)` and `mission_context` exceeds `n` chars, spills the full mission prompt to
+    /// disk and projects a concise digest + `full_path` pointer.
+    pub max_mission_digest_chars: Option<usize>,
+    /// Enables explicit inverted-pyramid layout (`focus:` -> `reference` -> `action_contract:`).
+    pub inverted_pyramid_layout: bool,
 }
 
 impl Default for SliceProjectionConfig {
     fn default() -> Self {
+        let layout = SliceLayoutConfig::default();
         Self {
             max_slice_bytes: DEFAULT_MAX_PROBE_SLICE_BYTES,
             max_mission_context_chars: DEFAULT_MISSION_CONTEXT_MAX_CHARS,
@@ -77,7 +92,20 @@ impl Default for SliceProjectionConfig {
             max_artifacts: DEFAULT_SLICE_MAX_ARTIFACTS,
             max_prior_invocations: DEFAULT_SLICE_MAX_PRIOR_INVOCATIONS,
             max_evidence_items: DEFAULT_SLICE_MAX_EVIDENCE,
+            max_expanded_evidence_items: layout.max_expanded_evidence_items,
+            max_mission_digest_chars: layout.max_mission_digest_chars,
+            inverted_pyramid_layout: layout.inverted_pyramid_layout,
         }
+    }
+}
+
+impl SliceProjectionConfig {
+    /// Applies a [`SliceLayoutConfig`] bundle onto this projection configuration.
+    pub fn with_layout(mut self, layout: SliceLayoutConfig) -> Self {
+        self.max_expanded_evidence_items = layout.max_expanded_evidence_items;
+        self.max_mission_digest_chars = layout.max_mission_digest_chars;
+        self.inverted_pyramid_layout = layout.inverted_pyramid_layout;
+        self
     }
 }
 
@@ -98,40 +126,6 @@ pub struct SliceProjectionInput<'a> {
     pub work_dir: Option<&'a Path>,
     pub artifacts_dir: Option<&'a Path>,
     pub config: SliceProjectionConfig,
-}
-
-fn clip_chars(raw: &str, max_chars: usize) -> String {
-    let mut chars = raw.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}...")
-    } else {
-        head
-    }
-}
-
-fn format_evidence_entry(rec: &EvidenceRecord, clip_len: usize) -> String {
-    let raw = serde_json::to_string(&rec.value).unwrap_or_else(|_| "null".to_owned());
-    let clipped = clip_chars(&raw, clip_len);
-    let target = rec
-        .target_surface
-        .as_deref()
-        .map(|t| format!(" on {t}"))
-        .unwrap_or_default();
-    let spill = rec
-        .spill_path
-        .as_deref()
-        .map(|p| format!(" spill={p}"))
-        .unwrap_or_default();
-    format!(
-        "  - [{}] {}{} (ev:{}{}): {}",
-        rec.kind.as_str(),
-        rec.key,
-        target,
-        rec.evidence_event_id,
-        spill,
-        clipped
-    )
 }
 
 fn select_scoped_invariants<'a>(
@@ -165,6 +159,7 @@ fn select_scoped_invariants<'a>(
 fn rank_evidence_for_cell<'a>(
     cell: &FrontierCell,
     cell_host: Option<&str>,
+    superseded_prefixes: &[String],
     artifacts: &[ArtifactRecord],
     evidence: &'a [EvidenceRecord],
     limit: usize,
@@ -186,10 +181,21 @@ fn rank_evidence_for_cell<'a>(
             .as_deref()
             .or(rec.target_surface.as_deref())
             .and_then(|s| extract_target_host(s).or_else(|| Some(s.to_owned())));
-        let same_host = match (cell_host, rec_host.as_deref()) {
-            (Some(ch), Some(rh)) => hosts_match(ch, rh),
-            _ => false,
-        };
+        let alias_inherited = !superseded_prefixes.is_empty()
+            && (rec.target_surface.as_deref().is_some_and(|t| {
+                superseded_prefixes
+                    .iter()
+                    .any(|p| surface_matches_overlay_prefix(t, p))
+            }) || rec_host.as_deref().is_some_and(|rh| {
+                superseded_prefixes
+                    .iter()
+                    .any(|p| surface_matches_overlay_prefix(rh, p))
+            }));
+        let same_host = alias_inherited
+            || match (cell_host, rec_host.as_deref()) {
+                (Some(ch), Some(rh)) => hosts_match(ch, rh),
+                _ => false,
+            };
         let same_surface = rec.target_surface.as_deref().is_some_and(|t| {
             normalize_surface_identity(t) == cell_surf_norm
                 || same_carrier_surface(t, &cell.surface_key, &aliases)
@@ -246,41 +252,8 @@ fn rank_evidence_for_cell<'a>(
     out
 }
 
-fn push_section_within_budget(
-    sections: &mut Vec<String>,
-    remaining_bytes: &mut usize,
-    header_line: &str,
-    item_lines: &[String],
-) {
-    if item_lines.is_empty() {
-        return;
-    }
-    let needed_hdr = header_line.len() + 1;
-    if *remaining_bytes <= needed_hdr {
-        return;
-    }
-    let mut block = Vec::new();
-    let mut used = needed_hdr;
-    block.push(header_line.to_owned());
-    let mut added_any = false;
-    for line in item_lines {
-        let cost = line.len() + 1;
-        if used + cost <= *remaining_bytes {
-            block.push(line.clone());
-            used += cost;
-            added_any = true;
-        } else {
-            break;
-        }
-    }
-    if added_any {
-        *remaining_bytes = remaining_bytes.saturating_sub(used);
-        sections.push(block.join("\n"));
-    }
-}
-
-/// Renders a strictly budget-reserved `<frontier_probe_slice>` prompt whose target header and
-/// trailing JSON output schema contract are NEVER truncated.
+/// Renders a strictly budget-reserved `<frontier_probe_slice>` prompt whose focus header and
+/// trailing `action_contract` + JSON output schema are NEVER truncated.
 pub fn render_probe_slice_structured(input: SliceProjectionInput<'_>) -> String {
     render_probe_slice_structured_bundled(input, &[])
 }
@@ -291,6 +264,17 @@ pub fn render_probe_slice_structured(input: SliceProjectionInput<'_>) -> String 
 pub fn render_probe_slice_structured_bundled(
     input: SliceProjectionInput<'_>,
     bundled_cells: &[FrontierCell],
+) -> String {
+    render_probe_slice_structured_with_overlays(input, bundled_cells, &[])
+}
+
+/// Overlay-aware variant of [`render_probe_slice_structured_bundled`] that recalls durable
+/// evidence from any superseded prefixes aliased onto `input.cell` via append-only
+/// [`SurfaceAliasOverlay`] entries without mutating historical records.
+pub fn render_probe_slice_structured_with_overlays(
+    input: SliceProjectionInput<'_>,
+    bundled_cells: &[FrontierCell],
+    overlays: &[SurfaceAliasOverlay],
 ) -> String {
     let merged_owned: Option<FrontierCell> = if bundled_cells.is_empty() {
         None
@@ -317,161 +301,36 @@ pub fn render_probe_slice_structured_bundled(
     };
     let cell = merged_owned.as_ref().unwrap_or(input.cell);
     let cell_host = extract_target_host(&cell.surface_key);
-    let mut header_lines = vec![
-        "<frontier_probe_slice>".to_owned(),
-        format!("surface_key: {}", cell.surface_key),
-        format!("aspect: {}", cell.dimension),
-    ];
-    if !bundled_cells.is_empty() {
-        let mut aspects: BTreeSet<AnalysisAspect> = BTreeSet::new();
-        for c in std::iter::once(input.cell).chain(bundled_cells.iter()) {
-            let aspect = c
-                .canonical_dimension
-                .unwrap_or_else(|| AnalysisAspect::from_raw(&c.dimension).0);
-            aspects.insert(aspect);
-        }
-        let labels: Vec<&str> = aspects.into_iter().map(AnalysisAspect::as_str).collect();
-        header_lines.push(format!("bundled_aspects: {}", labels.join(", ")));
-    }
-    if !cell.intent_tags.is_empty() {
-        let tags: Vec<&str> = cell
-            .intent_tags
-            .iter()
-            .map(crate::m14_frontier_ledger::ShortToken::as_str)
-            .collect();
-        header_lines.push(format!("intent_tags: {}", tags.join(", ")));
-    }
-    if !cell.sub_anchors.is_empty() {
-        let anchors: Vec<&str> = cell
-            .sub_anchors
-            .iter()
-            .map(crate::m14_frontier_ledger::ShortToken::as_str)
-            .collect();
-        header_lines.push(format!("sub_anchors: {}", anchors.join(", ")));
-    }
-    let mut merged_aliases = cell_merged_aliases(input.cell);
-    for sib in bundled_cells {
-        for alias in cell_merged_aliases(sib) {
-            if !merged_aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
-                merged_aliases.push(alias);
-            }
-        }
-    }
-    if !merged_aliases.is_empty() {
-        header_lines.push(format!(
-            "merged_aliases: {} [by:synthesizer — use canonical surface_key above]",
-            merged_aliases.join(", ")
-        ));
-    }
-    header_lines.push(format!("wave_phase: {}", input.phase.as_str()));
-    if input.max_steps == 0 {
-        header_lines.push("max_steps: unlimited (bounded by wall-clock soft wrap-up)".to_owned());
-    } else {
-        header_lines.push(format!("max_steps: {}", input.max_steps));
-    }
-    if let Some(dir) = input.work_dir {
-        header_lines.push(format!(
-            "work_dir: {} (ephemeral isolated cwd for this probe; do not invent /workspace)",
-            dir.display()
-        ));
-    }
-    if let Some(art_dir) = input.artifacts_dir {
-        header_lines.push(format!(
-            "artifacts_dir: {} (shared read-only $QIOQIO_ARTIFACTS_DIR persisted across waves)",
-            art_dir.display()
-        ));
-    }
-    let reopen_reason = match &cell.state {
-        FrontierCellState::ReopenCandidate { reason, .. } => Some(reason.as_str()),
-        _ => cell.reopen_reason.as_deref(),
-    };
-    if let Some(reason) = reopen_reason {
-        header_lines.push(format!("reopen_reason: {reason}"));
-    }
-    if !cell.tried_scopes.is_empty() {
-        let total_tried = cell.tried_scopes.len();
-        let tried_hdr = if total_tried > 8 {
-            format!("already_tried_scopes (newest 8 of {total_tried} — NEVER repeat any listed scope_key):")
-        } else {
-            "already_tried_scopes (NEVER repeat any listed scope_key):".to_owned()
-        };
-        header_lines.push(tried_hdr);
-        for rec in cell.tried_scopes.iter().rev().take(8) {
-            header_lines.push(format!(
-                "  - {} (evidence_event_id={})",
-                rec.scope_key, rec.evidence_event_id
-            ));
-        }
-    } else {
-        let fallback_scopes = cell_tried_scope_keys(cell);
-        if !fallback_scopes.is_empty() {
-            header_lines.push(format!(
-                "prior_scopes_tested: {}",
-                fallback_scopes.join(", ")
-            ));
-        }
-    }
+    let inverted = input.config.inverted_pyramid_layout;
 
-    let scope_rule = if input.phase == FrontierWavePhase::DeepeningRecall {
-        "Phase 2 deepening: select a strictly distinct non-overlapping scope from already_tried_scopes. "
+    let header = render_focus_header(&input, cell, bundled_cells);
+    let footer = render_action_contract_footer(input.phase, !bundled_cells.is_empty(), inverted);
+    let ref_banner_cost = if inverted {
+        REFERENCE_SECTION_HEADER.len().saturating_add(1)
     } else {
-        ""
+        0
     };
-    let bundle_rule = if bundled_cells.is_empty() {
-        ""
-    } else {
-        "Bundled aspects: your single returned outcome applies across ALL listed bundled_aspects; only return verified/hard_closed when all bundled aspects are settled. "
-    };
-    let k_verified = FrontierUpdateKind::Verified.as_str();
-    let k_hard = FrontierUpdateKind::HardClosed.as_str();
-    let k_scoped = FrontierUpdateKind::ScopedTried.as_str();
-    let d_auth = ProbeDisposition::AuthRequired.as_str();
-    let d_unreach = ProbeDisposition::Unreachable.as_str();
-    let e_fact = EvidenceKind::VerifiedFact.as_str();
-    let e_prim = EvidenceKind::InterestingPrimitive.as_str();
-    let e_deliv = EvidenceKind::Deliverable.as_str();
-    let r_cross = ReopenScope::CrossSurface.as_str();
-    let t_inf = FrontierTrust::Inferred.as_str();
-    let t_conf = FrontierTrust::Confirmed.as_str();
-    let schema_json = super::frontier_pump_slice::probe_verdict_schema_compact();
-    let footer = format!(
-        "instructions: {scope_rule}{bundle_rule}Apply every protocol_invariant. Use the global overview above for two purposes: (1) reuse pinned_deliverables, shared_artifacts (${ENV_ARTIFACTS_DIR}), and verified_evidence instead of redoing completed work; (2) think broadly to connect current findings with other assets. Execution boundary: NEVER cross into parallel independent services/hosts (emit verified cross-asset leads as kind=\"{e_prim}\" + reopen_scope=\"{r_cross}\", and inferred candidate entries to ${ENV_FRONTIER_SINK} strictly with trust=\"{t_inf}\"—NEVER write unverified guesses as \"{e_fact}\" or \"{t_conf}\"); for same-host steps tightly coupled to live transient session state, prefer committing reusable scripts to ${ENV_ARTIFACTS_DIR} and registering live tunnel/proxy leases via ${ENV_FRONTIER_SINK} first, or verify the immediate next step within budget if inseparable. Stream discoveries/evidence/artifacts/leases to ${ENV_FRONTIER_SINK} in real time (objective sink gains keep active focus alive and enable budget escalation). Set disposition=\"{d_auth}\" if gated by privilege or \"{d_unreach}\" if unreachable. NEVER return {k_hard} on bounded samples or gateway/auth errors; return {k_scoped} with a concrete scope_key. Reserve kind=\"{e_deliv}\" ONLY when outcome=\"{k_verified}\" and a final mission deliverable is proven. Return ONLY a JSON object: {schema_json}.\n</frontier_probe_slice>"
-    );
-
-    let header = header_lines.join("\n");
-    let reserved = header.len().saturating_add(footer.len()).saturating_add(2);
+    let reserved = header
+        .len()
+        .saturating_add(footer.len())
+        .saturating_add(2)
+        .saturating_add(ref_banner_cost);
     let mut remaining_bytes = input.config.max_slice_bytes.saturating_sub(reserved);
     let mut middle_sections: Vec<String> = Vec::new();
     let clip_len = input.config.evidence_clip_chars.max(120);
 
-    // 0. Pin the authoritative outer mission context (goal description + verification/submission
-    //    contract) so cold workers never need to inspect parent logs to recover task objectives.
-    if let Some(raw_ctx) = input.mission_context.map(str::trim).filter(|s| !s.is_empty()) {
-        let clipped = clip_chars(raw_ctx, input.config.max_mission_context_chars.max(256));
-        let ctx_lines: Vec<String> = clipped.lines().map(|l| format!("  {l}")).collect();
-        push_section_within_budget(
-            &mut middle_sections,
-            &mut remaining_bytes,
-            "mission_context (authoritative task goal & verification contract):",
-            &ctx_lines,
-        );
-    }
+    // Prepare exempt-pinned reference sections up front so a large mission prompt can never evict
+    // pinned deliverables, scoped protocol invariants, or iron rules under tight slice budgets.
+    const DELIVERABLES_HDR: &str = "pinned_deliverables (SEALED — already achieved; do NOT re-collect or re-submit these values; reuse captured facts/leases ONLY for remaining targets):";
+    const INVARIANTS_HDR: &str = "protocol_invariants (verified target constraints):";
+    const IRON_RULES_HDR: &str = "iron_rules:";
 
-    // 1. Pin ALL active Deliverables first so workers never repeat achieved objectives.
     let deliverable_lines: Vec<String> = input
         .evidence
         .iter()
         .filter(|e| e.kind == EvidenceKind::Deliverable)
         .map(|e| format_evidence_entry(e, clip_len))
         .collect();
-    push_section_within_budget(
-        &mut middle_sections,
-        &mut remaining_bytes,
-        "pinned_deliverables (already achieved — do not redo):",
-        &deliverable_lines,
-    );
-
-    // 2. Scoped & prioritized ProtocolInvariants (Global + matching ServiceHost).
     let selected_invs =
         select_scoped_invariants(input.invariants, cell_host.as_deref(), input.config.max_invariants);
     let inv_lines: Vec<String> = selected_invs
@@ -484,24 +343,48 @@ pub fn render_probe_slice_structured_bundled(
             format!("  - {}{scope_tag}: {}", inv.key, inv.rule)
         })
         .collect();
+    let rule_lines: Vec<String> = input.iron_rules.iter().map(|r| format!("  - {r}")).collect();
+
+    let pinned_reserved = section_byte_cost(DELIVERABLES_HDR, &deliverable_lines)
+        .saturating_add(section_byte_cost(INVARIANTS_HDR, &inv_lines))
+        .saturating_add(section_byte_cost(IRON_RULES_HDR, &rule_lines));
+
+    // 0. Mission context or spilled mission_digest + full_path pointer.
+    if let Some((mission_hdr, mission_lines)) = prepare_mission_section(&input) {
+        let avail_for_mission = remaining_bytes.saturating_sub(pinned_reserved);
+        let mut mission_budget = avail_for_mission;
+        push_section_within_budget(
+            &mut middle_sections,
+            &mut mission_budget,
+            &mission_hdr,
+            &mission_lines,
+        );
+        let mission_used = avail_for_mission.saturating_sub(mission_budget);
+        remaining_bytes = remaining_bytes.saturating_sub(mission_used);
+    }
+
+    // 1. Pin ALL active Deliverables so workers never repeat achieved objectives.
     push_section_within_budget(
         &mut middle_sections,
         &mut remaining_bytes,
-        "protocol_invariants (verified target constraints):",
+        DELIVERABLES_HDR,
+        &deliverable_lines,
+    );
+
+    // 2. Scoped & prioritized ProtocolInvariants (Global + matching ServiceHost).
+    push_section_within_budget(
+        &mut middle_sections,
+        &mut remaining_bytes,
+        INVARIANTS_HDR,
         &inv_lines,
     );
 
     // 2b. Pin iron rules right after protocol_invariants so large artifact/evidence lists
     //     cannot evict scope and safety boundaries under tight slice budgets.
-    let rule_lines: Vec<String> = input
-        .iron_rules
-        .iter()
-        .map(|r| format!("  - {r}"))
-        .collect();
     push_section_within_budget(
         &mut middle_sections,
         &mut remaining_bytes,
-        "iron_rules:",
+        IRON_RULES_HDR,
         &rule_lines,
     );
 
@@ -597,27 +480,12 @@ pub fn render_probe_slice_structured_bundled(
         &artifact_lines,
     );
 
-    // 4b. Prior executed invocations on this surface (read-only provenance pointers + head slice).
+    // 4b. Prior executed invocations on this surface (compact conclusion + payload path).
     let invocation_lines: Vec<String> = input
         .prior_invocations
         .iter()
         .take(input.config.max_prior_invocations)
-        .map(|inv| {
-            let exit_lbl = inv
-                .exit_code
-                .map_or_else(|| "none".to_owned(), |c| c.to_string());
-            let head = clip_chars(&inv.output_head_slice.head_excerpt, 160);
-            format!(
-                "  - [tool={} exit={} out={}B delta={}] ${ENV_ARTIFACTS_DIR}/{} (ev:{}): {}",
-                inv.tool_name,
-                exit_lbl,
-                inv.output_byte_len,
-                inv.yielded_ledger_delta,
-                inv.payload_artifact_path,
-                inv.output_head_slice.event_id,
-                head
-            )
-        })
+        .map(|inv| format_prior_invocation_line(inv, inverted))
         .collect();
     push_section_within_budget(
         &mut middle_sections,
@@ -626,27 +494,23 @@ pub fn render_probe_slice_structured_bundled(
         &invocation_lines,
     );
 
-    // 5. Relevance-ranked Evidence recall (5 strict tiers) with fallback to legacy core_facts.
+    // 5. Relevance-ranked Evidence recall (5 strict tiers) with optional expansion cap + pointers.
+    let superseded_prefixes = superseded_prefixes_for_surface(&cell.surface_key, overlays);
     let ranked_ev = rank_evidence_for_cell(
         cell,
         cell_host.as_deref(),
+        &superseded_prefixes,
         input.artifacts,
         input.evidence,
         input.config.max_evidence_items,
     );
-    let ev_lines: Vec<String> = if !ranked_ev.is_empty() {
-        ranked_ev
-            .iter()
-            .map(|e| format_evidence_entry(e, clip_len))
-            .collect()
-    } else {
-        input
-            .fallback_core_facts
-            .iter()
-            .take(input.config.max_evidence_items)
-            .map(|f| format!("  - {}", clip_chars(f, clip_len)))
-            .collect()
-    };
+    let ev_lines = format_evidence_lines(
+        &ranked_ev,
+        input.fallback_core_facts,
+        clip_len,
+        input.config.max_evidence_items,
+        input.config.max_expanded_evidence_items,
+    );
     push_section_within_budget(
         &mut middle_sections,
         &mut remaining_bytes,
@@ -654,11 +518,7 @@ pub fn render_probe_slice_structured_bundled(
         &ev_lines,
     );
 
-    if middle_sections.is_empty() {
-        format!("{header}\n{footer}")
-    } else {
-        format!("{header}\n{}\n{footer}", middle_sections.join("\n"))
-    }
+    assemble_slice(&header, &middle_sections, &footer, inverted)
 }
 
 /// Thread-safe objective progress counter updated in real time by per-step sink ingestion
@@ -830,4 +690,164 @@ impl Drop for IsolatedWorkerDir {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
+}
+
+/// RAII scope granting a cold worker session explicit read/write paths and revoking them on drop.
+pub(crate) struct ProbeSessionGrants(qioqio_core::SessionId);
+
+impl ProbeSessionGrants {
+    pub(crate) fn install(
+        parent_session_id: &qioqio_core::SessionId,
+        probe_sid: qioqio_core::SessionId,
+        workspace_root: &Path,
+        artifacts_dir: Option<&Path>,
+        worker_cwd: &Path,
+    ) -> Self {
+        let mut parent_reads =
+            qioqio_tools::explicit_read_grants::list_session_read_grants(parent_session_id);
+        parent_reads.push(workspace_root.to_path_buf());
+        if let Some(dir) = artifacts_dir {
+            parent_reads.push(dir.to_path_buf());
+        }
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(&probe_sid, parent_reads);
+        let mut parent_writes =
+            qioqio_tools::approved_write_scope::list_session_writable_roots(parent_session_id);
+        parent_writes.push(worker_cwd.to_path_buf());
+        qioqio_tools::approved_write_scope::grant_session_writable_roots(&probe_sid, parent_writes);
+        Self(probe_sid)
+    }
+}
+
+impl Drop for ProbeSessionGrants {
+    fn drop(&mut self) {
+        qioqio_tools::explicit_read_grants::clear_session_read_grants(&self.0);
+        qioqio_tools::approved_write_scope::clear_session_writable_roots(&self.0);
+    }
+}
+
+/// Renders the stateless `<frontier_probe_slice>` dynamic work order for a single
+/// `(surface_key, dimension)` probe without leaking global history or parent turns.
+pub fn render_probe_slice_prompt(
+    cell: &FrontierCell,
+    active_assets: &[AssetLeaseRecord],
+    iron_rules: &[String],
+    max_steps: usize,
+) -> String {
+    render_probe_slice_prompt_with_facts(cell, active_assets, &[], iron_rules, max_steps)
+}
+
+pub fn render_probe_slice_prompt_with_facts(
+    cell: &FrontierCell,
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+) -> String {
+    render_probe_slice_prompt_with_budget(
+        cell,
+        active_assets,
+        core_facts,
+        iron_rules,
+        max_steps,
+        DEFAULT_MAX_PROBE_SLICE_BYTES,
+    )
+}
+
+pub fn render_probe_slice_prompt_with_budget(
+    cell: &FrontierCell,
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+    max_slice_chars: usize,
+) -> String {
+    render_probe_slice_prompt_for_phase(
+        cell,
+        FrontierWavePhase::BreadthFirst,
+        active_assets,
+        core_facts,
+        iron_rules,
+        max_steps,
+        max_slice_chars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_probe_slice_prompt_for_phase(
+    cell: &FrontierCell,
+    phase: FrontierWavePhase,
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+    max_slice_chars: usize,
+) -> String {
+    render_probe_slice_prompt_with_invariants(
+        cell,
+        phase,
+        &[],
+        active_assets,
+        core_facts,
+        iron_rules,
+        max_steps,
+        max_slice_chars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_probe_slice_prompt_with_invariants(
+    cell: &FrontierCell,
+    phase: FrontierWavePhase,
+    invariants: &[ProtocolInvariant],
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+    max_slice_chars: usize,
+) -> String {
+    render_probe_slice_prompt_with_workdir(
+        cell,
+        phase,
+        invariants,
+        active_assets,
+        core_facts,
+        iron_rules,
+        max_steps,
+        max_slice_chars,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_probe_slice_prompt_with_workdir(
+    cell: &FrontierCell,
+    phase: FrontierWavePhase,
+    invariants: &[ProtocolInvariant],
+    active_assets: &[AssetLeaseRecord],
+    core_facts: &[String],
+    iron_rules: &[String],
+    max_steps: usize,
+    max_slice_chars: usize,
+    work_dir: Option<&Path>,
+) -> String {
+    render_probe_slice_structured(SliceProjectionInput {
+        cell,
+        phase,
+        mission_context: None,
+        invariants,
+        active_assets,
+        artifacts: &[],
+        prior_invocations: &[],
+        evidence: &[],
+        curations: &[],
+        fallback_core_facts: core_facts,
+        iron_rules,
+        max_steps,
+        work_dir,
+        artifacts_dir: None,
+        config: SliceProjectionConfig {
+            max_slice_bytes: max_slice_chars.max(256),
+            ..SliceProjectionConfig::default()
+        },
+    })
 }

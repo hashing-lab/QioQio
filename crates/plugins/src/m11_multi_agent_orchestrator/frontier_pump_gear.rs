@@ -208,6 +208,10 @@ pub struct FocusEscalationConfig {
     /// when independent competing carriers are waiting (`None` disables).
     #[serde(default = "default_competitive_yield_steps")]
     pub competitive_yield_steps: Option<usize>,
+    /// Optional consecutive zero-variance non-delta steps (identical coarse output structure
+    /// bucket) before yielding a `Focus` slot in both `Competitive` and `Uncontested` modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_variance_yield_steps: Option<usize>,
     /// Relaxed step ceiling for an uncontested single-carrier `Focus` slot (`active_carriers <= 1`).
     #[serde(default = "default_uncontested_focus_max_steps")]
     pub uncontested_focus_max_steps: usize,
@@ -233,6 +237,7 @@ impl Default for FocusEscalationConfig {
             hard_loop_stall_limit: Some(DEFAULT_HARD_LOOP_STALL_LIMIT),
             activity_window_size: DEFAULT_ACTIVITY_WINDOW_SIZE,
             competitive_yield_steps: Some(DEFAULT_COMPETITIVE_YIELD_STEPS),
+            zero_variance_yield_steps: None,
             uncontested_focus_max_steps: DEFAULT_UNCONTESTED_FOCUS_MAX_STEPS,
             uncontested_focus_wall_secs: DEFAULT_UNCONTESTED_FOCUS_WALL_SECS,
             deadlock_safety_cap_secs: DEFAULT_DEADLOCK_SAFETY_CAP_SECS,
@@ -715,6 +720,11 @@ impl SlotGearController {
                 .escalation
                 .competitive_yield_steps
                 .is_some_and(|limit| limit > 0 && act.distinct_since_delta >= limit);
+        let zero_variance_yield_hit = self.gear() == SlotGear::Focus
+            && self
+                .escalation
+                .zero_variance_yield_steps
+                .is_some_and(|limit| limit > 0 && act.homogeneous_non_delta_streak >= limit);
         let legacy_stagnant_hit = self.gear() == SlotGear::Focus
             && past_grace
             && self
@@ -722,7 +732,12 @@ impl SlotGearController {
                 .stagnation_step_limit
                 .is_some_and(|limit| limit > 0 && self.stagnant_steps.load(Ordering::SeqCst) >= limit);
 
-        if !(step_hit || time_hit || competitive_yield_hit || legacy_stagnant_hit) {
+        if !(step_hit
+            || time_hit
+            || competitive_yield_hit
+            || zero_variance_yield_hit
+            || legacy_stagnant_hit)
+        {
             return StepBudgetDecision::Continue;
         }
 

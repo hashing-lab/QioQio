@@ -15,12 +15,13 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierSinkRecord,
     FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, MergeCellSpec,
-    ProtocolInvariant, SupersedeEvidenceSpec, emit_m14_ledger_log, extract_target_host,
-    hosts_match,
+    ProtocolInvariant, SinkAliasOverlayLine, SupersedeEvidenceSpec, emit_m14_ledger_log,
+    extract_target_host, hosts_match,
 };
 use serde::Deserialize;
 
 pub(crate) const DEFAULT_SYNTH_MAX_CELLS: usize = 60;
+pub(crate) const DEFAULT_SYNTH_INCREMENTAL_MAX_CELLS: usize = 24;
 pub(crate) const DEFAULT_SYNTH_MAX_EVIDENCE: usize = 36;
 pub(crate) const DEFAULT_SYNTH_TIMEOUT_SECS: u64 = 180;
 pub(crate) const DEFAULT_SYNTH_FINAL_TIMEOUT_SECS: u64 = 240;
@@ -33,12 +34,41 @@ const SYNTH_DIAG_PREVIEW_CHARS: usize = 240;
 const SYNTH_VALUE_CLIP_CHARS: usize = 220;
 const MAX_GOAL_ENDPOINTS: usize = 4;
 
+/// Event-driven planning gear for the stateless `Synthesizer`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SynthesizerGear {
+    /// Fast incremental delta triage (`new_verified_evidence`, `interesting_primitives_threshold`).
+    Incremental,
+    /// Full-matrix curation & plateau replanning (`plateau_zero_gain_review`, exhaustion, final).
+    #[default]
+    DeepReplan,
+}
+
+impl SynthesizerGear {
+    pub(crate) fn for_trigger(trigger_reason: &str) -> Self {
+        match trigger_reason {
+            "plateau_zero_gain_review"
+            | "frontier_exhausted_final_synthesis"
+            | "budget_exhausted_final_curation" => Self::DeepReplan,
+            _ => Self::Incremental,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Incremental => "incremental",
+            Self::DeepReplan => "deep_replan",
+        }
+    }
+}
+
 /// Typed structural prompt projection limits for the stateless `Synthesizer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SynthesizerPromptLimits {
     pub max_cells: usize,
     pub max_evidence: usize,
     pub max_slices: usize,
+    pub gear: SynthesizerGear,
 }
 
 impl Default for SynthesizerPromptLimits {
@@ -47,6 +77,7 @@ impl Default for SynthesizerPromptLimits {
             max_cells: DEFAULT_SYNTH_MAX_CELLS,
             max_evidence: DEFAULT_SYNTH_MAX_EVIDENCE,
             max_slices: 6,
+            gear: SynthesizerGear::DeepReplan,
         }
     }
 }
@@ -93,6 +124,8 @@ pub(crate) struct SynthesizerDirective {
     pub retire_invariants: Vec<String>,
     #[serde(default)]
     pub merge_cells: Vec<MergeCellSpec>,
+    #[serde(default)]
+    pub alias_overlays: Vec<SinkAliasOverlayLine>,
     #[serde(default)]
     pub supersede_evidence: Vec<SupersedeEvidenceSpec>,
     #[serde(default)]
@@ -247,6 +280,8 @@ pub(crate) struct SynthCallParams<'a> {
     pub synth_prompt: String,
     pub is_final: bool,
     pub effort_override: Option<ReasoningEffort>,
+    pub budget_tokens: Option<u32>,
+    pub guard_limits: Option<qioqio_llm::ReasoningPhaseLimits>,
     pub timeout_ms: u64,
     pub liveness: Option<&'a Arc<LivenessTracker>>,
 }
@@ -256,10 +291,32 @@ pub(crate) struct SynthCallParams<'a> {
 async fn complete_via_stream(
     llm: &dyn LlmProvider,
     request: LlmRequest,
+    budget_tokens: Option<u32>,
+    guard_limits: Option<qioqio_llm::ReasoningPhaseLimits>,
     liveness: Option<&Arc<LivenessTracker>>,
 ) -> Result<LlmResponse> {
     let _in_flight = liveness.map(LivenessTracker::enter_llm_stream);
-    let mut stream = llm.stream(request).await?;
+    let open_stream = async {
+        match (budget_tokens.filter(|&b| b > 0), guard_limits) {
+            (Some(budget), Some(limits)) => {
+                qioqio_llm::scope_reasoning_phase_limits(
+                    limits,
+                    qioqio_llm::scope_thinking_budget_tokens(budget, llm.stream(request)),
+                )
+                .await
+            }
+            (Some(budget), None) => {
+                qioqio_llm::scope_thinking_budget_tokens(budget, llm.stream(request)).await
+            }
+            (None, Some(limits)) => {
+                qioqio_llm::scope_reasoning_phase_limits(limits, llm.stream(request)).await
+            }
+            (None, None) => llm.stream(request).await,
+        }
+    };
+    let mut stream =
+        qioqio_llm::scope_reasoning_guard_tier(qioqio_llm::ReasoningGuardTier::Synthesizer, open_stream)
+            .await?;
     loop {
         match stream.recv().await {
             Some(Ok(LlmStreamChunk::Done(response))) => return Ok(response),
@@ -315,6 +372,8 @@ pub(crate) async fn complete_synthesizer_with_repair(
             init_effort,
             0.1,
         ),
+        params.budget_tokens,
+        params.guard_limits,
         params.liveness,
     )
     .await?;
@@ -343,7 +402,7 @@ pub(crate) async fn complete_synthesizer_with_repair(
                 ReasoningEffort::Low,
                 0.0,
             );
-            match complete_via_stream(llm, repair_req, params.liveness).await {
+            match complete_via_stream(llm, repair_req, None, None, params.liveness).await {
                 Ok(repaired) => {
                     usage.accumulate(&repaired.usage);
                     match parse_synthesizer_directive_checked(&repaired.content) {
@@ -459,6 +518,7 @@ pub(crate) fn parse_synthesizer_directive_checked(
         "retire_cells",
         "retire_invariants",
         "merge_cells",
+        "alias_overlays",
         "supersede_evidence",
         "goal_complete",
         "final_summary",
@@ -505,6 +565,15 @@ pub(crate) fn parse_synthesizer_directive_checked(
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| serde_json::from_value::<MergeCellSpec>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        alias_overlays: map
+            .get("alias_overlays")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<SinkAliasOverlayLine>(v.clone()).ok())
                     .collect()
             })
             .unwrap_or_default(),
@@ -741,14 +810,28 @@ pub(crate) fn render_synthesizer_prompt_delta(
             .collect();
         covered_cells.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
 
-        let active_cap = (max_cells * SYNTH_ACTIVE_CELL_SHARE_PCT / 100).max(1);
+        let active_cap = if limits.gear == SynthesizerGear::Incremental {
+            max_cells
+        } else {
+            (max_cells * SYNTH_ACTIVE_CELL_SHARE_PCT / 100).max(1)
+        };
         let mut selected: Vec<&FrontierCell> = Vec::with_capacity(max_cells);
         selected.extend(active_cells.into_iter().take(active_cap));
-        let rem = max_cells.saturating_sub(selected.len());
-        selected.extend(covered_cells.into_iter().take(rem));
+        let mut covered_prefix_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        if limits.gear == SynthesizerGear::Incremental {
+            for cell in &covered_cells {
+                *covered_prefix_counts
+                    .entry(cell.path_prefix.as_str())
+                    .or_insert(0) += 1;
+            }
+        } else {
+            let rem = max_cells.saturating_sub(selected.len());
+            selected.extend(covered_cells.into_iter().take(rem));
+        }
 
         lines.push(format!(
-            "existing_frontier_cells (showing {}/{} prioritizing open + newest; DO NOT duplicate in new_slices):",
+            "existing_frontier_cells (gear={}, showing {}/{} prioritizing open + newest; DO NOT duplicate in new_slices):",
+            limits.gear.as_str(),
             selected.len(),
             existing_cells.len()
         ));
@@ -764,6 +847,17 @@ pub(crate) fn render_synthesizer_prompt_delta(
                 cell.surface_key,
                 cell.dimension,
                 cell_state_tag(&cell.state)
+            ));
+        }
+        if !covered_prefix_counts.is_empty() {
+            let summary_parts: Vec<String> = covered_prefix_counts
+                .into_iter()
+                .take(12)
+                .map(|(pref, cnt)| format!("{pref}({cnt})"))
+                .collect();
+            lines.push(format!(
+                "covered_cells_by_prefix (already covered — skip duplicates): {}",
+                summary_parts.join(", ")
             ));
         }
     }
@@ -852,8 +946,16 @@ pub(crate) fn render_synthesizer_prompt_delta(
             }
         }
     }
+    let gear_directive = match limits.gear {
+        SynthesizerGear::Incremental => {
+            "Mode=incremental_patch: Omit empty arrays. Focus strictly on emitting new_slices, new_invariants, or alias_overlays directly unlocked by the delta evidence above; skip retire_cells/merge_cells/supersede_evidence unless directly contradicted."
+        }
+        SynthesizerGear::DeepReplan => {
+            "Mode=deep_replan: Synthesize cross-branch chains from verified_evidence and spill pointers, merge alias cells, supersede contradicted non-deliverable facts, retire proven dead-ends, and emit orthogonal new_slices."
+        }
+    };
     lines.push(format!(
-        "instructions: Synthesize multi-hop relationships strictly from verified_evidence and spill pointers above. Epistemic guardrails: (1) No unverified format priors — unless exact casing, fixed prefix, or encoding format is verbatim proven in verified_evidence, NEVER require case-sensitive literal prefix constraints; (2) Profile before complex speculation — when static code/structure is stripped, pruned, or partially opaque, prioritize slices that measure empirical data distributions and test low-depth compositions of locally observed constants before sweeping speculative external algorithms. Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `merge_cells` to collapse semantically equivalent duplicate/alias cells (migrating anchors & scopes cleanly), `supersede_evidence` to archive contradicted or duplicate non-deliverable facts (`deliverable` records are immutable and cannot be superseded), `retire_cells` to close unreachable/disproven surfaces, prefixes, or single `(surface, dimension)` cells backed by verified_evidence, and `retire_invariants` to remove outdated invariant keys. Return ONLY compact JSON (keep final_summary <= 200 chars): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -992,5 +1094,34 @@ mod tests {
         assert!(eps.contains(&"ssh://203.0.113.2:22".to_owned()));
         assert!(eps.contains(&"https://203.0.113.5:8443/api".to_owned()));
         assert!(eps.contains(&"tcp://198.51.100.7:9000".to_owned()));
+    }
+
+    #[test]
+    fn synthesizer_gear_selects_incremental_vs_deep_and_parses_alias_overlays() {
+        assert_eq!(
+            SynthesizerGear::for_trigger("new_verified_evidence"),
+            SynthesizerGear::Incremental
+        );
+        assert_eq!(
+            SynthesizerGear::for_trigger("interesting_primitives_threshold"),
+            SynthesizerGear::Incremental
+        );
+        assert_eq!(
+            SynthesizerGear::for_trigger("plateau_zero_gain_review"),
+            SynthesizerGear::DeepReplan
+        );
+        assert_eq!(
+            SynthesizerGear::for_trigger("frontier_exhausted_final_synthesis"),
+            SynthesizerGear::DeepReplan
+        );
+
+        let raw = r#"{"alias_overlays":[{"active_prefix":"http://198.51.100.11","supersedes_prefix":"http://198.51.100.10","reason":"rotated"}],"final_summary":"overlay added"}"#;
+        let dir = parse_synthesizer_directive_checked(raw).expect("alias_overlays must parse");
+        assert_eq!(dir.alias_overlays.len(), 1);
+        assert_eq!(dir.alias_overlays[0].active_prefix, "http://198.51.100.11");
+        assert_eq!(
+            dir.alias_overlays[0].supersedes_prefix,
+            "http://198.51.100.10"
+        );
     }
 }
