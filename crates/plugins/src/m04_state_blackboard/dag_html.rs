@@ -36,12 +36,57 @@ pub fn export_dag_html(board: &Blackboard) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qioqio-harness — Evidence &amp; Causal DAG</title>
 <style>
+  /* BEGIN QIOQIO SHARED TOKENS */
   :root {{
-    --bg: #0b0f17;
-    --panel: #131a26;
-    --border: #243044;
-    --text: #e2e8f0;
-    --muted: #94a3b8;
+    color-scheme: light dark;
+    --qio-canvas: #FAF7F2;
+    --qio-surface: #FFFCF8;
+    --qio-raised: #FFFFFF;
+    --qio-sunken: #EAE5DD;
+    --qio-hover: #EAE5DD;
+    --qio-selection: #E3EDF5;
+    --qio-text: #22252C;
+    --qio-secondary: #545B65;
+    --qio-muted: #636A73;
+    --qio-line: #DCD3C9;
+    --qio-focus: #326DA0;
+    --qio-accent: #326DA0;
+    --qio-on-accent: #FFFFFF;
+    --qio-success: #26734F;
+    --qio-warning: #8B5B12;
+    --qio-warning-soft: #8B5B121A;
+    --qio-danger: #B33E45;
+    --qio-danger-soft: #B33E451A;
+  }}
+  @media (prefers-color-scheme: dark) {{
+    :root {{
+      --qio-canvas: #15181D;
+      --qio-surface: #20242B;
+      --qio-raised: #292E36;
+      --qio-sunken: #252A31;
+      --qio-hover: #252A31;
+      --qio-selection: #263748;
+      --qio-text: #F3ECE3;
+      --qio-secondary: #B7BAC1;
+      --qio-muted: #9499A4;
+      --qio-line: #3D424B;
+      --qio-focus: #78B4E5;
+      --qio-accent: #78B4E5;
+      --qio-on-accent: #141A20;
+      --qio-success: #77C7A0;
+      --qio-warning: #E6BA6D;
+      --qio-warning-soft: #E6BA6D22;
+      --qio-danger: #F08B91;
+      --qio-danger-soft: #F08B9122;
+    }}
+  }}
+  /* END QIOQIO SHARED TOKENS */
+  :root {{
+    --bg: var(--qio-canvas);
+    --panel: var(--qio-surface);
+    --border: var(--qio-line);
+    --text: var(--qio-text);
+    --muted: var(--qio-muted);
     --hard: #ef4444;
     --scoped: #f59e0b;
     --enverr: #64748b;
@@ -74,7 +119,7 @@ pub fn export_dag_html(board: &Blackboard) -> String {
   .stats {{ font-size: 12px; color: var(--muted); }}
   .filters {{ display: flex; flex-wrap: wrap; gap: 6px; }}
   button.flt {{
-    background: #1a2333;
+    background: var(--qio-raised);
     color: var(--text);
     border: 1px solid var(--border);
     padding: 5px 10px;
@@ -82,7 +127,8 @@ pub fn export_dag_html(board: &Blackboard) -> String {
     font-size: 12px;
     cursor: pointer;
   }}
-  button.flt.active {{ border-color: var(--fact); background: #1e2d47; }}
+  button.flt.active {{ border-color: var(--qio-focus); background: var(--qio-selection); }}
+  button.flt:focus-visible {{ outline: 2px solid var(--qio-focus); outline-offset: 2px; }}
   main {{
     flex: 1;
     display: grid;
@@ -92,7 +138,7 @@ pub fn export_dag_html(board: &Blackboard) -> String {
   .canvas-wrap {{
     position: relative;
     overflow: auto;
-    background: radial-gradient(circle at 20% 20%, #111827, var(--bg));
+    background: var(--bg);
   }}
   svg#dag {{ display: block; min-width: 100%; min-height: 100%; }}
   aside {{
@@ -263,10 +309,10 @@ function render(flt) {{
     const col = nodeColor(n);
     const sub = n.grade || n.status || n.node_type;
     html += `<g class="dag-node" data-id="${{esc(n.id)}}" transform="translate(${{p.x}},${{p.y}})" style="cursor:pointer">
-      <rect width="${{nodeW}}" height="${{nodeH}}" rx="8" fill="#131a26" stroke="${{col}}" stroke-width="2"/>
-      <text x="10" y="23" fill="#e2e8f0" font-size="12" font-weight="700">${{esc(n.label.slice(0, 26))}}</text>
+      <rect width="${{nodeW}}" height="${{nodeH}}" rx="8" fill="var(--panel)" stroke="${{col}}" stroke-width="2"/>
+      <text x="10" y="23" fill="var(--text)" font-size="12" font-weight="700">${{esc(n.label.slice(0, 26))}}</text>
       <text x="10" y="42" fill="${{col}}" font-size="11">${{esc(sub)}}</text>
-      <text x="10" y="57" fill="#94a3b8" font-size="10">${{esc((n.summary || "").slice(0, 30))}}</text>
+      <text x="10" y="57" fill="var(--muted)" font-size="10">${{esc((n.summary || "").slice(0, 30))}}</text>
     </g>`;
   }}
   svg.innerHTML = html;
