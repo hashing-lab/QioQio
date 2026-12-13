@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 16;
+const SCHEMA_VERSION: i32 = 17;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -263,6 +263,15 @@ impl DesktopDb {
                 );
                 CREATE INDEX IF NOT EXISTS idx_thread_milestones_thread_pos
                     ON thread_milestones(thread_id, position);
+
+                CREATE TABLE IF NOT EXISTS child_conversation_views (
+                    parent_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    call_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (parent_id, turn_id, call_id),
+                    FOREIGN KEY (parent_id) REFERENCES threads(id) DEFERRABLE INITIALLY DEFERRED
+                );
 
                 CREATE TABLE IF NOT EXISTS local_schedule_runs (
                     run_id TEXT PRIMARY KEY NOT NULL,

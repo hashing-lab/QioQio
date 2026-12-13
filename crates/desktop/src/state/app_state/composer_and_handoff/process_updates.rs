@@ -107,7 +107,7 @@ impl DesktopStore {
                 entry,
             } => {
                 if entry.kind == ToolKind::SubAgent && entry.status != ToolStatus::Running {
-                    self.children.settle(&thread_id, &turn_id, &entry.id, entry.status != ToolStatus::Success);
+                    self.settle_child(&thread_id, &turn_id, &entry.id, entry.status != ToolStatus::Success);
                 }
                 if entry.kind == ToolKind::Blackboard && entry.status == ToolStatus::Success {
                     let bb_key = (!entry.target.trim().is_empty()).then(|| entry.target.clone());
@@ -174,7 +174,7 @@ impl DesktopStore {
                 }
             }
             LiveTurnEvent::DelegationSettled { thread_id, turn_id, call_id, failed } => {
-                self.children.settle(&thread_id, &turn_id, &call_id, failed);
+                self.settle_child(&thread_id, &turn_id, &call_id, failed);
                 if let Some(items) = self.timelines.get_mut(&thread_id)
                     && let Some(entry) = items.iter_mut().find_map(|item| {
                         match item {

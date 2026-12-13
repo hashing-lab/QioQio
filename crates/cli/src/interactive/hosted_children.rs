@@ -185,12 +185,23 @@ impl ChildSessions {
         // in the leader's history. This is M11's native child queue.
         if session.status().await == SessionStatus::Active
             && session
-                .push_steering(SteeringMessage::new(text.trim(), source))
+                .push_steering(SteeringMessage::new(text.trim(), source.clone()))
                 .await
                 .is_ok()
         {
             ChildDelivery::Queued
         } else {
+            // A failed enqueue is not a pending delivery. Clear only our own
+            // slot so a subsequent request can use a still-live child.
+            if let Ok(mut children) = self.0.lock()
+                && let Some(child) = children.values_mut().find(|child| child.id == id)
+                && child
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(req, origin)| req == request && origin == &source)
+            {
+                child.pending = None;
+            }
             ChildDelivery::Unavailable
         }
     }

@@ -2,6 +2,7 @@
 //! only by the live host. Never restore a write capability from a work log.
 use super::*;
 use qioqio_daemon::local_session::ChildDelivery;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct ChildKey {
@@ -45,7 +46,7 @@ pub(crate) struct ChildThreads {
     threads: HashMap<ChildKey, ChildThread>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) enum ChildStatus {
     #[default]
     Log,
@@ -72,13 +73,53 @@ pub(crate) struct ChildThread {
     pending: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum ChildEvent {
     Step(u64),
     Tool { name: String, failed: bool },
     Message { text: String, received: bool },
 }
 
+/// The saved projection is not a resumable runtime session. It intentionally
+/// omits pending command IDs, drafts, and every live transport capability.
+#[derive(Serialize, Deserialize)]
+struct ChildConversationView<T> {
+    session_id: String,
+    status: ChildStatus,
+    events: T,
+}
+
 impl ChildThread {
+    fn projection(&self) -> Option<String> {
+        let session_id = self.session_id.clone()?;
+        // Bound persisted activity independently of the live timeline. Keeping
+        // the latest entries also keeps a just-received note through a restart.
+        let view = ChildConversationView {
+            session_id,
+            status: self.status,
+            events: &self.events[self.events.len().saturating_sub(128)..],
+        };
+        serde_json::to_string(&view).ok()
+    }
+
+    fn from_projection(raw: &str) -> Option<Self> {
+        let view: ChildConversationView<Vec<ChildEvent>> = serde_json::from_str(raw).ok()?;
+        if view.session_id.trim().is_empty() {
+            return None;
+        }
+        let status = if view.status.closed() {
+            view.status
+        } else {
+            ChildStatus::Disconnected
+        };
+        Some(Self {
+            session_id: Some(view.session_id),
+            status,
+            events: view.events,
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn is_sending(&self) -> bool {
         self.pending.is_some() && !self.queued()
     }
@@ -110,7 +151,8 @@ impl ChildThreads {
         }
     }
 
-    pub(super) fn disconnect(&mut self, parent: &str, turn: &str) {
+    fn disconnect(&mut self, parent: &str, turn: &str) -> Vec<ChildKey> {
+        let mut changed = Vec::new();
         for (key, child) in &mut self.threads {
             if key.parent == parent
                 && key.turn == turn
@@ -118,8 +160,10 @@ impl ChildThreads {
                 && !child.status.closed()
             {
                 child.status = ChildStatus::Disconnected;
+                changed.push(key.clone());
             }
         }
+        changed
     }
 
     pub(super) fn activity(
@@ -153,8 +197,8 @@ impl ChildThreads {
         }
     }
 
-    pub(super) fn settle(&mut self, parent: &str, turn: &str, call: &str, failed: bool) {
-        if let Some(child) = self.threads.get_mut(&ChildKey::new(parent, turn, call))
+    fn settle(&mut self, key: &ChildKey, failed: bool) -> bool {
+        if let Some(child) = self.threads.get_mut(key)
             && child.session_id.is_some()
             && !child.status.closed()
         {
@@ -163,27 +207,30 @@ impl ChildThreads {
             } else {
                 ChildStatus::Completed
             };
+            true
+        } else {
+            false
         }
     }
 
-    pub(super) fn receipt(
+    fn receipt(
         &mut self,
         parent: &str,
         turn: &str,
         session: &str,
         request: &str,
         delivery: ChildDelivery,
-    ) {
-        let Some((_, child)) = self.threads.iter_mut().find(|(k, c)| {
+    ) -> Option<ChildKey> {
+        let Some((key, child)) = self.threads.iter_mut().find(|(k, c)| {
             k.parent == parent
                 && k.turn == turn
                 && c.session_id.as_deref() == Some(session)
                 && c.pending.as_deref() == Some(request)
         }) else {
-            return;
+            return None;
         };
         if child.status.closed() {
-            return;
+            return None;
         }
         match delivery {
             ChildDelivery::Queued if !child.queued() => {
@@ -191,7 +238,7 @@ impl ChildThreads {
                     text: std::mem::take(&mut child.draft),
                     received: false,
                 });
-                return;
+                return Some(key.clone());
             }
             ChildDelivery::Received if child.queued() => {
                 if let Some(ChildEvent::Message { received, .. }) = child
@@ -206,13 +253,56 @@ impl ChildThreads {
             ChildDelivery::ReadOnly => child.status = ChildStatus::ReadOnly,
             ChildDelivery::Unavailable => child.status = ChildStatus::Disconnected,
             ChildDelivery::Rejected => child.rejected = true,
-            _ => return,
+            _ => return None,
         }
         child.pending = None;
+        Some(key.clone())
     }
 }
 
 impl DesktopStore {
+    fn persist_child_view(&self, key: &ChildKey) {
+        if self.workspace_storage_error.is_some() {
+            return;
+        }
+        if let Some(payload) = self.children.get(key).and_then(ChildThread::projection)
+            && let Err(err) =
+                self.db
+                    .save_child_conversation_view(&key.parent, &key.turn, &key.call, &payload)
+        {
+            tracing::warn!(%err, "could not save child conversation view");
+        }
+    }
+
+    pub(super) fn disconnect_children(&mut self, parent: &str, turn: &str) {
+        for key in self.children.disconnect(parent, turn) {
+            self.persist_child_view(&key);
+        }
+    }
+
+    pub(super) fn settle_child(&mut self, parent: &str, turn: &str, call: &str, failed: bool) {
+        let key = ChildKey::new(parent, turn, call);
+        if self.children.settle(&key, failed) {
+            self.persist_child_view(&key);
+        }
+    }
+
+    pub(super) fn record_child_receipt(
+        &mut self,
+        parent: &str,
+        turn: &str,
+        session: &str,
+        request: &str,
+        delivery: ChildDelivery,
+    ) {
+        if let Some(key) = self
+            .children
+            .receipt(parent, turn, session, request, delivery)
+        {
+            self.persist_child_view(&key);
+        }
+    }
+
     pub(crate) fn bind_child(&mut self, parent: &str, call: &str, id: String, writable: bool) {
         let Some(handle) = self.local_sessions.get(parent).filter(|h| h.is_turn) else {
             return;
@@ -254,7 +344,18 @@ impl DesktopStore {
             return false;
         }
         self.summary_expand.narrow_overlay_expanded = false;
-        self.children.threads.entry(key.clone()).or_default();
+        if !self.children.threads.contains_key(&key) {
+            let saved = self
+                .db
+                .load_child_conversation_view(parent, turn, call)
+                .inspect_err(|err| tracing::warn!(%err, "could not load child conversation view"))
+                .ok()
+                .flatten()
+                .and_then(|raw| ChildThread::from_projection(&raw));
+            self.children
+                .threads
+                .insert(key.clone(), saved.unwrap_or_default());
+        }
         self.children.selected = Some(key);
         true
     }
@@ -368,11 +469,43 @@ mod tests {
     }
 
     #[test]
+    fn stored_child_projection_restores_receipts_but_never_sending_or_drafts() {
+        let original = ChildThread {
+            session_id: Some("docs-1".into()),
+            status: ChildStatus::Live,
+            draft: "private unsent draft".into(),
+            pending: Some("private pending command".into()),
+            events: vec![
+                ChildEvent::Message {
+                    text: "Reviewed index".into(),
+                    received: true,
+                },
+                ChildEvent::Message {
+                    text: "Wait for follow-up".into(),
+                    received: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let saved = original.projection().unwrap();
+        assert!(!saved.contains("private"));
+        let recovered = ChildThread::from_projection(&saved).unwrap();
+        assert_eq!(recovered.status, ChildStatus::Disconnected);
+        assert!(recovered.pending.is_none());
+        assert!(!recovered.accepts_input());
+        assert!(recovered.draft.is_empty());
+        assert!(matches!(recovered.events.as_slice(), [
+            ChildEvent::Message { text, received: true },
+            ChildEvent::Message { received: false, .. },
+        ] if text == "Reviewed index"));
+    }
+
+    #[test]
     fn child_log_is_not_a_write_capability() {
         let mut state = ChildThreads::default();
         let key = ChildKey::new("parent", "turn", "call");
         state.progress("parent", "turn", "call", 1);
-        state.settle("parent", "turn", "call", false);
+        assert!(!state.settle(&key, false));
         state.disconnect("parent", "turn");
         let log = &state.threads[&key];
         assert!(log.session_id.is_none());

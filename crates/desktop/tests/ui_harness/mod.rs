@@ -48,11 +48,21 @@ impl UiDriver {
 
     /// Launches a fresh isolated `DesktopShell` window with a custom viewport size.
     pub fn launch_with_size(cx: &mut TestAppContext, viewport: Size<Pixels>) -> Self {
+        Self::launch_on_db(cx, viewport, None)
+    }
+
+    #[allow(dead_code)]
+    pub fn launch_with_disk_db(cx: &mut TestAppContext, db_path: &Path) -> Self {
+        Self::launch_on_db(cx, size(px(DEFAULT_VIEWPORT.0), px(DEFAULT_VIEWPORT.1)), Some(db_path))
+    }
+
+    fn launch_on_db(cx: &mut TestAppContext, viewport: Size<Pixels>, db_path: Option<&Path>) -> Self {
         // DesktopStore drives async I/O (qioqio-harness / HTTP / PTY) on a real Tokio runtime.
         cx.background_executor.allow_parking();
         let tmp = TempDir::new().expect("temp dir for headless UI test");
         let cfg_path = tmp.path().join("desktop.toml");
-        let db_path = tmp.path().join("desktop.sqlite");
+        let in_memory = db_path.is_none();
+        let db_path = db_path.map(Path::to_owned).unwrap_or_else(|| tmp.path().join("desktop.sqlite"));
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -61,7 +71,7 @@ impl UiDriver {
                 .expect("tokio runtime for UI test"),
         );
         let logs = TracingRingBuffer::new();
-        let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, true, logs);
+        let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, in_memory, logs);
         store.config.auto_start_daemon = false;
         store.disable_auto_acp_probe = true;
         let initial_theme = store.config.theme_mode;

@@ -99,8 +99,14 @@ fn ui_delegated_child_real_native_session(cx: &mut TestAppContext) {
         return;
     };
     let root = tempfile::tempdir().unwrap();
-    let ui = UiDriver::launch_live_workdir(cx, root.path());
-    ui.store_update(cx, |s| delegations::native(s, root.path(), binary));
+    let db = root.path().join("workspace.sqlite");
+    let ui = UiDriver::launch_with_disk_db(cx, &db);
+    let parent = ui.store_update(cx, |s| {
+        s.add_project_from_path(root.path());
+        let id = s.create_thread(None, Some("Documents".into()));
+        delegations::native(s, root.path(), binary);
+        id
+    });
     ui.set_composer_text(cx, "Review project documentation.");
     ui.click(cx, "cmp-send-circle");
     let ready = ui.wait_until(cx, Duration::from_secs(15), delegations::ready);
@@ -133,4 +139,13 @@ fn ui_delegated_child_real_native_session(cx: &mut TestAppContext) {
     ui.click(cx, entry);
     ui.assert_visible(cx, "child-received");
     ui.assert_absent(cx, "child-send");
+
+    // Reopen from SQLite in a different DesktopStore with no local session handles.
+    let reopened = UiDriver::launch_with_disk_db(cx, &db);
+    reopened.store_update(cx, |s| s.select_thread(&parent));
+    reopened.render(cx);
+    let entry = reopened.store_read(cx, |s| delegations::entry(s, "review").unwrap());
+    reopened.click(cx, entry);
+    reopened.assert_visible(cx, "child-received");
+    reopened.assert_absent(cx, "child-send");
 }

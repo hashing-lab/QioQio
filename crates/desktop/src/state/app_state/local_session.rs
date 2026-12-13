@@ -67,7 +67,8 @@ impl DesktopStore {
             }
             LocalSessionOutput::LocalChildReceipt { session_id, request_id, delivery } => {
                 if let Some(handle) = self.local_sessions.get(thread_id) {
-                    self.children.receipt(thread_id, &handle.turn_id, &session_id, &request_id, delivery);
+                    let turn_id = handle.turn_id.clone();
+                    self.record_child_receipt(thread_id, &turn_id, &session_id, &request_id, delivery);
                 }
             }
             LocalSessionOutput::LocalDone => {}
@@ -244,7 +245,7 @@ impl DesktopStore {
         {
             return;
         }
-        self.children.disconnect(thread_id, operation_id);
+        self.disconnect_children(thread_id, operation_id);
         self.local_sessions.remove(thread_id);
         let pending: Vec<_> = self
             .local_approvals
