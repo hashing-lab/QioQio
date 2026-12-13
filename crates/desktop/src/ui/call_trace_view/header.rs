@@ -19,7 +19,7 @@ use crate::domain::{
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::controls::{ControlSize, icon_button};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_trace_header(
@@ -42,7 +42,6 @@ pub(super) fn render_trace_header(
     pal: &DesktopPalette,
     _window: &mut Window,
 ) -> AnyElement {
-    let st_back = app_state.clone();
     let st_refresh = app_state.clone();
     let st_reveal = app_state.clone();
     let st_copy_path = app_state.clone();
@@ -106,44 +105,27 @@ pub(super) fn render_trace_header(
         ),
     };
 
-    let view_switcher = h_flex()
-        .p(px(2.0))
-        .gap(px(2.0))
-        .rounded_md()
-        .bg(pal.bg_surface)
-        .border_1()
-        .border_color(pal.border_subtle)
-        .children(CallTraceViewMode::ALL.into_iter().map(|m| {
-            let active = view_mode == m;
-            let st = app_state.clone();
-            div()
-                .id(ElementId::Name(format!("trace-view-mode-{m:?}").into()))
-                .cursor_pointer()
-                .px_2()
-                .py(px(2.0))
-                .rounded_sm()
-                .bg(if active {
-                    pal.accent_soft
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .text_size(pal.fonts.micro)
-                .font_weight(if active {
-                    gpui_kit::FontWeight::SEMIBOLD
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(if active { pal.accent } else { pal.text_muted })
-                .hover(|s| if active { s } else { s.text_color(pal.text_primary) })
-                .on_click(move |_, _, cx| {
-                    st.update(cx, |s, cx| {
-                        s.store.set_call_trace_view_mode(m);
-                        cx.notify();
-                    });
-                })
-                .child(m.label_for(locale))
-                .test_support()
-        }));
+    let state = app_state.clone();
+    let selected = CallTraceViewMode::ALL.iter().position(|mode| *mode == view_mode).unwrap_or(0);
+    let view_switcher = crate::ui::controls::segmented_control(
+        "trace-view-mode",
+        CallTraceViewMode::ALL.into_iter().map(|mode| crate::ui::controls::SegmentedOption {
+            id: ElementId::Name(format!("trace-view-mode-{mode:?}").into()),
+            label: mode.label_for(locale).into(),
+            icon: None,
+        }).collect(),
+        selected,
+        ControlSize::Compact,
+        pal,
+        move |index, _, cx| {
+            if let Some(mode) = CallTraceViewMode::ALL.get(index) {
+                state.update(cx, |s, cx| {
+                    s.store.set_call_trace_view_mode(*mode);
+                    cx.notify();
+                });
+            }
+        },
+    );
 
     v_flex()
         .w_full()
@@ -301,22 +283,6 @@ pub(super) fn render_trace_header(
                             .on_click(move |_, _, cx| {
                                 st_refresh.update(cx, |s, cx| {
                                     s.store.refresh_call_trace();
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "trace-view-back",
-                                tr(locale, "Back", "返回对话"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                pal,
-                            )
-                            .icon(Icon::new(LucideIcon::ArrowLeft))
-                            .on_click(move |_, _, cx| {
-                                st_back.update(cx, |s, cx| {
-                                    s.store.close_call_trace();
                                     cx.notify();
                                 });
                             }),

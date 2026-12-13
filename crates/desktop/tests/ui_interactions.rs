@@ -5839,7 +5839,9 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
         ui.store_read(cx, |s| s.trace_inspector.as_ref().map(|t| t.filter)),
         Some(CallTraceFilter::ToolsOnly)
     );
-    ui.click(cx, "trace-view-back");
+    ui.assert_absent(cx, "trace-view-back");
+    ui.assert_visible(cx, "hdr-page-back");
+    ui.click(cx, "hdr-page-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
 
     let _ = std::fs::remove_dir_all(&targets.session_path);

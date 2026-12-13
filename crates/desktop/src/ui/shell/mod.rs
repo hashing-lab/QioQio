@@ -241,12 +241,11 @@ impl Render for DesktopShell {
         let sidebar_open = store.sidebar_open;
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
-        let right_dock_tab = if store.right_dock_tab == RightDockTab::ChildConversation
-            && store.selected_child().is_none()
-        {
-            RightDockTab::Files
-        } else {
-            store.right_dock_tab
+        let show_dev_tools = store.is_dev_mode();
+        let right_dock_tab = match store.right_dock_tab {
+            RightDockTab::ChildConversation if store.selected_child().is_none() => RightDockTab::Files,
+            RightDockTab::DevPanel if !show_dev_tools => RightDockTab::SurfacePicker,
+            tab => tab,
         };
         let diff_review_expanded = primary_mode == PrimaryMode::Workspace
             && right_dock_open
@@ -259,9 +258,6 @@ impl Render for DesktopShell {
             && !store.approvals_drawer_open
             && store.blackboard_expanded;
         let dock_review_expanded = diff_review_expanded || blackboard_expanded;
-        let show_dev_tools = store.dev_mock_mode
-            || store.config.show_developer_tools
-            || right_dock_tab == RightDockTab::DevPanel;
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
         let is_empty_thread = store.active_timeline().is_empty();

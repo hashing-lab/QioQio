@@ -76,6 +76,7 @@ impl DesktopStore {
 
     fn current_dock_item(&self) -> Option<DockItem> {
         match self.right_dock_tab {
+            RightDockTab::DevPanel if !self.is_dev_mode() => None,
             RightDockTab::SurfacePicker => None,
             RightDockTab::ChildConversation => self.selected_child().cloned().map(DockItem::Child),
             RightDockTab::Files => Some(
@@ -110,6 +111,9 @@ impl DesktopStore {
     }
 
     pub(crate) fn activate_dock_item(&mut self, item: DockItem) {
+        if item == DockItem::Tool(RightDockTab::DevPanel) && !self.is_dev_mode() {
+            return;
+        }
         match item.clone() {
             DockItem::Child(key) => {
                 if self.active_thread_id.as_deref() == Some(key.parent.as_str()) {
@@ -135,6 +139,22 @@ impl DesktopStore {
         self.right_dock_open = true;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+    }
+
+    /// Purge developer-only tabs from each thread when the last developer gate is disabled.
+    pub(crate) fn prune_disabled_dev_dock(&mut self) {
+        if self.is_dev_mode() {
+            return;
+        }
+        let dev = DockItem::Tool(RightDockTab::DevPanel);
+        for deck in self.right_tabs.0.values_mut() {
+            deck.close(&dev);
+        }
+        if self.right_dock_tab == RightDockTab::DevPanel {
+            let open = self.right_dock_open;
+            self.restore_dock_item();
+            self.right_dock_open = open;
+        }
     }
 
     pub(crate) fn close_dock_item(&mut self, item: &DockItem) {

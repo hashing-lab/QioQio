@@ -28,7 +28,9 @@ pub(super) fn render_tab_strip(
 ) -> AnyElement {
     let store = &app.read(cx).store;
     let locale = store.active_locale();
-    let items = store.dock_items().to_vec();
+    let items = store.dock_items().iter().filter(|item| {
+        show_dev || **item != DockItem::Tool(RightDockTab::DevPanel)
+    }).cloned().collect::<Vec<_>>();
     let selected = store
         .selected_dock_item()
         .and_then(|active| items.iter().position(|x| x == active));
@@ -46,7 +48,7 @@ pub(super) fn render_tab_strip(
     .accessibility_label(add_label)
     .tooltip(add_label)
     .on_click(move |ev, window, cx| {
-        let menu = build_menu(&menu_state, show_dev, cx);
+        let menu = build_menu(&menu_state, menu_state.read(cx).store.is_dev_mode(), cx);
         open_context_menu(&menu_state, ev.position(), menu, window, cx);
     });
     // An empty dock intentionally keeps the add button available.

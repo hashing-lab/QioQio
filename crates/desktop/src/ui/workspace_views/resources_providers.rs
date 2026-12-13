@@ -139,7 +139,7 @@ pub(super) fn render_providers_tab(
                             action_button(
                                 "res-prov-add-toggle",
                                 t(locale, UiText::ProvidersAddProvider),
-                                ControlTone::Primary,
+                                if gw_disconnected { ControlTone::Secondary } else { ControlTone::Primary },
                                 ControlSize::Default,
                                 palette,
                             )

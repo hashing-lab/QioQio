@@ -498,3 +498,52 @@ pub(crate) fn seed_provider(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext) {
         });
     });
 }
+
+#[gpui_kit::test]
+fn qa_nav_component_preview_dev_only_and_interactive(cx: &mut gpui_kit::TestAppContext) {
+    use qioqio_desktop::domain::DevPanelTab;
+
+    let ui = launch_en(cx);
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = false;
+        s.config.show_developer_tools = false;
+        s.toggle_right_dock(RightDockTab::Files);
+    });
+    ui.click(cx, "dock-add-tab");
+    ui.assert_absent(cx, "ctx-item-dock-add-dev");
+    ui.press(cx, "escape");
+
+    ui.store_update(cx, |s| s.config.show_developer_tools = true);
+    ui.open_dock_tab(cx, "dev");
+    for tab in DevPanelTab::ALL {
+        let id = ElementId::Name(format!("dev-tab-{}", tab.label()).into());
+        ui.click(cx, id.clone());
+        assert_eq!(ui.store_read(cx, |s| s.dev_panel_tab), tab);
+        assert_eq!(ui.find(cx, id).checked(), Some(true));
+    }
+    ui.assert_visible(cx, "component-preview");
+    let before = ui.store_read(cx, |s| (s.active_thread_id.clone(), s.config.theme_mode, s.threads.len()));
+    assert_eq!(ui.find(cx, "preview-disabled").disabled(), Some(true));
+    ui.click(cx, "preview-toggle");
+    assert_eq!(ui.find(cx, "preview-toggle").checked(), Some(true));
+    ui.click(cx, "preview-info");
+    ui.assert_visible(cx, "preview-dialog-content");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "preview-dialog-content");
+    ui.click(cx, "preview-check");
+    assert_eq!(ui.find(cx, "preview-check").checked(), Some(false));
+    ui.click(cx, "preview-switch");
+    assert_eq!(ui.find(cx, "preview-switch").checked(), Some(true));
+    ui.click(cx, "preview-segment-b");
+    assert_eq!(ui.find(cx, "preview-segment-b").checked(), Some(true));
+    assert_eq!(ui.store_read(cx, |s| (s.active_thread_id.clone(), s.config.theme_mode, s.threads.len())), before);
+    ui.store_update(cx, |s| s.set_show_developer_tools(false));
+    ui.assert_absent(cx, "component-preview");
+    ui.assert_absent(cx, "dock-tab-dev");
+    ui.assert_visible(cx, "dock-tab-files");
+    ui.click(cx, "dock-add-tab");
+    ui.assert_absent(cx, "ctx-item-dock-add-dev");
+    ui.press(cx, "escape");
+    ui.click(cx, "dock-close");
+    ui.assert_visible(cx, "cmp-card");
+}

@@ -326,7 +326,7 @@ pub fn render_chat_header(
                             },
                         )
                         .when(
-                            has_page_back
+                            (has_page_back || primary_mode == PrimaryMode::CallTrace)
                                 && !schedule_editor_has_parent_action
                                 && !(in_settings_shell && sidebar_open),
                             |this| {
@@ -349,7 +349,11 @@ pub fn render_chat_header(
                                             || (s.store.primary_mode == PrimaryMode::Settings
                                                 && s.store.settings_tab
                                                     == crate::state::SettingsTab::ModelProviders);
-                                        s.store.navigate_page_back();
+                                        if s.store.primary_mode == PrimaryMode::CallTrace {
+                                            s.store.close_call_trace();
+                                        } else {
+                                            s.store.navigate_page_back();
+                                        }
                                         if leaving_resources
                                             && s.store.http_client.gateway_config().is_some()
                                         {

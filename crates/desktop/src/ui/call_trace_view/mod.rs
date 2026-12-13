@@ -61,7 +61,7 @@ pub fn render_call_trace_view(
     let locale = store.active_locale();
 
     let Some(inspector) = store.trace_inspector.as_ref() else {
-        return render_missing_inspector(app_state, locale, &pal);
+        return render_missing_inspector(locale, &pal);
     };
 
     let tid = inspector.thread_id.clone();
@@ -435,42 +435,16 @@ fn render_empty_trace_state(
         .into_any_element()
 }
 
-fn render_missing_inspector(
-    app_state: &Entity<AppState>,
-    locale: Locale,
-    pal: &DesktopPalette,
-) -> AnyElement {
-    let st_back = app_state.clone();
+fn render_missing_inspector(locale: Locale, pal: &DesktopPalette) -> AnyElement {
     v_flex()
         .flex_1()
         .items_center()
         .justify_center()
-        .gap_3()
         .bg(pal.bg_canvas)
-        .child(
-            div()
-                .text_size(pal.fonts.sm)
-                .text_color(pal.text_muted)
-                .child(tr(
-                    locale,
-                    "Select a session from the sidebar and choose View call trace.",
-                    "请在左侧栏右键任意会话并选择「查看调用轨迹」。",
-                )),
-        )
-        .child(
-            action_button(
-                "trace-missing-back",
-                tr(locale, "Back to workspace", "返回工作区"),
-                ControlTone::Secondary,
-                ControlSize::Compact,
-                pal,
-            )
-            .on_click(move |_, _, cx| {
-                st_back.update(cx, |s, cx| {
-                    s.store.close_call_trace();
-                    cx.notify();
-                });
-            }),
-        )
+        .child(crate::ui::controls::empty_state(tr(
+            locale,
+            "Select a session from the sidebar and choose View call trace.",
+            "请在左侧栏右键会话并选择「查看调用轨迹」。",
+        )))
         .into_any_element()
 }

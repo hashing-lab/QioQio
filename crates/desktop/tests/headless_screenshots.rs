@@ -17,12 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::v_flex;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, Focusable as _,
+    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity,
     HeadlessAppContext, IntoElement, ParentElement as _, Point, Render, Size, Styled as _,
     Window, WindowBounds, WindowOptions, div, px, size,
 };
@@ -42,15 +41,10 @@ use qioqio_desktop::state::{
     AppState, DesktopStore, PendingAgentSwitch, PrimaryMode, SettingsTab,
 };
 use qioqio_desktop::theme::{
-    CodeThemeId, CodeThemePreference, DesktopPalette, UiFontMode, UiTypographySettings, apply_desktop_theme,
+    CodeThemePreference, DesktopPalette, UiFontMode, UiTypographySettings, apply_desktop_theme,
     cached_font_inventory,
 };
 use qioqio_desktop::ui::brand_icons::QioQioAssets;
-use qioqio_desktop::ui::controls::{
-    ControlSize, ControlTone, SegmentedOption, action_button, code_theme_mini_swatch,
-    icon_button, numeric_stepper, numeric_stepper_with_reset, segmented_control, select_trigger,
-    toolbar_select_trigger,
-};
 use qioqio_desktop::ui::shell::{DesktopShell, bind_global_keys};
 
 #[path = "ui_harness/delegations.rs"]
@@ -3035,273 +3029,20 @@ fn capture_headless_showcase_screenshots() {
 
 struct ControlMatrixView {
     palette: DesktopPalette,
-    theme_title: &'static str,
-    input_normal: Entity<InputState>,
-    input_focused: Entity<InputState>,
-}
-
-impl ControlMatrixView {
-    fn new(
-        theme: ThemePreference,
-        theme_title: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let palette = DesktopPalette::for_mode(theme);
-        let input_normal = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter models or providers...")
-                .default_value("claude-sonnet-4-5")
-        });
-        let input_focused = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("API Key / Endpoint URL")
-                .default_value("https://api.anthropic.com")
-        });
-        let focus_h = input_focused.read(cx).focus_handle(cx);
-        focus_h.focus(window, cx);
-        Self {
-            palette,
-            theme_title,
-            input_normal,
-            input_focused,
-        }
-    }
 }
 
 impl Render for ControlMatrixView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let p = &self.palette;
-        let card = |title: &str, pal: &DesktopPalette| {
-            v_flex()
-                .w_full()
-                .p_4()
-                .gap_3()
-                .rounded(pal.controls.radius_lg)
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border)
-                .child(
-                    div()
-                        .text_size(pal.fonts.xs)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(pal.text_secondary)
-                        .child(title.to_owned()),
-                )
-        };
-
-        v_flex()
-            .size_full()
-            .p_6()
-            .gap_4()
-            .bg(p.bg_canvas)
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(p.fonts.lg)
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(format!("QioQio Control System Matrix — {}", self.theme_title)),
-                    )
-                    .child(
-                        div()
-                            .text_size(p.fonts.xs)
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "Shared controls · Compact {} px · Default {} px · Large {} px · Selected / Disabled / Loading / Focus",
-                                f32::from(p.controls.compact_h),
-                                f32::from(p.controls.default_h),
-                                f32::from(p.controls.large_h),
-                            )),
-                    ),
-            )
-            // Row 1: Buttons by Tone & Size
-            .child(
-                card("1. BUTTONS BY TONE & SIZE (Compact · Default · Large)", p)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(px(72.0))
-                                    .text_size(p.fonts.micro)
-                                    .text_color(p.text_muted)
-                                    .child("Compact"),
-                            )
-                            .child(action_button("mx-p-c", "Primary", ControlTone::Primary, ControlSize::Compact, p))
-                            .child(action_button("mx-s-c", "Secondary", ControlTone::Secondary, ControlSize::Compact, p))
-                            .child(action_button("mx-g-c", "Ghost", ControlTone::Ghost, ControlSize::Compact, p))
-                            .child(action_button("mx-d-c", "Danger", ControlTone::Danger, ControlSize::Compact, p)),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(px(72.0))
-                                    .text_size(p.fonts.micro)
-                                    .text_color(p.text_muted)
-                                    .child("Default"),
-                            )
-                            .child(action_button("mx-p-d", "Primary", ControlTone::Primary, ControlSize::Default, p))
-                            .child(action_button("mx-s-d", "Secondary", ControlTone::Secondary, ControlSize::Default, p))
-                            .child(action_button("mx-g-d", "Ghost", ControlTone::Ghost, ControlSize::Default, p))
-                            .child(action_button("mx-d-d", "Danger", ControlTone::Danger, ControlSize::Default, p)),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(px(72.0))
-                                    .text_size(p.fonts.micro)
-                                    .text_color(p.text_muted)
-                                    .child("Large"),
-                            )
-                            .child(action_button("mx-p-l", "Primary", ControlTone::Primary, ControlSize::Large, p))
-                            .child(action_button("mx-s-l", "Secondary", ControlTone::Secondary, ControlSize::Large, p))
-                            .child(action_button("mx-g-l", "Ghost", ControlTone::Ghost, ControlSize::Large, p))
-                            .child(action_button("mx-d-l", "Danger", ControlTone::Danger, ControlSize::Large, p)),
-                    ),
-            )
-            // Row 2: Interactive States & Icon Buttons
-            .child(
-                card("2. INTERACTIVE STATES (Normal · Selected · Disabled · Focus · Loading) & ICON BUTTONS", p)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(action_button("mx-st-norm", "Normal", ControlTone::Secondary, ControlSize::Default, p))
-                            .child(
-                                action_button("mx-st-sel", "Selected", ControlTone::Secondary, ControlSize::Default, p)
-                                    .selected(true),
-                            )
-                            .child(
-                                action_button("mx-st-dis", "Disabled", ControlTone::Secondary, ControlSize::Default, p)
-                                    .disabled(true),
-                            )
-                            .child(
-                                action_button("mx-st-pdis", "Primary Disabled", ControlTone::Primary, ControlSize::Default, p)
-                                    .disabled(true),
-                            )
-                            .child(
-                                action_button("mx-st-load", "Loading", ControlTone::Secondary, ControlSize::Default, p)
-                                    .loading(true),
-                            )
-                            .child(
-                                div()
-                                    .p(px(2.0))
-                                    .rounded(p.controls.radius_md)
-                                    .border_2()
-                                    .border_color(p.accent)
-                                    .child(action_button("mx-st-foc", "Focused", ControlTone::Secondary, ControlSize::Default, p)),
-                            )
-                            .child(div().w(px(12.0)))
-                            .child(icon_button("mx-ic-1", LucideIcon::Search, ControlSize::Compact, p))
-                            .child(icon_button("mx-ic-2", LucideIcon::Plus, ControlSize::Compact, p))
-                            .child(icon_button("mx-ic-3", LucideIcon::RefreshCw, ControlSize::Compact, p))
-                            .child(icon_button("mx-ic-4", LucideIcon::FolderPlus, ControlSize::Default, p))
-                            .child(icon_button("mx-ic-5", LucideIcon::Settings, ControlSize::Default, p))
-                            .child(icon_button("mx-ic-6", LucideIcon::Trash, ControlSize::Default, p)),
-                    ),
-            )
-            // Row 3: Selection, Numeric Stepper, Switch & Input
-            .child(
-                card("3. SELECT, TOOLBAR SELECT, SEGMENTED CONTROL, STEPPER, SWITCH & INPUT", p)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(select_trigger(
-                                "mx-sel-code",
-                                Some(code_theme_mini_swatch(CodeThemeId::TokyoNight.palette(), p.border)),
-                                "Tokyo Night",
-                                px(190.0),
-                                p,
-                            ))
-                            .child(select_trigger(
-                                "mx-sel-lang",
-                                None,
-                                "简体中文 (zh-CN)",
-                                px(170.0),
-                                p,
-                            ))
-                            .child(toolbar_select_trigger(
-                                "mx-tb-1",
-                                Some(Icon::new(LucideIcon::Terminal).size(p.controls.icon_sm).text_color(p.text_secondary).into_any_element()),
-                                "Claude Code",
-                                None,
-                                None,
-                                p.text_primary,
-                                Some(px(160.0)),
-                                p,
-                            ))
-                            .child(toolbar_select_trigger(
-                                "mx-tb-2",
-                                None,
-                                "Auto (Adaptive)",
-                                None,
-                                Some(p.accent_soft),
-                                p.accent,
-                                Some(px(160.0)),
-                                p,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(segmented_control(
-                                "mx-seg-c",
-                                vec![
-                                    SegmentedOption { id: "mx-seg-c-1".into(), label: "Name".into(), icon: None },
-                                    SegmentedOption { id: "mx-seg-c-2".into(), label: "Content".into(), icon: None },
-                                ],
-                                0,
-                                ControlSize::Compact,
-                                p,
-                                |_, _, _| {},
-                            ))
-                            .child(segmented_control(
-                                "mx-seg-d",
-                                vec![
-                                    SegmentedOption { id: "mx-seg-d-1".into(), label: "Cream".into(), icon: Some(LucideIcon::Sun) },
-                                    SegmentedOption { id: "mx-seg-d-2".into(), label: "Midnight".into(), icon: Some(LucideIcon::Moon) },
-                                    SegmentedOption { id: "mx-seg-d-3".into(), label: "System".into(), icon: None },
-                                ],
-                                1,
-                                ControlSize::Default,
-                                p,
-                                |_, _, _| {},
-                            ))
-                            .child(numeric_stepper("mx-step-ok", "16 px", true, true, p, |_, _| {}, |_, _| {}))
-                            .child(numeric_stepper_with_reset("mx-step-rst", "18 px", true, true, true, "Reset", None, p, |_, _| {}, |_, _| {}, |_, _| {}))
-                            .child(numeric_stepper("mx-step-min", "14 px", false, true, p, |_, _| {}, |_, _| {})),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_4()
-                            .flex_wrap()
-                            .child(Switch::new("mx-sw-on").checked(true).label("Checked"))
-                            .child(Switch::new("mx-sw-off").checked(false).label("Unchecked"))
-                            .child(Switch::new("mx-sw-dis").checked(true).disabled(true).label("Disabled"))
-                            .child(div().w(px(240.0)).child(Input::new(&self.input_normal).small()))
-                            .child(div().w(px(260.0)).child(Input::new(&self.input_focused))),
-                    ),
-            )
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        v_flex().size_full().p_4().bg(self.palette.bg_canvas).child(
+            qioqio_desktop::ui::dev_panel::ComponentPreview {
+                palette: self.palette,
+                locale: qioqio_desktop::i18n::Locale::EnUs,
+            },
+        )
     }
 }
 
-fn capture_control_matrix(theme: ThemePreference, theme_title: &'static str, out_path: &Path) {
+fn capture_control_matrix(theme: ThemePreference, _theme_title: &'static str, out_path: &Path) {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(QioQioAssets),
@@ -3327,7 +3068,7 @@ fn capture_control_matrix(theme: ThemePreference, theme_title: &'static str, out
                     ..Default::default()
                 },
                 cx,
-                move |window, cx| cx.new(|cx| ControlMatrixView::new(theme, theme_title, window, cx)),
+                move |_, cx| cx.new(|_| ControlMatrixView { palette: DesktopPalette::for_mode(theme) }),
             )
         })
         .expect("open offscreen ControlMatrixView window")
