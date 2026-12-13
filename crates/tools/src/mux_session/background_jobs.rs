@@ -8,9 +8,10 @@
 //! hooks push a compact `[Background Jobs]` status summary at the message tail
 //! (zero static KV-cache prefix impact).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,77 @@ use super::builtin::spawn_builtin_shell_session;
 use super::{MuxSessionManager, now_ms};
 
 static BG_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn pinned_background_pids() -> &'static StdMutex<HashSet<u32>> {
+    static PINNED: OnceLock<StdMutex<HashSet<u32>>> = OnceLock::new();
+    PINNED.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+/// Exempts a persistent background process PID (and its enclosing `bg_*` session) from the
+/// `background_job_max_wall_secs` reaper until unpinned on teardown.
+pub fn pin_persistent_background_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut guard) = pinned_background_pids().lock() {
+        guard.insert(pid);
+    }
+}
+
+/// Removes a previously pinned persistent background process PID.
+pub fn unpin_persistent_background_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut guard) = pinned_background_pids().lock() {
+        guard.remove(&pid);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pid_is_descendant_of(mut pid: u32, ancestor: u32) -> bool {
+    for _ in 0..8 {
+        if pid == ancestor {
+            return true;
+        }
+        if pid <= 1 {
+            return false;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            return false;
+        };
+        let Some(ppid) = stat[rparen + 1..]
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        if ppid == pid {
+            return false;
+        }
+        pid = ppid;
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_is_descendant_of(pid: u32, ancestor: u32) -> bool {
+    pid == ancestor
+}
+
+fn is_session_pid_pinned(root_pid: u32) -> bool {
+    let snapshot: Vec<u32> = pinned_background_pids()
+        .lock()
+        .map(|g| g.iter().copied().collect())
+        .unwrap_or_default();
+    snapshot
+        .into_iter()
+        .any(|pinned| pinned == root_pid || pid_is_descendant_of(pinned, root_pid))
+}
 
 const POLL_TICK_MS: u64 = 25;
 const EXPLICIT_BG_SETTLE_MS: u64 = 150;
@@ -123,7 +195,9 @@ impl MuxSessionManager {
                 }
                 if sess.check_alive() {
                     let elapsed_secs = now.saturating_sub(sess.info.created_at_ms) / 1000;
-                    if let Some(cap) = sess.max_wall_secs
+                    let pinned = sess.process_pid().is_some_and(is_session_pid_pinned);
+                    if !pinned
+                        && let Some(cap) = sess.max_wall_secs
                         && cap > 0
                         && elapsed_secs >= cap
                     {

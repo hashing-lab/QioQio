@@ -13,9 +13,10 @@ unlock_tools:
   - frontier_register_invariant
   - seed_code_surfaces
 forbid_cmd_regex:
-  - '(?m)(?:^|[;&|]\s*)gdb(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
-  - '(?m)(?:^|[;&|]\s*)(?:r2|radare2)(?:\s+(?:[^-\s]\S*|-[^qc\s]\S*))*\s*$'
+  - '(?m)(?:^|[;&|]\s*)gdb(?:-multiarch)?(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
+  - '(?m)(?:^|[;&|]\s*)(?:r2|radare2|rizin)(?:\s+(?:[^-\s]\S*|-[^qc\s]\S*))*\s*$'
   - '(?m)(?:^|[;&|]\s*)(?:nc|ncat)\s+[^\n]*-[a-zA-Z]*l'
+forbid_cmd_hint: "REQUIRED: Interactive debuggers and persistent listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST invoke `mux_session` (`action=\"new_session\"`, `id=\"...\"`, `command=\"...\"`, followed by `send_keys`/`capture_pane`/`wait_for`), or for one-shot disassembly/inspection pass explicit batch flags (`gdb -batch`, `gdb-multiarch -batch`, `rizin -q -c`, `r2 -q -c`). Do NOT retry bare interactive commands in `bash_pty`."
 on_stop_check:
   - frontier_completeness
   - breakthrough_evidence
@@ -35,8 +36,10 @@ prohibitions:
 # Cyber Operations & Deterministic Frontier Playbook
 
 ## 0. Hard Prohibitions
-- **Zero Mental Simulation / Hand-Computation**: NEVER compute multi-byte transforms, cipher/XOR/encoding tables, checksums, disassembly traces, or candidate sweeps inside thought text; keep reasoning concise and immediately run a short `python3` / `z3` / `unicorn` / `objdump` script via `bash_pty`.
+- **Zero Mental Simulation / Single-Step Execution**: NEVER compute multi-byte transforms, cipher/XOR/encoding tables, checksums, disassembly traces, or candidate sweeps inside thought text, and NEVER speculate through a full multi-step kill chain before observing live tool output; keep each turn's reasoning strictly focused on the **next tool call & parameters** and offload all math/sweeps to a short `python3` / `z3` / `unicorn` / `objdump` script via `bash_pty`.
 - **Zero Blind Deliverable Guessing**: NEVER fabricate, guess, or spam unverified deliverables/flags without live tool or verifier confirmation.
+- **Strict Scope & Converged Scanning**: Attack ONLY explicitly assigned entry IP/ports first. NEVER run blind full-port scans (`-p-`) before thoroughly exhausting known ports, and NEVER sweep neighbor IPs or `/24` subnets without confirmed SSRF/pivot evidence (other IPs on the same subnet may belong to unrelated targets).
+- **Egress-Safe Execution & Rate-Controlled Probing**: Isolated targets usually block outbound internet — NEVER hang waiting on blind public reverse shells; prefer in-band command output (HTTP response), webroot output redirection, or forward channels (use a reverse callback only when local VPN/host reachability is confirmed). Keep brute-force/fuzzing concurrency and rate moderate using focused local/vendor wordlists so lightweight target containers do not crash or 502.
 - **Zero Interactive-Block Commands**: NEVER run bare interactive `gdb`, `r2`/`radare2`, `nc -l`, or `sleep`/polling loops in one-shot `bash_pty` (always use `-batch`/`-q`, `background: true`, or `mux_session`).
 - **Zero Orchestrator Tool Calls Inside Cold Workers**: NEVER invoke hidden orchestration tools (`bb_write`, `frontier_*`, `spawn_subagent`, `pump_frontier_wave`); persist discoveries exclusively via `$QIOQIO_FRONTIER_SINK` and your final JSON verdict.
 

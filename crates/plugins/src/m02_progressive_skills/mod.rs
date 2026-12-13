@@ -165,6 +165,9 @@ pub struct SkillFrontmatter {
     /// Optional shell command regexes blocked while this skill is active.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forbid_cmd_regex: Vec<String>,
+    /// Optional custom remediation guidance returned when `forbid_cmd_regex` blocks a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbid_cmd_hint: Option<String>,
     /// Optional stop-check identifiers enforced on `on_stop`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_stop_check: Vec<String>,

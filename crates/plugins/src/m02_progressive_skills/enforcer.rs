@@ -32,6 +32,7 @@ pub struct ActiveSkillContract {
     pub sha256: String,
     pub unlock_tools: Vec<String>,
     pub forbid_cmd_patterns: Vec<(String, Regex)>,
+    pub forbid_cmd_hint: Option<String>,
     pub on_stop_check: Vec<String>,
     pub iron_rules: Vec<String>,
     pub reasoning_prohibitions: Vec<String>,
@@ -221,6 +222,13 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         sha256,
         unlock_tools: entry.frontmatter.unlock_tools.clone(),
         forbid_cmd_patterns: compiled,
+        forbid_cmd_hint: entry
+            .frontmatter
+            .forbid_cmd_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         on_stop_check: entry.frontmatter.on_stop_check.clone(),
         iron_rules,
         reasoning_prohibitions,
@@ -371,8 +379,11 @@ pub fn check_forbidden_command(
     for contract in contracts {
         for (pat_str, re) in &contract.forbid_cmd_patterns {
             if re.is_match(command) {
+                let guidance = contract.forbid_cmd_hint.as_deref().unwrap_or(
+                    "Interactive commands and listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST run this via `mux_session` (`action=\"new_session\"`, `id=\"...\"`, `command=\"...\"`, then `send_keys`/`capture_pane`/`wait_for`), OR pass explicit non-interactive batch flags (`-batch`, `-q -c`). Do NOT retry this interactive command in `bash_pty`.",
+                );
                 return Some(format!(
-                    "[M02 Skill Contract Block: skill='{}'] Command blocked by forbid_cmd_regex `{pat_str}`. Use non-interactive flags (`gdb -batch`, `r2 -q -c`) or `mux_session` instead.",
+                    "[M02 Skill Contract Block: skill='{}'] Command blocked by forbid_cmd_regex `{pat_str}`. {guidance}",
                     contract.name
                 ));
             }

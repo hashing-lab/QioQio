@@ -845,7 +845,16 @@ impl FrontierPump {
                             out.usage,
                             out.head_event_id.map(|id| id.to_string()),
                         ),
-                        Err(err) => (format!("probe execution error: {err}"), 0, TokenUsage::default(), None),
+                        Err(err) => {
+                            let msg = format!("probe execution error: {err}");
+                            super::frontier_pump_slice::emit_llm_outage_if_matched(
+                                self.options.parent_session.as_ref(),
+                                &probe_agent,
+                                &msg,
+                            )
+                            .await;
+                            (msg, 0, TokenUsage::default(), None)
+                        }
                     },
                     _ = safe_deadline => (
                         format!(

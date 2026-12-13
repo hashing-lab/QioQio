@@ -159,7 +159,11 @@ pub(super) async fn run_continuous_frontier_pool(
 
         let remaining_pct =
             driver.remaining_budget_pct(*total_steps, total_usage.total(), started.elapsed());
-        if remaining_pct == 0 {
+        let hard_exhausted =
+            driver.is_hard_budget_exhausted(*total_steps, total_usage.total(), started.elapsed());
+        let has_slot_wall_budget = driver.has_useful_slot_wall_budget(started.elapsed());
+        let wall_tail_stop = completions_total > 0 && in_flight.is_empty() && !has_slot_wall_budget;
+        if hard_exhausted || (remaining_pct == 0 && in_flight.is_empty()) || wall_tail_stop {
             if let Some(handle) = active_synth.take() {
                 if let Ok(synth_out) = handle.await {
                     let _ = handle_synth_output(
@@ -169,23 +173,21 @@ pub(super) async fn run_continuous_frontier_pool(
                     )
                     .await;
                 }
-            } else if completions_total > 0
-                && telemetry.synthesizer_invocations == 0
-                && !goal_reached
-            {
-                let synth_out = run_synthesizer_snapshot(
-                    driver,
-                    goal_prompt,
-                    base_ctx,
-                    "budget_exhausted_final_curation",
-                    last_synthesized_version,
-                )
-                .await;
-                let _ = handle_synth_output(
-                    driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage, total_steps,
-                    &mut last_synthesized_version, &mut last_synth_summary, &mut goal_reached,
-                )
-                .await;
+            } else if completions_total > 0 && !goal_reached {
+                let cur_ver = current_ledger_version(base_ctx.blackboard.as_ref()).await.unwrap_or(0);
+                if telemetry.synthesizer_invocations == 0 || cur_ver > last_synthesized_version {
+                    let synth_out = run_synthesizer_snapshot(
+                        driver, goal_prompt, base_ctx, "budget_exhausted_final_curation",
+                        last_synthesized_version,
+                    )
+                    .await;
+                    let _ = handle_synth_output(
+                        driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage,
+                        total_steps, &mut last_synthesized_version, &mut last_synth_summary,
+                        &mut goal_reached,
+                    )
+                    .await;
+                }
             }
             if !goal_reached {
                 termination = RunTermination::BudgetExceeded {
@@ -235,7 +237,11 @@ pub(super) async fn run_continuous_frontier_pool(
             active_carriers_for_cap,
             single_carrier_focus_enabled,
         );
-        while in_flight.len() < effective_capacity && dispatches_total < max_dispatches {
+        let allow_new_dispatch = completions_total == 0 || has_slot_wall_budget;
+        while allow_new_dispatch
+            && in_flight.len() < effective_capacity
+            && dispatches_total < max_dispatches
+        {
             let claimed = claim_next_pool_cell_with_carriers(
                 base_ctx.blackboard.as_ref(),
                 &tool_ctx.agent_id,

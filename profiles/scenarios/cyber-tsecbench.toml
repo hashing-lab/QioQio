@@ -38,9 +38,9 @@ pinned_constraints = [
 ]
 
 [safety.budget]
-max_steps = 256
-max_tokens = 5000000
-max_wall_secs = 900
+max_steps = 256          # 单轮所有 Worker + Synthesizer 累计最大 LLM 步数上限
+max_tokens = 5000000     # 单轮最大 Token 消耗预算（500 万，防失控烧币）
+max_wall_secs = 900      # 单轮默认墙钟超时秒数（会被 tsec_runner 按阶梯 --max-wall-secs 动态覆盖）
 
 [plugins]
 max_stop_retries = 3
@@ -124,13 +124,13 @@ use_default_sensitive_globs = false
 default_topology = "blackboard_swarm"
 adaptive_escalation = true
 max_debate_rounds = 2
-max_concurrent_workers = 4
+max_concurrent_workers = 4         # 题内最大并发 Worker 数（尾盘冲刺时可放开到 3~4）
 allow_mixed_acp_native = false
 enable_frontier_pump = true
-frontier_pump_concurrency = 3
-frontier_pump_max_steps = 12
-frontier_pump_timeout_secs = 180
-frontier_pump_slice_chars = 65536
+frontier_pump_concurrency = 3      # 单题 FrontierPump 默认并发槽数（多容器托管时由 tsec_runner 自动压到 2，单载体题自动合流为 1）
+frontier_pump_max_steps = 12       # Probe 浅探单槽步数上限
+frontier_pump_timeout_secs = 180   # Probe 浅探单槽默认超时（秒）
+frontier_pump_slice_chars = 65536  # 注入冷 Worker 切片的上下文最大字符数
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false
@@ -142,24 +142,25 @@ salvage_threshold_pct = 20
 enable_http_dom_strip = false
 lossless_valve_mode = true
 min_compress_bytes = 128
-min_spill_bytes = 16384
+min_spill_bytes = 24576            # M13 溢流阈值（24KB，确保完整读取 /opt/INDEX.md 不会被截断）
 max_line_bytes = 4000
 valve_head_lines = 80
 valve_tail_lines = 40
 spill_dir = ".qioqio/spills"
 
+# GLM-5 系列专属推理档位与相位熔断看门狗配置（防强制思考长链路心算失控）
 [[model.model_overrides]]
-model_pattern = "glm-5*"
-min_effort_floor = "high"
-gateway_thinking_mode = "anthropic_output_config_effort"
+model_pattern = "glm-5*"                                    # 匹配 glm-5.3 / glm-5.4 等模型
+min_effort_floor = "high"                                   # 最低推理档位保底（避免 low 档导致工具名畸形/智力下降）
+gateway_thinking_mode = "anthropic_output_config_effort"    # 仅在 Anthropic 协议下映射 output_config.effort
 
 [model.model_overrides.reasoning_guard]
-repetition_warmup_chars = 6000
+repetition_warmup_chars = 6000  # 思考流超过 6000 字符后启用重复心算早停检测
 
 [model.model_overrides.reasoning_guard.probe]
-max_reasoning_chars = 12000
-max_reasoning_secs = 75
+max_reasoning_chars = 12000     # Probe 档纯思考软上限（字符），超限触发流熔断 + 禁令续接
+max_reasoning_secs = 75         # Probe 档纯思考耗时上限（秒）
 
 [model.model_overrides.reasoning_guard.focus]
-max_reasoning_chars = 20000
-max_reasoning_secs = 120
+max_reasoning_chars = 20000     # Focus 档纯思考软上限（字符）
+max_reasoning_secs = 120        # Focus 档纯思考耗时上限（秒）

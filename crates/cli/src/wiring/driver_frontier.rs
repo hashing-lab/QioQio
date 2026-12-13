@@ -563,6 +563,46 @@ impl FrontierDriver {
         tctx
     }
 
+    /// Minimum wall-clock seconds needed for a newly dispatched Probe/Focus slot to execute at
+    /// least one substantive tool step before soft wrap-up.
+    pub(crate) const MIN_USEFUL_SLOT_WALL_SECS: u64 = 60;
+
+    /// Computes the Synthesizer curation headroom reserved out of `budget.max_wall_secs`.
+    pub(crate) fn wall_synth_reserve_secs(&self) -> u64 {
+        let max_wall = self.config.budget.max_wall_secs;
+        if max_wall == 0 {
+            return 0;
+        }
+        self.config
+            .synthesizer_timeout_secs
+            .clamp(45, 120)
+            .min(max_wall / 6)
+    }
+
+    /// Returns `true` when any hard outer budget limit (`max_steps`, `max_tokens`, or full
+    /// `max_wall_secs`) has genuinely reached zero (avoiding integer-division early abort while
+    /// active slots are still finishing wrap-up).
+    pub(crate) fn is_hard_budget_exhausted(&self, steps: usize, tokens: u64, elapsed: Duration) -> bool {
+        (self.config.budget.max_steps > 0 && steps >= self.config.budget.max_steps)
+            || (self.config.budget.max_tokens > 0 && tokens >= self.config.budget.max_tokens)
+            || (self.config.budget.max_wall_secs > 0
+                && elapsed.as_secs() >= self.config.budget.max_wall_secs)
+    }
+
+    /// Returns `false` once remaining wall time cannot fund both a useful cold slot and final
+    /// Synthesizer curation, preventing doomed 30s zombie slots near budget exhaustion.
+    pub(crate) fn has_useful_slot_wall_budget(&self, elapsed: Duration) -> bool {
+        let max_wall = self.config.budget.max_wall_secs;
+        if max_wall == 0 {
+            return true;
+        }
+        let remaining = max_wall.saturating_sub(elapsed.as_secs());
+        remaining
+            >= self
+                .wall_synth_reserve_secs()
+                .saturating_add(Self::MIN_USEFUL_SLOT_WALL_SECS)
+    }
+
     /// Computes the maximum wall-clock budget (seconds) a newly dispatched Probe/Focus slot may
     /// consume so outer `budget.max_wall_secs` always retains headroom for Synthesizer curation.
     pub(crate) fn compute_slot_wall_budget_cap(&self, elapsed: Duration) -> Option<u64> {
@@ -571,12 +611,7 @@ impl FrontierDriver {
             return None;
         }
         let remaining = max_wall.saturating_sub(elapsed.as_secs());
-        let synth_reserve = self
-            .config
-            .synthesizer_timeout_secs
-            .clamp(60, 180)
-            .min(max_wall / 5);
-        let slot_cap = remaining.saturating_sub(synth_reserve);
+        let slot_cap = remaining.saturating_sub(self.wall_synth_reserve_secs());
         Some(slot_cap.max(30).min(remaining.max(1)))
     }
 

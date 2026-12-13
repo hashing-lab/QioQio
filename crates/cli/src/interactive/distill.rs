@@ -338,6 +338,7 @@ pub fn build_distilled_skill_md(
         pinned: false,
         unlock_tools: Vec::new(),
         forbid_cmd_regex: Vec::new(),
+        forbid_cmd_hint: None,
         on_stop_check: Vec::new(),
         iron_rules: Vec::new(),
         prohibitions: Default::default(),

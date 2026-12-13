@@ -193,6 +193,7 @@ impl DetachedLeaseManager {
             pid,
             child: None,
         });
+        qioqio_tools::mux_session::pin_persistent_background_pid(pid);
     }
 
     pub fn managed_pids(&self) -> Vec<(String, u32)> {
@@ -213,6 +214,7 @@ impl DetachedLeaseManager {
             guard.drain().map(|(_, v)| v).collect()
         };
         for proc in drained {
+            qioqio_tools::mux_session::unpin_persistent_background_pid(proc.pid);
             terminate_managed_process(proc);
         }
     }

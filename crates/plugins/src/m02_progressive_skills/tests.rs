@@ -193,6 +193,7 @@ async fn m02_coverage_contract_respects_session_stop_budget() {
             sha256: String::new(),
             unlock_tools: Vec::new(),
             forbid_cmd_patterns: Vec::new(),
+            forbid_cmd_hint: None,
             on_stop_check: vec!["frontier_completeness".to_owned()],
             iron_rules: Vec::new(),
             reasoning_prohibitions: Vec::new(),

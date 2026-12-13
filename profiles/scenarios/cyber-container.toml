@@ -116,6 +116,6 @@ slot_clock_enabled = true
 enable_http_dom_strip = false
 lossless_valve_mode = true
 min_compress_bytes = 128
-min_spill_bytes = 16384
+min_spill_bytes = 24576
 max_line_bytes = 4000
 spill_dir = ".qioqio/spills"

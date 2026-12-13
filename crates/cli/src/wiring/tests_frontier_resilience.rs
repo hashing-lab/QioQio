@@ -924,3 +924,49 @@ async fn probe_slice_filters_missing_artifacts_from_disk_and_keeps_live_files() 
         "missing on-disk phantom artifact must be filtered out of slice prompt"
     );
 }
+
+#[test]
+fn useful_slot_wall_budget_prevents_doomed_tail_zombie_slots() {
+    use std::time::Duration;
+
+    let make_driver = |max_wall_secs: u64, synth_timeout_secs: u64| {
+        let llm: Arc<dyn LlmProvider> = Arc::new(qioqio_llm::MockLlmProvider::new("mock"));
+        let tools = Arc::new(RwLock::new(ToolRegistry::new()));
+        let pump = FrontierPump::new(
+            MultiAgentOrchestratorConfig::default(),
+            FrontierPumpConfig::default(),
+            Arc::new(ExecutorRegistry::new()),
+            OrchestratorRuntimeOptions::default(),
+        );
+        let cfg = FrontierDriverConfig {
+            synthesizer_timeout_secs: synth_timeout_secs,
+            budget: BudgetLimits {
+                max_steps: 100,
+                max_tokens: 0,
+                max_wall_secs,
+            },
+            ..FrontierDriverConfig::default()
+        };
+        FrontierDriver::new(cfg, pump, llm, tools, None)
+    };
+
+    // Unbounded wall budget always permits slot dispatch.
+    let unbounded = make_driver(0, 180);
+    assert!(unbounded.has_useful_slot_wall_budget(Duration::from_secs(9_999)));
+
+    // 900s round with synth_reserve = min(clamp(180,45,120), 900/6=150) = 120s requires >= 120 + 60 = 180s remaining.
+    let bounded = make_driver(900, 180);
+    assert_eq!(bounded.wall_synth_reserve_secs(), 120);
+    assert!(bounded.has_useful_slot_wall_budget(Duration::from_secs(700)));
+    assert!(bounded.has_useful_slot_wall_budget(Duration::from_secs(720)));
+    assert!(!bounded.has_useful_slot_wall_budget(Duration::from_secs(721)));
+    assert!(!bounded.has_useful_slot_wall_budget(Duration::from_secs(800)));
+    assert!(!bounded.is_hard_budget_exhausted(10, 0, Duration::from_secs(899)));
+    assert!(bounded.is_hard_budget_exhausted(10, 0, Duration::from_secs(900)));
+
+    // 600s round caps synth_reserve to 600/6 = 100s -> stops dispatch at 160s remaining (not 210s).
+    let short_round = make_driver(600, 180);
+    assert_eq!(short_round.wall_synth_reserve_secs(), 100);
+    assert!(short_round.has_useful_slot_wall_budget(Duration::from_secs(440)));
+    assert!(!short_round.has_useful_slot_wall_budget(Duration::from_secs(441)));
+}

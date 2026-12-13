@@ -209,6 +209,19 @@ impl ReapedBuiltinHandles {
 }
 
 impl BuiltinSession {
+    pub(super) fn process_pid(&self) -> Option<u32> {
+        match &self.process {
+            BuiltinProcess::Pty(child_lock) => child_lock
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(PtyChild::id)),
+            BuiltinProcess::Pipe(child_lock) => child_lock
+                .try_lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().and_then(TokioChild::id)),
+        }
+    }
+
     pub(super) fn detach_handles_for_reap(&mut self) -> ReapedBuiltinHandles {
         self.info.alive = false;
         let reader_tasks = std::mem::take(&mut self.reader_tasks);

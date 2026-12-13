@@ -253,9 +253,21 @@ impl Tool for MuxSessionTool {
                     }
                     .into());
                 }
-                let cwd_raw = parsed.cwd.as_deref().unwrap_or(".");
-                let resolved_cwd =
-                    resolve_workspace_path("mux_session", cwd_raw, ctx, false, false)?;
+                // Persistent mux sessions outlive isolated worker scratch dirs; when `cwd` is
+                // omitted, prefer the durable `workspace_root` over an ephemeral `work_dir`.
+                let resolved_cwd = match parsed.cwd.as_deref() {
+                    Some(cwd_raw) => {
+                        resolve_workspace_path("mux_session", cwd_raw, ctx, false, false)?
+                    }
+                    None if ctx.workspace_root.is_dir() => resolve_workspace_path(
+                        "mux_session",
+                        &ctx.workspace_root.to_string_lossy(),
+                        ctx,
+                        false,
+                        false,
+                    )?,
+                    None => resolve_workspace_path("mux_session", ".", ctx, false, false)?,
+                };
                 let mut merged_env = ctx.env.clone();
                 merged_env.extend(parsed.env);
                 let info = self

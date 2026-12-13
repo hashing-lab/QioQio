@@ -889,11 +889,11 @@ fn focus_outer_wall_cap_clamps_uncontested_slot_and_preserves_synthesizer_headro
     let driver = FrontierDriver::new(cfg, pump, synth_llm, reg, None);
     assert_eq!(
         driver.compute_slot_wall_budget_cap(std::time::Duration::from_secs(0)),
-        Some(1_020)
+        Some(1_080)
     );
     assert_eq!(
         driver.compute_slot_wall_budget_cap(std::time::Duration::from_secs(300)),
-        Some(720)
+        Some(780)
     );
     let _ = ws.path();
 }

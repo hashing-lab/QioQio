@@ -392,6 +392,48 @@ pub fn has_valid_json_object(raw: &str) -> bool {
         .is_some()
 }
 
+/// Returns `true` when an execution error indicates upstream LLM unavailability / exhaustion.
+pub fn is_llm_outage_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("[transient:exhausted]")
+        || lower.contains("[transient:cooldown]")
+        || lower.contains("[tier:401]")
+        || lower.contains("[tier:402]")
+        || lower.contains("[tier:403]")
+        || lower.contains("insufficient_quota")
+        || lower.contains("insufficient balance")
+        || lower.contains("quota exceeded")
+        || lower.contains("billing_error")
+        || lower.contains("credit balance is too low")
+}
+
+/// Emits a structured `llm_outage` `VerificationResult` event on `parent_session` when a worker
+/// fails due to upstream LLM provider exhaustion so stream consumers can pause cleanly.
+pub async fn emit_llm_outage_if_matched(
+    parent_session: Option<&Arc<dyn SessionState>>,
+    agent_id: &qioqio_core::AgentId,
+    err_text: &str,
+) {
+    if !is_llm_outage_error(err_text) {
+        return;
+    }
+    if let Some(parent) = parent_session {
+        let _ = parent
+            .append_event(EventEnvelope::new(
+                None,
+                agent_id.clone(),
+                ExecutorKind::Native,
+                EventPayload::VerificationResult {
+                    verifier: "llm_outage".to_owned(),
+                    passed: false,
+                    summary: err_text.trim().chars().take(360).collect(),
+                    diagnostics: Vec::new(),
+                },
+            ))
+            .await;
+    }
+}
+
 /// Parses a structured `ProbeVerdict` from a stateless probe's final text output.
 pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
     if let Some(slice) = extract_json_object(raw) {
@@ -407,6 +449,9 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         || lower.contains("timeout")
         || lower.contains("econnrefused")
         || lower.contains("connection reset")
+        || lower.contains("probe execution error:")
+        || lower.contains("[transient:")
+        || lower.contains("[tier:")
     {
         FrontierUpdateKind::EnvError
     } else if lower.contains("verified") {

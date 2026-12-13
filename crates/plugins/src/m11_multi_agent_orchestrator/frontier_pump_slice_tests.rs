@@ -147,3 +147,17 @@ async fn post_salvage_recency_imprint_injects_into_dynamic_tail_without_mutating
     guard.before_model(&ctx, &mut mctx).await.unwrap();
     assert!(!msgs.last().unwrap().content.contains(skill_rule));
 }
+
+#[test]
+fn parse_probe_verdict_maps_llm_outage_to_env_error_without_cell_decay() {
+    let err = "probe execution error: [transient:exhausted] all healthy providers in failover pool failed: [tier:402] insufficient balance";
+    assert!(is_llm_outage_error(err));
+    let verdict = parse_probe_verdict(err);
+    assert_eq!(verdict.outcome, FrontierUpdateKind::EnvError);
+
+    let cooldown = "probe execution error: [transient:cooldown] all providers in cooldown";
+    assert!(is_llm_outage_error(cooldown));
+    assert_eq!(parse_probe_verdict(cooldown).outcome, FrontierUpdateKind::EnvError);
+
+    assert!(!is_llm_outage_error("normal probe completed with no match"));
+}
