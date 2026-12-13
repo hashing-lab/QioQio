@@ -34,8 +34,8 @@ prohibitions:
 imprints:
   - id: cyber_mux_on_contract_block
     priority: critical
-    decay_turns: 2
-    cooldown_turns: 1
+    decay_turns: 1
+    cooldown_turns: 0
     trigger:
       kind: contract_rejected
     cancel_on_tools: [mux_session]
@@ -46,8 +46,9 @@ imprints:
       - One-shot batch disassembly/trace: `gdb -batch -ex "b *<addr>" -ex "run" -ex "info reg" ./target` or `rizin -q -c "aaa; afl; s main; pdf" ./target`
   - id: cyber_mux_on_timeout_or_detach
     priority: high
-    decay_turns: 2
-    cooldown_turns: 4
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 2
     trigger:
       kind: tool_timeout_or_detached
       tool_names: [bash_pty, bash, shell]
@@ -60,8 +61,9 @@ imprints:
       - Bound synchronous network/scan probes (`curl -m 10 ...`, `timeout 20 ...`) or pass `background: true` and pivot to orthogonal surfaces.
   - id: cyber_spill_inspect
     priority: high
-    decay_turns: 2
-    cooldown_turns: 4
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 2
     trigger:
       kind: output_spill
       spill_tags: [binary, minified, truncated]
@@ -73,8 +75,9 @@ imprints:
       - Binary spill: inspect via `file <bin> && readelf -S -l <bin> && objdump -d -M intel <bin> | rg -A 30 "<fn>"`.
   - id: cyber_stall_pivot
     priority: high
-    decay_turns: 2
-    cooldown_turns: 4
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 3
     suppress_on_ledger_delta: true
     trigger:
       kind: stall_warning
@@ -86,8 +89,9 @@ imprints:
       - Offload sweeps/transforms to a concise `python3` batch script, or return `outcome="scoped_tried"` (`expandable=true`) with a concrete `scope` and pivot.
   - id: cyber_focus_sink_discipline
     priority: normal
-    decay_turns: 2
-    cooldown_turns: 6
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
     trigger:
       kind: gear_focus_enter
     cancel_on_args_regex: 'QIOQIO_FRONTIER_SINK'

@@ -8,6 +8,8 @@
 //! `DEFAULT_IMPRINT_DECAY_TURNS` turns (`PrefixStabilityGuard` epoch 0, zero history bloat).
 
 use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,8 +21,14 @@ use serde_json::Value;
 
 use crate::m02_progressive_skills::{
     CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
-    RecencyImprintCoordinator, StaticSkillCommandGuardPlugin,
+    RecencyImprintCoordinator, StaticSkillCommandGuardPlugin, extract_user_context_text,
 };
+use crate::m14_frontier_ledger::artifacts::ArtifactRecord;
+use crate::m14_frontier_ledger::curation::{LedgerCurationRecord, format_curation_summary};
+use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
+use crate::m14_frontier_ledger::ledger::{EvidenceRecord, ProtocolInvariant};
+use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState};
+use crate::m14_frontier_ledger::provenance::PriorInvocationRecord;
 
 use super::frontier_pump_gear::{SliceBudgetSnapshot, SlotGear};
 use super::step_activity::QueueCompetitionMode;
@@ -114,6 +122,7 @@ struct LocalProbeImprints {
     coordinator: RecencyImprintCoordinator,
     compaction: CompactionObserver,
     cold_start_fired: bool,
+    context_seeded: bool,
 }
 
 #[derive(Default)]
@@ -121,41 +130,93 @@ enum ProbeImprintBackend {
     #[default]
     None,
     Shared(Arc<StaticSkillCommandGuardPlugin>),
-    Local(Mutex<LocalProbeImprints>),
+    Local(Box<Mutex<LocalProbeImprints>>),
 }
 
 /// Bridges cold-worker runtime signals (`WorkerColdStart`, `GearFocusEnter`, `StallWarning`,
-/// `PostCompaction`, `ledger_delta`, and tool outcomes) into either a shared
-/// [`StaticSkillCommandGuardPlugin`] or a standalone local [`RecencyImprintCoordinator`] so
-/// `ProbeRuntimeGuardPlugin` renders ONE coalesced ephemeral tail.
+/// `PostCompaction`, `ledger_delta`, context/history seeds, and tool outcomes) into either a
+/// shared [`StaticSkillCommandGuardPlugin`] or a standalone local [`RecencyImprintCoordinator`]
+/// so `ProbeRuntimeGuardPlugin` renders ONE coalesced ephemeral tail.
 #[derive(Default)]
 pub(crate) struct ProbeImprintBridge {
     backend: ProbeImprintBackend,
     focus_announced: AtomicBool,
+    initial_context: Mutex<Option<String>>,
+    initial_history: Mutex<Option<String>>,
 }
 
 impl ProbeImprintBridge {
-    pub(crate) fn from_shared(guard: Arc<StaticSkillCommandGuardPlugin>) -> Self {
-        Self {
-            backend: ProbeImprintBackend::Shared(guard),
-            focus_announced: AtomicBool::new(false),
-        }
+    pub(crate) fn set_shared(&mut self, guard: Arc<StaticSkillCommandGuardPlugin>) {
+        self.backend = ProbeImprintBackend::Shared(guard);
     }
 
-    pub(crate) fn from_local(rules: Vec<CompiledImprintRule>) -> Self {
-        if rules.is_empty() {
-            return Self::default();
-        }
-        Self {
-            backend: ProbeImprintBackend::Local(Mutex::new(LocalProbeImprints {
+    pub(crate) fn set_local(&mut self, rules: Vec<CompiledImprintRule>) {
+        self.backend = if rules.is_empty() {
+            ProbeImprintBackend::None
+        } else {
+            ProbeImprintBackend::Local(Box::new(Mutex::new(LocalProbeImprints {
                 coordinator: RecencyImprintCoordinator::new(
                     rules,
                     ImprintCoordinatorConfig::default(),
                 ),
                 compaction: CompactionObserver::default(),
                 cold_start_fired: false,
-            })),
-            focus_announced: AtomicBool::new(false),
+                context_seeded: false,
+            })))
+        };
+    }
+
+    pub(crate) fn set_initial_context(&self, context: String) {
+        *self
+            .initial_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context);
+    }
+
+    pub(crate) fn set_initial_history(&self, history: String) {
+        *self
+            .initial_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(history);
+    }
+
+    fn apply_initial_seeds(&self, session_id: &SessionId) {
+        if matches!(self.backend, ProbeImprintBackend::None) {
+            return;
+        }
+        let hist = self
+            .initial_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let ctx = self
+            .initial_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if hist.is_none() && ctx.is_none() {
+            return;
+        }
+        match &self.backend {
+            ProbeImprintBackend::None => {}
+            ProbeImprintBackend::Shared(guard) => {
+                if let Some(h) = hist.as_deref() {
+                    guard.observe_history(session_id, h);
+                }
+                if let Some(c) = ctx.as_deref() {
+                    guard.observe_context(session_id, c);
+                }
+            }
+            ProbeImprintBackend::Local(mtx) => {
+                let mut local = mtx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(h) = hist.as_deref() {
+                    local.coordinator.observe_history(h);
+                }
+                if let Some(c) = ctx.as_deref() {
+                    local.context_seeded = true;
+                    local.coordinator.observe_context(c);
+                }
+            }
         }
     }
 
@@ -163,6 +224,7 @@ impl ProbeImprintBridge {
         if let ProbeImprintBackend::Shared(guard) = &self.backend {
             guard.register_delegated_session(session_id);
         }
+        self.apply_initial_seeds(session_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -215,6 +277,7 @@ impl ProbeImprintBridge {
         is_wrapup: bool,
         visible_tools: Option<&BTreeSet<String>>,
     ) -> Vec<String> {
+        self.apply_initial_seeds(session_id);
         let entered_focus =
             gear == Some(SlotGear::Focus) && !self.focus_announced.swap(true, Ordering::SeqCst);
         match &self.backend {
@@ -235,6 +298,11 @@ impl ProbeImprintBridge {
                     local.coordinator.on_post_compaction();
                 }
                 if !local.cold_start_fired {
+                    if !local.context_seeded {
+                        let user_ctx = extract_user_context_text(messages);
+                        local.coordinator.observe_context(&user_ctx);
+                        local.context_seeded = true;
+                    }
                     local.cold_start_fired = true;
                     local.coordinator.on_worker_cold_start();
                 }
@@ -248,6 +316,115 @@ impl ProbeImprintBridge {
             }
         }
     }
+}
+
+const MAX_INVOCATION_PAYLOAD_READ_BYTES: u64 = 8_192;
+
+/// Structured M14 slice inputs projected into `(context, history)` seeds for cold-worker imprints.
+/// Strictly excludes `SKILL.md` prose, `static_system_prefix`, and slice instructions boilerplate.
+pub(crate) struct SliceImprintSeedInput<'a> {
+    pub mission_context: Option<&'a str>,
+    pub cell: &'a FrontierCell,
+    pub bundled_cells: &'a [FrontierCell],
+    pub invariants: &'a [ProtocolInvariant],
+    pub active_assets: &'a [AssetLeaseRecord],
+    pub artifacts: &'a [ArtifactRecord],
+    pub evidence: &'a [EvidenceRecord],
+    pub fallback_core_facts: &'a [String],
+    pub curations: &'a [LedgerCurationRecord],
+    pub prior_invocations: &'a [PriorInvocationRecord],
+    pub artifacts_dir: Option<&'a Path>,
+}
+
+/// Builds `(context_text, history_text)` for a cold Frontier worker before `on_worker_cold_start`:
+/// - `context_text`: mission prompt + surface/tags + invariants + assets + artifacts + evidence + curations.
+/// - `history_text`: ONLY executed `prior_invocations` (tool name, output excerpt, and bounded archived payload).
+pub(crate) fn build_slice_imprint_seeds(input: SliceImprintSeedInput<'_>) -> (String, String) {
+    let mut ctx_parts = Vec::new();
+    if let Some(mc) = input.mission_context.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_parts.push(mc.to_owned());
+    }
+    for c in std::iter::once(input.cell).chain(input.bundled_cells.iter()) {
+        ctx_parts.push(format!("{} {}", c.surface_key, c.dimension));
+        for tag in &c.intent_tags {
+            ctx_parts.push(tag.as_str().to_owned());
+        }
+        for anchor in &c.sub_anchors {
+            ctx_parts.push(anchor.as_str().to_owned());
+        }
+        let reason = match &c.state {
+            FrontierCellState::ReopenCandidate { reason, .. } => Some(reason.as_str()),
+            _ => c.reopen_reason.as_deref(),
+        };
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            ctx_parts.push(r.to_owned());
+        }
+    }
+    for inv in input.invariants {
+        ctx_parts.push(format!("{}: {}", inv.key, inv.rule));
+    }
+    for asset in input.active_assets {
+        ctx_parts.push(format!(
+            "{} {} {} {} {}",
+            asset.kind,
+            asset.id,
+            asset.handle,
+            asset.target.as_deref().unwrap_or_default(),
+            asset.local_listen_addr.as_deref().unwrap_or_default()
+        ));
+    }
+    for art in input.artifacts {
+        ctx_parts.push(format!(
+            "{} {} {} {} {} {}",
+            art.kind.as_str(),
+            art.artifact_id,
+            art.rel_path,
+            art.target_host.as_deref().unwrap_or_default(),
+            art.source_name.as_deref().unwrap_or_default(),
+            art.origin_path.as_deref().unwrap_or_default()
+        ));
+    }
+    for ev in input.evidence {
+        let val = serde_json::to_string(&ev.value).unwrap_or_default();
+        let clipped: String = val.chars().take(1_024).collect();
+        ctx_parts.push(format!(
+            "{} {} {} {}",
+            ev.key,
+            ev.target_surface.as_deref().unwrap_or_default(),
+            ev.spill_path.as_deref().unwrap_or_default(),
+            clipped
+        ));
+    }
+    for fact in input.fallback_core_facts {
+        ctx_parts.push(fact.clone());
+    }
+    for cur in input.curations {
+        ctx_parts.push(format_curation_summary(cur));
+    }
+
+    let mut hist_parts = Vec::new();
+    for inv in input.prior_invocations {
+        hist_parts.push(format!(
+            "{} {}",
+            inv.tool_name, inv.output_head_slice.head_excerpt
+        ));
+        if let Some(dir) = input.artifacts_dir {
+            let payload_path = dir.join(&inv.payload_artifact_path);
+            if let Ok(file) = std::fs::File::open(payload_path) {
+                let mut buf = Vec::new();
+                if file
+                    .take(MAX_INVOCATION_PAYLOAD_READ_BYTES)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && !buf.is_empty()
+                {
+                    hist_parts.push(String::from_utf8_lossy(&buf).into_owned());
+                }
+            }
+        }
+    }
+
+    (ctx_parts.join("\n"), hist_parts.join("\n"))
 }
 
 /// Renders the compact `[Slice Budget: ...]` telemetry line appended to cold-worker turns.

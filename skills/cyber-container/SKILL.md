@@ -6,25 +6,28 @@ triggers: [kali, /opt/INDEX.md, cyber-container, ctf, pentest, flag]
 pinned: true
 imprints:
   - id: container_arsenal_rg_lookup
-    priority: high
-    decay_turns: 2
-    cooldown_turns: 5
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 12
+    max_fires_per_session: 1
     suppress_on_ledger_delta: true
     trigger:
       kind: fallback_tool_streak
       tool_names: [bash_pty, bash, shell]
-      min_streak: 4
+      min_streak: 6
     cancel_on_tools: [audited_rg, mux_session]
-    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\brg\b|\bnuclei\b)'
+    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\b(?:rg|nuclei|objdump|readelf|rizin|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
+    suppress_on_history_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates)'
     body: |
-      Query the preinstalled offline Kali arsenal before ad-hoc shell trial-and-error:
-      - Local PoCs & templates: `rg -il "<product>" /opt/pocs /root/nuclei-templates` (run matched `nuclei -t <tpl> -u <target>`)
-      - Payloads & playbooks: `rg -i "<topic>" /opt/cheatsheet`
-      - Tool inventory (never `head`-truncate): `read` full `/opt/INDEX.md` (note `rizin`, `binwalk3`, `fdfind`).
+      Check local reference indexes before repeated shell probing:
+      - Templates & references: `rg -il "<product>" /opt/pocs /root/nuclei-templates`
+      - Notes & checklists: `rg -i "<topic>" /opt/cheatsheet`
+      - Full tool inventory (avoid `head`-truncating): `read` `/opt/INDEX.md`.
   - id: container_re_disasm_crosscheck
     priority: high
-    decay_turns: 2
-    cooldown_turns: 4
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 2
     trigger:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
@@ -37,8 +40,9 @@ imprints:
       - `gdb -batch -ex "b *<addr>" -ex "run" -ex "x/16gx $rsp" -ex "info reg" <bin>`
   - id: container_binary_spill_layout
     priority: high
-    decay_turns: 2
-    cooldown_turns: 4
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 2
     trigger:
       kind: output_spill
       spill_tags: [binary]
@@ -50,12 +54,121 @@ imprints:
     priority: normal
     decay_turns: 1
     cooldown_turns: 8
+    max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
     cancel_on_tools: [read]
     cancel_on_args_regex: '(?i)(?:QIOQIO_ARTIFACTS_DIR|/opt/INDEX\.md)'
     body: |
       Container worker hygiene: write all scratch scripts/files strictly in `.` or `$TMPDIR` (NEVER shared `/tmp/`). Check `$QIOQIO_ARTIFACTS_DIR` and `prior_invocations` before re-downloading or re-probing.
+  - id: container_minified_js_beautify
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: output_spill
+      spill_tags: [minified]
+    cancel_on_args_regex: '(?i)\b(?:js-beautify|jsbeautifier)\b'
+    suppress_on_history_regex: '(?i)\b(?:js-beautify|jsbeautifier)\b'
+    body: |
+      Minified script spilled — format locally with `js-beautify <in.js> -o pretty.js` and search with `rg -n` instead of slicing single-line bundles.
+  - id: container_pcap_forensics
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:\.pcap(?:ng)?\b|wireshark|packet\s+capture|traffic\s+analysis|流量分析)'
+    suppress_on_history_regex: '(?i)\b(?:tshark|tcpdump)\b'
+    cancel_on_args_regex: '(?i)\b(?:tshark|tcpdump)\b'
+    body: |
+      Packet capture context detected — analyze offline with `tshark -r <file.pcap> -q -z conv,tcp` and `tshark -r <file.pcap> -Y "<filter>" -T fields` (or `tcpdump` for live inspection).
+  - id: container_ocr_captcha
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:captcha\.(?:png|jpg|jpeg|gif)|captcha[_-]?img|image[_-]?captcha|图形验证码|识别验证码|\bocr\b|tesseract)'
+    suppress_on_history_regex: '(?i)\b(?:tesseract|pytesseract)\b'
+    cancel_on_args_regex: '(?i)\b(?:tesseract|pytesseract)\b'
+    body: |
+      Image-text/CAPTCHA context detected — use preinstalled offline OCR: `tesseract img.png stdout --psm 7` or Python `pytesseract.image_to_string(Image.open(...), lang="eng")` (`lang="chi_sim+eng"` for Chinese).
+  - id: container_yaml_cloud_audit
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:kubeconfig|serviceaccount/token|/var/run/secrets/kubernetes|docker-compose\.ya?ml|helm\s+chart|cloudformation|aws_access_key_id|sts\.amazonaws\.com)'
+    suppress_on_history_regex: '(?i)\b(?:yq|cdk|kdigger|cloudfox)\b'
+    cancel_on_args_regex: '(?i)\b(?:yq|cdk|kdigger|cloudfox)\b'
+    body: |
+      Container/cloud manifest context detected — query YAML configs structurally with `yq` and inspect environment metadata via `cdk`, `kdigger`, `cloudfox`, `aws`, or `tccli`.
+  - id: container_re_symexec_java_toolkit
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|mach-o|pe32\+?|\bchecksec\b|objdump|rz-ghidra|vm\s+bytecode|opcode\s+handler|decompile|reverse\s+engineer|\.jar\b|\.class\b|\.apk\b)'
+    suppress_on_history_regex: '(?i)\b(?:rzpipe|angr|sympy|cfr|jadx)\b'
+    cancel_on_args_regex: '(?i)\b(?:rzpipe|angr|sympy|cfr|jadx)\b'
+    body: |
+      Binary/bytecode analysis utilities available in Python/CLI: `rzpipe` (scripted `rizin` JSON queries), `z3`/`sympy`/`unicorn`/`angr` (constraints, number theory, emulation, path solving), and `cfr` / `jadx` for Java/Android bytecode.
+  - id: container_intranet_pivot_tunnel
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|jump[_-]?host|bastion|pivot\s+to\s+\d)'
+    suppress_on_history_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost)\b'
+    cancel_on_args_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost)\b'
+    body: |
+      Multi-hop internal network context detected — prefer a persistent proxy/tunnel managed in `mux_session` (`chisel`, `suo5`, `stowaway`, `ligolo-ng`, `sshuttle`, or `gost`) with a local `./pc.conf` for `proxychains4 -q -f ./pc.conf` (never edit `/etc/proxychains4.conf`), and record active tunnel leases in `$QIOQIO_FRONTIER_SINK`.
+  - id: container_sqli_auth_tooling
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlite3|mysql|postgresql|union\s+select|sqli|ssh\s+login|ftp\s+login|credential\s+audit)'
+    suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute)\b'
+    cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute)\b'
+    body: |
+      Database/auth verification context detected — use automated local tools (`sqlmap --batch --level=2`, `hydra -L/-P -t 16` with `/opt/wordlists`, or `kerbrute`) rather than slow single-request shell loops.
+  - id: container_session_cookie_jwt
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:flask|werkzeug|itsdangerous|session=eyJ|Bearer\s+eyJ|eyJhbGci)'
+    suppress_on_history_regex: '(?i)\b(?:flask-unsign|jwt_tool)\b'
+    cancel_on_args_regex: '(?i)\b(?:flask-unsign|jwt_tool)\b'
+    body: |
+      Token/session cookie context detected — use `flask-unsign --decode/--unsign` for Flask/Werkzeug cookies and `jwt_tool <token>` for JWT inspection.
+  - id: container_ssrf_tooling
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:169\.254\.169\.254|gopher://|dict://|metadata\.google\.internal|url[_-]?fetch|server-side\s+request\s+forgery|ssrf_(?:probe|oracle|target|bypass|chain))'
+    suppress_on_history_regex: '(?i)\bssrfmap\b'
+    cancel_on_args_regex: '(?i)\bssrfmap\b'
+    body: |
+      Server-side fetch context detected — use `ssrfmap -r req.txt -p <param> -m readfiles,portscan` for standard form/URL targets, or concise `python3`/`aiohttp` batch scripts for custom JSON/API request contracts.
 ---
 
 # Containerized Kali Cyber Operations Contract
@@ -76,13 +189,13 @@ imprints:
 - **Respect Time Budget**: Watch `[Slice Budget: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.
 
 ## 3. Multi-Category Tactical Playbooks
-- **Web / API**: Fingerprint & route discovery (`httpx`/`katana`/`ffuf`/`gobuster`) -> JS/hidden params (`arjun`) -> auth/session/IDOR/JWT (`jwt_tool`) -> SQLi (`sqlmap`), SSTI, SSRF (`SSRFmap`), XXE, upload, deserialization (`ysoserial-all.jar`/`JNDI-Injection-Exploit`).
-- **Binary / Reverse / Pwn**: `file` / `checksec` / `strings` / `upx -t` -> **Full-Binary Layout Audit First** (one batch command checking `readelf -S -l`, full function list, `.init_array`/`.fini_array` constructors, all non-zero `.rodata`/`.data` sections/gaps, and any trailing file overlay before deep-diving `main`) -> `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra`) for fast structural overview, **immediately cross-checking raw disassembly (`objdump -d` / `pdf`) and `gdb -batch` breakpoints whenever pseudo-C exhibits empty loops, vanished register stores (dead-code elimination), constant-masked outputs, jump tables, or suspected obfuscation** -> dynamic tracing (`strace` / `ltrace` / `gdb -batch` / `gdb-multiarch` / `qemu-<arch>`, or interactive via `mux_session`) -> **script-first solving/emulation** (`python3`, `z3`, `unicorn`, `capstone`, `keystone`, `pwntools` — NEVER hand-simulate byte/cipher math in thought text) -> verify extracted secret/exploit deterministically.
+- **Web / API**: Fingerprint & route discovery (`httpx`/`katana`/`ffuf`/`gobuster`, `js-beautify` for minified JS, `aiohttp` for async sweeps) -> JS/hidden params (`arjun`) -> auth/session/IDOR/JWT (`jwt_tool`, `flask-unsign`, `tesseract`/`pytesseract` for offline OCR) -> SQLi (`sqlmap`), SSTI, SSRF (`ssrfmap`), XXE, upload, deserialization (`ysoserial-all.jar`/`JNDI-Injection-Exploit`).
+- **Binary / Reverse / Pwn**: `file` / `checksec` / `strings` / `upx -t` -> **Full-Binary Layout Audit First** (one batch command checking `readelf -S -l`, full function list, `.init_array`/`.fini_array` constructors, all non-zero `.rodata`/`.data` sections/gaps, and any trailing file overlay before deep-diving `main`) -> `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra`, or scripted via `rzpipe`; `jadx`/`cfr` for Java/Android) for fast structural overview, **immediately cross-checking raw disassembly (`objdump -d` / `pdf`) and `gdb -batch` breakpoints whenever pseudo-C exhibits empty loops, vanished register stores (dead-code elimination), constant-masked outputs, jump tables, or suspected obfuscation** -> dynamic tracing (`strace` / `ltrace` / `gdb -batch` / `gdb-multiarch` / `qemu-<arch>`, or interactive via `mux_session`) -> **script-first solving/emulation** (`python3`, `z3`, `sympy`, `angr`, `unicorn`, `capstone`, `keystone`, `pwntools` — NEVER hand-simulate byte/cipher math in thought text) -> verify extracted secret/exploit deterministically.
 - **Exploit Stabilization**: Reproduce minimal PoC first, then stabilize; record offsets, software versions, encodings, and exact error signals on the blackboard.
 - **Multi-Stage / Internal / AD**: Initial foothold -> local/credential looting (`peass`, `gitleaks`, config files) -> **Foothold Stabilization**: once internal subnets/lateral targets are confirmed, do NOT stay on stateless `curl` webshells or hand-rolled relay scripts; upgrade via `mux_session` to a persistent interactive shell or reverse SOCKS tunnel (`chisel` + `proxychains4` / `sshuttle` / `socat`, keeping webshell only as fallback, or HTTP tunnel when egress is blocked) so full local tooling (`nmap`/`hydra`/`impacket-*`/`smbmap`/`kerbrute`) works directly against internal hosts.
-- **Cloud / Container / K8s**: Env vars & credential files -> metadata endpoints / SSRF -> IAM/role/storage enumeration (`cloudfox`, `aws`, `tccli`) -> privilege escalation or secret extraction.
+- **Cloud / Container / K8s**: Env vars & credential files -> YAML/manifest inspection (`yq`) -> metadata endpoints / SSRF (`ssrfmap`) -> IAM/role/storage enumeration (`cloudfox`, `cdk`, `kdigger`, `aws`, `tccli`) -> privilege escalation or secret extraction.
 - **WAF / Filter Evasion**: Treat `403`/`406`/filter drops as observations, not dead ends; probe encoding, chunking, parameter pollution, HTTP verb/header/path normalization variants.
-- **Crypto / Reverse / Forensics / Misc / Blockchain / IoT / AI**: Identify format/algorithm/protocol -> write reproducible Python script -> verify extracted secret/flag deterministically.
+- **Crypto / Reverse / Forensics / Misc / Blockchain / IoT / AI**: Identify format/algorithm/protocol (`tshark`/`tcpdump` for pcaps, `tesseract`/`pytesseract` for image text, `sympy`/`z3`/`angr` for math & constraints) -> write reproducible Python script -> verify extracted secret/flag deterministically.
 
 ## 4. Deliverable & Flag Integrity
 - Never fabricate or redact flags with placeholders like `flag{...}`. Record every discovered flag verbatim with its verification evidence.

@@ -41,7 +41,7 @@ pub use imprints::{
     DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, ImprintCoordinatorConfig,
     ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome, ImprintTriggerSpec,
     RecencyImprintCoordinator, SkillImprintSpec, append_ephemeral_tail, compile_skill_imprints,
-    effective_visible_tool_names,
+    effective_visible_tool_names, extract_user_context_text,
 };
 
 pub use rules::{
@@ -215,6 +215,7 @@ struct M02RuntimeState {
 struct SessionImprintState {
     coordinator: RecencyImprintCoordinator,
     compaction: CompactionObserver,
+    cold_start_fired: bool,
 }
 
 pub struct ProgressiveSkillsPlugin {
@@ -661,7 +662,9 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
-        // Detect compaction on raw incoming messages before M02 adds ephemeral sections.
+        // Detect compaction and extract genuine user context on raw incoming messages before
+        // M02 inserts Stage-1 index or forced-skill blocks (preventing SKILL.md self-matching).
+        let user_context_text = extract_user_context_text(model_ctx.messages);
         let compaction_detected = self
             .imprints
             .write()
@@ -765,6 +768,15 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
         if let Ok(mut map) = self.imprints.write() {
             let slot = map.entry(ctx.session_id.clone()).or_default();
             slot.coordinator.sync_rules(compiled_imprints);
+            if !slot.coordinator.is_empty() {
+                if !slot.cold_start_fired {
+                    slot.coordinator.observe_context(&user_context_text);
+                    slot.cold_start_fired = true;
+                    slot.coordinator.on_worker_cold_start();
+                } else if !user_context_text.is_empty() {
+                    slot.coordinator.observe_context(&user_context_text);
+                }
+            }
             if compaction_detected {
                 slot.coordinator.on_post_compaction();
             }

@@ -65,6 +65,7 @@ pub use super::frontier_pump_slice::{
     render_probe_slice_prompt_with_invariants, render_probe_slice_prompt_with_workdir,
 };
 use super::frontier_pump_slice::resolve_probe_evidence_id;
+use super::reasoning_imprint::{SliceImprintSeedInput, build_slice_imprint_seeds};
 pub use super::slice_projection::{
     DEFAULT_EVIDENCE_CLIP_CHARS, DEFAULT_MAX_PROBE_SLICE_BYTES, DEFAULT_PROBE_EXTENSION_STEPS,
     DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, IsolatedWorkerDir,
@@ -789,9 +790,26 @@ impl FrontierPump {
                     .with_gear_controller(Arc::clone(&gear_controller))
                     .with_inference_profiles(profiles, wave_opts.reasoning_effort_override)
                     .with_reasoning_prohibitions(self.options.reasoning_prohibitions.clone());
+                    let (imprint_ctx, imprint_hist) =
+                        build_slice_imprint_seeds(SliceImprintSeedInput {
+                            mission_context: wave_opts.mission_context.as_deref(),
+                            cell: &cell,
+                            bundled_cells: &wave_opts.bundled_cells,
+                            invariants: &invariants,
+                            active_assets: &active_assets,
+                            artifacts: &artifacts,
+                            evidence: &evidence_items,
+                            fallback_core_facts: &fallback_core_facts,
+                            curations: &curations,
+                            prior_invocations: &prior_invocations,
+                            artifacts_dir: artifacts_dir.as_deref(),
+                        });
                     if let Some(sg) = &self.options.static_skill_guard {
                         guard = guard.with_static_skill_guard(Arc::clone(sg));
                     }
+                    guard = guard
+                        .with_initial_imprint_context(imprint_ctx)
+                        .with_initial_imprint_history(imprint_hist);
                     if let Some(tracker) = &self.options.liveness_tracker {
                         guard = guard.with_liveness_tracker(Arc::clone(tracker));
                     }

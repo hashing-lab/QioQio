@@ -175,7 +175,9 @@ pub(super) async fn run_cold_seed_probe(
         .with_reasoning_prohibitions(driver.pump().reasoning_prohibitions().to_vec())
         .with_expected_json(ProbeExpectedJson::AnyJsonObject);
         if let Some(sg) = shared_static_skill_guard {
-            seed_guard = seed_guard.with_static_skill_guard(sg);
+            seed_guard = seed_guard
+                .with_static_skill_guard(sg)
+                .with_initial_imprint_context(goal_prompt);
         }
         if let Some(tracker) = &seed_liveness {
             seed_guard = seed_guard.with_liveness_tracker(Arc::clone(tracker));

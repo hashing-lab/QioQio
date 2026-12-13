@@ -20,6 +20,8 @@ fn make_rule(id: &str, priority: ImprintPriority, trigger: ImprintTriggerSpec, b
         cancel_on_tools: Vec::new(),
         cancel_on_args_regex: None,
         require_tools_unlocked: Vec::new(),
+        require_context_regex: None,
+        suppress_on_history_regex: None,
     }
 }
 
@@ -702,6 +704,32 @@ fn all_repo_skill_md_files_parse_and_compile_imprints_cleanly() {
                     rule.spec.id
                 );
             }
+            if rule
+                .spec
+                .require_context_regex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                assert!(
+                    rule.require_context_re.is_some(),
+                    "skill '{}' rule '{}' has invalid require_context_regex",
+                    fm.name,
+                    rule.spec.id
+                );
+            }
+            if rule
+                .spec
+                .suppress_on_history_regex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                assert!(
+                    rule.suppress_on_history_re.is_some(),
+                    "skill '{}' rule '{}' has invalid suppress_on_history_regex",
+                    fm.name,
+                    rule.spec.id
+                );
+            }
         }
         // Verify RegexSet compiles across all rules in the skill.
         let coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
@@ -711,5 +739,92 @@ fn all_repo_skill_md_files_parse_and_compile_imprints_cleanly() {
     assert!(
         skills_with_imprints >= 4,
         "expected >= 4 repo skills with compiled imprints, got {skills_with_imprints}"
+    );
+}
+
+#[test]
+fn fallback_streak_and_recurring_triggers_decay_and_cooldown_without_infinite_repin() {
+    let mut streak = make_rule(
+        "streak_guard",
+        ImprintPriority::High,
+        ImprintTriggerSpec::FallbackToolStreak {
+            tool_names: vec!["basic_tool".to_owned()],
+            min_streak: 4,
+        },
+        "Try specialized lookup",
+    );
+    streak.decay_turns = 2;
+    streak.cooldown_turns = 5;
+    streak.cancel_on_args_regex = Some(r"--already-fixed\b".to_owned());
+
+    let mut timeout_rule = make_rule(
+        "timeout_guard",
+        ImprintPriority::High,
+        ImprintTriggerSpec::ToolTimeoutOrDetached {
+            tool_names: vec!["basic_tool".to_owned()],
+        },
+        "Bound command runtime",
+    );
+    timeout_rule.decay_turns = 2;
+    timeout_rule.cooldown_turns = 4;
+    timeout_rule.cancel_on_args_regex = Some(r"--bounded\b".to_owned());
+
+    let compiled = compile_skill_imprints("s", &[streak, timeout_rule]);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+    let empty_meta = BTreeMap::new();
+
+    // Run 30 consecutive calls to `basic_tool` with render_for_turn after each call.
+    // Cycle length = 4 (streak) + 2 (active decay: turns_left 2 then 1) + 5 (cooldown) - 1 overlap
+    // Wait: during active turn 1 (after call 4) & active turn 2 (after call 5), counter stays 0;
+    // cooldown ticks for 5 turns (calls 6..10), then 4 fresh calls (11..14) before firing again.
+    let mut streak_renders = Vec::new();
+    for step in 1..=30 {
+        coord.on_tool_executed(ImprintToolOutcome {
+            tool_name: "basic_tool",
+            arguments: &json!({"command": format!("probe {step}")}),
+            output_content: "ok",
+            output_metadata: &empty_meta,
+            offloaded_path: None,
+            is_error: false,
+            ledger_delta: false,
+        });
+        let rendered = coord.render_for_turn(false, None);
+        if let Some(card) = rendered.iter().find(|r| r.contains("id=\"streak_guard\"")) {
+            let tl = if card.contains("turns_left=\"2\"") {
+                2
+            } else if card.contains("turns_left=\"1\"") {
+                1
+            } else {
+                0
+            };
+            streak_renders.push((step, tl));
+        }
+    }
+    // Must cleanly decay 2 -> 1 -> cooldown -> fresh 4-call streak (NEVER pinned at turns_left=2!).
+    assert_eq!(
+        streak_renders,
+        vec![(4, 2), (5, 1), (14, 2), (15, 1), (24, 2), (25, 1)],
+        "fallback_tool_streak must decay cleanly and honor cooldown + fresh min_streak"
+    );
+    assert_eq!(coord.rule_states()[0].fire_count, 3);
+
+    // Calling a tool that ALREADY matches cancel_on_args_regex must NOT trigger the rule on that call.
+    let mut timeout_meta = BTreeMap::new();
+    timeout_meta.insert("timed_out".to_owned(), json!(true));
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "basic_tool",
+        arguments: &json!({"command": "probe --bounded"}),
+        output_content: "timed out",
+        output_metadata: &timeout_meta,
+        offloaded_path: None,
+        is_error: true,
+        ledger_delta: false,
+    });
+    assert!(
+        coord
+            .render_for_turn(false, None)
+            .iter()
+            .all(|r| !r.contains("id=\"timeout_guard\"")),
+        "command already matching cancel_on_args_regex must not fire imprint"
     );
 }

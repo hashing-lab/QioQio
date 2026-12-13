@@ -23,13 +23,14 @@ prohibitions:
 imprints:
   - id: audit_structured_search_first
     priority: high
-    decay_turns: 2
-    cooldown_turns: 4
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 2
     suppress_on_ledger_delta: true
     trigger:
       kind: fallback_tool_streak
       tool_names: [bash_pty, bash, shell]
-      min_streak: 3
+      min_streak: 4
     cancel_on_tools: [audited_rg, ast_grep_wrapper, read]
     require_tools_unlocked: [audited_rg]
     body: |

@@ -590,12 +590,22 @@ impl ProbeRuntimeGuardPlugin {
     }
 
     pub fn with_static_skill_guard(mut self, guard: Arc<StaticSkillCommandGuardPlugin>) -> Self {
-        self.imprint_bridge = ProbeImprintBridge::from_shared(guard);
+        self.imprint_bridge.set_shared(guard);
         self
     }
 
     pub fn with_skill_imprints(mut self, rules: Vec<CompiledImprintRule>) -> Self {
-        self.imprint_bridge = ProbeImprintBridge::from_local(rules);
+        self.imprint_bridge.set_local(rules);
+        self
+    }
+
+    pub fn with_initial_imprint_context(self, context: impl Into<String>) -> Self {
+        self.imprint_bridge.set_initial_context(context.into());
+        self
+    }
+
+    pub fn with_initial_imprint_history(self, history: impl Into<String>) -> Self {
+        self.imprint_bridge.set_initial_history(history.into());
         self
     }
 

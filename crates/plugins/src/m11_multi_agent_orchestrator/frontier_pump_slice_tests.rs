@@ -187,6 +187,8 @@ async fn probe_guard_coalesces_cold_start_focus_stall_and_contract_block_into_on
             cancel_on_tools: Vec::new(),
             cancel_on_args_regex: None,
             require_tools_unlocked: Vec::new(),
+            require_context_regex: None,
+            suppress_on_history_regex: None,
         },
         SkillImprintSpec {
             id: "focus_card".to_owned(),
@@ -201,6 +203,8 @@ async fn probe_guard_coalesces_cold_start_focus_stall_and_contract_block_into_on
             cancel_on_tools: Vec::new(),
             cancel_on_args_regex: None,
             require_tools_unlocked: Vec::new(),
+            require_context_regex: None,
+            suppress_on_history_regex: None,
         },
         SkillImprintSpec {
             id: "stall_card".to_owned(),
@@ -215,6 +219,8 @@ async fn probe_guard_coalesces_cold_start_focus_stall_and_contract_block_into_on
             cancel_on_tools: Vec::new(),
             cancel_on_args_regex: None,
             require_tools_unlocked: Vec::new(),
+            require_context_regex: None,
+            suppress_on_history_regex: None,
         },
         SkillImprintSpec {
             id: "block_card".to_owned(),
@@ -229,6 +235,8 @@ async fn probe_guard_coalesces_cold_start_focus_stall_and_contract_block_into_on
             cancel_on_tools: vec!["mux_session".to_owned()],
             cancel_on_args_regex: None,
             require_tools_unlocked: Vec::new(),
+            require_context_regex: None,
+            suppress_on_history_regex: None,
         },
     ];
     let contract = ActiveSkillContract {
@@ -369,4 +377,199 @@ async fn slice_projection_preserves_more_than_six_iron_rules() {
             "missing IRON_RULE_{i} in slice projection"
         );
     }
+}
+
+#[tokio::test]
+async fn cold_worker_context_gate_and_prior_invocation_history_suppression() {
+    use chrono::Utc;
+    use tempfile::TempDir;
+
+    use crate::m02_progressive_skills::{
+        ActiveSkillContract, ImprintPriority, ImprintTriggerSpec, SkillImprintSpec,
+        StaticSkillCommandGuardPlugin, compile_skill_imprints,
+    };
+    use crate::m11_multi_agent_orchestrator::reasoning_imprint::{
+        SliceImprintSeedInput, build_slice_imprint_seeds,
+    };
+    use crate::m14_frontier_ledger::ledger::EvidenceRecord;
+    use crate::m14_frontier_ledger::matrix::FrontierMatrix;
+    use crate::m14_frontier_ledger::provenance::{EventSliceRef, PriorInvocationRecord};
+
+    let tmp = TempDir::new().unwrap();
+    let inv_dir = tmp.path().join("invocations");
+    std::fs::create_dir_all(&inv_dir).unwrap();
+    std::fs::write(inv_dir.join("sha_prev"), "runner_beta --flag input.dat").unwrap();
+
+    let bb = InMemoryBlackboardStore::new();
+    let (cell, _) = FrontierMatrix::upsert_cell(
+        &bb,
+        "http://service-a/item",
+        "dataflow_and_input",
+        1.0,
+        false,
+        &AgentId::from_string("seed"),
+    )
+    .await
+    .unwrap();
+
+    let ev = EvidenceRecord {
+        id: "ev-1".to_owned(),
+        kind: EvidenceKind::VerifiedFact,
+        key: "obs/format".to_owned(),
+        target_surface: Some("http://service-a/item".to_owned()),
+        target_host: Some("service-a".to_owned()),
+        value: serde_json::json!({"clue": "SIGNAL_A and SIGNAL_B detected"}),
+        evidence_event_id: "e1".to_owned(),
+        spill_path: None,
+        supersedes: Vec::new(),
+        reopen_scope: ReopenScope::None,
+        ledger_version: 1,
+        status: "active".to_owned(),
+        verified_by_external: false,
+        author: AgentId::from_string("seed"),
+        recorded_at: Utc::now(),
+    };
+    let prior = PriorInvocationRecord {
+        surface_key: "http://service-a/item".to_owned(),
+        tool_name: "exec_tool".to_owned(),
+        payload_sha256: "sha_prev".to_owned(),
+        payload_artifact_path: "invocations/sha_prev".to_owned(),
+        exit_code: Some(0),
+        is_error: false,
+        output_byte_len: 12,
+        output_head_slice: EventSliceRef {
+            event_id: "e0".to_owned(),
+            byte_len: 12,
+            head_excerpt: "prior ok".to_owned(),
+        },
+        yielded_ledger_delta: false,
+        recorded_at: Utc::now(),
+    };
+
+    let (imprint_ctx, imprint_hist) = build_slice_imprint_seeds(SliceImprintSeedInput {
+        mission_context: Some("Inspect service-a endpoint."),
+        cell: &cell,
+        bundled_cells: &[],
+        invariants: &[],
+        active_assets: &[],
+        artifacts: &[],
+        evidence: &[ev],
+        fallback_core_facts: &[],
+        curations: &[],
+        prior_invocations: &[prior],
+        artifacts_dir: Some(tmp.path()),
+    });
+
+    let mk = |id: &str, req: &str, sup: &str, body: &str| SkillImprintSpec {
+        id: id.to_owned(),
+        priority: ImprintPriority::Normal,
+        trigger: ImprintTriggerSpec::WorkerColdStart,
+        body: body.to_owned(),
+        decay_turns: 1,
+        cooldown_turns: 4,
+        max_fires_per_session: Some(1),
+        suppress_during_wrapup: None,
+        suppress_on_ledger_delta: false,
+        cancel_on_tools: Vec::new(),
+        cancel_on_args_regex: None,
+        require_tools_unlocked: Vec::new(),
+        require_context_regex: Some(req.to_owned()),
+        suppress_on_history_regex: Some(sup.to_owned()),
+    };
+    let specs = vec![
+        mk("card_a", r"SIGNAL_A", r"\brunner_alpha\b", "Use runner_alpha."),
+        mk("card_b", r"SIGNAL_B", r"\brunner_beta\b", "Use runner_beta."),
+        mk("card_c", r"SIGNAL_C", r"\brunner_gamma\b", "Use runner_gamma."),
+    ];
+    let contract = ActiveSkillContract {
+        name: "synthetic_cold".to_owned(),
+        sha256: "def".to_owned(),
+        unlock_tools: Vec::new(),
+        forbid_cmd_patterns: Vec::new(),
+        forbid_cmd_hint: None,
+        on_stop_check: Vec::new(),
+        iron_rules: Vec::new(),
+        reasoning_prohibitions: Vec::new(),
+        imprints: compile_skill_imprints("synthetic_cold", &specs),
+    };
+    let static_guard = Arc::new(StaticSkillCommandGuardPlugin::new(vec![contract]));
+    let guard = ProbeRuntimeGuardPlugin::new(10, "wrap-json", None)
+        .with_initial_imprint_context(imprint_ctx)
+        .with_initial_imprint_history(imprint_hist)
+        .with_static_skill_guard(Arc::clone(&static_guard));
+
+    let ctx = test_plugin_ctx();
+    let tctx = ToolContext::new(
+        ctx.session_id.clone(),
+        ctx.agent_id.clone(),
+        ctx.work_dir.clone(),
+    );
+    let mut start = AgentStartContext {
+        static_system_prefix: "FROZEN runner_alpha SIGNAL_C".to_owned(),
+        work_dir: ctx.work_dir.clone(),
+        sandbox_handle: None,
+        env: Default::default(),
+        metadata: Default::default(),
+    };
+    guard.before_agent(&ctx, &mut start).await.unwrap();
+
+    // Turn 0: static_system_prefix mentions runner_alpha & SIGNAL_C, yet:
+    // - card_a FIRES (SIGNAL_A in evidence, runner_alpha NOT in prior_invocations)
+    // - card_b SUPPRESSED (runner_beta WAS in archived prior_invocations payload)
+    // - card_c GATED (SIGNAL_C NOT in slice context)
+    let mut msgs0 = vec![ChatMessage::user("<frontier_probe_slice>boilerplate</frontier_probe_slice>")];
+    let mut mask0 = None;
+    let frozen = start.static_system_prefix.clone();
+    {
+        let mut mctx = ModelHookContext {
+            step: 0,
+            static_system_prefix: &frozen,
+            messages: &mut msgs0,
+            tools: &[],
+            visible_tool_mask: &mut mask0,
+            pinned_constraints: &[],
+            role: "frontier_probe",
+        };
+        static_guard.before_model(&ctx, &mut mctx).await.unwrap();
+        guard.before_model(&ctx, &mut mctx).await.unwrap();
+    }
+    let tail0 = &msgs0[0].content;
+    assert!(tail0.contains("id=\"card_a\""), "card_a should fire on matching slice evidence");
+    assert!(!tail0.contains("id=\"card_b\""), "card_b must be suppressed by prior_invocations");
+    assert!(!tail0.contains("id=\"card_c\""), "card_c must stay gated when context unmatched");
+
+    // Mid-session tool execution discovers SIGNAL_C -> unlocks card_c dynamically on Turn 1.
+    static_guard
+        .wrap_tool_call(
+            &ctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("c-mid"),
+                "exec_tool",
+                serde_json::json!({"command": "probe_next"}),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("observed SIGNAL_C here")) })),
+        )
+        .await
+        .unwrap();
+
+    let mut msgs1 = vec![ChatMessage::user("turn 1")];
+    let mut mask1 = None;
+    {
+        let mut mctx = ModelHookContext {
+            step: 1,
+            static_system_prefix: &frozen,
+            messages: &mut msgs1,
+            tools: &[],
+            visible_tool_mask: &mut mask1,
+            pinned_constraints: &[],
+            role: "frontier_probe",
+        };
+        static_guard.before_model(&ctx, &mut mctx).await.unwrap();
+        guard.before_model(&ctx, &mut mctx).await.unwrap();
+    }
+    let tail1 = &msgs1[0].content;
+    assert!(tail1.contains("id=\"card_c\""), "mid-session tool output must unlock card_c");
+    assert!(!tail1.contains("id=\"card_a\""), "card_a already decayed");
+    assert!(!tail1.contains("id=\"card_b\""), "card_b remains permanently suppressed");
 }

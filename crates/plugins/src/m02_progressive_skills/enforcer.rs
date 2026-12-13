@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use super::imprints::{
     CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
     RecencyImprintCoordinator, append_ephemeral_tail, compile_skill_imprints,
-    effective_visible_tool_names,
+    effective_visible_tool_names, extract_user_context_text,
 };
 use super::rules::parse_skill_md;
 use super::sha256::sha256_hex;
@@ -421,6 +421,7 @@ struct StaticGuardSession {
     coordinator: RecencyImprintCoordinator,
     compaction: CompactionObserver,
     cold_start_fired: bool,
+    context_seeded: bool,
     delegated_render: bool,
     last_observed_step: Option<usize>,
     ledger_delta_calls: BTreeSet<String>,
@@ -484,6 +485,7 @@ impl StaticSkillCommandGuardPlugin {
                 ),
                 compaction: CompactionObserver::default(),
                 cold_start_fired: false,
+                context_seeded: false,
                 delegated_render: false,
                 last_observed_step: None,
                 ledger_delta_calls: BTreeSet::new(),
@@ -507,6 +509,29 @@ impl StaticSkillCommandGuardPlugin {
         }
         self.with_session_mut(session_id, |slot| {
             slot.ledger_delta_calls.insert(call_id.to_owned());
+        });
+    }
+
+    /// Seeds observed task/slice context for `session_id` to unlock context-gated imprint rules.
+    /// Marks context as explicitly seeded so delegated turns avoid re-scanning prompt boilerplate.
+    pub fn observe_context(&self, session_id: &SessionId, text: &str) {
+        if self.compiled_imprints.is_empty() {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            slot.context_seeded = true;
+            slot.coordinator.observe_context(text);
+        });
+    }
+
+    /// Feeds executed history (e.g. `prior_invocations`) for `session_id` to suppress matching
+    /// imprint rules permanently for this session. Never pass `SKILL.md` or system prompt text.
+    pub fn observe_history(&self, session_id: &SessionId, text: &str) {
+        if self.compiled_imprints.is_empty() || text.is_empty() {
+            return;
+        }
+        self.with_session_mut(session_id, |slot| {
+            slot.coordinator.observe_history(text);
         });
     }
 
@@ -561,6 +586,11 @@ impl StaticSkillCommandGuardPlugin {
                 }
             }
             if !slot.cold_start_fired {
+                if !slot.context_seeded {
+                    let user_ctx = extract_user_context_text(messages);
+                    slot.coordinator.observe_context(&user_ctx);
+                    slot.context_seeded = true;
+                }
                 slot.cold_start_fired = true;
                 slot.coordinator.on_worker_cold_start();
             }
@@ -600,6 +630,11 @@ impl HarnessPlugin for StaticSkillCommandGuardPlugin {
                 return Vec::new();
             }
             if !slot.cold_start_fired {
+                if !slot.context_seeded {
+                    let user_ctx = extract_user_context_text(model_ctx.messages);
+                    slot.coordinator.observe_context(&user_ctx);
+                    slot.context_seeded = true;
+                }
                 slot.cold_start_fired = true;
                 slot.coordinator.on_worker_cold_start();
             }
