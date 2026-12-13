@@ -3109,7 +3109,12 @@ impl Render for ControlMatrixView {
                         div()
                             .text_size(p.fonts.xs)
                             .text_color(p.text_muted)
-                            .child("Shared controls.rs tokens · Compact 28px · Default 32px · Large 38px · Semantic Hover / Selected / Disabled / Focus states"),
+                            .child(format!(
+                                "Shared controls · Compact {} px · Default {} px · Large {} px · Selected / Disabled / Loading / Focus",
+                                f32::from(p.controls.compact_h),
+                                f32::from(p.controls.default_h),
+                                f32::from(p.controls.large_h),
+                            )),
                     ),
             )
             // Row 1: Buttons by Tone & Size

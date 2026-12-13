@@ -152,8 +152,8 @@ pub fn resolve_mono_font_family(preferred: Option<&str>, cx: &App) -> &'static s
 }
 
 /// Shared control dimensions that scale gently with the active UI font size (`font_size_ui`)
-/// so compact toolbars (`28px` @ 16px), default buttons/selects/steppers (`32px`), and large
-/// dialog CTAs (`38px`) stay balanced at every zoom/font preset (`14..=20px`).
+/// so compact toolbars (`26px` @ 16px), default buttons/selects/steppers (`30px`), and large
+/// dialog CTAs (`36px`) stay balanced at every zoom/font preset (`14..=20px`).
 #[derive(Clone, Copy, Debug)]
 pub struct ControlMetrics {
     pub compact_h: Pixels,
