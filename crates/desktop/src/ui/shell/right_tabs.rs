@@ -65,7 +65,9 @@ pub(super) fn render_tab_strip(
                 ControlSize::Compact,
                 palette,
             )
-            .size(px(20.))
+            .w(px(18.))
+            .h(px(22.))
+            .flex_shrink_0()
             .icon(Icon::new(IconName::X).size(palette.icon(11.)))
             .accessibility_label(close_label.clone())
             .tooltip(close_label)
@@ -79,29 +81,35 @@ pub(super) fn render_tab_strip(
             let full_title = label.clone();
             Tab::new()
                 .aria_label(label.clone())
-                .label(label)
                 .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
-                // Keep the title as the tab's primary content. Its accessible
-                // name and the overflow menu retain the full text.
-                .prefix(
-                    div()
-                        .id(ElementId::Name(format!("dock-tab-{}", item.id()).into()))
-                        .w(px(2.))
-                        .h_4()
-                        .test_support(),
+                // GPUI's suffix is a separate slot after the padded label.
+                // Keep text and close in one intrinsic-width row instead.
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("dock-tab-{}", item.id()).into()))
+                                .min_w_0()
+                                .max_w(px(88.))
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(label)
+                                .test_support(),
+                        )
+                        .child(close),
                 )
-                .suffix(close)
         })
         .collect::<Vec<_>>();
 
     let selected_state = app.clone();
-    let tab_limit = px(124.);
-    let group_limit =
-        tab_limit * items.len().min(4) as f32 + px(if items.len() > 2 { 32. } else { 8. });
+    let tab_limit = px(128.);
+    let group_limit = tab_limit * items.len().min(4) as f32 + px(8.);
     let mut bar = TabBar::new("dock-tab-strip")
         .small()
         .segmented()
-        .menu(items.len() > 2)
         .min_w_0()
         .flex_1()
         .max_w(group_limit)
@@ -165,6 +173,29 @@ fn build_menu(app: &Entity<AppState>, show_dev: bool, cx: &App) -> ContextMenuBu
                 activate(&state, &item, cx);
             },
         );
+    }
+    let preview_tabs = store
+        .dock_items()
+        .iter()
+        .filter(|item| matches!(item, DockItem::File(_)))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !preview_tabs.is_empty() {
+        menu = menu
+            .separator()
+            .header(tr(locale, "Open previews", "已打开的文件预览"));
+        for item in preview_tabs {
+            let (label, icon) = item_label(&item, store, locale);
+            let state = app.clone();
+            menu = menu.item(
+                format!("dock-add-{}", item.id()),
+                label,
+                Some(icon),
+                move |_, cx| {
+                    activate(&state, &item, cx);
+                },
+            );
+        }
     }
     if let Some(parent) = store.active_thread_id.as_deref() {
         let children = store

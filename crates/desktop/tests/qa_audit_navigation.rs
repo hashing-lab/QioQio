@@ -337,7 +337,10 @@ fn qa_nav_right_dock_tabs_cycle_and_close(cx: &mut gpui_kit::TestAppContext) {
     ] {
         ui.open_dock_tab(cx, item);
         assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), tab);
-        assert!(ui.exists(cx, gpui_kit::ElementId::Name(format!("dock-tab-{item}").into())));
+        let title = ui.bounds(cx, gpui_kit::ElementId::Name(format!("dock-tab-{item}").into()));
+        let close = ui.bounds(cx, gpui_kit::ElementId::Name(format!("dock-tab-close-{item}").into()));
+        let gap = f32::from(close.origin.x - title.origin.x - title.size.width);
+        assert!((0.0..=4.0).contains(&gap), "{item} title/close gap: {gap}px");
     }
     ui.click(cx, "dock-tab-close-dev");
     assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::SessionTree);
