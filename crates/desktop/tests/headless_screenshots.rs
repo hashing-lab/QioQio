@@ -919,6 +919,7 @@ fn capture_headless_showcase_screenshots() {
                 finished_at_ms: Some(now - 14_000),
                 status: qioqio_desktop::domain::ScheduleRunStatus::Succeeded,
                 executor: "Desktop".into(),
+                trigger_origin: None,
                 summary: Some("示例：测试完成，未发现回归。".into()),
                 error: None,
             });
@@ -929,6 +930,7 @@ fn capture_headless_showcase_screenshots() {
                 finished_at_ms: Some(now - 4_000),
                 status: qioqio_desktop::domain::ScheduleRunStatus::Failed,
                 executor: "desktop".into(),
+                trigger_origin: None,
                 summary: None,
                 error: Some("示例：项目目录已移动。请检查工作区路径后再运行。".into()),
             });

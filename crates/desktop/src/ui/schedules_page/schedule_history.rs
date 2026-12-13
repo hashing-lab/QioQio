@@ -426,6 +426,11 @@ fn render_run_details(
     let finished = record.finished_at_ms.and_then(exact_time);
     let executor = (!record.executor.trim().is_empty())
         .then(|| executor_label(&record.executor, locale).to_owned());
+    let trigger = match record.trigger_origin {
+        Some(qioqio_contract::ScheduleRunOrigin::Manual) => tr(locale, "Run now", "手动触发"),
+        Some(qioqio_contract::ScheduleRunOrigin::Timer) => tr(locale, "Scheduled time", "按计划触发"),
+        _ => tr(locale, "Unknown", "未知"),
+    };
     let time_fields = [
         (
             tr(locale, "Started", "开始时间"),
@@ -434,6 +439,7 @@ fn render_run_details(
         (tr(locale, "Finished", "结束时间"), finished),
         (tr(locale, "Duration", "耗时"), duration),
         (tr(locale, "Executor", "执行方"), executor),
+        (tr(locale, "Trigger", "触发方式"), Some(trigger.to_owned())),
     ];
     v_flex()
         .id(ElementId::Name(

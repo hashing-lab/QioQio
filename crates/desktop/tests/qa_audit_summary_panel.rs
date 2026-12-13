@@ -441,6 +441,7 @@ fn ui_schedule_summary_opens_only_the_current_run_and_waits_for_its_record(cx: &
             finished_at_ms: Some(now - 4_000),
             status: ScheduleRunStatus::Succeeded,
             executor: "desktop".into(),
+            trigger_origin: None,
             summary: Some("Past sample".into()),
             error: None,
         });
@@ -463,6 +464,7 @@ fn ui_schedule_summary_opens_only_the_current_run_and_waits_for_its_record(cx: &
             finished_at_ms: None,
             status: ScheduleRunStatus::Running,
             executor: "desktop".into(),
+            trigger_origin: None,
             summary: None,
             error: None,
         });
@@ -507,6 +509,7 @@ fn ui_schedule_plan_history_isolated_scope_and_return_to_all(cx: &mut TestAppCon
             finished_at_ms: Some(now - 2_000),
             status,
             executor: "desktop".into(),
+            trigger_origin: None,
             summary: None,
             error: (status == ScheduleRunStatus::Failed).then(|| "Simulated failure".into()),
         }).collect();
@@ -561,6 +564,7 @@ fn ui_schedule_history_filters_details_paging_and_source_scope(cx: &mut TestAppC
             finished_at_ms: (status != ScheduleRunStatus::Queued).then_some(started + 1_000),
             status,
             executor: "desktop".into(),
+            trigger_origin: None,
             summary: (status == ScheduleRunStatus::Succeeded).then(|| "Synthetic summary".into()),
             error: (status == ScheduleRunStatus::Failed).then(|| "Synthetic failure; inspect settings.".into()),
         }
@@ -929,6 +933,7 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
             finished_at_ms: Some(now_ms - 5_000),
             status: ScheduleRunStatus::Succeeded,
             executor: "qioqiod".into(),
+            trigger_origin: None,
             summary: Some("Verified cleanly".into()),
             error: None,
         });

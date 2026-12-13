@@ -795,7 +795,7 @@ impl DesktopStore {
             }
         }
         if dirty {
-            if !self.persist_local_schedule_changes(before) {
+            if !self.persist_local_schedule_changes(before, None) {
                 return;
             }
         }
@@ -864,16 +864,18 @@ impl DesktopStore {
                 dirty = true;
             }
         }
-        if dirty && !self.persist_local_schedule_changes(before) {
+        if dirty && !self.persist_local_schedule_changes(before, Some(qioqio_contract::ScheduleRunOrigin::Timer)) {
             return Vec::new();
         }
         claimed
     }
 
-    fn persist_local_schedule_changes(&mut self, before: Vec<ScheduledTask>) -> bool {
+    fn persist_local_schedule_changes(
+        &mut self, before: Vec<ScheduledTask>, origin: Option<qioqio_contract::ScheduleRunOrigin>,
+    ) -> bool {
         let changes: Vec<_> = before.iter().zip(&self.scheduled_tasks)
             .filter(|(prior, next)| prior != next).collect();
-        if let Err(err) = self.db.update_local_schedule_states(&changes) {
+        if let Err(err) = self.db.update_local_schedule_states(&changes, origin) {
             self.scheduled_tasks = self.db.load_owned_schedules(None, false).unwrap_or(before);
             let locale = self.active_locale();
             self.push_toast(ToastLevel::Warning, tr(locale, "Schedule state was not saved", "调度状态未保存"), Some(err.to_string()));
@@ -918,7 +920,7 @@ impl DesktopStore {
         task.last_run_at_ms = Some(now_ms);
         task.updated_at_ms = now_ms;
         let claimed = task.clone();
-        self.persist_local_schedule_changes(before).then_some(claimed)
+        self.persist_local_schedule_changes(before, Some(qioqio_contract::ScheduleRunOrigin::Manual)).then_some(claimed)
     }
 
 
@@ -1804,7 +1806,7 @@ impl AppState {
         if terminal {
             task.active_run_id = None;
         }
-        if self.store.persist_local_schedule_changes(before) && terminal
+        if self.store.persist_local_schedule_changes(before, None) && terminal
             && let Some(record) = self.store.schedule_local_recent_runs.iter_mut().find(|record| {
                 record.id == run_id && record.schedule_id == id
             })

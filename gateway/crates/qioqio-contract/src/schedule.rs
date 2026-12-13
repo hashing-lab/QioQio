@@ -217,6 +217,16 @@ fn default_true() -> bool {
     true
 }
 
+/// What initiated this run, when recorded by the claiming host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleRunOrigin {
+    Manual,
+    Timer,
+    #[serde(other)]
+    Unknown,
+}
+
 /// 单次定时任务执行审计记录。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,6 +239,8 @@ pub struct ScheduleRunRecord {
     pub status: ScheduleRunStatus,
     /// 执行宿主标识（`qioqiod` / `desktop` / `cli`）。
     pub executor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_origin: Option<ScheduleRunOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use qioqio_contract::{
     ClientLeaseRequest, ClientLeaseResponse, CreateScheduleRequest, MAX_CONCURRENT_SCHEDULE_RUNS,
     MAX_SCHEDULE_RETRIES, MAX_SCHEDULED_TASKS, MISSED_RUN_GRACE_MS, ReportScheduleRunRequest,
-    STALE_RUNNING_TIMEOUT_MS, ScheduleRunRecord, ScheduleRunStatus, ScheduleTrigger, ScheduledTask,
+    STALE_RUNNING_TIMEOUT_MS, ScheduleRunOrigin, ScheduleRunRecord, ScheduleRunStatus, ScheduleTrigger, ScheduledTask,
     SchedulesSnapshot, UpdateScheduleRequest, compute_next_run_ms, compute_retry_backoff_ms,
     validate_webhook_url,
 };
@@ -963,6 +963,7 @@ fn calibrate_missed_runs_locked(guard: &mut ScheduleStoreInner, now_ms: i64) -> 
                     finished_at_ms: Some(now_ms),
                     status: ScheduleRunStatus::Missed,
                     executor: "qioqiod".to_owned(),
+                    trigger_origin: Some(ScheduleRunOrigin::Timer),
                     summary: Some("Skipped overdue run (>5m grace window)".to_owned()),
                     error: None,
                 });
@@ -1021,6 +1022,7 @@ fn claim_task_locked(
         finished_at_ms: None,
         status: ScheduleRunStatus::Running,
         executor: executor.to_owned(),
+        trigger_origin: Some(if is_manual { ScheduleRunOrigin::Manual } else { ScheduleRunOrigin::Timer }),
         summary: None,
         error: None,
     };

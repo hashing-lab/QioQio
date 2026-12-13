@@ -263,6 +263,7 @@ impl DesktopDb {
     pub(crate) fn update_local_schedule_states(
         &self,
         changes: &[(&ScheduledTask, &ScheduledTask)],
+        origin: Option<qioqio_contract::ScheduleRunOrigin>,
     ) -> Result<()> {
         use rusqlite::{OptionalExtension as _, TransactionBehavior};
         let mut conn = self.lock_conn()?;
@@ -282,10 +283,19 @@ impl DesktopDb {
             if let Some(run) = run.filter(|id| id.starts_with("local-run-")) {
                 let finished = next.active_run_id.is_none().then_some(next.updated_at_ms);
                 let started = next.last_run_at_ms.or(prior.last_run_at_ms).unwrap_or(next.updated_at_ms);
+                let previous: Option<String> = tx.query_row(
+                    "SELECT payload_json FROM local_schedule_runs WHERE run_id=?1",
+                    params![run], |row| row.get(0),
+                ).optional()?;
+                let trigger_origin = match previous {
+                    Some(payload) => serde_json::from_str::<qioqio_contract::ScheduleRunRecord>(&payload)?.trigger_origin,
+                    None if prior.active_run_id.is_none() && next.active_run_id.as_deref() == Some(run) => origin,
+                    None => None,
+                };
                 let record = qioqio_contract::ScheduleRunRecord {
                     id: run.to_owned(), schedule_id: next.id.clone(), started_at_ms: started,
                     finished_at_ms: finished, status: next.last_status, executor: "desktop".to_owned(),
-                    summary: None, error: next.last_error.clone(),
+                    trigger_origin, summary: None, error: next.last_error.clone(),
                 };
                 tx.execute(
                     "INSERT INTO local_schedule_runs(run_id, started_at_ms, payload_json) VALUES (?1, ?2, ?3)
@@ -368,10 +378,10 @@ mod schedule_durability_tests {
         let mut first = task.clone();
         first.active_run_id = Some("local-run-first".into());
         first.last_status = ScheduleRunStatus::Running;
-        a.update_local_schedule_states(&[(&task, &first)]).unwrap();
+        a.update_local_schedule_states(&[(&task, &first)], Some(qioqio_contract::ScheduleRunOrigin::Manual)).unwrap();
         let mut second = task.clone();
         second.active_run_id = Some("local-run-second".into());
-        assert!(b.update_local_schedule_states(&[(&task, &second)]).is_err());
+        assert!(b.update_local_schedule_states(&[(&task, &second)], Some(qioqio_contract::ScheduleRunOrigin::Manual)).is_err());
         assert_eq!(b.load_scheduled_tasks().unwrap(), vec![first.clone()]);
         let reopened = DesktopDb::open_file(&path).unwrap();
         let runs = reopened.load_local_schedule_runs().unwrap();
@@ -379,7 +389,7 @@ mod schedule_durability_tests {
         assert_eq!(runs[0].id, "local-run-first");
         assert_eq!(runs[0].status, ScheduleRunStatus::Running);
         b.lock_conn().unwrap().execute_batch("PRAGMA query_only = ON").unwrap();
-        assert!(b.update_local_schedule_states(&[(&first, &second)]).is_err());
+        assert!(b.update_local_schedule_states(&[(&first, &second)], Some(qioqio_contract::ScheduleRunOrigin::Manual)).is_err());
         assert_eq!(a.load_scheduled_tasks().unwrap(), vec![first]);
     }
 
@@ -395,7 +405,7 @@ mod schedule_durability_tests {
         let db = DesktopDb::open_file(&path).unwrap();
         assert!(db.load_owned_schedules(None, false).unwrap().is_empty());
         assert_eq!(db.load_owned_schedules(Some(endpoint), true).unwrap(), vec![original.clone()]);
-        assert!(db.update_local_schedule_states(&[(&original, &original)]).is_err());
+        assert!(db.update_local_schedule_states(&[(&original, &original)], Some(qioqio_contract::ScheduleRunOrigin::Manual)).is_err());
         db.save_daemon_schedule_cache(endpoint, &original, false).unwrap();
         assert!(db.load_owned_schedules(Some(endpoint), true).unwrap().is_empty());
     }
