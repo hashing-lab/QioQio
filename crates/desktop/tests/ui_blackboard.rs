@@ -458,7 +458,7 @@ fn ui_blackboard_live_mutation_unread_badge_and_chat_tool_jump(cx: &mut TestAppC
     assert_eq!(ui.store_read(cx, |s| s.blackboard_ui.unread_mutations), 1);
 
     // 2. Clicking Blackboard tab clears unread count & shows live key
-    ui.click(cx, "dock-tab-blackboard");
+    ui.open_dock_tab(cx, "blackboard");
     assert_eq!(ui.store_read(cx, |s| s.blackboard_ui.unread_mutations), 0);
     ui.assert_visible(cx, "bb-entry-card-fact/live_key");
 

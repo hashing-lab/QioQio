@@ -1,6 +1,24 @@
 use super::*;
 use std::time::Duration;
 
+fn dock_child_name(ui: &UiDriver, cx: &mut TestAppContext, call: &str) -> String {
+    ui.store_read(cx, |s| {
+        s.active_timeline().iter().find_map(|item| match item {
+            TimelineItem::AssistantTurn { id, work_log, .. }
+                if work_log.iter().any(|entry| entry.id == call) =>
+            {
+                Some(format!("child-{id}-{call}"))
+            }
+            _ => None,
+        })
+    })
+    .unwrap()
+}
+
+fn dock_id(prefix: &str, name: &str) -> gpui_kit::ElementId {
+    gpui_kit::ElementId::Name(format!("{prefix}-{name}").into())
+}
+
 #[gpui_kit::test]
 fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
@@ -18,7 +36,10 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     }));
     ui.set_composer_text(cx, "parent draft");
     let index = ui.store_read(cx, |s| delegations::entry(s, "index").unwrap());
-    let terms = ui.store_read(cx, |s| delegations::entry(s, "terms").unwrap());
+    let index_tab = dock_child_name(&ui, cx, "index");
+    let terms_tab = dock_child_name(&ui, cx, "terms");
+    let legacy_tab = dock_child_name(&ui, cx, "legacy");
+    let readonly_tab = dock_child_name(&ui, cx, "readonly");
     let legacy = ui.store_read(cx, |s| delegations::entry(s, "legacy").unwrap());
     let summary = ui.store_read(cx, |s| {
         s.active_timeline()
@@ -38,42 +59,59 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     ui.click(cx, summary);
     ui.assert_visible(cx, "child-timeline");
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "dock-close");
+    ui.click(cx, dock_id("dock-tab-close", &readonly_tab));
     ui.click(cx, legacy);
     ui.assert_visible(cx, "child-timeline");
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "dock-close");
+    ui.click(cx, dock_id("dock-tab-close", &legacy_tab));
+    ui.assert_visible(cx, "dock-empty");
     ui.click(cx, index.clone());
     ui.assert_visible(cx, "child-composer");
     ui.assert_visible(cx, "ws-right-dock");
     let parent_bubble = ui.store_read(cx, |s| {
-        s.active_timeline().iter().find_map(|item| match item {
-            TimelineItem::UserMessage { id, .. } =>
-                Some(gpui_kit::ElementId::Name(format!("usr-bubble-{id}").into())),
-            _ => None,
-        }).unwrap()
+        s.active_timeline()
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::UserMessage { id, .. } => {
+                    Some(gpui_kit::ElementId::Name(format!("usr-bubble-{id}").into()))
+                }
+                _ => None,
+            })
+            .unwrap()
     });
     ui.assert_visible(cx, parent_bubble);
     ui.assert_visible(cx, "cmp-card");
     ui.assert_visible(cx, "hdr-toggle-summary");
     ui.assert_absent(cx, "hdr-page-back");
     ui.input(cx, "Index first");
-    ui.click(cx, "dock-tab-files");
+    ui.open_dock_tab(cx, "files");
     ui.assert_absent(cx, "child-timeline");
     ui.assert_visible(cx, "cmp-card");
     ui.assert_visible(cx, "ws-right-dock");
     assert_eq!(ui.composer_text(cx), "parent draft");
-    ui.click(cx, "dock-tab-child");
+    std::fs::write(root.path().join("README.md"), "Documentation index").unwrap();
+    ui.store_update(cx, |s| s.open_file_tree_preview("README.md"));
+    ui.assert_visible(cx, dock_id("dock-tab", "file-README.md"));
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_content.clone())
+            .as_deref(),
+        Some("Documentation index")
+    );
+    ui.click(cx, dock_id("dock-tab-close", "file-README.md"));
+    ui.assert_absent(cx, dock_id("dock-tab", "file-README.md"));
+    ui.click(cx, "dock-tab-close-files");
+    ui.assert_absent(cx, "dock-tab-files");
+    ui.click(cx, dock_id("dock-tab", &index_tab));
     ui.assert_visible(cx, "child-timeline");
-    ui.click(cx, "dock-close");
-    ui.assert_absent(cx, "ws-right-dock");
-    assert_eq!(ui.composer_text(cx), "parent draft");
-    ui.click(cx, terms.clone());
+    ui.open_dock_tab(cx, &terms_tab);
     ui.input(cx, "Keep names");
-    ui.press(cx, "escape");
-    ui.assert_absent(cx, "ws-right-dock");
-    ui.assert_visible(cx, "cmp-card");
-    ui.click(cx, index.clone());
+    ui.assert_visible(cx, dock_id("dock-tab", &terms_tab));
+    ui.click(cx, dock_id("dock-tab", &index_tab));
+    ui.assert_visible(cx, dock_id("dock-tab-close", &terms_tab));
+    ui.click(cx, dock_id("dock-tab-close", &terms_tab));
+    ui.assert_absent(cx, dock_id("dock-tab", &terms_tab));
+    ui.assert_visible(cx, "child-timeline");
+    assert_eq!(ui.composer_text(cx), "parent draft");
     ui.press(cx, "enter");
     assert!(ui.wait_until(cx,Duration::from_secs(6),|s|s.active_timeline().iter().any(|it|matches!(
         it,TimelineItem::AssistantTurn { work_log, .. } if work_log.iter().any(|e|e.id=="index" && e.summary.ends_with('2'))))));
@@ -83,7 +121,8 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     let history = ui.store_read(cx, |s| format!("{:?}", s.active_timeline()));
     assert!(!history.contains("Index first"));
     assert!(ui.store_read(cx, |s| s.active_queued().is_empty()));
-    ui.click(cx, terms);
+    ui.click(cx, index.clone());
+    ui.open_dock_tab(cx, &terms_tab);
     ui.assert_absent(cx, "child-received");
     ui.click(cx, "child-send");
     assert!(ui.wait_until(cx, Duration::from_secs(8), |s| {
@@ -105,6 +144,16 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     assert_eq!(frames[1]["session_id"], "docs-terms-862");
     assert_eq!(frames[1]["message"], "Keep names");
     assert_ne!(frames[0]["request_id"], frames[1]["request_id"]);
+
+    let parent = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    ui.store_update(cx, |s| {
+        s.create_thread(None, Some("Another conversation".into()));
+    });
+    ui.assert_absent(cx, dock_id("dock-tab", &index_tab));
+    ui.assert_absent(cx, "child-received");
+    ui.store_update(cx, |s| s.select_thread(&parent));
+    ui.assert_visible(cx, dock_id("dock-tab", &index_tab));
+    ui.assert_visible(cx, "child-received");
 }
 
 /// Requires a matching local binary, never a provider or a running daemon.

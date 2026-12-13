@@ -516,6 +516,8 @@ impl DesktopShell {
             font_stepper_focus,
             code_font_stepper_focus,
             timeline_scroll: ScrollHandle::new(),
+            right_tabs_scroll: ScrollHandle::new(),
+            last_dock_selection: None,
             terminal_scroll: ScrollHandle::new(),
             trace_stream_scroll: ScrollHandle::new(),
             composer_popup_scroll,

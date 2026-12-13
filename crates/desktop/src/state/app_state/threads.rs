@@ -7,14 +7,12 @@ impl DesktopStore {
             return;
         }
         self.children.selected = None;
-        if self.right_dock_tab == RightDockTab::ChildConversation {
-            self.right_dock_tab = RightDockTab::Files;
-        }
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
         self.blackboard_ui.reset_thread_transient();
         self.focused_event_id = None;
         let prev = std::mem::replace(&mut self.active_thread_id, next.clone());
+        self.restore_thread_dock();
         let chips = std::mem::take(&mut self.composer_chips);
         if !chips.is_empty()
             && prev.as_ref().is_none_or(|id| self.threads.iter().any(|t| &t.id == id))
@@ -716,6 +714,7 @@ impl DesktopStore {
 
     pub fn delete_thread(&mut self, thread_id: &str) {
         self.children.forget(thread_id);
+        self.forget_thread_dock(thread_id);
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
         self.local_blackboard.remove(thread_id);

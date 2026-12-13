@@ -586,6 +586,7 @@ pub struct DesktopStore {
     pub page_nav_stack: Vec<NavSnapshot>,
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
+    pub(crate) right_tabs: right_tabs::RightTabs,
     pub diff_review_expanded: bool,
     pub blackboard_expanded: bool,
     pub blackboard_ui: BlackboardUiState,
@@ -832,6 +833,7 @@ mod gateway_control;
 mod git_and_files;
 mod modules;
 pub(crate) mod child_threads;
+pub(crate) mod right_tabs;
 mod local_session;
 mod next_suggestion;
 mod oauth_and_env;

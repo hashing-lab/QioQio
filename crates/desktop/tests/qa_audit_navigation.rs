@@ -329,16 +329,18 @@ fn qa_nav_right_dock_tabs_cycle_and_close(cx: &mut gpui_kit::TestAppContext) {
         s.toggle_right_dock(RightDockTab::Files);
     });
 
-    for (tab_id, tab) in [
-        ("dock-tab-files", RightDockTab::Files),
-        ("dock-tab-diff", RightDockTab::Diff),
-        ("dock-tab-tree", RightDockTab::SessionTree),
-        ("dock-tab-dev", RightDockTab::DevPanel),
+    for (item, tab) in [
+        ("files", RightDockTab::Files),
+        ("diff", RightDockTab::Diff),
+        ("tree", RightDockTab::SessionTree),
+        ("dev", RightDockTab::DevPanel),
     ] {
-        ui.click(cx, tab_id);
+        ui.open_dock_tab(cx, item);
         assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), tab);
-        ui.assert_visible(cx, tab_id);
+        assert!(ui.exists(cx, gpui_kit::ElementId::Name(format!("dock-tab-{item}").into())));
     }
+    ui.click(cx, "dock-tab-close-dev");
+    assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::SessionTree);
 
     ui.click(cx, "dock-close");
     assert!(!ui.store_read(cx, |s| s.right_dock_open));

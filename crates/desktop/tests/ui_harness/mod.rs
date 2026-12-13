@@ -273,6 +273,12 @@ impl UiDriver {
         .expect("click element in headless window");
     }
 
+    #[allow(dead_code)]
+    pub fn open_dock_tab(&self, cx: &mut TestAppContext, item: &str) {
+        self.click(cx, "dock-add-tab");
+        self.click(cx, ElementId::Name(format!("ctx-item-dock-add-{item}").into()));
+    }
+
     /// Moves pointer onto an element to trigger hover styling and flushes the frame.
     pub fn hover(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) {
         let id = id.into();

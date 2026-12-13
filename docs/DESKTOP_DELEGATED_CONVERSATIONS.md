@@ -1,8 +1,12 @@
 # Desktop delegated conversations
 
 A real delegation opens its child conversation in the resizable right sidebar,
-alongside the main conversation. There is no manual child creation. The Files
-and Child chat tabs switch that sidebar only; the main composer stays available. For an eligible local native delegation
+alongside the main conversation. There is no manual child creation. Use **+** to open Files, Git changes,
+Blackboard, the event tree, or an already-delegated child. A file selected in
+Files opens its own named tab. Each real child has a separate tab; closing a
+tab does not cancel the task or discard its in-memory draft. The center
+timeline and composer stay available, and the open tabs are scoped to the
+parent conversation for this Desktop session. For an eligible local native delegation
 that is still running, the child page sends directly to its loop through the
 Desktop's existing local host. It cannot route messages by a role name, to the
 parent, or to a replacement session.

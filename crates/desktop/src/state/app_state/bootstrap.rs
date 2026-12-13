@@ -320,6 +320,7 @@ impl DesktopStore {
             page_nav_stack: Vec::new(),
             right_dock_open,
             right_dock_tab,
+            right_tabs: Default::default(),
             diff_review_expanded: false,
             blackboard_expanded: false,
             blackboard_ui: BlackboardUiState::default(),

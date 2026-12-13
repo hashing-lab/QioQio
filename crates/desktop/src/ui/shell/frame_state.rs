@@ -23,6 +23,23 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PreparedFrame {
+        // Adapt legacy entry points (including deep links and shortcuts) into the
+        // same tab model as explicit clicks on the right dock strip.
+        self.app_state.update(cx, |state, cx| {
+            if state.store.sync_dock_tabs() {
+                cx.notify();
+            }
+        });
+        {
+            let store = &self.app_state.read(cx).store;
+            let selection = store.right_dock_open.then(|| store.selected_dock_item()).flatten();
+            if selection != self.last_dock_selection.as_ref() {
+                if let Some(index) = selection.and_then(|item| store.dock_items().iter().position(|tab| tab == item)) {
+                    self.right_tabs_scroll.scroll_to_item(index);
+                }
+                self.last_dock_selection = selection.cloned();
+            }
+        }
         if self.app_state.read(cx).store.schedule_capture_workspace_scroll {
             let scroll_y = f32::from(self.timeline_scroll.offset().y);
             self.app_state.update(cx, |s, _| {

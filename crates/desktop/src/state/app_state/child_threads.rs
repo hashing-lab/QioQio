@@ -12,7 +12,7 @@ pub(crate) struct ChildKey {
 }
 
 impl ChildKey {
-    fn new(parent: &str, turn: &str, call: &str) -> Self {
+    pub(crate) fn new(parent: &str, turn: &str, call: &str) -> Self {
         Self {
             parent: parent.into(),
             turn: turn.into(),
@@ -356,6 +356,7 @@ impl DesktopStore {
                 .threads
                 .insert(key.clone(), saved.unwrap_or_default());
         }
+        self.remember_dock_item(super::right_tabs::DockItem::Child(key.clone()));
         self.children.selected = Some(key);
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::ChildConversation;

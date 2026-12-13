@@ -504,6 +504,19 @@ fn capture_headless_showcase_screenshots() {
                     .is_some())
                     .unwrap()
             );
+            let second = h.update_store(|s| s.active_timeline().iter().find_map(|item| match item {
+                TimelineItem::AssistantTurn { id, work_log, .. } if work_log.iter().any(|e| e.id == "terms") =>
+                    Some(format!("ctx-item-dock-add-child-{id}-terms")),
+                _ => None,
+            }).unwrap());
+            h.click("dock-add-tab");
+            h.capture_png(&out_dir.join(format!("06-dock-menu-{name}.png")));
+            h.click(ElementId::Name(second.into()));
+            h.click(index.clone());
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(60));
+                h.settle_frames();
+            }
             h.capture_png(&out_dir.join(format!("02-child-{name}.png")));
             h.click("dock-close");
             h.click(legacy);
@@ -679,7 +692,8 @@ fn capture_headless_showcase_screenshots() {
         assert!(!h.update_store(|store| store.diff_review_expanded));
         assert_eq!(dock_width(&mut h), split_width);
         h.click("dock-diff-review-toggle");
-        h.click("dock-tab-tree");
+        h.click("dock-add-tab");
+        h.click("ctx-item-dock-add-tree");
         assert!(h.update_store(|store| {
             store.right_dock_tab == RightDockTab::SessionTree && !store.diff_review_expanded
         }));

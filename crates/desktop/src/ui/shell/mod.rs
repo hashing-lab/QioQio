@@ -45,6 +45,7 @@ mod input_handlers;
 mod modals;
 mod overlays;
 mod right_dock;
+mod right_tabs;
 mod session_tree;
 
 use bindings::with_shell_actions;
@@ -87,6 +88,8 @@ pub struct DesktopShell {
     font_stepper_focus: FocusHandle,
     code_font_stepper_focus: FocusHandle,
     timeline_scroll: ScrollHandle,
+    right_tabs_scroll: ScrollHandle,
+    last_dock_selection: Option<crate::state::app_state::right_tabs::DockItem>,
     terminal_scroll: ScrollHandle,
     trace_stream_scroll: ScrollHandle,
     composer_popup_scroll: ScrollHandle,
@@ -256,7 +259,6 @@ impl Render for DesktopShell {
             && !store.approvals_drawer_open
             && store.blackboard_expanded;
         let dock_review_expanded = diff_review_expanded || blackboard_expanded;
-        let blackboard_unread = store.blackboard_ui.unread_mutations;
         let show_dev_tools = store.dev_mock_mode
             || store.config.show_developer_tools
             || right_dock_tab == RightDockTab::DevPanel;
@@ -294,7 +296,6 @@ impl Render for DesktopShell {
                 show_dev_tools,
                 diff_review_expanded,
                 blackboard_expanded,
-                blackboard_unread,
                 locale,
             },
             &palette,

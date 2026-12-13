@@ -517,7 +517,7 @@ fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
         ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab, s.dev_mock_mode)),
         (true, RightDockTab::DevPanel, true)
     );
-    ui.assert_visible(cx, "dock-tab-files");
+    ui.assert_visible(cx, "dock-tab-dev");
 
     // 4. Sidebar search button opens the centered ChatGPT/Codex-style Quick Search modal
     ui.assert_visible(cx, "sb-search-toggle");
@@ -1485,7 +1485,7 @@ fn ui_diff_panel_empty_state_and_dev_mock_toggle(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_empty_thread(cx);
 
     ui.click(cx, "hdr-toggle-right-dock");
-    ui.click(cx, "dock-tab-diff");
+    ui.open_dock_tab(cx, "diff");
     ui.assert_visible(cx, "diff-branch-btn");
     ui.assert_visible(cx, "diff-filter-row");
     ui.assert_visible(cx, "diff-empty-state");
@@ -2121,7 +2121,7 @@ fn ui_control_system_sizing_stepper_context_popover_and_segmented(cx: &mut TestA
         FileTreeSearchMode::Name
     );
 
-    ui.click(cx, "dock-tab-diff");
+    ui.open_dock_tab(cx, "diff");
     ui.assert_visible(cx, "diff-mode-seg");
     ui.click(cx, "diff-mode-split");
     assert_eq!(
