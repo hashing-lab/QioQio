@@ -14,6 +14,7 @@ use crate::state::app_state::ScheduleHistoryFilter;
 use crate::state::{AppState, local_tz_offset_secs};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
+use gpui_kit::px;
 
 const RUNS_PER_PAGE: usize = 20;
 
@@ -99,7 +100,11 @@ pub(super) fn render_schedule_history(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
     cx: &App,
+    wide: bool,
 ) -> impl IntoElement {
+    let status_width = px(98.0);
+    let time_width = px(162.0);
+    let actions_width = px(104.0);
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let scope = store.schedule_history.scope.as_ref();
@@ -237,14 +242,56 @@ pub(super) fn render_schedule_history(
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .gap_3()
+                .rounded_lg()
+                .bg(palette.bg_surface)
+                .border_1()
+                .border_color(palette.border_subtle)
                 .overflow_y_scroll()
                 .test_support()
+                .when(wide && count > 0, |table| {
+                    table.child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2()
+                            .gap_3()
+                            .bg(palette.bg_row_hover)
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_secondary)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(tr(locale, "Run", "运行记录")),
+                            )
+                            .child(
+                                div()
+                                    .w(status_width)
+                                    .flex_shrink_0()
+                                    .child(tr(locale, "Outcome", "结果")),
+                            )
+                            .child(div().w(time_width).flex_shrink_0().child(tr(
+                                locale,
+                                "Started",
+                                "开始时间",
+                            )))
+                            .child(
+                                div()
+                                    .w(actions_width)
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child(tr(locale, "Actions", "操作")),
+                            ),
+                    )
+                })
                 .when(awaiting_current_run, |col| {
                     col.child(
                         div()
                             .id("sched-current-run-awaiting-record")
-                            .py_2()
+                            .px_4()
+                            .py_3()
                             .text_size(palette.fonts.xs)
                             .text_color(palette.text_secondary)
                             .child(tr(
@@ -259,7 +306,7 @@ pub(super) fn render_schedule_history(
                     col.child(
                         div()
                             .id("sched-history-empty")
-                            .py_4()
+                            .p_5()
                             .text_size(palette.fonts.sm)
                             .text_color(palette.text_secondary)
                             .child(if has_history {
@@ -294,7 +341,8 @@ pub(super) fn render_schedule_history(
                         || (store.schedule_history.selected.is_none() && is_current);
                     let state = app_state.clone();
                     let review = matches!(origin, Origin::Local)
-                        .then(|| store.schedule_review(&record.schedule_id, &record.id)).flatten();
+                        .then(|| store.schedule_review(&record.schedule_id, &record.id))
+                        .flatten();
                     let status_color = match record.status {
                         ScheduleRunStatus::Failed => palette.danger,
                         ScheduleRunStatus::Missed => palette.warning,
@@ -306,7 +354,8 @@ pub(super) fn render_schedule_history(
                     v_flex()
                         .id(ElementId::Name(format!("sched-run-{}", record.id).into()))
                         .w_full()
-                        .pb_2()
+                        .px_4()
+                        .py_3()
                         .border_b_1()
                         .border_color(palette.border_subtle)
                         .child(
@@ -327,95 +376,162 @@ pub(super) fn render_schedule_history(
                                                 .child(title.to_owned()),
                                         )
                                         .child(
-                                            h_flex()
-                                                .items_center()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(status_color)
-                                                        .child(run_status_label(
-                                                            record.status,
-                                                            locale,
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(palette.text_secondary)
-                                                        .child(format!(
-                                                            "{} · {}",
-                                                            format_local_timestamp(
-                                                                record.started_at_ms,
-                                                                now,
-                                                                tz
-                                                            ),
-                                                            origin.label(locale),
-                                                        )),
-                                                ),
+                                            div()
+                                                .truncate()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(if wide {
+                                                    origin.label(locale).to_owned()
+                                                } else {
+                                                    format!(
+                                                        "{} · {} · {}",
+                                                        run_status_label(record.status, locale),
+                                                        format_local_timestamp(
+                                                            record.started_at_ms,
+                                                            now,
+                                                            tz
+                                                        ),
+                                                        origin.label(locale),
+                                                    )
+                                                }),
                                         ),
                                 )
-                                .child(
-                                    action_button(
-                                        format!("sched-run-details-{}", record.id),
-                                        if expanded {
-                                            tr(locale, "Hide details", "收起详情")
-                                        } else {
-                                            tr(locale, "Details", "详情")
-                                        },
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
+                                .when(wide, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .w(status_width)
+                                            .flex_shrink_0()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div().size(px(6.0)).rounded_full().bg(status_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(palette.fonts.xs)
+                                                    .text_color(status_color)
+                                                    .child(run_status_label(record.status, locale)),
+                                            ),
                                     )
-                                    .selected(expanded)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            state.update(cx, |state, cx| {
-                                                let history = &mut state.store.schedule_history;
-                                                history.focus_run_id = None;
-                                                history.selected = if expanded {
-                                                    None
+                                    .child(
+                                        div()
+                                            .w(time_width)
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .text_size(palette.fonts.sm)
+                                            .text_color(palette.text_secondary)
+                                            .child(format_local_timestamp(
+                                                record.started_at_ms,
+                                                now,
+                                                tz,
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    h_flex()
+                                        .justify_end()
+                                        .when(wide, |cell| cell.w(actions_width))
+                                        .child(
+                                            action_button(
+                                                format!("sched-run-details-{}", record.id),
+                                                if expanded {
+                                                    tr(locale, "Hide details", "收起详情")
                                                 } else {
-                                                    Some(record_key.clone())
-                                                };
-                                                cx.notify();
-                                            })
-                                        },
-                                    ),
+                                                    tr(locale, "Details", "详情")
+                                                },
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .selected(expanded)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    state.update(cx, |state, cx| {
+                                                        let history =
+                                                            &mut state.store.schedule_history;
+                                                        history.focus_run_id = None;
+                                                        history.selected = if expanded {
+                                                            None
+                                                        } else {
+                                                            Some(record_key.clone())
+                                                        };
+                                                        cx.notify();
+                                                    })
+                                                },
+                                            ),
+                                        ),
                                 ),
                         )
-                    .when(expanded, |row| {
-                        row.child(render_run_details(record, locale, palette))
-                            .when_some(review, |row, link| {
-                                let state = app_state.clone();
-                                let schedule_id = record.schedule_id.clone();
-                                let run_id = record.id.clone();
-                                row.child(h_flex().items_center().flex_wrap().gap_2()
-                                    .child(action_button(
-                                        format!("sched-review-{}", record.id),
-                                        if link.checkpoint.is_some() { tr(locale, "Review changes", "查看本次差异") }
-                                        else { tr(locale, "Open run conversation", "在会话查看") },
-                                        ControlTone::Ghost, ControlSize::Compact, palette,
-                                    ).on_click(move |_, _, cx| state.update(cx, |s, cx| {
-                                        s.store.open_schedule_review(&schedule_id, &run_id, None);
-                                        cx.notify();
-                                    })))
-                                    .children(link.artifacts.iter().enumerate().map(|(index, path)| {
-                                        let state = app_state.clone();
-                                        let schedule_id = record.schedule_id.clone();
-                                        let run_id = record.id.clone();
-                                        let path = path.clone();
-                                        action_button(format!("sched-artifact-{}-{index}", record.id),
-                                            path.clone(), ControlTone::Ghost, ControlSize::Compact, palette)
-                                            .on_click(move |_, _, cx| state.update(cx, |s, cx| {
-                                                s.store.open_schedule_review(&schedule_id, &run_id, Some(&path));
-                                                cx.notify();
-                                            }))
-                                    }))
-                                )
-                            })
-                    })
+                        .when(expanded, |row| {
+                            row.child(render_run_details(record, locale, palette))
+                                .when_some(review, |row, link| {
+                                    let state = app_state.clone();
+                                    let schedule_id = record.schedule_id.clone();
+                                    let run_id = record.id.clone();
+                                    row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                action_button(
+                                                    format!("sched-review-{}", record.id),
+                                                    if link.checkpoint.is_some() {
+                                                        tr(locale, "Review changes", "查看本次差异")
+                                                    } else {
+                                                        tr(
+                                                            locale,
+                                                            "Open run conversation",
+                                                            "在会话查看",
+                                                        )
+                                                    },
+                                                    ControlTone::Ghost,
+                                                    ControlSize::Compact,
+                                                    palette,
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    state.update(cx, |s, cx| {
+                                                        s.store.open_schedule_review(
+                                                            &schedule_id,
+                                                            &run_id,
+                                                            None,
+                                                        );
+                                                        cx.notify();
+                                                    })
+                                                }),
+                                            )
+                                            .children(link.artifacts.iter().enumerate().map(
+                                                |(index, path)| {
+                                                    let state = app_state.clone();
+                                                    let schedule_id = record.schedule_id.clone();
+                                                    let run_id = record.id.clone();
+                                                    let path = path.clone();
+                                                    action_button(
+                                                        format!(
+                                                            "sched-artifact-{}-{index}",
+                                                            record.id
+                                                        ),
+                                                        path.clone(),
+                                                        ControlTone::Ghost,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        state.update(cx, |s, cx| {
+                                                            s.store.open_schedule_review(
+                                                                &schedule_id,
+                                                                &run_id,
+                                                                Some(&path),
+                                                            );
+                                                            cx.notify();
+                                                        })
+                                                    })
+                                                },
+                                            )),
+                                    )
+                                })
+                        })
                         .test_support()
                 }))
                 .when(count > limit, |col| {
@@ -458,7 +574,9 @@ fn render_run_details(
         .then(|| executor_label(&record.executor, locale).to_owned());
     let trigger = match record.trigger_origin {
         Some(qioqio_contract::ScheduleRunOrigin::Manual) => tr(locale, "Run now", "手动触发"),
-        Some(qioqio_contract::ScheduleRunOrigin::Timer) => tr(locale, "Scheduled time", "按计划触发"),
+        Some(qioqio_contract::ScheduleRunOrigin::Timer) => {
+            tr(locale, "Scheduled time", "按计划触发")
+        }
         _ => tr(locale, "Unknown", "未知"),
     };
     let time_fields = [

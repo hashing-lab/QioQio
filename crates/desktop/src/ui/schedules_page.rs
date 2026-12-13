@@ -40,12 +40,25 @@ pub fn render_schedules_page(
     prompt_input: &Entity<InputState>,
     max_runs_input: &Entity<InputState>,
     palette: &DesktopPalette,
+    viewport_width: gpui_kit::Pixels,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let draft = store.schedule_draft.clone();
     let schedules = store.scheduled_tasks.clone();
+    let plan_count = schedules.len();
+    let enabled_count = schedules.iter().filter(|plan| plan.enabled).count();
+    let wide = f32::from(viewport_width)
+        - if store.sidebar_open {
+            store.config.sidebar_width
+        } else {
+            0.0
+        }
+        >= 825.0;
+    let next_width = px(124.0);
+    let status_width = px(105.0);
+    let actions_width = px(218.0);
     let plans_with_history: std::collections::HashSet<&str> = store
         .schedule_local_recent_runs
         .iter()
@@ -130,9 +143,19 @@ pub fn render_schedules_page(
     let st_back = app_state.clone();
     let st_notices = app_state.clone();
     let failure_notices = store.config.schedule_failure_notices;
-    let readme_project = store.active_project().filter(|project| !project.is_remote()
-        && !project.root_path.is_empty() && project.id != crate::domain::NO_PROJECT_ID)
-        .map(|project| (project.id.clone(), store.config.readme_notice_projects.contains(&project.id)));
+    let readme_project = store
+        .active_project()
+        .filter(|project| {
+            !project.is_remote()
+                && !project.root_path.is_empty()
+                && project.id != crate::domain::NO_PROJECT_ID
+        })
+        .map(|project| {
+            (
+                project.id.clone(),
+                store.config.readme_notice_projects.contains(&project.id),
+            )
+        });
 
     let st_tab = app_state.clone();
     let advanced_state = app_state.clone();
@@ -488,9 +511,16 @@ pub fn render_schedules_page(
                     )
                 }),
         )
-        .child(div().text_size(palette.fonts.xs).text_color(palette.text_secondary)
-            .child(tr(locale, "Runs missed by more than five minutes are skipped.",
-                "错过超过 5 分钟的执行会被跳过。")))
+        .child(
+            div()
+                .text_size(palette.fonts.xs)
+                .text_color(palette.text_secondary)
+                .child(tr(
+                    locale,
+                    "Runs missed by more than five minutes are skipped.",
+                    "错过超过 5 分钟的执行会被跳过。",
+                )),
+        )
         .test_support();
 
     let editor_footer = h_flex()
@@ -539,19 +569,59 @@ pub fn render_schedules_page(
     let list = v_flex()
         .id("schedule-plans")
         .w_full()
+        .rounded_lg()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .overflow_hidden()
+        .when(wide && plan_count > 0, |table| {
+            table.child(
+                h_flex()
+                    .id("schedule-plan-columns")
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .bg(palette.bg_row_hover)
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .text_size(palette.fonts.xs)
+                    .text_color(palette.text_secondary)
+                    .child(div().flex_1().min_w_0().child(tr(locale, "Plan", "计划")))
+                    .child(div().w(next_width).flex_shrink_0().child(tr(
+                        locale,
+                        "Next run",
+                        "下次执行",
+                    )))
+                    .child(div().w(status_width).flex_shrink_0().child(tr(
+                        locale,
+                        "Last result",
+                        "最近状态",
+                    )))
+                    .child(
+                        div()
+                            .w(actions_width)
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(tr(locale, "Actions", "操作")),
+                    )
+                    .test_support(),
+            )
+        })
         .when(schedules.is_empty(), |col| {
             col.child(
                 div()
-                    .px_3()
-                    .py_3()
-                    .rounded_lg()
-                    .bg(palette.bg_surface)
-                    .text_size(palette.fonts.xs)
-                    .text_color(palette.text_muted)
-                    .child(tr(locale, "No schedules yet.", "还没有定时计划。")),
+                    .p_6()
+                    .text_size(palette.fonts.sm)
+                    .text_color(palette.text_secondary)
+                    .child(tr(
+                        locale,
+                        "No schedules yet. Create one to run a task at a set time.",
+                        "还没有定时计划。可新建计划，让任务在指定时间运行。",
+                    )),
             )
         })
-        .children(schedules.into_iter().map(|sched| {
+        .children(schedules.into_iter().enumerate().map(|(index, sched)| {
             let sid_t = sched.id.clone();
             let sid_r = sched.id.clone();
             let sid_e = sched.id.clone();
@@ -600,32 +670,23 @@ pub fn render_schedules_page(
             h_flex()
                 .id(ElementId::Name(format!("sched-row-{}", sched.id).into()))
                 .w_full()
-                .px_3()
-                .py_2()
-                .gap_2()
+                .px_4()
+                .py_3()
+                .gap_3()
                 .items_center()
-                .border_b_1()
-                .border_color(palette.border_subtle)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .size(px(7.0))
-                        .rounded_full()
-                        .bg(if sched.enabled {
-                            status_color
-                        } else {
-                            palette.text_muted
-                        }),
-                )
+                .when(index + 1 < plan_count, |row| {
+                    row.border_b_1().border_color(palette.border_subtle)
+                })
+                .hover(|row| row.bg(palette.bg_row_hover))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_0p5()
+                        .gap_1()
                         .child(
                             div()
                                 .truncate()
-                                .text_size(palette.fonts.sm)
+                                .text_size(palette.fonts.body)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(sched.title.clone()),
@@ -635,23 +696,60 @@ pub fn render_schedules_page(
                                 .truncate()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
-                                .child(next_meta),
+                                .child(if wide { trig_lbl.clone() } else { next_meta }),
                         )
-                        .when_some(sched.last_error.clone(), |c, e| {
-                            c.child(
+                        .when_some(sched.last_error.clone(), |col, error| {
+                            col.child(
                                 div()
                                     .truncate()
-                                    .text_size(palette.fonts.micro)
+                                    .text_size(palette.fonts.xs)
                                     .text_color(palette.danger)
-                                    .child(e),
+                                    .child(error),
                             )
                         }),
                 )
+                .when(wide, |row| {
+                    row.child(
+                        div()
+                            .w(next_width)
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_size(palette.fonts.sm)
+                            .text_color(palette.text_primary)
+                            .child(next_lbl),
+                    )
+                    .child(
+                        h_flex()
+                            .w(status_width)
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(
+                                if sched.enabled {
+                                    status_color
+                                } else {
+                                    palette.text_muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(if sched.enabled {
+                                        status_color
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .child(status_label),
+                            ),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
                         .gap_2()
+                        .when(wide, |actions| actions.w(actions_width).justify_end())
                         .when(!confirming, |actions| {
                             actions
                                 .when(has_history, |row| {
@@ -820,11 +918,27 @@ pub fn render_schedules_page(
     let title = match (is_editor, editing) {
         (true, true) => tr(locale, "Edit schedule", "编辑计划"),
         (true, false) => tr(locale, "New schedule", "新建计划"),
+        (false, _) if page == SchedulePage::History => tr(locale, "Run history", "运行记录"),
         _ => tr(locale, "Schedules", "定时计划"),
+    };
+    let page_subtitle = match page {
+        SchedulePage::List if plan_count > 0 => Some(match locale {
+            Locale::ZhCn => format!("{plan_count} 条计划 · {enabled_count} 条已启用"),
+            Locale::EnUs => format!("{plan_count} plans · {enabled_count} enabled"),
+        }),
+        SchedulePage::History => Some(
+            tr(
+                locale,
+                "See what ran, when it ran, and what happened.",
+                "查看执行时间、结果和失败原因。",
+            )
+            .to_owned(),
+        ),
+        _ => None,
     };
     let page_view = v_flex()
         .w_full()
-        .max_w(px(920.0))
+        .max_w(px(1060.0))
         .h_full()
         .min_h_0()
         .px_6()
@@ -857,40 +971,88 @@ pub fn render_schedules_page(
                 .items_center()
                 .gap_3()
                 .child(
-                    div()
+                    v_flex()
                         .flex_1()
-                        .text_size(palette.fonts.lg)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(title),
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(palette.fonts.hero)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(title),
+                        )
+                        .when_some(page_subtitle, |title, subtitle| {
+                            title.child(
+                                div()
+                                    .text_size(palette.fonts.sm)
+                                    .text_color(palette.text_secondary)
+                                    .child(subtitle),
+                            )
+                        }),
                 )
                 .when(!is_editor, |row| {
-                    row.child(action_button(
-                        "sched-notices-menu", tr(locale, "Notices", "提醒"),
-                        ControlTone::Ghost, ControlSize::Compact, palette,
-                    ).on_click(move |ev, window, cx| {
-                        let state = st_notices.clone();
-                        let mut menu = ContextMenuBuilder::new("schedule-notices")
-                            .item("schedule-notice-failures",
-                                if failure_notices { tr(locale, "Turn off failure notices", "关闭失败提醒") }
-                                else { tr(locale, "Show failure notices in Desktop", "开启桌面失败提醒") },
-                                None, move |_, cx| state.update(cx, |s, cx| {
-                                    s.store.config.schedule_failure_notices = !s.store.config.schedule_failure_notices;
-                                    s.store.save_config();
-                                    cx.notify();
-                                }));
-                        if let Some((project_id, enabled)) = readme_project.clone() {
+                    row.child(
+                        action_button(
+                            "sched-notices-menu",
+                            tr(locale, "Notices", "提醒"),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .on_click(move |ev, window, cx| {
                             let state = st_notices.clone();
-                            menu = menu.item("schedule-notice-readme",
-                                if enabled { tr(locale, "Stop watching this project's README", "停止提醒本项目 README 变更") }
-                                else { tr(locale, "Watch this project's README for changes", "提醒本项目 README 变更") },
-                                None, move |_, cx| state.update(cx, |s, cx| {
-                                    s.store.toggle_readme_notice(&project_id);
-                                    cx.notify();
-                                }));
-                        }
-                        open_context_menu(&st_notices, ev.position(), menu, window, cx);
-                    })).child(
+                            let mut menu = ContextMenuBuilder::new("schedule-notices").item(
+                                "schedule-notice-failures",
+                                if failure_notices {
+                                    tr(locale, "Turn off failure notices", "关闭失败提醒")
+                                } else {
+                                    tr(
+                                        locale,
+                                        "Show failure notices in Desktop",
+                                        "开启桌面失败提醒",
+                                    )
+                                },
+                                None,
+                                move |_, cx| {
+                                    state.update(cx, |s, cx| {
+                                        s.store.config.schedule_failure_notices =
+                                            !s.store.config.schedule_failure_notices;
+                                        s.store.save_config();
+                                        cx.notify();
+                                    })
+                                },
+                            );
+                            if let Some((project_id, enabled)) = readme_project.clone() {
+                                let state = st_notices.clone();
+                                menu = menu.item(
+                                    "schedule-notice-readme",
+                                    if enabled {
+                                        tr(
+                                            locale,
+                                            "Stop watching this project's README",
+                                            "停止提醒本项目 README 变更",
+                                        )
+                                    } else {
+                                        tr(
+                                            locale,
+                                            "Watch this project's README for changes",
+                                            "提醒本项目 README 变更",
+                                        )
+                                    },
+                                    None,
+                                    move |_, cx| {
+                                        state.update(cx, |s, cx| {
+                                            s.store.toggle_readme_notice(&project_id);
+                                            cx.notify();
+                                        })
+                                    },
+                                );
+                            }
+                            open_context_menu(&st_notices, ev.position(), menu, window, cx);
+                        }),
+                    )
+                    .child(
                         action_button(
                             "sched-new",
                             tr(locale, "New schedule", "新建计划"),
@@ -898,6 +1060,7 @@ pub fn render_schedules_page(
                             ControlSize::Default,
                             palette,
                         )
+                        .icon(Icon::new(LucideIcon::Plus))
                         .on_click(move |_, _, cx| {
                             st_new.update(cx, |s, cx| {
                                 s.store.open_schedule_editor(None);
@@ -1008,7 +1171,7 @@ pub fn render_schedules_page(
                         .into_any_element(),
                     SchedulePage::List => list.into_any_element(),
                     SchedulePage::History => {
-                        schedule_history::render_schedule_history(app_state, palette, cx)
+                        schedule_history::render_schedule_history(app_state, palette, cx, wide)
                             .into_any_element()
                     }
                 }),

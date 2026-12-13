@@ -921,6 +921,8 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
     cx: &mut TestAppContext,
 ) {
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    // This test exercises the deterministic desktop mock, never an installed Harness binary.
+    ui.store_update(cx, |s| s.config.use_in_memory_db = true);
     let fg_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
     let proj_id = ui.store_read(cx, |s| s.active_project().unwrap().id.clone());
 

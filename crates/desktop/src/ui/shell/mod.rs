@@ -465,6 +465,7 @@ impl Render for DesktopShell {
                 &self.schedule_prompt_input,
                 &self.schedule_max_runs_input,
                 &palette,
+                window.viewport_size().width,
                 cx,
             )
             .into_any_element(),
