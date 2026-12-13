@@ -29,7 +29,6 @@ use crate::ui::messages_timeline::{
 };
 use crate::ui::motion;
 use crate::ui::sidebar::render_sidebar;
-use crate::ui::status_bar::render_status_bar;
 use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::window_drag::use_unified_top_titlebar;
@@ -38,6 +37,7 @@ use crate::ui::workspace_views::{
 };
 
 mod bindings;
+mod child_page;
 mod bootstrap;
 pub(crate) mod consistency_banner;
 mod frame_state;
@@ -45,6 +45,7 @@ mod input_handlers;
 mod modals;
 mod overlays;
 mod right_dock;
+mod right_tabs;
 mod session_tree;
 
 use bindings::with_shell_actions;
@@ -80,12 +81,15 @@ actions!(
 );
 
 pub struct DesktopShell {
+    child_page: Option<child_page::ChildPage>,
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
     terminal_focus: FocusHandle,
     font_stepper_focus: FocusHandle,
     code_font_stepper_focus: FocusHandle,
     timeline_scroll: ScrollHandle,
+    right_tabs_scroll: ScrollHandle,
+    last_dock_selection: Option<crate::state::app_state::right_tabs::DockItem>,
     terminal_scroll: ScrollHandle,
     trace_stream_scroll: ScrollHandle,
     composer_popup_scroll: ScrollHandle,
@@ -117,6 +121,7 @@ pub struct DesktopShell {
     modules_search_input: Entity<InputState>,
     file_tree_search_input: Entity<InputState>,
     diff_filter_input: Entity<InputState>,
+    diff_review_note_input: Entity<InputState>,
     trace_search_input: Entity<InputState>,
     summary_quick_add_input: Entity<InputState>,
     schedule_title_input: Entity<InputState>,
@@ -148,6 +153,11 @@ pub struct DesktopShell {
 }
 
 impl DesktopShell {
+    #[doc(hidden)]
+    pub fn review_note_input(&self) -> Entity<InputState> {
+        self.diff_review_note_input.clone()
+    }
+
     /// Returns the current text inside the workspace composer input (useful for UI automation tests).
     #[must_use]
     pub fn composer_value(&self, cx: &App) -> String {
@@ -231,7 +241,12 @@ impl Render for DesktopShell {
         let sidebar_open = store.sidebar_open;
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
-        let right_dock_tab = store.right_dock_tab;
+        let show_dev_tools = store.is_dev_mode();
+        let right_dock_tab = match store.right_dock_tab {
+            RightDockTab::ChildConversation if store.selected_child().is_none() => RightDockTab::Files,
+            RightDockTab::DevPanel if !show_dev_tools => RightDockTab::SurfacePicker,
+            tab => tab,
+        };
         let diff_review_expanded = primary_mode == PrimaryMode::Workspace
             && right_dock_open
             && right_dock_tab == RightDockTab::Diff
@@ -243,10 +258,6 @@ impl Render for DesktopShell {
             && !store.approvals_drawer_open
             && store.blackboard_expanded;
         let dock_review_expanded = diff_review_expanded || blackboard_expanded;
-        let blackboard_unread = store.blackboard_ui.unread_mutations;
-        let show_dev_tools = store.dev_mock_mode
-            || store.config.show_developer_tools
-            || right_dock_tab == RightDockTab::DevPanel;
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
         let is_empty_thread = store.active_timeline().is_empty();
@@ -281,7 +292,6 @@ impl Render for DesktopShell {
                 show_dev_tools,
                 diff_review_expanded,
                 blackboard_expanded,
-                blackboard_unread,
                 locale,
             },
             &palette,
@@ -453,6 +463,17 @@ impl Render for DesktopShell {
                 .overflow_hidden()
                 .child(workspace_center)
                 .into_any_element(),
+            PrimaryMode::Schedules => crate::ui::schedules_page::render_schedules_page(
+                &self.app_state,
+                &self.schedule_title_input,
+                &self.schedule_trigger_input,
+                &self.schedule_prompt_input,
+                &self.schedule_max_runs_input,
+                &palette,
+                window.viewport_size().width,
+                cx,
+            )
+            .into_any_element(),
             PrimaryMode::Resources => render_resources_view(
                 &self.app_state,
                 WorkspaceViewInputs {
@@ -598,6 +619,8 @@ impl Render for DesktopShell {
         let dbg_tl_click = self.timeline_scroll.clone();
 
         let workspace_row = h_flex()
+            .id("shell-content")
+            .test_support()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -666,8 +689,7 @@ impl Render for DesktopShell {
                         .child(render_chat_header(&self.app_state, &palette, window, cx)),
                 )
             })
-            .child(workspace_row)
-            .child(render_status_bar(&self.app_state, &palette, window, cx));
+            .child(workspace_row);
         self.with_overlays(
             root_shell,
             overlays,

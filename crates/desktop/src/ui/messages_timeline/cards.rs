@@ -739,10 +739,7 @@ pub(super) fn render_context_compaction_card(
     h_flex()
         .id(ElementId::Name(format!("compaction-card-{id}").into()))
         .w_full()
-        .rounded_xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
+        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
         .overflow_hidden()
         .child(div().w(px(3.0)).flex_shrink_0().bg(palette.accent))
         .child(

@@ -133,7 +133,7 @@ fn local_desktop_receives_scenario_blackboard_and_high_risk_approval(cx: &mut Te
         assert_eq!(approvals[0].2, ApprovalTier::HighRisk);
         approvals[0].1.clone()
     });
-    ui.assert_visible(cx, "sb-session-scenario");
+    ui.assert_visible(cx, "hdr-session-scenario");
     ui.click(cx, format!("drw-h-deny-{first_id}"));
     assert!(ui.wait_until(cx, Duration::from_secs(15), |store| {
         store

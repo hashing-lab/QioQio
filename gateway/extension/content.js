@@ -1228,37 +1228,68 @@
 
     const style = document.createElement("style");
     style.textContent = `
+      /* BEGIN QIOQIO SHARED TOKENS */
       :host {
-        --bg: #fdfbf7;
-        --sunken: #efe8df;
-        --hover: rgba(62,45,37,0.06);
-        --fg: #2e221d;
-        --fg2: #6b574c;
-        --line: rgba(120,90,78,0.2);
-        --line-strong: rgba(120,90,78,0.38);
-        --primary: #3e2d25;
-        --primary-fg: #fffcf8;
-        --warn: #b4690e;
-        --ok: #1f7a4c;
-        --err: #b8382c;
-        --shadow: 0 12px 32px rgba(0,0,0,0.18);
+        color-scheme: light dark;
+        --qio-canvas: #FAF7F2;
+        --qio-surface: #FFFCF8;
+        --qio-raised: #FFFFFF;
+        --qio-sunken: #EAE5DD;
+        --qio-hover: #EAE5DD;
+        --qio-selection: #E3EDF5;
+        --qio-text: #22252C;
+        --qio-secondary: #545B65;
+        --qio-muted: #636A73;
+        --qio-line: #DCD3C9;
+        --qio-focus: #326DA0;
+        --qio-accent: #326DA0;
+        --qio-on-accent: #FFFFFF;
+        --qio-success: #26734F;
+        --qio-warning: #8B5B12;
+        --qio-warning-soft: #8B5B121A;
+        --qio-danger: #B33E45;
+        --qio-danger-soft: #B33E451A;
       }
       @media (prefers-color-scheme: dark) {
         :host {
-          --bg: #212023;
-          --sunken: #2a282c;
-          --hover: rgba(255,255,255,0.08);
-          --fg: #f3f1ee;
-          --fg2: #b8b1a9;
-          --line: rgba(255,255,255,0.14);
-          --line-strong: rgba(255,255,255,0.28);
-          --primary: #e7ddd3;
-          --primary-fg: #1d1815;
-          --warn: #e5a94c;
-          --ok: #58c98a;
-          --err: #ee7468;
-          --shadow: 0 12px 32px rgba(0,0,0,0.36);
+          --qio-canvas: #15181D;
+          --qio-surface: #20242B;
+          --qio-raised: #292E36;
+          --qio-sunken: #252A31;
+          --qio-hover: #252A31;
+          --qio-selection: #263748;
+          --qio-text: #F3ECE3;
+          --qio-secondary: #B7BAC1;
+          --qio-muted: #9499A4;
+          --qio-line: #3D424B;
+          --qio-focus: #78B4E5;
+          --qio-accent: #78B4E5;
+          --qio-on-accent: #141A20;
+          --qio-success: #77C7A0;
+          --qio-warning: #E6BA6D;
+          --qio-warning-soft: #E6BA6D22;
+          --qio-danger: #F08B91;
+          --qio-danger-soft: #F08B9122;
         }
+      }
+      /* END QIOQIO SHARED TOKENS */
+      :host {
+        --bg: var(--qio-surface);
+        --sunken: var(--qio-sunken);
+        --hover: var(--qio-hover);
+        --fg: var(--qio-text);
+        --fg2: var(--qio-secondary);
+        --line: var(--qio-line);
+        --line-strong: var(--qio-muted);
+        --primary: var(--qio-accent);
+        --primary-fg: var(--qio-on-accent);
+        --warn: var(--qio-warning);
+        --ok: var(--qio-success);
+        --err: var(--qio-danger);
+        --shadow: 0 12px 32px rgba(0,0,0,0.18);
+      }
+      @media (prefers-color-scheme: dark) {
+        :host { --shadow: 0 12px 32px rgba(0,0,0,0.36); }
       }
       @keyframes qioPopIn {
         from { opacity: 0; transform: translateY(6px) scale(0.98); }

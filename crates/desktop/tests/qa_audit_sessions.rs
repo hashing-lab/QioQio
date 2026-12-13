@@ -291,7 +291,7 @@ fn qa_sessions_long_and_emoji_titles_no_panic(cx: &mut gpui_kit::TestAppContext)
     for (idx, id) in ids.iter().enumerate() {
         ui.store_update(cx, |s| s.select_thread(id));
         ui.render(cx);
-        ui.assert_visible(cx, "global-status-bar");
+        ui.assert_visible(cx, "shell-content");
         assert!(
             ui.exists(cx, card("recent", id)),
             "extreme title #{idx} must keep its row registered"
@@ -370,7 +370,7 @@ fn qa_sessions_100_threads_scroll_and_select(cx: &mut gpui_kit::TestAppContext) 
     ui.store_update(cx, |s| s.select_thread(&last));
     ui.render(cx);
     ui.render(cx);
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
 
     // The sidebar list is a plain (non-virtualized) overflow container: scrolling is optional,
     // but exercise it through the visible group header anchor.

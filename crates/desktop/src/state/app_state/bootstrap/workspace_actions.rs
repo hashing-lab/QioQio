@@ -372,6 +372,10 @@ impl DesktopStore {
 
     /// Loads a bounded UTF-8 preview for `rel_path` inside the active workspace (for File Tree drawer).
     pub fn open_file_tree_preview(&mut self, rel_path: &str) {
+        self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::File(rel_path.to_owned()));
+    }
+
+    pub(crate) fn load_file_tree_preview(&mut self, rel_path: &str) {
         self.file_tree_preview_path = Some(rel_path.to_owned());
         if rel_path.contains("..") || std::path::Path::new(rel_path).is_absolute() {
             self.file_tree_preview_content =

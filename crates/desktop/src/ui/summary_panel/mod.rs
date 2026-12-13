@@ -232,11 +232,11 @@ pub fn build_summary_context_menu(
         )
         .item(
             "sum-menu-manage-schedules",
-            tr(locale, "New / Manage Schedules...", "新建 / 管理定时计划…"),
+            tr(locale, "Manage Schedules...", "管理定时计划…"),
             Some(LucideIcon::CalendarClock),
             move |_, cx| {
                 st_manage.update(cx, |s, cx| {
-                    s.store.open_schedule_modal(None);
+                    s.store.open_schedules_page();
                     s.refresh_schedules_from_daemon(cx);
                     cx.notify();
                 });
@@ -1061,7 +1061,7 @@ fn render_summary_card(
         ));
     }
 
-    let card = style_floating_bubble(
+    let card = crate::ui::controls::style_floating_panel(
         v_flex()
             .id("thread-summary-card")
             .w(px(SUMMARY_CARD_WIDTH_PX))
@@ -1069,7 +1069,6 @@ fn render_summary_card(
             .overflow_hidden(),
         palette,
     )
-    .rounded(px(14.0))
     // Top Header Row matching Codex's clean muted title + fold + `...`
     .child(
         h_flex()

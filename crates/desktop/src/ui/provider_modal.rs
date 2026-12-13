@@ -2,14 +2,13 @@ use std::collections::HashSet;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::ToastLevel;
@@ -372,7 +371,7 @@ pub fn render_provider_modal(
             .id("add-prov-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000072))
+            .bg(palette.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -390,11 +389,7 @@ pub fn render_provider_modal(
                     .id("add-prov-panel")
                     .w(px(560.0))
                     .max_h(px(680.0))
-                    .rounded_2xl()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_lg()
+                    .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Modal Header
@@ -502,11 +497,10 @@ pub fn render_provider_modal(
                                                         ),
                                                     );
                                                     if tpl_item.abuse_blocked {
-                                                        return Button::new(ElementId::Name(
+                                                        return crate::ui::controls::control_button(ElementId::Name(
                                                             format!("add-prov-tpl-{}", tpl_item.id)
                                                                 .into(),
-                                                        ))
-                                                        .ghost()
+                                                        ), crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Compact, palette)
                                                         .with_size(gpui_kit::component::Size::Small)
                                                         .disabled(true)
                                                         .cursor_not_allowed()
@@ -1465,7 +1459,7 @@ pub fn render_credential_scan_modal(
             .id("cred-scan-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000072))
+            .bg(palette.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -1480,11 +1474,7 @@ pub fn render_credential_scan_modal(
                     .id("cred-scan-modal")
                     .w(px(620.0))
                     .max_h(px(680.0))
-                    .rounded_2xl()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_lg()
+                    .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
@@ -1884,7 +1874,7 @@ pub fn render_delete_confirm_modal(
             .id("delete-confirm-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000072))
+            .bg(palette.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -1898,11 +1888,7 @@ pub fn render_delete_confirm_modal(
                 v_flex()
                     .id("delete-confirm-modal")
                     .w(px(420.0))
-                    .rounded_2xl()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_lg()
+                    .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(

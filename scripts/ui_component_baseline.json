@@ -1,0 +1,48 @@
+{
+  "attachment_preview.rs": {
+    "literal-color": 4
+  },
+  "call_trace_view/dialogue_blocks.rs": {
+    "literal-color": 5
+  },
+  "chat_header.rs": {
+    "literal-radius": 1
+  },
+  "composer/attachments.rs": {
+    "literal-color": 3
+  },
+  "composer/pickers.rs": {
+    "literal-color": 4
+  },
+  "composer/popups.rs": {
+    "literal-radius": 4
+  },
+  "composer/workspace_shelf.rs": {
+    "literal-radius": 1
+  },
+  "messages_timeline/code_block.rs": {
+    "literal-radius": 1
+  },
+  "new_project_modal.rs": {
+    "literal-radius": 1
+  },
+  "remote_ssh_modal.rs": {
+    "literal-color": 1,
+    "literal-radius": 1
+  },
+  "shell/session_tree.rs": {
+    "literal-color": 1
+  },
+  "sidebar/project_groups.rs": {
+    "literal-radius": 1
+  },
+  "terminal_drawer.rs": {
+    "literal-radius": 2
+  },
+  "workspace_views/settings/appearance.rs": {
+    "literal-color": 12
+  },
+  "workspace_views/settings/environment_and_models.rs": {
+    "literal-radius": 1
+  }
+}

@@ -5,9 +5,10 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -240,13 +241,12 @@ pub(super) fn render_todos_section(
                     .rounded_md()
                     .hover(|s| s.bg(palette.bg_row_hover))
                     .child(
-                        h_flex()
-                            .id(ElementId::Name(format!("sum-next-toggle-{}", step.id).into()))
+                        Checkbox::new(ElementId::Name(format!("sum-next-toggle-{}", step.id).into()))
+                            .small()
                             .flex_1()
                             .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .when(editable_id.is_some(), gpui_kit::Styled::cursor_pointer)
+                            .accessibility_label(step.title.clone())
+                            .disabled(editable_id.is_none())
                             .on_click(move |_, _, cx| {
                                 if let Some(ref tid) = editable_id {
                                     st_toggle.update(cx, |s, cx| {
@@ -257,26 +257,13 @@ pub(super) fn render_todos_section(
                             })
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .size(px(12.0))
-                                    .rounded(px(3.5))
-                                    .border_1()
-                                    .border_color(if step.is_queued_message {
-                                        palette.accent
-                                    } else {
-                                        palette.border
-                                    }),
-                            )
-                            .child(
-                                div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_primary)
                                     .child(step.title.clone()),
-                            )
-                            .test_support(),
+                            ),
                     )
                     .when_some(editable_promote, |row, tid| {
                         row.child(
@@ -625,16 +612,14 @@ fn render_completed_todo_row(
         .rounded_md()
         .hover(|s| s.bg(palette.bg_row_hover))
         .child(
-            h_flex()
-                .id(ElementId::Name(format!("sum-done-toggle-{}", item.id).into()))
+            Checkbox::new(ElementId::Name(format!("sum-done-toggle-{}", item.id).into()))
+                .small()
                 .flex_1()
                 .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .when(editable_toggle.is_some(), |r| {
-                    r.cursor_pointer()
-                        .tooltip(move |window, cx| Tooltip::new(uncheck_tip).build(window, cx))
-                })
+                .checked(true)
+                .disabled(editable_toggle.is_none())
+                .accessibility_label(item.title.clone())
+                .tooltip(uncheck_tip)
                 .on_click(move |_, _, cx| {
                     if let Some(ref tid) = editable_toggle {
                         st_toggle.update(cx, |s, cx| {
@@ -644,20 +629,6 @@ fn render_completed_todo_row(
                     }
                 })
                 .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .size(px(12.0))
-                        .rounded(px(3.5))
-                        .bg(palette.success)
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(LucideIcon::Check)
-                                .size(palette.icon(9.0))
-                                .text_color(palette.on_accent),
-                        ),
-                )
-                .child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -666,8 +637,7 @@ fn render_completed_todo_row(
                         .text_size(palette.fonts.xs)
                         .text_color(palette.text_muted)
                         .child(item.title.clone()),
-                )
-                .test_support(),
+                ),
         )
         .when_some(editable_delete, |row, tid| {
             row.child(

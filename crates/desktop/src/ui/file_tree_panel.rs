@@ -516,8 +516,7 @@ pub fn render_file_tree_panel(
             let preview_snippet: String = code_str.lines().take(200).collect::<Vec<_>>().join("\n");
             let copy_file_code = code_str;
             let st_copy_file = app_state.clone();
-            let st_close = app_state.clone();
-            let st_mention = app_state.clone();
+                let st_mention = app_state.clone();
             let cmp_mention = composer_input.clone();
             let mention_path = path.clone();
 
@@ -619,21 +618,7 @@ pub fn render_file_tree_panel(
                                             });
                                         }),
                                     )
-                                    .child(
-                                        icon_button(
-                                            "ft-preview-close",
-                                            LucideIcon::X,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            st_close.update(cx, |s, cx| {
-                                                s.store.file_tree_preview_path = None;
-                                                s.store.file_tree_preview_content = None;
-                                                cx.notify();
-                                            });
-                                        }),
-                                    ),
+
                             ),
                     )
                     .child(

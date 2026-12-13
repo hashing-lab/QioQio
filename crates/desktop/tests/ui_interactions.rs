@@ -470,11 +470,7 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "res-prov-start-daemon");
 }
 
-/// Verifies Orca/Visual-Reference layout, bottom status bar alignment, theme menu, silent EN/ZH toggle & typography invariants:
-/// 1. 29px StatusBar controls (`sb-status-gw`, `sb-status-theme`, `sb-status-lang`, `sb-status-dev`) align horizontally
-///    and `rail-mode-Settings` lives in the persistent Sidebar footer
-/// 2. Bottom bar quick toggles switch locale & 4 palettes silently (without spamming toasts) and unlock Dev Drawer
-/// 3. Sidebar search toggle reveals search input and unified font size presets (`14 / 16 / 18 / 20`) apply cleanly
+/// Verifies the footer-free shell, Settings theme/language, and existing developer access.
 #[gpui_kit::test]
 fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
     use qioqio_desktop::domain::ThemePreference;
@@ -483,77 +479,45 @@ fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_with_preset(cx, PresetId::MultiFileDiffAndCheckpoints);
     ui.store_update(cx, qioqio_desktop::state::DesktopStore::clear_toasts);
 
-    // 1. 29px Global Bottom Status Bar + Sidebar footer Settings (Dev control hidden by default)
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_absent(cx, "global-status-bar");
     ui.assert_visible(cx, "rail-mode-Settings");
-    ui.assert_visible(cx, "sb-status-gw");
-    ui.assert_visible(cx, "sb-status-theme");
-    ui.assert_visible(cx, "sb-status-lang");
-    ui.assert_absent(cx, "sb-status-dev");
-    ui.assert_horizontally_aligned(cx, "sb-status-gw", "sb-status-theme", 3.0);
-    ui.assert_horizontally_aligned(cx, "sb-status-gw", "sb-status-lang", 3.0);
-
-    // 2. Quick Language & 4-Palette Theme Popover toggles stay silent (zero repetitive toasts)
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    for id in ["set-theme-light", "set-theme-night", "set-theme-qioqio", "set-theme-variant-system"] {
+        ui.assert_visible(cx, id);
+    }
     let before_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
-    ui.click(cx, "sb-status-lang");
-    let after_loc = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
-    assert_ne!(before_loc, after_loc, "sb-status-lang must toggle EN <-> ZH live");
-    assert!(
-        ui.store_read(cx, |s| s.toasts.is_empty()),
-        "toggling language must not emit repetitive desktop.toml toasts"
-    );
-    ui.click(cx, "sb-status-lang");
-    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale), before_loc);
+    let (other, original) = match before_loc {
+        Locale::EnUs => ("set-lang-zh", "set-lang-en"),
+        Locale::ZhCn => ("set-lang-en", "set-lang-zh"),
+    };
+    ui.click(cx, "set-lang-btn");
+    ui.click(cx, other);
+    assert_ne!(ui.store_read(cx, |s| s.active_locale()), before_loc);
+    ui.click(cx, "set-lang-btn");
+    ui.click(cx, original);
+    assert_eq!(ui.store_read(cx, |s| s.active_locale()), before_loc);
 
-    assert_eq!(
-        ui.store_read(cx, |s| s.config.theme_mode),
-        ThemePreference::QioQioCream
-    );
-    ui.click(cx, "sb-status-theme");
-    ui.assert_visible(cx, "theme-menu-light");
-    ui.assert_visible(cx, "theme-menu-night");
-    ui.assert_visible(cx, "theme-menu-cream");
-    ui.assert_visible(cx, "theme-menu-midnight");
-    ui.assert_visible(cx, "theme-menu-system");
-    let bar_top = ui.bounds(cx, "global-status-bar").origin.y;
-    let menu_bottom = ui.bounds(cx, "theme-menu").bottom();
-    assert!(
-        menu_bottom <= bar_top + gpui_kit::px(2.0),
-        "theme menu ({menu_bottom:?}) must open upward above status bar ({bar_top:?})"
-    );
-    ui.click(cx, "theme-menu-midnight");
-    assert_eq!(
-        ui.store_read(cx, |s| s.config.theme_mode),
-        ThemePreference::QioQioMidnight
-    );
-    ui.click(cx, "sb-status-theme");
-    ui.click(cx, "theme-menu-light");
-    assert_eq!(
-        ui.store_read(cx, |s| s.config.theme_mode),
-        ThemePreference::Light
-    );
-    ui.click(cx, "sb-status-theme");
-    ui.click(cx, "theme-menu-cream");
-    assert_eq!(
-        ui.store_read(cx, |s| s.config.theme_mode),
-        ThemePreference::QioQioCream
-    );
-    assert!(
-        ui.store_read(cx, |s| s.toasts.is_empty()),
-        "switching themes must not emit repetitive toasts"
-    );
-    let _ = Locale::EnUs;
+    for (control, theme) in [
+        ("set-theme-variant-midnight", ThemePreference::QioQioMidnight),
+        ("set-theme-light", ThemePreference::Light),
+        ("set-theme-night", ThemePreference::Dark),
+    ] {
+        ui.click(cx, control);
+        assert_eq!(ui.store_read(cx, |s| s.config.theme_mode), theme);
+    }
+    ui.click(cx, "set-theme-qioqio");
+    ui.click(cx, "set-theme-variant-cream");
+    assert_eq!(ui.store_read(cx, |s| s.config.theme_mode), ThemePreference::QioQioCream);
+    assert!(ui.store_read(cx, |s| s.toasts.is_empty()));
 
-    // 3. Production hides Dev control until developer tools/shortcut is enabled; once enabled it opens DevPanel
+    ui.navigate_rail(cx, PrimaryMode::Workspace);
     ui.store_update(cx, |s| s.set_show_developer_tools(true));
-    ui.assert_visible(cx, "sb-status-dev");
-    ui.assert_horizontally_aligned(cx, "sb-status-gw", "sb-status-dev", 3.0);
-    ui.click(cx, "sb-status-dev");
+    ui.press(cx, if cfg!(target_os = "macos") { "cmd-shift-d" } else { "ctrl-shift-d" });
     assert_eq!(
         ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab, s.dev_mock_mode)),
         (true, RightDockTab::DevPanel, true)
     );
-    ui.assert_visible(cx, "dock-tab-files");
+    ui.assert_visible(cx, "dock-tab-dev");
 
     // 4. Sidebar search button opens the centered ChatGPT/Codex-style Quick Search modal
     ui.assert_visible(cx, "sb-search-toggle");
@@ -1514,21 +1478,21 @@ fn ui_checkpoint_diff_does_not_show_unrelated_files(cx: &mut TestAppContext) {
 
 /// Verifies Phase 4 Codex-style Diff empty state & unlocked Dev Panel:
 /// - Clean empty diffs display `diff-empty-state` centered card
-/// - Opening Dev drawer via `sb-status-dev` exposes all 10 presets immediately without QIOQIO_DEV_MOCK
+/// - Opening the Dev drawer with the developer shortcut exposes all 10 presets immediately without QIOQIO_DEV_MOCK
 /// - Toggling `dev-mock-chips-toggle` toggles `store.dev_mock_mode`
 #[gpui_kit::test]
 fn ui_diff_panel_empty_state_and_dev_mock_toggle(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_empty_thread(cx);
 
     ui.click(cx, "hdr-toggle-right-dock");
-    ui.click(cx, "dock-tab-diff");
+    ui.open_dock_tab(cx, "diff");
     ui.assert_visible(cx, "diff-branch-btn");
     ui.assert_visible(cx, "diff-filter-row");
     ui.assert_visible(cx, "diff-empty-state");
 
     ui.assert_absent(cx, "sb-status-dev");
     ui.store_update(cx, |s| s.set_show_developer_tools(true));
-    ui.click(cx, "sb-status-dev");
+    ui.press(cx, if cfg!(target_os = "macos") { "cmd-shift-d" } else { "ctrl-shift-d" });
     ui.assert_visible(cx, "dev-load-mock-showcase");
     ui.assert_visible(cx, "dev-reset-clean");
     ui.assert_visible(cx, "dev-preset-IdleWorkspace");
@@ -1603,10 +1567,11 @@ fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut 
     ui.assert_absent(cx, "int-acp-detail-body-AcpPi");
 
 
-    // Toggle locale via global bottom status bar & inspect Settings 3-family Theme grid + QioQio variants
-    ui.click(cx, "sb-status-lang");
-    let loc1 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
+    // The Settings language selector and three theme families work without a global footer.
     ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.click(cx, "set-lang-btn");
+    ui.click(cx, "set-lang-zh");
+    let loc1 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
     ui.assert_visible(cx, "set-theme-light");
     ui.assert_visible(cx, "set-theme-night");
     ui.assert_visible(cx, "set-theme-qioqio");
@@ -1640,9 +1605,10 @@ fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut 
         ui.store_read(cx, |s| s.config.theme_mode),
         ThemePreference::QioQioCream
     );
-    ui.click(cx, "sb-status-lang");
+    ui.click(cx, "set-lang-btn");
+    ui.click(cx, "set-lang-en");
     let loc2 = ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale);
-    assert_ne!(loc1, loc2, "sb-status-lang must toggle EN<->ZH cleanly");
+    assert_ne!(loc1, loc2, "Settings must switch from Chinese to English");
     assert!(matches!(loc2, Locale::EnUs | Locale::ZhCn));
 }
 
@@ -2155,7 +2121,7 @@ fn ui_control_system_sizing_stepper_context_popover_and_segmented(cx: &mut TestA
         FileTreeSearchMode::Name
     );
 
-    ui.click(cx, "dock-tab-diff");
+    ui.open_dock_tab(cx, "diff");
     ui.assert_visible(cx, "diff-mode-seg");
     ui.click(cx, "diff-mode-split");
     assert_eq!(
@@ -2671,14 +2637,14 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
 
             for pass in ["frame1", "settled"] {
                 ui.render(cx);
-                let status_bar = ui.bounds(cx, "global-status-bar");
+                let workspace = ui.bounds(cx, "shell-content");
                 let bar = ui.bounds(cx, "title-bar");
                 let min_btn = ui.bounds(cx, "minimize");
                 let max_btn = ui.bounds(cx, "maximize");
                 let close_btn = ui.bounds(cx, "close");
 
-                let sb_left = f32::from(status_bar.origin.x);
-                let sb_right = sb_left + f32::from(status_bar.size.width);
+                let sb_left = f32::from(workspace.origin.x);
+                let sb_right = sb_left + f32::from(workspace.size.width);
                 let bar_left = f32::from(bar.origin.x);
                 let bar_w = f32::from(bar.size.width);
                 let bar_right = bar_left + bar_w;
@@ -2694,7 +2660,7 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
                 let expected_edge = if tiled { vw } else { vw - 21.0 };
                 assert!(
                     (sb_right - expected_edge).abs() <= 1.5,
-                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: status_bar right ({sb_right}) != expected ({expected_edge})"
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: workspace right ({sb_right}) != expected ({expected_edge})"
                 );
                 assert!(
                     (sidebar_w - 264.0).abs() <= 2.0,
@@ -4468,7 +4434,7 @@ fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
 
     let ui = UiDriver::launch_empty_thread(cx);
     ui.assert_absent(cx, "runtime-consistency-modal");
-    ui.assert_absent(cx, "sb-status-syncing");
+    ui.assert_absent(cx, "hdr-runtime-updating");
 
     let sample_report = RuntimeConsistencyReport {
         checked_at: "21:15:00".to_owned(),
@@ -4512,7 +4478,7 @@ fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
     };
     let sig = sample_report.mismatch_signature();
 
-    // 1. While silent auto-upgrade is running, NO modal interrupts the user; only subtle status bar text appears.
+    // 1. While silent auto-upgrade is running, NO modal interrupts the user; only a temporary header indicator appears.
     ui.store_update(cx, |s| {
         s.set_language(LanguagePreference::ZhCn);
         s.runtime_consistency = Some(sample_report.clone());
@@ -4521,7 +4487,7 @@ fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
     });
     ui.render(cx);
     ui.assert_absent(cx, "runtime-consistency-modal");
-    ui.assert_visible(cx, "sb-status-syncing");
+    ui.assert_visible(cx, "hdr-runtime-updating");
 
     // 2. When silent auto-upgrade fails, the simplified fallback modal opens with ONLY mismatched components.
     ui.store_update(cx, |s| {
@@ -4530,7 +4496,7 @@ fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
     });
     ui.render(cx);
 
-    ui.assert_absent(cx, "sb-status-syncing");
+    ui.assert_absent(cx, "hdr-runtime-updating");
     ui.assert_visible(cx, "runtime-consistency-modal");
     ui.assert_visible(cx, "consistency-detail-rows");
     ui.assert_visible(cx, "consistency-row-qioqio-harness");
@@ -4559,6 +4525,7 @@ fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
         s.settings_tab = SettingsTab::Environment;
     });
     ui.render(cx);
+    ui.click(cx, "set-env-build-details");
     ui.assert_visible(cx, "env-consistency-card");
     ui.assert_visible(cx, "consistency-badge-qioqiod");
     ui.assert_visible(cx, "consistency-fp-qioqiod");
@@ -4753,7 +4720,7 @@ fn ui_unified_context_menu_actions_and_esc(cx: &mut gpui_kit::TestAppContext) {
 /// - Top thread row `···` menu MUST open BELOW its trigger (right-aligned).
 /// - Settings dropdowns (`set-lang-btn`, `set-ui-cjk-font-btn`, `set-code-theme-btn`) MUST prefer
 ///   opening BELOW when there is room and AUTO-FLIP ABOVE when near the bottom viewport edge.
-/// - Bottom Status Bar (`sb-status-theme`) and Composer (`cmp-backend-btn`, `cmp-model-btn`)
+/// - Composer (`cmp-backend-btn`, `cmp-model-btn`)
 ///   triggers MUST open cleanly ABOVE their triggers without overlapping them.
 #[gpui_kit::test]
 fn ui_floating_popover_placement_and_auto_flip(cx: &mut TestAppContext) {
@@ -4800,21 +4767,7 @@ fn ui_floating_popover_placement_and_auto_flip(cx: &mut TestAppContext) {
     ui.click(cx, "sb-new-thread");
     ui.assert_absent(cx, pin_item_id);
 
-    // 3. Status Bar Theme picker (`sb-status-theme`) MUST open ABOVE and left-aligned
-    let theme_trigger = ui.bounds(cx, "sb-status-theme");
-    ui.click(cx, "sb-status-theme");
-    ui.assert_visible(cx, "theme-menu");
-    let theme_menu = ui.bounds(cx, "theme-menu");
-    assert!(
-        f32::from(theme_menu.bottom()) <= f32::from(theme_trigger.top()) + 1.0,
-        "theme-menu must open ABOVE sb-status-theme: trigger={theme_trigger:?}, menu={theme_menu:?}"
-    );
-    assert!(
-        (f32::from(theme_menu.left()) - f32::from(theme_trigger.left())).abs() <= 2.5,
-        "theme-menu must left-align with sb-status-theme: trigger={theme_trigger:?}, menu={theme_menu:?}"
-    );
-    ui.click(cx, "theme-menu-cream");
-    ui.assert_absent(cx, "theme-menu");
+    ui.assert_absent(cx, "global-status-bar");
 
     // 4. Composer Agent switcher (`cmp-backend-btn`) MUST open ABOVE composer trigger
     let agent_trigger = ui.bounds(cx, "cmp-backend-btn");
@@ -5886,7 +5839,9 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
         ui.store_read(cx, |s| s.trace_inspector.as_ref().map(|t| t.filter)),
         Some(CallTraceFilter::ToolsOnly)
     );
-    ui.click(cx, "trace-view-back");
+    ui.assert_absent(cx, "trace-view-back");
+    ui.assert_visible(cx, "hdr-page-back");
+    ui.click(cx, "hdr-page-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
 
     let _ = std::fs::remove_dir_all(&targets.session_path);
@@ -6025,75 +5980,20 @@ fn ui_composer_autocomplete_popups_height_cap_fuzzy_and_keyboard_navigation(
 }
 
 #[gpui_kit::test]
-fn ui_composer_slash_spawn_popup_completion_and_guards(cx: &mut gpui_kit::TestAppContext) {
-    use qioqio_desktop::domain::ModuleScope;
-
-    let ui = UiDriver::launch(cx);
-    ui.store_update(cx, |s| {
-        let tid = s.create_thread(None, Some("Spawn UI".into()));
-        s.select_thread(&tid);
-    });
-
-    // 1. Typing `/sp` opens slash popup with `sc-/spawn`; Enter inserts `"/spawn "` without premature submit
+fn ui_delegations_are_not_created_from_the_composer(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
     ui.focus_composer(cx);
     ui.input(cx, "/sp");
-    assert_eq!(
-        ui.store_read(cx, |s| s.composer_popup),
-        Some(qioqio_desktop::state::ComposerPopupKind::SlashCommand)
-    );
-    ui.assert_visible(cx, "sc-/spawn");
-    let before = ui.store_read(cx, |s| s.active_timeline().len());
-    ui.press(cx, "enter");
-    assert_eq!(ui.store_read(cx, |s| s.composer_popup), None);
-    assert_eq!(ui.composer_text(cx), "/spawn ");
-    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), before);
-
-    // 2. Typing `/subagent` also fuzzy-matches `sc-/spawn`
-    ui.set_composer_text(cx, "");
-    ui.focus_composer(cx);
-    ui.input(cx, "/subagent");
-    ui.assert_visible(cx, "sc-/spawn");
+    ui.assert_absent(cx, "sc-/spawn");
     ui.press(cx, "escape");
-
-    // 3. Submitting `/spawn` with M11 disabled in Session warns cleanly without dispatching a turn
-    ui.store_update(cx, |s| {
-        let tid = s.active_thread_id.clone();
-        s.set_module_override_value(
-            ModuleScope::Session,
-            None,
-            tid.as_deref(),
-            "m11_multi_agent_orchestrator",
-            Some(false),
-        );
-        s.clear_toasts();
-    });
-    ui.set_composer_text(cx, "/spawn inspect auth.rs");
+    ui.set_composer_text(cx, "/spawn review the index");
     ui.press(cx, "enter");
-    assert_eq!(
-        ui.store_read(cx, |s| s.active_timeline().len()),
-        before,
-        "/spawn must not start a turn when M11 is disabled"
-    );
-    assert!(
-        ui.store_read(cx, |s| !s.toasts.is_empty()),
-        "/spawn must surface a warning toast when M11 is disabled"
-    );
-
-    // 4. Re-enabling M11 allows `/spawn` to submit cleanly with user text preserved
-    ui.store_update(cx, |s| {
-        let tid = s.active_thread_id.clone();
-        s.clear_module_override(
-            ModuleScope::Session,
-            None,
-            tid.as_deref(),
-            "m11_multi_agent_orchestrator",
-        );
-        s.clear_toasts();
-    });
-    ui.set_composer_text(cx, "/spawn --role explorer inspect auth.rs");
-    ui.press(cx, "enter");
-    assert!(
-        ui.store_read(cx, |s| s.active_timeline().len() >= before + 2),
-        "/spawn with M11 enabled must push UserMessage + AssistantTurn"
-    );
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
 }
+
+#[cfg(unix)]
+#[path = "ui_harness/delegations.rs"]
+mod delegations;
+#[cfg(unix)]
+#[path = "ui_harness/child_interactions.rs"]
+mod child_interactions;

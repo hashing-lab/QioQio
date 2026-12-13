@@ -265,7 +265,7 @@ fn qa_nav_rapid_mode_switching_stability(cx: &mut gpui_kit::TestAppContext) {
         }
     }
     ui.render(cx);
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     ui.assert_visible(cx, "cmp-card");
     assert_eq!(
         ui.store_read(cx, |s| s.primary_mode),
@@ -329,16 +329,21 @@ fn qa_nav_right_dock_tabs_cycle_and_close(cx: &mut gpui_kit::TestAppContext) {
         s.toggle_right_dock(RightDockTab::Files);
     });
 
-    for (tab_id, tab) in [
-        ("dock-tab-files", RightDockTab::Files),
-        ("dock-tab-diff", RightDockTab::Diff),
-        ("dock-tab-tree", RightDockTab::SessionTree),
-        ("dock-tab-dev", RightDockTab::DevPanel),
+    for (item, tab) in [
+        ("files", RightDockTab::Files),
+        ("diff", RightDockTab::Diff),
+        ("tree", RightDockTab::SessionTree),
+        ("dev", RightDockTab::DevPanel),
     ] {
-        ui.click(cx, tab_id);
+        ui.open_dock_tab(cx, item);
         assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), tab);
-        ui.assert_visible(cx, tab_id);
+        let title = ui.bounds(cx, gpui_kit::ElementId::Name(format!("dock-tab-{item}").into()));
+        let close = ui.bounds(cx, gpui_kit::ElementId::Name(format!("dock-tab-close-{item}").into()));
+        let gap = f32::from(close.origin.x - title.origin.x - title.size.width);
+        assert!((0.0..=4.0).contains(&gap), "{item} title/close gap: {gap}px");
     }
+    ui.click(cx, "dock-tab-close-dev");
+    assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::SessionTree);
 
     ui.click(cx, "dock-close");
     assert!(!ui.store_read(cx, |s| s.right_dock_open));
@@ -438,10 +443,10 @@ fn qa_nav_status_bar_visible_all_modes(cx: &mut gpui_kit::TestAppContext) {
         PrimaryMode::Settings,
     ] {
         ui.navigate_rail(cx, mode);
-        assert_in_viewport(&ui, cx, "global-status-bar", VP, "status bar");
-        ui.assert_visible(cx, "sb-status-gw");
-        ui.assert_visible(cx, "sb-status-theme");
-        ui.assert_visible(cx, "sb-status-lang");
+        assert_in_viewport(&ui, cx, "shell-content", VP, "shell content");
+        ui.assert_absent(cx, "global-status-bar");
+        ui.assert_absent(cx, "sb-status-theme");
+        ui.assert_absent(cx, "sb-status-lang");
     }
     qa.pass();
 }
@@ -462,7 +467,7 @@ fn qa_nav_dev_presets_via_store_do_not_break_shell(cx: &mut gpui_kit::TestAppCon
     for preset in PresetId::ALL {
         let ui = UiDriver::launch_with_preset(cx, preset);
         ui.render(cx);
-        ui.assert_visible(cx, "global-status-bar");
+        ui.assert_visible(cx, "shell-content");
         let has_timeline = ui.store_read(cx, |s| !s.timelines.is_empty());
         eprintln!("QA-MATRIX preset={preset:?} timelines_populated={has_timeline}");
     }
@@ -492,4 +497,53 @@ pub(crate) fn seed_provider(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext) {
             auth_type: Some("api_key".to_owned()),
         });
     });
+}
+
+#[gpui_kit::test]
+fn qa_nav_component_preview_dev_only_and_interactive(cx: &mut gpui_kit::TestAppContext) {
+    use qioqio_desktop::domain::DevPanelTab;
+
+    let ui = launch_en(cx);
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = false;
+        s.config.show_developer_tools = false;
+        s.toggle_right_dock(RightDockTab::Files);
+    });
+    ui.click(cx, "dock-add-tab");
+    ui.assert_absent(cx, "ctx-item-dock-add-dev");
+    ui.press(cx, "escape");
+
+    ui.store_update(cx, |s| s.config.show_developer_tools = true);
+    ui.open_dock_tab(cx, "dev");
+    for tab in DevPanelTab::ALL {
+        let id = ElementId::Name(format!("dev-tab-{}", tab.label()).into());
+        ui.click(cx, id.clone());
+        assert_eq!(ui.store_read(cx, |s| s.dev_panel_tab), tab);
+        assert_eq!(ui.find(cx, id).checked(), Some(true));
+    }
+    ui.assert_visible(cx, "component-preview");
+    let before = ui.store_read(cx, |s| (s.active_thread_id.clone(), s.config.theme_mode, s.threads.len()));
+    assert_eq!(ui.find(cx, "preview-disabled").disabled(), Some(true));
+    ui.click(cx, "preview-toggle");
+    assert_eq!(ui.find(cx, "preview-toggle").checked(), Some(true));
+    ui.click(cx, "preview-info");
+    ui.assert_visible(cx, "preview-dialog-content");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "preview-dialog-content");
+    ui.click(cx, "preview-check");
+    assert_eq!(ui.find(cx, "preview-check").checked(), Some(false));
+    ui.click(cx, "preview-switch");
+    assert_eq!(ui.find(cx, "preview-switch").checked(), Some(true));
+    ui.click(cx, "preview-segment-b");
+    assert_eq!(ui.find(cx, "preview-segment-b").checked(), Some(true));
+    assert_eq!(ui.store_read(cx, |s| (s.active_thread_id.clone(), s.config.theme_mode, s.threads.len())), before);
+    ui.store_update(cx, |s| s.set_show_developer_tools(false));
+    ui.assert_absent(cx, "component-preview");
+    ui.assert_absent(cx, "dock-tab-dev");
+    ui.assert_visible(cx, "dock-tab-files");
+    ui.click(cx, "dock-add-tab");
+    ui.assert_absent(cx, "ctx-item-dock-add-dev");
+    ui.press(cx, "escape");
+    ui.click(cx, "dock-close");
+    ui.assert_visible(cx, "cmp-card");
 }

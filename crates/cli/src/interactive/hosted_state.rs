@@ -24,6 +24,7 @@ pub(crate) struct HostedSessionOptions {
 /// Written by the current events.jsonl owner. Frontends cannot apply a scenario by changing
 /// a badge or launching a new process with a different startup profile.
 pub(crate) struct HostedSessionState {
+    pub(crate) children: super::hosted_children::ChildSessions,
     path: PathBuf,
     settings: Mutex<SessionSettings>,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -78,6 +79,7 @@ impl HostedSessionState {
         Ok(Self {
             path,
             settings: Mutex::new(settings),
+            children: Default::default(),
             profiles,
             untrusted,
         })

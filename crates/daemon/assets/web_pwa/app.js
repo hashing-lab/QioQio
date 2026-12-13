@@ -35,9 +35,20 @@
       return;
     }
     for (const s of data.sessions) {
-      const el = document.createElement("div");
+      const el = document.createElement("button");
+      el.type = "button";
       el.className = "session-item";
-      el.innerHTML = `<div><strong>${s.session_id}</strong><div class="muted">${s.source} · seq ${s.head_seq} · ${s.status}</div></div><span class="pill">${s.pending_hitl_count > 0 ? `待审批 ${s.pending_hitl_count}` : "进入"}</span>`;
+      const details = document.createElement("span");
+      const title = document.createElement("strong");
+      title.textContent = s.session_id;
+      const meta = document.createElement("span");
+      meta.className = "muted session-meta";
+      meta.textContent = `${s.source} · seq ${s.head_seq} · ${s.status}`;
+      const badge = document.createElement("span");
+      badge.className = "pill";
+      badge.textContent = s.pending_hitl_count > 0 ? `待审批 ${s.pending_hitl_count}` : "进入";
+      details.append(title, meta);
+      el.append(details, badge);
       el.onclick = () => attachSession(s.session_id);
       list.appendChild(el);
     }

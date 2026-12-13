@@ -1,0 +1,220 @@
+//! Right-dock documents scoped to their owning conversation. Open tabs are
+//! session UI state; a child tab is not a runtime capability.
+use super::child_threads::ChildKey;
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DockItem {
+    Tool(RightDockTab),
+    File(String),
+    Child(ChildKey),
+}
+
+impl DockItem {
+    pub(crate) fn id(&self) -> String {
+        match self {
+            Self::File(path) => format!("file-{path}"),
+            Self::Child(key) => format!("child-{}-{}", key.turn, key.call),
+            Self::Tool(tab) => match tab {
+                RightDockTab::Files => "files",
+                RightDockTab::Diff => "diff",
+                RightDockTab::Blackboard => "blackboard",
+                RightDockTab::SessionTree => "tree",
+                RightDockTab::DevPanel => "dev",
+                _ => "picker",
+            }
+            .into(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TabDeck {
+    items: Vec<DockItem>,
+    active: Option<DockItem>,
+}
+
+impl TabDeck {
+    fn select(&mut self, item: DockItem) {
+        if !self.items.contains(&item) {
+            self.items.push(item.clone());
+        }
+        self.active = Some(item);
+    }
+
+    fn close(&mut self, item: &DockItem) -> bool {
+        let Some(index) = self.items.iter().position(|current| current == item) else {
+            return false;
+        };
+        self.items.remove(index);
+        if self.active.as_ref() != Some(item) {
+            return false;
+        }
+        self.active = self.items.get(index).or_else(|| self.items.last()).cloned();
+        true
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RightTabs(HashMap<Option<ThreadId>, TabDeck>);
+
+impl DesktopStore {
+    pub(crate) fn dock_items(&self) -> &[DockItem] {
+        self.right_tabs
+            .0
+            .get(&self.active_thread_id)
+            .map_or(&[], |d| &d.items)
+    }
+
+    pub(crate) fn selected_dock_item(&self) -> Option<&DockItem> {
+        self.right_tabs
+            .0
+            .get(&self.active_thread_id)?
+            .active
+            .as_ref()
+    }
+
+    fn current_dock_item(&self) -> Option<DockItem> {
+        match self.right_dock_tab {
+            RightDockTab::DevPanel if !self.is_dev_mode() => None,
+            RightDockTab::SurfacePicker => None,
+            RightDockTab::ChildConversation => self.selected_child().cloned().map(DockItem::Child),
+            RightDockTab::Files => Some(
+                self.file_tree_preview_path
+                    .clone()
+                    .map_or(DockItem::Tool(RightDockTab::Files), DockItem::File),
+            ),
+            tab => Some(DockItem::Tool(tab)),
+        }
+    }
+
+    pub(crate) fn sync_dock_tabs(&mut self) -> bool {
+        if !self.right_dock_open || self.primary_mode != PrimaryMode::Workspace {
+            return false;
+        }
+        let Some(item) = self.current_dock_item() else {
+            return false;
+        };
+        if self.selected_dock_item() == Some(&item) {
+            return false;
+        }
+        self.remember_dock_item(item);
+        true
+    }
+
+    pub(crate) fn remember_dock_item(&mut self, item: DockItem) {
+        self.right_tabs
+            .0
+            .entry(self.active_thread_id.clone())
+            .or_default()
+            .select(item);
+    }
+
+    pub(crate) fn activate_dock_item(&mut self, item: DockItem) {
+        if item == DockItem::Tool(RightDockTab::DevPanel) && !self.is_dev_mode() {
+            return;
+        }
+        match item.clone() {
+            DockItem::Child(key) => {
+                if self.active_thread_id.as_deref() == Some(key.parent.as_str()) {
+                    self.open_child(&key.turn, &key.call);
+                }
+                return;
+            }
+            DockItem::File(path) => {
+                self.load_file_tree_preview(&path);
+                self.right_dock_tab = RightDockTab::Files;
+            }
+            DockItem::Tool(tab) => {
+                self.right_dock_tab = tab;
+                self.file_tree_preview_path = None;
+                self.file_tree_preview_content = None;
+                if tab == RightDockTab::Blackboard {
+                    self.blackboard_ui.clear_unread();
+                    self.blackboard_ui.invalidate();
+                }
+            }
+        }
+        self.remember_dock_item(item);
+        self.right_dock_open = true;
+        self.diff_review_expanded = false;
+        self.blackboard_expanded = false;
+    }
+
+    /// Purge developer-only tabs from each thread when the last developer gate is disabled.
+    pub(crate) fn prune_disabled_dev_dock(&mut self) {
+        if self.is_dev_mode() {
+            return;
+        }
+        let dev = DockItem::Tool(RightDockTab::DevPanel);
+        for deck in self.right_tabs.0.values_mut() {
+            deck.close(&dev);
+        }
+        if self.right_dock_tab == RightDockTab::DevPanel {
+            let open = self.right_dock_open;
+            self.restore_dock_item();
+            self.right_dock_open = open;
+        }
+    }
+
+    pub(crate) fn close_dock_item(&mut self, item: &DockItem) {
+        let Some(deck) = self.right_tabs.0.get_mut(&self.active_thread_id) else {
+            return;
+        };
+        if !deck.close(item) {
+            return;
+        }
+        self.restore_dock_item();
+    }
+
+    fn restore_dock_item(&mut self) {
+        if let Some(item) = self.selected_dock_item().cloned() {
+            self.activate_dock_item(item);
+        } else {
+            self.right_dock_tab = RightDockTab::SurfacePicker;
+            self.file_tree_preview_path = None;
+            self.file_tree_preview_content = None;
+            self.diff_review_expanded = false;
+            self.blackboard_expanded = false;
+        }
+    }
+
+    pub(super) fn restore_thread_dock(&mut self) {
+        let visible = self.right_dock_open;
+        if self.right_tabs.0.contains_key(&self.active_thread_id) {
+            self.restore_dock_item();
+        } else {
+            self.right_dock_tab = RightDockTab::Files;
+            self.file_tree_preview_path = None;
+            self.file_tree_preview_content = None;
+        }
+        self.right_dock_open = visible;
+    }
+
+    pub(super) fn forget_thread_dock(&mut self, id: &str) {
+        self.right_tabs.0.remove(&Some(id.to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_identity_deduplicates_and_closing_active_selects_a_neighbor() {
+        let mut deck = TabDeck::default();
+        let a = DockItem::Child(ChildKey::new("parent", "turn", "first"));
+        let b = DockItem::Child(ChildKey::new("parent", "turn", "second"));
+        let c = DockItem::File("README.md".into());
+        for item in [&a, &b, &c, &b] {
+            deck.select(item.clone());
+        }
+        assert_eq!(deck.items, vec![a.clone(), b.clone(), c.clone()]);
+        assert!(!deck.close(&a));
+        assert_eq!(deck.active.as_ref(), Some(&b));
+        assert!(deck.close(&b));
+        assert_eq!(deck.active.as_ref(), Some(&c));
+        assert!(deck.close(&c));
+        assert!(deck.active.is_none());
+    }
+}

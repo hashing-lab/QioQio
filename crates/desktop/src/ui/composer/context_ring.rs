@@ -119,10 +119,7 @@ pub(super) fn build_context_ring_popover(
             }
         })
         .trigger(
-            Button::new("cmp-ctx-ring-btn")
-                .ghost()
-                .with_size(gpui_kit::component::Size::Small)
-                .rounded(ButtonRounded::Size(palette.controls.radius_sm))
+            crate::ui::controls::control_button("cmp-ctx-ring-btn", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Compact, &palette)
                 .p_0()
                 .size(palette.controls.compact_h)
                 .tooltip(tooltip_text)

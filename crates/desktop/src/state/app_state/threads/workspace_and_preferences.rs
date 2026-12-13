@@ -428,9 +428,7 @@ impl DesktopStore {
 
     pub fn set_show_developer_tools(&mut self, enabled: bool) {
         self.config.show_developer_tools = enabled;
-        if !enabled && self.right_dock_tab == RightDockTab::DevPanel {
-            self.right_dock_open = false;
-        }
+        self.prune_disabled_dev_dock();
         let _ = self.config.save(&self.config_path);
     }
 

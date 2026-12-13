@@ -287,8 +287,7 @@ pub(super) fn build_model_popover(
 
                 if let Some(switch_label) = row.agent_switch_label(locale) {
                     let accessible_label = format!("{} — {switch_label}", row.label);
-                    return Button::new(ElementId::Name(format!("{prefix}-{local_idx}").into()))
-                        .ghost()
+                    return crate::ui::controls::control_button(ElementId::Name(format!("{prefix}-{local_idx}").into()), crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Compact, &palette)
                         .w_full()
                         .h(px(row_h))
                         .flex_shrink_0()
@@ -296,7 +295,7 @@ pub(super) fn build_model_popover(
                         .cursor_not_allowed()
                         .accessibility_label(accessible_label)
                         .px(px(9.0))
-                        .rounded(ButtonRounded::Size(px(
+                        .rounded(gpui_kit::component::button::ButtonRounded::Size(px(
                             crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS,
                         )))
                         .tooltip(tip_text)

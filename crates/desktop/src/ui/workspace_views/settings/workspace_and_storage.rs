@@ -903,8 +903,8 @@ pub(super) fn render_settings_storage_toml_tab(
                     ),
                     tr(
                         locale,
-                        "Expose mock transport and preset inspector buttons in Workspace chrome.",
-                        "在工作区界面中展示模拟传输与预设调试工具。",
+                        "Show the component preview, mock transport, and debugging tools in the Workspace sidebar.",
+                        "在工作区右栏显示组件预览、模拟传输和其他调试工具。",
                     ),
                     "set-view-devtools",
                     cfg.show_developer_tools,

@@ -7,7 +7,7 @@
 //! - config.rs: `UI_FONT_SIZE_MIN = 14.0` / `UI_FONT_SIZE_MAX = 20.0`; `config.sidebar_width` /
 //!   `config.right_dock_width` are persisted but live layout sizes are hard-coded in
 //!   `src/ui/shell/mod.rs` (210..380 sidebar, 300..680 dock, 410 chat dock).
-//! - status_bar.rs: `sb-status-gw` truthfully reflects
+//! - The active composer, not the shell, reports a workspace storage block.
 //!   `store.http_client.gateway_config().is_some()` ("Local service online/offline").
 //! - model_picker.rs: zero-provider Native empty state CTA is `mdl-empty-open-providers`.
 //! - Observability: only `.test_support()`-wrapped ids register in headless snapshots;
@@ -40,18 +40,18 @@ fn launch_en(cx: &mut gpui_kit::TestAppContext) -> UiDriver {
 fn assert_step_intact(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext, step: &str) {
     let vp = ui_harness::DEFAULT_VIEWPORT;
     assert_in_viewport(ui, cx, "cmp-send-circle", vp, &format!("send circle {step}"));
-    assert_in_viewport(ui, cx, "global-status-bar", vp, &format!("status bar {step}"));
+    assert_in_viewport(ui, cx, "shell-content", vp, &format!("shell content {step}"));
 }
 
 /// Case 1 — brand-new first-run workspace: shell renders a complete, non-panicking empty
-/// state (status bar, composer, empty-thread hero, sidebar recent group, zero threads).
+/// state (shell content, composer, empty-thread hero, sidebar recent group, zero threads).
 #[gpui_kit::test]
 fn qa_boundary_empty_first_run_state(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_boundary_empty_first_run_state");
     let ui = UiDriver::launch_with_preset(cx, PresetId::EmptyFirstRun);
     ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
 
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     ui.assert_visible(cx, "cmp-card");
     ui.assert_visible(cx, "hero-start-without-project");
     if ui.exists(cx, "sb-group-recent") {
@@ -106,7 +106,7 @@ fn qa_boundary_extreme_thread_titles(cx: &mut gpui_kit::TestAppContext) {
     ui.store_update(cx, |s| s.select_thread(&ids[5]));
     for _ in 0..3 {
         ui.render(cx);
-        ui.assert_visible(cx, "global-status-bar");
+        ui.assert_visible(cx, "shell-content");
     }
     let (stored_chars, active_matches) = ui.store_read(cx, |s| {
         (
@@ -334,11 +334,11 @@ fn qa_boundary_provider_http_error_fields(cx: &mut gpui_kit::TestAppContext) {
             "qa_boundary_provider_http_error_fields",
             "NOTE",
             "row id `res-prov-row-{{id}}` is a plain div id without test-support observation \
-             at HEAD; provider truth asserted via store, shell integrity via status bar",
+             at HEAD; provider truth asserted via store, shell integrity via shell content",
             0,
         );
     }
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     qa.pass();
 }
 
@@ -387,44 +387,54 @@ fn qa_boundary_config_extremes_render(cx: &mut gpui_kit::TestAppContext) {
     qa.pass();
 }
 
-/// Case 8 — status bar gateway pill is truthful about the REAL connection state
-/// (`store.http_client.gateway_config()`): forced offline + configured loopback endpoint.
+/// An unconfigured or configured gateway is not a connectivity result for the active conversation.
 #[gpui_kit::test]
-fn qa_boundary_daemon_disconnected_banner_truthful(cx: &mut gpui_kit::TestAppContext) {
-    let qa = QaCase::start("qa_boundary_daemon_disconnected_banner_truthful");
+fn qa_boundary_gateway_config_has_no_global_connection_indicators(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_boundary_gateway_config_has_no_global_connection_indicators");
     let ui = launch_en(cx);
-
     ui.store_update(cx, |s| s.http_client.configure_gateway(None));
-    assert!(
-        ui.store_read(cx, |s| s.http_client.gateway_config().is_none()),
-        "configure_gateway(None) must force the offline truth source"
-    );
-    ui.assert_visible(cx, "sb-status-gw");
-    let offline_label =
-        ui.find(cx, "sb-status-gw").label().map(str::to_owned).unwrap_or_default();
-    qa_harness::record(
-        "qa_boundary_daemon_disconnected_banner_truthful",
-        "NOTE",
-        &format!(
-            "offline pill label snapshot: {offline_label:?} (EnUs renders 'Local service \
-             offline'; empty when the snapshot carries no accessible label)"
-        ),
-        0,
-    );
-
+    ui.assert_absent(cx, "global-status-bar");
+    ui.assert_absent(cx, "sb-status-gw");
+    ui.assert_absent(cx, "workspace-storage-error");
     ui.store_update(cx, |s| {
         s.http_client.configure_gateway(Some(GatewayEndpointConfig {
-            base_url: "http://127.0.0.1:18082".to_owned(),
+            base_url: "http://127.0.0.1:0".to_owned(),
             bearer_token: None,
         }));
     });
-    assert!(
-        ui.store_read(cx, |s| s.http_client.gateway_config().is_some()),
-        "loopback endpoint config must flip the truth source online"
-    );
-    ui.render(cx);
-    ui.assert_visible(cx, "sb-status-gw");
+    ui.assert_absent(cx, "global-status-bar");
+    ui.assert_absent(cx, "sb-status-gw");
+    ui.assert_absent(cx, "workspace-storage-error");
     qa.pass();
+}
+
+/// Storage failure is shown on the affected composer, and Enter leaves the draft intact.
+#[gpui_kit::test]
+fn qa_boundary_storage_notice_is_contextual_and_preserves_draft(cx: &mut gpui_kit::TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    let original = ui.store_read(cx, |s| s.active_timeline().len());
+    ui.store_update(cx, |s| {
+        s.workspace_storage_error = Some("synthetic unavailable storage".into());
+    });
+    ui.assert_visible(cx, "workspace-storage-error");
+    ui.assert_absent(cx, "global-status-bar");
+    let draft = "Keep this unsent message";
+    ui.set_composer_text(cx, draft);
+    ui.focus_composer(cx);
+    ui.press(cx, "enter");
+    assert_eq!(ui.composer_text(cx), draft);
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), original);
+    ui.set_composer_cursor(cx, 0, draft.len() as u32);
+    ui.press(cx, "shift-enter");
+    assert_eq!(ui.composer_text(cx), format!("{draft}\n"));
+    ui.set_composer_text(cx, draft);
+    ui.navigate_rail(cx, qioqio_desktop::state::PrimaryMode::Settings);
+    ui.assert_absent(cx, "workspace-storage-error");
+    ui.navigate_rail(cx, qioqio_desktop::state::PrimaryMode::Workspace);
+    ui.assert_visible(cx, "workspace-storage-error");
+    ui.store_update(cx, |s| s.workspace_storage_error = None);
+    ui.assert_absent(cx, "workspace-storage-error");
+    assert_eq!(ui.composer_text(cx), draft);
 }
 
 /// Case 9 — a CJK/unicode file-path thread title renders, selects, and round-trips through
@@ -438,7 +448,7 @@ fn qa_boundary_unicode_path_thread(cx: &mut gpui_kit::TestAppContext) {
     let tid = ui.store_update(cx, |s| s.create_thread(None, Some(path_title.to_owned())));
     ui.store_update(cx, |s| s.select_thread(&tid));
     ui.render(cx);
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
 
     ui.set_composer_text(cx, path_title);
     assert_eq!(
@@ -493,7 +503,7 @@ fn qa_boundary_zero_providers_model_picker_cta(cx: &mut gpui_kit::TestAppContext
 }
 
 /// Case 11 — 20 rounds of sidebar / right-dock / terminal-drawer churn in store batches
-/// must leave the shell coherent (status bar + composer alive, no panic).
+/// must leave the shell coherent (shell content + composer alive, no panic).
 #[gpui_kit::test]
 fn qa_boundary_rapid_toggle_churn(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_boundary_rapid_toggle_churn");
@@ -512,7 +522,7 @@ fn qa_boundary_rapid_toggle_churn(cx: &mut gpui_kit::TestAppContext) {
         s.terminal_open = false;
     });
     ui.render(cx);
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     ui.assert_visible(cx, "cmp-card");
     assert!(
         ui.store_read(cx, |s| !s.threads.is_empty() || s.active_thread_id.is_some()),

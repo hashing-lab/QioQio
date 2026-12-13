@@ -6,11 +6,13 @@ impl DesktopStore {
         if self.active_thread_id == next {
             return;
         }
+        self.children.selected = None;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
         self.blackboard_ui.reset_thread_transient();
         self.focused_event_id = None;
         let prev = std::mem::replace(&mut self.active_thread_id, next.clone());
+        self.restore_thread_dock();
         let chips = std::mem::take(&mut self.composer_chips);
         if !chips.is_empty()
             && prev.as_ref().is_none_or(|id| self.threads.iter().any(|t| &t.id == id))
@@ -25,6 +27,7 @@ impl DesktopStore {
 
     pub fn select_thread(&mut self, thread_id: &str) {
         if self.threads.iter().any(|t| t.id == thread_id) {
+            self.review_line = None;
             self.switch_composer_thread(Some(thread_id.to_string()));
             self.primary_mode = PrimaryMode::Workspace;
             self.page_nav_stack.clear();
@@ -710,6 +713,8 @@ impl DesktopStore {
     }
 
     pub fn delete_thread(&mut self, thread_id: &str) {
+        self.children.forget(thread_id);
+        self.forget_thread_dock(thread_id);
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
         self.local_blackboard.remove(thread_id);

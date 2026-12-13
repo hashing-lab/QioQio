@@ -5,7 +5,7 @@ use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, rgba,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::i18n::{Locale, tr};
@@ -138,7 +138,7 @@ pub(super) fn render_runtime_consistency_modal(
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x0000_0058))
+            .bg(palette.modal_scrim())
             .on_click(move |_, _, cx| {
                 if !repairing {
                     st_backdrop.update(cx, |s, cx| {

@@ -674,7 +674,7 @@ pub(super) fn render_project_grouped_threads(
                         .px(px(8.0))
                         .gap_2()
                         .items_center()
-                        .rounded(px(6.0))
+                        .rounded(palette.controls.radius_md)
                         .hover(|s| s.bg(palette.bg_row_hover.opacity(0.65)))
                         .on_click(move |_, _, cx| {
                             let pid = pid_toggle.clone();
@@ -884,7 +884,7 @@ pub(super) fn render_project_grouped_threads(
                                 .pl(px(28.0))
                                 .pr(px(8.0))
                                 .items_center()
-                                .rounded(px(6.0))
+                                .rounded(palette.controls.radius_md)
                                 .hover(|s| s.bg(palette.bg_row_hover.opacity(0.6)))
                                 .on_click(move |_, _, cx| {
                                     let pid = pid_more.clone();

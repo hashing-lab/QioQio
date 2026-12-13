@@ -158,7 +158,9 @@ pub(super) fn subscribe_composer(
                 }
                 let raw = crate::ui::composer::expanded_paste_text(&input.read(cx).content());
                 let has_chips = !st_cmp.read(cx).store.composer_chips.is_empty();
-                if raw.trim().is_empty() && !has_chips {
+                if (raw.trim().is_empty() && !has_chips)
+                    || st_cmp.read(cx).store.workspace_storage_error.is_some()
+                {
                     return;
                 }
                 input.update(cx, |i, cx| i.set_value("", window, cx));

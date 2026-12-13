@@ -220,6 +220,9 @@ fn startup_and_runtime_recover_deadlocked_running_tasks() {
     assert_eq!(task.last_status, ScheduleRunStatus::Failed);
     assert!(task.last_error.as_deref().unwrap_or("").contains("restart"));
     assert!(runs.iter().all(|r| r.finished_at_ms.is_some()));
+    assert_eq!(runs[0].trigger_origin, Some(qioqio_contract::ScheduleRunOrigin::Manual));
+    assert!(!task.enabled);
+    assert!(task.next_run_at_ms.is_none());
 
     // Runtime stale Running recovery (> STALE_RUNNING_TIMEOUT_MS)
     let t_run = now + 10_000;
@@ -235,7 +238,7 @@ fn startup_and_runtime_recover_deadlocked_running_tasks() {
             .last_error
             .as_deref()
             .unwrap_or("")
-            .contains("timed out")
+            .contains("outcome unknown after timeout")
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -271,6 +274,7 @@ fn runtime_sleep_wake_calibration_prevents_thundering_herd() {
     let within_grace = next + MISSED_RUN_GRACE_MS - 10_000;
     let claimed_ok = store.claim_due_for_daemon(within_grace);
     assert_eq!(claimed_ok.len(), 1);
+    assert_eq!(claimed_ok[0].1.trigger_origin, Some(qioqio_contract::ScheduleRunOrigin::Timer));
 }
 
 #[test]

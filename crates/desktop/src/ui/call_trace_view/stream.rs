@@ -12,8 +12,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px, rgb,
+    AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::domain::{
@@ -182,7 +182,7 @@ fn render_stream_turn_card(
     };
 
     let border_color = if has_active_hit {
-        Hsla::from(rgb(0xF59E0B)).opacity(0.75)
+        pal.accent.opacity(0.75)
     } else if is_selected {
         pal.accent.opacity(0.65)
     } else if turn.is_error {
@@ -262,15 +262,10 @@ fn render_stream_turn_card(
                             .px_1p5()
                             .py(px(1.0))
                             .rounded_sm()
-                            .bg(Hsla::from(rgb(0xF59E0B))
-                                .opacity(if pal.is_dark { 0.24 } else { 0.18 }))
+                            .bg(pal.accent_soft)
                             .text_size(pal.fonts.micro)
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(if pal.is_dark {
-                                Hsla::from(rgb(0xFBBF24))
-                            } else {
-                                Hsla::from(rgb(0xB45309))
-                            })
+                            .text_color(pal.accent)
                             .child(match locale {
                                 Locale::ZhCn => format!("{item_hits} 命中"),
                                 Locale::EnUs => format!("{item_hits} hits"),

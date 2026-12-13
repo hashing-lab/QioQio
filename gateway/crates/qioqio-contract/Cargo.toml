@@ -9,6 +9,7 @@ description = "QioQio canonical API contract：版本化 serde DTO、PortsConfig
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+jiff = "=0.2.46"
 
 [dev-dependencies]
 

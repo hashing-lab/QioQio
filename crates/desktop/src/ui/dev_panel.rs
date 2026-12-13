@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -15,6 +15,9 @@ use crate::infra::http_client::MockHttpMode;
 use crate::state::AppState;
 use crate::theme::{DesktopPalette, apply_desktop_theme};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
+
+mod component_preview;
+pub use component_preview::ComponentPreview;
 
 pub fn render_dev_panel(
     app_state: &Entity<AppState>,
@@ -34,6 +37,9 @@ pub fn render_dev_panel(
         // Sub-navigation tabs
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .px_2()
                 .py_1p5()
                 .gap_1()
@@ -42,28 +48,15 @@ pub fn render_dev_panel(
                 .children(DevPanelTab::ALL.into_iter().map(|tab| {
                     let selected = tab == active_tab;
                     let st = app_state.clone();
-                    div()
-                        .id(ElementId::Name(format!("dev-tab-{}", tab.label()).into()))
-                        .cursor_pointer()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .text_size(palette.fs(11.0))
-                        .font_weight(if selected {
-                            gpui_kit::FontWeight::SEMIBOLD
-                        } else {
-                            gpui_kit::FontWeight::NORMAL
-                        })
-                        .bg(if selected {
-                            palette.warning_soft
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .text_color(if selected {
-                            palette.warning
-                        } else {
-                            palette.text_muted
-                        })
+                    action_button(
+                        ElementId::Name(format!("dev-tab-{}", tab.label()).into()),
+                        tab.label_for(locale),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                        .selected(selected)
+                        .toggled(selected)
                         .on_click(move |_, _, cx| {
                             st.update(cx, |s, cx| {
                                 s.store.dev_panel_tab = tab;
@@ -73,7 +66,6 @@ pub fn render_dev_panel(
                                 cx.notify();
                             });
                         })
-                        .child(tab.label_for(locale))
                 })),
         )
         // Scrollable Tab Body
@@ -92,6 +84,7 @@ pub fn render_dev_panel(
                     DevPanelTab::State => render_state_tab(app_state, palette, cx).into_any_element(),
                     DevPanelTab::Inject => render_inject_tab(app_state, palette, cx).into_any_element(),
                     DevPanelTab::Layout => render_layout_tab(app_state, palette, cx).into_any_element(),
+                    DevPanelTab::Components => ComponentPreview { palette: *palette, locale }.into_any_element(),
                     DevPanelTab::Inspectors => {
                         render_inspectors_tab(app_state, palette, cx).into_any_element()
                     }
@@ -133,13 +126,11 @@ fn render_presets_tab(
                 .gap_3()
                 .items_center()
                 .justify_between()
-                .rounded_lg()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                 .on_click(move |_, _, cx| {
                     st_toggle_row.update(cx, |s, cx| {
                         s.store.dev_mock_mode = !s.store.dev_mock_mode;
+                        s.store.prune_disabled_dev_dock();
                         cx.notify();
                     });
                 })
@@ -169,6 +160,7 @@ fn render_presets_tab(
                             let next = *v;
                             st_toggle_mock.update(cx, |s, cx| {
                                 s.store.dev_mock_mode = next;
+                                s.store.prune_disabled_dev_dock();
                                 cx.notify();
                             });
                         }),

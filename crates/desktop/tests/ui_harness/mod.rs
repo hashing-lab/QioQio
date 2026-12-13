@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Bounds, ElementId, Entity, Pixels, Point, ScrollDelta, Size, TestAppContext,
+    AppContext as _, Bounds, ElementId, Entity, Focusable as _, Pixels, Point, ScrollDelta, Size, TestAppContext,
     WindowBounds, WindowHandle, WindowOptions, point, px, size,
 };
 use tempfile::TempDir;
@@ -48,11 +48,21 @@ impl UiDriver {
 
     /// Launches a fresh isolated `DesktopShell` window with a custom viewport size.
     pub fn launch_with_size(cx: &mut TestAppContext, viewport: Size<Pixels>) -> Self {
+        Self::launch_on_db(cx, viewport, None)
+    }
+
+    #[allow(dead_code)]
+    pub fn launch_with_disk_db(cx: &mut TestAppContext, db_path: &Path) -> Self {
+        Self::launch_on_db(cx, size(px(DEFAULT_VIEWPORT.0), px(DEFAULT_VIEWPORT.1)), Some(db_path))
+    }
+
+    fn launch_on_db(cx: &mut TestAppContext, viewport: Size<Pixels>, db_path: Option<&Path>) -> Self {
         // DesktopStore drives async I/O (qioqio-harness / HTTP / PTY) on a real Tokio runtime.
         cx.background_executor.allow_parking();
         let tmp = TempDir::new().expect("temp dir for headless UI test");
         let cfg_path = tmp.path().join("desktop.toml");
-        let db_path = tmp.path().join("desktop.sqlite");
+        let in_memory = db_path.is_none();
+        let db_path = db_path.map(Path::to_owned).unwrap_or_else(|| tmp.path().join("desktop.sqlite"));
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -61,7 +71,7 @@ impl UiDriver {
                 .expect("tokio runtime for UI test"),
         );
         let logs = TracingRingBuffer::new();
-        let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, true, logs);
+        let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, in_memory, logs);
         store.config.auto_start_daemon = false;
         store.disable_auto_acp_probe = true;
         let initial_theme = store.config.theme_mode;
@@ -147,6 +157,16 @@ impl UiDriver {
             window.render_frame(cx);
         })
         .expect("set composer text");
+    }
+
+    /// Focuses the shell without clicking an interactive workspace element.
+    pub fn focus_shell(&self, cx: &mut TestAppContext) {
+        let shell = self.shell.clone();
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            shell.read(cx).focus_handle(cx).focus(window, cx);
+            window.render_frame(cx);
+        })
+        .expect("focus desktop shell");
     }
 
     /// Focuses the workspace composer `TextareaState` and renders a frame.
@@ -251,6 +271,12 @@ impl UiDriver {
             window.render_frame(cx);
         })
         .expect("click element in headless window");
+    }
+
+    #[allow(dead_code)]
+    pub fn open_dock_tab(&self, cx: &mut TestAppContext, item: &str) {
+        self.click(cx, "dock-add-tab");
+        self.click(cx, ElementId::Name(format!("ctx-item-dock-add-{item}").into()));
     }
 
     /// Moves pointer onto an element to trigger hover styling and flushes the frame.
@@ -483,6 +509,11 @@ impl UiDriver {
             }
             return;
         }
+        if mode == PrimaryMode::Schedules {
+            self.navigate_rail(cx, PrimaryMode::Workspace);
+            self.click(cx, "sb-schedules");
+            return;
+        }
         if !self.store_read(cx, in_settings_shell) {
             self.click(cx, "rail-mode-Settings");
         }
@@ -508,7 +539,7 @@ impl UiDriver {
                     self.click(cx, ElementId::Name(format!("subnav-{settings_title}-{lbl}").into()));
                 }
             }
-            PrimaryMode::Workspace | PrimaryMode::CallTrace => {}
+            PrimaryMode::Workspace | PrimaryMode::CallTrace | PrimaryMode::Schedules => {}
         }
     }
 }

@@ -34,6 +34,7 @@ impl DesktopShell {
         let composer_input = cx.new(|cx| {
             let mut input =
                 TextareaState::new(window, cx)
+                    .submit_on_enter(true)
                     .auto_grow(2, 7)
                     .placeholder(crate::i18n::t(
                         initial_locale,
@@ -164,6 +165,7 @@ impl DesktopShell {
             InputState::new(window, cx)
                 .placeholder(t(initial_locale, UiText::DiffFilterPlaceholder))
         });
+        let diff_review_note_input = cx.new(|cx| InputState::new(window, cx));
         let trace_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -231,6 +233,23 @@ impl DesktopShell {
         let mut subs = Vec::new();
 
         subs.push(cx.observe_in(&app_state, window, |this, app, window, cx| {
+            let store = &app.read(cx).store;
+            if store.active_child() != this.child_page.as_ref().map(|page| &page.key) {
+                let leaving_focused_child = this
+                    .child_page
+                    .take()
+                    .is_some_and(|page| page.is_focused(window, cx));
+                if let Some(key) = store.active_child().cloned() {
+                    this.child_page = Some(super::child_page::ChildPage::new(key, &app, window, cx));
+                } else if leaving_focused_child
+                    && !store.right_dock_open
+                    && store.primary_mode == crate::state::PrimaryMode::Workspace
+                {
+                    this.composer_input.update(cx, |input, cx| input.focus(window, cx));
+                }
+            } else if let Some(page) = &mut this.child_page {
+                page.sync(&app, window, cx);
+            }
             let store = &app.read(cx).store;
             if store.active_thread_id != this.composer_thread_id {
                 this.composer_thread_id = store.active_thread_id.clone();
@@ -497,12 +516,15 @@ impl DesktopShell {
             font_stepper_focus,
             code_font_stepper_focus,
             timeline_scroll: ScrollHandle::new(),
+            right_tabs_scroll: ScrollHandle::new(),
+            last_dock_selection: None,
             terminal_scroll: ScrollHandle::new(),
             trace_stream_scroll: ScrollHandle::new(),
             composer_popup_scroll,
             sidebar_search_input,
             settings_search_input,
             composer_input,
+            child_page: None,
             composer_thread_id,
             palette_input,
             palette_scroll,
@@ -528,6 +550,7 @@ impl DesktopShell {
             modules_search_input,
             file_tree_search_input,
             diff_filter_input,
+            diff_review_note_input,
             trace_search_input,
             summary_quick_add_input,
             schedule_title_input,

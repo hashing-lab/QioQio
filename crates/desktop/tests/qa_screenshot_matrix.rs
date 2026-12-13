@@ -561,3 +561,129 @@ fn qa_capture_visual_matrix() {
 
     println!("QA visual matrix complete; manifest at {}", manifest_path().display());
 }
+
+/// Walk the shipped settings, schedule and right-dock navigation. Behavioral
+/// scenes use isolated fixture data, not a live provider or terminal session.
+#[test]
+#[ignore = "Native component release review; no persistent profile or network"]
+fn qa_review_component_pages() {
+    use gpui_kit::ElementId;
+    use qioqio_desktop::domain::DevPanelTab;
+    use qioqio_desktop::i18n::{UiText, t};
+
+    let focus = std::env::var("QIOQIO_QA_REVIEW_ONLY").ok()
+        .map(|names| names.split(',').map(str::to_owned).collect::<HashSet<_>>());
+    let passes = [
+        (ThemePreference::QioQioCream, LanguagePreference::EnUs, (1360., 900.)),
+        (ThemePreference::QioQioMidnight, LanguagePreference::ZhCn, (1100., 800.)),
+    ];
+    for (theme, lang, vp) in passes {
+        let mut h = ShotHarness::launch(vp, theme, lang, 16., PresetId::IdleWorkspace, |s| {
+            s.config.show_developer_tools = true;
+            s.clear_toasts();
+        });
+        let read = |h: &mut ShotHarness| {
+            h.cx.update(|cx| {
+                let s = &h.app_state.read(cx).store;
+                (s.active_locale(), s.primary_mode, s.settings_tab, s.resources_tab, s.integrations_tab, s.right_dock_tab, s.dev_panel_tab)
+            })
+        };
+        let shot = |h: &mut ShotHarness, name: &str| {
+            if !should_run(&focus, name) {
+                return;
+            }
+            let path = shot_dir().join(theme_slug(theme)).join(format!("review-{name}.png"));
+            let scale = h.capture_png(&path);
+            append_manifest(serde_json::json!({
+                "scene": name, "theme": theme_slug(theme), "language": lang_slug(lang),
+                "window": vp, "pixels": scale, "path": path.file_name().unwrap().to_string_lossy(),
+                "source": "native DesktopShell, offline reviewer",
+            }));
+            println!("OPENED {} {name}", theme_slug(theme));
+        };
+        let (locale, ..) = read(&mut h);
+        let named = |id: String| ElementId::Name(id.into());
+        let settings = t(locale, UiText::ModeSettings);
+        h.click("rail-mode-Settings");
+        for tab in SettingsTab::ALL {
+            h.click(named(format!("subnav-{settings}-{}", tab.label_for(locale))));
+            let state = read(&mut h);
+            assert_eq!(state.1, PrimaryMode::Settings);
+            assert_eq!(state.2, tab);
+            shot(&mut h, &format!("settings-{tab:?}"));
+            if tab == SettingsTab::ModelProviders {
+                let title = t(locale, UiText::ModeResources);
+                for sub in [ResourcesTab::Providers, ResourcesTab::Routing, ResourcesTab::Usage] {
+                    h.click(named(format!("subnav-{title}-{}", sub.label_for(locale))));
+                    assert_eq!(read(&mut h).3, sub);
+                    if sub != ResourcesTab::Providers {
+                        shot(&mut h, &format!("resources-{sub:?}"));
+                    }
+                }
+            }
+            if tab == SettingsTab::Extensions {
+                let title = t(locale, UiText::ModeIntegrations);
+                for sub in [IntegrationsTab::Agents, IntegrationsTab::Capabilities, IntegrationsTab::Browser, IntegrationsTab::Endpoints] {
+                    h.click(named(format!("subnav-{title}-{}", sub.label_for(locale))));
+                    assert_eq!(read(&mut h).4, sub);
+                    if sub != IntegrationsTab::Agents {
+                        shot(&mut h, &format!("integrations-{sub:?}"));
+                    }
+                }
+            }
+        }
+        h.click("rail-mode-Workspace");
+        assert_eq!(read(&mut h).1, PrimaryMode::Workspace);
+        h.click("sb-schedules");
+        assert_eq!(read(&mut h).1, PrimaryMode::Schedules);
+        shot(&mut h, "schedule-plans");
+        h.click("sched-new");
+        shot(&mut h, "schedule-editor");
+        h.click("sched-cancel-edit");
+        h.click("schedule-history-tab");
+        shot(&mut h, "schedule-history");
+        h.click("hdr-page-back");
+        assert_eq!(read(&mut h).1, PrimaryMode::Workspace);
+
+        h.click("hdr-toggle-right-dock");
+        for (item, tab) in [
+            ("files", RightDockTab::Files), ("diff", RightDockTab::Diff),
+            ("blackboard", RightDockTab::Blackboard), ("tree", RightDockTab::SessionTree),
+            ("dev", RightDockTab::DevPanel),
+        ] {
+            h.click("dock-add-tab");
+            h.click(named(format!("ctx-item-dock-add-{item}")));
+            assert_eq!(read(&mut h).5, tab);
+            if tab != RightDockTab::DevPanel {
+                shot(&mut h, &format!("dock-{item}"));
+            }
+        }
+        for tab in DevPanelTab::ALL {
+            h.click(named(format!("dev-tab-{}", tab.label())));
+            assert_eq!(read(&mut h).6, tab);
+            shot(&mut h, &format!("dev-{tab:?}"));
+        }
+        h.click("dock-close");
+        h.update_store(|s| {
+            if let Some(id) = s.active_thread_id.clone() {
+                s.open_call_trace_for_thread(id, 0.);
+            }
+        });
+        assert_eq!(read(&mut h).1, PrimaryMode::CallTrace);
+        shot(&mut h, "call-trace");
+        h.click("hdr-page-back");
+        assert_eq!(read(&mut h).1, PrimaryMode::Workspace);
+
+        for scene in SCENES.iter().filter(|s| matches!(
+            s.0, "workspace_chat" | "workspace_empty" | "workspace_streaming"
+                | "workspace_ask_user" | "workspace_plan_review" | "workspace_error"
+                | "model_picker_open" | "agent_picker_open" | "permission_picker_open"
+                | "context_popover_open" | "command_palette_open" | "approvals_drawer_open"
+                | "provider_modal_open" | "terminal_drawer_open"
+        )) {
+            if should_run(&focus, scene.0) {
+                capture(scene, theme, lang, 16., vp);
+            }
+        }
+    }
+}

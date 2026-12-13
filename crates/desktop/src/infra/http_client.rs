@@ -154,6 +154,17 @@ impl AgentHttpClient {
         self.gateway.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Pin asynchronous schedule requests to the endpoint they were created for.
+    pub(crate) fn for_schedule_endpoint(&self, endpoint: &str) -> Option<Self> {
+        let config = self.gateway_config()?;
+        if config.base_url.trim_end_matches('/') != endpoint {
+            return None;
+        }
+        let mut client = self.clone();
+        client.gateway = Arc::new(Mutex::new(Some(config)));
+        Some(client)
+    }
+
     pub fn mode(&self) -> MockHttpMode {
         self.mode.lock().map(|g| *g).unwrap_or(MockHttpMode::Online)
     }

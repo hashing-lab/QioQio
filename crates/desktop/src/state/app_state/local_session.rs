@@ -57,6 +57,20 @@ impl DesktopStore {
             LocalSessionOutput::LocalBlackboardMutation { key, .. } => {
                 self.record_blackboard_mutation(thread_id, Some(key));
             }
+            LocalSessionOutput::LocalChild { call_id, session_id, writable } => {
+                self.bind_child(thread_id, &call_id, session_id, writable);
+            }
+            LocalSessionOutput::LocalChildActivity { session_id, tool, failed } => {
+                if let Some(handle) = self.local_sessions.get(thread_id) {
+                    self.children.activity(thread_id, &handle.turn_id, &session_id, tool, failed);
+                }
+            }
+            LocalSessionOutput::LocalChildReceipt { session_id, request_id, delivery } => {
+                if let Some(handle) = self.local_sessions.get(thread_id) {
+                    let turn_id = handle.turn_id.clone();
+                    self.record_child_receipt(thread_id, &turn_id, &session_id, &request_id, delivery);
+                }
+            }
             LocalSessionOutput::LocalDone => {}
         }
     }
@@ -231,6 +245,7 @@ impl DesktopStore {
         {
             return;
         }
+        self.disconnect_children(thread_id, operation_id);
         self.local_sessions.remove(thread_id);
         let pending: Vec<_> = self
             .local_approvals

@@ -1205,6 +1205,7 @@ impl SidebarViewMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RightDockTab {
+    ChildConversation,
     SurfacePicker,
     Files,
     #[default]
@@ -1223,15 +1224,17 @@ pub enum DevPanelTab {
     Inject,
     Layout,
     Inspectors,
+    Components,
 }
 
 impl DevPanelTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Presets,
         Self::State,
         Self::Inject,
         Self::Layout,
         Self::Inspectors,
+        Self::Components,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1245,6 +1248,7 @@ impl DevPanelTab {
             Self::Inject => tr(locale, "Inject", "注入"),
             Self::Layout => tr(locale, "Layout", "布局"),
             Self::Inspectors => tr(locale, "Inspect", "检查器"),
+            Self::Components => tr(locale, "Component preview", "组件预览"),
         }
     }
 }

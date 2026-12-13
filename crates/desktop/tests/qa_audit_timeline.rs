@@ -177,12 +177,12 @@ fn qa_timeline_markdown_stress_renders_stable(cx: &mut gpui_kit::TestAppContext)
     md.push_str("and **bold left open at the very end");
 
     let (_uid, tid) = ui.seed_completed_turn(cx, "Markdown stress", &md);
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     ui.assert_visible(cx, eid(format!("turn-meta-{tid}")));
     for _ in 0..3 {
         ui.render(cx);
     }
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     qa.pass();
 }
 
@@ -583,7 +583,7 @@ fn qa_timeline_60_turns_render_performance(cx: &mut gpui_kit::TestAppContext) {
         elapsed < Duration::from_secs(5),
         "3 renders of a 60-turn timeline must stay under the 5s guard rail, took {ms}ms"
     );
-    ui.assert_visible(cx, "global-status-bar");
+    ui.assert_visible(cx, "shell-content");
     qa.pass();
 }
 

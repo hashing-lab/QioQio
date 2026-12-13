@@ -9,6 +9,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ui-design-contract:
+    name: Shared UI design contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check desktop entries and generated browser theme tokens
+        run: |
+          python3 scripts/check_ui_components.py
+          python3 scripts/sync_ui_tokens.py --check
+          python3 -m unittest discover -s scripts/tests -p 'test_ui_contract.py' -v
+
   rust-linux:
     name: Rust Unified Workspace (Linux)
     runs-on: ubuntu-latest

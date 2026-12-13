@@ -3,11 +3,61 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#15181D" />
+  <meta name="theme-color" content="#FAF7F2" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#15181D" media="(prefers-color-scheme: dark)" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <title>QioQio Companion</title>
   <style>
-    :root { --bg:#15181D; --panel:#1D222A; --card:#232934; --border:#313948; --ink:#F3ECE3; --muted:#9BA6B8; --accent:#78B4E5; --ok:#4ADE80; --warn:#FBBF24; --err:#F87171; }
+    /* BEGIN QIOQIO SHARED TOKENS */
+    :root {
+      color-scheme: light dark;
+      --qio-canvas: #FAF7F2;
+      --qio-surface: #FFFCF8;
+      --qio-raised: #FFFFFF;
+      --qio-sunken: #EAE5DD;
+      --qio-hover: #EAE5DD;
+      --qio-selection: #E3EDF5;
+      --qio-text: #22252C;
+      --qio-secondary: #545B65;
+      --qio-muted: #636A73;
+      --qio-line: #DCD3C9;
+      --qio-focus: #326DA0;
+      --qio-accent: #326DA0;
+      --qio-on-accent: #FFFFFF;
+      --qio-success: #26734F;
+      --qio-warning: #8B5B12;
+      --qio-warning-soft: #8B5B121A;
+      --qio-danger: #B33E45;
+      --qio-danger-soft: #B33E451A;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --qio-canvas: #15181D;
+        --qio-surface: #20242B;
+        --qio-raised: #292E36;
+        --qio-sunken: #252A31;
+        --qio-hover: #252A31;
+        --qio-selection: #263748;
+        --qio-text: #F3ECE3;
+        --qio-secondary: #B7BAC1;
+        --qio-muted: #9499A4;
+        --qio-line: #3D424B;
+        --qio-focus: #78B4E5;
+        --qio-accent: #78B4E5;
+        --qio-on-accent: #141A20;
+        --qio-success: #77C7A0;
+        --qio-warning: #E6BA6D;
+        --qio-warning-soft: #E6BA6D22;
+        --qio-danger: #F08B91;
+        --qio-danger-soft: #F08B9122;
+      }
+    }
+    /* END QIOQIO SHARED TOKENS */
+    :root {
+      --bg:var(--qio-canvas); --panel:var(--qio-surface); --card:var(--qio-raised);
+      --border:var(--qio-line); --ink:var(--qio-text); --muted:var(--qio-muted);
+      --accent:var(--qio-accent); --warn:var(--qio-warning); --err:var(--qio-danger);
+    }
     * { box-sizing:border-box; }
     body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); min-height:100dvh; display:flex; flex-direction:column; }
     header { display:flex; align-items:center; justify-content:space-between; padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10; }
@@ -17,17 +67,20 @@
     .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
     input, button { font:inherit; border-radius:8px; }
     input { background:var(--card); color:var(--ink); border:1px solid var(--border); padding:10px 12px; width:100%; }
-    button { background:var(--accent); color:#0E141B; border:none; padding:9px 14px; font-weight:600; cursor:pointer; }
+    button { background:var(--accent); color:var(--qio-on-accent); border:none; padding:9px 14px; font-weight:600; cursor:pointer; }
     button.sec { background:var(--card); color:var(--ink); border:1px solid var(--border); }
-    button.danger { background:var(--err); color:#1B0B0B; }
+    button.danger { background:var(--qio-danger-soft); color:var(--err); border:1px solid var(--err); }
     .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-    .session-item { padding:10px 12px; border-radius:10px; background:var(--card); border:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; cursor:pointer; }
+    .session-item { width:100%; text-align:start; color:var(--ink); padding:10px 12px; border-radius:10px; background:var(--card); border:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; cursor:pointer; }
+    .session-meta { display:block; }
     .session-item:hover { border-color:var(--accent); }
     #timeline { display:flex; flex-direction:column; gap:10px; max-height:56dvh; overflow-y:auto; padding-right:4px; }
     .msg { padding:10px 12px; border-radius:10px; background:var(--card); border:1px solid var(--border); white-space:pre-wrap; word-break:break-word; font-size:13.5px; line-height:1.5; }
-    .msg.user { border-left:3px solid var(--accent); }
-    .msg.hitl { border-left:3px solid var(--warn); background:#2A2417; }
+    .msg.user { background:var(--qio-selection); }
+    .msg.hitl { border-color:var(--warn); background:var(--qio-warning-soft); }
     .muted { color:var(--muted); font-size:12px; }
+    :where(button,input):focus-visible { outline:2px solid var(--qio-focus); outline-offset:2px; }
+    button:disabled { opacity:.55; cursor:default; }
     .hidden { display:none !important; }
   </style>
 </head>

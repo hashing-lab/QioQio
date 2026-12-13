@@ -559,9 +559,53 @@ impl DesktopStore {
         removed
     }
 
-    /// 打开 Schedule 管理/新建弹窗（传入 `Some(id)` 进入编辑态）。
-    pub fn open_schedule_modal(&mut self, editing_id: Option<String>) {
-        self.schedule_modal_open = true;
+    pub fn open_schedules_page(&mut self) {
+        self.enter_schedules_page();
+        self.schedule_page = SchedulePage::List;
+        self.schedule_delete_target = None;
+    }
+
+    pub(crate) fn open_schedule_history(&mut self, scope: Option<ScheduleHistoryScope>) {
+        self.enter_schedules_page();
+        let history = &mut self.schedule_history;
+        if history.scope != scope {
+            history.filter = ScheduleHistoryFilter::All;
+            history.selected = None;
+            history.visible_limit = None;
+            history.scope = scope;
+        }
+        history.focus_run_id = None;
+        self.schedule_page = SchedulePage::History;
+        self.schedule_delete_target = None;
+    }
+
+    /// Navigate only; the recorded run identity is never used to launch a task.
+    pub(crate) fn open_observed_schedule_run(&mut self, id: &str, run_id: Option<&str>) -> bool {
+        let Some(task) = self.scheduled_tasks.iter().find(|task| task.id == id) else {
+            return false;
+        };
+        let scope = ScheduleHistoryScope { id: task.id.clone(), title: task.title.clone() };
+        self.open_schedule_history(Some(scope));
+        self.schedule_history.filter = ScheduleHistoryFilter::All;
+        self.schedule_history.selected = None;
+        self.schedule_history.visible_limit = None;
+        self.schedule_history.focus_run_id = run_id.map(str::to_owned);
+        true
+    }
+
+    pub(crate) fn visible_daemon_schedule_history(&self) -> &[ScheduleRunRecord] {
+        let matching = self.http_client.gateway_config().is_some_and(|gateway| {
+            self.schedule_history_endpoint.as_deref() == Some(gateway.base_url.trim_end_matches('/'))
+        });
+        if matching { &self.schedule_recent_runs } else { &[] }
+    }
+
+    /// Open the focused editor directly for a new or existing schedule.
+    pub fn open_schedule_editor(&mut self, editing_id: Option<String>) {
+        self.enter_schedules_page();
+        self.schedule_page = SchedulePage::Editor;
+        self.schedule_advanced_open = false;
+        self.schedule_delete_target = None;
         if let Some(id) = editing_id
             && let Some(existing) = self.scheduled_tasks.iter().find(|s| s.id == id).cloned()
         {
@@ -627,9 +671,23 @@ impl DesktopStore {
         }
     }
 
-    pub fn close_schedule_modal(&mut self) {
-        self.schedule_modal_open = false;
+    fn enter_schedules_page(&mut self) {
+        if self.primary_mode != PrimaryMode::Schedules {
+            self.schedule_capture_workspace_scroll = self.primary_mode == PrimaryMode::Workspace;
+            self.navigate_to_mode(PrimaryMode::Schedules, 0.0, false);
+        }
+    }
+
+    pub fn leave_schedules_page(&mut self) {
+        if self.primary_mode != PrimaryMode::Schedules {
+            return;
+        }
+        self.schedule_capture_workspace_scroll = false;
+        self.schedule_delete_target = None;
         self.schedule_draft.error = None;
+        if self.navigate_page_back().is_none() {
+            self.primary_mode = PrimaryMode::Workspace;
+        }
     }
 
     /// 将来自 `qioqiod` 的全量定时任务快照镜像至本地内存与 SQLite；
@@ -639,47 +697,74 @@ impl DesktopStore {
         schedules: Vec<ScheduledTask>,
         recent_runs: Vec<ScheduleRunRecord>,
     ) -> Vec<ScheduledTask> {
-        let daemon_ids: std::collections::HashSet<&str> =
-            schedules.iter().map(|s| s.id.as_str()).collect();
-        self.offline_dirty_schedule_ids
-            .retain(|id| !daemon_ids.contains(id.as_str()));
-
-        let mut pending_push = Vec::new();
-        for local in &self.scheduled_tasks {
-            if self.offline_dirty_schedule_ids.contains(&local.id)
-                && !daemon_ids.contains(local.id.as_str())
-            {
-                pending_push.push(local.clone());
-            }
+        if self.http_client.gateway_config().is_none() {
+            return Vec::new();
         }
-
+        let daemon_ids: std::collections::HashSet<&str> =
+            schedules.iter().map(|t| t.id.as_str()).collect();
+        let gateway = self.http_client.gateway_config();
+        let endpoint = gateway.as_ref().map(|cfg| cfg.base_url.trim_end_matches('/'));
+        let pending_push: Vec<_> = endpoint.and_then(|endpoint| self.db.load_owned_schedules(Some(endpoint), true).ok())
+            .unwrap_or_default().into_iter()
+            .filter(|task| !daemon_ids.contains(task.id.as_str())).collect();
+        if let Some(endpoint) = endpoint {
+            for task in &schedules {
+                if let Err(err) = self.db.save_daemon_schedule_cache(endpoint, task, false) {
+                    tracing::warn!(%err, "could not persist daemon schedule cache");
+                }
+            }
+            let _ = self.db.prune_daemon_schedule_cache(endpoint, &schedules);
+        }
+        self.offline_dirty_schedule_ids.retain(|id| !daemon_ids.contains(id.as_str()));
         let mut merged = schedules;
         merged.extend(pending_push.iter().cloned());
         self.scheduled_tasks = merged;
+        self.observe_daemon_schedule_failures(endpoint, &recent_runs);
+        self.schedule_history_endpoint = endpoint.map(str::to_owned);
         self.schedule_recent_runs = recent_runs;
-        let _ = self.db.replace_scheduled_tasks(&self.scheduled_tasks);
         pending_push
+    }
+
+    fn cache_authoritative_schedule(&mut self, task: ScheduledTask) {
+        if let Some(gateway) = self.http_client.gateway_config() {
+            let result = self.db.save_daemon_schedule_cache(gateway.base_url.trim_end_matches('/'), &task, false);
+            if let Err(err) = result {
+                tracing::warn!(%err, "could not save daemon schedule");
+                return;
+            }
+            self.scheduled_tasks.retain(|item| item.id != task.id);
+            self.scheduled_tasks.push(task);
+        }
     }
 
     /// 本地新增或更新单条定时任务并持久化至 SQLite。
     pub fn upsert_local_schedule(&mut self, task: ScheduledTask) {
-        if let Some(slot) = self.scheduled_tasks.iter_mut().find(|s| s.id == task.id) {
-            *slot = task.clone();
-        } else {
-            self.scheduled_tasks.push(task.clone());
+        if let Err(err) = self.db.upsert_scheduled_task(&task) {
+            let locale = self.active_locale();
+            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "计划未保存"), Some(err.to_string()));
+            return;
         }
-        let _ = self.db.upsert_scheduled_task(&task);
+        self.scheduled_tasks.retain(|existing| existing.id != task.id);
+        self.scheduled_tasks.push(task);
     }
 
     /// 本地删除定时任务并持久化至 SQLite。
     pub fn remove_local_schedule(&mut self, id: &str) {
+        if let Err(err) = self.db.delete_scheduled_task(id) {
+            let locale = self.active_locale();
+            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not deleted locally", "未能删除本地计划"), Some(err.to_string()));
+            return;
+        }
         self.scheduled_tasks.retain(|s| s.id != id);
         self.offline_dirty_schedule_ids.remove(id);
-        let _ = self.db.delete_scheduled_task(id);
     }
 
     /// 本地模式启动恢复：重置崩溃/退出遗留的 `Running`/`Queued` 僵死任务，并执行防惊群过期校准。
     pub fn calibrate_local_missed_schedules(&mut self, now_ms: i64) {
+        if self.http_client.gateway_config().is_some() { return; }
+        let Ok(local_tasks) = self.db.load_owned_schedules(None, false) else { return; };
+        self.scheduled_tasks = local_tasks;
+        let before = self.scheduled_tasks.clone();
         let mut dirty = false;
         for task in &mut self.scheduled_tasks {
             if matches!(
@@ -687,19 +772,11 @@ impl DesktopStore {
                 ScheduleRunStatus::Running | ScheduleRunStatus::Queued
             ) {
                 task.last_status = ScheduleRunStatus::Failed;
-                task.last_error = Some("Interrupted by app restart".to_owned());
+                task.last_error = Some("Run outcome unknown after desktop restart; schedule paused".to_owned());
                 task.updated_at_ms = now_ms;
-                if task.enabled
-                    && task.next_run_at_ms.is_none_or(|next| {
-                        now_ms.saturating_sub(next) > qioqio_contract::MISSED_RUN_GRACE_MS
-                    })
-                {
-                    task.next_run_at_ms =
-                        compute_next_run_ms(&task.trigger, now_ms, task.tz_offset_secs);
-                    if task.next_run_at_ms.is_none() {
-                        task.enabled = false;
-                    }
-                }
+                task.active_run_id = None;
+                task.enabled = false;
+                task.next_run_at_ms = None;
                 dirty = true;
             }
             if !task.enabled {
@@ -719,20 +796,29 @@ impl DesktopStore {
             }
         }
         if dirty {
-            let _ = self.db.replace_scheduled_tasks(&self.scheduled_tasks);
+            if !self.persist_local_schedule_changes(before, None) {
+                return;
+            }
         }
     }
 
     /// 本地离线模式下认领已到期的启用任务（先执行运行期僵死 `Running` 自愈与休眠唤醒防惊群校准）。
     pub fn claim_due_local_schedules(&mut self, now_ms: i64) -> Vec<ScheduledTask> {
+        if self.http_client.gateway_config().is_some() { return Vec::new(); }
+        let Ok(local_tasks) = self.db.load_owned_schedules(None, false) else { return Vec::new(); };
+        self.scheduled_tasks = local_tasks;
+        let before = self.scheduled_tasks.clone();
         let mut dirty = false;
         for task in &mut self.scheduled_tasks {
-            if task.last_status == ScheduleRunStatus::Running {
+            if matches!(task.last_status, ScheduleRunStatus::Running | ScheduleRunStatus::Queued) {
                 let started = task.last_run_at_ms.unwrap_or(task.updated_at_ms);
                 if now_ms.saturating_sub(started) > STALE_RUNNING_TIMEOUT_MS {
                     task.last_status = ScheduleRunStatus::Failed;
-                    task.last_error = Some("Run timed out without reporting completion".to_owned());
+                    task.last_error = Some("Run outcome unknown after timeout; schedule paused".to_owned());
                     task.updated_at_ms = now_ms;
+                    task.active_run_id = None;
+                    task.enabled = false;
+                    task.next_run_at_ms = None;
                     dirty = true;
                 }
             }
@@ -754,12 +840,13 @@ impl DesktopStore {
 
         let mut claimed = Vec::new();
         for task in &mut self.scheduled_tasks {
-            if !task.enabled || task.last_status == ScheduleRunStatus::Running {
+            if !task.enabled || task.active_run_id.is_some() || matches!(task.last_status, ScheduleRunStatus::Running | ScheduleRunStatus::Queued) {
                 continue;
             }
             if task.next_run_at_ms.is_some_and(|next| next <= now_ms) {
                 task.last_run_at_ms = Some(now_ms);
                 task.last_status = ScheduleRunStatus::Running;
+                task.active_run_id = Some(format!("local-run-{}", Uuid::new_v4()));
                 task.last_error = None;
                 task.run_count = task.run_count.saturating_add(1);
                 task.updated_at_ms = now_ms;
@@ -778,11 +865,66 @@ impl DesktopStore {
                 dirty = true;
             }
         }
-        if dirty {
-            let _ = self.db.replace_scheduled_tasks(&self.scheduled_tasks);
+        if dirty && !self.persist_local_schedule_changes(before, Some(qioqio_contract::ScheduleRunOrigin::Timer)) {
+            return Vec::new();
         }
         claimed
     }
+
+    fn persist_local_schedule_changes(
+        &mut self, before: Vec<ScheduledTask>, origin: Option<qioqio_contract::ScheduleRunOrigin>,
+    ) -> bool {
+        let changes: Vec<_> = before.iter().zip(&self.scheduled_tasks)
+            .filter(|(prior, next)| prior != next).collect();
+        if let Err(err) = self.db.update_local_schedule_states(&changes, origin) {
+            self.scheduled_tasks = self.db.load_owned_schedules(None, false).unwrap_or(before);
+            let locale = self.active_locale();
+            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule state was not saved", "调度状态未保存"), Some(err.to_string()));
+            return false;
+        }
+        if changes.iter().any(|(prior, next)| {
+            next.active_run_id.as_deref().or(prior.active_run_id.as_deref())
+                .is_some_and(|id| id.starts_with("local-run-"))
+                || (next.last_status == ScheduleRunStatus::Missed && next.next_run_at_ms != prior.next_run_at_ms)
+        }) {
+            self.refresh_local_schedule_history();
+        }
+        true
+    }
+
+    pub(crate) fn refresh_local_schedule_history(&mut self) {
+        let Ok(mut records) = self.db.load_local_schedule_runs() else {
+            return;
+        };
+        // The local runtime may provide an in-session summary in addition to the
+        // durable timestamps, outcome, and error. Do not discard it on a refresh.
+        for record in &mut records {
+            if record.summary.is_none()
+                && let Some(previous) = self.schedule_local_recent_runs.iter().find(|previous| {
+                    previous.id == record.id && previous.schedule_id == record.schedule_id
+                })
+            {
+                record.summary.clone_from(&previous.summary);
+            }
+        }
+        self.schedule_local_recent_runs = records;
+    }
+
+    fn claim_local_schedule_now(&mut self, id: &str, now_ms: i64) -> Option<ScheduledTask> {
+        let before = self.scheduled_tasks.clone();
+        let task = self.scheduled_tasks.iter_mut().find(|task| task.id == id)?;
+        if task.active_run_id.is_some() || matches!(task.last_status, ScheduleRunStatus::Running | ScheduleRunStatus::Queued) {
+            return None;
+        }
+        task.active_run_id = Some(format!("local-run-{}", Uuid::new_v4()));
+        task.last_status = ScheduleRunStatus::Running;
+        task.last_error = None;
+        task.last_run_at_ms = Some(now_ms);
+        task.updated_at_ms = now_ms;
+        let claimed = task.clone();
+        self.persist_local_schedule_changes(before, Some(qioqio_contract::ScheduleRunOrigin::Manual)).then_some(claimed)
+    }
+
 
     /// 构造基于当前弹窗输入值的 `ScheduleTrigger`（用于表单提交与“未来 3 次触发预览”）。
     pub fn parse_draft_trigger(
@@ -931,9 +1073,9 @@ impl DesktopStore {
 impl AppState {
     /// 从 `qioqiod` 拉取最新定时任务列表并镜像至本地 SQLite。
     pub fn refresh_schedules_from_daemon(&self, cx: &mut Context<Self>) {
-        if self.store.http_client.gateway_config().is_none() {
-            return;
-        }
+        let Some(gateway) = self.store.http_client.gateway_config() else { return; };
+        if self.store.schedule_claim_in_flight { return; }
+        let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
         let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
@@ -943,10 +1085,10 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(snap)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
-                    let pending = this
-                        .store
-                        .apply_daemon_schedules_snapshot(snap.schedules, snap.recent_runs);
-                    this.sync_offline_schedules_to_daemon(pending, cx);
+                    if this.store.schedule_claim_in_flight || !this.store.http_client.gateway_config()
+                        .is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint) { return; }
+                    this.store.schedule_daemon_confirmed = true;
+                    this.store.apply_daemon_schedules_snapshot(snap.schedules, snap.recent_runs);
                     cx.notify();
                 });
             }
@@ -1055,13 +1197,15 @@ impl AppState {
         } else {
             self.create_schedule_live(req, cx);
         }
-        self.store.close_schedule_modal();
+        self.store.open_schedules_page();
         cx.notify();
         true
     }
 
     /// 创建定时任务（优先同步 `qioqiod`，离线自动落本地 SQLite）。
-    pub fn create_schedule_live(&mut self, req: CreateScheduleRequest, cx: &mut Context<Self>) {
+    pub fn create_schedule_live(&mut self, mut req: CreateScheduleRequest, cx: &mut Context<Self>) {
+        // A timeout may hide a successful daemon write. Retrying must use the same ID.
+        req.id.get_or_insert_with(|| format!("sched-{}", Uuid::new_v4()));
         let locale = self.store.active_locale();
         let now_ms = Utc::now().timestamp_millis();
         if self.store.http_client.gateway_config().is_some() {
@@ -1078,7 +1222,7 @@ impl AppState {
                         match res {
                             Ok(created) => {
                                 let title = created.title.clone();
-                                this.store.upsert_local_schedule(created);
+                                this.store.cache_authoritative_schedule(created);
                                 this.store.push_toast(
                                     ToastLevel::Success,
                                     tr(locale, "Schedule Created", "已创建定时任务"),
@@ -1086,7 +1230,8 @@ impl AppState {
                                 );
                             }
                             Err(_) => {
-                                // Daemon 不可达时优雅回退本地落盘
+                                this.store.schedule_daemon_confirmed = false;
+                                // Daemon 无法确认时只暂存计划，不接管执行。
                                 this.create_schedule_local_fallback(req, now_ms);
                             }
                         }
@@ -1141,10 +1286,19 @@ impl AppState {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        self.store
-            .offline_dirty_schedule_ids
-            .insert(task.id.clone());
-        self.store.upsert_local_schedule(task);
+        if let Some(gateway) = self.store.http_client.gateway_config() {
+            let endpoint = gateway.base_url.trim_end_matches('/');
+            if let Err(err) = self.store.db.save_daemon_schedule_cache(endpoint, &task, true) {
+                self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "计划未保存"), Some(err.to_string()));
+                return;
+            }
+            self.store.offline_dirty_schedule_ids.insert(task.id.clone());
+        } else if let Err(err) = self.store.db.upsert_scheduled_task(&task) {
+            self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "计划未保存"), Some(err.to_string()));
+            return;
+        }
+        self.store.scheduled_tasks.retain(|item| item.id != task.id);
+        self.store.scheduled_tasks.push(task);
         self.store.push_toast(
             ToastLevel::Success,
             tr(locale, "Schedule Created", "已创建定时任务"),
@@ -1159,6 +1313,28 @@ impl AppState {
         req: UpdateScheduleRequest,
         cx: &mut Context<Self>,
     ) {
+        if self.store.http_client.gateway_config().is_some() {
+            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            rt.spawn(async move {
+                let _ = tx.send(client.update_schedule(&id, &req).await);
+            });
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let response = rx.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if let Ok(Ok(updated)) = response {
+                        this.store.cache_authoritative_schedule(updated);
+                    } else {
+                        let locale = this.store.active_locale();
+                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule change not confirmed", "计划修改未确认"), None);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let now_ms = Utc::now().timestamp_millis();
         // 先乐观更新本地，确保 UI 零延迟响应
         if let Some(existing) = self.store.scheduled_tasks.iter().find(|s| s.id == id).cloned() {
@@ -1196,24 +1372,6 @@ impl AppState {
             self.store.upsert_local_schedule(next);
         }
         cx.notify();
-
-        if self.store.http_client.gateway_config().is_some() {
-            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            rt.spawn(async move {
-                let _ = tx.send(client.update_schedule(&id, &req).await);
-            });
-            let weak = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                if let Ok(Ok(updated)) = rx.await {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.store.upsert_local_schedule(updated);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
     }
 
     pub fn toggle_schedule_enabled_live(&mut self, id: String, cx: &mut Context<Self>) {
@@ -1237,23 +1395,36 @@ impl AppState {
     }
 
     pub fn delete_schedule_live(&mut self, id: String, cx: &mut Context<Self>) {
-        self.store.remove_local_schedule(&id);
-        cx.notify();
         if self.store.http_client.gateway_config().is_some() {
             let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
-            rt.spawn(async move {
-                let _ = client.delete_schedule(&id).await;
-            });
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let target = id.clone();
+            rt.spawn(async move { let _ = tx.send(client.delete_schedule(&target).await); });
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let result = rx.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if matches!(result, Ok(Ok(()))) {
+                        this.store.remove_local_schedule(&id);
+                    } else {
+                        let locale = this.store.active_locale();
+                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule deletion not confirmed", "计划删除未确认"), None);
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        } else {
+            self.store.remove_local_schedule(&id);
+            cx.notify();
         }
     }
 
     /// 立即手动运行指定定时任务。
     pub fn run_schedule_now_live(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(task) = self.store.scheduled_tasks.iter().find(|s| s.id == id).cloned() else {
-            return;
-        };
-        if self.store.http_client.gateway_config().is_some() {
-            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        if let Some(gateway) = self.store.http_client.gateway_config() {
+            let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
+            let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else { return; };
+            let rt = self.store.runtime.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let id_clone = id.clone();
             rt.spawn(async move {
@@ -1263,7 +1434,10 @@ impl AppState {
             cx.spawn(async move |_, cx| {
                 if let Ok(Ok((triggered, dispatched_by))) = rx.await {
                     let _ = weak.update(cx, |this, cx| {
-                        this.store.upsert_local_schedule(triggered.clone());
+                        if !this.store.http_client.gateway_config().is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint) {
+                            return;
+                        }
+                        this.store.cache_authoritative_schedule(triggered.clone());
                         if dispatched_by == "desktop" {
                             this.dispatch_claimed_schedule(triggered, cx);
                         } else {
@@ -1278,7 +1452,12 @@ impl AppState {
                     });
                 } else {
                     let _ = weak.update(cx, |this, cx| {
-                        this.dispatch_claimed_schedule(task, cx);
+                        let locale = this.store.active_locale();
+                        this.store.push_toast(
+                            ToastLevel::Warning,
+                            tr(locale, "Schedule start not confirmed", "运行未确认"),
+                            Some(tr(locale, "Check the daemon run history before trying again.", "请先核对后台运行记录再试，避免重复执行。").into()),
+                        );
                         cx.notify();
                     });
                 }
@@ -1286,7 +1465,9 @@ impl AppState {
             .detach();
             return;
         }
-        self.dispatch_claimed_schedule(task, cx);
+        if let Some(task) = self.store.claim_local_schedule_now(&id, Utc::now().timestamp_millis()) {
+            self.dispatch_claimed_schedule(task, cx);
+        }
         cx.notify();
     }
 
@@ -1294,7 +1475,12 @@ impl AppState {
     /// - `qioqiod` 在线：发送 `/api/schedules/client-lease` 心跳并认领活跃对话的到期任务；
     /// - `qioqiod` 离线：运行本地 SQLite 到期检查并安全派发。
     pub fn tick_schedules_live(&mut self, cx: &mut Context<Self>) {
-        if self.store.http_client.gateway_config().is_some() {
+        self.check_readme_notices_live(cx);
+        if let Some(gateway) = self.store.http_client.gateway_config() {
+            if self.store.schedule_claim_in_flight {
+                return;
+            }
+            let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
             let thread_ids: Vec<String> = self
                 .store
                 .threads
@@ -1310,30 +1496,38 @@ impl AppState {
                 project_ids,
                 ttl_ms: 15_000,
             };
-            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+            let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else { return; };
+            self.store.schedule_claim_in_flight = true;
+            let rt = self.store.runtime.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             rt.spawn(async move {
                 let _ = tx.send(client.claim_client_schedules(&lease_req).await);
             });
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
-                if let Ok(Ok(resp)) = rx.await {
-                    let _ = weak.update(cx, |this, cx| {
-                        let pending = this
-                            .store
-                            .apply_daemon_schedules_snapshot(resp.schedules, resp.recent_runs);
+                let response = rx.await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.schedule_claim_in_flight = false;
+                    if !this.store.http_client.gateway_config().is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint) {
+                        return;
+                    }
+                    this.store.schedule_daemon_confirmed = matches!(&response, Ok(Ok(_)));
+                    if let Ok(Ok(resp)) = response {
+                        let pending = this.store.apply_daemon_schedules_snapshot(resp.schedules, resp.recent_runs);
+                        this.flush_schedule_receipts(&endpoint, cx);
                         this.sync_offline_schedules_to_daemon(pending, cx);
                         for task in resp.claimed {
                             this.dispatch_claimed_schedule(task, cx);
                         }
-                        cx.notify();
-                    });
-                }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
             return;
         }
 
+        self.store.schedule_daemon_confirmed = false;
         let now_ms = Utc::now().timestamp_millis();
         let due = self.store.claim_due_local_schedules(now_ms);
         for task in due {
@@ -1346,6 +1540,27 @@ impl AppState {
     /// - 空闲时直接在目标对话内发起流式回合，**不抢占当前活动对话焦点，不永久改写线程 `work_mode`**；
     /// - 将 `turn_id -> schedule_id` 登记到 `active_schedule_turns`，在回合真正完成/出错/取消时回写终态。
     pub fn dispatch_claimed_schedule(&mut self, task: ScheduledTask, cx: &mut Context<Self>) {
+        let Some(run_id) = task.active_run_id.as_deref() else { return; };
+        if !run_id.starts_with("local-run-") {
+            let Some(cfg) = self.store.http_client.gateway_config() else { return; };
+            let endpoints = &mut self.store.schedule_run_endpoints;
+            if endpoints.contains_key(run_id) {
+                return;
+            }
+            endpoints.insert(run_id.to_owned(), cfg.base_url.trim_end_matches('/').to_owned());
+        }
+        if task.project_root.as_deref().is_some_and(|path| !std::path::Path::new(path).is_dir()) {
+            self.report_schedule_status_live(&task.id, Some(run_id), ScheduleRunStatus::Failed, None,
+                Some("Scheduled project directory is unavailable".into()), cx);
+            return;
+        }
+        if task.thread_id.as_ref().is_some_and(|id| !self.store.threads.iter().any(|thread| thread.id == *id && !thread.archived))
+            || (!task.project_id.is_empty() && !self.store.projects.iter().any(|project| project.id == task.project_id))
+        {
+            self.report_schedule_status_live(&task.id, Some(run_id), ScheduleRunStatus::Failed, None,
+                Some("Scheduled project or conversation is no longer available".into()), cx);
+            return;
+        }
         let locale = self.store.active_locale();
         let prev_active = self.store.active_thread_id.clone();
         let target_tid = task
@@ -1453,6 +1668,17 @@ impl AppState {
         let Some(sched_id) = item.schedule_id else {
             return;
         };
+        let Some(run) = item.schedule_run_id.as_deref() else { return; };
+        if !self.store.scheduled_tasks.iter().any(|task| task.id == sched_id && task.active_run_id.as_deref() == Some(run)) {
+            return;
+        }
+        if run.starts_with("local-run-") {
+            if self.store.http_client.gateway_config().is_some() { return; }
+        } else if !self.store.http_client.gateway_config().is_some_and(|cfg| {
+            self.store.schedule_run_endpoints.get(run).is_some_and(|endpoint| endpoint == cfg.base_url.trim_end_matches('/'))
+        }) {
+            return;
+        }
         if let Some(job) = self
             .store
             .prepare_scheduled_turn_for_thread(thread_id, &item.text)
@@ -1493,6 +1719,9 @@ impl AppState {
         let Some((schedule_id, run_id)) = self.store.active_schedule_turns.remove(turn_id) else {
             return;
         };
+        if let Some(id) = run_id.as_deref().filter(|id| id.starts_with("local-run-")) {
+            self.store.save_observed_schedule_review(&schedule_id, id, thread_id, turn_id);
+        }
         match outcome {
             Ok(()) => {
                 let snippet = self
@@ -1544,56 +1773,110 @@ impl AppState {
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let Some(run_id) = run_id else { return; };
         let now_ms = Utc::now().timestamp_millis();
-        if let Some(t) = self.store.scheduled_tasks.iter_mut().find(|s| s.id == id) {
-            t.last_status = status;
-            t.last_error = error.clone();
-            t.updated_at_ms = now_ms;
-            let _ = self.store.db.upsert_scheduled_task(t);
-        }
-        if matches!(status, ScheduleRunStatus::Succeeded | ScheduleRunStatus::Failed) {
-            self.store.schedule_recent_runs.insert(
-                0,
-                ScheduleRunRecord {
-                    id: format!("run-{}", &Uuid::new_v4().to_string()[..8]),
-                    schedule_id: id.to_owned(),
-                    started_at_ms: now_ms,
-                    finished_at_ms: Some(now_ms),
-                    status,
-                    executor: "desktop".to_owned(),
-                    summary: summary.clone(),
-                    error: error.clone(),
-                },
-            );
-            if self.store.schedule_recent_runs.len() > 100 {
-                self.store.schedule_recent_runs.truncate(100);
-            }
-        }
-        if self.store.http_client.gateway_config().is_some() {
-            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
-            let id_owned = id.to_owned();
-            let finished_at_ms = (!matches!(
-                status,
-                ScheduleRunStatus::Running | ScheduleRunStatus::Queued
-            ))
-            .then_some(now_ms);
-            let req = ReportScheduleRunRequest {
-                status,
-                run_id: run_id.map(str::to_owned),
-                executor: Some("desktop".to_owned()),
-                summary,
-                error,
-                finished_at_ms,
+        let terminal = matches!(status, ScheduleRunStatus::Succeeded | ScheduleRunStatus::Failed);
+        let local = run_id.starts_with("local-run-");
+        if !local && terminal {
+            let Some(endpoint) = self.store.schedule_run_endpoints.get(run_id).cloned() else { return; };
+            let receipt = ReportScheduleRunRequest {
+                status, run_id: Some(run_id.to_owned()), executor: Some("desktop".into()),
+                summary, error, finished_at_ms: Some(now_ms),
             };
-            rt.spawn(async move {
-                let _ = client.report_schedule_run(&id_owned, &req).await;
-            });
+            if let Err(err) = self.store.db.save_schedule_receipt(&endpoint, id, run_id, &receipt) {
+                let locale = self.store.active_locale();
+                self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule result could not be recorded", "定时任务结果未能保存"), Some(err.to_string()));
+            } else {
+                self.store.schedule_run_endpoints.remove(run_id);
+                self.store.schedule_receipts_waiting = self.store.db.load_schedule_receipts(&endpoint).map_or(1, |pending| pending.len());
+            }
+            // Reconcile against the next authoritative daemon snapshot before sending a receipt.
+            cx.notify();
+            return;
+        }
+        if !local {
+            // The daemon's active run already prevents duplicate claims. Keep the
+            // queued stage local; never let a late transient receipt overtake terminal status.
+            if let Some(task) = self.store.scheduled_tasks.iter_mut().find(|task| task.id == id && task.active_run_id.as_deref() == Some(run_id)) {
+                task.last_status = status;
+            }
+            cx.notify();
+            return;
+        }
+        let before = self.store.scheduled_tasks.clone();
+        let Some(task) = self.store.scheduled_tasks.iter_mut()
+            .find(|task| task.id == id && task.active_run_id.as_deref() == Some(run_id)) else { return; };
+        task.last_status = status;
+        task.last_error = error.clone();
+        task.updated_at_ms = now_ms;
+        if terminal {
+            task.active_run_id = None;
+        }
+        if self.store.persist_local_schedule_changes(before, None) && terminal
+            && let Some(record) = self.store.schedule_local_recent_runs.iter_mut().find(|record| {
+                record.id == run_id && record.schedule_id == id
+            })
+        {
+            record.summary = summary;
+            if status == ScheduleRunStatus::Failed {
+                self.store.push_schedule_failure_notice(1);
+            }
         }
         cx.notify();
     }
 
+    fn flush_schedule_receipts(&mut self, endpoint: &str, cx: &mut Context<Self>) {
+        if self.store.schedule_receipts_in_flight { return; }
+        let Ok(receipts) = self.store.db.load_schedule_receipts(endpoint) else { return; };
+        let mut send = Vec::new();
+        let mut waiting = receipts.len();
+        for (id, run, receipt) in receipts {
+            if self.store.schedule_recent_runs.iter().any(|rec| rec.schedule_id == id && rec.id == run
+                && rec.finished_at_ms.is_some() && rec.status == receipt.status)
+            {
+                if self.store.db.remove_schedule_receipt(endpoint, &id, &run).is_ok() {
+                    waiting -= 1;
+                }
+            } else if self.store.scheduled_tasks.iter().any(|task| task.id == id && task.active_run_id.as_deref() == Some(run.as_str())) {
+                send.push((id, run, receipt));
+            }
+        }
+        self.store.schedule_receipts_waiting = waiting;
+        if send.is_empty() { return; }
+        let Some(client) = self.store.http_client.for_schedule_endpoint(endpoint) else { return; };
+        self.store.schedule_receipts_in_flight = true;
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn(async move {
+            let mut acknowledged = Vec::new();
+            for (id, run, receipt) in send {
+                if client.report_schedule_run(&id, &receipt).await.is_ok() {
+                    acknowledged.push((id, run));
+                }
+            }
+            let _ = tx.send(acknowledged);
+        });
+        let weak = cx.entity().downgrade();
+        let endpoint = endpoint.to_owned();
+        cx.spawn(async move |_, cx| {
+            let acknowledged = rx.await.unwrap_or_default();
+            let _ = weak.update(cx, |this, cx| {
+                this.store.schedule_receipts_in_flight = false;
+                for (id, run) in acknowledged {
+                    let _ = this.store.db.remove_schedule_receipt(&endpoint, &id, &run);
+                }
+                if this.store.http_client.gateway_config().is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint) {
+                    if let Ok(pending) = this.store.db.load_schedule_receipts(&endpoint) {
+                        this.store.schedule_receipts_waiting = pending.len();
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     /// 处理 Composer `/schedule` 斜杠命令：
-    /// - `/schedule` / `/schedule list` → 打开 Schedule 管理弹窗
+    /// - `/schedule` / `/schedule list` → 打开定时计划页
     /// - `/schedule add in 10m <prompt>`
     /// - `/schedule add every 30m <prompt>`
     /// - `/schedule add cron "0 9 * * 1-5" <prompt>`
@@ -1602,7 +1885,7 @@ impl AppState {
         let locale = self.store.active_locale();
         let trimmed = raw_arg.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
-            self.store.open_schedule_modal(None);
+            self.store.open_schedules_page();
             self.refresh_schedules_from_daemon(cx);
             cx.notify();
             return;
@@ -1915,11 +2198,12 @@ pub(crate) fn parse_schedule_add_slash(
                 .ok_or_else(|| "Usage: /schedule add cron @daily <prompt>".to_owned())?
         } else {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() < 6 {
+            let fields = if parts.first().is_some_and(|part| part.starts_with("CRON_TZ=")) { 6 } else { 5 };
+            if parts.len() <= fields {
                 return Err("Usage: /schedule add cron \"0 9 * * 1-5\" <prompt>".to_owned());
             }
-            let joined_expr = parts[..5].join(" ");
-            let prompt = parts[5..].join(" ");
+            let joined_expr = parts[..fields].join(" ");
+            let prompt = parts[fields..].join(" ");
             let trig = ScheduleTrigger::Cron { expr: joined_expr };
             trig.validate()?;
             return Ok((trig, prompt));
@@ -1935,4 +2219,46 @@ pub(crate) fn parse_schedule_add_slash(
         return Ok((trig, p.to_owned()));
     }
     Err("Usage: /schedule add in 10m <prompt> | every 30m <prompt> | cron \"0 9 * * 1-5\" <prompt>".into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SchedulePage {
+    List,
+    History,
+    Editor,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ScheduleHistoryFilter {
+    #[default]
+    All,
+    InProgress,
+    NeedsAttention,
+    Succeeded,
+}
+
+impl ScheduleHistoryFilter {
+    pub(crate) fn includes(self, status: ScheduleRunStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::InProgress => matches!(status, ScheduleRunStatus::Queued | ScheduleRunStatus::Running),
+            Self::NeedsAttention => matches!(status, ScheduleRunStatus::Failed | ScheduleRunStatus::Missed),
+            Self::Succeeded => status == ScheduleRunStatus::Succeeded,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ScheduleHistoryScope {
+    pub(crate) id: String,
+    pub(crate) title: String,
+}
+
+#[derive(Default)]
+pub(crate) struct ScheduleHistoryViewState {
+    pub(crate) scope: Option<ScheduleHistoryScope>,
+    pub(crate) focus_run_id: Option<String>,
+    pub(crate) filter: ScheduleHistoryFilter,
+    pub(crate) selected: Option<String>,
+    pub(crate) visible_limit: Option<usize>,
 }

@@ -184,6 +184,7 @@ pub enum PrimaryMode {
     Integrations,
     Settings,
     CallTrace,
+    Schedules,
 }
 
 impl PrimaryMode {
@@ -197,6 +198,7 @@ impl PrimaryMode {
             Self::Resources => t(locale, UiText::ModeResources),
             Self::Integrations => t(locale, UiText::ModeIntegrations),
             Self::Settings => t(locale, UiText::ModeSettings),
+            Self::Schedules => tr(locale, "Schedules", "定时计划"),
             Self::CallTrace => crate::i18n::tr(locale, "Call Trace", "调用轨迹"),
         }
     }
@@ -523,6 +525,17 @@ pub struct DesktopStore {
     pub thread_milestones: HashMap<ThreadId, Vec<ThreadMilestone>>,
     pub scheduled_tasks: Vec<ScheduledTask>,
     pub schedule_recent_runs: Vec<ScheduleRunRecord>,
+    pub schedule_local_recent_runs: Vec<ScheduleRunRecord>,
+    pub(crate) schedule_review_links: HashMap<String, ScheduleReviewLink>,
+    pub(crate) review_line: Option<ReviewLineAnchor>,
+    pub(crate) schedule_history_endpoint: Option<String>,
+    pub(crate) schedule_history: ScheduleHistoryViewState,
+    pub(crate) schedule_notices: ScheduleNoticeState,
+    pub schedule_daemon_confirmed: bool,
+    pub schedule_receipts_waiting: usize,
+    schedule_claim_in_flight: bool,
+    schedule_receipts_in_flight: bool,
+    schedule_run_endpoints: HashMap<String, String>,
     /// Tracks `turn_id -> schedule_id` for truthful completion reporting when scheduled turns finish.
     pub active_schedule_turns: HashMap<String, (String, Option<String>)>,
     /// Tracks schedule IDs created/edited offline while `qioqiod` was unreachable so reconnect syncs them up.
@@ -530,7 +543,10 @@ pub struct DesktopStore {
     pub summary_expand: SummaryPanelExpandState,
     pub summary_prev_mode: SummaryPanelMode,
     pub summary_anim_generation: u64,
-    pub schedule_modal_open: bool,
+    pub(crate) schedule_capture_workspace_scroll: bool,
+    pub(crate) schedule_page: SchedulePage,
+    pub(crate) schedule_advanced_open: bool,
+    pub(crate) schedule_delete_target: Option<String>,
     pub schedule_draft: ScheduleDraftState,
     pub desktop_client_id: String,
     pub composer_chips: Vec<ContextChip>,
@@ -570,6 +586,7 @@ pub struct DesktopStore {
     pub page_nav_stack: Vec<NavSnapshot>,
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
+    pub(crate) right_tabs: right_tabs::RightTabs,
     pub diff_review_expanded: bool,
     pub blackboard_expanded: bool,
     pub blackboard_ui: BlackboardUiState,
@@ -686,6 +703,7 @@ pub struct DesktopStore {
 
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
+    pub(crate) children: child_threads::ChildThreads,
     pub(crate) local_sessions: HashMap<ThreadId, LiveTurnHandle>,
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
     pub(crate) local_session_status: HashMap<ThreadId, qioqio_daemon::local_session::LocalSessionStatus>,
@@ -814,6 +832,8 @@ mod composer_and_handoff;
 mod gateway_control;
 mod git_and_files;
 mod modules;
+pub(crate) mod child_threads;
+pub(crate) mod right_tabs;
 mod local_session;
 mod next_suggestion;
 mod oauth_and_env;
@@ -828,11 +848,13 @@ pub use turn_projection::sanitize_thinking_text;
 
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
-pub use composer_and_handoff::{
-    SpawnSlashArgs, build_spawn_subagent_prompt, parse_spawn_slash_args,
-};
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
+mod schedule_review;
+mod schedule_notices;
+use schedule_notices::ScheduleNoticeState;
+pub(crate) use schedule_review::{ReviewLineAnchor, ScheduleReviewLink};
+pub(crate) use summary_and_schedule::{ScheduleHistoryFilter, ScheduleHistoryScope, ScheduleHistoryViewState, SchedulePage};
 pub use summary_and_schedule::{
     ScheduleDraftState, ScheduleScope, ScheduleTriggerKind, SummaryPanelExpandState,
     SummaryQuickAddTarget, SummarySectionKind, local_tz_offset_secs,

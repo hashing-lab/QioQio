@@ -118,6 +118,8 @@ pub struct DesktopConfig {
     #[serde(default)]
     pub worktree_root_dir: Option<String>,
     pub auto_checkpoint: bool,
+    pub schedule_failure_notices: bool,
+    pub readme_notice_projects: Vec<String>,
     /// Show Codex-style automatic next-step ghost suggestions (`Tab` to accept) in empty Composer.
     pub auto_next_step_suggestion: bool,
     /// Enable M6 complexity-aware adaptive plugin routing (`QIOQIO_ADAPTIVE_PLUGINS=1`).
@@ -183,6 +185,8 @@ impl Default for DesktopConfig {
             default_work_mode: WorkMode::Act,
             worktree_prefix: "qioqio/".to_string(),
             worktree_root_dir: None,
+            schedule_failure_notices: false,
+            readme_notice_projects: Vec::new(),
             auto_checkpoint: true,
             auto_next_step_suggestion: true,
             adaptive_plugin_routing: false,

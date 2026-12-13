@@ -136,7 +136,7 @@ pub fn render_modules_popup_modal(
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::rgba(0x0000_0052))
+        .bg(palette.modal_scrim())
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.close_modules_popup();

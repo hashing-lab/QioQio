@@ -4,7 +4,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::i18n::{Locale, tr};
@@ -56,7 +56,7 @@ pub fn render_git_modal(
         .id("git-modal-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000088))
+        .bg(palette.modal_scrim())
         .flex()
         .items_center()
         .justify_center()
@@ -72,10 +72,7 @@ pub fn render_git_modal(
                 .w(px(520.0))
                 .p_4()
                 .gap_3()
-                .rounded_xl()
-                .bg(palette.bg_surface_elevated)
-                .border_1()
-                .border_color(palette.border)
+                .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                 .on_click(|_, _, _| {})
                 .child(
                     h_flex()

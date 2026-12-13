@@ -3,7 +3,7 @@ use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
@@ -81,7 +81,11 @@ pub fn render_sidebar(
     let expanded_project_lists = store.expanded_project_lists.clone();
     let pinned_open = store.pinned_group_open;
     let archived_open = store.archived_group_open;
-    let active_thread_id = store.active_thread_id.clone();
+    let active_thread_id = if active_mode == PrimaryMode::Schedules {
+        None
+    } else {
+        store.active_thread_id.clone()
+    };
     let quick_search_open = store.command_palette_open;
     let can_back = store.can_navigate_back() || !store.page_nav_stack.is_empty();
     let can_fwd = store.can_navigate_forward();
@@ -157,6 +161,7 @@ pub fn render_sidebar(
     let st_back = app_state.clone();
     let st_fwd = app_state.clone();
     let st_new = app_state.clone();
+    let st_schedules = app_state.clone();
     let st_set = app_state.clone();
     let st_search_top = app_state.clone();
     let st_search_unified = app_state.clone();
@@ -356,10 +361,7 @@ pub fn render_sidebar(
                         .w_full()
                         .h(px(36.0))
                         .px_3()
-                        .rounded_lg()
-                        .bg(palette.bg_surface)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                         .items_center()
                         .justify_between()
                         .hover(|s| {
@@ -399,7 +401,7 @@ pub fn render_sidebar(
                                     .id("sb-shortcut-new-thread")
                                     .px_1p5()
                                     .py(px(1.0))
-                                    .rounded(px(5.0))
+                                    .rounded(palette.controls.radius_sm)
                                     .bg(palette.bg_sidebar)
                                     .child(
                                         inline_label(new_shortcut, palette.fonts.micro, palette)
@@ -409,6 +411,33 @@ pub fn render_sidebar(
                             )
                         })
                         .test_support(),
+                )
+                .child(
+                    crate::ui::controls::control_button("sb-schedules", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)
+                    .w_full()
+                    .accessibility_label(tr(locale, "Schedules", "定时计划"))
+                    .selected(active_mode == PrimaryMode::Schedules)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2p5()
+                            .child(Icon::new(LucideIcon::CalendarClock).size(palette.icon(15.5)))
+                            .child(inline_label(
+                                tr(locale, "Schedules", "定时计划"),
+                                palette.fonts.sm,
+                                palette,
+                            )),
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_schedules.update(cx, |s, cx| {
+                            if s.store.primary_mode != PrimaryMode::Schedules {
+                                s.store.open_schedules_page();
+                                s.refresh_schedules_from_daemon(cx);
+                                cx.notify();
+                            }
+                        });
+                    }),
                 ),
         )
         // Main Scrollable Sidebar Content: Live sessions -> Pinned -> Projects Header + Grouped List

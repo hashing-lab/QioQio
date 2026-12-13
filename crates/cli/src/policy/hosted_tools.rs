@@ -18,13 +18,22 @@ tokio::task_local! {
     pub(super) static DELEGATION_CALL_ID: String;
 }
 
+type DesktopObserver = (
+    Arc<crate::interactive::hosted_state::HostedSessionState>,
+    Weak<RuntimePolicyPlugin>,
+);
+
 pub(crate) struct HostedDelegationProgress {
     meta: PluginMetadata,
     parent_session: Arc<dyn SessionState>,
+    desktop: Option<DesktopObserver>,
 }
 
 impl HostedDelegationProgress {
-    pub fn new(parent_session: Arc<dyn SessionState>) -> Self {
+    pub fn new(
+        parent_session: Arc<dyn SessionState>,
+        desktop: Option<DesktopObserver>,
+    ) -> Self {
         Self {
             meta: PluginMetadata {
                 id: "desktop_delegation_progress".to_owned(),
@@ -35,6 +44,7 @@ impl HostedDelegationProgress {
                     .to_owned(),
             },
             parent_session,
+            desktop,
         }
     }
 }
@@ -51,6 +61,12 @@ impl HarnessPlugin for HostedDelegationProgress {
         model: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
         if let Ok(call_id) = DELEGATION_CALL_ID.try_with(Clone::clone) {
+            if let Some((host, policy)) = &self.desktop
+                && ctx.session_id == *ctx.session.session_id()
+                && ctx.session_id != *self.parent_session.session_id()
+            {
+                host.children.observe(&call_id, &ctx.session, policy);
+            }
             self.parent_session
                 .append_event(EventEnvelope::new(
                     None,

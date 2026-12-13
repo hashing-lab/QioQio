@@ -22,6 +22,7 @@ pub mod git_diff;
 pub mod history;
 pub mod hitl;
 mod hosted_session;
+mod hosted_children;
 pub(crate) mod hosted_state;
 pub mod hud;
 pub mod inspect_catalog;

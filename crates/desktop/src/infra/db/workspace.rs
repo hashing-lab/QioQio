@@ -117,6 +117,13 @@ impl DesktopDb {
             }
         }
 
+        // Snapshot rebuild temporarily deletes and recreates surviving parents.
+        // Remove projections only for parents that are actually absent afterwards.
+        tx.execute(
+            "DELETE FROM child_conversation_views AS child
+             WHERE NOT EXISTS (SELECT 1 FROM threads WHERE id = child.parent_id)",
+            [],
+        )?;
         tx.commit()?;
         Self::record_audit(
             &conn,
@@ -372,8 +379,14 @@ impl DesktopDb {
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM child_conversation_views WHERE parent_id IN (SELECT id FROM threads WHERE project_id = ?1)",
+            params![project_id],
+        )?;
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        tx.commit()?;
         Self::record_audit(&conn, "DELETE_PROJECT", project_id);
         Ok(())
     }
@@ -453,8 +466,14 @@ impl DesktopDb {
     }
 
     pub fn delete_thread(&self, thread_id: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM child_conversation_views WHERE parent_id = ?1",
+            params![thread_id],
+        )?;
+        tx.execute("DELETE FROM threads WHERE id = ?1", params![thread_id])?;
+        tx.commit()?;
         Self::record_audit(&conn, "DELETE_THREAD", thread_id);
         Ok(())
     }

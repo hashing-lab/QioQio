@@ -67,7 +67,19 @@ async fn host(
     action: LocalSessionAction,
     work_mode: LocalWorkMode,
     script: Option<&Path>,
+    approve: impl FnMut(&LocalApproval) -> Option<usize>,
+) -> Vec<Value> {
+    host_with_input(workspace, action, work_mode, script, approve, |_| Vec::new(), 0).await
+}
+
+async fn host_with_input(
+    workspace: &Workspace,
+    action: LocalSessionAction,
+    work_mode: LocalWorkMode,
+    script: Option<&Path>,
     mut approve: impl FnMut(&LocalApproval) -> Option<usize>,
+    mut on_frame: impl FnMut(&Value) -> Vec<LocalSessionInput>,
+    delay_ms: u64,
 ) -> Vec<Value> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
     command
@@ -85,6 +97,7 @@ async fn host(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if delay_ms > 0 { command.env("QIOQIO_MOCK_RESPONSE_DELAY_MS", delay_ms.to_string()); }
     if let Some(script) = script {
         command.arg("--mock-script").arg(script);
     }
@@ -126,6 +139,9 @@ async fn host(
                     ))
                     .await
                     .unwrap();
+            }
+            for input in on_frame(&frame) {
+                stdin.write_all(&send(serde_json::to_value(input).unwrap())).await.unwrap();
             }
             frames.push(frame);
         }
@@ -625,4 +641,81 @@ async fn skill_contracts_and_redacted_spills_use_the_shared_host_pipeline() {
     for spill in spills {
         assert!(!std::fs::read_to_string(spill).unwrap().contains(sentinel));
     }
+}
+
+#[tokio::test]
+async fn desktop_child_receipt_requires_the_delegated_native_session() {
+    let ws = Workspace::new();
+    std::fs::write(ws.work().join("README.md"), "Documentation index").unwrap();
+    let script = ws.script(vec![
+        response("", vec![tool("switch", "switch_scenario", json!({
+            "scenario": "infinity", "reason": "Review project documentation"
+        }))]),
+        response("", vec![tool("docs", "spawn_subagent", json!({
+            "executor": "native", "strategy": "static_search", "task": "Review the documentation index"
+        }))]),
+        response("", vec![tool("first", "read", json!({"path": "README.md"}))]),
+        response("", vec![tool("second", "read", json!({"path": "README.md"}))]),
+        response("Index reviewed.", vec![]),
+        response("Review complete.", vec![]),
+    ]);
+    let note = "Only the documentation child should see 43108";
+    let mut child = None;
+    let frames = host_with_input(
+        &ws,
+        turn("Review the documentation."),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| panic!("unexpected approval"),
+        |frame| {
+            if frame["type"] != "local_child" || child.is_some() {
+                return vec![];
+            }
+            assert_eq!(frame["call_id"], "docs");
+            assert_eq!(frame["writable"], true);
+            let session = frame["session_id"].as_str().unwrap().to_owned();
+            assert_ne!(session, "docs");
+            child = Some(session.clone());
+            let msg = |id: String, request: &str| LocalSessionInput::MessageChild {
+                session_id: id,
+                request_id: request.into(),
+                message: note.into(),
+            };
+            vec![
+                msg("docs".into(), "wrong-call"),
+                msg("worker".into(), "wrong-role"),
+                msg(session, "ok"),
+            ]
+        },
+        90,
+    )
+    .await;
+    let id = child.unwrap();
+    let receipts: Vec<_> = frames
+        .iter()
+        .filter(|f| f["type"] == "local_child_receipt")
+        .collect();
+    assert_eq!(receipts.len(), 4, "{receipts:?}");
+    assert_eq!(receipts[0]["delivery"], "unavailable");
+    assert_eq!(receipts[1]["delivery"], "unavailable");
+    for receipt in &receipts[2..] {
+        assert_eq!(receipt["session_id"], id);
+        assert_eq!(receipt["request_id"], "ok");
+    }
+    assert_eq!(receipts[2]["delivery"], "queued");
+    assert_eq!(receipts[3]["delivery"], "received");
+    assert!(frames.iter().any(|f| f["type"] == "local_child_activity"
+        && f["session_id"] == id
+        && f["tool"] == "read"
+        && f["failed"] == false));
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f["type"] == "tool_call" && f["name"] == "spawn_subagent")
+            .count(),
+        1
+    );
+    let parent_log = std::fs::read_to_string(ws.session().join("events.jsonl")).unwrap();
+    assert!(!parent_log.contains(note));
+    eprintln!("Verified child {id} received the message without a parent history entry.");
 }

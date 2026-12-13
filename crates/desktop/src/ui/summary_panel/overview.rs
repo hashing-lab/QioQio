@@ -37,12 +37,14 @@ pub(super) struct OverviewRecord {
 #[derive(Clone)]
 enum Destination {
     Turn {
+        call: String,
         id: String,
         index: usize,
         status: ToolStatus,
     },
     Schedule {
         id: String,
+        run_id: Option<String>,
         running: bool,
     },
     File {
@@ -71,7 +73,7 @@ impl RecordKind {
         match self {
             Self::Subagent => tr(locale, "Subagents", "子代理"),
             Self::Artifact => tr(locale, "Artifacts", "产物"),
-            Self::Background => tr(locale, "Background tasks", "后台任务"),
+            Self::Background => tr(locale, "Scheduled runs", "计划执行"),
         }
     }
 }
@@ -144,8 +146,7 @@ impl SummaryOverview {
                 continue;
             };
             for entry in work_log.iter().rev() {
-                if entry.kind == ToolKind::SubAgent
-                    && !entry.id.trim().is_empty()
+                if crate::state::app_state::child_threads::is_delegation(entry)
                     && delegations.insert((id.as_str(), entry.id.as_str()))
                 {
                     let title = [entry.target.trim(), entry.title.trim()]
@@ -156,6 +157,7 @@ impl SummaryOverview {
                             id: format!("{id}-{}", entry.id),
                             title: title.to_owned(),
                             destination: Destination::Turn {
+                                call: entry.id.clone(),
                                 id: id.clone(),
                                 index,
                                 status: entry.status,
@@ -239,6 +241,7 @@ pub(super) fn take_background_runs(snapshot: &mut ThreadSummarySnapshot) -> Vec<
             title: title.to_owned(),
             destination: Destination::Schedule {
                 id: task.id.clone(),
+                run_id: task.active_run_id.clone(),
                 running: task.last_status == ScheduleRunStatus::Running,
             },
         });
@@ -362,7 +365,12 @@ fn activate_record(
         return;
     }
     match dest {
-        Destination::Turn { id, index, .. } => {
+        Destination::Turn { id, call, index, .. } => {
+            if app.update(cx, |s, cx| {
+                let opened = s.store.open_child(id, call);
+                if opened { cx.notify(); }
+                opened
+            }) { return; }
             let index = app.read(cx).store.active_timeline().get(*index)
                 .filter(|item| matches!(item, TimelineItem::AssistantTurn { id: actual, .. } if actual == id))
                 .map(|_| *index)
@@ -372,16 +380,10 @@ fn activate_record(
                 super::jump_to_turn_action(app, scroll, index, id, cx);
             }
         }
-        Destination::Schedule { id, .. } => {
+        Destination::Schedule { id, run_id, .. } => {
             app.update(cx, |state, cx| {
-                if state
-                    .store
-                    .scheduled_tasks
-                    .iter()
-                    .any(|task| task.id == *id)
-                {
+                if state.store.open_observed_schedule_run(id, run_id.as_deref()) {
                     state.store.summary_expand.narrow_overlay_expanded = false;
-                    state.store.open_schedule_modal(Some(id.clone()));
                     state.refresh_schedules_from_daemon(cx);
                     cx.notify();
                 }

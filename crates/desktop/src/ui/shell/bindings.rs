@@ -187,6 +187,17 @@ pub(super) fn with_shell_actions(
                 crate::ui::context_menu::dismiss_context_menu(&this.app_state, window, cx);
                 return;
             }
+            let schedule_delete_visible = {
+                let store = &this.app_state.read(cx).store;
+                store.primary_mode == PrimaryMode::Schedules && store.schedule_delete_target.is_some()
+            };
+            if schedule_delete_visible {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.schedule_delete_target = None;
+                    cx.notify();
+                });
+                return;
+            }
             let (was_ctx_open, had_overlay) = {
                 let store = &this.app_state.read(cx).store;
                 let had = store.command_palette_open
@@ -195,7 +206,6 @@ pub(super) fn with_shell_actions(
                     || store.git_modal_open
                     || store.remote_ssh_modal.open
                     || store.new_project_modal.open
-                    || store.schedule_modal_open
                     || store.summary_expand.narrow_overlay_expanded
                     || store.summary_expand.quick_add_target.is_some()
                     || store.onboarding_open
@@ -220,6 +230,13 @@ pub(super) fn with_shell_actions(
                 (store.context_popover_open, had)
             };
             if !had_overlay {
+                if this.app_state.read(cx).store.active_child().is_some() {
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.right_dock_open = false;
+                        cx.notify();
+                    });
+                    return;
+                }
                 let cleared_sidebar = this.app_state.update(cx, |s, cx| {
                     let cleared = s.store.sidebar_selection.clear_range();
                     if cleared {
@@ -278,7 +295,6 @@ pub(super) fn with_shell_actions(
                 s.store.remote_ssh_modal.open = false;
                 s.store.new_project_modal.open = false;
                 s.store.new_project_modal.error = None;
-                s.store.close_schedule_modal();
                 s.store.summary_expand.narrow_overlay_expanded = false;
                 s.store.summary_expand.quick_add_target = None;
                 s.store.onboarding_open = false;
@@ -447,8 +463,7 @@ pub(super) fn with_shell_actions(
                         || store.git_modal_open
                         || store.remote_ssh_modal.open
                         || store.new_project_modal.open
-                        || store.schedule_modal_open
-                        || store.onboarding_open
+                            || store.onboarding_open
                         || store.model_picker_open
                         || store.branch_switcher_open
                         || store.project_switcher_open
