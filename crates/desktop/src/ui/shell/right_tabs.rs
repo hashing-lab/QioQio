@@ -1,6 +1,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::ButtonRounded;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
@@ -32,12 +34,15 @@ pub(super) fn render_tab_strip(
         .and_then(|active| items.iter().position(|x| x == active));
     let menu_state = app.clone();
     let add_label = tr(locale, "Open a tab", "打开标签页");
+    // Match GPUI Kit’s small segmented tab fill: tray radius minus its 2 px inset.
+    let inner_radius = (cx.theme().radius - px(2.)).max(px(0.));
     let add = icon_button(
         "dock-add-tab",
         IconName::Plus,
         ControlSize::Compact,
         palette,
     )
+    .rounded(ButtonRounded::Size(inner_radius))
     .accessibility_label(add_label)
     .tooltip(add_label)
     .on_click(move |ev, window, cx| {
@@ -65,6 +70,7 @@ pub(super) fn render_tab_strip(
                 ControlSize::Compact,
                 palette,
             )
+            .rounded(ButtonRounded::Size(inner_radius))
             .w(px(18.))
             .h(px(22.))
             .flex_shrink_0()
