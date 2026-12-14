@@ -20,12 +20,14 @@ use qioqio_plugins::m14_frontier_ledger::{
     FrontierTrust, FrontierWavePhase, claim_next_pool_cell_with_carriers, count_active_carriers,
     count_interesting_primitives, current_ledger_version, emit_m14_curation_event,
     emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
-    frontier_cell_key, ingest_frontier_records, load_active_assets, load_active_evidence,
-    load_all_artifacts, load_artifacts, load_protocol_invariants, merge_frontier_cells_versioned,
-    normalize_host_key, normalize_single_remote_relative_route, record_retirement_curation,
+    frontier_cell_key, ingest_frontier_records, load_access_edges, load_active_assets,
+    load_active_evidence, load_all_artifacts, load_artifacts, load_protocol_invariants,
+    merge_frontier_cells_versioned, normalize_host_key, normalize_single_remote_relative_route,
+    record_retirement_curation, refresh_reachability_bottleneck_boosts,
     register_protocol_invariant_scoped, register_surface_alias_overlay,
     reprioritize_frontier_cells_versioned, retire_frontier_cells_versioned,
     retire_protocol_invariant, supersede_evidence_versioned, update_artifact_status_versioned,
+    upsert_topology_edges_versioned,
 };
 use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
@@ -34,7 +36,7 @@ use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
 use super::driver_frontier_helpers::{
     SynthCallParams, SynthesizerDirective, SynthesizerGear, SynthesizerPromptLimits,
     complete_synthesizer_with_repair, effective_synth_slice_cap,
-    render_synthesizer_prompt_delta_with_context, resolve_relative_surface_uri,
+    render_synthesizer_prompt_delta_with_topology, resolve_relative_surface_uri,
     resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
 };
 use super::driver_frontier_seed::stamp_local_surface_origin_host;
@@ -697,7 +699,10 @@ async fn spawn_background_synthesizer(
         SynthesizerGear::Incremental => driver.config().synth_incremental_max_cells,
         SynthesizerGear::DeepReplan => driver.config().synth_max_cells,
     };
-    let synth_prompt = render_synthesizer_prompt_delta_with_context(
+    let access_edges = load_access_edges(base_ctx.blackboard.as_ref())
+        .await
+        .unwrap_or_default();
+    let synth_prompt = render_synthesizer_prompt_delta_with_topology(
         goal_prompt,
         trigger_reason,
         &summary,
@@ -706,6 +711,7 @@ async fn spawn_background_synthesizer(
         &evidence,
         &active_assets,
         &artifacts,
+        &access_edges,
         last_synthesized_version,
         SynthesizerPromptLimits {
             max_cells,
@@ -990,6 +996,24 @@ async fn handle_synth_output(
             emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
         }
     }
+
+    if !directive.topology_edges.is_empty()
+        && let Ok(topo_rep) = upsert_topology_edges_versioned(
+            base_ctx.blackboard.as_ref(),
+            &directive.topology_edges,
+            synth_out.snapshot_version,
+            &synth_agent,
+        )
+        .await
+    {
+        telemetry.stale_retirements_skipped = telemetry
+            .stale_retirements_skipped
+            .saturating_add(topo_rep.skipped_stale);
+        for rec in &topo_rep.records {
+            emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
+        }
+    }
+    let _ = refresh_reachability_bottleneck_boosts(base_ctx.blackboard.as_ref(), &synth_agent).await;
 
     // Versioned merge guard: ignore retire_cells & reprioritize_cells for any cell mutated AFTER snapshot_version!
     let single_origin = resolve_single_goal_origin(goal_prompt);

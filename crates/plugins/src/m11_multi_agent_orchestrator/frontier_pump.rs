@@ -75,7 +75,7 @@ pub use super::slice_projection::{
     DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, IsolatedWorkerDir,
     ProbeExtensionState, ProbeLiveSinkHook, ProbeProgressTracker, SliceProjectionConfig,
     SliceProjectionInput, render_probe_slice_structured, render_probe_slice_structured_bundled,
-    render_probe_slice_structured_with_overlays,
+    render_probe_slice_structured_with_context, render_probe_slice_structured_with_overlays,
 };
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 
@@ -613,7 +613,20 @@ impl FrontierPump {
         gear_controller.set_active_carriers(active_carriers);
         let effective_max_steps = gear_controller.current_step_budget();
 
-        let prompt = render_probe_slice_structured_with_overlays(
+        let access_edges = crate::m14_frontier_ledger::load_access_edges(blackboard.as_ref())
+            .await
+            .unwrap_or_default();
+        let services = crate::m14_frontier_ledger::load_service_identities(blackboard.as_ref())
+            .await
+            .unwrap_or_default();
+        let resolved_access_path = crate::m14_frontier_ledger::resolve_best_access_path(
+            cell_host.as_deref().unwrap_or(&cell.surface_key),
+            &access_edges,
+            &active_assets,
+            &services,
+        );
+
+        let prompt = render_probe_slice_structured_with_context(
             SliceProjectionInput {
                 cell: &cell,
                 phase,
@@ -637,6 +650,7 @@ impl FrontierPump {
             },
             &wave_opts.bundled_cells,
             &alias_overlays,
+            resolved_access_path.as_ref(),
         );
 
         let _probe_grant_cleanup = super::slice_projection::ProbeSessionGrants::install(

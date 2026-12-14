@@ -34,7 +34,9 @@ use super::carrier::{
     normalize_single_remote_relative_route, resolve_bare_remote_surface_token,
 };
 use super::dimensions::{WaitCondition, extract_target_host, normalize_host_key};
-use super::governance::{AssetLeaseRecord, AssetStatus, mark_asset_stale, register_asset_lease};
+use super::governance::{
+    AssetLeaseRecord, AssetStatus, mark_asset_stale, register_asset_lease_with_origin,
+};
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
 use super::ledger::{EvidenceKind, EvidenceWriteInput, ReopenScope, record_evidence};
 use super::matrix::{
@@ -43,9 +45,9 @@ use super::matrix::{
 };
 use super::policy::PriorityTier;
 use super::service_registry::{
-    EndpointMutability, ObservedServiceEndpoint, ServiceFingerprint, ServiceIdentityRecord,
-    load_service_identities, match_and_rebind_rotated_services, register_service_identity,
-    release_rebind_fence_for_host,
+    EndpointMutability, EntityKind, ObservedServiceEndpoint, ServiceFingerprint,
+    ServiceIdentityRecord, load_service_identities, match_and_rebind_rotated_services,
+    register_service_identity, release_rebind_fence_for_host,
 };
 
 pub const FRONTIER_SINK_ENV_VAR: &str = crate::state_bridge::consts::ENV_FRONTIER_SINK;
@@ -181,6 +183,9 @@ pub struct SinkLeaseLine {
     pub status: Option<AssetStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_reason: Option<String>,
+    /// Optional upstream entity/host that originates this multi-hop lease channel.
+    #[serde(default, alias = "via", alias = "pivot_host", skip_serializing_if = "Option::is_none")]
+    pub from_entity: Option<String>,
 }
 
 /// Typed real-time service fingerprint / endpoint observation line appended to
@@ -730,7 +735,15 @@ pub async fn ingest_frontier_sink_delta_extended(
                         updated_at: now,
                     };
                     let lease_is_healthy = !rec.is_expired_at(now);
-                    if register_asset_lease(store, rec, author).await.is_ok() {
+                    if register_asset_lease_with_origin(
+                        store,
+                        rec,
+                        lease.from_entity.as_deref(),
+                        author,
+                    )
+                    .await
+                    .is_ok()
+                    {
                         report.records_ingested += 1;
                         if lease_is_healthy {
                             report.leases_registered += 1;
@@ -814,6 +827,8 @@ pub async fn ingest_frontier_sink_delta_extended(
                         current_endpoint: norm_ep.clone(),
                         previous_endpoints: Vec::new(),
                         mutability: svc_line.mutability.unwrap_or(EndpointMutability::Volatile),
+                        entity_kind: EntityKind::HostOrService,
+                        aliases: Vec::new(),
                         fingerprint: ServiceFingerprint {
                             open_ports: svc_line.open_ports.clone(),
                             banner_or_title_sig: svc_line.banner_or_title_sig.clone(),

@@ -24,6 +24,7 @@ pub mod ledger;
 pub mod matrix;
 pub mod policy;
 pub mod provenance;
+pub mod reachability;
 pub mod scheduler;
 pub mod service_registry;
 pub mod sink;
@@ -79,11 +80,12 @@ pub use coalesce::{DEFAULT_MAX_SHORT_TOKEN_LEN, ShortToken, split_carrier_and_su
 pub use curation::{
     CURATION_KEY_PREFIX, CurationActor, CurationApplyReport, CurationKind,
     DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,
-    MAX_MERGED_ALIASES_PER_CELL, MergeCellSpec, ReprioritizeCellSpec, SupersedeEvidenceSpec,
-    UpdateArtifactStatusSpec, cell_merged_aliases, emit_m14_curation_event, format_curation_summary,
-    load_curations, load_curations_for_target, merge_frontier_cells_versioned,
-    record_retirement_curation, reprioritize_frontier_cells_versioned,
-    supersede_evidence_versioned, update_artifact_status_versioned,
+    MAX_MERGED_ALIASES_PER_CELL, MAX_SYNTH_TOPOLOGY_EDGES_PER_TICK, MergeCellSpec,
+    ReprioritizeCellSpec, SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec,
+    cell_merged_aliases, emit_m14_curation_event, format_curation_summary, load_curations,
+    load_curations_for_target, merge_frontier_cells_versioned, record_retirement_curation,
+    reprioritize_frontier_cells_versioned, supersede_evidence_versioned,
+    update_artifact_status_versioned, upsert_topology_edges_versioned,
 };
 pub use dimensions::{
     AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY,
@@ -98,8 +100,8 @@ pub use governance::{
     invalidate_assets_from_tool_output, is_entry_stale, load_active_assets,
     load_prefix_damping_map, mark_asset_stale, observe_prefix_response,
     prefix_damping_storage_key, recover_orphaned_in_progress_cells, register_asset_lease,
-    retire_frontier_cells, retire_frontier_cells_scoped, retire_frontier_cells_versioned,
-    supersede_entries,
+    register_asset_lease_with_origin, retire_frontier_cells, retire_frontier_cells_scoped,
+    retire_frontier_cells_versioned, supersede_entries,
 };
 pub use lease_host::{
     AssetLeaseKind, DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS, DetachedLeaseManager,
@@ -145,23 +147,32 @@ pub use provenance::{
     load_prior_invocations_for_carrier, load_prior_invocations_for_surface, sha256_hex,
     snapshot_existing_files,
 };
+pub use reachability::{
+    ACCESS_EDGE_KEY_PREFIX, AccessEdge, AccessPath, ChannelFidelity, EdgeStatus,
+    MAX_ACCESS_PATH_HOPS, MAX_EDGE_CONSTRAINTS, ORIGIN_ENTITY_ID, access_edge_storage_key,
+    compute_access_edge_id, compute_reachability_bottleneck_hosts,
+    derive_and_upsert_edge_from_lease, format_compact_topology_summary, is_loopback_host,
+    load_access_edges, mark_edges_stale_for_lease, normalize_entity_ref, resolve_best_access_path,
+    upsert_access_edge,
+};
 pub use scheduler::{
     ClaimedPoolCell, DEFAULT_ORIGIN_HOST_KEY, LOCAL_CARRIER_HOST_KEY,
     MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER, boost_upstream_privilege_cells,
-    boost_upstream_privilege_cells_for_waiter, cell_carrier_key, cell_host_lock_key,
-    claim_next_pool_cell, claim_next_pool_cell_with_carriers, count_active_carriers,
-    count_active_carriers_for_phase, is_local_cohesive_carrier, is_relative_service_route,
-    link_evidence_to_matching_cells, pop_fair_wave_batch, unlock_waiting_cells_on_evidence,
+    boost_upstream_privilege_cells_for_waiter, boost_upstream_reachability_cells_for_waiter,
+    cell_carrier_key, cell_host_lock_key, claim_next_pool_cell,
+    claim_next_pool_cell_with_carriers, count_active_carriers, count_active_carriers_for_phase,
+    is_local_cohesive_carrier, is_relative_service_route, link_evidence_to_matching_cells,
+    pop_fair_wave_batch, refresh_reachability_bottleneck_boosts, unlock_waiting_cells_on_evidence,
     unlock_waiting_cells_on_lease,
 };
 pub use service_registry::{
-    ENVIRONMENT_EPOCH_KEY, EndpointMutability, ObservedServiceEndpoint,
+    ENVIRONMENT_EPOCH_KEY, EndpointMutability, EntityAlias, EntityKind, ObservedServiceEndpoint,
     SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint, ServiceIdentityRecord, ServiceRebindReport,
     VolatileFenceReport, apply_volatile_binding_fence, archive_vanished_volatile_cells,
     check_and_update_environment_epoch, invalidate_ephemeral_leases_on_resume,
     load_environment_epoch, load_service_identities, match_and_rebind_rotated_services,
     rebind_service_endpoint, rebind_service_endpoints_batch, register_service_identity,
-    release_rebind_fence_for_host, service_identity_storage_key,
+    release_rebind_fence_for_host, resolve_service_entity_key, service_identity_storage_key,
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,

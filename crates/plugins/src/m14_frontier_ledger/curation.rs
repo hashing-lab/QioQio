@@ -30,6 +30,7 @@ use super::artifacts::{ArtifactStatus, set_artifact_status_with_author};
 use super::carrier::{
     ArtifactAliasIndex, resolve_carrier_root, same_carrier_surface,
 };
+use super::coalesce::ShortToken;
 use super::dimensions::{
     AnalysisAspect, WaitCondition, bump_ledger_version, extract_target_host, hosts_match,
     normalize_host_key,
@@ -41,6 +42,15 @@ use super::ledger::{
 };
 use super::matrix::{
     FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust, SliceHandoff,
+};
+use super::reachability::{
+    AccessEdge, ChannelFidelity, EdgeStatus, MAX_EDGE_CONSTRAINTS, ORIGIN_ENTITY_ID,
+    access_edge_storage_key, compute_access_edge_id, is_loopback_host, normalize_entity_ref,
+    upsert_access_edge,
+};
+use super::service_registry::{
+    EndpointMutability, EntityAlias, EntityKind, ServiceFingerprint, ServiceIdentityRecord,
+    load_service_identities, register_service_identity,
 };
 use super::policy::{
     FrontierScoringContext, PriorityTier, canonicalize_surface_key, normalize_surface_identity,
@@ -77,6 +87,7 @@ pub enum CurationKind {
     RetireInvariant,
     ReprioritizeCells,
     UpdateArtifactStatus,
+    UpsertTopology,
 }
 
 impl CurationKind {
@@ -88,8 +99,35 @@ impl CurationKind {
             Self::RetireInvariant => "retire_invariant",
             Self::ReprioritizeCells => "reprioritize_cells",
             Self::UpdateArtifactStatus => "update_artifact_status",
+            Self::UpsertTopology => "upsert_topology",
         }
     }
+}
+
+/// Narrow Synthesizer directive for upserting a non-lease logical reachability edge or registering
+/// non-replacing entity aliases (capped per tick; per-edge idempotent upsert).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertTopologyEdgeSpec {
+    #[serde(default, alias = "from", alias = "via")]
+    pub from_entity: Option<String>,
+    #[serde(alias = "to", alias = "target")]
+    pub to_entity: String,
+    #[serde(default = "default_topology_fidelity")]
+    pub fidelity: ChannelFidelity,
+    #[serde(default)]
+    pub bidirectional: bool,
+    #[serde(default)]
+    pub constraint_keys: Vec<String>,
+    #[serde(default)]
+    pub status: Option<EdgeStatus>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn default_topology_fidelity() -> ChannelFidelity {
+    ChannelFidelity::StatelessForward
 }
 
 /// Synthesizer directive updating the lifecycle status (`superseded` / `broken` / `active`) of
@@ -759,6 +797,147 @@ pub async fn update_artifact_status_versioned(
     Ok(report)
 }
 
+pub const MAX_SYNTH_TOPOLOGY_EDGES_PER_TICK: usize = 4;
+
+/// Applies version-guarded, per-edge idempotent `topology_edges` directives from the Synthesizer
+/// (capped at [`MAX_SYNTH_TOPOLOGY_EDGES_PER_TICK`]). Never overwrites the whole graph or mutates
+/// lease-backed edges owned by live [`AssetLeaseRecord`] entries.
+pub async fn upsert_topology_edges_versioned(
+    store: &dyn BlackboardStore,
+    specs: &[UpsertTopologyEdgeSpec],
+    snapshot_version: u64,
+    author: &AgentId,
+) -> CoreResult<CurationApplyReport> {
+    let mut report = CurationApplyReport::default();
+    if specs.is_empty() {
+        return Ok(report);
+    }
+    let existing_svcs = load_service_identities(store).await.unwrap_or_default();
+    let now = Utc::now();
+
+    for spec in specs.iter().take(MAX_SYNTH_TOPOLOGY_EDGES_PER_TICK) {
+        let to_norm = normalize_entity_ref(&spec.to_entity);
+        if to_norm.is_empty() || to_norm == ORIGIN_ENTITY_ID || is_loopback_host(&to_norm) {
+            report.skipped_noop += 1;
+            continue;
+        }
+        let from_norm = spec
+            .from_entity
+            .as_deref()
+            .map(normalize_entity_ref)
+            .filter(|f| !f.is_empty() && f != &to_norm)
+            .unwrap_or_else(|| ORIGIN_ENTITY_ID.to_owned());
+        let edge_id = compute_access_edge_id(&from_norm, &to_norm, spec.fidelity, None);
+        let key = access_edge_storage_key(&edge_id);
+        let desired_status = spec.status.unwrap_or(EdgeStatus::Active);
+
+        // Optimistic version guard on existing edge mutations (prevent stale snapshot overwrite).
+        if let Some(existing_entry) = store.read(&key).await?
+            && let Ok(existing_edge) = serde_json::from_value::<AccessEdge>(existing_entry.value)
+        {
+            if existing_edge.lease_id.is_some() {
+                report.skipped_protected += 1;
+                continue;
+            }
+            if existing_edge.ledger_version > snapshot_version
+                && desired_status != EdgeStatus::Active
+            {
+                report.skipped_stale += 1;
+                continue;
+            }
+        }
+
+        let constraint_keys: Vec<ShortToken> = spec
+            .constraint_keys
+            .iter()
+            .filter_map(|raw| ShortToken::from_trimmed(raw))
+            .take(MAX_EDGE_CONSTRAINTS)
+            .collect();
+        let saved = upsert_access_edge(
+            store,
+            AccessEdge {
+                edge_id: edge_id.clone(),
+                from_entity: from_norm.clone(),
+                to_entity: to_norm.clone(),
+                fidelity: spec.fidelity,
+                lease_id: None,
+                bidirectional: spec.bidirectional,
+                constraint_keys,
+                status: desired_status,
+                ledger_version: 0,
+                updated_at: now,
+            },
+            author,
+        )
+        .await?;
+
+        // Optionally attach non-loopback, non-replacing aliases onto the target ServiceIdentityRecord.
+        let clean_aliases: Vec<String> = spec
+            .aliases
+            .iter()
+            .map(|a| normalize_host_key(a))
+            .filter(|a| !a.is_empty() && !is_loopback_host(a) && !hosts_match(a, &to_norm))
+            .collect();
+        if !clean_aliases.is_empty() {
+            let mut svc = existing_svcs
+                .iter()
+                .find(|s| hosts_match(&normalize_host_key(&s.current_endpoint), &to_norm))
+                .cloned()
+                .unwrap_or_else(|| ServiceIdentityRecord {
+                    service_id: format!("svc-{to_norm}"),
+                    current_endpoint: to_norm.clone(),
+                    previous_endpoints: Vec::new(),
+                    mutability: EndpointMutability::Volatile,
+                    entity_kind: EntityKind::HostOrService,
+                    aliases: Vec::new(),
+                    fingerprint: ServiceFingerprint::default(),
+                    updated_at: now,
+                });
+            let mut changed = false;
+            for alias in clean_aliases {
+                if !svc
+                    .aliases
+                    .iter()
+                    .any(|a| hosts_match(&normalize_host_key(&a.value), &alias))
+                {
+                    svc.aliases.push(EntityAlias {
+                        value: alias,
+                        volatile: false,
+                    });
+                    changed = true;
+                }
+            }
+            if changed {
+                svc.updated_at = now;
+                let _ = register_service_identity(store, svc, author).await;
+            }
+        }
+
+        let cur_rec = LedgerCurationRecord {
+            id: format!(
+                "cur-{}",
+                fnv1a_hex(format!("upsert_topology:{edge_id}:{}", saved.ledger_version).as_bytes())
+            ),
+            kind: CurationKind::UpsertTopology,
+            actor: CurationActor::FrontierSynthesizer,
+            snapshot_version,
+            applied_version: saved.ledger_version,
+            target_surface: None,
+            target_host: Some(to_norm),
+            source_key: from_norm,
+            destination_key: Some(edge_id),
+            migrated_sub_anchors: Vec::new(),
+            migrated_tried_scopes: Vec::new(),
+            reason: clip_reason(&spec.reason),
+            recorded_at: now,
+        };
+        persist_curation_record(store, &cur_rec, author).await?;
+        report.records.push(cur_rec);
+        report.applied += 1;
+    }
+    Ok(report)
+}
+
 /// Applies version-guarded non-destructive `reprioritize_cells` directives, updating
 /// [`PriorityTier`] on matching frontier cells while protecting `Verified`, `HardClosed`, and
 /// `InProgress` cells and rejecting stale updates (`cell.ledger_version > snapshot_version`).
@@ -1061,7 +1240,8 @@ pub async fn load_curations_for_target(
             | CurationKind::SupersedeEvidence
             | CurationKind::RetireCells
             | CurationKind::ReprioritizeCells
-            | CurationKind::UpdateArtifactStatus => {
+            | CurationKind::UpdateArtifactStatus
+            | CurationKind::UpsertTopology => {
                 let surf_hit = rec
                     .target_surface
                     .as_deref()

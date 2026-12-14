@@ -19,6 +19,7 @@ use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
 use super::dimensions::{ExplorationDimension, bump_ledger_version};
 use super::lease_host::AssetLeaseKind;
+use super::reachability::{derive_and_upsert_edge_from_lease, mark_edges_stale_for_lease};
 use super::scheduler::unlock_waiting_cells_on_lease;
 
 pub const PREFIX_DAMPING_KEY_PREFIX: &str = "frontier/prefix_stats/";
@@ -205,7 +206,16 @@ pub fn asset_lease_storage_key(id: &str) -> String {
 
 pub async fn register_asset_lease(
     store: &dyn BlackboardStore,
+    record: AssetLeaseRecord,
+    author: &AgentId,
+) -> CoreResult<AssetLeaseRecord> {
+    register_asset_lease_with_origin(store, record, None, author).await
+}
+
+pub async fn register_asset_lease_with_origin(
+    store: &dyn BlackboardStore,
     mut record: AssetLeaseRecord,
+    from_entity: Option<&str>,
     author: &AgentId,
 ) -> CoreResult<AssetLeaseRecord> {
     if record.lease_kind.is_none() {
@@ -234,6 +244,7 @@ pub async fn register_asset_lease(
     );
     store.write(entry).await?;
     if record.status == AssetStatus::Active {
+        let _ = derive_and_upsert_edge_from_lease(store, &record, from_entity, author).await;
         let _ = unlock_waiting_cells_on_lease(store, &record, author).await;
     }
     Ok(record)
@@ -292,6 +303,7 @@ pub async fn mark_asset_stale(
             author.clone(),
         );
         store.write(entry).await?;
+        let _ = mark_edges_stale_for_lease(store, &asset.id, author).await;
         return Ok(true);
     }
 

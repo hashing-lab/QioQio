@@ -25,6 +25,7 @@ use crate::m14_frontier_ledger::policy::{
     FrontierWavePhase, ProbeDisposition, cell_tried_scope_keys,
 };
 use crate::m14_frontier_ledger::provenance::PriorInvocationRecord;
+use crate::m14_frontier_ledger::reachability::AccessPath;
 use crate::state_bridge::consts::{ENV_ARTIFACTS_DIR, ENV_FRONTIER_SINK};
 
 use super::slice_projection::SliceProjectionInput;
@@ -160,6 +161,7 @@ pub(crate) fn render_focus_header(
     input: &SliceProjectionInput<'_>,
     cell: &FrontierCell,
     bundled_cells: &[FrontierCell],
+    access_path: Option<&AccessPath>,
 ) -> String {
     let inverted = input.config.inverted_pyramid_layout;
     let indent = if inverted { "  " } else { "" };
@@ -218,14 +220,28 @@ pub(crate) fn render_focus_header(
         header_lines.push(format!("{indent}open_unknowns: {unknowns}"));
     }
 
+    let path_lease_ids: Vec<String> = access_path.map(AccessPath::lease_ids).unwrap_or_default();
+    if let Some(path) = access_path {
+        header_lines.push(format!(
+            "{indent}access_path: {}",
+            path.format_compact_line(input.active_assets)
+        ));
+    }
+
     if let Some(handoff) = cell.handoff() {
         header_lines.push(format!(
             "{indent}handoff (synthesizer pre-flight guidance — verify against live output):"
         ));
-        if !handoff.reuse_handles.is_empty() {
+        let mut merged_handles: Vec<String> = path_lease_ids.clone();
+        for h in &handoff.reuse_handles {
+            if !merged_handles.iter().any(|existing| existing == h) {
+                merged_handles.push(h.clone());
+            }
+        }
+        if !merged_handles.is_empty() {
             header_lines.push(format!(
                 "{indent}  reuse_handles: {}",
-                handoff.reuse_handles.join(", ")
+                merged_handles.join(", ")
             ));
         }
         if let Some(ref art) = handoff.starting_artifact {
@@ -237,6 +253,11 @@ pub(crate) fn render_focus_header(
                 handoff.avoid_pitfalls.join("; ")
             ));
         }
+    } else if !path_lease_ids.is_empty() {
+        header_lines.push(format!(
+            "{indent}reuse_handles (resolved active path): {}",
+            path_lease_ids.join(", ")
+        ));
     }
 
     let reopen_reason = match &cell.state {

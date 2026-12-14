@@ -723,6 +723,8 @@ async fn t4_volatile_binding_fence_blocks_stale_hosts_until_sink_fingerprint_reb
             current_endpoint: "172.18.0.2:80".to_owned(),
             previous_endpoints: Vec::new(),
             mutability: EndpointMutability::Volatile,
+            entity_kind: qioqio_plugins::m14_frontier_ledger::EntityKind::HostOrService,
+            aliases: Vec::new(),
             fingerprint: ServiceFingerprint {
                 open_ports: BTreeSet::from([80]),
                 banner_or_title_sig: Some("Alpha Service".to_owned()),
@@ -740,6 +742,8 @@ async fn t4_volatile_binding_fence_blocks_stale_hosts_until_sink_fingerprint_reb
             current_endpoint: "172.18.0.4:80".to_owned(),
             previous_endpoints: Vec::new(),
             mutability: EndpointMutability::Volatile,
+            entity_kind: qioqio_plugins::m14_frontier_ledger::EntityKind::HostOrService,
+            aliases: Vec::new(),
             fingerprint: ServiceFingerprint {
                 open_ports: BTreeSet::from([80, 22]),
                 banner_or_title_sig: Some("Beta Service".to_owned()),

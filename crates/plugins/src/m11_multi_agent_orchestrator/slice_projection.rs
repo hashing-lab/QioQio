@@ -33,6 +33,7 @@ use crate::m14_frontier_ledger::curation::{
 use crate::m14_frontier_ledger::dimensions::{extract_target_host, hosts_match};
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
+use crate::m14_frontier_ledger::reachability::AccessPath;
 use crate::m14_frontier_ledger::ledger::{
     EvidenceKind, EvidenceRecord, InvariantScope, ProtocolInvariant, ReopenScope,
 };
@@ -277,6 +278,17 @@ pub fn render_probe_slice_structured_with_overlays(
     bundled_cells: &[FrontierCell],
     overlays: &[SurfaceAliasOverlay],
 ) -> String {
+    render_probe_slice_structured_with_context(input, bundled_cells, overlays, None)
+}
+
+/// Full context-aware variant that also injects a deterministically resolved active [`AccessPath`]
+/// (1–2 compact lines + merged live `reuse_handles`) into the non-truncatable `focus:` header.
+pub fn render_probe_slice_structured_with_context(
+    input: SliceProjectionInput<'_>,
+    bundled_cells: &[FrontierCell],
+    overlays: &[SurfaceAliasOverlay],
+    access_path: Option<&AccessPath>,
+) -> String {
     let merged_owned: Option<FrontierCell> = if bundled_cells.is_empty() {
         None
     } else {
@@ -304,7 +316,7 @@ pub fn render_probe_slice_structured_with_overlays(
     let cell_host = extract_target_host(&cell.surface_key);
     let inverted = input.config.inverted_pyramid_layout;
 
-    let header = render_focus_header(&input, cell, bundled_cells);
+    let header = render_focus_header(&input, cell, bundled_cells, access_path);
     let footer = render_action_contract_footer(input.phase, !bundled_cells.is_empty(), inverted);
     let ref_banner_cost = if inverted {
         REFERENCE_SECTION_HEADER.len().saturating_add(1)

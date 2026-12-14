@@ -579,6 +579,8 @@ async fn t5_service_ip_rotation_swap_auto_rebind_and_resume_lease_invalidation()
             current_endpoint: "172.18.0.2:80".to_owned(),
             previous_endpoints: Vec::new(),
             mutability: EndpointMutability::Volatile,
+            entity_kind: qioqio_plugins::m14_frontier_ledger::EntityKind::HostOrService,
+            aliases: Vec::new(),
             fingerprint: ServiceFingerprint {
                 open_ports: BTreeSet::from([80]),
                 banner_or_title_sig: Some("Alpha Web Portal".to_owned()),
@@ -596,6 +598,8 @@ async fn t5_service_ip_rotation_swap_auto_rebind_and_resume_lease_invalidation()
             current_endpoint: "172.18.0.4:80".to_owned(),
             previous_endpoints: Vec::new(),
             mutability: EndpointMutability::Volatile,
+            entity_kind: qioqio_plugins::m14_frontier_ledger::EntityKind::HostOrService,
+            aliases: Vec::new(),
             fingerprint: ServiceFingerprint {
                 open_ports: BTreeSet::from([80, 8443]),
                 banner_or_title_sig: Some("Beta API Gateway".to_owned()),

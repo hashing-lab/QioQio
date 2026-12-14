@@ -13,12 +13,13 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     ProbeArtifactInput, ProbeFactInput, ProbeInvariantInput,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    ArtifactKind, ArtifactRecord, ArtifactStatus, AssetLeaseRecord, EvidenceKind, EvidenceRecord,
-    FrontierCell, FrontierCellState, FrontierScoringContext, FrontierSinkRecord, FrontierSummary,
-    FrontierTrust, InvariantPriority, InvariantScope, MergeCellSpec, ProtocolInvariant,
-    ReprioritizeCellSpec, SinkAliasOverlayLine, SupersedeEvidenceSpec, UpdateArtifactStatusSpec,
-    WaitCondition, compute_priority_breakdown_with_context, emit_m14_ledger_log,
-    extract_target_host, fnv1a_64, hosts_match, normalize_host_key,
+    AccessEdge, ArtifactKind, ArtifactRecord, ArtifactStatus, AssetLeaseRecord, EvidenceKind,
+    EvidenceRecord, FrontierCell, FrontierCellState, FrontierScoringContext, FrontierSinkRecord,
+    FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, MergeCellSpec,
+    ProtocolInvariant, ReprioritizeCellSpec, SinkAliasOverlayLine, SupersedeEvidenceSpec,
+    UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec, WaitCondition,
+    compute_priority_breakdown_with_context, emit_m14_ledger_log, extract_target_host, fnv1a_64,
+    format_compact_topology_summary, hosts_match, normalize_host_key,
 };
 use serde::Deserialize;
 
@@ -161,6 +162,8 @@ pub(crate) struct SynthesizerDirective {
     pub supersede_evidence: Vec<SupersedeEvidenceSpec>,
     #[serde(default)]
     pub update_artifact_status: Vec<UpdateArtifactStatusSpec>,
+    #[serde(default)]
+    pub topology_edges: Vec<UpsertTopologyEdgeSpec>,
     #[serde(default)]
     pub goal_complete: bool,
     #[serde(default)]
@@ -646,6 +649,17 @@ pub(crate) fn parse_synthesizer_directive_checked(
                     .collect()
             })
             .unwrap_or_default(),
+        topology_edges: map
+            .get("topology_edges")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        serde_json::from_value::<UpsertTopologyEdgeSpec>(v.clone()).ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         goal_complete: map
             .get("goal_complete")
             .and_then(serde_json::Value::as_bool)
@@ -963,6 +977,7 @@ pub(crate) fn effective_synth_slice_cap(base_cap: usize, active_backlog: usize) 
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_synthesizer_prompt_delta_with_context(
     goal_prompt: &str,
@@ -973,6 +988,35 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
     evidence: &[EvidenceRecord],
     active_assets: &[AssetLeaseRecord],
     artifacts: &[ArtifactRecord],
+    last_synthesized_version: u64,
+    limits: SynthesizerPromptLimits,
+) -> String {
+    render_synthesizer_prompt_delta_with_topology(
+        goal_prompt,
+        trigger_reason,
+        summary,
+        existing_cells,
+        invariants,
+        evidence,
+        active_assets,
+        artifacts,
+        &[],
+        last_synthesized_version,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_synthesizer_prompt_delta_with_topology(
+    goal_prompt: &str,
+    trigger_reason: &str,
+    summary: &FrontierSummary,
+    existing_cells: &[FrontierCell],
+    invariants: &[ProtocolInvariant],
+    evidence: &[EvidenceRecord],
+    active_assets: &[AssetLeaseRecord],
+    artifacts: &[ArtifactRecord],
+    access_edges: &[AccessEdge],
     last_synthesized_version: u64,
     limits: SynthesizerPromptLimits,
 ) -> String {
@@ -1166,6 +1210,10 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
             ));
         }
     }
+    if let Some(topo_block) = format_compact_topology_summary(access_edges, active_assets, 8) {
+        lines.push("active_topology_edges:".to_owned());
+        lines.push(topo_block);
+    }
     let active_artifacts: Vec<&ArtifactRecord> = artifacts
         .iter()
         .filter(|art| art.status == ArtifactStatus::Active)
@@ -1299,6 +1347,27 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
     } else {
         format!(" {}", hygiene_notes.join(" "))
     };
+    let mut distinct_hosts: BTreeSet<String> = BTreeSet::new();
+    for c in existing_cells {
+        if let Some(h) = extract_target_host(&c.surface_key) {
+            let norm = normalize_host_key(&h);
+            if !norm.is_empty() {
+                distinct_hosts.insert(norm);
+            }
+        }
+    }
+    let show_topology_schema =
+        !access_edges.is_empty() || summary.waiting_prerequisite > 0 || distinct_hosts.len() >= 2;
+    let topology_directive = if show_topology_schema {
+        " Optionally emit up to 4 `topology_edges` ONLY for non-lease logical forwarding channels, channel constraints (`constraint_keys`), or non-replacing entity `aliases` (live tunnel/session leases auto-register edges)."
+    } else {
+        ""
+    };
+    let topology_schema_fields = if show_topology_schema {
+        ",\"topology_edges\":[{\"from_entity\":\"<upstream_host_or_origin>\",\"to_entity\":\"<downstream_host>\",\"fidelity\":\"direct|stateful_bidirectional|stateless_forward|indirect_hint\",\"bidirectional\":false,\"constraint_keys\":[\"<short_token>\"],\"aliases\":[\"<logical_alias>\"],\"reason\":\"<=120 chars\"}]"
+    } else {
+        ""
+    };
     let reset_directive = if limits.environment_resettable {
         " Set `reset_environment`: true (with concise `reset_reason`) ONLY when verified evidence proves the external target environment is irreversibly corrupted, permanently locked out, or broken and must be recreated before the next round (leave false during normal progress so live state/handles are preserved)."
     } else {
@@ -1310,7 +1379,7 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
         ""
     };
     lines.push(format!(
-        "instructions: {gear_directive}{hygiene_suffix}{reset_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false{reset_schema_fields},\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive}{hygiene_suffix}{topology_directive}{reset_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}]{topology_schema_fields},\"goal_complete\":false{reset_schema_fields},\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -1688,5 +1757,64 @@ mod tests {
             reset_dir.reset_reason.as_deref(),
             Some("account permanently locked")
         );
+    }
+
+    #[test]
+    fn synthesizer_topology_schema_is_conditional_and_roundtrips_edges() {
+        let single_prompt = render_synthesizer_prompt_delta_with_topology(
+            "audit local service",
+            "new_verified_evidence",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            SynthesizerPromptLimits::default(),
+        );
+        assert!(
+            !single_prompt.contains("\"topology_edges\""),
+            "single-host prompt must omit topology_edges schema"
+        );
+
+        let edge = AccessEdge {
+            edge_id: "edge-1".to_owned(),
+            from_entity: "10.0.1.10:80".to_owned(),
+            to_entity: "172.20.0.4:22".to_owned(),
+            fidelity: qioqio_plugins::m14_frontier_ledger::ChannelFidelity::StatelessForward,
+            lease_id: None,
+            bidirectional: false,
+            constraint_keys: Vec::new(),
+            status: qioqio_plugins::m14_frontier_ledger::EdgeStatus::Active,
+            ledger_version: 1,
+            updated_at: Utc::now(),
+        };
+        let multi_prompt = render_synthesizer_prompt_delta_with_topology(
+            "audit multi-node deployment",
+            "deep_replan",
+            &FrontierSummary {
+                waiting_prerequisite: 1,
+                ..FrontierSummary::default()
+            },
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[edge],
+            0,
+            SynthesizerPromptLimits::default(),
+        );
+        assert!(multi_prompt.contains("active_topology_edges:"));
+        assert!(multi_prompt.contains("\"topology_edges\""));
+
+        let parsed = parse_synthesizer_directive(
+            r#"{"topology_edges":[{"from_entity":"10.0.1.10:80","to_entity":"172.20.0.3:80","fidelity":"stateless_forward","constraint_keys":["serial_only"],"aliases":["192.168.10.20:80"],"reason":"forward relay"}],"final_summary":"ok"}"#,
+        );
+        assert_eq!(parsed.topology_edges.len(), 1);
+        assert_eq!(parsed.topology_edges[0].to_entity, "172.20.0.3:80");
+        assert_eq!(parsed.topology_edges[0].aliases, vec!["192.168.10.20:80"]);
     }
 }

@@ -29,11 +29,13 @@ use super::matrix::{
     FrontierSummary, FrontierTrust,
 };
 use super::policy::{
-    BoostReason, FrontierScoringContext, FrontierWavePhase, PREREQ_BOOST_TTL_VERSIONS,
-    PriorityBoostLease, PriorityTier, fnv1a_64, is_expandable_scoped_cell,
-    is_mutating_frontier_cell, normalize_surface_identity, phase1_dispatch_tier,
-    rank_frontier_queue_with_context, upsert_boost_lease,
+    BoostReason, FrontierScoringContext, FrontierWavePhase, MAX_PREREQ_LEASE_BONUS,
+    PREREQ_BOOST_TTL_VERSIONS, PriorityBoostLease, PriorityTier, fnv1a_64,
+    is_expandable_scoped_cell, is_mutating_frontier_cell, normalize_surface_identity,
+    phase1_dispatch_tier, rank_frontier_queue_with_context, upsert_boost_lease,
 };
+use super::reachability::{compute_reachability_bottleneck_hosts, load_access_edges};
+use super::service_registry::{load_service_identities, resolve_service_entity_key};
 
 /// Host lock key assigned to hostless local cohesive carriers (e.g., local files/artifacts).
 pub const LOCAL_CARRIER_HOST_KEY: &str = "__local__";
@@ -466,6 +468,117 @@ pub async fn boost_upstream_privilege_cells(
     boost_upstream_privilege_cells_for_waiter(store, target_host, None, author).await
 }
 
+/// Grants revocable [`PriorityBoostLease`] (`BoostReason::UnblockReachability`, bounded by
+/// [`MAX_PREREQ_LEASE_BONUS`]) to dispatchable upstream slices on `upstream_host` when downstream
+/// cells targeting `downstream_host` are blocked on reachability or constrained channels.
+///
+/// The lease stores `target_host = Some(downstream_host)` so [`reclaim_boost_leases_for_unlocked`]
+/// automatically reclaims it once reachability to `downstream_host` is established.
+pub async fn boost_upstream_reachability_cells_for_waiter(
+    store: &dyn BlackboardStore,
+    upstream_host: &str,
+    downstream_host: &str,
+    waiter_cell_key: Option<&str>,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    let norm_up = normalize_host_key(upstream_host);
+    let norm_down = normalize_host_key(downstream_host);
+    if norm_up.is_empty() || norm_down.is_empty() || hosts_match(&norm_up, &norm_down) {
+        return Ok(0);
+    }
+    let cells = FrontierMatrix::load_all(store).await?;
+    let now = Utc::now();
+    let mut boosted = 0usize;
+    for mut cell in cells {
+        if cell.circuit_broken
+            || cell.wait_condition.is_waiting()
+            || cell.effective_trust() == FrontierTrust::IsolatedNoise
+            || cell.priority_tier == Some(PriorityTier::Deferred)
+            || !cell.state.is_dispatchable()
+        {
+            continue;
+        }
+        // Only grant reachability-bottleneck boosts to fresh/reopenable upstream slices; never
+        // fight aspect-exhaustion on already-tried cells.
+        if !matches!(
+            cell.state,
+            FrontierCellState::Uncovered | FrontierCellState::ReopenCandidate { .. }
+        ) {
+            continue;
+        }
+        let Some(cell_host) = extract_target_host(&cell.surface_key) else {
+            continue;
+        };
+        if !hosts_match(&cell_host, &norm_up) {
+            continue;
+        }
+        let dim = cell
+            .canonical_dimension
+            .unwrap_or_else(|| AnalysisAspect::from_raw(&cell.dimension).0);
+        let bonus = match dim {
+            AnalysisAspect::DependencyAndPivot => MAX_PREREQ_LEASE_BONUS.min(0.25),
+            AnalysisAspect::StateAndIdentity => MAX_PREREQ_LEASE_BONUS.min(0.18),
+            AnalysisAspect::DataflowAndInput => MAX_PREREQ_LEASE_BONUS.min(0.10),
+            _ => continue,
+        };
+        let already_active = cell.active_boosts.iter().any(|b| {
+            b.reason == BoostReason::UnblockReachability
+                && b.target_host
+                    .as_deref()
+                    .is_some_and(|h| hosts_match(h, &norm_down))
+                && b.bonus >= bonus - f64::EPSILON
+        });
+        if already_active {
+            continue;
+        }
+        let ver = bump_ledger_version(store, author).await?;
+        upsert_boost_lease(
+            &mut cell.active_boosts,
+            PriorityBoostLease {
+                reason: BoostReason::UnblockReachability,
+                granted_for_key: waiter_cell_key.map(str::to_owned),
+                target_host: Some(norm_down.clone()),
+                bonus,
+                granted_at_version: ver,
+                ttl_versions: PREREQ_BOOST_TTL_VERSIONS,
+            },
+        );
+        cell.ledger_version = ver;
+        cell.updated_at = now;
+        FrontierMatrix::write_cell(store, &cell, author).await?;
+        boosted += 1;
+    }
+    Ok(boosted)
+}
+
+/// Evaluates the current reachability graph and grants bounded [`BoostReason::UnblockReachability`]
+/// leases to upstream bottleneck entities whose downstream targets are blocked or constrained.
+pub async fn refresh_reachability_bottleneck_boosts(
+    store: &dyn BlackboardStore,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    let edges = load_access_edges(store).await.unwrap_or_default();
+    if edges.is_empty() {
+        return Ok(0);
+    }
+    let cells = FrontierMatrix::load_all(store).await?;
+    let live_assets = load_active_assets(store).await.unwrap_or_default();
+    let services = load_service_identities(store).await.unwrap_or_default();
+    let bottlenecks = compute_reachability_bottleneck_hosts(&cells, &edges, &live_assets, &services);
+    let mut total = 0usize;
+    for (upstream, downstream, waiter_key) in bottlenecks {
+        total += boost_upstream_reachability_cells_for_waiter(
+            store,
+            &upstream,
+            &downstream,
+            waiter_key.as_deref(),
+            author,
+        )
+        .await?;
+    }
+    Ok(total)
+}
+
 /// Reclaims temporary [`PriorityBoostLease`] entries whose waiting owner or prerequisite scope
 /// has just been satisfied so no stale prerequisite inflation remains in the ledger.
 async fn reclaim_boost_leases_for_unlocked(
@@ -689,10 +802,11 @@ pub async fn unlock_waiting_cells_on_lease(
     if !kind.is_reachability_provider() && !kind.is_privilege_provider() {
         return Ok(Vec::new());
     }
+    let services = load_service_identities(store).await.unwrap_or_default();
     let lease_host = lease
         .target
         .as_deref()
-        .map(normalize_host_key)
+        .map(|t| resolve_service_entity_key(&services, t))
         .filter(|s| !s.is_empty());
 
     let cells = FrontierMatrix::load_all(store).await?;
@@ -703,12 +817,13 @@ pub async fn unlock_waiting_cells_on_lease(
         let matches = match &cell.wait_condition {
             WaitCondition::None => false,
             WaitCondition::AwaitingReachability { target_host } => {
+                let resolved_wait_host = resolve_service_entity_key(&services, target_host);
                 kind.is_reachability_provider()
                     && (lease_host.is_none()
                         || target_host.trim().is_empty()
                         || lease_host
                             .as_deref()
-                            .is_some_and(|h| hosts_match(h, target_host)))
+                            .is_some_and(|h| hosts_match(h, target_host) || hosts_match(h, &resolved_wait_host)))
             }
             WaitCondition::AwaitingHigherPrivilege { target_host } => {
                 kind.is_privilege_provider()

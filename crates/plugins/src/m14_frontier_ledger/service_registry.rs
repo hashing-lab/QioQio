@@ -132,6 +132,25 @@ pub enum EndpointMutability {
     Volatile,
 }
 
+/// Domain-agnostic logical entity category for [`ServiceIdentityRecord`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    #[default]
+    HostOrService,
+    Principal,
+    Resource,
+    Boundary,
+}
+
+/// Non-replacing alias bound to a logical [`ServiceIdentityRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityAlias {
+    pub value: String,
+    #[serde(default)]
+    pub volatile: bool,
+}
+
 /// Persisted logical service identity bound to its current `host:port` endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceIdentityRecord {
@@ -142,8 +161,42 @@ pub struct ServiceIdentityRecord {
     #[serde(default)]
     pub mutability: EndpointMutability,
     #[serde(default)]
+    pub entity_kind: EntityKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<EntityAlias>,
+    #[serde(default)]
     pub fingerprint: ServiceFingerprint,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Resolves a raw host/endpoint or logical alias against registered [`ServiceIdentityRecord`]s,
+/// returning the canonical normalized `current_endpoint` when matched (never mapping loopback
+/// addresses onto remote entities).
+pub fn resolve_service_entity_key(services: &[ServiceIdentityRecord], raw: &str) -> String {
+    let norm = normalize_host_key(raw);
+    if norm.is_empty() {
+        return norm;
+    }
+    let base = norm.rsplit_once(':').map(|(h, _)| h).unwrap_or(&norm);
+    if matches!(base, "127.0.0.1" | "::1" | "[::1]" | "localhost" | "0.0.0.0") {
+        return norm;
+    }
+    for svc in services {
+        let cur = normalize_host_key(&svc.current_endpoint);
+        if cur.is_empty() {
+            continue;
+        }
+        if hosts_match(&cur, &norm)
+            || svc.service_id.eq_ignore_ascii_case(&norm)
+            || svc
+                .aliases
+                .iter()
+                .any(|a| hosts_match(&normalize_host_key(&a.value), &norm))
+        {
+            return cur;
+        }
+    }
+    norm
 }
 
 /// Summary of a resume-time volatile endpoint isolation fence pass.
@@ -691,6 +744,19 @@ pub async fn apply_volatile_binding_fence(
         .collect();
     let mut explicit_volatile: BTreeSet<String> = BTreeSet::new();
     for svc in &services {
+        if svc.aliases.iter().any(|a| a.volatile) {
+            let mut cleaned = svc.clone();
+            cleaned.aliases.retain(|a| !a.volatile);
+            cleaned.updated_at = Utc::now();
+            let entry = BlackboardEntry::new(
+                service_identity_storage_key(&cleaned.service_id),
+                BlackboardLayer::Core,
+                BlackboardEntryKind::Fact,
+                serde_json::to_value(&cleaned)?,
+                author.clone(),
+            );
+            let _ = store.write(entry).await;
+        }
         let ep = normalize_host_key(&svc.current_endpoint);
         if ep.is_empty() {
             continue;
