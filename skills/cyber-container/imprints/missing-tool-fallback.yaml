@@ -1,0 +1,19 @@
+imprints:
+  - id: container_missing_tool_fallback
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 12
+    max_fires_per_session: 1
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: tool_call_outcome
+      tool_names: [bash_pty, bash, shell]
+      exit_codes: [127]
+    require_context_regex: '(?i)(?:command not found|not found)'
+    cancel_on_tools: [audited_rg]
+    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet)'
+    body: |
+      A command returned exit 127 (not found on PATH). Before retrying:
+      - Check exact preinstalled tool names and aliases in `/opt/INDEX.md` (e.g., `binwalk3`, `fdfind`, `testssl`).
+      - Verify target file paths exist (`ls -la`) before invoking binary utilities on relative paths.
+      - Use preinstalled standard equivalents where needed (`od -A x -t x1z` or `python3` for hex dumps, `rg -a` for string search).

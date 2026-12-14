@@ -1,0 +1,18 @@
+imprints:
+  - id: container_nginx_fastcgi_port9000
+    priority: high
+    decay_turns: 2
+    cooldown_turns: 8
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_call_outcome
+      tool_names: [bash_pty, bash, shell]
+      args_regex: '(?i)\b9000\b.{0,160}(?:socket|nc\b|ncat|curl|telnet|connect|probe)'
+      exit_codes: [0, 1]
+    require_context_regex: '(?i)(?:nginx|php|fastcgi|\.php\b)'
+    cancel_on_args_regex: '(?i)(?:fcgi|fastcgi|SCRIPT_FILENAME|\\x01\\x01)'
+    body: |
+      TCP port 9000 observed alongside Nginx/PHP — do not treat it as a plaintext line protocol:
+      1. Port 9000 in Nginx+PHP stacks is standard PHP-FPM (FastCGI binary framing); sending HTTP or plaintext causes immediate EOF/RST.
+      2. Either verify it with a valid FastCGI binary request frame (`FCGI_BEGIN_REQUEST` / `SCRIPT_FILENAME`) or treat it as the internal PHP-FPM upstream and pivot back to the HTTP layer.

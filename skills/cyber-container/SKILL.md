@@ -9,6 +9,9 @@ imprint_files:
   - imprints/kb-zero-hit-expand.yaml
   - imprints/web-parser-quirks.yaml
   - imprints/pivot-and-bridge-hypotheses.yaml
+  - imprints/missing-tool-fallback.yaml
+  - imprints/stack-inventory-lookup.yaml
+  - imprints/fastcgi-port9000.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal
