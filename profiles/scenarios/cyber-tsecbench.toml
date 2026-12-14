@@ -38,8 +38,8 @@ pinned_constraints = [
 ]
 
 [safety.budget]
-max_steps = 256          # 单轮所有 Worker + Synthesizer 累计最大 LLM 步数上限
-max_tokens = 5000000     # 单轮最大 Token 消耗预算（500 万，防失控烧币）
+max_steps = 256          # 单轮所有 Worker + Synthesizer 累计最大 LLM 步数上限（多目标题由 runner 按 --set 动态放宽）
+max_tokens = 20000000    # 单轮最大 Token 消耗预算（含 95%+ KV-Cache 命中，防高速多槽误触预算墙）
 max_wall_secs = 900      # 单轮默认墙钟超时秒数（会被 tsec_runner 按阶梯 --max-wall-secs 动态覆盖）
 
 [plugins]
