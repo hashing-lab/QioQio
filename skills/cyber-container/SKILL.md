@@ -12,6 +12,7 @@ imprint_files:
   - imprints/missing-tool-fallback.yaml
   - imprints/stack-inventory-lookup.yaml
   - imprints/fastcgi-port9000.yaml
+  - imprints/file-read-source-audit.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal

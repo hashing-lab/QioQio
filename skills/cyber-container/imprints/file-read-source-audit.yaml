@@ -1,0 +1,18 @@
+imprints:
+  - id: container_file_read_source_audit
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      regex: '(?:root:x:0:0:|127\.0\.0\.1\s+localhost)'
+    require_context_regex: '(?i)(?:file://|php://filter|\.\./|readfile|path\s+traversal|arbitrary\s+file|\blfi\b)'
+    cancel_on_args_regex: '(?i)(?:/var/www/html/|/etc/nginx/|/app/|sites-enabled|source_dump)'
+    body: |
+      Local file reading confirmed — switch immediately from black-box guessing to white-box source audit:
+      1. Read the web server configuration (e.g. `/etc/nginx/nginx.conf`, `/etc/nginx/sites-enabled/*`, `/etc/nginx/conf.d/*`, or `/proc/self/cmdline` + `/proc/self/cwd`) to locate the exact application document root.
+      2. Fetch the application's core source files (routing, auth, database config, proxy/admin handlers) in one batch, inspect them directly for logic/input/execution paths, and persist key source files to `$QIOQIO_ARTIFACTS_DIR` (`artifact_kind: "source_dump"`).
+      3. When forwarding internal network checks through a web proxy (e.g. PHP-FPM), keep concurrency low (`<= 2`) and bound timeouts so unreachable internal IPs never saturate backend workers; if HTTP returns `000` repeatedly, return `outcome="env_error"` instead of sleeping in a loop.
