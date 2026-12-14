@@ -312,6 +312,9 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::Curate(args)) => {
             wiring::curate_cmd::exec_curate(args)?;
         }
+        Some(Commands::Reflect(args)) => {
+            wiring::reflect_cmd::exec_reflect(args).await?;
+        }
         Some(Commands::Review(args)) => {
             let as_json = args.json;
             let custom = match args.prompt.as_deref() {

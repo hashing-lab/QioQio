@@ -44,6 +44,7 @@ pub(crate) fn make_asset(
         evidence_event_id: ev,
         superseded_by: None,
         invalidated_reason: None,
+        ledger_version: 0,
         updated_at: Utc::now(),
     }
 }

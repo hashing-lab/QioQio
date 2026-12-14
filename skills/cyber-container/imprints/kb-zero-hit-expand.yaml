@@ -8,7 +8,8 @@ imprints:
       kind: tool_call_outcome
       tool_names: [bash_pty, bash, shell]
       args_regex: '(?i)\b(?:rg|grep|ag)\b[^\n]*(?:/opt/pocs|/root/nuclei-templates|/opt/cheatsheet)'
-      exit_codes: [1]
+      exit_codes: [0, 1]
+      empty_output: true
     body: |
       Local KB search returned 0 hits. Do NOT stop at the top-level product name — immediately run ONE multi-layer `rg -il` query covering all 4 stack layers observed in headers/HTML/JS/configs:
       `rg -il -e "<app_product>" -e "<web_framework_e.g._next|react|spring|flask|thinkphp>" -e "<runtime_or_server_e.g._php|node|nginx|tomcat|werkzeug>" -e "<auth_or_sdk_lib>" /opt/pocs /root/nuclei-templates /opt/cheatsheet`

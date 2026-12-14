@@ -4,12 +4,12 @@ imprints:
     decay_turns: 2
     cooldown_turns: 6
     max_fires_per_session: 2
-    suppress_on_ledger_delta: true
+    suppress_on_ledger_delta: false
     trigger:
       kind: zero_variance_streak
-      min_steps: 4
+      min_steps: 2
     require_context_regex: '(?i)(?:\belf\b|bytecode|opcode|jump\s*table|vm_|dispatcher|0x[0-9a-f]{4,}|objdump|rizin|rz-ghidra|\benc\b|validator|checker)'
-    cancel_on_args_regex: '(?i)\b(?:objdump\s+-d|rizin\s+-q\s+-c|rzpipe|z3|angr|unicorn|gdb(?:-multiarch)?\s+-batch)\b'
+    cancel_on_args_regex: '(?i)\b(?:z3|angr|unicorn|gdb(?:-multiarch)?\s+-batch)\b'
     body: |
       Zero-variance reversing loop detected — STOP black-box XOR/ADD/SUB formula guessing immediately and switch to deterministic white-box extraction:
       1. Locate the exact validation / VM dispatch loop & opcode handler table via `objdump -d -M intel <bin>` or `rizin -q -c "aaa; afl; s <fn>; pdf" <bin>` (or `rzpipe`).

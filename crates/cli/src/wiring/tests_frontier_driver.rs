@@ -736,7 +736,11 @@ async fn test3_two_phase_backoff_yield_phase2_recall_and_shallow_400_guardrail()
         login_before.state,
         FrontierCellState::ScopedTried { expandable: true, .. }
     ));
-    assert!((login_before.effective_priority(&pmap) - 0.0625).abs() < 1e-6);
+    let eff_after_two_zero_gain = login_before.effective_priority(&pmap);
+    assert!(
+        eff_after_two_zero_gain > 0.05 && eff_after_two_zero_gain < 0.08,
+        "2 zero-gain strikes should decay priority via 0.25^2 (~0.066), got {eff_after_two_zero_gain}"
+    );
 
     // 3. FrontierDriver waves:
     //    - Wave 1 (BreadthFirst): pops GET /api/config (1.0) first -> HardClosed.
@@ -934,6 +938,8 @@ async fn test4_interactive_frontier_sweep_from_minimal_preserves_parent_prefix_a
             dims: vec!["auth:unauth".to_owned()],
             trust: FrontierTrust::Confirmed,
             priority: None,
+            priority_tier: None,
+            linked_evidence_ids: Vec::new(),
             meta: None,
         }],
         concurrency: Some(1),

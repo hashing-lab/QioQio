@@ -207,10 +207,116 @@ pub fn resolve_env_llm_chain() -> Option<EnvLlmChainSpec> {
     resolve_env_llm_chain_with(|k| std::env::var(k).ok())
 }
 
+/// Resolves the dedicated out-of-band reflector LLM chain from `QIOQIO_REFLECT_LLM_*`
+/// environment variables, falling back automatically to the primary `QIOQIO_LLM_*` chain
+/// when no reflector-specific tier is configured.
+pub fn resolve_reflect_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let primary = read_tier(
+        &get_env,
+        "QIOQIO_REFLECT_LLM",
+        "reflect-primary",
+        EnvLlmProtocol::Anthropic,
+    );
+    let default_proto = primary
+        .as_ref()
+        .map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
+    let fallback = read_tier(
+        &get_env,
+        "QIOQIO_REFLECT_LLM_FALLBACK",
+        "reflect-fallback",
+        default_proto,
+    );
+    let last_resort = read_tier(
+        &get_env,
+        "QIOQIO_REFLECT_LLM_LAST_RESORT",
+        "reflect-last-resort",
+        default_proto,
+    );
+
+    let swap = is_truthy(&get_env, "QIOQIO_REFLECT_LLM_CHAIN_SWAP");
+    let mut tiers = Vec::with_capacity(3);
+    match (primary, fallback) {
+        (Some(p), Some(f)) if swap => {
+            tiers.push(f);
+            tiers.push(p);
+        }
+        (Some(p), Some(f)) => {
+            tiers.push(p);
+            tiers.push(f);
+        }
+        (Some(p), None) => tiers.push(p),
+        (None, Some(f)) => tiers.push(f),
+        (None, None) => {}
+    }
+    if let Some(lr) = last_resort {
+        tiers.push(lr);
+    }
+    if tiers.is_empty() {
+        return resolve_env_llm_chain_with(get_env);
+    }
+
+    Some(EnvLlmChainSpec {
+        tiers,
+        tier_timeout_ms: parse_u64_env(
+            &get_env,
+            "QIOQIO_REFLECT_LLM_TIER_TIMEOUT_MS",
+            parse_u64_env(
+                &get_env,
+                "QIOQIO_LLM_TIER_TIMEOUT_MS",
+                DEFAULT_TIER_TIMEOUT_MS,
+            ),
+        ),
+        stream_idle_ms: parse_u64_env(
+            &get_env,
+            "QIOQIO_REFLECT_LLM_STREAM_IDLE_MS",
+            parse_u64_env(
+                &get_env,
+                "QIOQIO_LLM_STREAM_IDLE_MS",
+                DEFAULT_STREAM_IDLE_MS,
+            ),
+        ),
+        breaker_threshold: parse_u32_env(
+            &get_env,
+            "QIOQIO_REFLECT_LLM_BREAKER_THRESHOLD",
+            parse_u32_env(
+                &get_env,
+                "QIOQIO_LLM_BREAKER_THRESHOLD",
+                DEFAULT_BREAKER_THRESHOLD,
+            ),
+        ),
+        breaker_cooldown_ms: parse_u64_env(
+            &get_env,
+            "QIOQIO_REFLECT_LLM_BREAKER_COOLDOWN_MS",
+            parse_u64_env(
+                &get_env,
+                "QIOQIO_LLM_BREAKER_COOLDOWN_MS",
+                DEFAULT_BREAKER_COOLDOWN_MS,
+            ),
+        ),
+    })
+}
+
+pub fn resolve_reflect_env_llm_chain() -> Option<EnvLlmChainSpec> {
+    if cfg!(test) {
+        return None;
+    }
+    resolve_reflect_env_llm_chain_with(|k| std::env::var(k).ok())
+}
+
 pub fn collect_env_llm_chain_secrets() -> Vec<String> {
-    resolve_env_llm_chain()
+    let mut secrets = resolve_env_llm_chain()
         .map(|spec| spec.secret_literals())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(reflect_spec) = resolve_reflect_env_llm_chain() {
+        for s in reflect_spec.secret_literals() {
+            if !secrets.contains(&s) {
+                secrets.push(s);
+            }
+        }
+    }
+    secrets
 }
 
 type CachedEnvPool = Mutex<Option<(EnvLlmChainSpec, Arc<FailoverProviderPool>)>>;
@@ -484,5 +590,28 @@ mod tests {
         assert!(p_headers.contains("x-api-key: sk-primary-123456"));
         assert!(b_headers.starts_with("post /v1/chat/completions "));
         assert!(b_headers.contains("authorization: bearer sk-backup-654321"));
+    }
+
+    #[test]
+    fn reflect_chain_prefers_dedicated_env_and_falls_back_to_primary_chain() {
+        let dedicated = resolve_reflect_env_llm_chain_with(env_lookup(&[
+            ("QIOQIO_LLM_URL", "http://worker.local/v1"),
+            ("QIOQIO_LLM_MODEL", "worker-model"),
+            ("QIOQIO_REFLECT_LLM_URL", "http://reflect.local/v1"),
+            ("QIOQIO_REFLECT_LLM_MODEL", "reflect-model"),
+            ("QIOQIO_REFLECT_LLM_PROTOCOL", "openai"),
+            ("QIOQIO_REFLECT_LLM_KEY", "sk-reflect-secret-99"),
+        ]))
+        .expect("dedicated reflect chain resolves");
+        assert_eq!(dedicated.tiers.len(), 1);
+        assert_eq!(dedicated.primary().model, "reflect-model");
+        assert_eq!(dedicated.primary().protocol, EnvLlmProtocol::OpenAi);
+
+        let fallback = resolve_reflect_env_llm_chain_with(env_lookup(&[
+            ("QIOQIO_LLM_URL", "http://worker.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "worker-model"),
+        ]))
+        .expect("falls back to QIOQIO_LLM_*");
+        assert_eq!(fallback.primary().model, "worker-model");
     }
 }

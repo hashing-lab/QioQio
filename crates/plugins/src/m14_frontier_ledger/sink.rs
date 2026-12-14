@@ -29,7 +29,10 @@ use crate::state_bridge::{BridgeSinkRecord, BridgeSinkReport, FrontierSinkHandle
 
 use super::alias_overlay::register_surface_alias_overlay;
 use super::artifacts::{ArtifactCommitRequest, ArtifactKind, commit_artifact_in_workdir};
-use super::carrier::{is_relative_service_route};
+use super::carrier::{
+    ArtifactAliasIndex, BareTokenResolution, is_relative_service_route,
+    normalize_single_remote_relative_route, resolve_bare_remote_surface_token,
+};
 use super::dimensions::{WaitCondition, extract_target_host, normalize_host_key};
 use super::governance::{AssetLeaseRecord, AssetStatus, register_asset_lease};
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
@@ -37,6 +40,7 @@ use super::ledger::{EvidenceKind, EvidenceWriteInput, ReopenScope, record_eviden
 use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, INFERRED_PRIORITY,
 };
+use super::policy::PriorityTier;
 use super::service_registry::{
     EndpointMutability, ObservedServiceEndpoint, ServiceFingerprint, ServiceIdentityRecord,
     load_service_identities, match_and_rebind_rotated_services, register_service_identity,
@@ -99,6 +103,10 @@ pub struct FrontierSinkRecord {
     pub trust: FrontierTrust,
     #[serde(default)]
     pub priority: Option<f64>,
+    #[serde(default, alias = "tier", skip_serializing_if = "Option::is_none")]
+    pub priority_tier: Option<PriorityTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_evidence_ids: Vec<String>,
     #[serde(default)]
     pub meta: Option<Value>,
 }
@@ -326,22 +334,34 @@ pub async fn ingest_frontier_records_with_mode(
             }
         };
         let prio = rec
-            .priority
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .map(|p| p.clamp(DECOY_FLOOR, 2.0))
+            .priority_tier
+            .map(PriorityTier::base_score)
+            .or_else(|| {
+                rec.priority
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .map(|p| p.clamp(DECOY_FLOOR, 2.0))
+            })
             .unwrap_or_else(|| default_priority_for_trust(rec.trust));
-        let linked: Vec<String> = rec
+        let mut linked: Vec<String> = rec
+            .linked_evidence_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(arr) = rec
             .meta
             .as_ref()
             .and_then(|m| m.get("linked_evidence_ids"))
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        {
+            for item in arr.iter().filter_map(Value::as_str) {
+                let t = item.trim();
+                if !t.is_empty() && !linked.iter().any(|existing| existing == t) {
+                    linked.push(t.to_owned());
+                }
+            }
+        }
         let wait_cond: WaitCondition = rec
             .meta
             .as_ref()
@@ -351,11 +371,12 @@ pub async fn ingest_frontier_records_with_mode(
 
         for dim in &dims {
             if converge_dimensions {
-                match FrontierMatrix::upsert_canonical_cell(
+                match FrontierMatrix::upsert_canonical_cell_with_tier(
                     store,
                     uri,
                     dim,
                     prio,
+                    rec.priority_tier,
                     rec.trust,
                     evidence_event_id,
                     rec.meta.clone(),
@@ -370,11 +391,12 @@ pub async fn ingest_frontier_records_with_mode(
                     None => report.rejected_incompatible += 1,
                 }
             } else {
-                let (_, created) = FrontierMatrix::upsert_cell_with_trust(
+                let (_, created) = FrontierMatrix::upsert_cell_with_tier(
                     store,
                     uri,
                     dim,
                     prio,
+                    rec.priority_tier,
                     rec.trust,
                     evidence_event_id,
                     rec.meta.clone(),
@@ -462,6 +484,7 @@ pub async fn ingest_frontier_sink_delta_extended(
     let text = String::from_utf8_lossy(&raw_buf);
     let mut parsed_surfaces = Vec::new();
     let mut parsed_services: Vec<SinkServiceIdentityLine> = Vec::new();
+    let mut batch_evidence_ids: Vec<String> = Vec::new();
     let mut report = FrontierSinkReport::default();
     let ev_fallback = evidence_event_id
         .map(str::trim)
@@ -485,32 +508,8 @@ pub async fn ingest_frontier_sink_delta_extended(
 
         match kind {
             SinkRecordKind::Surface => match serde_json::from_value::<FrontierSinkRecord>(val) {
-                Ok(mut rec) if !rec.uri.trim().is_empty() => {
+                Ok(rec) if !rec.uri.trim().is_empty() => {
                     if parsed_surfaces.len() < MAX_SINK_RECORDS_PER_CALL {
-                        if let Some(default_host) = ingest_ctx
-                            .default_target_host
-                            .map(normalize_host_key)
-                            .filter(|h| !h.is_empty())
-                            && extract_target_host(&rec.uri).is_none()
-                            && !is_relative_service_route(&rec.uri)
-                        {
-                            let needs_host = rec
-                                .meta
-                                .as_ref()
-                                .and_then(Value::as_object)
-                                .is_none_or(|m| {
-                                    !m.contains_key("target_host") && !m.contains_key("origin_host")
-                                });
-                            if needs_host {
-                                let obj = rec
-                                    .meta
-                                    .get_or_insert_with(|| json!({}))
-                                    .as_object_mut();
-                                if let Some(map) = obj {
-                                    map.insert("origin_host".to_owned(), json!(default_host));
-                                }
-                            }
-                        }
                         parsed_surfaces.push(rec);
                     } else {
                         report.truncated_over_cap += 1;
@@ -538,6 +537,9 @@ pub async fn ingest_frontier_sink_delta_extended(
                     )
                     .await
                     {
+                        if !batch_evidence_ids.contains(&out.record.id) {
+                            batch_evidence_ids.push(out.record.id.clone());
+                        }
                         report.records_ingested += 1;
                         report.evidence_recorded += 1;
                         match out.record.kind {
@@ -620,6 +622,7 @@ pub async fn ingest_frontier_sink_delta_extended(
                         evidence_event_id: Some(ev_fallback.to_owned()),
                         superseded_by: None,
                         invalidated_reason: None,
+                        ledger_version: 0,
                         updated_at: Utc::now(),
                     };
                     if register_asset_lease(store, rec, author).await.is_ok() {
@@ -722,6 +725,78 @@ pub async fn ingest_frontier_sink_delta_extended(
     }
 
     if !parsed_surfaces.is_empty() {
+        let default_host_raw = ingest_ctx
+            .default_target_host
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+        if let Some(raw_host) = default_host_raw {
+            let norm_host = normalize_host_key(raw_host);
+            let aliases = ArtifactAliasIndex::load(store).await.unwrap_or_default();
+            let mut known_remote_uris: Vec<String> = FrontierMatrix::load_all(store)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| extract_target_host(&c.surface_key).is_some())
+                .map(|c| c.surface_key)
+                .collect();
+            for rec in &mut parsed_surfaces {
+                if is_relative_service_route(&rec.uri) {
+                    rec.uri = normalize_single_remote_relative_route(&rec.uri, raw_host);
+                }
+                if extract_target_host(&rec.uri).is_some() {
+                    known_remote_uris.push(rec.uri.clone());
+                }
+            }
+            let mut normalized = Vec::with_capacity(parsed_surfaces.len());
+            for mut rec in parsed_surfaces {
+                match resolve_bare_remote_surface_token(
+                    &rec.uri,
+                    raw_host,
+                    &aliases,
+                    ingest_ctx.work_dir,
+                    &known_remote_uris,
+                ) {
+                    BareTokenResolution::SkipFragment => continue,
+                    BareTokenResolution::Rewritten(rewritten) => {
+                        rec.uri = rewritten;
+                    }
+                    BareTokenResolution::Keep => {
+                        if !norm_host.is_empty()
+                            && extract_target_host(&rec.uri).is_none()
+                            && !is_relative_service_route(&rec.uri)
+                        {
+                            let needs_host = rec
+                                .meta
+                                .as_ref()
+                                .and_then(Value::as_object)
+                                .is_none_or(|m| {
+                                    !m.contains_key("target_host") && !m.contains_key("origin_host")
+                                });
+                            if needs_host {
+                                let obj = rec
+                                    .meta
+                                    .get_or_insert_with(|| json!({}))
+                                    .as_object_mut();
+                                if let Some(map) = obj {
+                                    map.insert("origin_host".to_owned(), json!(norm_host));
+                                }
+                            }
+                        }
+                    }
+                }
+                normalized.push(rec);
+            }
+            parsed_surfaces = normalized;
+        }
+        if !batch_evidence_ids.is_empty() {
+            for rec in &mut parsed_surfaces {
+                for ev_id in &batch_evidence_ids {
+                    if !rec.linked_evidence_ids.iter().any(|existing| existing == ev_id) {
+                        rec.linked_evidence_ids.push(ev_id.clone());
+                    }
+                }
+            }
+        }
         let surf_rep = ingest_frontier_records_with_mode(
             store,
             &parsed_surfaces,
@@ -808,6 +883,8 @@ impl FrontierSinkHandle for M14FrontierSinkHandle {
                 dims: r.dims.clone(),
                 trust: parse_bridge_trust(&r.trust),
                 priority: None,
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: r.meta.clone(),
             })
             .collect();

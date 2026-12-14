@@ -396,6 +396,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 {
                     skill_roots.push(builtin_dir.clone());
                 }
+                let overlay_roots = super::profile::resolve_skill_overlay_dirs();
                 let policy_opts = M02PolicyOptions::default()
                     .with_interactive_terminal_rule(!is_hosted)
                     .with_untrusted_repo(effective_untrusted)
@@ -404,6 +405,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let plugin = Arc::new(
                     ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
                         skill_roots,
+                        overlay_roots,
                         agents_md_paths: m02.agents_md_paths.iter().map(PathBuf::from).collect(),
                         max_agents_md_lines: 100,
                         max_agents_md_bytes: m02.max_inline_skill_bytes,

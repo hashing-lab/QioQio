@@ -38,6 +38,7 @@ use super::ledger::{
     EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, emit_m14_ledger_log, evidence_storage_key,
 };
 use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
+use super::policy::{PriorityTier, canonicalize_surface_key, normalize_surface_identity};
 
 pub const CURATION_KEY_PREFIX: &str = "frontier/curation/";
 pub const MAX_CURATION_REASON_CHARS: usize = 120;
@@ -68,6 +69,7 @@ pub enum CurationKind {
     SupersedeEvidence,
     RetireCells,
     RetireInvariant,
+    ReprioritizeCells,
 }
 
 impl CurationKind {
@@ -77,8 +79,22 @@ impl CurationKind {
             Self::SupersedeEvidence => "supersede_evidence",
             Self::RetireCells => "retire_cells",
             Self::RetireInvariant => "retire_invariant",
+            Self::ReprioritizeCells => "reprioritize_cells",
         }
     }
+}
+
+/// Synthesizer directive requesting non-destructive priority tier adjustment on matching cells.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReprioritizeCellSpec {
+    #[serde(alias = "surface_or_prefix", alias = "uri", alias = "prefix")]
+    pub surface: String,
+    #[serde(default, alias = "dim", alias = "aspect")]
+    pub dimension: Option<String>,
+    #[serde(alias = "tier")]
+    pub priority_tier: PriorityTier,
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// Synthesizer directive requesting semantic merge of a duplicate/alias cell into a canonical cell.
@@ -393,8 +409,8 @@ pub async fn merge_frontier_cells_versioned(
                     migrated_scopes.push(rec.scope_key.clone());
                 }
             }
-            if dest.base_priority < src.base_priority {
-                dest.base_priority = src.base_priority;
+            if dest.priority_tier.is_none() && src.priority_tier.is_some() {
+                dest.priority_tier = src.priority_tier;
             }
             if trust_rank(src.effective_trust()) > trust_rank(dest.effective_trust()) {
                 dest.trust = src.effective_trust();
@@ -406,6 +422,7 @@ pub async fn merge_frontier_cells_versioned(
             }
 
             // Reopen a decayed `ScopedTried` destination when merge brings genuinely new anchors.
+            let mut reopened_now = false;
             if !migrated_anchors.is_empty()
                 && let FrontierCellState::ScopedTried { scopes, .. } = &dest.state
             {
@@ -423,10 +440,14 @@ pub async fn merge_frontier_cells_versioned(
                 dest.consecutive_scoped_strikes = 0;
                 dest.circuit_broken = false;
                 dest.circuit_break_reason = None;
+                reopened_now = true;
             }
 
             let now = Utc::now();
             let applied_version = bump_ledger_version(store, author).await?;
+            if reopened_now {
+                dest.reopened_at_version = applied_version;
+            }
             dest.ledger_version = applied_version;
             dest.updated_at = now;
             FrontierMatrix::write_cell(store, &dest, author).await?;
@@ -593,6 +614,129 @@ pub async fn supersede_evidence_versioned(
     Ok(report)
 }
 
+/// Applies version-guarded non-destructive `reprioritize_cells` directives, updating
+/// [`PriorityTier`] on matching frontier cells while protecting `Verified`, `HardClosed`, and
+/// `InProgress` cells and rejecting stale updates (`cell.ledger_version > snapshot_version`).
+pub async fn reprioritize_frontier_cells_versioned(
+    store: &dyn BlackboardStore,
+    specs: &[ReprioritizeCellSpec],
+    snapshot_version: u64,
+    author: &AgentId,
+) -> CoreResult<CurationApplyReport> {
+    let mut report = CurationApplyReport::default();
+    if specs.is_empty() {
+        return Ok(report);
+    }
+    let aliases = ArtifactAliasIndex::load(store).await?;
+
+    for spec in specs {
+        let raw_sel = spec.surface.trim();
+        if raw_sel.is_empty() {
+            report.skipped_noop += 1;
+            continue;
+        }
+        let canon_sel = canonicalize_surface_key(raw_sel);
+        let norm_sel = normalize_surface_identity(raw_sel);
+        let allow_prefix = raw_sel.len() >= 4 && norm_sel != "/";
+        let target_dim_filter = spec
+            .dimension
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let cells = FrontierMatrix::load_all(store).await?;
+        let mut matched_any = false;
+        let now = Utc::now();
+
+        for mut cell in cells {
+            if let Some(dim) = target_dim_filter {
+                let exact_dim = cell.dimension.eq_ignore_ascii_case(dim);
+                let canon_match = cell.canonical_dimension.is_some_and(|cd| {
+                    cd == AnalysisAspect::from_raw(dim).0
+                        && cell.dimension.eq_ignore_ascii_case(cd.as_str())
+                });
+                if !exact_dim && !canon_match {
+                    continue;
+                }
+            }
+            let cell_norm = normalize_surface_identity(&cell.surface_key);
+            let exact = cell.surface_key == raw_sel
+                || cell.surface_key == canon_sel
+                || cell_norm == norm_sel
+                || same_carrier_surface(&cell.surface_key, raw_sel, &aliases);
+            let prefix = allow_prefix
+                && (cell.surface_key.starts_with(raw_sel)
+                    || cell.surface_key.starts_with(&canon_sel)
+                    || cell_norm.starts_with(&norm_sel));
+            if !exact && !prefix {
+                continue;
+            }
+            matched_any = true;
+
+            if matches!(
+                cell.state,
+                FrontierCellState::Verified { .. }
+                    | FrontierCellState::HardClosed { .. }
+                    | FrontierCellState::InProgress { .. }
+            ) {
+                report.skipped_protected += 1;
+                continue;
+            }
+            if cell.ledger_version > snapshot_version {
+                report.skipped_stale += 1;
+                continue;
+            }
+            if cell.priority_tier == Some(spec.priority_tier) {
+                report.skipped_noop += 1;
+                continue;
+            }
+
+            cell.priority_tier = Some(spec.priority_tier);
+            cell.base_priority = spec.priority_tier.base_score();
+            if spec.priority_tier == PriorityTier::Deferred {
+                cell.active_boosts.clear();
+            }
+            let applied_version = bump_ledger_version(store, author).await?;
+            cell.ledger_version = applied_version;
+            cell.updated_at = now;
+            FrontierMatrix::write_cell(store, &cell, author).await?;
+
+            let hash = fnv1a_hex(
+                format!(
+                    "reprioritize\0{}\0{}\0{applied_version}",
+                    cell.cell_key,
+                    spec.priority_tier.as_str()
+                )
+                .as_bytes(),
+            );
+            let record = LedgerCurationRecord {
+                id: format!("cur-reprio-v{applied_version}-{}", &hash[..8]),
+                kind: CurationKind::ReprioritizeCells,
+                actor: CurationActor::FrontierSynthesizer,
+                snapshot_version,
+                applied_version,
+                target_surface: Some(cell.surface_key.clone()),
+                target_host: extract_target_host(&cell.surface_key),
+                source_key: format!("{} ({})", cell.surface_key, cell.dimension),
+                destination_key: Some(spec.priority_tier.as_str().to_owned()),
+                migrated_sub_anchors: Vec::new(),
+                migrated_tried_scopes: Vec::new(),
+                reason: clip_reason(&spec.reason),
+                recorded_at: now,
+            };
+            persist_curation_record(store, &record, author).await?;
+            report.records.push(record);
+            report.applied += 1;
+        }
+
+        if !matched_any {
+            report.skipped_noop += 1;
+        }
+    }
+
+    Ok(report)
+}
+
 /// Persists an audit [`LedgerCurationRecord`] for a cell or protocol-invariant retirement.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_retirement_curation(
@@ -681,7 +825,8 @@ pub async fn load_curations_for_target(
             CurationKind::RetireInvariant => true,
             CurationKind::MergeCells
             | CurationKind::SupersedeEvidence
-            | CurationKind::RetireCells => {
+            | CurationKind::RetireCells
+            | CurationKind::ReprioritizeCells => {
                 let surf_hit = rec
                     .target_surface
                     .as_deref()

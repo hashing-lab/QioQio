@@ -220,6 +220,44 @@ pub(super) fn discover_skills_with_options(
     }
 
     let mut skill_files = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    let push_root = |root_dir: &Path, out: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>| {
+        if !root_dir.is_dir() {
+            return;
+        }
+        let mut local = Vec::new();
+        collect_skill_md_files(root_dir, &mut local);
+        local.sort();
+        for p in local {
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    };
+
+    // Trusted isolated overlay roots (highest precedence; remain trusted under
+    // `quarantine_workspace_skills = true` as long as they live outside target work_dir).
+    let mut trusted_overlays = Vec::new();
+    for ov in &config.overlay_roots {
+        let resolved = if ov.is_absolute() {
+            ov.clone()
+        } else {
+            workspace_root.join(ov)
+        };
+        if quarantine_workspace_skills
+            && is_quarantined_workspace_skill_path(&resolved, workspace_root, work_dir, builtin_roots)
+        {
+            continue;
+        }
+        if resolved.is_dir() {
+            trusted_overlays.push(resolved.clone());
+            push_root(&resolved, &mut skill_files, &mut seen_paths);
+        }
+    }
+
+    let mut trusted_roots: Vec<PathBuf> = builtin_roots.to_vec();
+    trusted_roots.extend(trusted_overlays.iter().cloned());
+
     for base in &search_bases {
         for root in &config.skill_roots {
             let resolved = if root.is_absolute() {
@@ -232,31 +270,25 @@ pub(super) fn discover_skills_with_options(
                     &resolved,
                     workspace_root,
                     work_dir,
-                    builtin_roots,
+                    &trusted_roots,
                 )
             {
                 continue;
             }
-            if resolved.is_dir() {
-                collect_skill_md_files(&resolved, &mut skill_files);
-            }
+            push_root(&resolved, &mut skill_files, &mut seen_paths);
         }
     }
     if quarantine_workspace_skills {
         for builtin in builtin_roots {
-            if !is_quarantined_workspace_skill_path(builtin, workspace_root, work_dir, builtin_roots)
-                && builtin.is_dir()
-            {
-                collect_skill_md_files(builtin, &mut skill_files);
+            if !is_quarantined_workspace_skill_path(builtin, workspace_root, work_dir, &trusted_roots) {
+                push_root(builtin, &mut skill_files, &mut seen_paths);
             }
         }
     }
-    skill_files.sort();
-    skill_files.dedup();
 
     let eligible_files = skill_files.into_iter().filter(|path| {
         !quarantine_workspace_skills
-            || !is_quarantined_workspace_skill_path(path, workspace_root, work_dir, builtin_roots)
+            || !is_quarantined_workspace_skill_path(path, workspace_root, work_dir, &trusted_roots)
     });
     for skill_md_path in eligible_files.take(config.max_index_skills) {
         let Ok(raw) = std::fs::read_to_string(&skill_md_path) else {
@@ -269,11 +301,26 @@ pub(super) fn discover_skills_with_options(
                     continue;
                 };
                 discover_auto_appendices(&skill_dir, &mut fm.appendices);
+                let canon_skill_dir =
+                    std::fs::canonicalize(&skill_dir).unwrap_or_else(|_| skill_dir.clone());
+                let mut overlay_dirs = Vec::new();
+                for ov_root in &trusted_overlays {
+                    let cand = ov_root.join(&fm.name);
+                    if cand.is_dir() {
+                        let canon_cand =
+                            std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+                        if canon_cand != canon_skill_dir {
+                            discover_auto_appendices(&cand, &mut fm.appendices);
+                            overlay_dirs.push(cand);
+                        }
+                    }
+                }
                 let key = fm.name.clone();
                 catalog.skills.entry(key).or_insert(SkillEntry {
                     frontmatter: fm,
                     skill_dir,
                     skill_md_path,
+                    overlay_dirs,
                 });
             }
             Err(err) => {

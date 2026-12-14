@@ -13,6 +13,15 @@ use qioqio_core::SessionId;
 
 use super::sha256::sha256_hex;
 
+/// One rendered Push Imprint activation recorded for observability and offline replay audits.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImprintFireRecord {
+    pub imprint_id: String,
+    pub skill_name: String,
+    pub step: usize,
+    pub trigger_detail: String,
+}
+
 /// One activated skill inside one session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillActivation {
@@ -49,6 +58,7 @@ impl SkillProtection {
 struct LedgerInner {
     builtin_roots: Vec<PathBuf>,
     sessions: BTreeMap<SessionId, BTreeMap<String, SkillActivation>>,
+    imprint_fires: BTreeMap<SessionId, Vec<ImprintFireRecord>>,
 }
 
 /// Thread-safe activation ledger shared between `ProgressiveSkillsPlugin` and `SkillLoadTool`.
@@ -127,9 +137,29 @@ impl SkillActivationLedger {
             .unwrap_or_default()
     }
 
+    /// Records a rendered Push Imprint firing for `session_id`.
+    pub fn record_imprint_fire(&self, session_id: &SessionId, record: ImprintFireRecord) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let log = guard.imprint_fires.entry(session_id.clone()).or_default();
+            if log.len() < 512 {
+                log.push(record);
+            }
+        }
+    }
+
+    /// Snapshot of recorded Push Imprint fires for `session_id`.
+    pub fn session_imprint_fires(&self, session_id: &SessionId) -> Vec<ImprintFireRecord> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.imprint_fires.get(session_id).cloned())
+            .unwrap_or_default()
+    }
+
     pub fn forget_session(&self, session_id: &SessionId) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.sessions.remove(session_id);
+            guard.imprint_fires.remove(session_id);
         }
     }
 }

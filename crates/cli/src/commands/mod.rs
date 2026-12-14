@@ -53,6 +53,8 @@ pub enum Commands {
     Remote(RemoteArgs),
     /// Headless curator: scan .agents/skills/ and reversibly archive rotten skills
     Curate(CurateArgs),
+    /// Out-of-band async reflection, deterministic M02 imprint replay simulator, and isolated-overlay promoter
+    Reflect(ReflectArgs),
     /// Run a non-interactive prioritized code review against uncommitted changes, a base ref, or a commit
     Review(Box<ReviewArgs>),
     /// Resume a previous interactive session by id/title or --last

@@ -152,6 +152,7 @@ async fn passive_hud_updates_dynamically_across_turns_with_zero_prefix_stability
 
     let m02 = Arc::new(ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
         skill_roots: vec![ws.0.join("skills")],
+        overlay_roots: Vec::new(),
         agents_md_paths: vec![PathBuf::from("AGENTS.md")],
         max_agents_md_lines: 100,
         max_agents_md_bytes: 8_192,

@@ -4,10 +4,10 @@ imprints:
     decay_turns: 1
     cooldown_turns: 6
     max_fires_per_session: 2
-    suppress_on_ledger_delta: true
+    suppress_on_ledger_delta: false
     trigger:
       kind: zero_variance_streak
-      min_steps: 5
+      min_steps: 2
     require_context_regex: '(?i)(?:https?://|\.php\b|x-powered-by|content-type|query\s*param|waf|filter|403|400|nginx|apache|flask|express|spring|next)'
     body: |
       Web/HTTP probing hit zero variance — stop tweaking identical payloads and test runtime/parser boundary differentials:

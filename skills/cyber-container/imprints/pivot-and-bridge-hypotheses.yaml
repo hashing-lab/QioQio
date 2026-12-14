@@ -4,10 +4,10 @@ imprints:
     decay_turns: 1
     cooldown_turns: 8
     max_fires_per_session: 2
-    suppress_on_ledger_delta: true
+    suppress_on_ledger_delta: false
     trigger:
       kind: zero_variance_streak
-      min_steps: 6
+      min_steps: 3
     require_context_regex: '(?i)(?:ssrf|url[_-]?fetch|redirect|127\.0\.0\.1|localhost|169\.254|postmessage|js[_-]?bridge|sandbox|prototype|vm2|isolated-vm|eval\(|iframe|electron|ipc)'
     body: |
       High-step zero variance on restricted fetch/sandbox surface — shift methodological dimension immediately:

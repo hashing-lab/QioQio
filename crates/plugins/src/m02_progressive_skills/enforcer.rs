@@ -206,6 +206,10 @@ enum ImprintFilePayload {
     },
 }
 
+pub(crate) fn load_modular_imprint_files_pub(entry: &SkillEntry) -> Vec<super::imprints::SkillImprintSpec> {
+    load_modular_imprint_files(entry)
+}
+
 fn load_modular_imprint_files(entry: &SkillEntry) -> Vec<super::imprints::SkillImprintSpec> {
     if entry.frontmatter.imprint_files.is_empty() {
         return Vec::new();
@@ -298,6 +302,7 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
         .collect();
     let mut all_imprints = entry.frontmatter.imprints.clone();
     all_imprints.extend(load_modular_imprint_files(entry));
+    let all_imprints = super::overlay::merge_entry_overlay_imprints(entry, all_imprints);
     let imprints = compile_skill_imprints(&entry.frontmatter.name, &all_imprints);
     ActiveSkillContract {
         name: entry.frontmatter.name.clone(),

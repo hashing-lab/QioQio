@@ -174,6 +174,7 @@ impl DetachedLeaseManager {
             evidence_event_id: spec.evidence_event_id,
             superseded_by: None,
             invalidated_reason: None,
+            ledger_version: 0,
             updated_at: Utc::now(),
         };
         register_asset_lease(store, record, author).await

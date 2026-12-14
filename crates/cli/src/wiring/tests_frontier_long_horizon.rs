@@ -219,6 +219,8 @@ fn confirmed_rec(uri: &str, dim: &str) -> FrontierSinkRecord {
         dims: vec![dim.to_owned()],
         trust: FrontierTrust::Confirmed,
         priority: None,
+        priority_tier: None,
+        linked_evidence_ids: Vec::new(),
         meta: None,
     }
 }

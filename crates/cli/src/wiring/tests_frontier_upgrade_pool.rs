@@ -117,6 +117,8 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
                 dims: vec!["access_control".to_owned(), "rbac".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: None,
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: Some(json!({"linked_evidence_ids": ["ev-link-1"]})),
             },
             FrontierSinkRecord {
@@ -124,6 +126,8 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
                 dims: vec!["access".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: None,
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: Some(json!({"linked_evidence_ids": ["ev-link-2"]})),
             },
             FrontierSinkRecord {
@@ -132,6 +136,8 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
                 dims: vec!["input_validation".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: None,
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
             FrontierSinkRecord {
@@ -140,6 +146,8 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
                 dims: vec!["injection".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: None,
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
             // Incompatible leaf query + host-wide Discovery/LateralTrust must be rejected!
@@ -148,6 +156,8 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
                 dims: vec!["discovery".to_owned(), "lateral".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: None,
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
         ],
@@ -241,8 +251,17 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
     .unwrap()
     .unwrap();
     assert!(
-        login_cell.base_priority >= 1.30,
-        "upstream auth_session cell must be boosted, got {}",
+        login_cell
+            .active_boosts
+            .iter()
+            .any(|b| b.reason == qioqio_plugins::m14_frontier_ledger::BoostReason::UnblockPrivilege
+                && (b.bonus - 0.25).abs() < 1e-6),
+        "upstream auth_session cell must receive a revocable UnblockPrivilege lease (+0.25), got {:?}",
+        login_cell.active_boosts
+    );
+    assert!(
+        login_cell.base_priority <= 1.05,
+        "base_priority must NOT be permanently inflated by transient auth boosts, got {}",
         login_cell.base_priority
     );
 
@@ -705,6 +724,7 @@ async fn t5_service_ip_rotation_swap_auto_rebind_and_resume_lease_invalidation()
             evidence_event_id: None,
             superseded_by: None,
             invalidated_reason: None,
+            ledger_version: 0,
             updated_at: Utc::now(),
         },
         &author,
@@ -865,6 +885,8 @@ async fn t6_local_carrier_bundles_three_aspects_into_single_focus_slot_with_zero
             ],
             trust: FrontierTrust::Confirmed,
             priority: None,
+            priority_tier: None,
+            linked_evidence_ids: Vec::new(),
             meta: None,
         }],
         &[],

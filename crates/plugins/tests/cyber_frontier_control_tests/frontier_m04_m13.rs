@@ -502,6 +502,11 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         sub_anchors: Default::default(),
         linked_evidence_ids: Default::default(),
         wait_condition: Default::default(),
+        priority_tier: None,
+        active_boosts: Vec::new(),
+        created_at_version: 0,
+        reopened_at_version: 0,
+        last_priority_breakdown: None,
         ledger_version: 0,
         updated_at: Utc::now(),
     };
@@ -517,6 +522,7 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         evidence_event_id: None,
         superseded_by: None,
         invalidated_reason: None,
+        ledger_version: 0,
         updated_at: Utc::now(),
     }];
     let facts = vec!["cred/employee: {\"user\":\"emp\"}".to_owned()];
@@ -832,7 +838,7 @@ async fn qioqio_frontier_sink_end_to_end_ingestion_trust_gating_and_damping_exem
         dyn_cell.effective_priority(&pmap)
     );
     assert!(
-        (fixed_cell.effective_priority(&pmap) - 1.0).abs() < 1e-6,
+        fixed_cell.effective_priority(&pmap) >= 1.0,
         "fixed action leaf /items/admin must be exempt from sibling damping: {}",
         fixed_cell.effective_priority(&pmap)
     );

@@ -548,3 +548,120 @@ pub enum ScheduleSubcommand {
         limit: usize,
     },
 }
+
+#[derive(Debug, Args)]
+pub struct ReflectArgs {
+    #[command(subcommand)]
+    pub command: ReflectCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReflectCommand {
+    /// Deterministically replay historical events.jsonl traces through M02 push-imprint matchers (0 LLM tokens)
+    Sim(ReflectSimArgs),
+    /// Run out-of-band reflection to consolidate resources and synthesize gated isolated-overlay proposals
+    Run(ReflectRunArgs),
+    /// Apply accepted reflection proposals strictly into an isolated skill overlay directory (never builtin skills/)
+    Apply(ReflectApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ReflectSimArgs {
+    /// Corpus manifest JSON, directory containing events.jsonl traces, or a single events.jsonl file
+    #[arg(long)]
+    pub corpus: PathBuf,
+
+    /// Skill root directory (repeatable; defaults to builtin skills/)
+    #[arg(long = "skills-dir")]
+    pub skills_dir: Vec<PathBuf>,
+
+    /// Baseline isolated skill overlay directory (repeatable; defaults to QIOQIO_SKILL_OVERLAY_DIR / $QIOQIO_HOME/skill_overlays)
+    #[arg(long = "overlay-dir")]
+    pub overlay_dir: Vec<PathBuf>,
+
+    /// Candidate isolated overlay directory to compare against baseline (repeatable)
+    #[arg(long = "candidate-overlay-dir")]
+    pub candidate_overlay_dir: Vec<PathBuf>,
+
+    /// Restrict simulation to specific skill name(s) (repeatable; empty = all discovered skills)
+    #[arg(long = "skills", alias = "skill")]
+    pub skills: Vec<String>,
+
+    /// Emit machine-readable JSON simulation report
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReflectRunArgs {
+    /// Corpus manifest JSON, directory containing events.jsonl traces, or a single events.jsonl file
+    #[arg(long)]
+    pub corpus: PathBuf,
+
+    /// Skill root directory (repeatable; defaults to builtin skills/)
+    #[arg(long = "skills-dir")]
+    pub skills_dir: Vec<PathBuf>,
+
+    /// Baseline isolated skill overlay directory (repeatable)
+    #[arg(long = "overlay-dir")]
+    pub overlay_dir: Vec<PathBuf>,
+
+    /// Restrict reflection & simulation to specific skill name(s) (repeatable)
+    #[arg(long = "skills", alias = "skill")]
+    pub skills: Vec<String>,
+
+    /// Output directory for reflection report bundles (defaults to $QIOQIO_HOME/reflection_reports)
+    #[arg(long = "out-dir")]
+    pub out_dir: Option<PathBuf>,
+
+    /// Deterministic digest & 3-resource consolidation only (0 LLM calls)
+    #[arg(long = "digest-only")]
+    pub digest_only: bool,
+
+    /// Optional offline MockLlmProvider script JSON path for deterministic testing
+    #[arg(long = "mock-script")]
+    pub mock_script: Option<PathBuf>,
+
+    /// Explicit profiles directory override
+    #[arg(long = "profiles-dir")]
+    pub profiles_dir: Option<PathBuf>,
+
+    /// Optional model profile name or TOML path
+    #[arg(long = "model-profile")]
+    pub model_profile: Option<String>,
+
+    /// Optional model ID override for the reflector LLM
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Maximum self-correction retries when the deterministic gate rejects proposals
+    #[arg(long = "max-retries", default_value_t = 1)]
+    pub max_retries: usize,
+
+    /// Immediately stage accepted proposals into this isolated overlay directory (physically refuses builtin skills/)
+    #[arg(long = "stage-overlay")]
+    pub stage_overlay: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReflectApplyArgs {
+    /// Reflection report directory or explicit proposals.json file path
+    #[arg(long)]
+    pub report: PathBuf,
+
+    /// Target isolated skill overlay directory (defaults to QIOQIO_SKILL_OVERLAY_DIR / $QIOQIO_HOME/skill_overlays)
+    #[arg(long = "overlay-dir")]
+    pub overlay_dir: Option<PathBuf>,
+
+    /// Apply only specific proposal ID(s) (repeatable; empty = all accepted proposals)
+    #[arg(long = "only")]
+    pub only: Vec<String>,
+
+    /// Emit machine-readable JSON output
+    #[arg(long)]
+    pub json: bool,
+}

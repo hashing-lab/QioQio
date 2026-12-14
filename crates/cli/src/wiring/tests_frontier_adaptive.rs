@@ -480,6 +480,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
                 dims: vec!["vm_opcodes".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: Some(1.0),
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
             FrontierSinkRecord {
@@ -487,6 +489,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
                 dims: vec!["bytecode".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: Some(1.0),
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
             FrontierSinkRecord {
@@ -494,6 +498,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
                 dims: vec!["emulation".to_owned(), "bytecode_patch".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: Some(1.0),
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
             FrontierSinkRecord {
@@ -501,6 +507,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
                 dims: vec!["custom_unseen_tag".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: Some(1.0),
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
             FrontierSinkRecord {
@@ -508,6 +516,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
                 dims: vec!["state_and_identity".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: Some(1.0),
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
             FrontierSinkRecord {
@@ -515,6 +525,8 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
                 dims: vec!["state_and_identity".to_owned()],
                 trust: FrontierTrust::Confirmed,
                 priority: Some(1.0),
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             },
         ],
@@ -764,6 +776,7 @@ async fn t4_volatile_binding_fence_blocks_stale_hosts_until_sink_fingerprint_reb
             evidence_event_id: Some("ev-old".to_owned()),
             superseded_by: None,
             invalidated_reason: None,
+            ledger_version: 0,
             updated_at: Utc::now(),
         },
         &author,
@@ -810,7 +823,7 @@ async fn t4_volatile_binding_fence_blocks_stale_hosts_until_sink_fingerprint_reb
     );
     assert_eq!(
         ranked_fenced[0].1.surface_key,
-        "GET http://10.0.178.168:80/gateway"
+        "GET http://10.0.178.168/gateway"
     );
 
     // Now run full FrontierDriver resume: Slot #1 probes static gateway and streams swapped
@@ -963,23 +976,23 @@ async fn t4_volatile_binding_fence_blocks_stale_hosts_until_sink_fingerprint_reb
         (first, all)
     };
     assert!(
-        first_prompt.contains("surface_key: GET http://10.0.178.168:80/gateway"),
+        first_prompt.contains("surface_key: GET http://10.0.178.168/gateway"),
         "Slot #1 must dispatch static entry before volatile hosts; got:\n{first_prompt}"
     );
     assert!(
-        all_prompts.contains("surface_key: GET http://172.18.0.4:80/alpha-panel"),
+        all_prompts.contains("surface_key: GET http://172.18.0.4/alpha-panel"),
         "alpha-panel must be dispatched on rebound .4 endpoint"
     );
     assert!(
-        all_prompts.contains("surface_key: GET http://172.18.0.2:80/beta-panel"),
+        all_prompts.contains("surface_key: GET http://172.18.0.2/beta-panel"),
         "beta-panel must be dispatched on rebound .2 endpoint"
     );
     assert!(
-        !all_prompts.contains("surface_key: GET http://172.18.0.2:80/alpha-panel"),
+        !all_prompts.contains("surface_key: GET http://172.18.0.2/alpha-panel"),
         "stale pre-swap .2/alpha-panel must NEVER be dispatched"
     );
     assert!(
-        !all_prompts.contains("surface_key: GET http://172.18.0.4:80/beta-panel"),
+        !all_prompts.contains("surface_key: GET http://172.18.0.4/beta-panel"),
         "stale pre-swap .4/beta-panel must NEVER be dispatched"
     );
 

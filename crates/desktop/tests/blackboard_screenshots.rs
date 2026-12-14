@@ -355,6 +355,11 @@ fn seed_showcase_data(store: &mut DesktopStore) {
                 sub_anchors: Default::default(),
                 linked_evidence_ids: Default::default(),
                 wait_condition: Default::default(),
+                priority_tier: None,
+                active_boosts: Vec::new(),
+                created_at_version: 0,
+                reopened_at_version: 0,
+                last_priority_breakdown: None,
                 ledger_version: 0,
                 updated_at: now,
             };
@@ -382,6 +387,7 @@ fn seed_showcase_data(store: &mut DesktopStore) {
                 evidence_event_id: Some("ev-a1b2c3d4".to_owned()),
                 superseded_by: None,
                 invalidated_reason: None,
+                ledger_version: 0,
                 updated_at: now,
             },
             AssetLeaseRecord {
@@ -396,6 +402,7 @@ fn seed_showcase_data(store: &mut DesktopStore) {
                 evidence_event_id: Some("ev-401".to_owned()),
                 superseded_by: Some("jwt-role-b".to_owned()),
                 invalidated_reason: Some("收到 401 Unauthorized，已自动归档失效".to_owned()),
+                ledger_version: 0,
                 updated_at: now,
             },
         ];

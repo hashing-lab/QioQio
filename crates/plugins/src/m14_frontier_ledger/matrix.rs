@@ -28,18 +28,25 @@ use super::carrier::{
 };
 use super::coalesce::{ShortToken, deserialize_short_token_set, split_carrier_and_sub_anchor};
 use super::dimensions::{
-    AnalysisAspect, WaitCondition, bump_ledger_version, extract_target_host,
-    select_host_fair_top_k,
+    AnalysisAspect, WaitCondition, bump_ledger_version, current_ledger_version,
+    extract_target_host, select_host_fair_top_k,
 };
-use super::governance::{PrefixDampingRecord, load_prefix_damping_map};
+use super::governance::{
+    PrefixDampingRecord, load_active_assets, load_prefix_damping_map,
+};
+use super::ledger::load_active_evidence;
 pub use super::policy::{derive_path_prefix, is_shallow_syntax_or_gateway_error};
 use super::policy::{
-    FrontierWavePhase, ProbeDisposition, ScopeDescriptor, ScopeDuplicateCheck, TriedScopeRecord,
-    canonicalize_surface_key, check_duplicate_scope, compute_effective_priority,
-    default_expandable_true, is_bounded_subset_scope, is_expandable_scoped_cell,
-    is_transport_failure_event, rank_frontier_queue_with_options,
+    FrontierScoringContext, FrontierWavePhase, PriorityBoostLease, PriorityBreakdown,
+    PriorityTier, ProbeDisposition, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot, ScopeDescriptor,
+    ScopeDuplicateCheck, TriedScopeRecord, canonicalize_surface_key, check_duplicate_scope,
+    compute_effective_priority, compute_priority_breakdown_with_context, default_expandable_true,
+    fnv1a_64, is_bounded_subset_scope, is_expandable_scoped_cell, is_transport_failure_event,
+    rank_frontier_queue_with_context,
 };
-use super::scheduler::{boost_upstream_privilege_cells, claim_cells, pop_fair_wave_batch};
+use super::scheduler::{
+    boost_upstream_privilege_cells_for_waiter, claim_cells, pop_fair_wave_batch,
+};
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
 pub const SEALED_DELIVERABLE_META_KEY: &str = "sealed_deliverable";
@@ -200,6 +207,16 @@ pub struct FrontierCell {
     pub linked_evidence_ids: BTreeSet<String>,
     #[serde(default)]
     pub wait_condition: WaitCondition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_tier: Option<PriorityTier>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_boosts: Vec<PriorityBoostLease>,
+    #[serde(default)]
+    pub created_at_version: u64,
+    #[serde(default)]
+    pub reopened_at_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_priority_breakdown: Option<PriorityBreakdown>,
     #[serde(default)]
     pub ledger_version: u64,
     pub updated_at: DateTime<Utc>,
@@ -251,6 +268,7 @@ impl FrontierCell {
         if self.effective_trust() != FrontierTrust::Confirmed
             || self.circuit_broken
             || self.wait_condition.is_waiting()
+            || self.priority_tier == Some(PriorityTier::Deferred)
             || self.base_priority <= DECOY_FLOOR
         {
             return false;
@@ -488,6 +506,32 @@ impl FrontierMatrix {
         meta: Option<Value>,
         author: &AgentId,
     ) -> CoreResult<(FrontierCell, bool)> {
+        Self::upsert_cell_with_tier(
+            store,
+            surface_key,
+            dimension,
+            base_priority,
+            None,
+            trust,
+            evidence_event_id,
+            meta,
+            author,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_cell_with_tier(
+        store: &dyn BlackboardStore,
+        surface_key: &str,
+        dimension: &str,
+        base_priority: f64,
+        priority_tier: Option<PriorityTier>,
+        trust: FrontierTrust,
+        evidence_event_id: Option<&str>,
+        meta: Option<Value>,
+        author: &AgentId,
+    ) -> CoreResult<(FrontierCell, bool)> {
         let mut canonical = canonicalize_surface_key(surface_key);
         let (local_body, had_local_scheme) = strip_local_locator_scheme(&canonical);
         if had_local_scheme {
@@ -516,10 +560,13 @@ impl FrontierMatrix {
         let (canon_dim, intent_tag) = AnalysisAspect::from_raw(dimension);
         let is_decoy_candidate = trust == FrontierTrust::IsolatedNoise;
         let cell_key = frontier_cell_key(surface_key, dimension);
+        let raw_base = priority_tier
+            .map(PriorityTier::base_score)
+            .unwrap_or(base_priority);
         let effective_base = match trust {
-            FrontierTrust::IsolatedNoise => base_priority.min(DECOY_FLOOR),
-            FrontierTrust::Inferred => base_priority.clamp(0.05, INFERRED_PRIORITY),
-            FrontierTrust::Confirmed => base_priority.max(0.05),
+            FrontierTrust::IsolatedNoise => raw_base.min(DECOY_FLOOR),
+            FrontierTrust::Inferred => raw_base.clamp(0.05, INFERRED_PRIORITY),
+            FrontierTrust::Confirmed => raw_base.clamp(0.05, 1.40),
         };
         let trust_rank = |t: FrontierTrust| -> u8 {
             match t {
@@ -538,11 +585,31 @@ impl FrontierMatrix {
             if trust_rank(trust) > trust_rank(existing.effective_trust()) {
                 existing.trust = trust;
                 existing.is_decoy_candidate = is_decoy_candidate;
-                existing.base_priority = effective_base.max(existing.base_priority);
+                if existing.priority_tier.is_none() {
+                    existing.base_priority = effective_base;
+                }
                 changed = true;
-            } else if !is_decoy_candidate && effective_base > existing.base_priority {
-                existing.base_priority = effective_base;
-                changed = true;
+            }
+            // Do NOT unconditionally max-ratchet `base_priority` on passive re-upsert.
+            // Only apply an explicit `priority_tier` when the cell is not already explicitly `Deferred`.
+            if let Some(new_tier) = priority_tier
+                && existing.priority_tier != Some(PriorityTier::Deferred)
+            {
+                let should_update_tier = match existing.priority_tier {
+                    None => true,
+                    Some(old_tier) => new_tier > old_tier,
+                };
+                if should_update_tier {
+                    existing.priority_tier = Some(new_tier);
+                    existing.base_priority = match existing.effective_trust() {
+                        FrontierTrust::IsolatedNoise => new_tier.base_score().min(DECOY_FLOOR),
+                        FrontierTrust::Inferred => {
+                            new_tier.base_score().clamp(0.05, INFERRED_PRIORITY)
+                        }
+                        FrontierTrust::Confirmed => new_tier.base_score().clamp(0.05, 1.40),
+                    };
+                    changed = true;
+                }
             }
             if existing.evidence_event_id.is_none()
                 && let Some(ev) = evidence_event_id.filter(|s| !s.trim().is_empty())
@@ -602,6 +669,11 @@ impl FrontierMatrix {
             sub_anchors: BTreeSet::new(),
             linked_evidence_ids: BTreeSet::new(),
             wait_condition: WaitCondition::None,
+            priority_tier,
+            active_boosts: Vec::new(),
+            created_at_version: ver,
+            reopened_at_version: 0,
+            last_priority_breakdown: None,
             ledger_version: ver,
             updated_at: Utc::now(),
         };
@@ -890,7 +962,13 @@ impl FrontierMatrix {
         Self::write_cell(store, &cell, &update.author).await?;
 
         if let Some(host) = auth_required_host {
-            let _ = boost_upstream_privilege_cells(store, &host, &update.author).await;
+            let _ = boost_upstream_privilege_cells_for_waiter(
+                store,
+                &host,
+                Some(&cell.cell_key),
+                &update.author,
+            )
+            .await;
         }
 
         Ok(FrontierUpdateResult {
@@ -902,6 +980,34 @@ impl FrontierMatrix {
             downgraded_to_env_error,
             tripped_circuit_breaker,
         })
+    }
+
+    /// Persists the single read-side queue priority projection under [`QUEUE_SNAPSHOT_KEY`]
+    /// without incrementing `ledger_version` or mutating any per-cell entry.
+    pub(super) async fn write_queue_priority_snapshot(
+        store: &dyn BlackboardStore,
+        cells: &[FrontierCell],
+        ctx: &FrontierScoringContext,
+    ) -> CoreResult<QueuePrioritySnapshot> {
+        let mut breakdowns = BTreeMap::new();
+        for cell in cells {
+            let bd = compute_priority_breakdown_with_context(cell, ctx);
+            breakdowns.insert(cell.cell_key.clone(), bd);
+        }
+        let snapshot = QueuePrioritySnapshot {
+            ledger_version: ctx.current_version,
+            breakthrough_version: ctx.breakthrough_version,
+            cells: breakdowns,
+        };
+        let entry = BlackboardEntry::new(
+            QUEUE_SNAPSHOT_KEY.to_owned(),
+            BlackboardLayer::Working,
+            BlackboardEntryKind::Hint,
+            serde_json::to_value(&snapshot)?,
+            AgentId::from_string("m14-scheduler"),
+        );
+        store.write(entry).await?;
+        Ok(snapshot)
     }
 
     pub async fn peek_ranked_queue(
@@ -916,9 +1022,14 @@ impl FrontierMatrix {
     ) -> CoreResult<(FrontierWavePhase, Vec<(f64, FrontierCell)>)> {
         let cells = Self::load_all(store).await?;
         let prefix_map = load_prefix_damping_map(store).await?;
-        Ok(rank_frontier_queue_with_options(
+        let evidence = load_active_evidence(store).await.unwrap_or_default();
+        let assets = load_active_assets(store).await.unwrap_or_default();
+        let cur_ver = current_ledger_version(store).await.unwrap_or(0);
+        let ctx = FrontierScoringContext::build(&cells, &evidence, &assets, &prefix_map, cur_ver);
+        let _ = Self::write_queue_priority_snapshot(store, &cells, &ctx).await;
+        Ok(rank_frontier_queue_with_context(
             cells,
-            &prefix_map,
+            &ctx,
             freeze_inferred,
         ))
     }
@@ -974,15 +1085,21 @@ impl FrontierMatrix {
     ) -> CoreResult<Vec<FrontierCell>> {
         let cells = Self::load_all(store).await?;
         let prefix_map = load_prefix_damping_map(store).await?;
+        let evidence = load_active_evidence(store).await.unwrap_or_default();
+        let assets = load_active_assets(store).await.unwrap_or_default();
+        let cur_ver = current_ledger_version(store).await.unwrap_or(0);
+        let ctx = FrontierScoringContext::build(&cells, &evidence, &assets, &prefix_map, cur_ver);
         let mut remaining: Vec<(f64, FrontierCell)> = cells
             .into_iter()
             .filter(FrontierCell::is_high_priority_remaining)
-            .map(|c| (c.effective_priority(&prefix_map), c))
+            .map(|c| {
+                let s = compute_priority_breakdown_with_context(&c, &ctx).effective_priority;
+                (s, c)
+            })
             .collect();
         remaining.sort_by(|(sa, ca), (sb, cb)| {
             sb.total_cmp(sa)
-                .then_with(|| ca.surface_key.cmp(&cb.surface_key))
-                .then_with(|| ca.dimension.cmp(&cb.dimension))
+                .then_with(|| fnv1a_64(&ca.cell_key).cmp(&fnv1a_64(&cb.cell_key)))
         });
         Ok(remaining.into_iter().map(|(_, c)| c).collect())
     }
@@ -992,17 +1109,23 @@ impl FrontierMatrix {
     ) -> CoreResult<Vec<FrontierCell>> {
         let cells = Self::load_all(store).await?;
         let prefix_map = load_prefix_damping_map(store).await?;
+        let evidence = load_active_evidence(store).await.unwrap_or_default();
+        let assets = load_active_assets(store).await.unwrap_or_default();
+        let cur_ver = current_ledger_version(store).await.unwrap_or(0);
+        let ctx = FrontierScoringContext::build(&cells, &evidence, &assets, &prefix_map, cur_ver);
         let mut expandable: Vec<(f64, FrontierCell)> = cells
             .into_iter()
             .filter(|c| {
                 c.effective_trust() == FrontierTrust::Confirmed && is_expandable_scoped_cell(c)
             })
-            .map(|c| (c.effective_priority(&prefix_map), c))
+            .map(|c| {
+                let s = compute_priority_breakdown_with_context(&c, &ctx).effective_priority;
+                (s, c)
+            })
             .collect();
         expandable.sort_by(|(sa, ca), (sb, cb)| {
             sb.total_cmp(sa)
-                .then_with(|| ca.surface_key.cmp(&cb.surface_key))
-                .then_with(|| ca.dimension.cmp(&cb.dimension))
+                .then_with(|| fnv1a_64(&ca.cell_key).cmp(&fnv1a_64(&cb.cell_key)))
         });
         Ok(expandable.into_iter().map(|(_, c)| c).collect())
     }

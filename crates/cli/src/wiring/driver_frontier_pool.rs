@@ -23,7 +23,8 @@ use qioqio_plugins::m14_frontier_ledger::{
     frontier_cell_key, ingest_frontier_records, load_active_evidence, load_protocol_invariants,
     merge_frontier_cells_versioned, record_retirement_curation,
     register_protocol_invariant_scoped, register_surface_alias_overlay,
-    retire_frontier_cells_versioned, retire_protocol_invariant, supersede_evidence_versioned,
+    reprioritize_frontier_cells_versioned, retire_frontier_cells_versioned,
+    retire_protocol_invariant, supersede_evidence_versioned,
 };
 use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
@@ -802,12 +803,13 @@ async fn handle_synth_output(
                 verifier: "frontier_synthesizer".to_owned(),
                 passed: true,
                 summary: format!(
-                    "trigger={} v{} +{} slices +{} inv ~{} merge -{} sup -{} retire_cells -{} retire_inv | {synth_summary}",
+                    "trigger={} v{} +{} slices +{} inv ~{} merge ~{} reprio -{} sup -{} retire_cells -{} retire_inv | {synth_summary}",
                     synth_out.trigger_reason,
                     synth_out.snapshot_version,
                     directive.new_slices.len(),
                     directive.new_invariants.len(),
                     directive.merge_cells.len(),
+                    directive.reprioritize_cells.len(),
                     directive.supersede_evidence.len(),
                     directive.retire_cells.len(),
                     directive.retire_invariants.len()
@@ -916,8 +918,37 @@ async fn handle_synth_output(
         }
     }
 
-    // Versioned merge guard: ignore retire_cells for any cell mutated AFTER snapshot_version!
+    // Versioned merge guard: ignore retire_cells & reprioritize_cells for any cell mutated AFTER snapshot_version!
     let single_origin = resolve_single_goal_origin(goal_prompt);
+    if !directive.reprioritize_cells.is_empty() {
+        let mut expanded_specs = Vec::with_capacity(directive.reprioritize_cells.len());
+        for spec in &directive.reprioritize_cells {
+            expanded_specs.push(spec.clone());
+            if let Some(origin) = &single_origin {
+                let resolved = resolve_relative_surface_uri(&spec.surface, origin);
+                if resolved != spec.surface {
+                    let mut alt = spec.clone();
+                    alt.surface = resolved;
+                    expanded_specs.push(alt);
+                }
+            }
+        }
+        if let Ok(reprio_rep) = reprioritize_frontier_cells_versioned(
+            base_ctx.blackboard.as_ref(),
+            &expanded_specs,
+            synth_out.snapshot_version,
+            &synth_agent,
+        )
+        .await
+        {
+            telemetry.stale_retirements_skipped = telemetry
+                .stale_retirements_skipped
+                .saturating_add(reprio_rep.skipped_stale);
+            for rec in &reprio_rep.records {
+                emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
+            }
+        }
+    }
     for rc in &directive.retire_cells {
         let mut targets = vec![rc.surface.clone()];
         if let Some(origin) = &single_origin {

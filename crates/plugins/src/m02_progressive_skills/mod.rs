@@ -1,5 +1,6 @@
 pub mod enforcer;
 pub mod imprints;
+pub mod overlay;
 pub mod rules;
 pub mod sha256;
 pub mod telemetry;
@@ -44,11 +45,18 @@ pub use imprints::{
     effective_visible_tool_names, extract_user_context_text,
 };
 
+pub use overlay::{
+    load_compiled_imprints_with_overlays, load_overlay_imprints_for_dir, merge_imprint_specs,
+    parse_imprint_yaml_file,
+};
 pub use rules::{
     DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, discover_skills,
     load_trusted_mcp_config, parse_skill_md,
 };
-pub use telemetry::{SkillActivation, SkillActivationLedger, SkillProtection, fingerprint_skill_md};
+pub use telemetry::{
+    ImprintFireRecord, SkillActivation, SkillActivationLedger, SkillProtection,
+    fingerprint_skill_md,
+};
 pub use tool::SkillLoadTool;
 
 pub const PLUGIN_ID: &str = "m02_progressive_skills";
@@ -56,6 +64,11 @@ pub const PLUGIN_ID: &str = "m02_progressive_skills";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressiveSkillsConfig {
     pub skill_roots: Vec<PathBuf>,
+    /// Optional trusted isolated overlay skill directories (higher precedence than `skill_roots`
+    /// and builtin skills; trusted even under `quarantine_workspace_skills = true` as long as they
+    /// reside outside untrusted workspace directories).
+    #[serde(default)]
+    pub overlay_roots: Vec<PathBuf>,
     pub agents_md_paths: Vec<PathBuf>,
     pub max_agents_md_lines: usize,
     pub max_agents_md_bytes: usize,
@@ -66,6 +79,7 @@ impl Default for ProgressiveSkillsConfig {
     fn default() -> Self {
         Self {
             skill_roots: vec![PathBuf::from(".agents/skills"), PathBuf::from("skills")],
+            overlay_roots: Vec::new(),
             agents_md_paths: vec![PathBuf::from("AGENTS.md"), PathBuf::from("docs/AGENTS.md")],
             max_agents_md_lines: 100,
             max_agents_md_bytes: 8_192,
@@ -202,6 +216,9 @@ pub struct SkillEntry {
     pub frontmatter: SkillFrontmatter,
     pub skill_dir: PathBuf,
     pub skill_md_path: PathBuf,
+    /// Optional trusted overlay directories `<overlay_root>/<skill_name>` merged onto this skill's
+    /// modular imprints and references without mutating builtin `SKILL.md`.
+    pub overlay_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default, Clone)]

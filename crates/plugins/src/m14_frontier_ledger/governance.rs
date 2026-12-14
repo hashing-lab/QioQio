@@ -154,6 +154,8 @@ pub struct AssetLeaseRecord {
     pub superseded_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_reason: Option<String>,
+    #[serde(default)]
+    pub ledger_version: u64,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -172,6 +174,9 @@ pub async fn register_asset_lease(
 ) -> CoreResult<AssetLeaseRecord> {
     if record.lease_kind.is_none() {
         record.lease_kind = Some(AssetLeaseKind::from_kind_str(&record.kind));
+    }
+    if record.status == AssetStatus::Active {
+        record.ledger_version = bump_ledger_version(store, author).await?;
     }
     record.updated_at = Utc::now();
     let key = asset_lease_storage_key(&record.id);
@@ -928,7 +933,10 @@ mod tests {
         assert!(!ser1);
         assert_eq!(batch1.len(), 3);
         let keys1: Vec<&str> = batch1.iter().map(|c| c.surface_key.as_str()).collect();
-        assert_eq!(keys1, vec!["GET /lead", "GET /ro_c", "GET /ro_d"]);
+        assert_eq!(keys1[0], "GET /lead");
+        assert!(keys1.contains(&"GET /ro_c"));
+        assert!(keys1.contains(&"GET /ro_d"));
+        assert!(!keys1.contains(&"GET /aa_target"));
 
         // Wave 2: mutating cell now leads -> strictly serialized K=1.
         let (_, batch2, ser2) = FrontierMatrix::pop_wave_batch(&store, 3, &author, false)

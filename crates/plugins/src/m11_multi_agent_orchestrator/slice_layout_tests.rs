@@ -48,6 +48,11 @@ fn make_cell(surface: &str, dim: &str) -> FrontierCell {
         sub_anchors: BTreeSet::new(),
         linked_evidence_ids: BTreeSet::new(),
         wait_condition: WaitCondition::None,
+        priority_tier: None,
+        active_boosts: Vec::new(),
+        created_at_version: 1,
+        reopened_at_version: 0,
+        last_priority_breakdown: None,
         ledger_version: 1,
         updated_at: Utc::now(),
     }

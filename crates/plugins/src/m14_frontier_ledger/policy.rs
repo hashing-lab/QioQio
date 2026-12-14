@@ -1,7 +1,7 @@
 //! Domain-agnostic priority decay, fine-grained scope deduplication, zero-entropy prefix
 //! damping lookup, and two-phase wave scheduling for `M14` (`FrontierMatrix`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use qioqio_core::AgentId;
@@ -12,8 +12,13 @@ use serde_json::Value;
 use crate::m04_state_blackboard::ledger::verify_evidence_event;
 
 use super::carrier::{normalize_local_carrier_path, strip_local_locator_scheme};
-use super::dimensions::canonicalize_surface_key_structural;
-use super::governance::PrefixDampingRecord;
+use super::dimensions::{
+    AnalysisAspect, WaitCondition, canonicalize_surface_key_structural, extract_target_host,
+    hosts_match, normalize_host_key, strip_default_port_for_scheme,
+};
+use super::governance::{AssetLeaseRecord, AssetStatus, PrefixDampingRecord};
+use super::lease_host::AssetLeaseKind;
+use super::ledger::{EvidenceKind, EvidenceRecord, ReopenScope, evidence_storage_key};
 use super::matrix::{
     DECOY_FLOOR, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierTrust,
     FrontierUpdateKind, INFERRED_PRIORITY,
@@ -28,6 +33,280 @@ pub const ENV_ERROR_DECAY_BASE: f64 = 0.5;
 pub const MIN_DECAYED_PRIORITY: f64 = 0.005;
 /// Priority boost applied to `ReopenCandidate` cells so newly evidence-backed targets jump to head.
 pub const REOPEN_PRIORITY_BONUS: f64 = 0.15;
+/// Strict upper bound on effective priority across all factors (`B + M_causal + L_prereq + Q_struct`).
+pub const MAX_EFFECTIVE_PRIORITY: f64 = 2.50;
+/// Upper bound on causal evidence & breakthrough momentum (`E_link + M_break + R_reopen`).
+pub const MAX_CAUSAL_BONUS: f64 = 0.55;
+/// Upper bound on revocable prerequisite boost leases (`L_prereq`).
+pub const MAX_PREREQ_LEASE_BONUS: f64 = 0.25;
+/// Default version TTL for privilege/reachability prerequisite boost leases.
+pub const PREREQ_BOOST_TTL_VERSIONS: u64 = 60;
+/// Single summary projection key storing ranked queue breakdowns without mutating per-cell rows.
+pub const QUEUE_SNAPSHOT_KEY: &str = "frontier/meta/queue_snapshot";
+
+/// Deterministic FNV-1a 64-bit hash used to break priority ties without ASCII alphabetical bias.
+pub fn fnv1a_64(input: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET;
+    for &b in input.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Explicit intrinsic value tier for a frontier cell, decoupled from transient heuristics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityTier {
+    #[serde(alias = "defer", alias = "deprioritized")]
+    Deferred = 0,
+    #[serde(alias = "p3")]
+    Low = 1,
+    #[default]
+    #[serde(alias = "default", alias = "medium", alias = "p2")]
+    Normal = 2,
+    #[serde(alias = "p1")]
+    High = 3,
+    #[serde(alias = "urgent", alias = "p0")]
+    Critical = 4,
+}
+
+impl PriorityTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deferred => "deferred",
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn base_score(self) -> f64 {
+        match self {
+            Self::Critical => 1.40,
+            Self::High => 1.15,
+            Self::Normal => 1.00,
+            Self::Low => 0.75,
+            Self::Deferred => 0.35,
+        }
+    }
+}
+
+/// Typed reason for a revocable, version-bounded [`PriorityBoostLease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoostReason {
+    UnblockPrivilege,
+    UnblockReachability,
+    OrthogonalAspectPivot,
+}
+
+impl BoostReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnblockPrivilege => "unblock_privilege",
+            Self::UnblockReachability => "unblock_reachability",
+            Self::OrthogonalAspectPivot => "orthogonal_aspect_pivot",
+        }
+    }
+}
+
+/// Revocable, TTL-bounded temporary priority boost lease attached to a candidate cell.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PriorityBoostLease {
+    pub reason: BoostReason,
+    /// Specific waiting/exhausted cell key that owns this lease (for real-time validity & instant reclamation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_for_key: Option<String>,
+    /// Optional target host scope for host-wide reclamation when waiters unblock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    /// Bounded bonus before exponential version decay (`<= 0.25`).
+    pub bonus: f64,
+    pub granted_at_version: u64,
+    /// Version lifetime after which the lease expires automatically (`0` disables TTL).
+    pub ttl_versions: u64,
+}
+
+/// Inserts or updates a deduplicated [`PriorityBoostLease`] in `leases`.
+pub fn upsert_boost_lease(leases: &mut Vec<PriorityBoostLease>, lease: PriorityBoostLease) {
+    if let Some(existing) = leases.iter_mut().find(|l| {
+        l.reason == lease.reason
+            && l.granted_for_key == lease.granted_for_key
+            && l.target_host == lease.target_host
+    }) {
+        *existing = lease;
+    } else {
+        leases.push(lease);
+    }
+}
+
+/// Full auditable multi-factor priority decomposition for a single [`FrontierCell`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PriorityBreakdown {
+    pub effective_priority: f64,
+    pub dispatch_tier: u8,
+    pub intrinsic_base: f64,
+    pub evidence_bonus: f64,
+    pub breakthrough_momentum: f64,
+    pub reopen_bonus: f64,
+    pub prereq_lease_bonus: f64,
+    pub structural_spec: f64,
+    pub attempt_decay: f64,
+    pub prefix_damping: f64,
+    pub stem_saturation: f64,
+    #[serde(default)]
+    pub computed_at_version: u64,
+}
+
+/// Single-key summary projection persisted at [`QUEUE_SNAPSHOT_KEY`] so UIs and runners read the
+/// exact scheduler priority breakdown without mutating per-cell ledger versions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueuePrioritySnapshot {
+    pub ledger_version: u64,
+    pub breakthrough_version: u64,
+    pub cells: BTreeMap<String, PriorityBreakdown>,
+}
+
+/// Read-only context supplying cross-cell, evidence, asset-lease, and prefix state to the
+/// multi-factor frontier priority scorer.
+#[derive(Clone, Debug, Default)]
+pub struct FrontierScoringContext {
+    pub current_version: u64,
+    pub breakthrough_version: u64,
+    pub prefix_map: BTreeMap<String, PrefixDampingRecord>,
+    pub evidence_by_id: HashMap<String, EvidenceRecord>,
+    pub active_waiting_cell_keys: HashSet<String>,
+    pub active_waiting_privilege_hosts: HashSet<String>,
+    pub active_waiting_reachability_hosts: HashSet<String>,
+    pub privilege_blocked_surfaces: HashSet<String>,
+    pub stem_explored_counts: HashMap<String, usize>,
+    pub prefix_zero_gain_counts: HashMap<(String, String), usize>,
+}
+
+impl FrontierScoringContext {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn with_prefix_map(prefix_map: &BTreeMap<String, PrefixDampingRecord>) -> Self {
+        Self {
+            prefix_map: prefix_map.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn build(
+        cells: &[FrontierCell],
+        evidence: &[EvidenceRecord],
+        assets: &[AssetLeaseRecord],
+        prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+        current_version: u64,
+    ) -> Self {
+        let mut max_ver = current_version;
+        let mut breakthrough_version = 0u64;
+        let mut evidence_by_id = HashMap::new();
+
+        for rec in evidence {
+            if !rec.status.eq_ignore_ascii_case("active") {
+                continue;
+            }
+            max_ver = max_ver.max(rec.ledger_version);
+            if rec.kind == EvidenceKind::InterestingPrimitive
+                && rec.reopen_scope != ReopenScope::None
+            {
+                breakthrough_version = breakthrough_version.max(rec.ledger_version);
+            }
+            evidence_by_id.insert(rec.id.clone(), rec.clone());
+            evidence_by_id.insert(rec.key.clone(), rec.clone());
+            evidence_by_id.insert(evidence_storage_key(&rec.key), rec.clone());
+        }
+
+        for asset in assets {
+            if asset.status != AssetStatus::Active {
+                continue;
+            }
+            max_ver = max_ver.max(asset.ledger_version);
+            let kind = asset
+                .lease_kind
+                .unwrap_or_else(|| AssetLeaseKind::from_kind_str(&asset.kind));
+            if kind.is_privilege_provider() || kind.is_reachability_provider() {
+                breakthrough_version = breakthrough_version.max(asset.ledger_version);
+            }
+        }
+
+        let mut active_waiting_cell_keys = HashSet::new();
+        let mut active_waiting_privilege_hosts = HashSet::new();
+        let mut active_waiting_reachability_hosts = HashSet::new();
+        let mut privilege_blocked_surfaces = HashSet::new();
+        let mut stem_explored_counts: HashMap<String, usize> = HashMap::new();
+        let mut prefix_zero_gain_counts: HashMap<(String, String), usize> = HashMap::new();
+
+        for cell in cells {
+            max_ver = max_ver
+                .max(cell.ledger_version)
+                .max(cell.created_at_version)
+                .max(cell.reopened_at_version);
+            let stem = normalize_surface_identity(&cell.surface_key);
+            if cell.wait_condition.is_waiting() {
+                active_waiting_cell_keys.insert(cell.cell_key.clone());
+                match &cell.wait_condition {
+                    WaitCondition::AwaitingHigherPrivilege { target_host } => {
+                        privilege_blocked_surfaces.insert(stem.clone());
+                        active_waiting_privilege_hosts.insert(normalize_host_key(target_host));
+                    }
+                    WaitCondition::AwaitingReachability { target_host } => {
+                        active_waiting_reachability_hosts.insert(normalize_host_key(target_host));
+                    }
+                    WaitCondition::None
+                    | WaitCondition::AwaitingRebind { .. }
+                    | WaitCondition::AwaitingOrthogonalAspect { .. } => {}
+                }
+            }
+            if cell.state.is_covered()
+                || cell.zero_gain_streak > 0
+                || cell.wait_condition.is_waiting()
+            {
+                *stem_explored_counts.entry(stem).or_insert(0) += 1;
+            }
+            if cell.zero_gain_streak > 0
+                && !cell.path_prefix.is_empty()
+                && cell.path_prefix != "/"
+            {
+                let host_k = extract_target_host(&cell.surface_key).unwrap_or_default();
+                *prefix_zero_gain_counts
+                    .entry((host_k, cell.path_prefix.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+
+        Self {
+            current_version: max_ver,
+            breakthrough_version,
+            prefix_map: prefix_map.clone(),
+            evidence_by_id,
+            active_waiting_cell_keys,
+            active_waiting_privilege_hosts,
+            active_waiting_reachability_hosts,
+            privilege_blocked_surfaces,
+            stem_explored_counts,
+            prefix_zero_gain_counts,
+        }
+    }
+
+    pub fn lookup_evidence(&self, ev_id: &str) -> Option<&EvidenceRecord> {
+        let trimmed = ev_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.evidence_by_id
+            .get(trimmed)
+            .or_else(|| self.evidence_by_id.get(&evidence_storage_key(trimmed)))
+    }
+}
 
 pub(crate) fn default_expandable_true() -> bool {
     true
@@ -139,8 +418,15 @@ pub fn normalize_surface_identity(surface_key: &str) -> String {
         return normalize_local_carrier_path(before_frag).to_ascii_lowercase();
     }
     let mut s = stripped.to_ascii_lowercase();
-    if let Some(after_scheme) = s.split("://").nth(1) {
-        s = after_scheme.to_owned();
+    if let Some((scheme, after_scheme)) = s.split_once("://") {
+        let path_part = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+        let stripped_port = if let Some((auth, tail)) = path_part.split_once('/') {
+            let auth_clean = strip_default_port_for_scheme(scheme, auth);
+            format!("{auth_clean}/{tail}")
+        } else {
+            strip_default_port_for_scheme(scheme, path_part).to_owned()
+        };
+        s = stripped_port;
     }
     let path_only = s.split(['?', '#']).next().unwrap_or(&s);
     if !stripped.contains("://") && !stripped.contains("::") {
@@ -366,45 +652,311 @@ pub fn env_error_backoff_multiplier(retries: u32) -> f64 {
     }
 }
 
-/// Computes effective scheduling priority combining `FrontierTrust`, `ReopenCandidate` boost,
-/// zero-gain exponential backoff (`0.25^zero_gain_streak`), `EnvError` retry backoff
-/// (`0.5^retries`, both floored at `0.005`), and sibling zero-entropy prefix damping (`0.1x`,
-/// exempting fixed action leaves).
-pub fn compute_effective_priority(
+fn has_strong_linked_evidence(cell: &FrontierCell, ctx: &FrontierScoringContext) -> bool {
+    cell.linked_evidence_ids.iter().any(|ev_id| {
+        ctx.lookup_evidence(ev_id).is_some_and(|rec| {
+            rec.kind == EvidenceKind::InterestingPrimitive
+                || rec.reopen_scope == ReopenScope::CrossSurface
+        })
+    })
+}
+
+fn has_substantive_breakthrough_provenance(cell: &FrontierCell) -> bool {
+    !cell.linked_evidence_ids.is_empty()
+        || matches!(
+            cell.priority_tier,
+            Some(PriorityTier::High | PriorityTier::Critical)
+        )
+        || matches!(cell.state, FrontierCellState::ReopenCandidate { .. })
+        || cell
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("source"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("synthesizer"))
+}
+
+fn compute_structural_specificity(cell: &FrontierCell) -> f64 {
+    if cell.effective_trust() == FrontierTrust::IsolatedNoise {
+        return 0.0;
+    }
+    let mut q = 0.0_f64;
+    let trimmed = cell.surface_key.trim();
+
+    // 1. Parameterized query or intra-carrier sub-anchors (+0.035).
+    if trimmed.contains('?') || !cell.sub_anchors.is_empty() {
+        q += 0.035;
+    }
+
+    // 2. Explicit uppercase action verb or symbol/fragment boundary (+0.025).
+    let (has_verb, body) = match trimmed.split_once(' ') {
+        Some((head, rest))
+            if !head.is_empty()
+                && head.chars().all(|c| c.is_ascii_uppercase())
+                && !rest.trim().is_empty() =>
+        {
+            (true, rest.trim())
+        }
+        _ => (false, trimmed),
+    };
+    if has_verb || trimmed.contains("::") || trimmed.contains('#') {
+        q += 0.025;
+    }
+
+    // 3. Multi-segment path (>= 2 non-empty segments, +0.010).
+    let no_query = body.split(['?', '#']).next().unwrap_or(body);
+    let path_part = if let Some((_, after_scheme)) = no_query.split_once("://") {
+        after_scheme.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else {
+        no_query
+    };
+    let seg_count = path_part.split('/').filter(|s| !s.is_empty()).count();
+    if seg_count >= 2 {
+        q += 0.010;
+    }
+
+    // 4. Granular ShortToken intent_tags (<= 0.015).
+    q += ((cell.intent_tags.len().min(3)) as f64) * 0.005;
+
+    // 5. Domain-agnostic AnalysisAspect micro-prior (0.000..=0.020), replacing alphabetical bias.
+    let aspect = cell
+        .canonical_dimension
+        .unwrap_or_else(|| AnalysisAspect::from_raw(&cell.dimension).0);
+    q += match aspect {
+        AnalysisAspect::StateAndIdentity => 0.020,
+        AnalysisAspect::DataflowAndInput => 0.016,
+        AnalysisAspect::ComputationAndTransform => 0.012,
+        AnalysisAspect::DependencyAndPivot => 0.008,
+        AnalysisAspect::RuntimeAndTrace => 0.004,
+        AnalysisAspect::StructureAndSurface => 0.000,
+    };
+
+    q.min(0.115)
+}
+
+fn is_boost_lease_valid(
+    lease: &PriorityBoostLease,
     cell: &FrontierCell,
-    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
-) -> f64 {
+    cell_stem: &str,
+    ctx: &FrontierScoringContext,
+) -> bool {
+    // 1. Version TTL check.
+    if lease.ttl_versions > 0
+        && ctx.current_version.saturating_sub(lease.granted_at_version) >= lease.ttl_versions
+    {
+        return false;
+    }
+    // 2. Consumer exclusion: never boost a surface whose stem is itself privilege-blocked.
+    if lease.reason == BoostReason::UnblockPrivilege
+        && ctx.privilege_blocked_surfaces.contains(cell_stem)
+    {
+        return false;
+    }
+    // 3. Real-time waiter validity: waiter cell (or host waiters when unscoped) must still be waiting.
+    if let Some(waiter_key) = lease.granted_for_key.as_deref() {
+        return ctx.active_waiting_cell_keys.contains(waiter_key);
+    }
+    let host_matches = |hosts: &HashSet<String>| -> bool {
+        if hosts.is_empty() {
+            return false;
+        }
+        match lease.target_host.as_deref().map(normalize_host_key) {
+            Some(ref h) if !h.is_empty() => hosts.iter().any(|wh| {
+                wh.is_empty() || wh.starts_with('/') || hosts_match(wh, h)
+            }),
+            _ => true,
+        }
+    };
+    match lease.reason {
+        BoostReason::UnblockPrivilege => host_matches(&ctx.active_waiting_privilege_hosts),
+        BoostReason::UnblockReachability => host_matches(&ctx.active_waiting_reachability_hosts),
+        BoostReason::OrthogonalAspectPivot => {
+            let _ = cell;
+            !ctx.active_waiting_cell_keys.is_empty()
+        }
+    }
+}
+
+/// Computes the full auditable multi-factor [`PriorityBreakdown`] for `cell` under `ctx`:
+/// `S = ClampTrust([B + M_causal + L_prereq + Q_struct] * D_attempt * D_prefix * D_stem)`.
+pub fn compute_priority_breakdown_with_context(
+    cell: &FrontierCell,
+    ctx: &FrontierScoringContext,
+) -> PriorityBreakdown {
     let trust = cell.effective_trust();
-    let mut score = match trust {
-        FrontierTrust::IsolatedNoise => cell.base_priority.min(DECOY_FLOOR),
-        FrontierTrust::Inferred => cell.base_priority.clamp(0.05, INFERRED_PRIORITY),
-        FrontierTrust::Confirmed => cell.base_priority.max(0.01),
+    let tier = dispatch_tier_with_context(cell, ctx);
+
+    // 1. Intrinsic base B(c) gated by PriorityTier & FrontierTrust.
+    let raw_base = if let Some(pt) = cell.priority_tier {
+        pt.base_score()
+    } else {
+        let legacy_cap = if cell.linked_evidence_ids.is_empty() {
+            1.05
+        } else {
+            1.40
+        };
+        cell.base_priority.clamp(0.05, legacy_cap)
+    };
+    let intrinsic_base = match trust {
+        FrontierTrust::IsolatedNoise => raw_base.min(DECOY_FLOOR),
+        FrontierTrust::Inferred => raw_base.clamp(0.05, INFERRED_PRIORITY),
+        FrontierTrust::Confirmed => raw_base.clamp(0.05, 1.40),
+    };
+
+    // 2. Causal evidence & breakthrough momentum M_causal <= 0.55.
+    let mut w_ev = 0.0_f64;
+    if trust != FrontierTrust::IsolatedNoise {
+        for ev_id in &cell.linked_evidence_ids {
+            if let Some(rec) = ctx.lookup_evidence(ev_id) {
+                w_ev += match (rec.kind, rec.reopen_scope) {
+                    (EvidenceKind::InterestingPrimitive, ReopenScope::CrossSurface) => 1.5,
+                    (EvidenceKind::InterestingPrimitive, _) => 1.0,
+                    (EvidenceKind::VerifiedFact | EvidenceKind::Deliverable, _) => 0.4,
+                };
+            }
+        }
+    }
+    let evidence_bonus = if w_ev > 0.0 {
+        0.30 * (1.0 - (-0.85 * w_ev).exp())
+    } else {
+        0.0
+    };
+
+    let v_spawn = cell.created_at_version.max(cell.reopened_at_version);
+    let breakthrough_momentum = if ctx.breakthrough_version > 0
+        && v_spawn >= ctx.breakthrough_version
+        && trust == FrontierTrust::Confirmed
+        && cell.priority_tier != Some(PriorityTier::Deferred)
+    {
+        let delta_v = ctx.current_version.saturating_sub(v_spawn) as f64;
+        let raw = 0.20 * (-delta_v / 30.0).exp();
+        if has_substantive_breakthrough_provenance(cell) {
+            raw
+        } else {
+            raw.min(0.06)
+        }
+    } else {
+        0.0
     };
 
     let is_reopen = matches!(cell.state, FrontierCellState::ReopenCandidate { .. })
         && trust != FrontierTrust::IsolatedNoise;
-    if is_reopen {
-        score = (score + REOPEN_PRIORITY_BONUS).max(1.0 + REOPEN_PRIORITY_BONUS);
+    let reopen_bonus = if is_reopen { REOPEN_PRIORITY_BONUS } else { 0.0 };
+    let m_causal = (evidence_bonus + breakthrough_momentum + reopen_bonus).min(MAX_CAUSAL_BONUS);
+
+    // 3. Revocable prerequisite boost leases L_prereq <= 0.25 (max aggregation + version decay).
+    let cell_stem = normalize_surface_identity(&cell.surface_key);
+    let mut prereq_lease_bonus = 0.0_f64;
+    if trust != FrontierTrust::IsolatedNoise && cell.priority_tier != Some(PriorityTier::Deferred) {
+        for lease in &cell.active_boosts {
+            if !is_boost_lease_valid(lease, cell, &cell_stem, ctx) {
+                continue;
+            }
+            let delta_v = ctx.current_version.saturating_sub(lease.granted_at_version) as f64;
+            let decayed = lease.bonus.clamp(0.0, MAX_PREREQ_LEASE_BONUS) * (-delta_v / 20.0).exp();
+            if decayed > prereq_lease_bonus {
+                prereq_lease_bonus = decayed;
+            }
+        }
     }
+    prereq_lease_bonus = prereq_lease_bonus.min(MAX_PREREQ_LEASE_BONUS);
 
-    let prefix_mult = if is_fixed_action_leaf(&cell.surface_key) {
-        1.0
-    } else {
-        matching_prefix_multiplier(&cell.path_prefix, prefix_map)
-    };
+    // 4. Pure structural specificity Q_struct in [0, 0.115].
+    let structural_spec = compute_structural_specificity(cell);
 
+    // 5. Multiplicative decay & saturation damping D_attempt * D_prefix * D_stem.
     let env_error_retries = match cell.state {
         FrontierCellState::EnvError { retries, .. } => retries,
         _ => 0,
     };
-
-    if !is_reopen && (cell.zero_gain_streak > 0 || env_error_retries > 0) {
-        let decay = exponential_backoff_multiplier(cell.zero_gain_streak)
-            * env_error_backoff_multiplier(env_error_retries);
-        (score * decay * prefix_mult).max(MIN_DECAYED_PRIORITY)
+    let attempt_decay = if !is_reopen && (cell.zero_gain_streak > 0 || env_error_retries > 0) {
+        exponential_backoff_multiplier(cell.zero_gain_streak)
+            * env_error_backoff_multiplier(env_error_retries)
     } else {
-        score * prefix_mult
+        1.0
+    };
+
+    let prefix_damping = if is_fixed_action_leaf(&cell.surface_key) {
+        1.0
+    } else {
+        matching_prefix_multiplier(&cell.path_prefix, &ctx.prefix_map)
+    };
+
+    let self_stem_counted = usize::from(
+        cell.state.is_covered() || cell.zero_gain_streak > 0 || cell.wait_condition.is_waiting(),
+    );
+    let n_stem = ctx
+        .stem_explored_counts
+        .get(&cell_stem)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(self_stem_counted);
+    let self_pref0 = usize::from(
+        cell.zero_gain_streak > 0 && !cell.path_prefix.is_empty() && cell.path_prefix != "/",
+    );
+    let n_pref0 = if cell.path_prefix.is_empty() || cell.path_prefix == "/" {
+        0
+    } else {
+        let host_k = extract_target_host(&cell.surface_key).unwrap_or_default();
+        ctx.prefix_zero_gain_counts
+            .get(&(host_k, cell.path_prefix.clone()))
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(self_pref0)
+    };
+    let stem_saturation = (1.0 / (1.0 + 0.35 * (n_stem as f64)))
+        * (1.0 / (1.0 + 0.12 * (n_pref0 as f64)));
+
+    let raw_sum = intrinsic_base + m_causal + prereq_lease_bonus + structural_spec;
+    let mut effective = raw_sum * attempt_decay * prefix_damping * stem_saturation;
+    if !is_reopen
+        && trust != FrontierTrust::IsolatedNoise
+        && (cell.zero_gain_streak > 0 || env_error_retries > 0)
+    {
+        effective = effective.max(MIN_DECAYED_PRIORITY);
     }
+    effective = match trust {
+        FrontierTrust::IsolatedNoise => effective.clamp(0.0, DECOY_FLOOR),
+        FrontierTrust::Inferred => effective.clamp(MIN_DECAYED_PRIORITY, INFERRED_PRIORITY),
+        FrontierTrust::Confirmed => effective.clamp(MIN_DECAYED_PRIORITY, MAX_EFFECTIVE_PRIORITY),
+    };
+
+    PriorityBreakdown {
+        effective_priority: effective,
+        dispatch_tier: tier.as_u8(),
+        intrinsic_base,
+        evidence_bonus,
+        breakthrough_momentum,
+        reopen_bonus,
+        prereq_lease_bonus,
+        structural_spec,
+        attempt_decay,
+        prefix_damping,
+        stem_saturation,
+        computed_at_version: ctx.current_version,
+    }
+}
+
+/// Computes effective priority using full [`FrontierScoringContext`].
+pub fn compute_effective_priority_with_context(
+    cell: &FrontierCell,
+    ctx: &FrontierScoringContext,
+) -> f64 {
+    compute_priority_breakdown_with_context(cell, ctx).effective_priority
+}
+
+/// Backward-compatible single-cell effective priority wrapper (uses an empty cross-cell context
+/// populated only with `prefix_map`).
+pub fn compute_effective_priority(
+    cell: &FrontierCell,
+    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+) -> f64 {
+    let mut ctx = FrontierScoringContext::with_prefix_map(prefix_map);
+    ctx.current_version = cell
+        .ledger_version
+        .max(cell.created_at_version)
+        .max(cell.reopened_at_version);
+    compute_effective_priority_with_context(cell, &ctx)
 }
 
 /// Returns `true` when `scope` denotes a bounded/sampled subset rather than an exhaustive proof.
@@ -557,67 +1109,109 @@ pub fn cell_tried_scope_keys(cell: &FrontierCell) -> Vec<String> {
     keys
 }
 
-/// Strict breadth-first dispatch tiers within Phase 1 (`BreadthFirst`):
-/// 1. `ConfirmedReopen`: evidence-unlocked `ReopenCandidate` cells.
-/// 2. `ConfirmedUncovered`: fresh confirmed `(surface, aspect)` cells not yet probed once.
-/// 3. `ActiveDifferentialOrDeferred`: already-probed `ScopedTried` cells with an active
-///    differential signal, retryable `EnvError` cells, or `Inferred` cells.
-/// 4. `LowPriority`: `IsolatedNoise` or residual low-trust entries.
+/// Strict dispatch tiers (`0..=3`):
+/// - `Tier 0` (`BreakthroughOrReopen`): `Confirmed` + (`ReopenCandidate`, `PriorityTier::Critical`,
+///   or `Uncovered` created during/after `V_break` carrying strong linked evidence).
+/// - `Tier 1` (`ConfirmedUncovered`): regular `Confirmed` `Uncovered` cells (excluding `Deferred`).
+/// - `Tier 2` (`ActiveDifferentialOrDeferred`): `ScopedTried(differential_signal=true)`, `EnvError`,
+///   `PriorityTier::Deferred`, or `Inferred`.
+/// - `Tier 3` (`LowPriority`): `IsolatedNoise`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Phase1DispatchTier {
-    ConfirmedReopen = 0,
+pub enum DispatchTier {
+    BreakthroughOrReopen = 0,
     ConfirmedUncovered = 1,
     ActiveDifferentialOrDeferred = 2,
     LowPriority = 3,
 }
 
-/// Classifies a cell into its strict Phase-1 scheduling tier so already-probed `ScopedTried`
-/// cells (even with an active differential signal) never starve fresh `Confirmed Uncovered`
-/// orthogonal cells due to score ties or alphabetical `surface_key` ordering.
-pub fn phase1_dispatch_tier(cell: &FrontierCell) -> Phase1DispatchTier {
-    let trust = cell.effective_trust();
-    if trust == FrontierTrust::IsolatedNoise {
-        return Phase1DispatchTier::LowPriority;
-    }
-    match &cell.state {
-        FrontierCellState::ReopenCandidate { .. } if trust == FrontierTrust::Confirmed => {
-            Phase1DispatchTier::ConfirmedReopen
-        }
-        FrontierCellState::Uncovered if trust == FrontierTrust::Confirmed => {
-            Phase1DispatchTier::ConfirmedUncovered
-        }
-        _ => Phase1DispatchTier::ActiveDifferentialOrDeferred,
+impl DispatchTier {
+    pub fn as_u8(self) -> u8 {
+        self as u8
     }
 }
 
-fn sort_ranked_cells(items: &mut [(f64, FrontierCell)]) {
+/// Backward-compatible alias for [`DispatchTier`].
+pub type Phase1DispatchTier = DispatchTier;
+
+/// Classifies a cell into its strict scheduling tier under `ctx`.
+pub fn dispatch_tier_with_context(
+    cell: &FrontierCell,
+    ctx: &FrontierScoringContext,
+) -> DispatchTier {
+    let trust = cell.effective_trust();
+    if trust == FrontierTrust::IsolatedNoise {
+        return DispatchTier::LowPriority;
+    }
+    if trust == FrontierTrust::Inferred || cell.priority_tier == Some(PriorityTier::Deferred) {
+        return DispatchTier::ActiveDifferentialOrDeferred;
+    }
+    match &cell.state {
+        FrontierCellState::ReopenCandidate { .. } => DispatchTier::BreakthroughOrReopen,
+        FrontierCellState::Uncovered => {
+            if cell.priority_tier == Some(PriorityTier::Critical) {
+                return DispatchTier::BreakthroughOrReopen;
+            }
+            let v_spawn = cell.created_at_version.max(cell.reopened_at_version);
+            if ctx.breakthrough_version > 0
+                && v_spawn >= ctx.breakthrough_version
+                && has_strong_linked_evidence(cell, ctx)
+            {
+                return DispatchTier::BreakthroughOrReopen;
+            }
+            DispatchTier::ConfirmedUncovered
+        }
+        _ => DispatchTier::ActiveDifferentialOrDeferred,
+    }
+}
+
+/// Context-free dispatch tier classifier (compatibility wrapper).
+pub fn phase1_dispatch_tier(cell: &FrontierCell) -> DispatchTier {
+    dispatch_tier_with_context(cell, &FrontierScoringContext::empty())
+}
+
+fn sort_ranked_cells_with_context(
+    items: &mut [(f64, FrontierCell)],
+    ctx: &FrontierScoringContext,
+) {
     items.sort_by(|(sa, ca), (sb, cb)| {
-        phase1_dispatch_tier(ca)
-            .cmp(&phase1_dispatch_tier(cb))
+        let ta = ca
+            .last_priority_breakdown
+            .as_ref()
+            .map(|b| b.dispatch_tier)
+            .unwrap_or_else(|| dispatch_tier_with_context(ca, ctx).as_u8());
+        let tb = cb
+            .last_priority_breakdown
+            .as_ref()
+            .map(|b| b.dispatch_tier)
+            .unwrap_or_else(|| dispatch_tier_with_context(cb, ctx).as_u8());
+        ta.cmp(&tb)
             .then_with(|| sb.total_cmp(sa))
-            .then_with(|| ca.surface_key.cmp(&cb.surface_key))
-            .then_with(|| ca.dimension.cmp(&cb.dimension))
+            .then_with(|| fnv1a_64(&ca.cell_key).cmp(&fnv1a_64(&cb.cell_key)))
     });
 }
 
-/// Two-phase deterministic queue ranking with optional budget annealing (`freeze_inferred`).
-pub fn rank_frontier_queue_with_options(
+/// Two-phase deterministic queue ranking under full [`FrontierScoringContext`], attaching each
+/// cell's computed [`PriorityBreakdown`] in memory and sorting via
+/// `(DispatchTier ASC, effective_priority DESC, fnv1a_64(cell_key) ASC)`.
+pub fn rank_frontier_queue_with_context(
     cells: Vec<FrontierCell>,
-    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+    ctx: &FrontierScoringContext,
     freeze_inferred: bool,
 ) -> (FrontierWavePhase, Vec<(f64, FrontierCell)>) {
     let mut phase1_non_decoy = Vec::new();
     let mut phase2_expandable = Vec::new();
     let mut decoy_dispatchable = Vec::new();
 
-    for cell in cells {
+    for mut cell in cells {
         if cell.circuit_broken || cell.wait_condition.is_waiting() {
             continue;
         }
         let trust = cell.effective_trust();
         if trust == FrontierTrust::IsolatedNoise {
             if !freeze_inferred && cell.state.is_dispatchable() {
-                let score = compute_effective_priority(&cell, prefix_map);
+                let bd = compute_priority_breakdown_with_context(&cell, ctx);
+                let score = bd.effective_priority;
+                cell.last_priority_breakdown = Some(bd);
                 decoy_dispatchable.push((score, cell));
             }
             continue;
@@ -626,27 +1220,41 @@ pub fn rank_frontier_queue_with_options(
             continue;
         }
         if cell.state.is_dispatchable() || has_active_differential_signal(&cell) {
-            let score = compute_effective_priority(&cell, prefix_map);
+            let bd = compute_priority_breakdown_with_context(&cell, ctx);
+            let score = bd.effective_priority;
+            cell.last_priority_breakdown = Some(bd);
             phase1_non_decoy.push((score, cell));
         } else if is_expandable_scoped_cell(&cell) {
-            let score = compute_effective_priority(&cell, prefix_map);
+            let bd = compute_priority_breakdown_with_context(&cell, ctx);
+            let score = bd.effective_priority;
+            cell.last_priority_breakdown = Some(bd);
             phase2_expandable.push((score, cell));
         }
     }
 
     if !phase1_non_decoy.is_empty() {
-        sort_ranked_cells(&mut phase1_non_decoy);
+        sort_ranked_cells_with_context(&mut phase1_non_decoy, ctx);
         return (FrontierWavePhase::BreadthFirst, phase1_non_decoy);
     }
     if !phase2_expandable.is_empty() {
-        sort_ranked_cells(&mut phase2_expandable);
+        sort_ranked_cells_with_context(&mut phase2_expandable, ctx);
         return (FrontierWavePhase::DeepeningRecall, phase2_expandable);
     }
     if !decoy_dispatchable.is_empty() {
-        sort_ranked_cells(&mut decoy_dispatchable);
+        sort_ranked_cells_with_context(&mut decoy_dispatchable, ctx);
         return (FrontierWavePhase::BreadthFirst, decoy_dispatchable);
     }
     (FrontierWavePhase::Exhausted, Vec::new())
+}
+
+/// Two-phase deterministic queue ranking with optional budget annealing (`freeze_inferred`).
+pub fn rank_frontier_queue_with_options(
+    cells: Vec<FrontierCell>,
+    prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+    freeze_inferred: bool,
+) -> (FrontierWavePhase, Vec<(f64, FrontierCell)>) {
+    let ctx = FrontierScoringContext::build(&cells, &[], &[], prefix_map, 0);
+    rank_frontier_queue_with_context(cells, &ctx, freeze_inferred)
 }
 
 pub fn rank_frontier_queue(
@@ -783,11 +1391,19 @@ mod tests {
         assert_eq!(normalize_surface_identity("GET /a/"), "/a");
         assert_eq!(
             normalize_surface_identity("GET http://198.51.100.1:80/a/?x=1"),
-            "198.51.100.1:80/a"
+            "198.51.100.1/a"
         );
         assert_eq!(
             normalize_surface_identity("POST http://198.51.100.1:80/a/"),
-            "198.51.100.1:80/a"
+            "198.51.100.1/a"
+        );
+        assert_eq!(
+            normalize_surface_identity("https://198.51.100.1:443/a/"),
+            "198.51.100.1/a"
+        );
+        assert_eq!(
+            normalize_surface_identity("http://198.51.100.1:8080/a/"),
+            "198.51.100.1:8080/a"
         );
         assert_ne!(
             normalize_surface_identity("http://198.51.100.1:80/a/"),
@@ -808,7 +1424,11 @@ mod tests {
         );
         assert_eq!(
             canonicalize_surface_key("GET http://203.0.113.4:80/view?tab=users&id=99"),
-            "GET http://203.0.113.4:80/view?id&tab"
+            "GET http://203.0.113.4/view?id&tab"
+        );
+        assert_eq!(
+            canonicalize_surface_key("GET https://203.0.113.4:443/view?id=1"),
+            "GET https://203.0.113.4/view?id"
         );
         assert_eq!(
             canonicalize_surface_key("tcp://203.0.113.2:2222"),
@@ -861,6 +1481,11 @@ mod tests {
             sub_anchors: std::collections::BTreeSet::new(),
             linked_evidence_ids: std::collections::BTreeSet::new(),
             wait_condition: crate::m14_frontier_ledger::dimensions::WaitCondition::None,
+            priority_tier: None,
+            active_boosts: Vec::new(),
+            created_at_version: 0,
+            reopened_at_version: 0,
+            last_priority_breakdown: None,
             ledger_version: 0,
             updated_at: now,
         };
@@ -877,8 +1502,8 @@ mod tests {
         let p_flaky = compute_effective_priority(&flaky, &prefix_map);
         let p_fresh = compute_effective_priority(&fresh, &prefix_map);
         assert!(
-            (p_flaky - 0.625).abs() < 1e-9,
-            "expected 1.25 * 0.5 = 0.625, got {p_flaky}"
+            p_flaky > 0.45 && p_flaky < 0.65,
+            "expected decayed flaky score around (1.05 + Q_struct) * 0.5, got {p_flaky}"
         );
         assert!(p_fresh > p_flaky);
         let (phase, ranked) = rank_frontier_queue(vec![flaky, fresh], &prefix_map);
@@ -913,6 +1538,11 @@ mod tests {
             sub_anchors: std::collections::BTreeSet::new(),
             linked_evidence_ids: std::collections::BTreeSet::new(),
             wait_condition: crate::m14_frontier_ledger::dimensions::WaitCondition::None,
+            priority_tier: None,
+            active_boosts: Vec::new(),
+            created_at_version: 0,
+            reopened_at_version: 0,
+            last_priority_breakdown: None,
             ledger_version: 0,
             updated_at: now,
         };

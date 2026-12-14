@@ -18,9 +18,11 @@ use qioqio_core::{AgentId, BlackboardStore, CoreResult, fnv1a_hex};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::m14_frontier_ledger::dimensions::WaitCondition;
 use crate::m14_frontier_ledger::matrix::{
-    DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, derive_path_prefix,
+    DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, derive_path_prefix,
 };
+use crate::m14_frontier_ledger::policy::PriorityTier;
 
 pub const LOW_TRUST_DECOY_TAG: &str = "[LOW_TRUST_DECOY_CANDIDATE]";
 
@@ -855,8 +857,10 @@ pub fn dehydrate_http_html(raw: &str, command_hint: Option<&str>) -> HttpHtmlDeh
     }
 }
 
-/// Deterministically feeds discovered HTTP/HTML surfaces into `M04::FrontierMatrix`.
-/// Returns `(created_count, decoy_count)`.
+/// Deterministically feeds discovered HTTP/HTML surfaces into `M14::FrontierMatrix` via
+/// canonical 6-aspect convergence (`upsert_canonical_cell_with_tier`). Passive `<a href>`
+/// navigation links default to `Inferred / PriorityTier::Low` so link crawls never inflate
+/// the Confirmed queue head. Returns `(created_count, decoy_count)`.
 pub async fn upsert_discovered_surfaces(
     store: &dyn BlackboardStore,
     surfaces: &[DiscoveredSurface],
@@ -865,23 +869,39 @@ pub async fn upsert_discovered_surfaces(
     let mut created = 0usize;
     let mut decoys = 0usize;
     for surface in surfaces {
-        let priority = if surface.is_decoy_candidate {
+        let (trust, priority_tier, priority) = if surface.is_decoy_candidate {
             decoys += 1;
-            DECOY_FLOOR
+            (FrontierTrust::IsolatedNoise, None, DECOY_FLOOR)
+        } else if surface.source_kind == SurfaceSourceKind::AnchorHref {
+            (
+                FrontierTrust::Inferred,
+                Some(PriorityTier::Low),
+                PriorityTier::Low.base_score(),
+            )
         } else {
-            DEFAULT_PRIORITY
+            (
+                FrontierTrust::Confirmed,
+                Some(PriorityTier::Normal),
+                DEFAULT_PRIORITY,
+            )
         };
         for dim in &surface.dimensions {
-            let (_, was_created) = FrontierMatrix::upsert_cell(
+            if let Some((_, was_created)) = FrontierMatrix::upsert_canonical_cell_with_tier(
                 store,
                 &surface.surface_key,
                 dim,
                 priority,
-                surface.is_decoy_candidate,
+                priority_tier,
+                trust,
+                None,
+                None,
+                &[],
+                WaitCondition::None,
                 author,
             )
-            .await?;
-            if was_created {
+            .await?
+                && was_created
+            {
                 created += 1;
             }
         }

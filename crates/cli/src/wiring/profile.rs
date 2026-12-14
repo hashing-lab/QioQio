@@ -68,6 +68,35 @@ pub(crate) fn resolve_builtin_skills_dir() -> Option<PathBuf> {
     None
 }
 
+/// Resolves trusted isolated skill overlay directories from `QIOQIO_SKILL_OVERLAY_DIR`
+/// (colon/comma-separated) plus default `$QIOQIO_HOME/skill_overlays` when present on disk.
+pub(crate) fn resolve_skill_overlay_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_if_dir = |raw: PathBuf| {
+        if let Ok(canon) = std::fs::canonicalize(&raw)
+            && canon.is_dir()
+            && !dirs.contains(&canon)
+        {
+            dirs.push(canon);
+        }
+    };
+    if let Some(env_val) = std::env::var_os("QIOQIO_SKILL_OVERLAY_DIR") {
+        let s = env_val.to_string_lossy();
+        for part in s.split([':', ',']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                push_if_dir(PathBuf::from(trimmed));
+            }
+        }
+    }
+    let home = qioqio_profiles::loader::QioqioHome::resolve(None);
+    let default_overlay = home.join("skill_overlays");
+    if default_overlay.is_dir() {
+        push_if_dir(default_overlay);
+    }
+    dirs
+}
+
 fn resolve_named_profile_path(
     profiles_dir: &Path,
     subdir: &str,

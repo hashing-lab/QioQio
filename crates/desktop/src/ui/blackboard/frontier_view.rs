@@ -4,6 +4,8 @@
 //!   `FrontierCellState` colors, 3-strike circuit-breaker lock indicator, and inline Cell Inspector
 //! - Governance Health Strip: Asset Leases (`Active` vs `Stale`) & Isomorphic Subtree Damping (`0.1x`).
 
+use std::collections::BTreeMap;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -15,6 +17,7 @@ use gpui_kit::{
 };
 use qioqio_plugins::m14_frontier_ledger::{
     AssetLeaseRecord, AssetStatus, FrontierCell, FrontierCellState, PrefixDampingRecord,
+    compute_effective_priority,
 };
 
 use crate::i18n::{Locale, tr};
@@ -76,7 +79,13 @@ pub(super) fn render_frontier_view(
         })
         // 3. Inline Cell Inspector card for selected cell
         .when_some(selected_cell, |col, cell| {
-            col.child(render_cell_inspector(app_state, cell, locale, palette))
+            col.child(render_cell_inspector(
+                app_state,
+                cell,
+                &snapshot.prefix_damping,
+                locale,
+                palette,
+            ))
         })
         // 4. Cybernetic Governance Health Strip (Assets + Damping)
         .when(
@@ -517,6 +526,7 @@ fn render_matrix_cell_tile(
 fn render_cell_inspector(
     app_state: &Entity<AppState>,
     cell: &FrontierCell,
+    prefix_damping: &[PrefixDampingRecord],
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
@@ -629,13 +639,34 @@ fn render_cell_inspector(
                                 palette,
                             ))
                         })
-                        .child(render_soft_pill(
-                            format!("p={:.2}", cell.base_priority),
-                            palette.bg_surface,
-                            palette.text_muted,
-                            palette.border_subtle,
-                            palette,
-                        )),
+                        .child({
+                            let eff_prio = cell
+                                .last_priority_breakdown
+                                .as_ref()
+                                .map(|b| b.effective_priority)
+                                .unwrap_or_else(|| {
+                                    let pmap: BTreeMap<String, PrefixDampingRecord> =
+                                        prefix_damping
+                                            .iter()
+                                            .map(|r| (r.path_prefix.clone(), r.clone()))
+                                            .collect();
+                                    compute_effective_priority(cell, &pmap)
+                                });
+                            let tier_suffix = cell
+                                .priority_tier
+                                .map(|t| format!(" · {}", t.as_str()))
+                                .unwrap_or_default();
+                            render_soft_pill(
+                                format!(
+                                    "eff={eff_prio:.2} (base={:.2}{tier_suffix})",
+                                    cell.base_priority
+                                ),
+                                palette.bg_surface,
+                                palette.text_muted,
+                                palette.border_subtle,
+                                palette,
+                            )
+                        }),
                 ),
         )
         .child(

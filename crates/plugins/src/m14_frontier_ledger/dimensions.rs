@@ -425,10 +425,26 @@ fn canonicalize_path_segments(path: &str) -> String {
     }
 }
 
+/// Pure RFC-3986 default-port stripper (`:80` for `http`, `:443` for `https`).
+pub(crate) fn strip_default_port_for_scheme<'a>(scheme_lower: &str, authority: &'a str) -> &'a str {
+    match scheme_lower {
+        "http" => authority
+            .strip_suffix(":80")
+            .filter(|h| !h.is_empty() && !h.ends_with(':'))
+            .unwrap_or(authority),
+        "https" => authority
+            .strip_suffix(":443")
+            .filter(|h| !h.is_empty() && !h.ends_with(':'))
+            .unwrap_or(authority),
+        _ => authority,
+    }
+}
+
 /// Strengthened pure-RFC-3986 structural canonicalization for `surface_key` (zero domain wordlists):
 /// - Preserves non-URI identifiers (`module::symbol`, `0x401200`, file paths) verbatim.
 /// - Preserves optional uppercase verb prefix (`GET`, `POST`, ...).
-/// - Normalizes scheme & host authority to lowercase and strips redundant trailing slashes.
+/// - Normalizes scheme & host authority to lowercase, strips default ports (`:80`/`http`,
+///   `:443`/`https`), and strips redundant trailing slashes.
 /// - Collapses purely numeric path segments -> `{id}` and canonical UUID segments -> `{uuid}`.
 /// - Canonicalizes query parameters to sorted deduplicated key names (`?a&b`).
 pub fn canonicalize_surface_key_structural(surface_key: &str) -> String {
@@ -467,7 +483,8 @@ pub fn canonicalize_surface_key_structural(surface_key: &str) -> String {
     let clean_base = if let Some((scheme, rest)) = base_raw.split_once("://") {
         let scheme_l = scheme.to_ascii_lowercase();
         if let Some((authority, path_tail)) = rest.split_once('/') {
-            let auth_l = authority.to_ascii_lowercase();
+            let auth_lower = authority.to_ascii_lowercase();
+            let auth_l = strip_default_port_for_scheme(&scheme_l, &auth_lower);
             let canon_path = canonicalize_path_segments(&format!("/{path_tail}"));
             if canon_path == "/" {
                 if base_raw.ends_with('/') && path_tail.is_empty() {
@@ -479,7 +496,9 @@ pub fn canonicalize_surface_key_structural(surface_key: &str) -> String {
                 format!("{scheme_l}://{auth_l}{canon_path}")
             }
         } else {
-            format!("{scheme_l}://{}", rest.to_ascii_lowercase())
+            let auth_lower = rest.to_ascii_lowercase();
+            let auth_l = strip_default_port_for_scheme(&scheme_l, &auth_lower);
+            format!("{scheme_l}://{auth_l}")
         }
     } else {
         canonicalize_path_segments(base_raw)
@@ -559,8 +578,9 @@ pub fn is_compatible_surface_dimension(surface_key: &str, dim: AnalysisAspect) -
     true
 }
 
-/// Selects up to `k` cells applying round-robin fairness across distinct target hosts so a
-/// single host with many endpoints cannot starve sibling hosts, breaking ties by priority DESC.
+/// Selects up to `k` cells applying round-robin fairness across distinct target hosts and
+/// URI/module prefixes so a single host or isomorphic directory subtree cannot starve sibling
+/// candidates, breaking ties by effective priority DESC and deterministic `fnv1a_64` hash.
 pub fn select_host_fair_top_k(
     ranked: Vec<(f64, FrontierCell)>,
     k: usize,
@@ -581,26 +601,49 @@ pub fn select_host_fair_top_k(
         .collect();
 
     let mut host_load = in_flight_host_counts.clone();
+    let mut prefix_load: HashMap<(String, String), usize> = HashMap::new();
     let mut seen_surfaces = BTreeSet::new();
     let mut selected = Vec::with_capacity(k.min(pool.len()));
 
     while selected.len() < k && !pool.is_empty() {
-        // Prefer distinct surfaces first; within those, pick lowest host load, then highest score.
+        // Prefer distinct surfaces first; within those, balance host load and per-host prefix load,
+        // then highest effective score, breaking ties deterministically via `fnv1a_64`.
         let pick_idx = pool
             .iter()
             .enumerate()
             .min_by(|(_, (sa, ha, surfa, ca)), (_, (sb, hb, surfb, cb))| {
+                let tier_a = ca
+                    .last_priority_breakdown
+                    .as_ref()
+                    .map(|b| b.dispatch_tier)
+                    .unwrap_or_else(|| super::policy::phase1_dispatch_tier(ca).as_u8());
+                let tier_b = cb
+                    .last_priority_breakdown
+                    .as_ref()
+                    .map(|b| b.dispatch_tier)
+                    .unwrap_or_else(|| super::policy::phase1_dispatch_tier(cb).as_u8());
                 let dup_a = usize::from(seen_surfaces.contains(surfa));
                 let dup_b = usize::from(seen_surfaces.contains(surfb));
                 let load_a = host_load.get(ha).copied().unwrap_or(0);
                 let load_b = host_load.get(hb).copied().unwrap_or(0);
-                super::policy::phase1_dispatch_tier(ca)
-                    .cmp(&super::policy::phase1_dispatch_tier(cb))
+                let pref_a = prefix_load
+                    .get(&(ha.clone(), ca.path_prefix.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let pref_b = prefix_load
+                    .get(&(hb.clone(), cb.path_prefix.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                tier_a
+                    .cmp(&tier_b)
                     .then_with(|| dup_a.cmp(&dup_b))
                     .then_with(|| load_a.cmp(&load_b))
+                    .then_with(|| pref_a.cmp(&pref_b))
                     .then_with(|| sb.total_cmp(sa))
-                    .then_with(|| ca.surface_key.cmp(&cb.surface_key))
-                    .then_with(|| ca.dimension.cmp(&cb.dimension))
+                    .then_with(|| {
+                        super::policy::fnv1a_64(&ca.cell_key)
+                            .cmp(&super::policy::fnv1a_64(&cb.cell_key))
+                    })
             })
             .map(|(idx, _)| idx);
 
@@ -608,7 +651,10 @@ pub fn select_host_fair_top_k(
             break;
         };
         let (_, host, surf, cell) = pool.remove(idx);
-        *host_load.entry(host).or_insert(0) += 1;
+        *host_load.entry(host.clone()).or_insert(0) += 1;
+        *prefix_load
+            .entry((host, cell.path_prefix.clone()))
+            .or_insert(0) += 1;
         seen_surfaces.insert(surf);
         selected.push(cell);
     }

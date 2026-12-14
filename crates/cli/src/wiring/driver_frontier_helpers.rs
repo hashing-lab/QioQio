@@ -13,10 +13,11 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     ProbeArtifactInput, ProbeFactInput, ProbeInvariantInput,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierSinkRecord,
-    FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, MergeCellSpec,
-    ProtocolInvariant, SinkAliasOverlayLine, SupersedeEvidenceSpec, emit_m14_ledger_log,
-    extract_target_host, hosts_match,
+    EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierScoringContext,
+    FrontierSinkRecord, FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope,
+    MergeCellSpec, ProtocolInvariant, ReprioritizeCellSpec, SinkAliasOverlayLine,
+    SupersedeEvidenceSpec, WaitCondition, compute_priority_breakdown_with_context,
+    emit_m14_ledger_log, extract_target_host, fnv1a_64, hosts_match,
 };
 use serde::Deserialize;
 
@@ -124,6 +125,8 @@ pub(crate) struct SynthesizerDirective {
     pub retire_invariants: Vec<String>,
     #[serde(default)]
     pub merge_cells: Vec<MergeCellSpec>,
+    #[serde(default)]
+    pub reprioritize_cells: Vec<ReprioritizeCellSpec>,
     #[serde(default)]
     pub alias_overlays: Vec<SinkAliasOverlayLine>,
     #[serde(default)]
@@ -269,7 +272,7 @@ pub(crate) fn clip_diagnostic_preview(raw: &str) -> String {
 
 pub(crate) fn render_synthesizer_repair_prompt(parse_err: &str) -> String {
     format!(
-        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<optional_ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     )
 }
 
@@ -515,6 +518,7 @@ pub(crate) fn parse_synthesizer_directive_checked(
     const KNOWN_KEYS: &[&str] = &[
         "new_slices",
         "new_invariants",
+        "reprioritize_cells",
         "retire_cells",
         "retire_invariants",
         "merge_cells",
@@ -565,6 +569,15 @@ pub(crate) fn parse_synthesizer_directive_checked(
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| serde_json::from_value::<MergeCellSpec>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        reprioritize_cells: map
+            .get("reprioritize_cells")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<ReprioritizeCellSpec>(v.clone()).ok())
                     .collect()
             })
             .unwrap_or_default(),
@@ -732,6 +745,8 @@ pub(crate) fn extract_fallback_root_surfaces(
             dims: dims.clone(),
             trust: FrontierTrust::Confirmed,
             priority: None,
+            priority_tier: None,
+            linked_evidence_ids: Vec::new(),
             meta: None,
         })
         .collect()
@@ -746,6 +761,26 @@ fn cell_state_tag(state: &FrontierCellState) -> &'static str {
         FrontierCellState::ScopedTried { .. } => "scoped_tried",
         FrontierCellState::EnvError { .. } => "env_error",
         FrontierCellState::ReopenCandidate { .. } => "reopen",
+    }
+}
+
+fn format_wait_condition_tag(wait: &WaitCondition) -> String {
+    match wait {
+        WaitCondition::None => String::new(),
+        WaitCondition::AwaitingHigherPrivilege { target_host } => {
+            format!(" wait=awaiting_higher_privilege({target_host})")
+        }
+        WaitCondition::AwaitingReachability { target_host } => {
+            format!(" wait=awaiting_reachability({target_host})")
+        }
+        WaitCondition::AwaitingRebind { target_host } => {
+            format!(" wait=awaiting_rebind({target_host})")
+        }
+        WaitCondition::AwaitingOrthogonalAspect {
+            exhausted_aspect, ..
+        } => {
+            format!(" wait=awaiting_orthogonal_aspect({exhausted_aspect})")
+        }
     }
 }
 
@@ -785,7 +820,16 @@ pub(crate) fn render_synthesizer_prompt_delta(
         ),
     ];
     if !existing_cells.is_empty() {
-        let mut active_cells: Vec<&FrontierCell> = existing_cells
+        let max_ver = existing_cells
+            .iter()
+            .map(|c| c.ledger_version)
+            .max()
+            .unwrap_or(0)
+            .max(evidence.iter().map(|e| e.ledger_version).max().unwrap_or(0));
+        let empty_prefix = BTreeMap::new();
+        let scoring_ctx =
+            FrontierScoringContext::build(existing_cells, evidence, &[], &empty_prefix, max_ver);
+        let mut active_cells: Vec<(&FrontierCell, f64, u8)> = existing_cells
             .iter()
             .filter(|c| {
                 matches!(
@@ -795,9 +839,17 @@ pub(crate) fn render_synthesizer_prompt_delta(
                         | FrontierCellState::EnvError { .. }
                 )
             })
+            .map(|c| {
+                let bd = compute_priority_breakdown_with_context(c, &scoring_ctx);
+                (c, bd.effective_priority, bd.dispatch_tier)
+            })
             .collect();
-        active_cells.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        let mut covered_cells: Vec<&FrontierCell> = existing_cells
+        active_cells.sort_by(|(ca, ea, ta), (cb, eb, tb)| {
+            ta.cmp(tb)
+                .then_with(|| eb.total_cmp(ea))
+                .then_with(|| fnv1a_64(&ca.cell_key).cmp(&fnv1a_64(&cb.cell_key)))
+        });
+        let mut covered_cells: Vec<(&FrontierCell, f64, u8)> = existing_cells
             .iter()
             .filter(|c| {
                 matches!(
@@ -807,19 +859,26 @@ pub(crate) fn render_synthesizer_prompt_delta(
                         | FrontierCellState::HardClosed { .. }
                 )
             })
+            .map(|c| {
+                let bd = compute_priority_breakdown_with_context(c, &scoring_ctx);
+                (c, bd.effective_priority, bd.dispatch_tier)
+            })
             .collect();
-        covered_cells.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        covered_cells.sort_by(|(ca, ea, _), (cb, eb, _)| {
+            eb.total_cmp(ea)
+                .then_with(|| cb.updated_at.cmp(&ca.updated_at))
+        });
 
         let active_cap = if limits.gear == SynthesizerGear::Incremental {
             max_cells
         } else {
             (max_cells * SYNTH_ACTIVE_CELL_SHARE_PCT / 100).max(1)
         };
-        let mut selected: Vec<&FrontierCell> = Vec::with_capacity(max_cells);
+        let mut selected: Vec<(&FrontierCell, f64, u8)> = Vec::with_capacity(max_cells);
         selected.extend(active_cells.into_iter().take(active_cap));
         let mut covered_prefix_counts: BTreeMap<&str, usize> = BTreeMap::new();
         if limits.gear == SynthesizerGear::Incremental {
-            for cell in &covered_cells {
+            for (cell, _, _) in &covered_cells {
                 *covered_prefix_counts
                     .entry(cell.path_prefix.as_str())
                     .or_insert(0) += 1;
@@ -830,20 +889,34 @@ pub(crate) fn render_synthesizer_prompt_delta(
         }
 
         lines.push(format!(
-            "existing_frontier_cells (gear={}, showing {}/{} prioritizing open + newest; DO NOT duplicate in new_slices):",
+            "existing_frontier_cells (gear={}, showing {}/{} sorted by effective_priority DESC; DO NOT duplicate in new_slices):",
             limits.gear.as_str(),
             selected.len(),
             existing_cells.len()
         ));
-        for cell in selected {
+        for (cell, eff, dispatch_tier) in selected {
             let anchors = if cell.sub_anchors.is_empty() {
                 String::new()
             } else {
-                let joined: Vec<&str> = cell.sub_anchors.iter().map(qioqio_plugins::ShortToken::as_str).collect();
+                let joined: Vec<&str> = cell
+                    .sub_anchors
+                    .iter()
+                    .map(qioqio_plugins::ShortToken::as_str)
+                    .collect();
                 format!(" sub_anchors=[{}]", joined.join(","))
             };
+            let tier_name = cell
+                .priority_tier
+                .map(qioqio_plugins::m14_frontier_ledger::PriorityTier::as_str)
+                .unwrap_or("normal");
+            let wait_tag = format_wait_condition_tag(&cell.wait_condition);
+            let zg_tag = if cell.zero_gain_streak > 0 {
+                format!(" zero_gain={}", cell.zero_gain_streak)
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "  - ({}, {}) [{}]{anchors}",
+                "  - ({}, {}) [{} eff={eff:.2} T{dispatch_tier} tier={tier_name}{wait_tag}{zg_tag}]{anchors}",
                 cell.surface_key,
                 cell.dimension,
                 cell_state_tag(&cell.state)
@@ -955,7 +1028,7 @@ pub(crate) fn render_synthesizer_prompt_delta(
         }
     };
     lines.push(format!(
-        "instructions: {gear_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\". Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`) and `linked_evidence_ids` bind new slices to causal evidence. Use `reprioritize_cells` to non-destructively promote high-value targets or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -1115,7 +1188,7 @@ mod tests {
             SynthesizerGear::DeepReplan
         );
 
-        let raw = r#"{"alias_overlays":[{"active_prefix":"http://198.51.100.11","supersedes_prefix":"http://198.51.100.10","reason":"rotated"}],"final_summary":"overlay added"}"#;
+        let raw = r#"{"alias_overlays":[{"active_prefix":"http://198.51.100.11","supersedes_prefix":"http://198.51.100.10","reason":"rotated"}],"reprioritize_cells":[{"surface":"GET /low_yield","priority_tier":"deferred","reason":"static page"}],"new_slices":[{"uri":"POST http://198.51.100.11/exec?arg","dims":["dataflow_and_input"],"trust":"confirmed","priority_tier":"high","linked_evidence_ids":["prim-1"]}],"final_summary":"overlay added"}"#;
         let dir = parse_synthesizer_directive_checked(raw).expect("alias_overlays must parse");
         assert_eq!(dir.alias_overlays.len(), 1);
         assert_eq!(dir.alias_overlays[0].active_prefix, "http://198.51.100.11");
@@ -1123,5 +1196,16 @@ mod tests {
             dir.alias_overlays[0].supersedes_prefix,
             "http://198.51.100.10"
         );
+        assert_eq!(dir.reprioritize_cells.len(), 1);
+        assert_eq!(
+            dir.reprioritize_cells[0].priority_tier,
+            qioqio_plugins::m14_frontier_ledger::PriorityTier::Deferred
+        );
+        assert_eq!(dir.new_slices.len(), 1);
+        assert_eq!(
+            dir.new_slices[0].priority_tier,
+            Some(qioqio_plugins::m14_frontier_ledger::PriorityTier::High)
+        );
+        assert_eq!(dir.new_slices[0].linked_evidence_ids, vec!["prim-1"]);
     }
 }

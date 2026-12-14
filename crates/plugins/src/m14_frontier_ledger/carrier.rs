@@ -11,6 +11,7 @@
 //!    `host_lock_key` so mutating locks never collide across hosts and local files.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 use qioqio_core::{BlackboardStore, CoreResult};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ use super::artifacts::{ArtifactRecord, artifact_display_name, load_artifacts};
 use super::coalesce::{ShortToken, split_carrier_and_sub_anchor};
 use super::dimensions::{
     canonicalize_surface_key_structural, extract_target_host, hosts_match, normalize_host_key,
+    strip_default_port_for_scheme,
 };
 use super::matrix::{DEFAULT_MAX_ENV_ERROR_RETRIES, FrontierCell, FrontierCellState, FrontierTrust};
 use super::policy::{FrontierWavePhase, is_expandable_scoped_cell};
@@ -349,6 +351,12 @@ impl ArtifactAliasIndex {
         self.by_exact.is_empty() && self.by_origin.is_empty()
     }
 
+    pub fn matches_existing(&self, raw: &str) -> bool {
+        let (body, _) = strip_local_locator_scheme(raw.trim());
+        let norm = normalize_local_carrier_path(body);
+        self.lookup(&norm).is_some()
+    }
+
     fn lookup(&self, norm_path: &str) -> Option<&AliasTarget> {
         if norm_path.is_empty() {
             return None;
@@ -383,6 +391,140 @@ fn path_basename(path: &str) -> Option<&str> {
     path.rsplit('/')
         .find(|seg| !seg.is_empty())
         .filter(|seg| !seg.is_empty())
+}
+
+fn derive_remote_origin(default_host_or_origin: &str) -> Option<String> {
+    let trimmed = default_host_or_origin.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let scheme_l = scheme.to_ascii_lowercase();
+        let auth_raw = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        if auth_raw.is_empty() {
+            return None;
+        }
+        let auth_l = auth_raw.to_ascii_lowercase();
+        let auth_clean = strip_default_port_for_scheme(&scheme_l, &auth_l);
+        return Some(format!("{scheme_l}://{auth_clean}"));
+    }
+    let host = normalize_host_key(trimmed);
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(h) = host.strip_suffix(":443").filter(|h| !h.is_empty()) {
+        Some(format!("https://{h}"))
+    } else if let Some(h) = host.strip_suffix(":80").filter(|h| !h.is_empty()) {
+        Some(format!("http://{h}"))
+    } else {
+        Some(format!("http://{host}"))
+    }
+}
+
+/// Normalizes a hostless relative service route (`METHOD /path` or `/path`) against a single
+/// known remote host/origin (stripping RFC-3986 default ports `:80`/`:443`) while leaving
+/// explicit-host URIs and local cohesive carriers untouched.
+pub fn normalize_single_remote_relative_route(uri: &str, default_host_or_origin: &str) -> String {
+    let trimmed = uri.trim();
+    if !is_relative_service_route(trimmed) {
+        return trimmed.to_owned();
+    }
+    let Some(origin) = derive_remote_origin(default_host_or_origin) else {
+        return trimmed.to_owned();
+    };
+    if let Some((verb, rest)) = trimmed.split_once(' ')
+        && !verb.is_empty()
+        && verb.bytes().all(|b| b.is_ascii_uppercase())
+        && rest.trim_start().starts_with('/')
+    {
+        return canonicalize_surface_key_structural(&format!("{verb} {origin}{}", rest.trim_start()));
+    }
+    if trimmed.starts_with('/') {
+        return canonicalize_surface_key_structural(&format!("{origin}{trimmed}"));
+    }
+    trimmed.to_owned()
+}
+
+/// Resolution outcome for a bare single-segment token observed during a single-remote probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BareTokenResolution {
+    /// Keep as-is (real local artifact, existing workspace file, explicit path/symbol/URI).
+    Keep,
+    /// Rewrite bare remote filename (`control.php`) into full route (`http://host/control.php`).
+    Rewritten(String),
+    /// Drop/fold bare query-parameter or non-file identifier token (`run_code`) so it never forks
+    /// into a phantom `LocalArtifact` cell.
+    SkipFragment,
+}
+
+fn token_matches_known_query_param(token: &str, known_remote_uris: &[String]) -> bool {
+    known_remote_uris.iter().any(|u| {
+        u.split_once('?').is_some_and(|(_, q)| {
+            q.split('#')
+                .next()
+                .unwrap_or("")
+                .split('&')
+                .any(|pair| {
+                    let key = pair.split('=').next().unwrap_or("").trim();
+                    key.eq_ignore_ascii_case(token)
+                })
+        })
+    })
+}
+
+/// Prevents bare single-segment filename/query-param tokens (e.g. `control.php`, `run_code`)
+/// emitted during a single-remote probe from fragmenting into phantom `LocalArtifact` cells,
+/// while strictly preserving indexed [`ArtifactRecord`]s, existing local files, explicit paths,
+/// local locator schemes (`artifact:`/`file:`/`local:`), symbols (`::`), and local-only runs.
+pub fn resolve_bare_remote_surface_token(
+    uri: &str,
+    default_host_or_origin: &str,
+    aliases: &ArtifactAliasIndex,
+    work_dir: Option<&Path>,
+    known_remote_uris: &[String],
+) -> BareTokenResolution {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return BareTokenResolution::Keep;
+    }
+    let Some(origin) = derive_remote_origin(default_host_or_origin) else {
+        return BareTokenResolution::Keep;
+    };
+    if extract_target_host(trimmed).is_some()
+        || is_relative_service_route(trimmed)
+        || strip_local_locator_scheme(trimmed).1
+    {
+        return BareTokenResolution::Keep;
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("::")
+        || trimmed.contains('#')
+        || trimmed.contains('?')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return BareTokenResolution::Keep;
+    }
+    if aliases.matches_existing(trimmed) {
+        return BareTokenResolution::Keep;
+    }
+    if work_dir.is_some_and(|wd| wd.join(trimmed).exists()) {
+        return BareTokenResolution::Keep;
+    }
+    if token_matches_known_query_param(trimmed, known_remote_uris) {
+        return BareTokenResolution::SkipFragment;
+    }
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return BareTokenResolution::Rewritten(canonicalize_surface_key_structural(&format!(
+            "{origin}/{trimmed}"
+        )));
+    }
+    BareTokenResolution::SkipFragment
 }
 
 /// Resolves an arbitrary surface string into its unified [`CarrierRoot`].
@@ -708,6 +850,11 @@ mod tests {
             sub_anchors: BTreeSet::new(),
             linked_evidence_ids: BTreeSet::new(),
             wait_condition: super::super::dimensions::WaitCondition::None,
+            priority_tier: None,
+            active_boosts: Vec::new(),
+            created_at_version: 1,
+            reopened_at_version: 0,
+            last_priority_breakdown: None,
             ledger_version: 1,
             updated_at: Utc::now(),
         }

@@ -222,6 +222,11 @@ async fn minimal_to_infinity_keeps_prefix_and_shares_blackboard_with_delegation(
         sub_anchors: Default::default(),
         linked_evidence_ids: Default::default(),
         wait_condition: Default::default(),
+        priority_tier: None,
+        active_boosts: Vec::new(),
+        created_at_version: 0,
+        reopened_at_version: 0,
+        last_priority_breakdown: None,
         ledger_version: 0,
         updated_at: "2026-01-01T00:00:00Z".parse().unwrap(),
     };

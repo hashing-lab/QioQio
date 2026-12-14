@@ -370,12 +370,6 @@ pub async fn record_evidence(
             reopened_cells.push(k);
         }
     }
-    if input.kind == EvidenceKind::InterestingPrimitive
-        && input.reopen_scope != ReopenScope::None
-        && let Some(target) = target_surface.as_deref()
-    {
-        boost_uncovered_cells_for_target(store, target, 1.25, &input.author).await?;
-    }
 
     Ok(EvidenceWriteOutcome {
         record,
@@ -428,27 +422,6 @@ async fn seal_deliverable_cells_for_surface(
     Ok(sealed)
 }
 
-fn is_root_only_surface(s: &str) -> bool {
-    let trimmed = s.trim();
-    let path_part = trimmed
-        .split_once(' ')
-        .map(|(_, rest)| rest.trim())
-        .unwrap_or(trimmed);
-    if path_part.is_empty() || path_part == "/" {
-        return true;
-    }
-    if let Some(rest) = path_part
-        .strip_prefix("http://")
-        .or_else(|| path_part.strip_prefix("https://"))
-    {
-        return match rest.find('/') {
-            None => true,
-            Some(idx) => &rest[idx..] == "/",
-        };
-    }
-    false
-}
-
 /// Emits a structured live ledger log event onto `session` so `--stream-json` and UI consumers
 /// surface every persisted `EvidenceRecord`, `ProtocolInvariant`, and `FrontierMatrix` update.
 pub async fn emit_m14_ledger_log(
@@ -495,51 +468,6 @@ pub fn format_evidence_log_line(rec: &EvidenceRecord) -> String {
         spill,
         clipped
     )
-}
-
-async fn boost_uncovered_cells_for_target(
-    store: &dyn BlackboardStore,
-    target_surface: &str,
-    min_priority: f64,
-    author: &AgentId,
-) -> CoreResult<()> {
-    let needle = target_surface.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return Ok(());
-    }
-    let needle_is_root = is_root_only_surface(&needle);
-    let cells = FrontierMatrix::load_all(store).await?;
-    for mut cell in cells {
-        if !matches!(
-            cell.state,
-            crate::m14_frontier_ledger::matrix::FrontierCellState::Uncovered
-        ) {
-            continue;
-        }
-        let surf = cell.surface_key.to_ascii_lowercase();
-        let surf_is_root = is_root_only_surface(&surf);
-        let matches_target = surf == needle
-            || (!needle_is_root
-                && !surf_is_root
-                && (surf.contains(&needle)
-                    || needle.contains(&surf)
-                    || (!cell.path_prefix.is_empty()
-                        && cell.path_prefix != "/"
-                        && needle.contains(&cell.path_prefix.to_ascii_lowercase()))));
-        if matches_target && cell.base_priority < min_priority {
-            cell.base_priority = min_priority;
-            cell.updated_at = Utc::now();
-            let entry = BlackboardEntry::new(
-                cell.cell_key.clone(),
-                BlackboardLayer::Working,
-                BlackboardEntryKind::Hint,
-                serde_json::to_value(&cell)?,
-                author.clone(),
-            );
-            store.write(entry).await?;
-        }
-    }
-    Ok(())
 }
 
 /// Loads all active (non-stale, non-superseded) [`EvidenceRecord`] items.

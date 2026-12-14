@@ -202,6 +202,11 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             sub_anchors: Default::default(),
             linked_evidence_ids: Default::default(),
             wait_condition: Default::default(),
+            priority_tier: None,
+            active_boosts: Vec::new(),
+            created_at_version: 0,
+            reopened_at_version: 0,
+            last_priority_breakdown: None,
             ledger_version: 0,
             updated_at: now,
         };
@@ -228,6 +233,7 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             evidence_event_id: Some("ev-401".to_owned()),
             superseded_by: None,
             invalidated_reason: Some("401 Unauthorized".to_owned()),
+            ledger_version: 0,
             updated_at: now,
         };
         store

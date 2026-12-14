@@ -28,6 +28,8 @@ pub mod scheduler;
 pub mod service_registry;
 pub mod sink;
 pub mod tools;
+#[cfg(test)]
+mod priority_redesign_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,22 +64,24 @@ pub use artifacts::{
 };
 pub use aspect_exhaustion::{
     AspectExhaustionReport, DEFAULT_ASPECT_EXHAUSTION_INVOCATIONS, DEFAULT_ASPECT_EXHAUSTION_WAVES,
-    ORTHOGONAL_ASPECT_BOOST_PRIORITY, evaluate_aspect_exhaustion_for_cell,
-    format_aspect_exhaustion_note,
+    ORTHOGONAL_ASPECT_BOOST_BONUS, ORTHOGONAL_ASPECT_BOOST_PRIORITY, ORTHOGONAL_ASPECT_BOOST_TTL,
+    evaluate_aspect_exhaustion_for_cell, format_aspect_exhaustion_note,
 };
 pub use carrier::{
-    ArtifactAliasIndex, CarrierKind, CarrierRoot, CellCarrierBinding, LOCAL_LOCATOR_SCHEMES,
-    count_active_carriers_with_provenance, is_ephemeral_or_artifact_dir, is_local_locator_scheme,
-    normalize_local_carrier_path, resolve_carrier_root, resolve_cell_carrier, same_carrier_surface,
-    sole_known_remote_host_from, strip_local_locator_scheme,
+    ArtifactAliasIndex, BareTokenResolution, CarrierKind, CarrierRoot, CellCarrierBinding,
+    LOCAL_LOCATOR_SCHEMES, count_active_carriers_with_provenance, is_ephemeral_or_artifact_dir,
+    is_local_locator_scheme, normalize_local_carrier_path, normalize_single_remote_relative_route,
+    resolve_bare_remote_surface_token, resolve_carrier_root, resolve_cell_carrier,
+    same_carrier_surface, sole_known_remote_host_from, strip_local_locator_scheme,
 };
 pub use coalesce::{DEFAULT_MAX_SHORT_TOKEN_LEN, ShortToken, split_carrier_and_sub_anchor};
 pub use curation::{
     CURATION_KEY_PREFIX, CurationActor, CurationApplyReport, CurationKind,
     DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,
-    MAX_MERGED_ALIASES_PER_CELL, MergeCellSpec, SupersedeEvidenceSpec, cell_merged_aliases,
-    emit_m14_curation_event, format_curation_summary, load_curations, load_curations_for_target,
-    merge_frontier_cells_versioned, record_retirement_curation, supersede_evidence_versioned,
+    MAX_MERGED_ALIASES_PER_CELL, MergeCellSpec, ReprioritizeCellSpec, SupersedeEvidenceSpec,
+    cell_merged_aliases, emit_m14_curation_event, format_curation_summary, load_curations,
+    load_curations_for_target, merge_frontier_cells_versioned, record_retirement_curation,
+    reprioritize_frontier_cells_versioned, supersede_evidence_versioned,
 };
 pub use dimensions::{
     AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY,
@@ -118,13 +122,19 @@ pub use matrix::{
     is_shallow_syntax_or_gateway_error, load_frontier_summary,
 };
 pub use policy::{
-    ENV_ERROR_DECAY_BASE, EXPONENTIAL_DECAY_BASE, FrontierWavePhase, MIN_DECAYED_PRIORITY,
-    ProbeDisposition, REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest, ScopeDuplicateCheck,
-    TriedScopeRecord, canonicalize_surface_key, cell_tried_scope_keys, check_duplicate_scope,
-    compute_effective_priority, env_error_backoff_multiplier, exponential_backoff_multiplier,
+    BoostReason, DispatchTier, ENV_ERROR_DECAY_BASE, EXPONENTIAL_DECAY_BASE,
+    FrontierScoringContext, FrontierWavePhase, MAX_CAUSAL_BONUS, MAX_EFFECTIVE_PRIORITY,
+    MAX_PREREQ_LEASE_BONUS, MIN_DECAYED_PRIORITY, PREREQ_BOOST_TTL_VERSIONS, Phase1DispatchTier,
+    PriorityBoostLease, PriorityBreakdown, PriorityTier, ProbeDisposition, QUEUE_SNAPSHOT_KEY,
+    QueuePrioritySnapshot, REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest,
+    ScopeDuplicateCheck, TriedScopeRecord, canonicalize_surface_key, cell_tried_scope_keys,
+    check_duplicate_scope, compute_effective_priority, compute_effective_priority_with_context,
+    compute_priority_breakdown_with_context, dispatch_tier_with_context,
+    env_error_backoff_multiplier, exponential_backoff_multiplier, fnv1a_64,
     has_active_differential_signal, is_bounded_subset_scope, is_expandable_scoped_cell,
-    is_mutating_frontier_cell, normalize_surface_identity, rank_frontier_queue,
-    rank_frontier_queue_with_options,
+    is_mutating_frontier_cell, normalize_surface_identity, phase1_dispatch_tier,
+    rank_frontier_queue, rank_frontier_queue_with_context, rank_frontier_queue_with_options,
+    upsert_boost_lease,
 };
 pub use provenance::{
     DEFAULT_MAX_INVOCATIONS_PER_SURFACE, DEFAULT_MAX_PAYLOAD_BYTES,
@@ -135,11 +145,12 @@ pub use provenance::{
 };
 pub use scheduler::{
     ClaimedPoolCell, DEFAULT_ORIGIN_HOST_KEY, LOCAL_CARRIER_HOST_KEY,
-    MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER, boost_upstream_privilege_cells, cell_carrier_key,
-    cell_host_lock_key, claim_next_pool_cell, claim_next_pool_cell_with_carriers,
-    count_active_carriers, count_active_carriers_for_phase, is_local_cohesive_carrier,
-    is_relative_service_route, link_evidence_to_matching_cells, pop_fair_wave_batch,
-    unlock_waiting_cells_on_evidence, unlock_waiting_cells_on_lease,
+    MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER, boost_upstream_privilege_cells,
+    boost_upstream_privilege_cells_for_waiter, cell_carrier_key, cell_host_lock_key,
+    claim_next_pool_cell, claim_next_pool_cell_with_carriers, count_active_carriers,
+    count_active_carriers_for_phase, is_local_cohesive_carrier, is_relative_service_route,
+    link_evidence_to_matching_cells, pop_fair_wave_batch, unlock_waiting_cells_on_evidence,
+    unlock_waiting_cells_on_lease,
 };
 pub use service_registry::{
     EndpointMutability, ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,

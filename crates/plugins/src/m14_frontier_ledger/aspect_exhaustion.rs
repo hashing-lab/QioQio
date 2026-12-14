@@ -12,9 +12,13 @@ use chrono::Utc;
 use qioqio_core::{AgentId, BlackboardStore, CoreResult};
 use serde::{Deserialize, Serialize};
 
-use super::dimensions::{AnalysisAspect, WaitCondition, bump_ledger_version};
-use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
-use super::policy::normalize_surface_identity;
+use super::dimensions::{AnalysisAspect, WaitCondition, bump_ledger_version, extract_target_host};
+use super::matrix::{
+    DEFAULT_PRIORITY, FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust,
+};
+use super::policy::{
+    BoostReason, PriorityBoostLease, PriorityTier, normalize_surface_identity, upsert_boost_lease,
+};
 use super::provenance::{
     DEFAULT_MAX_INVOCATIONS_PER_SURFACE, load_prior_invocations_for_carrier,
 };
@@ -23,8 +27,12 @@ use super::provenance::{
 pub const DEFAULT_ASPECT_EXHAUSTION_WAVES: u32 = 2;
 /// Default cumulative zero-delta prior invocations on the carrier before pausing the aspect.
 pub const DEFAULT_ASPECT_EXHAUSTION_INVOCATIONS: usize = 8;
-/// Priority applied when activating or boosting orthogonal aspects on the same carrier.
-pub const ORTHOGONAL_ASPECT_BOOST_PRIORITY: f64 = 1.35;
+/// Short-lived revocable bonus granted to orthogonal sibling aspects on the same carrier.
+pub const ORTHOGONAL_ASPECT_BOOST_BONUS: f64 = 0.12;
+/// Version TTL for orthogonal aspect pivot boost leases.
+pub const ORTHOGONAL_ASPECT_BOOST_TTL: u64 = 15;
+/// Legacy constant retained for backward compatibility (`1.0 + ORTHOGONAL_ASPECT_BOOST_BONUS`).
+pub const ORTHOGONAL_ASPECT_BOOST_PRIORITY: f64 = 1.12;
 
 /// Diagnostic summary returned when a `(surface, aspect)` transitions to
 /// [`WaitCondition::AwaitingOrthogonalAspect`].
@@ -156,16 +164,26 @@ pub async fn evaluate_aspect_exhaustion_for_cell(
             || sibling.is_sealed_deliverable()
             || sibling.circuit_broken
             || sibling.wait_condition.is_waiting()
+            || sibling.priority_tier == Some(PriorityTier::Deferred)
             || !sibling.state.is_dispatchable()
         {
             continue;
         }
-        if sibling.base_priority < ORTHOGONAL_ASPECT_BOOST_PRIORITY {
-            sibling.base_priority = ORTHOGONAL_ASPECT_BOOST_PRIORITY;
-            sibling.ledger_version = bump_ledger_version(store, author).await?;
-            sibling.updated_at = now;
-            FrontierMatrix::write_cell(store, &sibling, author).await?;
-        }
+        let ver = bump_ledger_version(store, author).await?;
+        upsert_boost_lease(
+            &mut sibling.active_boosts,
+            PriorityBoostLease {
+                reason: BoostReason::OrthogonalAspectPivot,
+                granted_for_key: Some(target_cell.cell_key.clone()),
+                target_host: extract_target_host(&target_cell.surface_key),
+                bonus: ORTHOGONAL_ASPECT_BOOST_BONUS,
+                granted_at_version: ver,
+                ttl_versions: ORTHOGONAL_ASPECT_BOOST_TTL,
+            },
+        );
+        sibling.ledger_version = ver;
+        sibling.updated_at = now;
+        FrontierMatrix::write_cell(store, &sibling, author).await?;
         if !activated.contains(&sib_aspect) {
             activated.push(sib_aspect);
         }
@@ -176,17 +194,33 @@ pub async fn evaluate_aspect_exhaustion_for_cell(
             if existing_aspects.contains(&candidate) {
                 continue;
             }
-            let _ = FrontierMatrix::upsert_cell_with_trust(
+            let (mut seeded, _) = FrontierMatrix::upsert_cell_with_tier(
                 store,
                 &target_cell.surface_key,
                 candidate.as_str(),
-                ORTHOGONAL_ASPECT_BOOST_PRIORITY,
+                DEFAULT_PRIORITY,
+                Some(PriorityTier::Normal),
                 FrontierTrust::Confirmed,
                 None,
                 None,
                 author,
             )
             .await?;
+            let ver = bump_ledger_version(store, author).await?;
+            upsert_boost_lease(
+                &mut seeded.active_boosts,
+                PriorityBoostLease {
+                    reason: BoostReason::OrthogonalAspectPivot,
+                    granted_for_key: Some(target_cell.cell_key.clone()),
+                    target_host: extract_target_host(&target_cell.surface_key),
+                    bonus: ORTHOGONAL_ASPECT_BOOST_BONUS,
+                    granted_at_version: ver,
+                    ttl_versions: ORTHOGONAL_ASPECT_BOOST_TTL,
+                },
+            );
+            seeded.ledger_version = ver;
+            seeded.updated_at = now;
+            FrontierMatrix::write_cell(store, &seeded, author).await?;
             activated.push(candidate);
             if activated.len() >= 2 {
                 break;

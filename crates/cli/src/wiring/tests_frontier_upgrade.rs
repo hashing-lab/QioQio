@@ -613,6 +613,7 @@ async fn t2_shared_artifacts_pwd_isolation_detached_lease_extension_and_mid_prob
             evidence_event_id: None,
             superseded_by: None,
             invalidated_reason: None,
+            ledger_version: 0,
             updated_at: Utc::now(),
         },
         &author,

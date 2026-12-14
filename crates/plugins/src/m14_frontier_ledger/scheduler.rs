@@ -15,20 +15,24 @@ use super::carrier::{
 };
 pub use super::carrier::{DEFAULT_ORIGIN_HOST_KEY, is_relative_service_route};
 use super::dimensions::{
-    AnalysisAspect, UPSTREAM_AUTH_BOOST_MIN_PRIORITY, WaitCondition, bump_ledger_version,
+    AnalysisAspect, WaitCondition, bump_ledger_version, current_ledger_version,
     extract_target_host, hosts_match, is_compatible_surface_dimension, normalize_host_key,
     select_host_fair_top_k,
 };
-use super::governance::{AssetLeaseRecord, AssetStatus, load_prefix_damping_map};
+use super::governance::{
+    AssetLeaseRecord, AssetStatus, load_active_assets, load_prefix_damping_map,
+};
 use super::lease_host::AssetLeaseKind;
-use super::ledger::{EvidenceKind, EvidenceRecord, ReopenScope};
+use super::ledger::{EvidenceKind, EvidenceRecord, ReopenScope, load_active_evidence};
 use super::matrix::{
     DEFAULT_MAX_ENV_ERROR_RETRIES, FrontierCell, FrontierCellState, FrontierMatrix,
     FrontierSummary, FrontierTrust,
 };
 use super::policy::{
-    FrontierWavePhase, is_expandable_scoped_cell, is_mutating_frontier_cell,
-    normalize_surface_identity, phase1_dispatch_tier, rank_frontier_queue_with_options,
+    BoostReason, FrontierScoringContext, FrontierWavePhase, PREREQ_BOOST_TTL_VERSIONS,
+    PriorityBoostLease, PriorityTier, fnv1a_64, is_expandable_scoped_cell,
+    is_mutating_frontier_cell, normalize_surface_identity, phase1_dispatch_tier,
+    rank_frontier_queue_with_context, upsert_boost_lease,
 };
 
 /// Host lock key assigned to hostless local cohesive carriers (e.g., local files/artifacts).
@@ -218,7 +222,24 @@ pub async fn claim_next_pool_cell_with_carriers(
     let aliases = ArtifactAliasIndex::from_records(&artifacts);
     let sole_host = sole_known_remote_host_from(&cells, &artifacts);
     let prefix_map = load_prefix_damping_map(store).await?;
-    let (phase, ranked) = rank_frontier_queue_with_options(cells, &prefix_map, freeze_inferred);
+    let evidence = load_active_evidence(store).await.unwrap_or_default();
+    let assets = load_active_assets(store).await.unwrap_or_default();
+    let cur_ver = current_ledger_version(store).await.unwrap_or(0);
+    let scoring_ctx =
+        FrontierScoringContext::build(&cells, &evidence, &assets, &prefix_map, cur_ver);
+    let _ = FrontierMatrix::write_queue_priority_snapshot(store, &cells, &scoring_ctx).await;
+
+    let mut in_flight_prefix_counts: HashMap<(String, String), usize> = HashMap::new();
+    for cell in &cells {
+        if matches!(cell.state, FrontierCellState::InProgress { .. }) {
+            let b = resolve_cell_carrier(cell, &aliases, sole_host.as_deref());
+            *in_flight_prefix_counts
+                .entry((b.host_lock_key, cell.path_prefix.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    let (phase, ranked) = rank_frontier_queue_with_context(cells, &scoring_ctx, freeze_inferred);
     if ranked.is_empty() {
         return Ok(None);
     }
@@ -252,6 +273,16 @@ pub async fn claim_next_pool_cell_with_carriers(
         .iter()
         .enumerate()
         .min_by(|(_, (sa, ca, ba)), (_, (sb, cb, bb))| {
+            let tier_a = ca
+                .last_priority_breakdown
+                .as_ref()
+                .map(|b| b.dispatch_tier)
+                .unwrap_or_else(|| phase1_dispatch_tier(ca).as_u8());
+            let tier_b = cb
+                .last_priority_breakdown
+                .as_ref()
+                .map(|b| b.dispatch_tier)
+                .unwrap_or_else(|| phase1_dispatch_tier(cb).as_u8());
             let surf_busy_a = usize::from(in_flight_surfaces.contains(&ba.canonical_surface));
             let surf_busy_b = usize::from(in_flight_surfaces.contains(&bb.canonical_surface));
             let carrier_load_a = in_flight_carrier_counts
@@ -270,14 +301,22 @@ pub async fn claim_next_pool_cell_with_carriers(
                 .get(&bb.host_lock_key)
                 .copied()
                 .unwrap_or(0);
-            phase1_dispatch_tier(ca)
-                .cmp(&phase1_dispatch_tier(cb))
+            let pref_load_a = in_flight_prefix_counts
+                .get(&(ba.host_lock_key.clone(), ca.path_prefix.clone()))
+                .copied()
+                .unwrap_or(0);
+            let pref_load_b = in_flight_prefix_counts
+                .get(&(bb.host_lock_key.clone(), cb.path_prefix.clone()))
+                .copied()
+                .unwrap_or(0);
+            tier_a
+                .cmp(&tier_b)
                 .then_with(|| surf_busy_a.cmp(&surf_busy_b))
                 .then_with(|| carrier_load_a.cmp(&carrier_load_b))
                 .then_with(|| load_a.cmp(&load_b))
+                .then_with(|| pref_load_a.cmp(&pref_load_b))
                 .then_with(|| sb.total_cmp(sa))
-                .then_with(|| ca.surface_key.cmp(&cb.surface_key))
-                .then_with(|| ca.dimension.cmp(&cb.dimension))
+                .then_with(|| fnv1a_64(&ca.cell_key).cmp(&fnv1a_64(&cb.cell_key)))
         })
         .map(|(idx, _)| idx);
 
@@ -349,32 +388,48 @@ pub(super) async fn claim_cells(
     Ok(popped)
 }
 
-/// Boosts upstream `AuthSession` / `InputExecution` / `LateralTrust` cells on `target_host`
-/// (or globally when hostless) so privilege-acquisition paths jump ahead after a reachable surface
-/// transitions into `WaitCondition::AwaitingHigherPrivilege`.
-pub async fn boost_upstream_privilege_cells(
+/// Grants revocable [`PriorityBoostLease`] (`BoostReason::UnblockPrivilege`) leases with
+/// differentiated aspect bonuses (`StateAndIdentity=0.25`, `DependencyAndPivot=0.15`,
+/// `DataflowAndInput=0.08`) to upstream candidates on `target_host`, excluding any surface stem
+/// that is itself privilege-blocked (`AwaitingHigherPrivilege`).
+pub async fn boost_upstream_privilege_cells_for_waiter(
     store: &dyn BlackboardStore,
     target_host: &str,
+    waiter_cell_key: Option<&str>,
     author: &AgentId,
 ) -> CoreResult<usize> {
     let norm_host = normalize_host_key(target_host);
     let cells = FrontierMatrix::load_all(store).await?;
+    let privilege_blocked_surfaces: HashSet<String> = cells
+        .iter()
+        .filter(|c| matches!(c.wait_condition, WaitCondition::AwaitingHigherPrivilege { .. }))
+        .map(|c| normalize_surface_identity(&c.surface_key))
+        .collect();
     let now = Utc::now();
     let mut boosted = 0usize;
     for mut cell in cells {
         if cell.circuit_broken
             || cell.wait_condition.is_waiting()
             || cell.effective_trust() == FrontierTrust::IsolatedNoise
+            || cell.priority_tier == Some(PriorityTier::Deferred)
             || !cell.state.is_dispatchable()
         {
+            continue;
+        }
+        // Consumer exclusion: never grant privilege-unblock leases to sibling aspects of a
+        // surface stem that is itself gated behind higher privilege.
+        if privilege_blocked_surfaces.contains(&normalize_surface_identity(&cell.surface_key)) {
             continue;
         }
         let dim = cell
             .canonical_dimension
             .unwrap_or_else(|| AnalysisAspect::from_raw(&cell.dimension).0);
-        if !dim.is_privilege_upstream() {
-            continue;
-        }
+        let bonus = match dim {
+            AnalysisAspect::StateAndIdentity => 0.25,
+            AnalysisAspect::DependencyAndPivot => 0.15,
+            AnalysisAspect::DataflowAndInput => 0.08,
+            _ => continue,
+        };
         let cell_host = extract_target_host(&cell.surface_key);
         let host_ok = norm_host.is_empty()
             || cell_host.is_none()
@@ -382,15 +437,137 @@ pub async fn boost_upstream_privilege_cells(
         if !host_ok {
             continue;
         }
-        if cell.base_priority < UPSTREAM_AUTH_BOOST_MIN_PRIORITY {
-            cell.base_priority = UPSTREAM_AUTH_BOOST_MIN_PRIORITY;
+        let ver = bump_ledger_version(store, author).await?;
+        upsert_boost_lease(
+            &mut cell.active_boosts,
+            PriorityBoostLease {
+                reason: BoostReason::UnblockPrivilege,
+                granted_for_key: waiter_cell_key.map(str::to_owned),
+                target_host: (!norm_host.is_empty()).then(|| norm_host.clone()),
+                bonus,
+                granted_at_version: ver,
+                ttl_versions: PREREQ_BOOST_TTL_VERSIONS,
+            },
+        );
+        cell.ledger_version = ver;
+        cell.updated_at = now;
+        FrontierMatrix::write_cell(store, &cell, author).await?;
+        boosted += 1;
+    }
+    Ok(boosted)
+}
+
+/// Backward-compatible wrapper around [`boost_upstream_privilege_cells_for_waiter`].
+pub async fn boost_upstream_privilege_cells(
+    store: &dyn BlackboardStore,
+    target_host: &str,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    boost_upstream_privilege_cells_for_waiter(store, target_host, None, author).await
+}
+
+/// Reclaims temporary [`PriorityBoostLease`] entries whose waiting owner or prerequisite scope
+/// has just been satisfied so no stale prerequisite inflation remains in the ledger.
+async fn reclaim_boost_leases_for_unlocked(
+    store: &dyn BlackboardStore,
+    unlocked_waiters: &[(String, BoostReason, Option<String>)],
+    author: &AgentId,
+) -> CoreResult<usize> {
+    if unlocked_waiters.is_empty() {
+        return Ok(0);
+    }
+    let cells = FrontierMatrix::load_all(store).await?;
+    let unlocked_keys: HashSet<&str> = unlocked_waiters
+        .iter()
+        .map(|(k, _, _)| k.as_str())
+        .collect();
+    let remaining_waiting_priv_hosts: HashSet<String> = cells
+        .iter()
+        .filter_map(|c| match &c.wait_condition {
+            WaitCondition::AwaitingHigherPrivilege { target_host } => {
+                Some(normalize_host_key(target_host))
+            }
+            _ => None,
+        })
+        .collect();
+    let remaining_waiting_reach_hosts: HashSet<String> = cells
+        .iter()
+        .filter_map(|c| match &c.wait_condition {
+            WaitCondition::AwaitingReachability { target_host } => {
+                Some(normalize_host_key(target_host))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let now = Utc::now();
+    let mut reclaimed = 0usize;
+    for mut cell in cells {
+        if cell.active_boosts.is_empty() {
+            continue;
+        }
+        let before = cell.active_boosts.len();
+        cell.active_boosts.retain(|lease| {
+            if let Some(ref fk) = lease.granted_for_key
+                && unlocked_keys.contains(fk.as_str())
+            {
+                return false;
+            }
+            let matching_unlocked_reason = unlocked_waiters.iter().any(|(_, reason, host)| {
+                if *reason != lease.reason {
+                    return false;
+                }
+                match (lease.target_host.as_deref(), host.as_deref()) {
+                    (Some(lh), Some(uh)) if !lh.is_empty() && !uh.is_empty() => {
+                        hosts_match(lh, uh)
+                    }
+                    _ => true,
+                }
+            });
+            if !matching_unlocked_reason {
+                return true;
+            }
+            match lease.reason {
+                BoostReason::UnblockPrivilege => {
+                    if remaining_waiting_priv_hosts.is_empty() {
+                        return false;
+                    }
+                    if let Some(ref lh) = lease.target_host
+                        && !lh.is_empty()
+                    {
+                        return remaining_waiting_priv_hosts
+                            .iter()
+                            .any(|rh| rh.is_empty() || rh.starts_with('/') || hosts_match(rh, lh));
+                    }
+                    true
+                }
+                BoostReason::UnblockReachability => {
+                    if remaining_waiting_reach_hosts.is_empty() {
+                        return false;
+                    }
+                    if let Some(ref lh) = lease.target_host
+                        && !lh.is_empty()
+                    {
+                        return remaining_waiting_reach_hosts
+                            .iter()
+                            .any(|rh| rh.is_empty() || rh.starts_with('/') || hosts_match(rh, lh));
+                    }
+                    true
+                }
+                BoostReason::OrthogonalAspectPivot => lease
+                    .granted_for_key
+                    .as_deref()
+                    .is_none_or(|k| !unlocked_keys.contains(k)),
+            }
+        });
+        if cell.active_boosts.len() < before {
             cell.ledger_version = bump_ledger_version(store, author).await?;
             cell.updated_at = now;
             FrontierMatrix::write_cell(store, &cell, author).await?;
-            boosted += 1;
+            reclaimed += before - cell.active_boosts.len();
         }
     }
-    Ok(boosted)
+    Ok(reclaimed)
 }
 
 /// Unlocks waiting cells whose prerequisite (`AwaitingHigherPrivilege` or `AwaitingReachability`)
@@ -417,6 +594,7 @@ pub async fn unlock_waiting_cells_on_evidence(
 
     let cells = FrontierMatrix::load_all(store).await?;
     let mut unlocked = Vec::new();
+    let mut unlocked_waiters: Vec<(String, BoostReason, Option<String>)> = Vec::new();
     let now = Utc::now();
     for mut cell in cells {
         if cell.is_sealed_deliverable() {
@@ -461,9 +639,36 @@ pub async fn unlock_waiting_cells_on_evidence(
         if !should_unlock {
             continue;
         }
+        match &cell.wait_condition {
+            WaitCondition::AwaitingHigherPrivilege { target_host } => {
+                unlocked_waiters.push((
+                    cell.cell_key.clone(),
+                    BoostReason::UnblockPrivilege,
+                    (!target_host.trim().is_empty()).then(|| normalize_host_key(target_host)),
+                ));
+            }
+            WaitCondition::AwaitingReachability { target_host } => {
+                unlocked_waiters.push((
+                    cell.cell_key.clone(),
+                    BoostReason::UnblockReachability,
+                    (!target_host.trim().is_empty()).then(|| normalize_host_key(target_host)),
+                ));
+            }
+            WaitCondition::AwaitingOrthogonalAspect { .. } => {
+                unlocked_waiters.push((
+                    cell.cell_key.clone(),
+                    BoostReason::OrthogonalAspectPivot,
+                    extract_target_host(&cell.surface_key),
+                ));
+            }
+            WaitCondition::None | WaitCondition::AwaitingRebind { .. } => {}
+        }
         unlock_single_cell(store, &mut cell, &format!("unlocked_by:{}", record.key), now, author)
             .await?;
         unlocked.push(cell.cell_key);
+    }
+    if !unlocked_waiters.is_empty() {
+        let _ = reclaim_boost_leases_for_unlocked(store, &unlocked_waiters, author).await;
     }
     Ok(unlocked)
 }
@@ -492,6 +697,7 @@ pub async fn unlock_waiting_cells_on_lease(
 
     let cells = FrontierMatrix::load_all(store).await?;
     let mut unlocked = Vec::new();
+    let mut unlocked_waiters: Vec<(String, BoostReason, Option<String>)> = Vec::new();
     let now = Utc::now();
     for mut cell in cells {
         let matches = match &cell.wait_condition {
@@ -521,6 +727,23 @@ pub async fn unlock_waiting_cells_on_lease(
         if !matches {
             continue;
         }
+        match &cell.wait_condition {
+            WaitCondition::AwaitingHigherPrivilege { target_host } => {
+                unlocked_waiters.push((
+                    cell.cell_key.clone(),
+                    BoostReason::UnblockPrivilege,
+                    (!target_host.trim().is_empty()).then(|| normalize_host_key(target_host)),
+                ));
+            }
+            WaitCondition::AwaitingReachability { target_host } => {
+                unlocked_waiters.push((
+                    cell.cell_key.clone(),
+                    BoostReason::UnblockReachability,
+                    (!target_host.trim().is_empty()).then(|| normalize_host_key(target_host)),
+                ));
+            }
+            _ => {}
+        }
         unlock_single_cell(
             store,
             &mut cell,
@@ -530,6 +753,9 @@ pub async fn unlock_waiting_cells_on_lease(
         )
         .await?;
         unlocked.push(cell.cell_key);
+    }
+    if !unlocked_waiters.is_empty() {
+        let _ = reclaim_boost_leases_for_unlocked(store, &unlocked_waiters, author).await;
     }
     Ok(unlocked)
 }
@@ -568,7 +794,9 @@ async fn unlock_single_cell(
     cell.consecutive_scoped_strikes = 0;
     cell.circuit_broken = false;
     cell.circuit_break_reason = None;
-    cell.ledger_version = bump_ledger_version(store, author).await?;
+    let ver = bump_ledger_version(store, author).await?;
+    cell.reopened_at_version = ver;
+    cell.ledger_version = ver;
     cell.updated_at = now;
     FrontierMatrix::write_cell(store, cell, author).await
 }
@@ -614,6 +842,36 @@ impl FrontierMatrix {
         base_priority: f64,
         trust: FrontierTrust,
         evidence_event_id: Option<&str>,
+        meta: Option<serde_json::Value>,
+        linked_evidence_ids: &[String],
+        wait_condition: WaitCondition,
+        author: &AgentId,
+    ) -> CoreResult<Option<(FrontierCell, bool)>> {
+        Self::upsert_canonical_cell_with_tier(
+            store,
+            surface_key,
+            raw_dimension,
+            base_priority,
+            None,
+            trust,
+            evidence_event_id,
+            meta,
+            linked_evidence_ids,
+            wait_condition,
+            author,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_canonical_cell_with_tier(
+        store: &dyn BlackboardStore,
+        surface_key: &str,
+        raw_dimension: &str,
+        base_priority: f64,
+        priority_tier: Option<PriorityTier>,
+        trust: FrontierTrust,
+        evidence_event_id: Option<&str>,
         mut meta: Option<serde_json::Value>,
         linked_evidence_ids: &[String],
         wait_condition: WaitCondition,
@@ -647,11 +905,12 @@ impl FrontierMatrix {
         if !is_compatible_surface_dimension(&carrier_surface, canon_dim) {
             return Ok(None);
         }
-        let (mut cell, created) = Self::upsert_cell_with_trust(
+        let (mut cell, created) = Self::upsert_cell_with_tier(
             store,
             &carrier_surface,
             canon_dim.as_str(),
             base_priority,
+            priority_tier,
             trust,
             evidence_event_id,
             meta,
@@ -659,6 +918,7 @@ impl FrontierMatrix {
         )
         .await?;
         let mut dirty = false;
+        let mut reopened_now = false;
         if let Some(tag) = intent_tag
             && cell.intent_tags.insert(tag)
         {
@@ -685,6 +945,7 @@ impl FrontierMatrix {
                     cell.consecutive_scoped_strikes = 0;
                     cell.circuit_broken = false;
                     cell.circuit_break_reason = None;
+                    reopened_now = true;
                 }
             }
         }
@@ -699,7 +960,14 @@ impl FrontierMatrix {
             dirty = true;
         }
         if dirty {
-            cell.ledger_version = bump_ledger_version(store, author).await?;
+            let ver = bump_ledger_version(store, author).await?;
+            if created {
+                cell.created_at_version = ver;
+            }
+            if reopened_now {
+                cell.reopened_at_version = ver;
+            }
+            cell.ledger_version = ver;
             cell.updated_at = Utc::now();
             Self::write_cell(store, &cell, author).await?;
         }
@@ -790,7 +1058,9 @@ impl FrontierMatrix {
             cell.consecutive_scoped_strikes = 0;
             cell.circuit_broken = false;
             cell.circuit_break_reason = None;
-            cell.ledger_version = bump_ledger_version(store, author).await?;
+            let ver = bump_ledger_version(store, author).await?;
+            cell.reopened_at_version = ver;
+            cell.ledger_version = ver;
             cell.updated_at = now;
             Self::write_cell(store, &cell, author).await?;
             reopened.push(cell.cell_key);
@@ -877,6 +1147,8 @@ mod tests {
                 ],
                 trust: FrontierTrust::Confirmed,
                 priority: None,
+                priority_tier: None,
+                linked_evidence_ids: Vec::new(),
                 meta: None,
             }],
             &[],
@@ -939,6 +1211,8 @@ mod tests {
                     dims: vec!["structure_and_surface".to_owned()],
                     trust: FrontierTrust::Confirmed,
                     priority: None,
+                    priority_tier: None,
+                    linked_evidence_ids: Vec::new(),
                     meta: None,
                 },
                 FrontierSinkRecord {
@@ -946,6 +1220,8 @@ mod tests {
                     dims: vec!["structure_and_surface".to_owned()],
                     trust: FrontierTrust::Confirmed,
                     priority: None,
+                    priority_tier: None,
+                    linked_evidence_ids: Vec::new(),
                     meta: None,
                 },
                 FrontierSinkRecord {
@@ -953,6 +1229,8 @@ mod tests {
                     dims: vec!["structure_and_surface".to_owned()],
                     trust: FrontierTrust::Confirmed,
                     priority: None,
+                    priority_tier: None,
+                    linked_evidence_ids: Vec::new(),
                     meta: None,
                 },
             ],

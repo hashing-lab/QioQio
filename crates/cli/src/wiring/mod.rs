@@ -28,6 +28,7 @@ pub(crate) mod model_override;
 pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;
+pub mod reflect_cmd;
 pub mod remote_cmd;
 pub mod schedule_cmd;
 pub(crate) mod stream_json;
