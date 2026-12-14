@@ -21,7 +21,7 @@ imprints:
       tool_names: [bash_pty, bash, shell]
       min_streak: 6
     cancel_on_tools: [audited_rg, mux_session]
-    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\b(?:rg|nuclei|objdump|readelf|rizin|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
+    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\b(?:rg|nuclei|objdump|readelf|rizin|findcrypt|xortool(?:-xor)?|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
     suppress_on_history_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates)'
     body: |
       Check local reference indexes across ALL stack layers (not just product name) before repeated shell probing:
@@ -51,10 +51,10 @@ imprints:
     trigger:
       kind: output_spill
       spill_tags: [binary]
-    cancel_on_args_regex: '(?i)\b(?:readelf|objdump|strings|file|checksec|rizin|binwalk3)\b'
+    cancel_on_args_regex: '(?i)\b(?:readelf|objdump|strings|file|checksec|rizin|findcrypt|binwalk3)\b'
     body: |
-      Binary output spilled — run a single structured layout audit instead of raw dumps:
-      `file <bin> && checksec --file=<bin> 2>&1; readelf -S -l <bin> && rizin -q -c "aaa; afl" <bin>`
+      Binary output spilled — run a single structured layout & crypto audit instead of raw dumps:
+      `file <bin> && checksec --file=<bin> 2>&1; readelf -S -l <bin>; findcrypt <bin>; rizin -q -c "aaa; afl; s main; pdg" <bin>`
   - id: container_cold_start_hygiene
     priority: normal
     decay_turns: 1
@@ -121,11 +121,13 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|mach-o|pe32\+?|\bchecksec\b|objdump|rz-ghidra|vm\s+bytecode|opcode\s+handler|decompile|reverse\s+engineer|\.jar\b|\.class\b|\.apk\b)'
-    suppress_on_history_regex: '(?i)\b(?:rzpipe|angr|sympy|cfr|jadx)\b'
-    cancel_on_args_regex: '(?i)\b(?:rzpipe|angr|sympy|cfr|jadx)\b'
+    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|mach-o|pe32\+?|\bchecksec\s+--file|objdump\s+-[a-z]*d|readelf\s+-[a-z]*[shl]|vm\s+bytecode|opcode\s+handler|stripped\s+binary|\.rodata|\.(?:jar|class|apk|dex|wasm)\b)'
+    suppress_on_history_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
+    cancel_on_args_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
     body: |
-      Binary/bytecode analysis utilities available in Python/CLI: `rzpipe` (scripted `rizin` JSON queries), `z3`/`sympy`/`unicorn`/`angr` (constraints, number theory, emulation, path solving), and `cfr` / `jadx` for Java/Android bytecode.
+      Binary/bytecode reverse-engineering toolkit available offline:
+      - Fast pseudo-C & crypto triage first: `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra` decompiler before manually tracing raw `objdump` switch/jump tables), `findcrypt <bin>` (scan standard AES/SM4/DES/TEA/SHA/MD5/CRC32 constants & custom Base64 alphabets), and `xortool <file>` / `xortool-xor` (XOR period & frequency analysis on opaque byte blobs).
+      - Scripted RE & solving in Python/CLI: `rzpipe`, `z3`/`sympy`/`unicorn`/`angr` (constraints, math, emulation, path solving), and `cfr`/`jadx` for Java/Android bytecode.
   - id: container_intranet_pivot_tunnel
     priority: high
     decay_turns: 1
@@ -196,7 +198,7 @@ imprints:
 
 ## 3. Multi-Category Tactical Playbooks
 - **Web / API**: Fingerprint & route discovery (`httpx`/`katana`/`ffuf`/`gobuster`, `js-beautify` for minified JS, `aiohttp` for async sweeps) -> JS/hidden params (`arjun`) -> auth/session/IDOR/JWT (`jwt_tool`, `flask-unsign`, `tesseract`/`pytesseract` for offline OCR) -> SQLi (`sqlmap`), SSTI, SSRF (`ssrfmap`), XXE, upload, deserialization (`ysoserial-all.jar`/`JNDI-Injection-Exploit`).
-- **Binary / Reverse / Pwn**: `file` / `checksec` / `strings` / `upx -t` -> **Full-Binary Layout Audit First** (one batch command checking `readelf -S -l`, full function list, `.init_array`/`.fini_array` constructors, all non-zero `.rodata`/`.data` sections/gaps, and any trailing file overlay before deep-diving `main`) -> `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra`, or scripted via `rzpipe`; `jadx`/`cfr` for Java/Android) for fast structural overview, **immediately cross-checking raw disassembly (`objdump -d` / `pdf`) and `gdb -batch` breakpoints whenever pseudo-C exhibits empty loops, vanished register stores (dead-code elimination), constant-masked outputs, jump tables, or suspected obfuscation** -> dynamic tracing (`strace` / `ltrace` / `gdb -batch` / `gdb-multiarch` / `qemu-<arch>`, or interactive via `mux_session`) -> **script-first solving/emulation** (`python3`, `z3`, `sympy`, `angr`, `unicorn`, `capstone`, `keystone`, `pwntools` — NEVER hand-simulate byte/cipher math in thought text) -> verify extracted secret/exploit deterministically.
+- **Binary / Reverse / Pwn**: `file` / `checksec` / `strings` / `upx -t` / `findcrypt <bin>` -> **Full-Binary Layout Audit First** (one batch command checking `readelf -S -l`, full function list, `.init_array`/`.fini_array` constructors, all non-zero `.rodata`/`.data` sections/gaps, and any trailing file overlay before deep-diving `main`) -> `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra`, or scripted via `rzpipe`; `jadx`/`cfr` for Java/Android) for fast structural overview, **immediately cross-checking raw disassembly (`objdump -d` / `pdf`) and `gdb -batch` breakpoints whenever pseudo-C exhibits empty loops, vanished register stores (dead-code elimination), constant-masked outputs, jump tables, or suspected obfuscation** -> `xortool` / `xortool-xor` for periodic/frequency analysis on opaque XOR/ciphertext blobs -> dynamic tracing (`strace` / `ltrace` / `gdb -batch` / `gdb-multiarch` / `qemu-<arch>`, or interactive via `mux_session`) -> **script-first solving/emulation** (`python3`, `z3`, `sympy`, `angr`, `unicorn`, `capstone`, `keystone`, `pwntools` — NEVER hand-simulate byte/cipher math in thought text) -> verify extracted secret/exploit deterministically.
 - **Exploit Stabilization**: Reproduce minimal PoC first, then stabilize; record offsets, software versions, encodings, and exact error signals on the blackboard.
 - **Multi-Stage / Internal / AD**: Initial foothold -> local/credential looting (`peass`, `gitleaks`, config files) -> **Foothold Stabilization**: once internal subnets/lateral targets are confirmed, do NOT stay on stateless `curl` webshells or hand-rolled relay scripts; upgrade via `mux_session` to a persistent interactive shell or reverse SOCKS tunnel (`chisel` + `proxychains4` / `sshuttle` / `socat`, keeping webshell only as fallback, or HTTP tunnel when egress is blocked) so full local tooling (`nmap`/`hydra`/`impacket-*`/`smbmap`/`kerbrute`) works directly against internal hosts.
 - **Cloud / Container / K8s**: Env vars & credential files -> YAML/manifest inspection (`yq`) -> metadata endpoints / SSRF (`ssrfmap`) -> IAM/role/storage enumeration (`cloudfox`, `cdk`, `kdigger`, `aws`, `tccli`) -> privilege escalation or secret extraction.
