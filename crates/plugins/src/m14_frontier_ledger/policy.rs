@@ -185,6 +185,8 @@ pub struct FrontierScoringContext {
     pub privilege_blocked_surfaces: HashSet<String>,
     pub stem_explored_counts: HashMap<String, usize>,
     pub prefix_zero_gain_counts: HashMap<(String, String), usize>,
+    /// Number of non-expired active [`AssetLeaseRecord`] entries contributing healthy context.
+    pub healthy_active_lease_count: usize,
 }
 
 impl FrontierScoringContext {
@@ -206,8 +208,20 @@ impl FrontierScoringContext {
         prefix_map: &BTreeMap<String, PrefixDampingRecord>,
         current_version: u64,
     ) -> Self {
+        Self::build_at(cells, evidence, assets, prefix_map, current_version, Utc::now())
+    }
+
+    pub fn build_at(
+        cells: &[FrontierCell],
+        evidence: &[EvidenceRecord],
+        assets: &[AssetLeaseRecord],
+        prefix_map: &BTreeMap<String, PrefixDampingRecord>,
+        current_version: u64,
+        now: DateTime<Utc>,
+    ) -> Self {
         let mut max_ver = current_version;
         let mut breakthrough_version = 0u64;
+        let mut healthy_active_lease_count = 0usize;
         let mut evidence_by_id = HashMap::new();
 
         for rec in evidence {
@@ -226,9 +240,10 @@ impl FrontierScoringContext {
         }
 
         for asset in assets {
-            if asset.status != AssetStatus::Active {
+            if asset.status != AssetStatus::Active || asset.is_expired_at(now) {
                 continue;
             }
+            healthy_active_lease_count = healthy_active_lease_count.saturating_add(1);
             max_ver = max_ver.max(asset.ledger_version);
             let kind = asset
                 .lease_kind
@@ -294,6 +309,7 @@ impl FrontierScoringContext {
             privilege_blocked_surfaces,
             stem_explored_counts,
             prefix_zero_gain_counts,
+            healthy_active_lease_count,
         }
     }
 

@@ -663,8 +663,9 @@ impl FrontierPump {
                 probe_ext_cap
                     .max(escalation_cfg.focus_max_steps)
                     .max(escalation_cfg.uncontested_focus_max_steps)
+                    .saturating_add(escalation_cfg.breakthrough_extension_steps.saturating_mul(2))
             } else {
-                probe_ext_cap
+                probe_ext_cap.saturating_add(escalation_cfg.breakthrough_extension_steps)
             };
             // Headroom for wrap-up + 1 format-recovery turn so HarnessEngine never aborts before JSON wrap-up.
             focus_cap.saturating_add(3)

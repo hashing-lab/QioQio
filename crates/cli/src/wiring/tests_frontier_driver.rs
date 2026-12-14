@@ -937,10 +937,7 @@ async fn test4_interactive_frontier_sweep_from_minimal_preserves_parent_prefix_a
             uri: "GET /internal/debug".to_owned(),
             dims: vec!["auth:unauth".to_owned()],
             trust: FrontierTrust::Confirmed,
-            priority: None,
-            priority_tier: None,
-            linked_evidence_ids: Vec::new(),
-            meta: None,
+            ..Default::default()
         }],
         concurrency: Some(1),
         max_waves: Some(4),

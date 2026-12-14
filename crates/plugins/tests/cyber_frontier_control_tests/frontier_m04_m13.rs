@@ -522,6 +522,8 @@ fn m13_extracts_target_origin_and_probe_slice_includes_origin_and_facts() {
         evidence_event_id: None,
         superseded_by: None,
         invalidated_reason: None,
+        expires_at: None,
+        refresh_artifact_id: None,
         ledger_version: 0,
         updated_at: Utc::now(),
     }];

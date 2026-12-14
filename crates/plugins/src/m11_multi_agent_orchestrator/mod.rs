@@ -44,11 +44,12 @@ pub use comm::{
 };
 pub use delegate::OrchestratorSubagentDelegate;
 pub use frontier_pump_gear::{
-    ActiveLlmCallGuard, DEFAULT_DEADLOCK_SAFETY_CAP_SECS, DEFAULT_FOCUS_MAX_STEPS,
-    DEFAULT_FOCUS_WALL_SECS, DEFAULT_STAGNATION_STEP_LIMIT, DEFAULT_TOOL_EXEC_TIMEOUT_SECS,
-    FocusEscalationConfig, FrontierInferenceProfiles, InferenceProfile, InferenceRole,
-    SliceBudgetSnapshot, SlotGear, SlotGearController, StepBudgetDecision,
-    wait_for_safe_probe_deadline,
+    ActiveLlmCallGuard, BreakthroughContinuationEvent, DEFAULT_BREAKTHROUGH_EXTENSION_SECS,
+    DEFAULT_BREAKTHROUGH_EXTENSION_STEPS, DEFAULT_DEADLOCK_SAFETY_CAP_SECS,
+    DEFAULT_FOCUS_MAX_STEPS, DEFAULT_FOCUS_WALL_SECS, DEFAULT_STAGNATION_STEP_LIMIT,
+    DEFAULT_TOOL_EXEC_TIMEOUT_SECS, FocusEscalationConfig, FrontierInferenceProfiles,
+    InferenceProfile, InferenceRole, SliceBudgetSnapshot, SlotGear, SlotGearController,
+    StepBudgetDecision, wait_for_safe_probe_deadline,
 };
 pub use step_activity::{
     DEFAULT_ACTIVITY_WINDOW_SIZE, DEFAULT_COMPETITIVE_YIELD_STEPS, DEFAULT_FOCUS_MIN_GRACE_STEPS,

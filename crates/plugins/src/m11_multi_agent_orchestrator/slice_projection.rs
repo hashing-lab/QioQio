@@ -19,12 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use chrono::Utc;
 use qioqio_core::BlackboardStore;
 
 use crate::m14_frontier_ledger::alias_overlay::{
     SurfaceAliasOverlay, superseded_prefixes_for_surface, surface_matches_overlay_prefix,
 };
-use crate::m14_frontier_ledger::artifacts::ArtifactRecord;
+use crate::m14_frontier_ledger::artifacts::{ArtifactKind, ArtifactRecord, ArtifactStatus};
 use crate::m14_frontier_ledger::carrier::{ArtifactAliasIndex, same_carrier_surface};
 use crate::m14_frontier_ledger::curation::{
     DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, format_curation_summary,
@@ -403,6 +404,7 @@ pub fn render_probe_slice_structured_with_overlays(
     );
 
     // 3. Live health-checked AssetLeases (preferring same-host / hostless first).
+    let now = Utc::now();
     let mut sorted_assets: Vec<&AssetLeaseRecord> = input.active_assets.iter().collect();
     sorted_assets.sort_by(|a, b| {
         let ma = a
@@ -429,7 +431,14 @@ pub fn render_probe_slice_structured_with_overlays(
                 .as_deref()
                 .map(|t| format!(" target={t}"))
                 .unwrap_or_default();
-            format!("  - [{}] {} ({}{tgt}{listen})", asset.kind, asset.id, asset.handle)
+            let expiry_suffix = asset
+                .expiration_status_label_at(now)
+                .map(|lbl| format!(" {lbl}"))
+                .unwrap_or_default();
+            format!(
+                "  - [{}] {} ({}{tgt}{listen}){expiry_suffix}",
+                asset.kind, asset.id, asset.handle
+            )
         })
         .collect();
     if asset_lines.is_empty() {
@@ -448,14 +457,32 @@ pub fn render_probe_slice_structured_with_overlays(
     }
 
     // 4. Shared read-only Artifact index applicable to target host / global.
-    let artifact_lines: Vec<String> = input
+    // Filter out Superseded and Broken artifacts by default and highlight the newest Active
+    // VerifiedScript first so cold-start workers reuse it directly.
+    let mut active_matching_artifacts: Vec<&ArtifactRecord> = input
         .artifacts
         .iter()
+        .filter(|art| art.status == ArtifactStatus::Active)
         .filter(|art| match (&art.target_host, cell_host.as_deref()) {
             (Some(ah), Some(ch)) => hosts_match(ah, ch),
             (None, _) => true,
             (Some(_), None) => true,
         })
+        .collect();
+    let newest_verified_script_id: Option<String> = active_matching_artifacts
+        .iter()
+        .filter(|art| art.kind == ArtifactKind::VerifiedScript)
+        .max_by(|a, b| {
+            a.recorded_at
+                .cmp(&b.recorded_at)
+                .then_with(|| b.artifact_id.cmp(&a.artifact_id))
+        })
+        .map(|art| art.artifact_id.clone());
+    if let Some(ref latest_id) = newest_verified_script_id {
+        active_matching_artifacts.sort_by_key(|art| usize::from(&art.artifact_id != latest_id));
+    }
+    let artifact_lines: Vec<String> = active_matching_artifacts
+        .into_iter()
         .take(input.config.max_artifacts)
         .map(|art| {
             let host_note = art
@@ -463,8 +490,14 @@ pub fn render_probe_slice_structured_with_overlays(
                 .as_deref()
                 .map(|h| format!(" host={h}"))
                 .unwrap_or_default();
+            let latest_tag = if newest_verified_script_id.as_deref() == Some(art.artifact_id.as_str())
+            {
+                " [LATEST ACTIVE VERIFIED SCRIPT — reuse directly]"
+            } else {
+                ""
+            };
             format!(
-                "  - [{}] {} -> $QIOQIO_ARTIFACTS_DIR/{}{host_note} (ev:{}, {}B)",
+                "  - [{}] {} -> $QIOQIO_ARTIFACTS_DIR/{}{host_note} (ev:{}, {}B){latest_tag}",
                 art.kind.as_str(),
                 art.artifact_id,
                 art.rel_path,
@@ -527,6 +560,7 @@ pub fn render_probe_slice_structured_with_overlays(
 pub struct ProbeProgressTracker {
     gains: AtomicUsize,
     surfaces_discovered: AtomicUsize,
+    breakthroughs: AtomicUsize,
     delta_call_ids: StdMutex<HashSet<String>>,
 }
 
@@ -543,6 +577,16 @@ impl ProbeProgressTracker {
             self.surfaces_discovered
                 .fetch_add(new_surfaces, Ordering::SeqCst);
         }
+    }
+
+    pub fn record_breakthrough(&self, count: usize) {
+        if count > 0 {
+            self.breakthroughs.fetch_add(count, Ordering::SeqCst);
+        }
+    }
+
+    pub fn total_breakthroughs(&self) -> usize {
+        self.breakthroughs.load(Ordering::SeqCst)
     }
 
     pub fn record_gain_call_id(&self, call_id: &str) {

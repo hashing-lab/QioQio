@@ -1150,6 +1150,7 @@ mod tests {
                 priority_tier: None,
                 linked_evidence_ids: Vec::new(),
                 meta: None,
+                ..Default::default()
             }],
             &[],
             None,
@@ -1210,28 +1211,19 @@ mod tests {
                     uri: "http://10.0.0.1/status".to_owned(),
                     dims: vec!["structure_and_surface".to_owned()],
                     trust: FrontierTrust::Confirmed,
-                    priority: None,
-                    priority_tier: None,
-                    linked_evidence_ids: Vec::new(),
-                    meta: None,
+                    ..Default::default()
                 },
                 FrontierSinkRecord {
                     uri: "http://10.0.0.2/status".to_owned(),
                     dims: vec!["structure_and_surface".to_owned()],
                     trust: FrontierTrust::Confirmed,
-                    priority: None,
-                    priority_tier: None,
-                    linked_evidence_ids: Vec::new(),
-                    meta: None,
+                    ..Default::default()
                 },
                 FrontierSinkRecord {
                     uri: "http://10.0.0.3/status".to_owned(),
                     dims: vec!["structure_and_surface".to_owned()],
                     trust: FrontierTrust::Confirmed,
-                    priority: None,
-                    priority_tier: None,
-                    linked_evidence_ids: Vec::new(),
-                    meta: None,
+                    ..Default::default()
                 },
             ],
             &[],

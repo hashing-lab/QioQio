@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use qioqio_core::{AgentId, BlackboardStore, CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
@@ -97,6 +97,10 @@ pub struct DetachedLeaseSpec {
     pub local_listen_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_artifact_id: Option<String>,
 }
 
 struct ManagedLeaseProcess {
@@ -174,6 +178,8 @@ impl DetachedLeaseManager {
             evidence_event_id: spec.evidence_event_id,
             superseded_by: None,
             invalidated_reason: None,
+            expires_at: spec.expires_at,
+            refresh_artifact_id: spec.refresh_artifact_id,
             ledger_version: 0,
             updated_at: Utc::now(),
         };

@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
+use super::artifacts::{ArtifactStatus, set_artifact_status_with_author};
 use super::carrier::{
     ArtifactAliasIndex, resolve_carrier_root, same_carrier_surface,
 };
@@ -33,12 +34,15 @@ use super::dimensions::{
     AnalysisAspect, WaitCondition, bump_ledger_version, extract_target_host, hosts_match,
     normalize_host_key,
 };
-use super::governance::is_entry_stale;
+use super::governance::{is_entry_stale, load_active_assets, load_prefix_damping_map};
 use super::ledger::{
     EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, emit_m14_ledger_log, evidence_storage_key,
+    load_active_evidence,
 };
 use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
-use super::policy::{PriorityTier, canonicalize_surface_key, normalize_surface_identity};
+use super::policy::{
+    FrontierScoringContext, PriorityTier, canonicalize_surface_key, normalize_surface_identity,
+};
 
 pub const CURATION_KEY_PREFIX: &str = "frontier/curation/";
 pub const MAX_CURATION_REASON_CHARS: usize = 120;
@@ -70,6 +74,7 @@ pub enum CurationKind {
     RetireCells,
     RetireInvariant,
     ReprioritizeCells,
+    UpdateArtifactStatus,
 }
 
 impl CurationKind {
@@ -80,8 +85,20 @@ impl CurationKind {
             Self::RetireCells => "retire_cells",
             Self::RetireInvariant => "retire_invariant",
             Self::ReprioritizeCells => "reprioritize_cells",
+            Self::UpdateArtifactStatus => "update_artifact_status",
         }
     }
+}
+
+/// Synthesizer directive updating the lifecycle status (`superseded` / `broken` / `active`) of
+/// an indexed shared artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateArtifactStatusSpec {
+    #[serde(alias = "artifact_id", alias = "artifact", alias = "ref")]
+    pub artifact_ref: String,
+    pub status: ArtifactStatus,
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// Synthesizer directive requesting non-destructive priority tier adjustment on matching cells.
@@ -614,9 +631,138 @@ pub async fn supersede_evidence_versioned(
     Ok(report)
 }
 
+fn extract_normalized_path(surface_key: &str) -> Option<String> {
+    let trimmed = surface_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = match trimmed.split_once(' ') {
+        Some((head, rest))
+            if !head.is_empty()
+                && head.bytes().all(|b| b.is_ascii_uppercase())
+                && (rest.trim_start().starts_with('/') || rest.contains("://")) =>
+        {
+            rest.trim_start()
+        }
+        _ => trimmed,
+    };
+    let no_query = body.split(['?', '#']).next().unwrap_or(body);
+    let path_part = if let Some((_, after_scheme)) = no_query.split_once("://") {
+        match after_scheme.split_once('/') {
+            Some((_, tail)) => format!("/{tail}"),
+            None => "/".to_owned(),
+        }
+    } else if no_query.starts_with('/') {
+        no_query.to_owned()
+    } else {
+        return None;
+    };
+    let clean = path_part.trim_end_matches('/');
+    if clean.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(clean.to_ascii_lowercase())
+    }
+}
+
+/// Returns `true` when `child_surface` is on the same host/origin as `parent_surface` and its
+/// normalized path strictly starts with `<parent_path>/` (never cascading from bare `"/"`).
+fn is_strict_path_descendant(parent_surface: &str, child_surface: &str) -> bool {
+    let parent_host = extract_target_host(parent_surface);
+    let child_host = extract_target_host(child_surface);
+    let same_origin = match (parent_host.as_deref(), child_host.as_deref()) {
+        (Some(ph), Some(ch)) => hosts_match(ph, ch),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_origin {
+        return false;
+    }
+    let Some(parent_path) = extract_normalized_path(parent_surface) else {
+        return false;
+    };
+    let Some(child_path) = extract_normalized_path(child_surface) else {
+        return false;
+    };
+    if parent_path == "/" || parent_path.is_empty() {
+        return false;
+    }
+    child_path.len() > parent_path.len()
+        && child_path.starts_with(&parent_path)
+        && child_path.as_bytes()[parent_path.len()] == b'/'
+}
+
+/// Applies Synthesizer `update_artifact_status` directives to mark obsolete or broken shared
+/// artifacts as [`ArtifactStatus::Superseded`] or [`ArtifactStatus::Broken`].
+pub async fn update_artifact_status_versioned(
+    store: &dyn BlackboardStore,
+    specs: &[UpdateArtifactStatusSpec],
+    snapshot_version: u64,
+    author: &AgentId,
+) -> CoreResult<CurationApplyReport> {
+    let mut report = CurationApplyReport::default();
+    if specs.is_empty() {
+        return Ok(report);
+    }
+    let now = Utc::now();
+    for spec in specs {
+        let needle = spec.artifact_ref.trim();
+        if needle.is_empty() {
+            report.skipped_noop += 1;
+            continue;
+        }
+        let updated = set_artifact_status_with_author(store, needle, spec.status, Some(author))
+            .await?;
+        if updated.is_empty() {
+            report.skipped_noop += 1;
+            continue;
+        }
+        for rec in updated {
+            let applied_version = bump_ledger_version(store, author).await?;
+            let hash = fnv1a_hex(
+                format!(
+                    "artifact_status\0{}\0{}\0{applied_version}",
+                    rec.artifact_id,
+                    spec.status.as_str()
+                )
+                .as_bytes(),
+            );
+            let cur_rec = LedgerCurationRecord {
+                id: format!("cur-art-v{applied_version}-{}", &hash[..8]),
+                kind: CurationKind::UpdateArtifactStatus,
+                actor: CurationActor::FrontierSynthesizer,
+                snapshot_version,
+                applied_version,
+                target_surface: None,
+                target_host: rec.target_host.clone(),
+                source_key: rec.artifact_id,
+                destination_key: Some(spec.status.as_str().to_owned()),
+                migrated_sub_anchors: Vec::new(),
+                migrated_tried_scopes: Vec::new(),
+                reason: clip_reason(&spec.reason),
+                recorded_at: now,
+            };
+            persist_curation_record(store, &cur_rec, author).await?;
+            report.records.push(cur_rec);
+            report.applied += 1;
+        }
+    }
+    Ok(report)
+}
+
 /// Applies version-guarded non-destructive `reprioritize_cells` directives, updating
 /// [`PriorityTier`] on matching frontier cells while protecting `Verified`, `HardClosed`, and
 /// `InProgress` cells and rejecting stale updates (`cell.ledger_version > snapshot_version`).
+///
+/// When soft-demoting to `PriorityTier::Low` or `PriorityTier::Deferred`, strict path descendants
+/// (`<parent_path>/...` on the same host/origin) undergo a **guarded prefix cascade** that enforces
+/// 3 safety guardrails:
+/// 1. Already probed only (`ScopedTried` / `EnvError` or linked `VerifiedFact`; pure `Uncovered`
+///    cells are strictly preserved untouched);
+/// 2. Breakthrough & active protection (never cascades onto `Verified`, `HardClosed`, `InProgress`,
+///    `ReopenCandidate`, cells with `created_at_version >= breakthrough_version`, or cells linked
+///    to active `InterestingPrimitive`/`Deliverable` evidence);
+/// 3. Soft demotion only (strictly downward tier transitions).
 pub async fn reprioritize_frontier_cells_versioned(
     store: &dyn BlackboardStore,
     specs: &[ReprioritizeCellSpec],
@@ -628,6 +774,9 @@ pub async fn reprioritize_frontier_cells_versioned(
         return Ok(report);
     }
     let aliases = ArtifactAliasIndex::load(store).await?;
+    let active_evidence = load_active_evidence(store).await.unwrap_or_default();
+    let active_assets = load_active_assets(store).await.unwrap_or_default();
+    let prefix_map = load_prefix_damping_map(store).await.unwrap_or_default();
 
     for spec in specs {
         let raw_sel = spec.surface.trim();
@@ -638,6 +787,10 @@ pub async fn reprioritize_frontier_cells_versioned(
         let canon_sel = canonicalize_surface_key(raw_sel);
         let norm_sel = normalize_surface_identity(raw_sel);
         let allow_prefix = raw_sel.len() >= 4 && norm_sel != "/";
+        let is_soft_demotion = matches!(
+            spec.priority_tier,
+            PriorityTier::Low | PriorityTier::Deferred
+        );
         let target_dim_filter = spec
             .dimension
             .as_deref()
@@ -645,6 +798,13 @@ pub async fn reprioritize_frontier_cells_versioned(
             .filter(|s| !s.is_empty());
 
         let cells = FrontierMatrix::load_all(store).await?;
+        let scoring_ctx = FrontierScoringContext::build(
+            &cells,
+            &active_evidence,
+            &active_assets,
+            &prefix_map,
+            snapshot_version,
+        );
         let mut matched_any = false;
         let now = Utc::now();
 
@@ -664,16 +824,72 @@ pub async fn reprioritize_frontier_cells_versioned(
                 || cell.surface_key == canon_sel
                 || cell_norm == norm_sel
                 || same_carrier_surface(&cell.surface_key, raw_sel, &aliases);
-            let prefix = allow_prefix
+            let is_guarded_cascade =
+                !exact && is_soft_demotion && is_strict_path_descendant(raw_sel, &cell.surface_key);
+            let non_demotion_prefix = !exact
+                && !is_soft_demotion
+                && allow_prefix
                 && (cell.surface_key.starts_with(raw_sel)
                     || cell.surface_key.starts_with(&canon_sel)
                     || cell_norm.starts_with(&norm_sel));
-            if !exact && !prefix {
+            if !exact && !is_guarded_cascade && !non_demotion_prefix {
                 continue;
             }
             matched_any = true;
 
-            if matches!(
+            if is_guarded_cascade {
+                // Guardrail 2: Breakthrough & active protection.
+                if matches!(
+                    cell.state,
+                    FrontierCellState::Verified { .. }
+                        | FrontierCellState::HardClosed { .. }
+                        | FrontierCellState::InProgress { .. }
+                        | FrontierCellState::ReopenCandidate { .. }
+                ) {
+                    report.skipped_protected += 1;
+                    continue;
+                }
+                if scoring_ctx.breakthrough_version > 0
+                    && cell.created_at_version >= scoring_ctx.breakthrough_version
+                {
+                    report.skipped_protected += 1;
+                    continue;
+                }
+                let has_breakthrough_evidence = cell.linked_evidence_ids.iter().any(|ev_id| {
+                    scoring_ctx.lookup_evidence(ev_id).is_some_and(|rec| {
+                        matches!(
+                            rec.kind,
+                            EvidenceKind::InterestingPrimitive | EvidenceKind::Deliverable
+                        )
+                    })
+                });
+                if has_breakthrough_evidence {
+                    report.skipped_protected += 1;
+                    continue;
+                }
+
+                // Guardrail 1: Already probed only (pure Uncovered cells strictly preserved).
+                let has_verified_fact_link = cell.linked_evidence_ids.iter().any(|ev_id| {
+                    scoring_ctx
+                        .lookup_evidence(ev_id)
+                        .is_some_and(|rec| rec.kind == EvidenceKind::VerifiedFact)
+                });
+                let already_probed = matches!(
+                    cell.state,
+                    FrontierCellState::ScopedTried { .. } | FrontierCellState::EnvError { .. }
+                ) || has_verified_fact_link;
+                if !already_probed {
+                    report.skipped_protected += 1;
+                    continue;
+                }
+
+                // Guardrail 3: Soft demotion only & strictly downward transition.
+                let current_tier = cell.priority_tier.unwrap_or(PriorityTier::Normal);
+                if current_tier <= spec.priority_tier {
+                    report.skipped_noop += 1;
+                    continue;
+                }
+            } else if matches!(
                 cell.state,
                 FrontierCellState::Verified { .. }
                     | FrontierCellState::HardClosed { .. }
@@ -826,7 +1042,8 @@ pub async fn load_curations_for_target(
             CurationKind::MergeCells
             | CurationKind::SupersedeEvidence
             | CurationKind::RetireCells
-            | CurationKind::ReprioritizeCells => {
+            | CurationKind::ReprioritizeCells
+            | CurationKind::UpdateArtifactStatus => {
                 let surf_hit = rec
                     .target_surface
                     .as_deref()
@@ -1117,5 +1334,235 @@ mod tests {
             .await
             .unwrap();
         assert!(other.is_empty());
+    }
+
+    #[tokio::test]
+    async fn guarded_prefix_cascade_demotes_probed_descendants_while_preserving_uncovered_and_breakthroughs() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("synthesizer");
+
+        // Seed parent + descendants BEFORE any breakthrough.
+        for surf in [
+            "http://10.0.0.10:8080/svc",
+            "http://10.0.0.10:8080/svc/probed",
+            "http://10.0.0.10:8080/svc/flaky",
+            "http://10.0.0.10:8080/svc/fact_backed",
+            "http://10.0.0.10:8080/svc/unexplored",
+            "http://10.0.0.10:8080/svc/prim_linked",
+            "http://10.0.0.10:8080/svc/already_deferred",
+            "http://10.0.0.10:8080/svc_other/sibling",
+            "http://10.0.0.11:8080/svc/probed",
+        ] {
+            FrontierMatrix::upsert_canonical_cell(
+                &store,
+                surf,
+                "dataflow_and_input",
+                1.0,
+                FrontierTrust::Confirmed,
+                Some("ev-seed"),
+                None,
+                &[],
+                WaitCondition::None,
+                &author,
+            )
+            .await
+            .unwrap();
+        }
+
+        // 1. Mark /svc/probed as ScopedTried and /svc/flaky as EnvError (plus other-host /svc/probed).
+        for (surf, outcome) in [
+            ("http://10.0.0.10:8080/svc/probed", FrontierUpdateKind::ScopedTried),
+            ("http://10.0.0.10:8080/svc/flaky", FrontierUpdateKind::EnvError),
+            ("http://10.0.0.11:8080/svc/probed", FrontierUpdateKind::ScopedTried),
+        ] {
+            FrontierMatrix::record_cell_result(
+                &store,
+                None,
+                FrontierCellUpdate::new(surf, "dataflow_and_input", outcome, "ev-p", author.clone())
+                    .with_scope("pass_1"),
+                5,
+            )
+            .await
+            .unwrap();
+        }
+
+        // 2. Link a VerifiedFact to /svc/fact_backed (remains Uncovered, but evidence-backed).
+        let vf = record_evidence(
+            &store,
+            None,
+            false,
+            EvidenceWriteInput {
+                kind: EvidenceKind::VerifiedFact,
+                key: "svc_fact_1".to_owned(),
+                target_surface: Some("http://10.0.0.10:8080/svc/fact_backed".to_owned()),
+                value: json!({"status": 200}),
+                evidence_event_id: "ev-vf".to_owned(),
+                spill_path: None,
+                supersedes: Vec::new(),
+                reopen_scope: ReopenScope::None,
+                author: author.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let mut c = FrontierMatrix::get_cell(
+                &store,
+                "http://10.0.0.10:8080/svc/fact_backed",
+                "dataflow_and_input",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            c.linked_evidence_ids.insert(vf.record.id.clone());
+            FrontierMatrix::write_cell(&store, &c, &author).await.unwrap();
+        }
+
+        // 3. Mark /svc/already_deferred as ScopedTried + PriorityTier::Deferred (already lower than Low).
+        {
+            FrontierMatrix::record_cell_result(
+                &store,
+                None,
+                FrontierCellUpdate::new(
+                    "http://10.0.0.10:8080/svc/already_deferred",
+                    "dataflow_and_input",
+                    FrontierUpdateKind::ScopedTried,
+                    "ev-def",
+                    author.clone(),
+                )
+                .with_scope("pass_1"),
+                5,
+            )
+            .await
+            .unwrap();
+            let mut c = FrontierMatrix::get_cell(
+                &store,
+                "http://10.0.0.10:8080/svc/already_deferred",
+                "dataflow_and_input",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            c.priority_tier = Some(PriorityTier::Deferred);
+            FrontierMatrix::write_cell(&store, &c, &author).await.unwrap();
+        }
+
+        // 4. Record an InterestingPrimitive breakthrough on another surface (sets breakthrough_version
+        //    without reopening /svc/probed) and link it to /svc/prim_linked.
+        let prim = record_evidence(
+            &store,
+            None,
+            false,
+            EvidenceWriteInput {
+                kind: EvidenceKind::InterestingPrimitive,
+                key: "svc_breakthrough".to_owned(),
+                target_surface: Some("http://10.0.0.10:8080/auth/breakthrough".to_owned()),
+                value: json!({"signal": true}),
+                evidence_event_id: "ev-prim".to_owned(),
+                spill_path: None,
+                supersedes: Vec::new(),
+                reopen_scope: ReopenScope::Target,
+                author: author.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let mut c = FrontierMatrix::get_cell(
+                &store,
+                "http://10.0.0.10:8080/svc/prim_linked",
+                "dataflow_and_input",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            c.state = FrontierCellState::ScopedTried {
+                scopes: BTreeSet::from(["pass_1".to_owned()]),
+                tried_scopes: Vec::new(),
+                expandable: true,
+                attempts: 1,
+                last_event_id: "ev-p".to_owned(),
+            };
+            c.linked_evidence_ids.insert(prim.record.id.clone());
+            FrontierMatrix::write_cell(&store, &c, &author).await.unwrap();
+        }
+
+        // 5. Create a post-breakthrough descendant (/svc/post_break, created_at_version >= breakthrough_version).
+        FrontierMatrix::upsert_canonical_cell(
+            &store,
+            "http://10.0.0.10:8080/svc/post_break",
+            "dataflow_and_input",
+            1.0,
+            FrontierTrust::Confirmed,
+            Some("ev-post"),
+            None,
+            &[],
+            WaitCondition::None,
+            &author,
+        )
+        .await
+        .unwrap();
+        FrontierMatrix::record_cell_result(
+            &store,
+            None,
+            FrontierCellUpdate::new(
+                "http://10.0.0.10:8080/svc/post_break",
+                "dataflow_and_input",
+                FrontierUpdateKind::ScopedTried,
+                "ev-post-2",
+                author.clone(),
+            )
+            .with_scope("pass_1"),
+            5,
+        )
+        .await
+        .unwrap();
+
+        // Soft-demote parent http://10.0.0.10:8080/svc -> PriorityTier::Low.
+        let snap = current_ledger_version(&store).await.unwrap();
+        let rep = reprioritize_frontier_cells_versioned(
+            &store,
+            &[ReprioritizeCellSpec {
+                surface: "http://10.0.0.10:8080/svc".to_owned(),
+                dimension: None,
+                priority_tier: PriorityTier::Low,
+                reason: "low-yield subtree".to_owned(),
+            }],
+            snap,
+            &author,
+        )
+        .await
+        .unwrap();
+
+        // Parent + 3 eligible probed descendants (/probed, /flaky, /fact_backed) = 4 applied.
+        assert_eq!(rep.applied, 4, "expected parent + 3 eligible probed descendants demoted: {rep:?}");
+
+        let tier_of = |surf: &str| {
+            let store = &store;
+            let surf = surf.to_owned();
+            async move {
+                FrontierMatrix::get_cell(store, &surf, "dataflow_and_input")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .priority_tier
+            }
+        };
+
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc").await, Some(PriorityTier::Low));
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc/probed").await, Some(PriorityTier::Low));
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc/flaky").await, Some(PriorityTier::Low));
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc/fact_backed").await, Some(PriorityTier::Low));
+
+        // Strictly preserved untouched:
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc/unexplored").await, None);
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc/prim_linked").await, None);
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc/post_break").await, None);
+        assert_eq!(
+            tier_of("http://10.0.0.10:8080/svc/already_deferred").await,
+            Some(PriorityTier::Deferred)
+        );
+        assert_eq!(tier_of("http://10.0.0.10:8080/svc_other/sibling").await, None);
+        assert_eq!(tier_of("http://10.0.0.11:8080/svc/probed").await, None);
     }
 }

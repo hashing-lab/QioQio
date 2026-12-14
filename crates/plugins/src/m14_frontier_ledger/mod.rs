@@ -58,9 +58,10 @@ pub use alias_overlay::{
 };
 pub use artifacts::{
     ARTIFACT_KEY_PREFIX, ARTIFACTS_DIR_ENV_VAR, ArtifactCommitRequest, ArtifactKind,
-    ArtifactRecord, artifact_display_name, artifact_storage_key, commit_artifact,
-    commit_artifact_in_workdir, ensure_artifacts_dir, load_artifacts, load_artifacts_for_host,
-    normalize_artifact_origin_path, resolve_persistent_artifacts_dir,
+    ArtifactRecord, ArtifactStatus, artifact_display_name, artifact_matches_ref,
+    artifact_storage_key, commit_artifact, commit_artifact_in_workdir, ensure_artifacts_dir,
+    load_all_artifacts, load_artifacts, load_artifacts_for_host, normalize_artifact_origin_path,
+    resolve_persistent_artifacts_dir, set_artifact_status, set_artifact_status_with_author,
 };
 pub use aspect_exhaustion::{
     AspectExhaustionReport, DEFAULT_ASPECT_EXHAUSTION_INVOCATIONS, DEFAULT_ASPECT_EXHAUSTION_WAVES,
@@ -79,9 +80,10 @@ pub use curation::{
     CURATION_KEY_PREFIX, CurationActor, CurationApplyReport, CurationKind,
     DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,
     MAX_MERGED_ALIASES_PER_CELL, MergeCellSpec, ReprioritizeCellSpec, SupersedeEvidenceSpec,
-    cell_merged_aliases, emit_m14_curation_event, format_curation_summary, load_curations,
-    load_curations_for_target, merge_frontier_cells_versioned, record_retirement_curation,
-    reprioritize_frontier_cells_versioned, supersede_evidence_versioned,
+    UpdateArtifactStatusSpec, cell_merged_aliases, emit_m14_curation_event, format_curation_summary,
+    load_curations, load_curations_for_target, merge_frontier_cells_versioned,
+    record_retirement_curation, reprioritize_frontier_cells_versioned,
+    supersede_evidence_versioned, update_artifact_status_versioned,
 };
 pub use dimensions::{
     AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY,
@@ -565,10 +567,15 @@ impl HarnessPlugin for FrontierLedgerPlugin {
             blocks.push(lines.join("\n"));
         }
         if !assets.is_empty() {
+            let now = chrono::Utc::now();
             let mut lines = vec!["[Active Asset Leases]".to_owned()];
             for asset in &assets {
+                let expiry = asset
+                    .expiration_status_label_at(now)
+                    .map(|lbl| format!(" {lbl}"))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "- asset[{}]: {} = {} ({:?})",
+                    "- asset[{}]: {} = {} ({:?}){expiry}",
                     asset.kind, asset.id, asset.handle, asset.status
                 ));
             }

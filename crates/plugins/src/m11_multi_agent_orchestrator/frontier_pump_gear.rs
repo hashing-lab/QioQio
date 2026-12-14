@@ -33,6 +33,8 @@ pub const DEFAULT_FOCUS_MAX_STEPS: usize = 36;
 pub const DEFAULT_FOCUS_WALL_SECS: u64 = 600;
 pub const DEFAULT_STAGNATION_STEP_LIMIT: usize = 6;
 pub const DEFAULT_DEADLOCK_SAFETY_CAP_SECS: u64 = 1_200;
+pub const DEFAULT_BREAKTHROUGH_EXTENSION_STEPS: usize = 25;
+pub const DEFAULT_BREAKTHROUGH_EXTENSION_SECS: u64 = 180;
 pub const DEFAULT_OUTER_CAP_DEADLOCK_GRACE_SECS: u64 = 180;
 pub const DEFAULT_TOOL_EXEC_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_DEADLINE_POLL_INTERVAL_MS: u64 = 150;
@@ -174,6 +176,14 @@ fn default_deadlock_safety_cap_secs() -> u64 {
     DEFAULT_DEADLOCK_SAFETY_CAP_SECS
 }
 
+fn default_breakthrough_extension_steps() -> usize {
+    DEFAULT_BREAKTHROUGH_EXTENSION_STEPS
+}
+
+fn default_breakthrough_extension_secs() -> u64 {
+    DEFAULT_BREAKTHROUGH_EXTENSION_SECS
+}
+
 fn default_tool_exec_timeout_secs() -> u64 {
     DEFAULT_TOOL_EXEC_TIMEOUT_SECS
 }
@@ -220,6 +230,14 @@ pub struct FocusEscalationConfig {
     pub uncontested_focus_wall_secs: u64,
     #[serde(default = "default_deadlock_safety_cap_secs")]
     pub deadlock_safety_cap_secs: u64,
+    /// Additional steps granted to an active Focus slot upon observing a verified breakthrough
+    /// signal (verified script, deliverable, cross-surface primitive, or active lease).
+    #[serde(default = "default_breakthrough_extension_steps")]
+    pub breakthrough_extension_steps: usize,
+    /// Additional wall-clock seconds granted upon observing a verified breakthrough signal,
+    /// strictly bounded by `deadlock_safety_cap_secs` (and any outer wall cap).
+    #[serde(default = "default_breakthrough_extension_secs")]
+    pub breakthrough_extension_secs: u64,
     #[serde(default = "default_tool_exec_timeout_secs")]
     pub tool_exec_timeout_secs: u64,
     #[serde(default = "default_true")]
@@ -241,10 +259,25 @@ impl Default for FocusEscalationConfig {
             uncontested_focus_max_steps: DEFAULT_UNCONTESTED_FOCUS_MAX_STEPS,
             uncontested_focus_wall_secs: DEFAULT_UNCONTESTED_FOCUS_WALL_SECS,
             deadlock_safety_cap_secs: DEFAULT_DEADLOCK_SAFETY_CAP_SECS,
+            breakthrough_extension_steps: DEFAULT_BREAKTHROUGH_EXTENSION_STEPS,
+            breakthrough_extension_secs: DEFAULT_BREAKTHROUGH_EXTENSION_SECS,
             tool_exec_timeout_secs: DEFAULT_TOOL_EXEC_TIMEOUT_SECS,
             single_carrier_auto_focus: true,
         }
     }
+}
+
+/// Structured telemetry payload emitted when a typed breakthrough signal extends an active slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakthroughContinuationEvent {
+    pub step: usize,
+    pub previous_gear: SlotGear,
+    pub new_gear: SlotGear,
+    pub added_steps: usize,
+    pub added_wall_secs: u64,
+    pub new_step_budget: usize,
+    pub new_wall_budget_secs: u64,
+    pub total_breakthrough_extensions: u8,
 }
 
 /// Outcome of a step-boundary budget evaluation.
@@ -311,7 +344,11 @@ pub struct SlotGearController {
     extension_timeout_secs: u64,
     max_extensions: u8,
     extensions_granted: AtomicU8,
+    breakthrough_extensions_granted: AtomicU8,
+    breakthrough_step_bonus: AtomicUsize,
+    breakthrough_wall_bonus_secs: AtomicU64,
     last_observed_gains: AtomicUsize,
+    last_observed_breakthroughs: AtomicUsize,
     stagnant_steps: AtomicUsize,
     last_evaluated_step: AtomicUsize,
     activity: std::sync::Mutex<StepActivityMonitor>,
@@ -382,7 +419,11 @@ impl SlotGearController {
             extension_timeout_secs,
             max_extensions,
             extensions_granted: AtomicU8::new(0),
+            breakthrough_extensions_granted: AtomicU8::new(0),
+            breakthrough_step_bonus: AtomicUsize::new(0),
+            breakthrough_wall_bonus_secs: AtomicU64::new(0),
             last_observed_gains: AtomicUsize::new(0),
+            last_observed_breakthroughs: AtomicUsize::new(0),
             stagnant_steps: AtomicUsize::new(0),
             last_evaluated_step: AtomicUsize::new(usize::MAX),
             activity: std::sync::Mutex::new(StepActivityMonitor::new(window_size)),
@@ -444,7 +485,7 @@ impl SlotGearController {
         }
         let mode = self.competition_mode();
         let base_steps = self.base_focus_step_budget.load(Ordering::SeqCst);
-        let eff_steps = match mode {
+        let eff_steps_base = match mode {
             QueueCompetitionMode::Uncontested => {
                 if base_steps == 0 || self.escalation.uncontested_focus_max_steps == 0 {
                     0
@@ -454,14 +495,32 @@ impl SlotGearController {
             }
             QueueCompetitionMode::Competitive => base_steps,
         };
+        let bonus_steps = self.breakthrough_step_bonus.load(Ordering::SeqCst);
+        let eff_steps = if eff_steps_base == 0 {
+            0
+        } else {
+            eff_steps_base.saturating_add(bonus_steps)
+        };
         self.step_budget.store(eff_steps, Ordering::SeqCst);
 
         let base_wall = self.base_focus_wall_secs.load(Ordering::SeqCst);
-        let eff_wall = match mode {
+        let eff_wall_base = match mode {
             QueueCompetitionMode::Uncontested => {
                 base_wall.max(self.escalation.uncontested_focus_wall_secs)
             }
             QueueCompetitionMode::Competitive => base_wall,
+        };
+        let bonus_wall = self.breakthrough_wall_bonus_secs.load(Ordering::SeqCst);
+        let eff_wall = if bonus_wall > 0 {
+            let cap = self.escalation.deadlock_safety_cap_secs;
+            let extended = eff_wall_base.saturating_add(bonus_wall);
+            if cap > 0 {
+                extended.min(cap.max(eff_wall_base))
+            } else {
+                extended
+            }
+        } else {
+            eff_wall_base
         };
         self.wall_budget_secs
             .store(self.apply_outer_wall_cap(eff_wall), Ordering::SeqCst);
@@ -523,6 +582,116 @@ impl SlotGearController {
 
     pub fn extensions_granted(&self) -> u8 {
         self.extensions_granted.load(Ordering::SeqCst)
+    }
+
+    pub fn breakthrough_extensions_granted(&self) -> u8 {
+        self.breakthrough_extensions_granted.load(Ordering::SeqCst)
+    }
+
+    /// Detects newly recorded typed breakthrough signals on `self.progress` (verified script,
+    /// deliverable, cross-surface primitive, or active lease) and, unless wrap-up has already
+    /// started:
+    /// 1. Escalates/locks the slot into [`SlotGear::Focus`];
+    /// 2. Resets `competitive_yield_steps` (`distinct_since_delta`) and stagnation counters;
+    /// 3. Grants `breakthrough_extension_steps` and `breakthrough_extension_secs` bounded strictly
+    ///    by `deadlock_safety_cap_secs` (and any outer wall cap).
+    ///
+    /// Subsequent `zero_variance_yield_steps`, `stagnation_step_limit`, or `hard_loop_stall_limit`
+    /// checks continue to yield cleanly so the slot cannot wedge.
+    pub fn apply_breakthrough_if_observed(
+        &self,
+        step: usize,
+    ) -> Option<BreakthroughContinuationEvent> {
+        if self.in_wrapup() {
+            return None;
+        }
+        let total_bt = self.progress.total_breakthroughs();
+        let prev_bt = self.last_observed_breakthroughs.load(Ordering::SeqCst);
+        if total_bt <= prev_bt {
+            return None;
+        }
+        if self
+            .last_observed_breakthroughs
+            .compare_exchange(prev_bt, total_bt, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        let current_gains = self.progress.total_gains();
+        let _ = self
+            .last_observed_gains
+            .fetch_max(current_gains, Ordering::SeqCst);
+
+        let previous_gear = self.gear();
+        let prev_step_budget = self.current_step_budget();
+        let prev_wall_budget = self.current_wall_budget_secs();
+
+        if previous_gear == SlotGear::Probe {
+            if let Some(sem) = &self.focus_limiter
+                && let Ok(permit) = Arc::clone(sem).try_acquire_owned()
+                && let Ok(mut guard) = self.focus_permit.lock()
+            {
+                *guard = Some(permit);
+            }
+            self.gear.store(SlotGear::Focus.to_u8(), Ordering::SeqCst);
+            self.focus_entered_step.store(step, Ordering::SeqCst);
+            let base_steps = if self.escalation.focus_max_steps == 0 || prev_step_budget == 0 {
+                0
+            } else {
+                prev_step_budget.max(self.escalation.focus_max_steps)
+            };
+            self.base_focus_step_budget
+                .store(base_steps, Ordering::SeqCst);
+            let next_base_wall =
+                self.apply_outer_wall_cap(prev_wall_budget.max(self.escalation.focus_wall_secs));
+            self.base_focus_wall_secs
+                .store(next_base_wall, Ordering::SeqCst);
+        }
+
+        // Reset competitive yield & stagnation counters on breakthrough while preserving normal
+        // post-breakthrough yield enforcement (`zero_variance_yield_steps` / `stagnation_step_limit`).
+        self.stagnant_steps.store(0, Ordering::SeqCst);
+        self.activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_external_ledger_delta();
+
+        self.breakthrough_step_bonus
+            .fetch_add(self.escalation.breakthrough_extension_steps, Ordering::SeqCst);
+        self.breakthrough_wall_bonus_secs
+            .fetch_add(self.escalation.breakthrough_extension_secs, Ordering::SeqCst);
+        self.extensions_granted.fetch_add(1, Ordering::SeqCst);
+        let total_bt_ext = self
+            .breakthrough_extensions_granted
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+
+        self.refresh_effective_focus_budgets();
+        let new_step_budget = self.current_step_budget();
+        let new_wall_budget_secs = self.current_wall_budget_secs();
+
+        tracing::info!(
+            step,
+            previous_gear = previous_gear.as_str(),
+            new_gear = SlotGear::Focus.as_str(),
+            added_steps = new_step_budget.saturating_sub(prev_step_budget),
+            added_wall_secs = new_wall_budget_secs.saturating_sub(prev_wall_budget),
+            new_step_budget,
+            new_wall_budget_secs,
+            total_breakthrough_extensions = total_bt_ext,
+            "SlotGearController breakthrough focus continuation granted"
+        );
+
+        Some(BreakthroughContinuationEvent {
+            step,
+            previous_gear,
+            new_gear: SlotGear::Focus,
+            added_steps: new_step_budget.saturating_sub(prev_step_budget),
+            added_wall_secs: new_wall_budget_secs.saturating_sub(prev_wall_budget),
+            new_step_budget,
+            new_wall_budget_secs,
+            total_breakthrough_extensions: total_bt_ext,
+        })
     }
 
     pub fn llm_call_active_flag(&self) -> Arc<AtomicBool> {
@@ -689,6 +858,13 @@ impl SlotGearController {
             return StepBudgetDecision::EnterWrapUp;
         }
         self.refresh_effective_focus_budgets();
+        if let Some(bt) = self.apply_breakthrough_if_observed(step) {
+            return if bt.previous_gear == SlotGear::Probe {
+                StepBudgetDecision::EscalatedToFocus
+            } else {
+                StepBudgetDecision::Continue
+            };
+        }
         let escalated = self.record_step_progress_and_maybe_escalate(step);
         if escalated {
             return StepBudgetDecision::EscalatedToFocus;

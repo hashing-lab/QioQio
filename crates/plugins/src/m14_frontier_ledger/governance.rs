@@ -154,9 +154,36 @@ pub struct AssetLeaseRecord {
     pub superseded_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_artifact_id: Option<String>,
     #[serde(default)]
     pub ledger_version: u64,
     pub updated_at: DateTime<Utc>,
+}
+
+impl AssetLeaseRecord {
+    /// Returns `true` when this lease carries an `expires_at` timestamp at or before `now`.
+    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+
+    /// Formats a clear worker/synthesizer expiration label when this lease is expired at `now`.
+    pub fn expiration_status_label_at(&self, now: DateTime<Utc>) -> Option<String> {
+        if !self.is_expired_at(now) {
+            return None;
+        }
+        match self
+            .refresh_artifact_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(art_id) => Some(format!("[EXPIRED — rerun {art_id} to refresh]")),
+            None => Some("[EXPIRED — refresh before reuse]".to_owned()),
+        }
+    }
 }
 
 pub fn asset_lease_storage_key(id: &str) -> String {

@@ -567,6 +567,7 @@ async fn t2_shared_artifacts_pwd_isolation_detached_lease_extension_and_mid_prob
             label: None,
             evidence_event_id: "ev-none".to_owned(),
             tool_exit_code: None,
+            supersedes: None,
             author: author.clone(),
         },
     )
@@ -590,6 +591,8 @@ async fn t2_shared_artifacts_pwd_isolation_detached_lease_extension_and_mid_prob
                 env: BTreeMap::new(),
                 local_listen_addr: Some(live_addr.clone()),
                 evidence_event_id: Some("ev-tun".to_owned()),
+                expires_at: None,
+                refresh_artifact_id: None,
             },
             &author,
         )
@@ -613,6 +616,8 @@ async fn t2_shared_artifacts_pwd_isolation_detached_lease_extension_and_mid_prob
             evidence_event_id: None,
             superseded_by: None,
             invalidated_reason: None,
+            expires_at: None,
+            refresh_artifact_id: None,
             ledger_version: 0,
             updated_at: Utc::now(),
         },

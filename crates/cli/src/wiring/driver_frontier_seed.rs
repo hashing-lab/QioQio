@@ -331,6 +331,7 @@ pub(super) async fn run_cold_seed_probe(
                     label: art.label.clone(),
                     evidence_event_id: ev_id.clone(),
                     tool_exit_code: Some(0),
+                    supersedes: art.supersedes.clone(),
                     author: seed_agent.clone(),
                 },
             )

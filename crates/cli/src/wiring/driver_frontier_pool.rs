@@ -16,15 +16,16 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
-    ARTIFACTS_DIR_ENV_VAR, CurationKind, FrontierCellState, FrontierMatrix, FrontierTrust,
-    FrontierWavePhase, claim_next_pool_cell_with_carriers, count_active_carriers,
+    ARTIFACTS_DIR_ENV_VAR, CurationKind, FrontierCellState, FrontierMatrix, FrontierSinkRecord,
+    FrontierTrust, FrontierWavePhase, claim_next_pool_cell_with_carriers, count_active_carriers,
     count_interesting_primitives, current_ledger_version, emit_m14_curation_event,
     emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
-    frontier_cell_key, ingest_frontier_records, load_active_evidence, load_protocol_invariants,
-    merge_frontier_cells_versioned, record_retirement_curation,
+    frontier_cell_key, ingest_frontier_records, load_active_assets, load_active_evidence,
+    load_all_artifacts, load_artifacts, load_protocol_invariants, merge_frontier_cells_versioned,
+    normalize_host_key, normalize_single_remote_relative_route, record_retirement_curation,
     register_protocol_invariant_scoped, register_surface_alias_overlay,
     reprioritize_frontier_cells_versioned, retire_frontier_cells_versioned,
-    retire_protocol_invariant, supersede_evidence_versioned,
+    retire_protocol_invariant, supersede_evidence_versioned, update_artifact_status_versioned,
 };
 use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
@@ -32,9 +33,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
 use super::driver_frontier_helpers::{
     SynthCallParams, SynthesizerDirective, SynthesizerGear, SynthesizerPromptLimits,
-    complete_synthesizer_with_repair, normalize_relative_records_for_goal,
-    render_synthesizer_prompt_delta, resolve_relative_surface_uri, resolve_single_goal_origin,
-    resolve_single_seed_host,
+    complete_synthesizer_with_repair, render_synthesizer_prompt_delta_with_context,
+    resolve_relative_surface_uri, resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
 };
 use super::driver_frontier_seed::stamp_local_surface_origin_host;
 use super::timeout_scale::effective_synth_timeout_ms;
@@ -653,18 +653,26 @@ async fn spawn_background_synthesizer(
     let existing_cells = FrontierMatrix::load_all(base_ctx.blackboard.as_ref()).await?;
     let invariants = load_protocol_invariants(base_ctx.blackboard.as_ref()).await?;
     let evidence = load_active_evidence(base_ctx.blackboard.as_ref()).await?;
+    let active_assets = load_active_assets(base_ctx.blackboard.as_ref())
+        .await
+        .unwrap_or_default();
+    let artifacts = load_artifacts(base_ctx.blackboard.as_ref())
+        .await
+        .unwrap_or_default();
     let gear = SynthesizerGear::for_trigger(trigger_reason);
     let max_cells = match gear {
         SynthesizerGear::Incremental => driver.config().synth_incremental_max_cells,
         SynthesizerGear::DeepReplan => driver.config().synth_max_cells,
     };
-    let synth_prompt = render_synthesizer_prompt_delta(
+    let synth_prompt = render_synthesizer_prompt_delta_with_context(
         goal_prompt,
         trigger_reason,
         &summary,
         &existing_cells,
         &invariants,
         &evidence,
+        &active_assets,
+        &artifacts,
         last_synthesized_version,
         SynthesizerPromptLimits {
             max_cells,
@@ -918,6 +926,20 @@ async fn handle_synth_output(
         }
     }
 
+    if !directive.update_artifact_status.is_empty()
+        && let Ok(art_rep) = update_artifact_status_versioned(
+            base_ctx.blackboard.as_ref(),
+            &directive.update_artifact_status,
+            synth_out.snapshot_version,
+            &synth_agent,
+        )
+        .await
+    {
+        for rec in &art_rep.records {
+            emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
+        }
+    }
+
     // Versioned merge guard: ignore retire_cells & reprioritize_cells for any cell mutated AFTER snapshot_version!
     let single_origin = resolve_single_goal_origin(goal_prompt);
     if !directive.reprioritize_cells.is_empty() {
@@ -1006,9 +1028,12 @@ async fn handle_synth_output(
     }
 
     if !directive.new_slices.is_empty() {
-        normalize_relative_records_for_goal(&mut directive.new_slices, goal_prompt);
-        let synth_seed_host = resolve_single_seed_host(goal_prompt, &directive.new_slices);
-        stamp_local_surface_origin_host(&mut directive.new_slices, synth_seed_host.as_deref());
+        normalize_synth_new_slices_for_ledger(
+            base_ctx.blackboard.as_ref(),
+            &mut directive.new_slices,
+            goal_prompt,
+        )
+        .await;
         let dim_refs: Vec<&str> = driver
             .config()
             .default_sink_dimensions
@@ -1105,4 +1130,31 @@ async fn emit_slot_wave_event(
         vec![diag],
     )
     .await;
+}
+
+/// Normalizes Synthesizer `new_slices` relative routes (`[VERB ]/path`) using pure RFC-3986 syntax
+/// against the ledger's sole known remote origin (falling back to `goal_prompt`) before upserting
+/// into `FrontierMatrix`, and stamps `origin_host` on hostless local surfaces.
+pub(crate) async fn normalize_synth_new_slices_for_ledger(
+    store: &dyn qioqio_core::BlackboardStore,
+    records: &mut [FrontierSinkRecord],
+    goal_prompt: &str,
+) {
+    if records.is_empty() {
+        return;
+    }
+    let existing_cells = FrontierMatrix::load_all(store).await.unwrap_or_default();
+    let existing_artifacts = load_all_artifacts(store).await.unwrap_or_default();
+    if let Some(sole_origin) =
+        resolve_sole_ledger_remote_origin(&existing_cells, &existing_artifacts, goal_prompt)
+    {
+        for rec in records.iter_mut() {
+            rec.uri = normalize_single_remote_relative_route(&rec.uri, &sole_origin);
+        }
+        let norm_host = extract_target_host(&sole_origin).or_else(|| {
+            let h = normalize_host_key(&sole_origin);
+            (!h.is_empty()).then_some(h)
+        });
+        stamp_local_surface_origin_host(records, norm_host.as_deref());
+    }
 }

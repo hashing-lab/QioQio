@@ -360,6 +360,8 @@ async fn test_2_revocable_privilege_lease_excludes_consumers_differentiates_aspe
             evidence_event_id: Some("ev-cred".to_owned()),
             superseded_by: None,
             invalidated_reason: None,
+            expires_at: None,
+            refresh_artifact_id: None,
             ledger_version: 0,
             updated_at: Utc::now(),
         },
@@ -881,6 +883,7 @@ async fn test_6_surface_dedup_default_ports_relative_routes_bare_tokens_and_html
             label: Some("validator.dat".to_owned()),
             evidence_event_id: "ev-art".to_owned(),
             tool_exit_code: Some(0),
+            supersedes: None,
             author: author.clone(),
         },
     )
@@ -1027,5 +1030,246 @@ async fn test_6_surface_dedup_default_ports_relative_routes_bare_tokens_and_html
         frontier_cell_key("a", "b"),
         bump_ledger_version(&html_store, &author).await.unwrap(),
         std::mem::size_of::<FrontierCell>(),
+    );
+}
+
+#[test]
+fn test_8_breakthrough_focus_continuation_extends_resets_yield_and_still_yields_on_zero_variance() {
+    use std::sync::Arc;
+    use crate::m11_multi_agent_orchestrator::{
+        FocusEscalationConfig, ProbeProgressTracker, SlotGear, SlotGearController,
+        StepBudgetDecision, ToolStepObservation,
+    };
+    use crate::m14_frontier_ledger::sink::FrontierSinkReport;
+
+    // 1. Verify typed breakthrough detection on FrontierSinkReport.
+    let base_rep = FrontierSinkReport {
+        cells_created: 2,
+        evidence_recorded: 1,
+        primitives_recorded: 1,
+        ..FrontierSinkReport::default()
+    };
+    assert_eq!(
+        base_rep.breakthrough_signals(),
+        0,
+        "non-cross-surface primitive / plain surface must not count as breakthrough"
+    );
+    let bt_rep = FrontierSinkReport {
+        verified_scripts_committed: 1,
+        cross_surface_primitives_recorded: 1,
+        deliverables_recorded: 1,
+        leases_registered: 1,
+        ..FrontierSinkReport::default()
+    };
+    assert_eq!(bt_rep.breakthrough_signals(), 4);
+
+    // 2. Slot starts in Competitive Probe gear with tight deadlock cap and zero_variance_yield_steps.
+    let progress = Arc::new(ProbeProgressTracker::new());
+    let cfg = FocusEscalationConfig {
+        focus_max_steps: 20,
+        focus_wall_secs: 150,
+        uncontested_focus_wall_secs: 150,
+        competitive_yield_steps: Some(4),
+        zero_variance_yield_steps: Some(3),
+        focus_min_grace_steps: 2,
+        deadlock_safety_cap_secs: 300,
+        breakthrough_extension_steps: 25,
+        breakthrough_extension_secs: 180,
+        ..FocusEscalationConfig::default()
+    };
+    let ctrl = SlotGearController::new(
+        SlotGear::Probe,
+        6,
+        60,
+        4,
+        60,
+        2,
+        cfg,
+        Arc::clone(&progress),
+        None,
+    );
+    ctrl.set_active_carriers(2); // Competitive mode
+
+    // Accumulate 3 distinct non-delta steps (approaching competitive_yield_steps = 4).
+    for step in 1..=3 {
+        ctrl.record_tool_activity(ToolStepObservation::from_call_and_output(
+            step,
+            "exec_cmd",
+            &json!({"n": step}),
+            Some(0),
+            false,
+            &format!("out-{step}-{}", "x".repeat(step * 10)),
+            false,
+        ));
+    }
+    assert_eq!(ctrl.activity_snapshot().distinct_since_delta, 3);
+    assert_eq!(ctrl.gear(), SlotGear::Probe);
+
+    // Record a verified breakthrough signal -> escalates to Focus, resets competitive_yield_steps,
+    // grants +25 steps (20 + 25 = 45) and +180s wall capped strictly at deadlock_safety_cap_secs (300).
+    progress.record_gains(1, 0);
+    progress.record_breakthrough(1);
+    let bt = ctrl
+        .apply_breakthrough_if_observed(4)
+        .expect("breakthrough must trigger continuation");
+    assert_eq!(bt.previous_gear, SlotGear::Probe);
+    assert_eq!(bt.new_gear, SlotGear::Focus);
+    assert_eq!(ctrl.gear(), SlotGear::Focus);
+    assert_eq!(ctrl.activity_snapshot().distinct_since_delta, 0);
+    assert_eq!(ctrl.current_step_budget(), 45);
+    assert_eq!(ctrl.current_wall_budget_secs(), 300);
+    assert_eq!(ctrl.breakthrough_extensions_granted(), 1);
+    assert_eq!(ctrl.evaluate_step_boundary(5), StepBudgetDecision::Continue);
+
+    // 3. Afterward, hitting zero_variance_yield_steps (3 identical structure buckets) MUST yield cleanly!
+    for step in 6..=8 {
+        ctrl.record_tool_activity(ToolStepObservation::from_call_and_output(
+            step,
+            "exec_cmd",
+            &json!({"probe": step}),
+            Some(1),
+            true,
+            &format!("same-len-err-{step}"),
+            false,
+        ));
+    }
+    assert_eq!(
+        ctrl.evaluate_step_boundary(8),
+        StepBudgetDecision::EnterWrapUp,
+        "post-breakthrough Focus slot must still yield cleanly on zero_variance_yield_steps"
+    );
+}
+
+#[test]
+fn test_9_expired_asset_lease_renders_refresh_label_and_is_excluded_from_scoring_context() {
+    use chrono::Duration as ChronoDuration;
+    use crate::m11_multi_agent_orchestrator::{
+        SliceProjectionConfig, SliceProjectionInput, render_probe_slice_structured,
+    };
+    use crate::m14_frontier_ledger::policy::FrontierWavePhase;
+
+    let now = Utc::now();
+    let expired_with_script = AssetLeaseRecord {
+        id: "sess-expired-refreshable".to_owned(),
+        kind: "session_credential".to_owned(),
+        lease_kind: Some(AssetLeaseKind::SessionCredential),
+        handle: "tok=old123".to_owned(),
+        target: Some("10.0.0.7:8080".to_owned()),
+        status: AssetStatus::Active,
+        pid: None,
+        local_listen_addr: None,
+        evidence_event_id: Some("ev-1".to_owned()),
+        superseded_by: None,
+        invalidated_reason: None,
+        expires_at: Some(now - ChronoDuration::minutes(5)),
+        refresh_artifact_id: Some("verified_script-abc123def456".to_owned()),
+        ledger_version: 20,
+        updated_at: now - ChronoDuration::minutes(10),
+    };
+    let expired_generic = AssetLeaseRecord {
+        id: "sess-expired-generic".to_owned(),
+        kind: "session_credential".to_owned(),
+        lease_kind: Some(AssetLeaseKind::SessionCredential),
+        handle: "tok=old456".to_owned(),
+        target: Some("10.0.0.7:8080".to_owned()),
+        status: AssetStatus::Active,
+        pid: None,
+        local_listen_addr: None,
+        evidence_event_id: Some("ev-2".to_owned()),
+        superseded_by: None,
+        invalidated_reason: None,
+        expires_at: Some(now - ChronoDuration::seconds(1)),
+        refresh_artifact_id: None,
+        ledger_version: 21,
+        updated_at: now - ChronoDuration::minutes(5),
+    };
+    let live_lease = AssetLeaseRecord {
+        id: "sess-healthy".to_owned(),
+        kind: "session_credential".to_owned(),
+        lease_kind: Some(AssetLeaseKind::SessionCredential),
+        handle: "tok=fresh789".to_owned(),
+        target: Some("10.0.0.7:8080".to_owned()),
+        status: AssetStatus::Active,
+        pid: None,
+        local_listen_addr: None,
+        evidence_event_id: Some("ev-3".to_owned()),
+        superseded_by: None,
+        invalidated_reason: None,
+        expires_at: Some(now + ChronoDuration::minutes(30)),
+        refresh_artifact_id: None,
+        ledger_version: 10,
+        updated_at: now,
+    };
+
+    assert!(expired_with_script.is_expired_at(now));
+    assert!(expired_generic.is_expired_at(now));
+    assert!(!live_lease.is_expired_at(now));
+
+    let assets = vec![expired_with_script, expired_generic, live_lease];
+    let ctx = FrontierScoringContext::build_at(&[], &[], &assets, &BTreeMap::new(), 5, now);
+    assert_eq!(
+        ctx.healthy_active_lease_count, 1,
+        "expired leases must be excluded from healthy active-lease count"
+    );
+    assert_eq!(
+        ctx.breakthrough_version, 10,
+        "expired leases (v20, v21) must not contribute to breakthrough_version"
+    );
+
+    let cell = FrontierCell {
+        cell_key: "frontier/cell/lease-test".to_owned(),
+        surface_key: "http://10.0.0.7:8080/panel".to_owned(),
+        dimension: "state_and_identity".to_owned(),
+        path_prefix: "/panel".to_owned(),
+        state: FrontierCellState::Uncovered,
+        trust: FrontierTrust::Confirmed,
+        base_priority: 1.0,
+        priority_tier: None,
+        canonical_dimension: None,
+        intent_tags: Default::default(),
+        sub_anchors: Default::default(),
+        linked_evidence_ids: Default::default(),
+        wait_condition: Default::default(),
+        active_boosts: Vec::new(),
+        reopened_at_version: 0,
+        is_decoy_candidate: false,
+        zero_gain_streak: 0,
+        consecutive_scoped_strikes: 0,
+        circuit_broken: false,
+        circuit_break_reason: None,
+        tried_scopes: Vec::new(),
+        reopen_reason: None,
+        evidence_event_id: None,
+        meta: None,
+        created_at_version: 1,
+        last_fact_version: None,
+        last_priority_breakdown: None,
+        ledger_version: 1,
+        updated_at: now,
+    };
+    let slice = render_probe_slice_structured(SliceProjectionInput {
+        cell: &cell,
+        phase: FrontierWavePhase::BreadthFirst,
+        mission_context: None,
+        invariants: &[],
+        active_assets: &assets,
+        artifacts: &[],
+        prior_invocations: &[],
+        evidence: &[],
+        curations: &[],
+        fallback_core_facts: &[],
+        iron_rules: &[],
+        max_steps: 6,
+        work_dir: None,
+        artifacts_dir: None,
+        config: SliceProjectionConfig::default(),
+    });
+    assert!(
+        slice.contains("[EXPIRED — rerun verified_script-abc123def456 to refresh]"),
+        "worker prompt must show refresh_artifact_id for expired lease:\n{slice}"
+    );
+    assert!(
+        slice.contains("[EXPIRED — refresh before reuse]"),
+        "worker prompt must show generic EXPIRED warning when no refresh_artifact_id:\n{slice}"
     );
 }

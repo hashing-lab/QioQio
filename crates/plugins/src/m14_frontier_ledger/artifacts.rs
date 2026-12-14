@@ -62,6 +62,26 @@ impl ArtifactKind {
     }
 }
 
+/// Lifecycle status of a persisted [`ArtifactRecord`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactStatus {
+    #[default]
+    Active,
+    Superseded,
+    Broken,
+}
+
+impl ArtifactStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Broken => "broken",
+        }
+    }
+}
+
 /// Persisted `M14` index entry pointing to a read-only file inside `$QIOQIO_ARTIFACTS_DIR`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRecord {
@@ -81,6 +101,12 @@ pub struct ArtifactRecord {
     pub byte_len: u64,
     pub content_hash: String,
     pub evidence_event_id: String,
+    #[serde(default)]
+    pub status: ArtifactStatus,
+    /// Optional reference (`artifact_id`, `source_name`, or `rel_path`) to an older artifact
+    /// superseded by this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
     pub author: AgentId,
     pub recorded_at: DateTime<Utc>,
 }
@@ -96,6 +122,9 @@ pub struct ArtifactCommitRequest {
     /// Required `Some(0)` for [`ArtifactKind::VerifiedScript`] to prevent committing unexecuted
     /// prose notes or broken scripts.
     pub tool_exit_code: Option<i32>,
+    /// Optional reference (`artifact_id`, `source_name`, or `rel_path`) to an older artifact
+    /// that this commit supersedes.
+    pub supersedes: Option<String>,
     pub author: AgentId,
 }
 
@@ -347,6 +376,12 @@ pub async fn commit_artifact_in_workdir(
         .filter(|h| !h.is_empty());
 
     let origin_path = normalize_artifact_origin_path(&req.source_path, work_dir);
+    let supersedes = req
+        .supersedes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     let record = ArtifactRecord {
         artifact_id: artifact_id.clone(),
@@ -358,6 +393,8 @@ pub async fn commit_artifact_in_workdir(
         byte_len: bytes.len() as u64,
         content_hash,
         evidence_event_id: ev_id.to_owned(),
+        status: ArtifactStatus::Active,
+        supersedes: supersedes.clone(),
         author: req.author.clone(),
         recorded_at: Utc::now(),
     };
@@ -367,10 +404,92 @@ pub async fn commit_artifact_in_workdir(
         BlackboardLayer::Core,
         BlackboardEntryKind::Fact,
         serde_json::to_value(&record)?,
-        req.author,
+        req.author.clone(),
     );
     store.write(entry).await?;
+
+    if let Some(old_ref) = &supersedes {
+        let existing = load_all_artifacts(store).await?;
+        for mut old in existing {
+            if old.artifact_id == record.artifact_id
+                || old.status == ArtifactStatus::Superseded
+                || !artifact_matches_ref(&old, old_ref)
+            {
+                continue;
+            }
+            old.status = ArtifactStatus::Superseded;
+            let updated_entry = BlackboardEntry::new(
+                artifact_storage_key(&old.artifact_id),
+                BlackboardLayer::Core,
+                BlackboardEntryKind::Fact,
+                serde_json::to_value(&old)?,
+                req.author.clone(),
+            );
+            store.write(updated_entry).await?;
+        }
+    }
+
     Ok(record)
+}
+
+/// Returns `true` if `artifact_ref` matches `rec` by `artifact_id`, storage key, `rel_path`,
+/// `source_name`, or canonical display name (case-insensitive).
+pub fn artifact_matches_ref(rec: &ArtifactRecord, artifact_ref: &str) -> bool {
+    let needle = artifact_ref.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let canon_key = artifact_storage_key(needle);
+    rec.artifact_id.eq_ignore_ascii_case(needle)
+        || artifact_storage_key(&rec.artifact_id).eq_ignore_ascii_case(&canon_key)
+        || rec.rel_path.eq_ignore_ascii_case(needle)
+        || rec
+            .source_name
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(needle))
+        || artifact_display_name(rec).eq_ignore_ascii_case(needle)
+}
+
+/// Updates the lifecycle status (`Active`, `Superseded`, `Broken`) of all indexed
+/// [`ArtifactRecord`] entries matching `artifact_ref` (`artifact_id`, `source_name`, or `rel_path`).
+pub async fn set_artifact_status(
+    store: &dyn BlackboardStore,
+    artifact_ref: &str,
+    status: ArtifactStatus,
+) -> CoreResult<Vec<ArtifactRecord>> {
+    set_artifact_status_with_author(store, artifact_ref, status, None).await
+}
+
+/// Author-attributed variant of [`set_artifact_status`].
+pub async fn set_artifact_status_with_author(
+    store: &dyn BlackboardStore,
+    artifact_ref: &str,
+    status: ArtifactStatus,
+    author: Option<&AgentId>,
+) -> CoreResult<Vec<ArtifactRecord>> {
+    let needle = artifact_ref.trim();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = load_all_artifacts(store).await?;
+    let mut updated = Vec::new();
+    for mut rec in all {
+        if !artifact_matches_ref(&rec, needle) || rec.status == status {
+            continue;
+        }
+        rec.status = status;
+        let writer = author.cloned().unwrap_or_else(|| rec.author.clone());
+        let entry = BlackboardEntry::new(
+            artifact_storage_key(&rec.artifact_id),
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            serde_json::to_value(&rec)?,
+            writer,
+        );
+        store.write(entry).await?;
+        updated.push(rec);
+    }
+    Ok(updated)
 }
 
 /// Returns the canonical display filename for an [`ArtifactRecord`], preferring explicit
@@ -396,7 +515,33 @@ pub fn artifact_display_name(rec: &ArtifactRecord) -> String {
     rec.artifact_id.clone()
 }
 
-/// Loads all active [`ArtifactRecord`] entries sorted newest-first.
+/// Loads all indexed [`ArtifactRecord`] entries (including `Superseded` and `Broken`) sorted
+/// newest-first.
+pub async fn load_all_artifacts(store: &dyn BlackboardStore) -> CoreResult<Vec<ArtifactRecord>> {
+    let entries = store
+        .list(BlackboardQuery {
+            layer: None,
+            kind: None,
+            prefix: Some(ARTIFACT_KEY_PREFIX.to_owned()),
+            top_k: LEDGER_QUERY_TOP_K,
+        })
+        .await?;
+    let mut out = Vec::new();
+    for entry in entries {
+        if let Ok(rec) = serde_json::from_value::<ArtifactRecord>(entry.value) {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.recorded_at
+            .cmp(&a.recorded_at)
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+    });
+    Ok(out)
+}
+
+/// Loads all active [`ArtifactRecord`] entries sorted newest-first, filtering out `Superseded`,
+/// `Broken`, and archived/stale entries.
 pub async fn load_artifacts(store: &dyn BlackboardStore) -> CoreResult<Vec<ArtifactRecord>> {
     let entries = store
         .list(BlackboardQuery {
@@ -411,7 +556,9 @@ pub async fn load_artifacts(store: &dyn BlackboardStore) -> CoreResult<Vec<Artif
         if is_entry_stale(&entry) {
             continue;
         }
-        if let Ok(rec) = serde_json::from_value::<ArtifactRecord>(entry.value) {
+        if let Ok(rec) = serde_json::from_value::<ArtifactRecord>(entry.value)
+            && rec.status == ArtifactStatus::Active
+        {
             out.push(rec);
         }
     }
@@ -503,5 +650,176 @@ mod tests {
             normalize_artifact_origin_path(Path::new("/opt/shared/tool.dat"), Some(wd)),
             Some("/opt/shared/tool.dat".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn artifact_supersession_marks_old_superseded_and_prompt_highlights_newest_active_script() {
+        use crate::m11_multi_agent_orchestrator::{
+            SliceProjectionConfig, SliceProjectionInput, render_probe_slice_structured,
+        };
+        use crate::m14_frontier_ledger::matrix::{FrontierCell, FrontierCellState, FrontierTrust};
+        use crate::m14_frontier_ledger::policy::FrontierWavePhase;
+        use qioqio_core::InMemoryBlackboardStore;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "qioqio-art-sup-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let art_dir = tmp.join("artifacts");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let s1 = tmp.join("probe_v1.py");
+        let s2 = tmp.join("probe_v2.py");
+        let s3 = tmp.join("broken_helper.py");
+        std::fs::write(&s1, b"#!/usr/bin/env python3\nprint('v1')\n").unwrap();
+        std::fs::write(&s2, b"#!/usr/bin/env python3\nprint('v2')\n").unwrap();
+        std::fs::write(&s3, b"#!/usr/bin/env python3\nprint('broken')\n").unwrap();
+
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("w1");
+
+        let r1 = commit_artifact(
+            &store,
+            None,
+            &art_dir,
+            ArtifactCommitRequest {
+                kind: ArtifactKind::VerifiedScript,
+                source_path: s1,
+                target_host: Some("10.0.0.5:8080".to_owned()),
+                label: Some("probe_v1.py".to_owned()),
+                evidence_event_id: "ev-1".to_owned(),
+                tool_exit_code: Some(0),
+                supersedes: None,
+                author: author.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.status, ArtifactStatus::Active);
+
+        // Commit v2 superseding v1 by source_name; v1 must transition to Superseded.
+        let r2 = commit_artifact(
+            &store,
+            None,
+            &art_dir,
+            ArtifactCommitRequest {
+                kind: ArtifactKind::VerifiedScript,
+                source_path: s2,
+                target_host: Some("10.0.0.5:8080".to_owned()),
+                label: Some("probe_v2.py".to_owned()),
+                evidence_event_id: "ev-2".to_owned(),
+                tool_exit_code: Some(0),
+                supersedes: Some("probe_v1.py".to_owned()),
+                author: author.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.status, ArtifactStatus::Active);
+        assert_eq!(r2.supersedes.as_deref(), Some("probe_v1.py"));
+
+        // Commit third script and mark it Broken via set_artifact_status.
+        let r3 = commit_artifact(
+            &store,
+            None,
+            &art_dir,
+            ArtifactCommitRequest {
+                kind: ArtifactKind::VerifiedScript,
+                source_path: s3,
+                target_host: Some("10.0.0.5:8080".to_owned()),
+                label: Some("broken_helper.py".to_owned()),
+                evidence_event_id: "ev-3".to_owned(),
+                tool_exit_code: Some(0),
+                supersedes: None,
+                author: author.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let broken_updated = set_artifact_status(&store, &r3.artifact_id, ArtifactStatus::Broken)
+            .await
+            .unwrap();
+        assert_eq!(broken_updated.len(), 1);
+        assert_eq!(broken_updated[0].status, ArtifactStatus::Broken);
+
+        // Verify store states: load_all_artifacts sees all 3 statuses; load_artifacts returns only Active (r2).
+        let all = load_all_artifacts(&store).await.unwrap();
+        assert_eq!(all.len(), 3);
+        let old_rec = all.iter().find(|a| a.artifact_id == r1.artifact_id).unwrap();
+        assert_eq!(old_rec.status, ArtifactStatus::Superseded);
+        let brk_rec = all.iter().find(|a| a.artifact_id == r3.artifact_id).unwrap();
+        assert_eq!(brk_rec.status, ArtifactStatus::Broken);
+
+        let active_only = load_artifacts(&store).await.unwrap();
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].artifact_id, r2.artifact_id);
+
+        // Even when all records (including Superseded & Broken) are passed to slice prompt
+        // rendering, Superseded/Broken are hidden and newest Active VerifiedScript is highlighted.
+        let cell = FrontierCell {
+            cell_key: "frontier/cell/test".to_owned(),
+            surface_key: "http://10.0.0.5:8080/svc".to_owned(),
+            dimension: "dataflow_and_input".to_owned(),
+            path_prefix: "/svc".to_owned(),
+            state: FrontierCellState::Uncovered,
+            trust: FrontierTrust::Confirmed,
+            base_priority: 1.0,
+            priority_tier: None,
+            canonical_dimension: None,
+            intent_tags: Default::default(),
+            sub_anchors: Default::default(),
+            linked_evidence_ids: Default::default(),
+            wait_condition: Default::default(),
+            active_boosts: Vec::new(),
+            reopened_at_version: 0,
+            is_decoy_candidate: false,
+            zero_gain_streak: 0,
+            consecutive_scoped_strikes: 0,
+            circuit_broken: false,
+            circuit_break_reason: None,
+            tried_scopes: Vec::new(),
+            reopen_reason: None,
+            evidence_event_id: None,
+            meta: None,
+            created_at_version: 1,
+            last_fact_version: None,
+            last_priority_breakdown: None,
+            ledger_version: 1,
+            updated_at: Utc::now(),
+        };
+        let prompt = render_probe_slice_structured(SliceProjectionInput {
+            cell: &cell,
+            phase: FrontierWavePhase::BreadthFirst,
+            mission_context: None,
+            invariants: &[],
+            active_assets: &[],
+            artifacts: &all,
+            prior_invocations: &[],
+            evidence: &[],
+            curations: &[],
+            fallback_core_facts: &[],
+            iron_rules: &[],
+            max_steps: 6,
+            work_dir: None,
+            artifacts_dir: Some(&art_dir),
+            config: SliceProjectionConfig::default(),
+        });
+        assert!(
+            prompt.contains(&r2.artifact_id)
+                && prompt.contains("[LATEST ACTIVE VERIFIED SCRIPT — reuse directly]"),
+            "prompt must highlight newest active VerifiedScript:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains(&r1.artifact_id),
+            "superseded artifact must be hidden from worker prompt:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains(&r3.artifact_id),
+            "broken artifact must be hidden from worker prompt:\n{prompt}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

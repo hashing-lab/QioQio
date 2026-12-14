@@ -226,6 +226,7 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
                     label: art.label.clone(),
                     evidence_event_id: evidence_event_id.clone(),
                     tool_exit_code: probe_has_zero_exit.then_some(0),
+                    supersedes: art.supersedes.clone(),
                     author: probe_agent.clone(),
                 },
             )

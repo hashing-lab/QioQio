@@ -233,6 +233,8 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             evidence_event_id: Some("ev-401".to_owned()),
             superseded_by: None,
             invalidated_reason: Some("401 Unauthorized".to_owned()),
+            expires_at: None,
+            refresh_artifact_id: None,
             ledger_version: 0,
             updated_at: now,
         };

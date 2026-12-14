@@ -425,6 +425,8 @@ impl HarnessPlugin for OutputCompressorPlugin {
                             evidence_event_id: None,
                             superseded_by: None,
                             invalidated_reason: None,
+                            expires_at: None,
+                            refresh_artifact_id: None,
                             ledger_version: 0,
                             updated_at: chrono::Utc::now(),
                         },

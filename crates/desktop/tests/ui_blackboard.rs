@@ -280,6 +280,8 @@ fn seed_rich_sqlite_blackboard(
             evidence_event_id: Some(ev_id.to_owned()),
             superseded_by: None,
             invalidated_reason: Some("401 Unauthorized after key rotation".to_owned()),
+            expires_at: None,
+            refresh_artifact_id: None,
             ledger_version: 0,
             updated_at: now,
         };

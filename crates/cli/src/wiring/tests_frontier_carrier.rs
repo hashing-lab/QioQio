@@ -114,10 +114,7 @@ fn confirmed_rec(uri: &str, dim: &str) -> FrontierSinkRecord {
         uri: uri.to_owned(),
         dims: vec![dim.to_owned()],
         trust: FrontierTrust::Confirmed,
-        priority: None,
-        priority_tier: None,
-        linked_evidence_ids: Vec::new(),
-        meta: None,
+        ..Default::default()
     }
 }
 
@@ -143,6 +140,7 @@ async fn test_1_carrier_scheme_path_sub_anchor_coalescing_and_reopen() {
             label: Some("sample.dat".to_owned()),
             evidence_event_id: "ev-art-1".to_owned(),
             tool_exit_code: Some(0),
+            supersedes: None,
             author: author.clone(),
         },
     )
@@ -255,6 +253,7 @@ async fn test_2_multi_directory_same_basename_isolation() {
                 label: Some(rel.to_owned()),
                 evidence_event_id: format!("ev-{rel}"),
                 tool_exit_code: Some(0),
+                supersedes: None,
                 author: author.clone(),
             },
         )
@@ -341,6 +340,7 @@ async fn test_3_topology1_single_host_plus_derived_artifact_folds_to_uncontested
             label: Some("sample.dat".to_owned()),
             evidence_event_id: "ev-art".to_owned(),
             tool_exit_code: Some(0),
+            supersedes: None,
             author: author.clone(),
         },
     )
@@ -407,6 +407,7 @@ async fn test_4_topology2_three_hosts_with_derived_artifact_preserves_k3_paralle
             label: Some("host1_blob.dat".to_owned()),
             evidence_event_id: "ev-art".to_owned(),
             tool_exit_code: Some(0),
+            supersedes: None,
             author: author.clone(),
         },
     )
@@ -994,4 +995,87 @@ fn cyber_tsecbench_profile_resolves_glm5_reasoning_guard_and_prohibitions() {
     assert_eq!(eff.probe.max_reasoning_chars, 12_000);
     assert_eq!(eff.repetition.warmup_chars, 6_000);
     assert_eq!(eff.prohibitions, custom_prohib);
+}
+
+#[tokio::test]
+async fn synth_new_slices_rfc3986_relative_route_normalization_uses_sole_ledger_origin() {
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let author = AgentId::from_string("seed");
+
+    // Seed ONE remote origin in the ledger; goal_prompt deliberately contains NO host/URL.
+    ingest_frontier_records(
+        bb.as_ref(),
+        &[confirmed_rec(
+            "https://203.0.113.50:8443/root",
+            "structure_and_surface",
+        )],
+        &[],
+        Some("ev-seed"),
+        &author,
+    )
+    .await
+    .unwrap();
+
+    let mut synth_slices = vec![
+        confirmed_rec("PROPFIND /dav/items?z=1&a=2", "dataflow_and_input"),
+        confirmed_rec("/v2/health", "structure_and_surface"),
+        confirmed_rec("QUERY /graph", "state_and_identity"),
+        confirmed_rec("https://203.0.113.50:8443/explicit", "structure_and_surface"),
+        confirmed_rec("local_helper.py", "computation_and_transform"),
+    ];
+
+    super::driver_frontier_pool::normalize_synth_new_slices_for_ledger(
+        bb.as_ref(),
+        &mut synth_slices,
+        "Audit the target service without repeating host literals",
+    )
+    .await;
+
+    assert_eq!(
+        synth_slices[0].uri,
+        "PROPFIND https://203.0.113.50:8443/dav/items?a&z"
+    );
+    assert_eq!(synth_slices[1].uri, "https://203.0.113.50:8443/v2/health");
+    assert_eq!(synth_slices[2].uri, "QUERY https://203.0.113.50:8443/graph");
+    assert_eq!(synth_slices[3].uri, "https://203.0.113.50:8443/explicit");
+    assert_eq!(synth_slices[4].uri, "local_helper.py");
+    assert_eq!(
+        synth_slices[4]
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("origin_host"))
+            .and_then(|v| v.as_str()),
+        Some("203.0.113.50:8443")
+    );
+
+    // Adding a second independent remote host must disable single-origin rewriting (no guessing).
+    ingest_frontier_records(
+        bb.as_ref(),
+        &[confirmed_rec("http://198.51.100.2:8080/other", "structure_and_surface")],
+        &[],
+        Some("ev-seed-2"),
+        &author,
+    )
+    .await
+    .unwrap();
+    let mut multi_slices = vec![confirmed_rec("QUERY /ambiguous", "state_and_identity")];
+    super::driver_frontier_pool::normalize_synth_new_slices_for_ledger(
+        bb.as_ref(),
+        &mut multi_slices,
+        "Audit services",
+    )
+    .await;
+    assert_eq!(multi_slices[0].uri, "QUERY /ambiguous");
+
+    // Verify SynthesizerDirective parses update_artifact_status cleanly.
+    let dir = super::driver_frontier_helpers::parse_synthesizer_directive_checked(
+        r#"{"update_artifact_status":[{"artifact_ref":"probe_v1.py","status":"broken","reason":"fails auth"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(dir.update_artifact_status.len(), 1);
+    assert_eq!(dir.update_artifact_status[0].artifact_ref, "probe_v1.py");
+    assert_eq!(
+        dir.update_artifact_status[0].status,
+        qioqio_plugins::m14_frontier_ledger::ArtifactStatus::Broken
+    );
 }

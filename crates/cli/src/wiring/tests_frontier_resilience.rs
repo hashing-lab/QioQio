@@ -824,6 +824,7 @@ async fn probe_slice_filters_missing_artifacts_from_disk_and_keeps_live_files() 
             target_host: Some("10.0.0.5:8080".to_owned()),
             evidence_event_id: "ev-live".to_owned(),
             tool_exit_code: Some(0),
+            supersedes: None,
             author: author.clone(),
         },
     )
@@ -840,6 +841,7 @@ async fn probe_slice_filters_missing_artifacts_from_disk_and_keeps_live_files() 
             target_host: Some("10.0.0.5:8080".to_owned()),
             evidence_event_id: "ev-phantom".to_owned(),
             tool_exit_code: Some(0),
+            supersedes: None,
             author: author.clone(),
         },
     )

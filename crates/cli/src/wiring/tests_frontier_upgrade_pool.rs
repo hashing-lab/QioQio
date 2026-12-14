@@ -116,49 +116,36 @@ async fn t3_five_dimension_convergence_canonicalization_and_auth_wait_auto_unloc
                 uri: "GET HTTP://Example.COM:8080/users/12345/?b=2&a=1".to_owned(),
                 dims: vec!["access_control".to_owned(), "rbac".to_owned()],
                 trust: FrontierTrust::Confirmed,
-                priority: None,
-                priority_tier: None,
-                linked_evidence_ids: Vec::new(),
                 meta: Some(json!({"linked_evidence_ids": ["ev-link-1"]})),
+                ..Default::default()
             },
             FrontierSinkRecord {
                 uri: "GET http://example.com:8080/users/99999?a=9&b=0".to_owned(),
                 dims: vec!["access".to_owned()],
                 trust: FrontierTrust::Confirmed,
-                priority: None,
-                priority_tier: None,
-                linked_evidence_ids: Vec::new(),
                 meta: Some(json!({"linked_evidence_ids": ["ev-link-2"]})),
+                ..Default::default()
             },
             FrontierSinkRecord {
                 uri: "GET http://example.com:8080/orders/550e8400-e29b-41d4-a716-446655440000"
                     .to_owned(),
                 dims: vec!["input_validation".to_owned()],
                 trust: FrontierTrust::Confirmed,
-                priority: None,
-                priority_tier: None,
-                linked_evidence_ids: Vec::new(),
-                meta: None,
+                ..Default::default()
             },
             FrontierSinkRecord {
                 uri: "GET http://example.com:8080/orders/11111111-2222-3333-4444-555555555555/"
                     .to_owned(),
                 dims: vec!["injection".to_owned()],
                 trust: FrontierTrust::Confirmed,
-                priority: None,
-                priority_tier: None,
-                linked_evidence_ids: Vec::new(),
-                meta: None,
+                ..Default::default()
             },
             // Incompatible leaf query + host-wide Discovery/LateralTrust must be rejected!
             FrontierSinkRecord {
                 uri: "GET http://example.com:8080/api/items/42?sort=asc".to_owned(),
                 dims: vec!["discovery".to_owned(), "lateral".to_owned()],
                 trust: FrontierTrust::Confirmed,
-                priority: None,
-                priority_tier: None,
-                linked_evidence_ids: Vec::new(),
-                meta: None,
+                ..Default::default()
             },
         ],
         &[],
@@ -724,6 +711,8 @@ async fn t5_service_ip_rotation_swap_auto_rebind_and_resume_lease_invalidation()
             evidence_event_id: None,
             superseded_by: None,
             invalidated_reason: None,
+            expires_at: None,
+            refresh_artifact_id: None,
             ledger_version: 0,
             updated_at: Utc::now(),
         },
@@ -884,10 +873,7 @@ async fn t6_local_carrier_bundles_three_aspects_into_single_focus_slot_with_zero
                 "runtime_and_trace".to_owned(),
             ],
             trust: FrontierTrust::Confirmed,
-            priority: None,
-            priority_tier: None,
-            linked_evidence_ids: Vec::new(),
-            meta: None,
+            ..Default::default()
         }],
         &[],
         None,

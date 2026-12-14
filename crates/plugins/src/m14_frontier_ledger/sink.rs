@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use qioqio_core::{
     AgentId, BlackboardStore, CoreError, CoreResult, EventLog, Tool, ToolContext, ToolOutput,
     ToolSpec,
@@ -109,6 +109,12 @@ pub struct FrontierSinkRecord {
     pub linked_evidence_ids: Vec<String>,
     #[serde(default)]
     pub meta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_artifact_id: Option<String>,
 }
 
 /// Typed real-time evidence JSONL line appended to `$QIOQIO_FRONTIER_SINK`.
@@ -140,6 +146,8 @@ pub struct SinkArtifactLine {
     pub target_host: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
 }
 
 /// Typed real-time asset/tunnel lease registration line appended to `$QIOQIO_FRONTIER_SINK`.
@@ -157,6 +165,10 @@ pub struct SinkLeaseLine {
     pub pid: Option<u32>,
     #[serde(default)]
     pub local_listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_artifact_id: Option<String>,
 }
 
 /// Typed real-time service fingerprint / endpoint observation line appended to
@@ -207,9 +219,13 @@ pub struct FrontierSinkReport {
     #[serde(default)]
     pub primitives_recorded: usize,
     #[serde(default)]
+    pub cross_surface_primitives_recorded: usize,
+    #[serde(default)]
     pub deliverables_recorded: usize,
     #[serde(default)]
     pub artifacts_committed: usize,
+    #[serde(default)]
+    pub verified_scripts_committed: usize,
     #[serde(default)]
     pub leases_registered: usize,
     #[serde(default)]
@@ -232,6 +248,16 @@ impl FrontierSinkReport {
             .saturating_add(self.artifacts_committed)
             .saturating_add(self.services_rebound)
             .saturating_add(self.overlays_registered)
+    }
+
+    /// Returns the count of typed breakthrough signals (newly committed `VerifiedScript` with
+    /// exit code 0, `Deliverable`, `InterestingPrimitive` with `CrossSurface` reopen scope, or
+    /// active non-expired `AssetLeaseRecord`) qualifying for hot Focus slot continuation.
+    pub fn breakthrough_signals(&self) -> usize {
+        self.verified_scripts_committed
+            .saturating_add(self.deliverables_recorded)
+            .saturating_add(self.cross_surface_primitives_recorded)
+            .saturating_add(self.leases_registered)
     }
 }
 
@@ -543,7 +569,12 @@ pub async fn ingest_frontier_sink_delta_extended(
                         report.records_ingested += 1;
                         report.evidence_recorded += 1;
                         match out.record.kind {
-                            EvidenceKind::InterestingPrimitive => report.primitives_recorded += 1,
+                            EvidenceKind::InterestingPrimitive => {
+                                report.primitives_recorded += 1;
+                                if out.record.reopen_scope == ReopenScope::CrossSurface {
+                                    report.cross_surface_primitives_recorded += 1;
+                                }
+                            }
                             EvidenceKind::Deliverable => report.deliverables_recorded += 1,
                             EvidenceKind::VerifiedFact => {}
                         }
@@ -579,6 +610,7 @@ pub async fn ingest_frontier_sink_delta_extended(
                                 label: art.label,
                                 evidence_event_id: ev_fallback.to_owned(),
                                 tool_exit_code: ingest_ctx.tool_exit_code,
+                                supersedes: art.supersedes,
                                 author: author.clone(),
                             },
                         )
@@ -587,6 +619,9 @@ pub async fn ingest_frontier_sink_delta_extended(
                         {
                             report.records_ingested += 1;
                             report.artifacts_committed += 1;
+                            if art.artifact_kind == ArtifactKind::VerifiedScript {
+                                report.verified_scripts_committed += 1;
+                            }
                         } else {
                             report.malformed_skipped += 1;
                         }
@@ -606,6 +641,7 @@ pub async fn ingest_frontier_sink_delta_extended(
                     {
                         mgr.track_external_pid(lease.id.clone(), pid);
                     }
+                    let now = Utc::now();
                     let rec = AssetLeaseRecord {
                         id: lease.id,
                         kind: if lease.kind == "other" {
@@ -622,12 +658,17 @@ pub async fn ingest_frontier_sink_delta_extended(
                         evidence_event_id: Some(ev_fallback.to_owned()),
                         superseded_by: None,
                         invalidated_reason: None,
+                        expires_at: lease.expires_at,
+                        refresh_artifact_id: lease.refresh_artifact_id,
                         ledger_version: 0,
-                        updated_at: Utc::now(),
+                        updated_at: now,
                     };
+                    let lease_is_healthy = !rec.is_expired_at(now);
                     if register_asset_lease(store, rec, author).await.is_ok() {
                         report.records_ingested += 1;
-                        report.leases_registered += 1;
+                        if lease_is_healthy {
+                            report.leases_registered += 1;
+                        }
                     } else {
                         report.malformed_skipped += 1;
                     }
@@ -886,6 +927,7 @@ impl FrontierSinkHandle for M14FrontierSinkHandle {
                 priority_tier: None,
                 linked_evidence_ids: Vec::new(),
                 meta: r.meta.clone(),
+                ..Default::default()
             })
             .collect();
         let report = ingest_frontier_records(

@@ -821,6 +821,8 @@ mod tests {
             byte_len: 1024,
             content_hash: hash.to_owned(),
             evidence_event_id: "ev-1".to_owned(),
+            status: crate::m14_frontier_ledger::ArtifactStatus::Active,
+            supersedes: None,
             author: AgentId::from_string("test"),
             recorded_at: Utc::now(),
         }

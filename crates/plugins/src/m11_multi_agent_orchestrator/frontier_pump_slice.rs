@@ -23,7 +23,7 @@ use crate::m02_progressive_skills::{
 
 use crate::m14_frontier_ledger::artifacts::ArtifactKind;
 use crate::m14_frontier_ledger::ledger::{
-    EvidenceKind, InvariantPriority, InvariantScope, ReopenScope,
+    EvidenceKind, InvariantPriority, InvariantScope, ReopenScope, emit_m14_ledger_log,
 };
 use crate::m14_frontier_ledger::matrix::FrontierUpdateKind;
 use crate::m14_frontier_ledger::policy::{ProbeDisposition, ScopeDescriptor};
@@ -116,6 +116,8 @@ pub struct ProbeArtifactInput {
     pub target_host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +192,7 @@ pub fn probe_verdict_schema_compact() -> String {
         ArtifactKind::StructuredData.as_str()
     );
     format!(
-        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"scope\":\"<concrete_scope_key>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\"}}],\"summary\":\"<concise>\"}}"
+        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"scope\":\"<concrete_scope_key>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\",\"supersedes\":\"<optional_old_ref>\"}}],\"summary\":\"<concise>\"}}"
     )
 }
 
@@ -846,6 +848,10 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             .await
             {
                 let gains = rep.objective_gains();
+                let breakthroughs = rep.breakthrough_signals();
+                if breakthroughs > 0 {
+                    hook.progress.record_breakthrough(breakthroughs);
+                }
                 if gains > 0 {
                     step_ledger_delta = true;
                     hook.progress.record_gains(gains, rep.cells_created);
@@ -859,6 +865,39 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
         let mut loop_stall_steps = 0usize;
         let mut zero_variance_streak = 0usize;
         if let Some(ctrl) = &self.gear_controller {
+            if let Some(bt) = ctrl.apply_breakthrough_if_observed(step_now)
+                && let Some(parent) = &self.parent_session
+            {
+                let diag = serde_json::json!({
+                    "step": bt.step,
+                    "previous_gear": bt.previous_gear.as_str(),
+                    "new_gear": bt.new_gear.as_str(),
+                    "added_steps": bt.added_steps,
+                    "added_wall_secs": bt.added_wall_secs,
+                    "new_step_budget": bt.new_step_budget,
+                    "new_wall_budget_secs": bt.new_wall_budget_secs,
+                    "total_breakthrough_extensions": bt.total_breakthrough_extensions,
+                })
+                .to_string();
+                emit_m14_ledger_log(
+                    parent.as_ref(),
+                    &ctx.agent_id,
+                    "m14_breakthrough_focus",
+                    format!(
+                        "breakthrough continuation at step {}: {} -> {} (step_budget={} [+{}], wall={}s [+{}s], ext=#{})",
+                        bt.step,
+                        bt.previous_gear.as_str(),
+                        bt.new_gear.as_str(),
+                        bt.new_step_budget,
+                        bt.added_steps,
+                        bt.new_wall_budget_secs,
+                        bt.added_wall_secs,
+                        bt.total_breakthrough_extensions,
+                    ),
+                    vec![diag],
+                )
+                .await;
+            }
             let obs = ToolStepObservation::from_call_and_output(
                 step_now,
                 &tool_name,

@@ -13,11 +13,12 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     ProbeArtifactInput, ProbeFactInput, ProbeInvariantInput,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState, FrontierScoringContext,
-    FrontierSinkRecord, FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope,
-    MergeCellSpec, ProtocolInvariant, ReprioritizeCellSpec, SinkAliasOverlayLine,
-    SupersedeEvidenceSpec, WaitCondition, compute_priority_breakdown_with_context,
-    emit_m14_ledger_log, extract_target_host, fnv1a_64, hosts_match,
+    ArtifactKind, ArtifactRecord, ArtifactStatus, AssetLeaseRecord, EvidenceKind, EvidenceRecord,
+    FrontierCell, FrontierCellState, FrontierScoringContext, FrontierSinkRecord, FrontierSummary,
+    FrontierTrust, InvariantPriority, InvariantScope, MergeCellSpec, ProtocolInvariant,
+    ReprioritizeCellSpec, SinkAliasOverlayLine, SupersedeEvidenceSpec, UpdateArtifactStatusSpec,
+    WaitCondition, compute_priority_breakdown_with_context, emit_m14_ledger_log,
+    extract_target_host, fnv1a_64, hosts_match, normalize_host_key,
 };
 use serde::Deserialize;
 
@@ -131,6 +132,8 @@ pub(crate) struct SynthesizerDirective {
     pub alias_overlays: Vec<SinkAliasOverlayLine>,
     #[serde(default)]
     pub supersede_evidence: Vec<SupersedeEvidenceSpec>,
+    #[serde(default)]
+    pub update_artifact_status: Vec<UpdateArtifactStatusSpec>,
     #[serde(default)]
     pub goal_complete: bool,
     #[serde(default)]
@@ -272,7 +275,7 @@ pub(crate) fn clip_diagnostic_preview(raw: &str) -> String {
 
 pub(crate) fn render_synthesizer_repair_prompt(parse_err: &str) -> String {
     format!(
-        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<optional_ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<optional_ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     )
 }
 
@@ -524,6 +527,7 @@ pub(crate) fn parse_synthesizer_directive_checked(
         "merge_cells",
         "alias_overlays",
         "supersede_evidence",
+        "update_artifact_status",
         "goal_complete",
         "final_summary",
     ];
@@ -596,6 +600,17 @@ pub(crate) fn parse_synthesizer_directive_checked(
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| serde_json::from_value::<SupersedeEvidenceSpec>(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        update_artifact_status: map
+            .get("update_artifact_status")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        serde_json::from_value::<UpdateArtifactStatusSpec>(v.clone()).ok()
+                    })
                     .collect()
             })
             .unwrap_or_default(),
@@ -726,6 +741,85 @@ pub(crate) fn normalize_relative_records_for_goal(
     }
 }
 
+fn extract_explicit_origin(surface: &str) -> Option<String> {
+    let trimmed = surface.trim();
+    let body = match trimmed.split_once(' ') {
+        Some((head, rest))
+            if !head.is_empty()
+                && head.bytes().all(|b| b.is_ascii_uppercase())
+                && rest.contains("://") =>
+        {
+            rest.trim_start()
+        }
+        _ => trimmed,
+    };
+    let (scheme, after) = body.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{authority}", scheme.to_ascii_lowercase()))
+}
+
+/// Resolves the sole unambiguous remote origin (`scheme://authority` or `host[:port]`) across the
+/// persisted ledger (`cells`, `artifacts`) and `goal_prompt`, returning `None` when zero or
+/// multiple independent remote hosts exist.
+pub(crate) fn resolve_sole_ledger_remote_origin(
+    cells: &[FrontierCell],
+    artifacts: &[ArtifactRecord],
+    goal_prompt: &str,
+) -> Option<String> {
+    let mut hosts: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_origin: Option<String> = None;
+    let mut push_host = |h: String, origin: Option<String>| {
+        if hosts.iter().any(|existing| hosts_match(existing, &h)) {
+            if h.contains(':') {
+                hosts.retain(|existing| !hosts_match(existing, &h) || existing.contains(':'));
+                hosts.insert(h);
+            }
+            if let Some(o) = origin
+                && (explicit_origin.is_none() || o.contains(':'))
+            {
+                explicit_origin = Some(o);
+            }
+            return;
+        }
+        hosts.insert(h);
+        if let Some(o) = origin {
+            explicit_origin = Some(o);
+        }
+    };
+    for cell in cells {
+        if let Some(h) = extract_target_host(&cell.surface_key) {
+            push_host(h, extract_explicit_origin(&cell.surface_key));
+        }
+    }
+    for art in artifacts {
+        if let Some(raw_h) = art.target_host.as_deref() {
+            let norm = normalize_host_key(raw_h);
+            if !norm.is_empty() {
+                push_host(norm, extract_explicit_origin(raw_h));
+            }
+        }
+    }
+    for ep in extract_goal_endpoints(goal_prompt) {
+        if let Some(h) = extract_target_host(&ep) {
+            push_host(h, extract_explicit_origin(&ep));
+        }
+    }
+    if hosts.len() != 1 {
+        return None;
+    }
+    explicit_origin.or_else(|| hosts.into_iter().next())
+}
+
 pub(crate) fn extract_fallback_root_surfaces(
     goal_prompt: &str,
     default_dims: &[String],
@@ -748,6 +842,7 @@ pub(crate) fn extract_fallback_root_surfaces(
             priority_tier: None,
             linked_evidence_ids: Vec::new(),
             meta: None,
+            ..Default::default()
         })
         .collect()
 }
@@ -789,6 +884,7 @@ fn format_wait_condition_tag(wait: &WaitCondition) -> String {
 ///   (and recent `InterestingPrimitive`s) up to `limits.max_evidence`.
 /// - Folds older routine `VerifiedFact`s (`ledger_version <= last_synthesized_version` or overflow)
 ///   into compact per-host summaries so prompt size stays bounded past 100+ records.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_synthesizer_prompt_delta(
     goal_prompt: &str,
@@ -797,6 +893,33 @@ pub(crate) fn render_synthesizer_prompt_delta(
     existing_cells: &[FrontierCell],
     invariants: &[ProtocolInvariant],
     evidence: &[EvidenceRecord],
+    last_synthesized_version: u64,
+    limits: SynthesizerPromptLimits,
+) -> String {
+    render_synthesizer_prompt_delta_with_context(
+        goal_prompt,
+        trigger_reason,
+        summary,
+        existing_cells,
+        invariants,
+        evidence,
+        &[],
+        &[],
+        last_synthesized_version,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_synthesizer_prompt_delta_with_context(
+    goal_prompt: &str,
+    trigger_reason: &str,
+    summary: &FrontierSummary,
+    existing_cells: &[FrontierCell],
+    invariants: &[ProtocolInvariant],
+    evidence: &[EvidenceRecord],
+    active_assets: &[AssetLeaseRecord],
+    artifacts: &[ArtifactRecord],
     last_synthesized_version: u64,
     limits: SynthesizerPromptLimits,
 ) -> String {
@@ -827,8 +950,13 @@ pub(crate) fn render_synthesizer_prompt_delta(
             .unwrap_or(0)
             .max(evidence.iter().map(|e| e.ledger_version).max().unwrap_or(0));
         let empty_prefix = BTreeMap::new();
-        let scoring_ctx =
-            FrontierScoringContext::build(existing_cells, evidence, &[], &empty_prefix, max_ver);
+        let scoring_ctx = FrontierScoringContext::build(
+            existing_cells,
+            evidence,
+            active_assets,
+            &empty_prefix,
+            max_ver,
+        );
         let mut active_cells: Vec<(&FrontierCell, f64, u8)> = existing_cells
             .iter()
             .filter(|c| {
@@ -940,6 +1068,55 @@ pub(crate) fn render_synthesizer_prompt_delta(
             lines.push(format!("  - {}: {}", inv.key, inv.rule));
         }
     }
+    if !active_assets.is_empty() {
+        let now = chrono::Utc::now();
+        lines.push("active_assets:".to_owned());
+        for asset in active_assets.iter().take(16) {
+            let tgt = asset
+                .target
+                .as_deref()
+                .map(|t| format!(" target={t}"))
+                .unwrap_or_default();
+            let expiry_suffix = asset
+                .expiration_status_label_at(now)
+                .map(|lbl| format!(" {lbl}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  - [{}] {} ({}{tgt}){expiry_suffix}",
+                asset.kind, asset.id, asset.handle
+            ));
+        }
+    }
+    let active_artifacts: Vec<&ArtifactRecord> = artifacts
+        .iter()
+        .filter(|art| art.status == ArtifactStatus::Active)
+        .collect();
+    if !active_artifacts.is_empty() {
+        let newest_script_id = active_artifacts
+            .iter()
+            .filter(|art| art.kind == ArtifactKind::VerifiedScript)
+            .max_by(|a, b| {
+                a.recorded_at
+                    .cmp(&b.recorded_at)
+                    .then_with(|| b.artifact_id.cmp(&a.artifact_id))
+            })
+            .map(|art| art.artifact_id.as_str());
+        lines.push("shared_artifacts (active):".to_owned());
+        for art in active_artifacts.into_iter().take(16) {
+            let latest_tag = if newest_script_id == Some(art.artifact_id.as_str()) {
+                " [LATEST ACTIVE VERIFIED SCRIPT]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  - [{}] {} -> {} (ev:{}){latest_tag}",
+                art.kind.as_str(),
+                art.artifact_id,
+                art.rel_path,
+                art.evidence_event_id
+            ));
+        }
+    }
     if !evidence.is_empty() {
         let deliv_cap = DEFAULT_SYNTH_MAX_DELIVERABLES.min(max_evidence);
         let mut selected_ev: Vec<&EvidenceRecord> = Vec::with_capacity(max_evidence);
@@ -1028,7 +1205,7 @@ pub(crate) fn render_synthesizer_prompt_delta(
         }
     };
     lines.push(format!(
-        "instructions: {gear_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`) and `linked_evidence_ids` bind new slices to causal evidence. Use `reprioritize_cells` to non-destructively promote high-value targets or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`) and `linked_evidence_ids` bind new slices to causal evidence. Use `reprioritize_cells` to non-destructively promote high-value targets or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")

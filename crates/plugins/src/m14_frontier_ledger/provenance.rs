@@ -754,6 +754,7 @@ mod tests {
                 label: None,
                 evidence_event_id: "ev-art".to_owned(),
                 tool_exit_code: Some(0),
+                supersedes: None,
                 author: AgentId::from_string("w1"),
             },
         )
