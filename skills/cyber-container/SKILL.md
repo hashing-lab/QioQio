@@ -15,6 +15,7 @@ imprint_files:
   - imprints/file-read-source-audit.yaml
   - imprints/curl-probe-diagnostics.yaml
   - imprints/rate-limit-backoff.yaml
+  - imprints/ctf-wordlist-craft.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal
@@ -27,7 +28,7 @@ imprints:
       tool_names: [bash_pty, bash, shell]
       min_streak: 6
     cancel_on_tools: [audited_rg, mux_session]
-    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\b(?:rg|nuclei|objdump|readelf|rizin|findcrypt|xortool(?:-xor)?|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
+    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\b(?:rg|nuclei|objdump|readelf|rizin|findcrypt|xortool(?:-xor)?|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|cewl|crunch|rsmangler|cupp|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
     suppress_on_history_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates)'
     body: |
       Check local reference indexes across ALL stack layers (not just product name) before repeated shell probing:
@@ -154,10 +155,10 @@ imprints:
     trigger:
       kind: worker_cold_start
     require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlite3|mysql|postgresql|union\s+select|sqli|ssh\s+login|ftp\s+login|credential\s+audit)'
-    suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute)\b'
-    cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute)\b'
+    suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
+    cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
     body: |
-      Database/auth verification context detected — use automated local tools (`sqlmap --batch --level=2`, `hydra -L/-P -t 16` with `/opt/wordlists`, or `kerbrute`) rather than slow single-request shell loops. Defer unguided password guessing behind unenumerated routes, extension-aware endpoint discovery, and application logic checks unless concrete credential clues exist.
+      Database/auth verification context detected — use automated local tools (`sqlmap --batch --level=2`, `hydra -L/-P` with `/opt/wordlists`, or `kerbrute`) rather than slow single-request shell loops. Defer unguided password guessing behind unenumerated routes, extension-aware endpoint discovery, and application logic checks unless concrete credential clues exist; when credential testing is warranted, derive a compact 3-tier CTF wordlist first (`cewl`/`rsmangler`/`cupp -w` context-seed mangling ~50–150 candidates -> complexity-aware Top baseline -> `crunch` only for known mask constraints), pre-filter by known password policy, and pace serially if rate-limited.
   - id: container_session_cookie_jwt
     priority: normal
     decay_turns: 1
@@ -193,7 +194,11 @@ imprints:
    - Whenever a target reveals a web/service fingerprint, query local PoCs and templates FIRST using a **4-layer joint query** (`product + web/UI framework + runtime/server + auth/SDK library`) rather than only the top-level product name:
      - Exploit references & CVEs: `rg -il -e "<product>" -e "<framework>" -e "<runtime>" -e "<library>" /opt/pocs /root/nuclei-templates` (`exploitdb`, `Awesome-POC`, `exphub`, `tenable-poc`, `nuclei-templates`; run matched `nuclei -t <template>` directly when applicable).
      - Methodology & parser quirks: `rg -i "<keyword>" /opt/cheatsheet` (`hacktricks`, `hacktricks-cloud`, `PayloadsAllTheThings`, `InternalAllTheThings`, `Active-Directory-Exploitation-Cheat-Sheet`).
-   - **Environment-Provided Assets Before Synthetic Generation**: Before generating large synthetic test lists or probes, inspect curated resources already present in the runtime environment (wordlists under `/opt/wordlists`, templates/PoCs under `/opt/pocs` & `/opt/cheatsheet`) and run a tiny bounded head-sample smoke test first; expand only with targeted **Delta-only** candidates grounded in observed application rules. Run rate-controlled tools (`ffuf`/`hydra`, moderate threads) or pooled Python scripts rather than unpaced loops.
+   - **Environment-Provided Assets & 3-Tier CTF Wordlist Discipline**: Before generating large synthetic test lists or probes, inspect curated resources already present in the runtime environment (wordlists under `/opt/wordlists`, templates/PoCs under `/opt/pocs` & `/opt/cheatsheet`) and run a tiny bounded head-sample smoke test first. When credential verification is genuinely needed (after clearing unenumerated routes/leaks), follow a bounded **3-tier CTF wordlist strategy** rather than blind spraying:
+     1. *Tier 1 (Context-Seed Mangling, ~50–150 candidates)*: extract 5–12 target entity seeds (prompt/brand/product/company/hostnames, or `cewl -d 2 -m 4`) and expand with `rsmangler -p -m 6 -x 16`, `cupp -w`, or a short Python `seed × case × separator(@,#,!,_,"") × {2020..2026,123,123456,123!}` builder;
+     2. *Tier 2 (Compact Complexity-Aware Baseline, ~100–300 candidates)*: combine common defaults with enterprise complexity-compliant templates from `/opt/wordlists/` before full `rockyou`;
+     3. *Tier 3 (Constrained Mask Only)*: use `crunch` strictly when exact length/charset/prefix constraints are known.
+     Always pre-filter candidates against any observed length/character policy, probe 3–5 serial attempts first to detect lockouts/rate limits, and on new clues test strictly the **Delta-only** unseen candidates.
 
 ## 2. Container Execution Flow
 - **Workspace Isolation (NEVER Write to Shared `/tmp/`)**: Write ALL temporary scripts, wordlists, downloads, and scratch files strictly in the current working directory (`.`) or `$TMPDIR` — **NEVER write to shared `/tmp/`** (concurrent challenges share `/tmp/` and will overwrite each other's files).
