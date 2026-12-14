@@ -1,0 +1,19 @@
+imprints:
+  - id: container_intranet_tunnel_first
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_call_outcome
+      tool_names: [bash_pty, bash, shell]
+      args_regex: '(?i)\?[a-z0-9_-]+=[^\n]*(?:172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)'
+    require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)'
+    cancel_on_args_regex: '(?i)(?:\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost|socat)\b|record_kind.*lease)'
+    suppress_on_history_regex: '(?i)(?:127\.0\.0\.1:\d+\s*->|SOCKS5\s+listening|socks5://127\.0\.0\.1|proxychains4\s+-q\s+-f)'
+    body: |
+      Internal private-subnet access via stateless HTTP relay detected — establish a persistent bidirectional tunnel BEFORE further multi-service probing:
+      1. **Tunnel First**: Once command execution on the boundary host is available, deploy a persistent SOCKS5 proxy or TCP port forward (`chisel` reverse SOCKS5 in `mux_session`, `gost`, `suo5`, or a lightweight `socat`/Python forwarder on the boundary host) so all local tools (`curl --socks5-hostname`, `proxychains4 -q -f ./pc.conf`, `ssh`, `nmap`, `hydra`) reach internal TCP services directly without slow single-request relays.
+      2. **Register Live Handle Immediately**: Record the verified tunnel endpoint in `$QIOQIO_FRONTIER_SINK` (`{"record_kind":"lease","id":"tunnel_internal","lease_kind":"tunnel","handle":"socks5://127.0.0.1:1080","local_listen_addr":"127.0.0.1:1080","verify_cmd":"curl -sS --connect-timeout 3 --socks5-hostname 127.0.0.1:1080 http://<internal_host>/ -o /dev/null -w '%{http_code}'","notes":"persistent internal tunnel"}`) so every downstream worker reuses it immediately.
+      3. **Verify Before Fallback**: Check `active_assets` first; if an existing tunnel lease is active, reuse it directly instead of rebuilding ad-hoc scripts.

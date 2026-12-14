@@ -16,6 +16,7 @@ imprint_files:
   - imprints/curl-probe-diagnostics.yaml
   - imprints/rate-limit-backoff.yaml
   - imprints/ctf-wordlist-craft.yaml
+  - imprints/intranet-tunnel-first.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal
@@ -139,14 +140,17 @@ imprints:
     priority: high
     decay_turns: 1
     cooldown_turns: 8
-    max_fires_per_session: 1
+    max_fires_per_session: 2
     trigger:
       kind: worker_cold_start
     require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|jump[_-]?host|bastion|pivot\s+to\s+\d)'
-    suppress_on_history_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost)\b'
-    cancel_on_args_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost)\b'
+    suppress_on_history_regex: '(?i)(?:SOCKS5\s+listening|socks5://127\.0\.0\.1|proxychains4\s+-q\s+-f)'
+    cancel_on_args_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost|socat)\b'
     body: |
-      Multi-hop internal network context detected — prefer a persistent bidirectional proxy/tunnel managed in `mux_session` (`chisel`, `suo5`, `stowaway`, `ligolo-ng`, `sshuttle`, or `gost`) with a local `./pc.conf` for `proxychains4 -q -f ./pc.conf` (never edit `/etc/proxychains4.conf`), and record active tunnel leases in `$QIOQIO_FRONTIER_SINK`. Note: one-way stateless forwarding (such as `gopher://` or single-request HTTP proxies) cannot carry interactive/encrypted bidirectional sessions like SSH — establish boundary execution and a bidirectional tunnel first.
+      Multi-hop internal network context detected — prioritize building a persistent bidirectional tunnel/SOCKS5 proxy FIRST before running multi-target probes:
+      - Check `active_assets` first to reuse any already-active tunnel/forward handle.
+      - If no active tunnel exists and boundary execution is available, deploy a persistent bidirectional tunnel managed in `mux_session` (`chisel` reverse SOCKS5, `gost`, `suo5`, `stowaway`, `ligolo-ng`, `sshuttle`, or `socat`/Python TCP forwarder) with a local `./pc.conf` for `proxychains4 -q -f ./pc.conf` (never edit `/etc/proxychains4.conf`), and immediately register it via `$QIOQIO_FRONTIER_SINK` (`record_kind: "lease"`, including `local_listen_addr` and `verify_cmd`).
+      - Do NOT rely on stateless single-request HTTP/gopher relays for interactive/encrypted TCP protocols (SSH, FTP, DB sessions).
   - id: container_sqli_auth_tooling
     priority: normal
     decay_turns: 1
