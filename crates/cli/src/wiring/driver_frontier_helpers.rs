@@ -35,13 +35,16 @@ const SYNTH_FALLBACK_SUMMARY_CLIP_CHARS: usize = 360;
 const SYNTH_DIAG_PREVIEW_CHARS: usize = 240;
 const SYNTH_VALUE_CLIP_CHARS: usize = 220;
 const MAX_GOAL_ENDPOINTS: usize = 4;
+const SYNTH_DEEP_REPLAN_INTERVAL: u32 = 3;
+const SYNTH_DEEP_REPLAN_BACKLOG_THRESHOLD: usize = 20;
+const SYNTH_DEEP_REPLAN_INVARIANTS_THRESHOLD: usize = 10;
 
 /// Event-driven planning gear for the stateless `Synthesizer`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SynthesizerGear {
     /// Fast incremental delta triage (`new_verified_evidence`, `interesting_primitives_threshold`).
     Incremental,
-    /// Full-matrix curation & plateau replanning (`plateau_zero_gain_review`, exhaustion, final).
+    /// Full-matrix curation, self-correction & plateau replanning.
     #[default]
     DeepReplan,
 }
@@ -53,6 +56,28 @@ impl SynthesizerGear {
             | "frontier_exhausted_final_synthesis"
             | "budget_exhausted_final_curation" => Self::DeepReplan,
             _ => Self::Incremental,
+        }
+    }
+
+    /// Resolves effective synthesizer gear with periodic and congestion-driven self-correction:
+    /// escalates routine incremental triggers to `DeepReplan` after `SYNTH_DEEP_REPLAN_INTERVAL`
+    /// consecutive incremental passes, or when pending backlog / active invariants grow large.
+    pub(crate) fn resolve(
+        trigger_reason: &str,
+        consecutive_incremental: u32,
+        active_backlog: usize,
+        active_invariants: usize,
+    ) -> Self {
+        if Self::for_trigger(trigger_reason) == Self::DeepReplan {
+            return Self::DeepReplan;
+        }
+        if consecutive_incremental >= SYNTH_DEEP_REPLAN_INTERVAL
+            || active_backlog >= SYNTH_DEEP_REPLAN_BACKLOG_THRESHOLD
+            || active_invariants >= SYNTH_DEEP_REPLAN_INVARIANTS_THRESHOLD
+        {
+            Self::DeepReplan
+        } else {
+            Self::Incremental
         }
     }
 
@@ -1226,7 +1251,7 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
             "Mode=incremental_patch: Omit empty arrays. Focus strictly on emitting new_slices, new_invariants, or alias_overlays directly unlocked by the delta evidence above; skip retire_cells/merge_cells/supersede_evidence unless directly contradicted."
         }
         SynthesizerGear::DeepReplan => {
-            "Mode=deep_replan: Synthesize cross-branch chains from verified_evidence and spill pointers, merge alias cells, supersede contradicted non-deliverable facts, retire proven dead-ends, and emit orthogonal new_slices."
+            "Mode=deep_replan: Audit active_invariants and existing_frontier_cells for contradictions, completed-stage drift, or questionable premises. Retire rules via retire_invariants ONLY when already proven completed or directly contradicted by verified_evidence; when findings conflict or a premise looks uncertain/unverified, prefer emitting a concrete verification slice in new_slices (with linked_evidence_ids) or adjusting priority via reprioritize_cells so the next worker re-checks it with live tool output. Merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
         }
     };
     let mut hygiene_notes: Vec<String> = Vec::new();
@@ -1490,5 +1515,33 @@ mod tests {
         assert!(prompt.contains("Queue backlog is high (26 pending cells)"));
         assert!(prompt.contains("Output at most 2 genuinely NEW concrete slices"));
         assert!(prompt.contains("Active invariants count is high (11)"));
+    }
+
+    #[test]
+    fn synthesizer_gear_escalates_periodically_and_on_backlog_or_invariant_bloat() {
+        assert_eq!(
+            SynthesizerGear::resolve("new_verified_evidence", 0, 5, 4),
+            SynthesizerGear::Incremental
+        );
+        assert_eq!(
+            SynthesizerGear::resolve("new_verified_evidence", 2, 19, 9),
+            SynthesizerGear::Incremental
+        );
+        assert_eq!(
+            SynthesizerGear::resolve("new_verified_evidence", 3, 5, 4),
+            SynthesizerGear::DeepReplan
+        );
+        assert_eq!(
+            SynthesizerGear::resolve("interesting_primitives_threshold", 0, 20, 4),
+            SynthesizerGear::DeepReplan
+        );
+        assert_eq!(
+            SynthesizerGear::resolve("new_verified_evidence", 0, 5, 10),
+            SynthesizerGear::DeepReplan
+        );
+        assert_eq!(
+            SynthesizerGear::resolve("plateau_zero_gain_review", 0, 1, 0),
+            SynthesizerGear::DeepReplan
+        );
     }
 }

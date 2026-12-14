@@ -53,6 +53,7 @@ struct CompletedWorkerSlot {
 
 struct BackgroundSynthOutput {
     trigger_reason: String,
+    gear: SynthesizerGear,
     snapshot_version: u64,
     slice_cap: usize,
     result: Result<(TokenUsage, SynthesizerDirective, String)>,
@@ -128,6 +129,7 @@ pub(super) async fn run_continuous_frontier_pool(
     let mut zero_gain_completions: u32 = 0;
     let mut last_synthesized_primitives: usize = 0;
     let mut last_synth_completion: usize = 0;
+    let mut consecutive_incremental_synths: u32 = 0;
     let mut last_synth_summary: Option<String> = None;
     let mut termination = RunTermination::Completed;
     let mut goal_reached = false;
@@ -155,6 +157,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 total_usage,
                 total_steps,
                 &mut last_synthesized_version,
+                &mut consecutive_incremental_synths,
                 &mut last_synth_summary,
                 &mut goal_reached,
             )
@@ -174,7 +177,8 @@ pub(super) async fn run_continuous_frontier_pool(
                 if let Ok(synth_out) = handle.await {
                     let _ = handle_synth_output(
                         driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage,
-                        total_steps, &mut last_synthesized_version, &mut last_synth_summary,
+                        total_steps, &mut last_synthesized_version,
+                        &mut consecutive_incremental_synths, &mut last_synth_summary,
                         &mut goal_reached,
                     )
                     .await;
@@ -184,12 +188,13 @@ pub(super) async fn run_continuous_frontier_pool(
                 if telemetry.synthesizer_invocations == 0 || cur_ver > last_synthesized_version {
                     let synth_out = run_synthesizer_snapshot(
                         driver, goal_prompt, base_ctx, "budget_exhausted_final_curation",
-                        last_synthesized_version,
+                        last_synthesized_version, consecutive_incremental_synths,
                     )
                     .await;
                     let _ = handle_synth_output(
                         driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage,
-                        total_steps, &mut last_synthesized_version, &mut last_synth_summary,
+                        total_steps, &mut last_synthesized_version,
+                        &mut consecutive_incremental_synths, &mut last_synth_summary,
                         &mut goal_reached,
                     )
                     .await;
@@ -379,6 +384,7 @@ pub(super) async fn run_continuous_frontier_pool(
                         total_usage,
                         total_steps,
                         &mut last_synthesized_version,
+                        &mut consecutive_incremental_synths,
                         &mut last_synth_summary,
                         &mut goal_reached,
                     )
@@ -407,6 +413,7 @@ pub(super) async fn run_continuous_frontier_pool(
                     base_ctx,
                     "frontier_exhausted_final_synthesis",
                     last_synthesized_version,
+                    consecutive_incremental_synths,
                 )
                 .await;
                 if handle_synth_output(
@@ -418,6 +425,7 @@ pub(super) async fn run_continuous_frontier_pool(
                     total_usage,
                     total_steps,
                     &mut last_synthesized_version,
+                    &mut consecutive_incremental_synths,
                     &mut last_synth_summary,
                     &mut goal_reached,
                 )
@@ -462,6 +470,7 @@ pub(super) async fn run_continuous_frontier_pool(
                     total_usage,
                     total_steps,
                     &mut last_synthesized_version,
+                    &mut consecutive_incremental_synths,
                     &mut last_synth_summary,
                     &mut goal_reached,
                 )
@@ -596,6 +605,7 @@ pub(super) async fn run_continuous_frontier_pool(
                                     base_ctx,
                                     trigger_reason,
                                     last_synthesized_version,
+                                    consecutive_incremental_synths,
                                 )
                                 .await?,
                             );
@@ -606,6 +616,7 @@ pub(super) async fn run_continuous_frontier_pool(
                                 base_ctx,
                                 trigger_reason,
                                 last_synthesized_version,
+                                consecutive_incremental_synths,
                             )
                             .await;
                             if handle_synth_output(
@@ -617,6 +628,7 @@ pub(super) async fn run_continuous_frontier_pool(
                                 total_usage,
                                 total_steps,
                                 &mut last_synthesized_version,
+                                &mut consecutive_incremental_synths,
                                 &mut last_synth_summary,
                                 &mut goal_reached,
                             )
@@ -649,6 +661,7 @@ async fn spawn_background_synthesizer(
     base_ctx: &ExecutionContext,
     trigger_reason: &str,
     last_synthesized_version: u64,
+    consecutive_incremental: u32,
 ) -> Result<JoinHandle<BackgroundSynthOutput>> {
     let snapshot_version = current_ledger_version(base_ctx.blackboard.as_ref()).await?;
     let summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
@@ -661,7 +674,6 @@ async fn spawn_background_synthesizer(
     let artifacts = load_artifacts(base_ctx.blackboard.as_ref())
         .await
         .unwrap_or_default();
-    let gear = SynthesizerGear::for_trigger(trigger_reason);
     let active_backlog = existing_cells
         .iter()
         .filter(|c| {
@@ -673,6 +685,12 @@ async fn spawn_background_synthesizer(
             )
         })
         .count();
+    let gear = SynthesizerGear::resolve(
+        trigger_reason,
+        consecutive_incremental,
+        active_backlog,
+        invariants.len(),
+    );
     let effective_slice_cap =
         effective_synth_slice_cap(driver.config().max_slices_per_synthesis, active_backlog);
     let max_cells = match gear {
@@ -743,6 +761,7 @@ async fn spawn_background_synthesizer(
         .await;
         BackgroundSynthOutput {
             trigger_reason: reason,
+            gear,
             snapshot_version,
             slice_cap: effective_slice_cap,
             result,
@@ -756,6 +775,7 @@ async fn run_synthesizer_snapshot(
     base_ctx: &ExecutionContext,
     trigger_reason: &str,
     last_synthesized_version: u64,
+    consecutive_incremental: u32,
 ) -> BackgroundSynthOutput {
     match spawn_background_synthesizer(
         driver,
@@ -763,6 +783,7 @@ async fn run_synthesizer_snapshot(
         base_ctx,
         trigger_reason,
         last_synthesized_version,
+        consecutive_incremental,
     )
     .await
     {
@@ -770,6 +791,7 @@ async fn run_synthesizer_snapshot(
             Ok(out) => out,
             Err(err) => BackgroundSynthOutput {
                 trigger_reason: trigger_reason.to_owned(),
+                gear: SynthesizerGear::for_trigger(trigger_reason),
                 snapshot_version: last_synthesized_version,
                 slice_cap: driver.config().max_slices_per_synthesis.max(1),
                 result: Err(anyhow::anyhow!("synthesizer task join error: {err}")),
@@ -777,6 +799,7 @@ async fn run_synthesizer_snapshot(
         },
         Err(err) => BackgroundSynthOutput {
             trigger_reason: trigger_reason.to_owned(),
+            gear: SynthesizerGear::for_trigger(trigger_reason),
             snapshot_version: last_synthesized_version,
             slice_cap: driver.config().max_slices_per_synthesis.max(1),
             result: Err(err),
@@ -794,6 +817,7 @@ async fn handle_synth_output(
     total_usage: &mut TokenUsage,
     total_steps: &mut usize,
     last_synthesized_version: &mut u64,
+    consecutive_incremental_synths: &mut u32,
     last_synth_summary: &mut Option<String>,
     goal_reached: &mut bool,
 ) -> Result<bool> {
@@ -813,6 +837,13 @@ async fn handle_synth_output(
         }
     };
 
+    match synth_out.gear {
+        SynthesizerGear::DeepReplan => *consecutive_incremental_synths = 0,
+        SynthesizerGear::Incremental => {
+            *consecutive_incremental_synths = consecutive_incremental_synths.saturating_add(1);
+        }
+    }
+
     let slice_cap = synth_out.slice_cap.max(1);
     directive.new_slices.truncate(slice_cap);
     let synth_summary = directive
@@ -829,8 +860,9 @@ async fn handle_synth_output(
                 verifier: "frontier_synthesizer".to_owned(),
                 passed: true,
                 summary: format!(
-                    "trigger={} v{} +{} slices +{} inv ~{} merge ~{} reprio -{} sup -{} retire_cells -{} retire_inv | {synth_summary}",
+                    "trigger={} gear={} v{} +{} slices +{} inv ~{} merge ~{} reprio -{} sup -{} retire_cells -{} retire_inv | {synth_summary}",
                     synth_out.trigger_reason,
+                    synth_out.gear.as_str(),
                     synth_out.snapshot_version,
                     directive.new_slices.len(),
                     directive.new_invariants.len(),
