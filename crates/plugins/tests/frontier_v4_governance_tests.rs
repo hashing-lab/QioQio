@@ -526,7 +526,7 @@ fn real_cyber_skills_compile_modular_imprint_files_synthesizer_rules_and_new_tri
     assert!(
         zv_blocks
             .iter()
-            .any(|b| b.contains("PHP query/param mangling")),
+            .any(|b| b.contains("PHP variable-name normalization")),
         "ZeroVarianceStreak on HTTP/PHP context must push web parser quirks card"
     );
 }

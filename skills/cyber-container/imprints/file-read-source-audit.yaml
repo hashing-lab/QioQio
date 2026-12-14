@@ -2,17 +2,18 @@ imprints:
   - id: container_file_read_source_audit
     priority: high
     decay_turns: 1
-    cooldown_turns: 8
+    cooldown_turns: 6
     max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
-      regex: '(?:root:x:0:0:|127\.0\.0\.1\s+localhost)'
+      regex: '(?:root:x:0:0:|127\.0\.0\.1\s+localhost|<\?php\b|from\s+flask\s+import|\brequire\([''"]express[''"]\))'
     require_context_regex: '(?i)(?:file://|php://filter|\.\./|readfile|path\s+traversal|arbitrary\s+file|\blfi\b)'
-    cancel_on_args_regex: '(?i)(?:/var/www/html/|/etc/nginx/|/app/|sites-enabled|source_dump)'
+    suppress_on_history_regex: '(?i)artifact_kind["'':\s]+source_dump'
+    cancel_on_args_regex: '(?i)source_dump'
     body: |
-      Local file reading confirmed — switch immediately from black-box guessing to white-box source audit:
-      1. Read the web server configuration (e.g. `/etc/nginx/nginx.conf`, `/etc/nginx/sites-enabled/*`, `/etc/nginx/conf.d/*`, or `/proc/self/cmdline` + `/proc/self/cwd`) to locate the exact application document root.
-      2. Fetch the application's core source files (routing, auth, database config, proxy/admin handlers) in one batch, inspect them directly for logic/input/execution paths, and persist key source files to `$QIOQIO_ARTIFACTS_DIR` (`artifact_kind: "source_dump"`).
-      3. When forwarding internal network checks through a web proxy (e.g. PHP-FPM), keep concurrency low (`<= 2`) and bound timeouts so unreachable internal IPs never saturate backend workers; if HTTP returns `000` repeatedly, return `outcome="env_error"` instead of sleeping in a loop.
+      Local file reading confirmed — finish a complete white-box source audit BEFORE slow remote relay probing or black-box guessing:
+      1. Read the web server configuration (e.g. `/etc/nginx/nginx.conf`, `/etc/nginx/sites-enabled/*`, `/etc/nginx/conf.d/*`, or `/proc/self/cmdline` + `/proc/self/cwd`) to confirm the exact document root and all entry/admin/internal route paths.
+      2. Fetch ALL discovered application source files (entry scripts, auth/session helpers, database config, admin/handler modules, proxy/relay handlers) in ONE fast serial loop, persist them as `artifact_kind: "source_dump"` into `$QIOQIO_ARTIFACTS_DIR`, and run local `rg` static inspection for query construction, command/file-write paths, and credentials — prioritize upgrading read-only access into foothold execution + a persistent tunnel before probing multiple internal services.
+      3. When forwarding internal checks through a target-side web relay (e.g. PHP-FPM/Gunicorn), enforce strict serial execution (`concurrency=1`) and short timeouts (`--connect-timeout 3 -m 4`); never run parallel background relay sweeps against closed or slow internal ports.

@@ -8,9 +8,10 @@ imprints:
     trigger:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
-      regex: '(?i)(?:HTTP/\d(?:\.\d)?\s+(?:429|503)\b|too\s+many\s+(?:requests|connections|authentication\s+failures)|connection\s+reset\s+by\s+peer|connection\s+closed\s+by\s+(?:remote\s+host|\d+\.\d+\.\d+\.\d+)|kex_exchange_identification|maxstartups|rate\s*limit(?:ed|ing)?|temporarily\s+blocked|retry[- ]after:)'
-    cancel_on_args_regex: '(?i)(?:backoff|sleep\s+\d+|rate[_-]?limit)'
+      regex: '(?i)(?:HTTP/\d(?:\.\d)?\s+(?:429|503|504)\b|504\s+gateway\s+time-?out|too\s+many\s+(?:requests|connections|authentication\s+failures)|connection\s+reset\s+by\s+peer|connection\s+closed\s+by\s+(?:remote\s+host|\d+\.\d+\.\d+\.\d+)|kex_exchange_identification|maxstartups|rate\s*limit(?:ed|ing)?|temporarily\s+blocked|retry[- ]after:|operation\s+timed\s+out|connection\s+timed\s+out|\bHTTP=000\b)'
+    cancel_on_args_regex: '(?i)(?:backoff|sleep\s+\d+|rate[_-]?limit|kill_session)'
     body: |
-      Transport-layer rate limiting, connection resets, or service saturation detected:
-      - NEVER treat connection resets, timeouts, `429`/`503`, or handshake drops as genuine application-level negatives/rejections, and never keep hammering at the same concurrency.
-      - Drop immediately to serial execution (`concurrency=1`), measure the cooldown window once, and retry affected probes with paced backoff — cleanly separating transport/rate-limit errors from actual application responses.
+      Transport-layer rate limiting, connection resets, or backend worker-pool saturation detected:
+      - NEVER treat connection resets, `504`/timeouts, `HTTP=000`, `429`/`503`, or handshake drops as genuine application-level negatives, and never keep hammering at the same concurrency.
+      - Immediately cancel any concurrent background probe/relay loops (`mux_session(action="kill_session")`) that may be saturating a small target PHP-FPM/Gunicorn worker pool.
+      - Drop immediately to strict serial execution (`concurrency=1`) with short timeouts (`--connect-timeout 3 -m 4`), measure the recovery/cooldown window once, and retry affected probes with paced backoff (or return `outcome="env_error"` if the host remains persistently unreachable).
