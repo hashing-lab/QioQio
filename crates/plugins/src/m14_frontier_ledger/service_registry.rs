@@ -31,6 +31,50 @@ use super::ledger::{
 use super::matrix::{FrontierCellState, FrontierMatrix, derive_path_prefix, frontier_cell_key};
 
 pub const SERVICE_IDENTITY_KEY_PREFIX: &str = "frontier/service/";
+pub const ENVIRONMENT_EPOCH_KEY: &str = "frontier/meta/environment_epoch";
+
+/// Loads the last persisted opaque environment instance identifier (`environment_epoch`).
+pub async fn load_environment_epoch(store: &dyn BlackboardStore) -> CoreResult<Option<String>> {
+    let Some(entry) = store.read(ENVIRONMENT_EPOCH_KEY).await? else {
+        return Ok(None);
+    };
+    Ok(entry
+        .value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned))
+}
+
+/// Compares the caller-supplied opaque `current_epoch` against the last persisted epoch:
+/// - Returns `Ok(true)` ONLY when `current_epoch` is `Some(non_empty)` and matches the stored epoch
+///   (proving the same live environment instance is being reused across waves/rounds).
+/// - When `current_epoch` is `Some(non_empty)` and differs (or no epoch was stored yet), persists
+///   the new epoch and returns `Ok(false)`.
+/// - When `current_epoch` is `None`/empty, preserves fail-closed resume behavior (`Ok(false)`).
+pub async fn check_and_update_environment_epoch(
+    store: &dyn BlackboardStore,
+    current_epoch: Option<&str>,
+    author: &AgentId,
+) -> CoreResult<bool> {
+    let Some(epoch) = current_epoch.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    if let Some(prev) = load_environment_epoch(store).await?
+        && prev == epoch
+    {
+        return Ok(true);
+    }
+    let entry = BlackboardEntry::new(
+        ENVIRONMENT_EPOCH_KEY.to_owned(),
+        BlackboardLayer::Core,
+        BlackboardEntryKind::Fact,
+        serde_json::Value::String(epoch.to_owned()),
+        author.clone(),
+    );
+    store.write(entry).await?;
+    Ok(false)
+}
 
 /// Lightweight structural fingerprint identifying a logical service across container IP rotations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

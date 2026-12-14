@@ -1446,3 +1446,29 @@ async fn test_reusable_handle_sink_and_slice_handoff_projection() {
     let active_after = load_active_assets(&store).await.unwrap();
     assert!(active_after.is_empty(), "stale handle must be archived from active_assets");
 }
+
+#[tokio::test]
+async fn test_environment_epoch_controls_volatile_fence_idempotently() {
+    use crate::m14_frontier_ledger::service_registry::{
+        check_and_update_environment_epoch, load_environment_epoch,
+    };
+
+    let store = InMemoryBlackboardStore::new();
+    let author = AgentId::from_string("test-epoch");
+
+    // 1. Missing epoch always returns false (fail-closed default).
+    assert!(!check_and_update_environment_epoch(&store, None, &author).await.unwrap());
+    assert_eq!(load_environment_epoch(&store).await.unwrap(), None);
+
+    // 2. First time seeing epoch-1 persists it and returns false (fresh instance).
+    assert!(!check_and_update_environment_epoch(&store, Some("inst-1"), &author).await.unwrap());
+    assert_eq!(load_environment_epoch(&store).await.unwrap().as_deref(), Some("inst-1"));
+
+    // 3. Reusing the exact same epoch-1 returns true (skip volatile fence).
+    assert!(check_and_update_environment_epoch(&store, Some("inst-1"), &author).await.unwrap());
+
+    // 4. Switching to a new epoch-2 updates persisted epoch and returns false (run volatile fence).
+    assert!(!check_and_update_environment_epoch(&store, Some("inst-2"), &author).await.unwrap());
+    assert_eq!(load_environment_epoch(&store).await.unwrap().as_deref(), Some("inst-2"));
+    assert!(check_and_update_environment_epoch(&store, Some("inst-2"), &author).await.unwrap());
+}

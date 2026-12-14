@@ -89,6 +89,12 @@ pub struct FrontierDriverConfig {
     pub max_protocol_invariants: usize,
     pub async_synthesizer: bool,
     pub enable_service_rebind: bool,
+    /// Optional opaque identifier of the live external environment instance (`QIOQIO_ENV_EPOCH`).
+    /// When unchanged across resumed invocations, skips volatile fencing to preserve live handles.
+    pub environment_epoch: Option<String>,
+    /// Opt-in capability flag (`QIOQIO_ENV_RESETTABLE=1`) advertising to the Synthesizer that the
+    /// outer orchestrator supports resetting a corrupted/locked environment on demand.
+    pub environment_resettable: bool,
 }
 
 impl Default for FrontierDriverConfig {
@@ -126,6 +132,8 @@ impl Default for FrontierDriverConfig {
             max_protocol_invariants: MAX_PROTOCOL_INVARIANTS,
             async_synthesizer: true,
             enable_service_rebind: true,
+            environment_epoch: None,
+            environment_resettable: false,
         }
     }
 }
@@ -215,6 +223,14 @@ impl FrontierDriverConfig {
             max_protocol_invariants: m14.max_protocol_invariants.max(1),
             async_synthesizer: m14.enable_async_synthesizer,
             enable_service_rebind: m14.enable_service_rebind,
+            environment_epoch: std::env::var("QIOQIO_ENV_EPOCH")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            environment_resettable: std::env::var("QIOQIO_ENV_RESETTABLE")
+                .ok()
+                .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
         }
     }
 }
@@ -409,35 +425,56 @@ impl FrontierDriver {
         }
 
         // Wave 0: Objective resume OR deterministic static seed OR single cold seed probe.
+        let same_environment_epoch = qioqio_plugins::m14_frontier_ledger::check_and_update_environment_epoch(
+            base_ctx.blackboard.as_ref(),
+            self.config.environment_epoch.as_deref(),
+            &base_ctx.agent_id,
+        )
+        .await
+        .unwrap_or(false);
         let initial_summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
         if initial_summary.total > 0 {
-            let static_hosts: BTreeSet<String> = goal_endpoints
-                .iter()
-                .filter_map(|ep| extract_target_host(ep))
-                .map(|h| normalize_host_key(&h))
-                .filter(|h| !h.is_empty())
-                .collect();
-            if let Ok(fence) = apply_volatile_binding_fence(
-                base_ctx.blackboard.as_ref(),
-                &static_hosts,
-                &base_ctx.agent_id,
-            )
-            .await
-                && (fence.cells_fenced > 0 || fence.leases_invalidated > 0)
-            {
+            if same_environment_epoch {
                 emit_m14_ledger_log(
                     base_ctx.session.as_ref(),
                     &base_ctx.agent_id,
                     "m14_volatile_fence",
                     format!(
-                        "fenced {} volatile cells across {} hosts (invalidated {} prior ephemeral leases)",
-                        fence.cells_fenced,
-                        fence.fenced_hosts.len(),
-                        fence.leases_invalidated
+                        "skipped volatile fence (same environment_epoch={})",
+                        self.config.environment_epoch.as_deref().unwrap_or("")
                     ),
                     Vec::new(),
                 )
                 .await;
+            } else {
+                let static_hosts: BTreeSet<String> = goal_endpoints
+                    .iter()
+                    .filter_map(|ep| extract_target_host(ep))
+                    .map(|h| normalize_host_key(&h))
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                if let Ok(fence) = apply_volatile_binding_fence(
+                    base_ctx.blackboard.as_ref(),
+                    &static_hosts,
+                    &base_ctx.agent_id,
+                )
+                .await
+                    && (fence.cells_fenced > 0 || fence.leases_invalidated > 0)
+                {
+                    emit_m14_ledger_log(
+                        base_ctx.session.as_ref(),
+                        &base_ctx.agent_id,
+                        "m14_volatile_fence",
+                        format!(
+                            "fenced {} volatile cells across {} hosts (invalidated {} prior ephemeral leases)",
+                            fence.cells_fenced,
+                            fence.fenced_hosts.len(),
+                            fence.leases_invalidated
+                        ),
+                        Vec::new(),
+                    )
+                    .await;
+                }
             }
         }
         if initial_summary.total == 0 {

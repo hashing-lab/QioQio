@@ -155,12 +155,13 @@ pub use scheduler::{
     unlock_waiting_cells_on_lease,
 };
 pub use service_registry::{
-    EndpointMutability, ObservedServiceEndpoint, SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint,
-    ServiceIdentityRecord, ServiceRebindReport, VolatileFenceReport, apply_volatile_binding_fence,
-    archive_vanished_volatile_cells, invalidate_ephemeral_leases_on_resume,
-    load_service_identities, match_and_rebind_rotated_services, rebind_service_endpoint,
-    rebind_service_endpoints_batch, register_service_identity, release_rebind_fence_for_host,
-    service_identity_storage_key,
+    ENVIRONMENT_EPOCH_KEY, EndpointMutability, ObservedServiceEndpoint,
+    SERVICE_IDENTITY_KEY_PREFIX, ServiceFingerprint, ServiceIdentityRecord, ServiceRebindReport,
+    VolatileFenceReport, apply_volatile_binding_fence, archive_vanished_volatile_cells,
+    check_and_update_environment_epoch, invalidate_ephemeral_leases_on_resume,
+    load_environment_epoch, load_service_identities, match_and_rebind_rotated_services,
+    rebind_service_endpoint, rebind_service_endpoints_batch, register_service_identity,
+    release_rebind_fence_for_host, service_identity_storage_key,
 };
 pub use sink::{
     DEFAULT_SINK_DIMENSIONS, FRONTIER_SINK_ENV_VAR, FrontierSinkRecord, FrontierSinkReport,

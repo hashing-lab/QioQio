@@ -96,6 +96,7 @@ pub(crate) struct SynthesizerPromptLimits {
     pub max_evidence: usize,
     pub max_slices: usize,
     pub gear: SynthesizerGear,
+    pub environment_resettable: bool,
 }
 
 impl Default for SynthesizerPromptLimits {
@@ -105,6 +106,7 @@ impl Default for SynthesizerPromptLimits {
             max_evidence: DEFAULT_SYNTH_MAX_EVIDENCE,
             max_slices: 6,
             gear: SynthesizerGear::DeepReplan,
+            environment_resettable: false,
         }
     }
 }
@@ -161,6 +163,10 @@ pub(crate) struct SynthesizerDirective {
     pub update_artifact_status: Vec<UpdateArtifactStatusSpec>,
     #[serde(default)]
     pub goal_complete: bool,
+    #[serde(default)]
+    pub reset_environment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_reason: Option<String>,
     #[serde(default)]
     pub final_summary: Option<String>,
 }
@@ -554,6 +560,7 @@ pub(crate) fn parse_synthesizer_directive_checked(
         "supersede_evidence",
         "update_artifact_status",
         "goal_complete",
+        "reset_environment",
         "final_summary",
     ];
     let slice = extract_json_slice(raw).ok_or_else(|| "no JSON object found in reply".to_owned())?;
@@ -643,6 +650,14 @@ pub(crate) fn parse_synthesizer_directive_checked(
             .get("goal_complete")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        reset_environment: map
+            .get("reset_environment")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        reset_reason: map
+            .get("reset_reason")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
         final_summary: map
             .get("final_summary")
             .and_then(serde_json::Value::as_str)
@@ -1284,8 +1299,18 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
     } else {
         format!(" {}", hygiene_notes.join(" "))
     };
+    let reset_directive = if limits.environment_resettable {
+        " Set `reset_environment`: true (with concise `reset_reason`) ONLY when verified evidence proves the external target environment is irreversibly corrupted, permanently locked out, or broken and must be recreated before the next round (leave false during normal progress so live state/handles are preserved)."
+    } else {
+        ""
+    };
+    let reset_schema_fields = if limits.environment_resettable {
+        ",\"reset_environment\":false,\"reset_reason\":\"<optional <=120 chars>\""
+    } else {
+        ""
+    };
     lines.push(format!(
-        "instructions: {gear_directive}{hygiene_suffix} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive}{hygiene_suffix}{reset_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false{reset_schema_fields},\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -1524,6 +1549,7 @@ mod tests {
                 max_evidence: 12,
                 max_slices: 6,
                 gear: SynthesizerGear::Incremental,
+                environment_resettable: false,
             },
         );
         assert!(prompt.contains("Queue backlog is high (26 pending cells)"));
@@ -1633,5 +1659,34 @@ mod tests {
         assert!(prompt.contains("verify=`curl -sS -i http://127.0.0.1:18080/health`"));
         assert!(prompt.contains("note=\"local port forward\""));
         assert!(prompt.contains("\"handoff\""));
+        assert!(
+            !prompt.contains("\"reset_environment\""),
+            "default non-resettable prompt must omit reset_environment field"
+        );
+
+        let resettable_prompt = render_synthesizer_prompt_delta_with_context(
+            "audit target",
+            "new_verified_evidence",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            SynthesizerPromptLimits {
+                environment_resettable: true,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(resettable_prompt.contains("\"reset_environment\""));
+        let reset_dir = parse_synthesizer_directive(
+            r#"{"reset_environment":true,"reset_reason":"account permanently locked","final_summary":"request reset"}"#,
+        );
+        assert!(reset_dir.reset_environment);
+        assert_eq!(
+            reset_dir.reset_reason.as_deref(),
+            Some("account permanently locked")
+        );
     }
 }

@@ -712,6 +712,7 @@ async fn spawn_background_synthesizer(
             max_evidence: driver.config().synth_max_evidence,
             max_slices: driver.config().max_slices_per_synthesis,
             gear,
+            environment_resettable: driver.config().environment_resettable,
         },
     );
     let is_final = trigger_reason == "frontier_exhausted_final_synthesis";
@@ -1122,6 +1123,26 @@ async fn handle_synth_output(
             )
             .await;
         }
+    }
+
+    if driver.config().environment_resettable && directive.reset_environment {
+        let reset_reason = directive
+            .reset_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("synthesizer recommended environment reset");
+        emit_m14_ledger_log(
+            base_ctx.session.as_ref(),
+            &synth_agent,
+            "environment_lifecycle",
+            format!(
+                "reset_recommended: {}",
+                reset_reason.chars().take(160).collect::<String>()
+            ),
+            Vec::new(),
+        )
+        .await;
     }
 
     *last_synthesized_version = (*last_synthesized_version).max(synth_out.snapshot_version);
