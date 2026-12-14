@@ -13,6 +13,7 @@ imprint_files:
   - imprints/stack-inventory-lookup.yaml
   - imprints/fastcgi-port9000.yaml
   - imprints/file-read-source-audit.yaml
+  - imprints/curl-probe-diagnostics.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal
@@ -197,6 +198,7 @@ imprints:
 - **Workspace Isolation (NEVER Write to Shared `/tmp/`)**: Write ALL temporary scripts, wordlists, downloads, and scratch files strictly in the current working directory (`.`) or `$TMPDIR` — **NEVER write to shared `/tmp/`** (concurrent challenges share `/tmp/` and will overwrite each other's files).
 - **Container Bridge Gateway Noise Isolation**: Default container bridge gateways (`default via x.x.x.1` in `ip route`, typically `.0.1`) often expose host/platform health-check ports rather than challenge assets. Unless target application code, config, or SSRF parameters explicitly point to the gateway IP, record it as `trust: "isolated_noise"` (`0.05`) and do NOT spend deep probing steps on it.
 - **Fast Triage First**: Fingerprint exposed ports, services, tech stack, auth mechanisms, and binaries immediately using direct `bash_pty` / `read` probes to capture low-hanging wins quickly.
+- **Diagnostic HTTP Probing (`curl`)**: Never run bare `curl -s` on diagnostic probes and treat a 0-byte body as proof of blocking. Always keep status codes, headers, and transport errors visible via `curl -sS -i --connect-timeout 3 -m 8` (or `-sS -o /dev/null -w 'HTTP=%{http_code} LEN=%{size_download} LOC=%{redirect_url}\n'` for batch sweeps). Avoid long serial `for ...; do curl ...` loops over unverified/unroutable hosts that hang until auto-detach; use short `--connect-timeout 3 -m 5` or bounded concurrent `python3`/`aiohttp`/`httpx` probes instead.
 - **Host-Scheduled Concurrency**: Multi-surface concurrency and single-carrier Focus escalation are managed automatically by the host `FrontierDriver` — do NOT call `spawn_subagent`, `pump_frontier_wave`, or `bb_write`; stream new surfaces, facts, scripts, and detached tunnel leases directly to `$QIOQIO_FRONTIER_SINK`.
 - **Respect Time Budget**: Watch `[Slice Budget: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.
 

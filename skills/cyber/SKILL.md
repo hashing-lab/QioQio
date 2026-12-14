@@ -71,7 +71,7 @@ imprints:
     body: |
       A shell command timed out or auto-detached. Do NOT sleep/poll in bash_pty:
       - Inspect/control detached job: `mux_session(action="capture_pane", session_id="bg_1")` or `mux_session(action="kill_session", session_id="bg_1")`
-      - Bound synchronous network/scan probes (`curl -m 10 ...`, `timeout 20 ...`) or pass `background: true` and pivot to orthogonal surfaces.
+      - Bound synchronous network/scan probes (`curl -sS -i --connect-timeout 3 -m 8 ...`, `timeout 20 ...`) or pass `background: true` and pivot to orthogonal surfaces.
   - id: cyber_spill_inspect
     priority: high
     decay_turns: 1

@@ -1,0 +1,17 @@
+imprints:
+  - id: container_curl_silent_empty_diag
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_call_outcome
+      tool_names: [bash_pty, bash, shell]
+      args_regex: '(?i)\bcurl\b'
+      empty_output: true
+    cancel_on_args_regex: '(?i)(?:\bcurl\b[^\n]*(?:-[a-zA-Z]*[iDvIoOw]\b|--include\b|--dump-header\b|--write-out\b|--verbose\b|--head\b|--output\b)|(?:\s>\s*\S|\|\s*tee\b))'
+    body: |
+      `curl` produced empty stdout without headers, status code, or stderr — never assume a silent 0-byte body means a route, parameter, or scheme is blocked:
+      - Re-run with `curl -sS -i --connect-timeout 3 -m 8 ...` (or `curl -sS -D - -o /dev/null -w 'HTTP=%{http_code} LEN=%{size_download} LOC=%{redirect_url}\n' ...`) to distinguish `302` redirects, `400`/`403` rejections, `200` empty/stripped bodies, and transport/DNS errors (`000`).
+      - For multi-URL sweeps, avoid long serial `for ...; do curl ...` loops that stall on unreachable hosts; use short `--connect-timeout 3 -m 5` or bounded concurrent `python3`/`aiohttp`/`httpx` probes.
