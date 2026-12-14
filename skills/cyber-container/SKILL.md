@@ -142,7 +142,7 @@ imprints:
     suppress_on_history_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost)\b'
     cancel_on_args_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost)\b'
     body: |
-      Multi-hop internal network context detected — prefer a persistent proxy/tunnel managed in `mux_session` (`chisel`, `suo5`, `stowaway`, `ligolo-ng`, `sshuttle`, or `gost`) with a local `./pc.conf` for `proxychains4 -q -f ./pc.conf` (never edit `/etc/proxychains4.conf`), and record active tunnel leases in `$QIOQIO_FRONTIER_SINK`.
+      Multi-hop internal network context detected — prefer a persistent bidirectional proxy/tunnel managed in `mux_session` (`chisel`, `suo5`, `stowaway`, `ligolo-ng`, `sshuttle`, or `gost`) with a local `./pc.conf` for `proxychains4 -q -f ./pc.conf` (never edit `/etc/proxychains4.conf`), and record active tunnel leases in `$QIOQIO_FRONTIER_SINK`. Note: one-way stateless forwarding (such as `gopher://` or single-request HTTP proxies) cannot carry interactive/encrypted bidirectional sessions like SSH — establish boundary execution and a bidirectional tunnel first.
   - id: container_sqli_auth_tooling
     priority: normal
     decay_turns: 1

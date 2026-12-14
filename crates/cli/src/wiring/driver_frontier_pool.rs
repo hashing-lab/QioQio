@@ -33,8 +33,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
 use super::driver_frontier_helpers::{
     SynthCallParams, SynthesizerDirective, SynthesizerGear, SynthesizerPromptLimits,
-    complete_synthesizer_with_repair, render_synthesizer_prompt_delta_with_context,
-    resolve_relative_surface_uri, resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
+    complete_synthesizer_with_repair, effective_synth_slice_cap,
+    render_synthesizer_prompt_delta_with_context, resolve_relative_surface_uri,
+    resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
 };
 use super::driver_frontier_seed::stamp_local_surface_origin_host;
 use super::timeout_scale::effective_synth_timeout_ms;
@@ -53,6 +54,7 @@ struct CompletedWorkerSlot {
 struct BackgroundSynthOutput {
     trigger_reason: String,
     snapshot_version: u64,
+    slice_cap: usize,
     result: Result<(TokenUsage, SynthesizerDirective, String)>,
 }
 
@@ -660,6 +662,19 @@ async fn spawn_background_synthesizer(
         .await
         .unwrap_or_default();
     let gear = SynthesizerGear::for_trigger(trigger_reason);
+    let active_backlog = existing_cells
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.state,
+                FrontierCellState::Uncovered
+                    | FrontierCellState::ReopenCandidate { .. }
+                    | FrontierCellState::EnvError { .. }
+            )
+        })
+        .count();
+    let effective_slice_cap =
+        effective_synth_slice_cap(driver.config().max_slices_per_synthesis, active_backlog);
     let max_cells = match gear {
         SynthesizerGear::Incremental => driver.config().synth_incremental_max_cells,
         SynthesizerGear::DeepReplan => driver.config().synth_max_cells,
@@ -729,6 +744,7 @@ async fn spawn_background_synthesizer(
         BackgroundSynthOutput {
             trigger_reason: reason,
             snapshot_version,
+            slice_cap: effective_slice_cap,
             result,
         }
     }))
@@ -755,12 +771,14 @@ async fn run_synthesizer_snapshot(
             Err(err) => BackgroundSynthOutput {
                 trigger_reason: trigger_reason.to_owned(),
                 snapshot_version: last_synthesized_version,
+                slice_cap: driver.config().max_slices_per_synthesis.max(1),
                 result: Err(anyhow::anyhow!("synthesizer task join error: {err}")),
             },
         },
         Err(err) => BackgroundSynthOutput {
             trigger_reason: trigger_reason.to_owned(),
             snapshot_version: last_synthesized_version,
+            slice_cap: driver.config().max_slices_per_synthesis.max(1),
             result: Err(err),
         },
     }
@@ -795,7 +813,7 @@ async fn handle_synth_output(
         }
     };
 
-    let slice_cap = driver.config().max_slices_per_synthesis.max(1);
+    let slice_cap = synth_out.slice_cap.max(1);
     directive.new_slices.truncate(slice_cap);
     let synth_summary = directive
         .final_summary

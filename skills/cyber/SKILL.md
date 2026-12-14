@@ -33,6 +33,8 @@ synthesizer_rules:
   - "Profile before complex speculation: when static structure is stripped or partially opaque, prioritize empirical distribution profiling or white-box control-flow/runtime extraction ahead of speculative external algorithm sweeps."
   - "Non-destructive endpoint rotation: when evidence shows an endpoint rotated or an old host now serves an unrelated application stack, emit an append-only alias_overlays entry (active_prefix -> supersedes_prefix) rather than re-dispatching obsolete hosts."
   - "Sealed deliverable discipline: never emit new slices targeting endpoints that already produced sealed deliverables; reuse captured credentials/pivots strictly to reach remaining uncaptured objectives."
+  - "Protocol-layering discipline: one-way stateless forwarding (such as HTTP/gopher proxy endpoints) cannot carry stateful bidirectional encrypted protocols (SSH, RDP, interactive TLS/DB sessions). When internal interactive services are unreachable directly, prioritize establishing execution on the boundary host and deploying a persistent bidirectional tunnel/proxy rather than emitting single-shot forwarding slices to interactive ports."
+  - "Active invariant hygiene: proactively remove obsolete or completed-stage rules via `retire_invariants` (keeping active invariants compact, <= 8) so planning context stays focused on the active phase."
 prohibitions:
   on_reasoning_guard:
     - "PROHIBITED: Never hand-simulate multi-byte transforms, cipher/encoding math, checksums, disassembly traces, or candidate tables in thought text. Immediately offload all computation, sweeps, and verification to a short Python script via bash_pty."

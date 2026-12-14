@@ -910,6 +910,19 @@ pub(crate) fn render_synthesizer_prompt_delta(
     )
 }
 
+/// Computes queue-aware slice expansion cap so large pending backlogs prioritize
+/// convergence (`reprioritize_cells`/`merge_cells`/`retire_cells`) over unbounded fan-out.
+pub(crate) fn effective_synth_slice_cap(base_cap: usize, active_backlog: usize) -> usize {
+    let cap = base_cap.max(1);
+    if active_backlog >= 24 {
+        cap.min(2)
+    } else if active_backlog >= 12 {
+        cap.min(3)
+    } else {
+        cap
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_synthesizer_prompt_delta_with_context(
     goal_prompt: &str,
@@ -925,7 +938,19 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
 ) -> String {
     let max_cells = limits.max_cells.max(4);
     let max_evidence = limits.max_evidence.max(4);
-    let slice_cap = limits.max_slices.max(1);
+    let active_backlog = existing_cells
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.state,
+                FrontierCellState::Uncovered
+                    | FrontierCellState::ReopenCandidate { .. }
+                    | FrontierCellState::EnvError { .. }
+            )
+        })
+        .count();
+    let slice_cap = effective_synth_slice_cap(limits.max_slices, active_backlog);
+    let active_inv_count = invariants.len();
     let mut lines = vec![
         "<frontier_synthesizer_slice>".to_owned(),
         format!("trigger: {trigger_reason}"),
@@ -1204,8 +1229,24 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
             "Mode=deep_replan: Synthesize cross-branch chains from verified_evidence and spill pointers, merge alias cells, supersede contradicted non-deliverable facts, retire proven dead-ends, and emit orthogonal new_slices."
         }
     };
+    let mut hygiene_notes: Vec<String> = Vec::new();
+    if active_backlog >= 12 {
+        hygiene_notes.push(format!(
+            "Queue backlog is high ({active_backlog} pending cells): prioritize reprioritize_cells, merge_cells, or retire_cells to converge the queue before expanding."
+        ));
+    }
+    if active_inv_count >= 10 {
+        hygiene_notes.push(format!(
+            "Active invariants count is high ({active_inv_count}): prune obsolete or completed-stage keys via retire_invariants to keep planning context compact."
+        ));
+    }
+    let hygiene_suffix = if hygiene_notes.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", hygiene_notes.join(" "))
+    };
     lines.push(format!(
-        "instructions: {gear_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`) and `linked_evidence_ids` bind new slices to causal evidence. Use `reprioritize_cells` to non-destructively promote high-value targets or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive}{hygiene_suffix} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`) and `linked_evidence_ids` bind new slices to causal evidence. Use `reprioritize_cells` to non-destructively promote high-value targets or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -1384,5 +1425,70 @@ mod tests {
             Some(qioqio_plugins::m14_frontier_ledger::PriorityTier::High)
         );
         assert_eq!(dir.new_slices[0].linked_evidence_ids, vec!["prim-1"]);
+    }
+
+    #[test]
+    fn synth_slice_cap_applies_queue_backpressure_and_invariant_hygiene_notes() {
+        assert_eq!(effective_synth_slice_cap(6, 0), 6);
+        assert_eq!(effective_synth_slice_cap(6, 11), 6);
+        assert_eq!(effective_synth_slice_cap(6, 12), 3);
+        assert_eq!(effective_synth_slice_cap(6, 23), 3);
+        assert_eq!(effective_synth_slice_cap(6, 24), 2);
+        assert_eq!(effective_synth_slice_cap(2, 30), 2);
+        assert_eq!(effective_synth_slice_cap(1, 30), 1);
+
+        let now = Utc::now();
+        let cells: Vec<FrontierCell> = (0..26)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "cell_key": format!("frontier/cell/s{i}/d"),
+                    "surface_key": format!("http://10.0.0.1/s{i}"),
+                    "dimension": "dataflow_and_input",
+                    "path_prefix": "/",
+                    "state": { "state": "uncovered" },
+                    "base_priority": 1.0,
+                    "trust": "confirmed",
+                    "updated_at": now.to_rfc3339(),
+                }))
+                .expect("valid FrontierCell fixture")
+            })
+            .collect();
+        let invs: Vec<ProtocolInvariant> = (0..11)
+            .map(|i| ProtocolInvariant {
+                id: format!("inv-id-{i}"),
+                key: format!("inv_{i}"),
+                rule: format!("rule {i}"),
+                scope: qioqio_plugins::m14_frontier_ledger::InvariantScope::Global,
+                priority: qioqio_plugins::m14_frontier_ledger::InvariantPriority::Normal,
+                evidence_event_id: Some(format!("ev-{i}")),
+                author: AgentId::from_string("synth"),
+                updated_at: now,
+            })
+            .collect();
+        let summary = FrontierSummary {
+            total: 26,
+            confirmed_uncovered: 26,
+            ..Default::default()
+        };
+        let prompt = render_synthesizer_prompt_delta_with_context(
+            "audit target",
+            "interesting_primitives_threshold",
+            &summary,
+            &cells,
+            &invs,
+            &[],
+            &[],
+            &[],
+            0,
+            SynthesizerPromptLimits {
+                max_cells: 24,
+                max_evidence: 12,
+                max_slices: 6,
+                gear: SynthesizerGear::Incremental,
+            },
+        );
+        assert!(prompt.contains("Queue backlog is high (26 pending cells)"));
+        assert!(prompt.contains("Output at most 2 genuinely NEW concrete slices"));
+        assert!(prompt.contains("Active invariants count is high (11)"));
     }
 }
