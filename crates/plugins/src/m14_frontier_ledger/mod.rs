@@ -119,9 +119,9 @@ pub use ledger::{
 pub use matrix::{
     DECOY_FLOOR, DEFAULT_CIRCUIT_BREAKER_STRIKES, DEFAULT_MAX_ENV_ERROR_RETRIES, DEFAULT_PRIORITY,
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
-    FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, INFERRED_PRIORITY,
-    SEALED_DELIVERABLE_META_KEY, derive_path_prefix, frontier_cell_key,
-    is_shallow_syntax_or_gateway_error, load_frontier_summary,
+    FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, HANDOFF_META_KEY,
+    INFERRED_PRIORITY, SEALED_DELIVERABLE_META_KEY, SliceHandoff, derive_path_prefix,
+    frontier_cell_key, is_shallow_syntax_or_gateway_error, load_frontier_summary,
 };
 pub use policy::{
     BoostReason, DispatchTier, ENV_ERROR_DECAY_BASE, EXPONENTIAL_DECAY_BASE,

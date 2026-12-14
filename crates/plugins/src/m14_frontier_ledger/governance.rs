@@ -158,6 +158,15 @@ pub struct AssetLeaseRecord {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_artifact_id: Option<String>,
+    /// Optional deterministic one-line liveness/reuse check command for downstream workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+    /// Timestamp when this reusable handle was last confirmed live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<DateTime<Utc>>,
+    /// Concise domain-agnostic usage note (clipped <= 200 chars) explaining how to reuse the handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     #[serde(default)]
     pub ledger_version: u64,
     pub updated_at: DateTime<Utc>,
@@ -202,10 +211,14 @@ pub async fn register_asset_lease(
     if record.lease_kind.is_none() {
         record.lease_kind = Some(AssetLeaseKind::from_kind_str(&record.kind));
     }
+    let now = Utc::now();
     if record.status == AssetStatus::Active {
         record.ledger_version = bump_ledger_version(store, author).await?;
+        if record.last_verified_at.is_none() {
+            record.last_verified_at = Some(now);
+        }
     }
-    record.updated_at = Utc::now();
+    record.updated_at = now;
     let key = asset_lease_storage_key(&record.id);
     let layer = if record.status == AssetStatus::Active {
         BlackboardLayer::Core

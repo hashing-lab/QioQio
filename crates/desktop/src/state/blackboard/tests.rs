@@ -235,6 +235,9 @@ fn reads_sqlite_wal_store_with_ledger_frontier_governance_and_exports_dag_html()
             invalidated_reason: Some("401 Unauthorized".to_owned()),
             expires_at: None,
             refresh_artifact_id: None,
+            verify_cmd: None,
+            last_verified_at: None,
+            notes: None,
             ledger_version: 0,
             updated_at: now,
         };

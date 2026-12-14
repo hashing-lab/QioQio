@@ -39,6 +39,7 @@ synthesizer_rules:
   - "Extension-aware endpoint discovery: when a web target exposes a server-side runtime extension (`.php`, `.jsp`, `.aspx`, etc.), ensure directory/file discovery includes matching extensions (e.g. `-e .php,.bak,.txt,.json`) before concluding surface enumeration."
   - "File-read to white-box source audit: once local or arbitrary file reading is verified on a web host, immediately prioritize white-box inspection of server config and application source files (persisted as `source_dump` artifacts) to analyze auth, database, and handler logic directly rather than continuing black-box form guessing."
   - "Proxy concurrency & restart resilience: keep forwarding concurrency low (<= 2) when probing unreachable internal addresses through an application proxy to avoid saturating backend worker pools; after a target container restarts, replay prior verified setup steps to refresh sessions, runtime state, and internal network mappings before probing downstream hosts."
+  - "Pre-flight handoff & active-handle continuity: when emitting `new_slices` or promoting targets via `reprioritize_cells`, attach a concise `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) pointing to verified active handles/artifacts and known pitfalls (rate limits, exhausted branches) so downstream workers start directly on the strongest established channel."
 prohibitions:
   on_reasoning_guard:
     - "PROHIBITED: Never hand-simulate multi-byte transforms, cipher/encoding math, checksums, disassembly traces, or candidate tables in thought text. Immediately offload all computation, sweeps, and verification to a short Python script via bash_pty."
@@ -112,6 +113,7 @@ imprints:
       Focus gear active — stream discoveries in real time to `$QIOQIO_FRONTIER_SINK` so progress survives wrap-up:
       - Evidence: `echo '{"record_kind":"evidence","key":"<k>","kind":"interesting_primitive","target":"<t>","value":{...},"reopen_scope":"cross_surface"}' >> "$QIOQIO_FRONTIER_SINK"`
       - Reusable working script: `echo '{"record_kind":"artifact","artifact_kind":"verified_script","source_path":"solve.py"}' >> "$QIOQIO_FRONTIER_SINK"`
+      - Reusable live handle/channel: `echo '{"record_kind":"lease","id":"<id>","lease_kind":"tunnel|proxy|session_credential|other","handle":"<endpoint_or_cmd>","target":"<host>","verify_cmd":"<1-line check>","notes":"<concise usage>"}' >> "$QIOQIO_FRONTIER_SINK"`
 ---
 
 # Cyber Operations & Deterministic Frontier Playbook

@@ -362,6 +362,9 @@ async fn test_2_revocable_privilege_lease_excludes_consumers_differentiates_aspe
             invalidated_reason: None,
             expires_at: None,
             refresh_artifact_id: None,
+            verify_cmd: None,
+            last_verified_at: None,
+            notes: None,
             ledger_version: 0,
             updated_at: Utc::now(),
         },
@@ -702,6 +705,7 @@ async fn test_4_bounded_score_invariants_deferred_tier_no_max_ratchet_and_reprio
             dimension: Some("dataflow_and_input".to_owned()),
             priority_tier: PriorityTier::Deferred,
             reason: "low yield defer".to_owned(),
+            handoff: None,
         }],
         v_before_reprio,
         &author,
@@ -729,6 +733,7 @@ async fn test_4_bounded_score_invariants_deferred_tier_no_max_ratchet_and_reprio
             dimension: Some("dataflow_and_input".to_owned()),
             priority_tier: PriorityTier::High,
             reason: "stale attempt".to_owned(),
+            handoff: None,
         }],
         v_before_reprio,
         &author,
@@ -1163,6 +1168,9 @@ fn test_9_expired_asset_lease_renders_refresh_label_and_is_excluded_from_scoring
         invalidated_reason: None,
         expires_at: Some(now - ChronoDuration::minutes(5)),
         refresh_artifact_id: Some("verified_script-abc123def456".to_owned()),
+        verify_cmd: None,
+        last_verified_at: None,
+        notes: None,
         ledger_version: 20,
         updated_at: now - ChronoDuration::minutes(10),
     };
@@ -1180,6 +1188,9 @@ fn test_9_expired_asset_lease_renders_refresh_label_and_is_excluded_from_scoring
         invalidated_reason: None,
         expires_at: Some(now - ChronoDuration::seconds(1)),
         refresh_artifact_id: None,
+        verify_cmd: None,
+        last_verified_at: None,
+        notes: None,
         ledger_version: 21,
         updated_at: now - ChronoDuration::minutes(5),
     };
@@ -1197,6 +1208,9 @@ fn test_9_expired_asset_lease_renders_refresh_label_and_is_excluded_from_scoring
         invalidated_reason: None,
         expires_at: Some(now + ChronoDuration::minutes(30)),
         refresh_artifact_id: None,
+        verify_cmd: None,
+        last_verified_at: None,
+        notes: None,
         ledger_version: 10,
         updated_at: now,
     };
@@ -1272,4 +1286,163 @@ fn test_9_expired_asset_lease_renders_refresh_label_and_is_excluded_from_scoring
         slice.contains("[EXPIRED — refresh before reuse]"),
         "worker prompt must show generic EXPIRED warning when no refresh_artifact_id:\n{slice}"
     );
+}
+
+#[tokio::test]
+async fn test_reusable_handle_sink_and_slice_handoff_projection() {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    use crate::m11_multi_agent_orchestrator::slice_projection::{
+        SliceProjectionConfig, SliceProjectionInput, render_probe_slice_structured,
+    };
+    use crate::m14_frontier_ledger::governance::load_active_assets;
+    use crate::m14_frontier_ledger::matrix::SliceHandoff;
+    use crate::m14_frontier_ledger::policy::FrontierWavePhase;
+    use crate::m14_frontier_ledger::sink::{ingest_frontier_records, ingest_frontier_sink_delta};
+
+    let store = InMemoryBlackboardStore::new();
+    let author = AgentId::from_string("test-handoff");
+    let tmp = tempfile::tempdir().unwrap();
+    let sink_path = tmp.path().join("frontier_sink.jsonl");
+
+    // 1. Register a reusable handle via `record_kind: "handle"` alias with verify_cmd + notes.
+    let line1 = serde_json::json!({
+        "record_kind": "handle",
+        "id": "fwd-port-18080",
+        "lease_kind": "tunnel",
+        "handle": "127.0.0.1:18080 -> svc-b:8080",
+        "target": "10.0.0.5:8080",
+        "local_listen_addr": "127.0.0.1:18080",
+        "verify_cmd": "curl -sS -i --connect-timeout 2 http://127.0.0.1:18080/health",
+        "notes": "reusable bidirectional local forward to service B"
+    });
+    std::fs::write(&sink_path, format!("{line1}\n")).unwrap();
+    let cursors = StdMutex::new(HashMap::new());
+    let rep = ingest_frontier_sink_delta(
+        &store,
+        &sink_path,
+        &cursors,
+        &["state_and_identity"],
+        Some("ev-handle-1"),
+        &author,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.leases_registered, 1);
+
+    let active = load_active_assets(&store).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, "fwd-port-18080");
+    assert!(active[0].last_verified_at.is_some());
+    assert!(active[0].verify_cmd.as_deref().unwrap().contains("18080/health"));
+    assert!(active[0].notes.as_deref().unwrap().contains("bidirectional"));
+
+    // 2. Upsert a slice with Synthesizer pre-flight handoff, then update via reprioritize_cells.
+    let handoff = SliceHandoff {
+        reuse_handles: vec!["fwd-port-18080".to_owned()],
+        starting_artifact: Some("scripts/client_helper.py".to_owned()),
+        avoid_pitfalls: vec!["service B rate-limits concurrent bursts; use serial backoff".to_owned()],
+    };
+    ingest_frontier_records(
+        &store,
+        &[FrontierSinkRecord {
+            uri: "http://10.0.0.5:8080/api".to_owned(),
+            dims: vec!["state_and_identity".to_owned()],
+            trust: FrontierTrust::Confirmed,
+            priority_tier: Some(PriorityTier::High),
+            handoff: Some(handoff.clone()),
+            ..Default::default()
+        }],
+        &["state_and_identity"],
+        Some("ev-synth-1"),
+        &author,
+    )
+    .await
+    .unwrap();
+
+    let cell = FrontierMatrix::get_cell(&store, "http://10.0.0.5:8080/api", "state_and_identity")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cell.handoff(), Some(handoff));
+
+    // Render cold worker slice and verify both focus handoff + pinned active_assets appear cleanly.
+    let slice = render_probe_slice_structured(SliceProjectionInput {
+        cell: &cell,
+        phase: FrontierWavePhase::BreadthFirst,
+        mission_context: None,
+        invariants: &[],
+        active_assets: &active,
+        artifacts: &[],
+        prior_invocations: &[],
+        evidence: &[],
+        curations: &[],
+        fallback_core_facts: &[],
+        iron_rules: &[],
+        max_steps: 8,
+        work_dir: None,
+        artifacts_dir: None,
+        config: SliceProjectionConfig::default(),
+    });
+    assert!(slice.contains("handoff (synthesizer pre-flight guidance"));
+    assert!(slice.contains("reuse_handles: fwd-port-18080"));
+    assert!(slice.contains("starting_artifact: scripts/client_helper.py"));
+    assert!(slice.contains("avoid_pitfalls: service B rate-limits concurrent bursts"));
+    assert!(slice.contains("verify=`curl -sS -i --connect-timeout 2 http://127.0.0.1:18080/health`"));
+    assert!(slice.contains("note=\"reusable bidirectional local forward to service B\""));
+
+    // 3. Updating handoff on an existing cell via reprioritize_cells (even at same priority_tier).
+    let snap = current_ledger_version(&store).await.unwrap();
+    let updated_handoff = SliceHandoff {
+        reuse_handles: vec!["fwd-port-18080".to_owned()],
+        starting_artifact: None,
+        avoid_pitfalls: vec!["updated pitfall: endpoint requires session cookie".to_owned()],
+    };
+    let cur_rep = reprioritize_frontier_cells_versioned(
+        &store,
+        &[ReprioritizeCellSpec {
+            surface: "http://10.0.0.5:8080/api".to_owned(),
+            dimension: Some("state_and_identity".to_owned()),
+            priority_tier: PriorityTier::High,
+            reason: "attach updated handoff".to_owned(),
+            handoff: Some(updated_handoff.clone()),
+        }],
+        snap,
+        &author,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cur_rep.applied, 1);
+    let cell_after = FrontierMatrix::get_cell(&store, "http://10.0.0.5:8080/api", "state_and_identity")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cell_after.handoff(), Some(updated_handoff));
+
+    // 4. Mark the handle stale via sink line and confirm it leaves active_assets.
+    let stale_line = serde_json::json!({
+        "record_kind": "handle",
+        "id": "fwd-port-18080",
+        "handle": "127.0.0.1:18080",
+        "status": "stale",
+        "invalidated_reason": "container restarted"
+    });
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&sink_path).unwrap();
+    writeln!(f, "{stale_line}").unwrap();
+    drop(f);
+    let rep2 = ingest_frontier_sink_delta(
+        &store,
+        &sink_path,
+        &cursors,
+        &["state_and_identity"],
+        Some("ev-handle-2"),
+        &author,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep2.records_ingested, 1);
+    let active_after = load_active_assets(&store).await.unwrap();
+    assert!(active_after.is_empty(), "stale handle must be archived from active_assets");
 }

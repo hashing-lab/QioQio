@@ -1,0 +1,16 @@
+imprints:
+  - id: container_rate_limit_backoff
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 3
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      regex: '(?i)(?:HTTP/\d(?:\.\d)?\s+(?:429|503)\b|too\s+many\s+(?:requests|connections|authentication\s+failures)|connection\s+reset\s+by\s+peer|connection\s+closed\s+by\s+(?:remote\s+host|\d+\.\d+\.\d+\.\d+)|kex_exchange_identification|maxstartups|rate\s*limit(?:ed|ing)?|temporarily\s+blocked|retry[- ]after:)'
+    cancel_on_args_regex: '(?i)(?:backoff|sleep\s+\d+|rate[_-]?limit)'
+    body: |
+      Transport-layer rate limiting, connection resets, or service saturation detected:
+      - NEVER treat connection resets, timeouts, `429`/`503`, or handshake drops as genuine application-level negatives/rejections, and never keep hammering at the same concurrency.
+      - Drop immediately to serial execution (`concurrency=1`), measure the cooldown window once, and retry affected probes with paced backoff — cleanly separating transport/rate-limit errors from actual application responses.

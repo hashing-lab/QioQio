@@ -300,7 +300,7 @@ pub(crate) fn clip_diagnostic_preview(raw: &str) -> String {
 
 pub(crate) fn render_synthesizer_repair_prompt(parse_err: &str) -> String {
     format!(
-        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<optional_ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<optional_ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<optional_asset_id>\"],\"starting_artifact\":\"<optional_artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<optional_asset_id>\"],\"starting_artifact\":\"<optional_artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     )
 }
 
@@ -1127,12 +1127,26 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
                 .as_deref()
                 .map(|t| format!(" target={t}"))
                 .unwrap_or_default();
+            let verify = asset
+                .verify_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!(" verify=`{c}`"))
+                .unwrap_or_default();
+            let notes = asset
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(" note=\"{n}\""))
+                .unwrap_or_default();
             let expiry_suffix = asset
                 .expiration_status_label_at(now)
                 .map(|lbl| format!(" {lbl}"))
                 .unwrap_or_default();
             lines.push(format!(
-                "  - [{}] {} ({}{tgt}){expiry_suffix}",
+                "  - [{}] {} ({}{tgt}){verify}{notes}{expiry_suffix}",
                 asset.kind, asset.id, asset.handle
             ));
         }
@@ -1271,7 +1285,7 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
         format!(" {}", hygiene_notes.join(" "))
     };
     lines.push(format!(
-        "instructions: {gear_directive}{hygiene_suffix} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`) and `linked_evidence_ids` bind new slices to causal evidence. Use `reprioritize_cells` to non-destructively promote high-value targets or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"]}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\"}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive}{hygiene_suffix} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -1543,5 +1557,81 @@ mod tests {
             SynthesizerGear::resolve("plateau_zero_gain_review", 0, 1, 0),
             SynthesizerGear::DeepReplan
         );
+    }
+
+    #[test]
+    fn synthesizer_directive_parses_handoff_and_renders_active_asset_verify_cmd() {
+        let raw = r#"{
+            "new_slices": [{
+                "uri": "http://198.51.100.20:8080/api",
+                "dims": ["state_and_identity"],
+                "trust": "confirmed",
+                "priority_tier": "critical",
+                "handoff": {
+                    "reuse_handles": ["fwd-18080"],
+                    "starting_artifact": "scripts/client.py",
+                    "avoid_pitfalls": ["use serial backoff on 429"]
+                }
+            }],
+            "reprioritize_cells": [{
+                "surface": "http://198.51.100.20:8080/admin",
+                "priority_tier": "high",
+                "reason": "attach handle",
+                "handoff": {
+                    "reuse_handles": ["fwd-18080"]
+                }
+            }],
+            "final_summary": "handoff attached"
+        }"#;
+        let dir = parse_synthesizer_directive(raw);
+        assert_eq!(dir.new_slices.len(), 1);
+        let h = dir.new_slices[0].handoff.as_ref().expect("new_slice handoff");
+        assert_eq!(h.reuse_handles, vec!["fwd-18080"]);
+        assert_eq!(h.starting_artifact.as_deref(), Some("scripts/client.py"));
+        assert_eq!(dir.reprioritize_cells.len(), 1);
+        assert_eq!(
+            dir.reprioritize_cells[0]
+                .handoff
+                .as_ref()
+                .expect("reprio handoff")
+                .reuse_handles,
+            vec!["fwd-18080"]
+        );
+
+        let asset = AssetLeaseRecord {
+            id: "fwd-18080".to_owned(),
+            kind: "tunnel".to_owned(),
+            lease_kind: None,
+            handle: "127.0.0.1:18080".to_owned(),
+            target: Some("198.51.100.20:8080".to_owned()),
+            status: qioqio_plugins::m14_frontier_ledger::AssetStatus::Active,
+            pid: None,
+            local_listen_addr: Some("127.0.0.1:18080".to_owned()),
+            evidence_event_id: None,
+            superseded_by: None,
+            invalidated_reason: None,
+            expires_at: None,
+            refresh_artifact_id: None,
+            verify_cmd: Some("curl -sS -i http://127.0.0.1:18080/health".to_owned()),
+            last_verified_at: Some(Utc::now()),
+            notes: Some("local port forward".to_owned()),
+            ledger_version: 1,
+            updated_at: Utc::now(),
+        };
+        let prompt = render_synthesizer_prompt_delta_with_context(
+            "audit target",
+            "new_verified_evidence",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[asset],
+            &[],
+            0,
+            SynthesizerPromptLimits::default(),
+        );
+        assert!(prompt.contains("verify=`curl -sS -i http://127.0.0.1:18080/health`"));
+        assert!(prompt.contains("note=\"local port forward\""));
+        assert!(prompt.contains("\"handoff\""));
     }
 }

@@ -218,6 +218,27 @@ pub(crate) fn render_focus_header(
         header_lines.push(format!("{indent}open_unknowns: {unknowns}"));
     }
 
+    if let Some(handoff) = cell.handoff() {
+        header_lines.push(format!(
+            "{indent}handoff (synthesizer pre-flight guidance — verify against live output):"
+        ));
+        if !handoff.reuse_handles.is_empty() {
+            header_lines.push(format!(
+                "{indent}  reuse_handles: {}",
+                handoff.reuse_handles.join(", ")
+            ));
+        }
+        if let Some(ref art) = handoff.starting_artifact {
+            header_lines.push(format!("{indent}  starting_artifact: {art}"));
+        }
+        if !handoff.avoid_pitfalls.is_empty() {
+            header_lines.push(format!(
+                "{indent}  avoid_pitfalls: {}",
+                handoff.avoid_pitfalls.join("; ")
+            ));
+        }
+    }
+
     let reopen_reason = match &cell.state {
         FrontierCellState::ReopenCandidate { reason, .. } => Some(reason.as_str()),
         _ => cell.reopen_reason.as_deref(),

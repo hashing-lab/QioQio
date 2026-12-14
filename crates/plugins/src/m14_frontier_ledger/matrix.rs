@@ -50,6 +50,85 @@ use super::scheduler::{
 
 pub const FRONTIER_CELL_PREFIX: &str = "frontier/cell/";
 pub const SEALED_DELIVERABLE_META_KEY: &str = "sealed_deliverable";
+pub const HANDOFF_META_KEY: &str = "handoff";
+
+const MAX_HANDOFF_ITEMS: usize = 4;
+const MAX_HANDOFF_ITEM_CHARS: usize = 160;
+
+/// Domain-agnostic pre-flight guidance attached by the Synthesizer to a frontier slice so the next
+/// cold worker reuses established handles/artifacts and skips already-excluded pitfalls with zero
+/// extra planning round-trips.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceHandoff {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reuse_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub avoid_pitfalls: Vec<String>,
+}
+
+impl SliceHandoff {
+    fn clip_field(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let compact = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = compact.chars();
+        let head: String = chars.by_ref().take(MAX_HANDOFF_ITEM_CHARS).collect();
+        if chars.next().is_some() {
+            Some(format!("{head}..."))
+        } else {
+            Some(head)
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let mut reuse_handles = Vec::new();
+        for item in &self.reuse_handles {
+            if reuse_handles.len() >= MAX_HANDOFF_ITEMS {
+                break;
+            }
+            if let Some(clean) = Self::clip_field(item)
+                && !reuse_handles.iter().any(|existing| existing == &clean)
+            {
+                reuse_handles.push(clean);
+            }
+        }
+        let starting_artifact = self
+            .starting_artifact
+            .as_deref()
+            .and_then(Self::clip_field);
+        let mut avoid_pitfalls = Vec::new();
+        for item in &self.avoid_pitfalls {
+            if avoid_pitfalls.len() >= MAX_HANDOFF_ITEMS {
+                break;
+            }
+            if let Some(clean) = Self::clip_field(item)
+                && !avoid_pitfalls.iter().any(|existing| existing == &clean)
+            {
+                avoid_pitfalls.push(clean);
+            }
+        }
+        Self {
+            reuse_handles,
+            starting_artifact,
+            avoid_pitfalls,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reuse_handles.is_empty()
+            && self
+                .starting_artifact
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && self.avoid_pitfalls.is_empty()
+    }
+}
 pub const DEFAULT_PRIORITY: f64 = 1.0;
 pub const INFERRED_PRIORITY: f64 = 0.70;
 pub const DECOY_FLOOR: f64 = 0.05;
@@ -241,6 +320,30 @@ impl FrontierCell {
                 SEALED_DELIVERABLE_META_KEY.to_owned(),
                 Value::Bool(sealed),
             );
+        }
+    }
+
+    pub fn handoff(&self) -> Option<SliceHandoff> {
+        self.meta
+            .as_ref()
+            .and_then(|v| v.get(HANDOFF_META_KEY))
+            .and_then(|v| serde_json::from_value::<SliceHandoff>(v.clone()).ok())
+            .map(|h| h.sanitized())
+            .filter(|h| !h.is_empty())
+    }
+
+    pub fn set_handoff(&mut self, handoff: &SliceHandoff) {
+        let clean = handoff.sanitized();
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(val) = serde_json::to_value(&clean)
+            && let Some(map) = self
+                .meta
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+        {
+            map.insert(HANDOFF_META_KEY.to_owned(), val);
         }
     }
 

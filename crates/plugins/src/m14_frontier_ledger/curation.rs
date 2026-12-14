@@ -39,7 +39,9 @@ use super::ledger::{
     EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, emit_m14_ledger_log, evidence_storage_key,
     load_active_evidence,
 };
-use super::matrix::{FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust};
+use super::matrix::{
+    FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust, SliceHandoff,
+};
 use super::policy::{
     FrontierScoringContext, PriorityTier, canonicalize_surface_key, normalize_surface_identity,
 };
@@ -112,6 +114,8 @@ pub struct ReprioritizeCellSpec {
     pub priority_tier: PriorityTier,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<SliceHandoff>,
 }
 
 /// Synthesizer directive requesting semantic merge of a duplicate/alias cell into a canonical cell.
@@ -428,6 +432,11 @@ pub async fn merge_frontier_cells_versioned(
             }
             if dest.priority_tier.is_none() && src.priority_tier.is_some() {
                 dest.priority_tier = src.priority_tier;
+            }
+            if dest.handoff().is_none()
+                && let Some(src_handoff) = src.handoff()
+            {
+                dest.set_handoff(&src_handoff);
             }
             if trust_rank(src.effective_trust()) > trust_rank(dest.effective_trust()) {
                 dest.trust = src.effective_trust();
@@ -902,7 +911,13 @@ pub async fn reprioritize_frontier_cells_versioned(
                 report.skipped_stale += 1;
                 continue;
             }
-            if cell.priority_tier == Some(spec.priority_tier) {
+            let clean_handoff = spec
+                .handoff
+                .as_ref()
+                .map(SliceHandoff::sanitized)
+                .filter(|h| !h.is_empty());
+            let handoff_changed = clean_handoff.is_some() && cell.handoff() != clean_handoff;
+            if cell.priority_tier == Some(spec.priority_tier) && !handoff_changed {
                 report.skipped_noop += 1;
                 continue;
             }
@@ -911,6 +926,9 @@ pub async fn reprioritize_frontier_cells_versioned(
             cell.base_priority = spec.priority_tier.base_score();
             if spec.priority_tier == PriorityTier::Deferred {
                 cell.active_boosts.clear();
+            }
+            if let Some(ref h) = clean_handoff {
+                cell.set_handoff(h);
             }
             let applied_version = bump_ledger_version(store, author).await?;
             cell.ledger_version = applied_version;
@@ -1527,6 +1545,7 @@ mod tests {
                 dimension: None,
                 priority_tier: PriorityTier::Low,
                 reason: "low-yield subtree".to_owned(),
+                handoff: None,
             }],
             snap,
             &author,

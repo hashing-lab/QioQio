@@ -180,6 +180,9 @@ impl DetachedLeaseManager {
             invalidated_reason: None,
             expires_at: spec.expires_at,
             refresh_artifact_id: spec.refresh_artifact_id,
+            verify_cmd: None,
+            last_verified_at: Some(Utc::now()),
+            notes: None,
             ledger_version: 0,
             updated_at: Utc::now(),
         };

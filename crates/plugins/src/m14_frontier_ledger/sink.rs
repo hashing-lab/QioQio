@@ -34,11 +34,12 @@ use super::carrier::{
     normalize_single_remote_relative_route, resolve_bare_remote_surface_token,
 };
 use super::dimensions::{WaitCondition, extract_target_host, normalize_host_key};
-use super::governance::{AssetLeaseRecord, AssetStatus, register_asset_lease};
+use super::governance::{AssetLeaseRecord, AssetStatus, mark_asset_stale, register_asset_lease};
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
 use super::ledger::{EvidenceKind, EvidenceWriteInput, ReopenScope, record_evidence};
 use super::matrix::{
-    DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, INFERRED_PRIORITY,
+    DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, HANDOFF_META_KEY,
+    INFERRED_PRIORITY, SliceHandoff,
 };
 use super::policy::PriorityTier;
 use super::service_registry::{
@@ -80,6 +81,7 @@ pub enum SinkRecordKind {
     Surface,
     Evidence,
     Artifact,
+    #[serde(alias = "handle")]
     Lease,
     #[serde(alias = "observed_endpoint")]
     ServiceIdentity,
@@ -115,6 +117,8 @@ pub struct FrontierSinkRecord {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<SliceHandoff>,
 }
 
 /// Typed real-time evidence JSONL line appended to `$QIOQIO_FRONTIER_SINK`.
@@ -169,6 +173,14 @@ pub struct SinkLeaseLine {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AssetStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_reason: Option<String>,
 }
 
 /// Typed real-time service fingerprint / endpoint observation line appended to
@@ -395,6 +407,20 @@ pub async fn ingest_frontier_records_with_mode(
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or(WaitCondition::None);
 
+        let mut effective_meta = rec.meta.clone();
+        if let Some(clean_handoff) = rec
+            .handoff
+            .as_ref()
+            .map(SliceHandoff::sanitized)
+            .filter(|h| !h.is_empty())
+            && let Ok(hval) = serde_json::to_value(&clean_handoff)
+            && let Some(map) = effective_meta
+                .get_or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
+            map.insert(HANDOFF_META_KEY.to_owned(), hval);
+        }
+
         for dim in &dims {
             if converge_dimensions {
                 match FrontierMatrix::upsert_canonical_cell_with_tier(
@@ -405,7 +431,7 @@ pub async fn ingest_frontier_records_with_mode(
                     rec.priority_tier,
                     rec.trust,
                     evidence_event_id,
-                    rec.meta.clone(),
+                    effective_meta.clone(),
                     &linked,
                     wait_cond.clone(),
                     author,
@@ -425,7 +451,7 @@ pub async fn ingest_frontier_records_with_mode(
                     rec.priority_tier,
                     rec.trust,
                     evidence_event_id,
-                    rec.meta.clone(),
+                    effective_meta.clone(),
                     author,
                 )
                 .await?;
@@ -632,6 +658,31 @@ pub async fn ingest_frontier_sink_delta_extended(
                 _ => report.malformed_skipped += 1,
             },
             SinkRecordKind::Lease => match serde_json::from_value::<SinkLeaseLine>(val) {
+                Ok(lease)
+                    if !lease.id.trim().is_empty() && lease.status == Some(AssetStatus::Stale) =>
+                {
+                    let reason = lease
+                        .invalidated_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("marked stale via frontier sink");
+                    if mark_asset_stale(
+                        store,
+                        lease.id.trim(),
+                        reason,
+                        None,
+                        Some(ev_fallback),
+                        author,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        report.records_ingested += 1;
+                    } else {
+                        report.malformed_skipped += 1;
+                    }
+                }
                 Ok(lease) if !lease.id.trim().is_empty() && !lease.handle.trim().is_empty() => {
                     let typed_kind = lease
                         .lease_kind
@@ -642,6 +693,18 @@ pub async fn ingest_frontier_sink_delta_extended(
                         mgr.track_external_pid(lease.id.clone(), pid);
                     }
                     let now = Utc::now();
+                    let verify_cmd = lease
+                        .verify_cmd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(200).collect::<String>());
+                    let notes = lease
+                        .notes
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(200).collect::<String>());
                     let rec = AssetLeaseRecord {
                         id: lease.id,
                         kind: if lease.kind == "other" {
@@ -660,6 +723,9 @@ pub async fn ingest_frontier_sink_delta_extended(
                         invalidated_reason: None,
                         expires_at: lease.expires_at,
                         refresh_artifact_id: lease.refresh_artifact_id,
+                        verify_cmd,
+                        last_verified_at: Some(now),
+                        notes,
                         ledger_version: 0,
                         updated_at: now,
                     };

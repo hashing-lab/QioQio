@@ -46,6 +46,9 @@ pub(crate) fn make_asset(
         invalidated_reason: None,
         expires_at: None,
         refresh_artifact_id: None,
+        verify_cmd: None,
+        last_verified_at: None,
+        notes: None,
         ledger_version: 0,
         updated_at: Utc::now(),
     }

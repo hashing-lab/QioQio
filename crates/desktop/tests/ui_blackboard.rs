@@ -282,6 +282,9 @@ fn seed_rich_sqlite_blackboard(
             invalidated_reason: Some("401 Unauthorized after key rotation".to_owned()),
             expires_at: None,
             refresh_artifact_id: None,
+            verify_cmd: None,
+            last_verified_at: None,
+            notes: None,
             ledger_version: 0,
             updated_at: now,
         };

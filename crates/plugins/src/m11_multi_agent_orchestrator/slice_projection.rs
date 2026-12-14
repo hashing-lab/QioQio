@@ -325,6 +325,60 @@ pub fn render_probe_slice_structured_with_overlays(
     const DELIVERABLES_HDR: &str = "pinned_deliverables (SEALED — already achieved; do NOT re-collect or re-submit these values; reuse captured facts/leases ONLY for remaining targets):";
     const INVARIANTS_HDR: &str = "protocol_invariants (verified target constraints):";
     const IRON_RULES_HDR: &str = "iron_rules:";
+    const ACTIVE_ASSETS_HDR: &str =
+        "active_assets (live verified reusable handles — reuse before creating weaker channels):";
+
+    let now = Utc::now();
+    let mut sorted_assets: Vec<&AssetLeaseRecord> = input.active_assets.iter().collect();
+    sorted_assets.sort_by(|a, b| {
+        let ma = a
+            .target
+            .as_deref()
+            .is_some_and(|t| cell_host.as_deref().is_some_and(|ch| hosts_match(t, ch)));
+        let mb = b
+            .target
+            .as_deref()
+            .is_some_and(|t| cell_host.as_deref().is_some_and(|ch| hosts_match(t, ch)));
+        mb.cmp(&ma).then_with(|| a.id.cmp(&b.id))
+    });
+    let asset_lines: Vec<String> = sorted_assets
+        .into_iter()
+        .take(input.config.max_assets)
+        .map(|asset| {
+            let listen = asset
+                .local_listen_addr
+                .as_deref()
+                .map(|a| format!(" listen={a}"))
+                .unwrap_or_default();
+            let tgt = asset
+                .target
+                .as_deref()
+                .map(|t| format!(" target={t}"))
+                .unwrap_or_default();
+            let verify = asset
+                .verify_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!(" verify=`{c}`"))
+                .unwrap_or_default();
+            let notes = asset
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(" note=\"{n}\""))
+                .unwrap_or_default();
+            let expiry_suffix = asset
+                .expiration_status_label_at(now)
+                .map(|lbl| format!(" {lbl}"))
+                .unwrap_or_default();
+            format!(
+                "  - [{}] {} ({}{tgt}{listen}){verify}{notes}{expiry_suffix}",
+                asset.kind, asset.id, asset.handle
+            )
+        })
+        .collect();
 
     let deliverable_lines: Vec<String> = input
         .evidence
@@ -347,6 +401,7 @@ pub fn render_probe_slice_structured_with_overlays(
     let rule_lines: Vec<String> = input.iron_rules.iter().map(|r| format!("  - {r}")).collect();
 
     let pinned_reserved = section_byte_cost(DELIVERABLES_HDR, &deliverable_lines)
+        .saturating_add(section_byte_cost(ACTIVE_ASSETS_HDR, &asset_lines))
         .saturating_add(section_byte_cost(INVARIANTS_HDR, &inv_lines))
         .saturating_add(section_byte_cost(IRON_RULES_HDR, &rule_lines));
 
@@ -403,44 +458,7 @@ pub fn render_probe_slice_structured_with_overlays(
         &curation_lines,
     );
 
-    // 3. Live health-checked AssetLeases (preferring same-host / hostless first).
-    let now = Utc::now();
-    let mut sorted_assets: Vec<&AssetLeaseRecord> = input.active_assets.iter().collect();
-    sorted_assets.sort_by(|a, b| {
-        let ma = a
-            .target
-            .as_deref()
-            .is_some_and(|t| cell_host.as_deref().is_some_and(|ch| hosts_match(t, ch)));
-        let mb = b
-            .target
-            .as_deref()
-            .is_some_and(|t| cell_host.as_deref().is_some_and(|ch| hosts_match(t, ch)));
-        mb.cmp(&ma).then_with(|| a.id.cmp(&b.id))
-    });
-    let asset_lines: Vec<String> = sorted_assets
-        .into_iter()
-        .take(input.config.max_assets)
-        .map(|asset| {
-            let listen = asset
-                .local_listen_addr
-                .as_deref()
-                .map(|a| format!(" listen={a}"))
-                .unwrap_or_default();
-            let tgt = asset
-                .target
-                .as_deref()
-                .map(|t| format!(" target={t}"))
-                .unwrap_or_default();
-            let expiry_suffix = asset
-                .expiration_status_label_at(now)
-                .map(|lbl| format!(" {lbl}"))
-                .unwrap_or_default();
-            format!(
-                "  - [{}] {} ({}{tgt}{listen}){expiry_suffix}",
-                asset.kind, asset.id, asset.handle
-            )
-        })
-        .collect();
+    // 3. Live health-checked AssetLeases (preferring same-host / hostless first, pinned against eviction).
     if asset_lines.is_empty() {
         let none_line = "active_assets: none".to_owned();
         if remaining_bytes > none_line.len() + 1 {
@@ -451,7 +469,7 @@ pub fn render_probe_slice_structured_with_overlays(
         push_section_within_budget(
             &mut middle_sections,
             &mut remaining_bytes,
-            "active_assets (live verified):",
+            ACTIVE_ASSETS_HDR,
             &asset_lines,
         );
     }
