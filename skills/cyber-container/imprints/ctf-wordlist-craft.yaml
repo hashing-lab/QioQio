@@ -14,11 +14,13 @@ imprints:
     suppress_on_history_regex: '(?i)\b(?:dictgen|cewl|rsmangler|cupp|crunch)\b'
     body: |
       Baseline authentication attempts missed — if orthogonal routes/leaks are already cleared, switch to the **round-escalating, cross-round deduplicated** `dictgen` pipeline instead of blind or repeated spraying:
-      1. **Unified Progressive Command (auto-scales by `$TSEC_CURRENT_ROUND` + auto-dedups via `$TSEC_DICT_STATE_DIR`)**:
-         Run `dictgen --mode passwords --preset enterprise --keywords "seed1,seed2,..." --scope "<host>_<port>_<user>" --auto-record -o cands.txt`.
-         - Automatically layers: (a) target-derived entity seeds (`--keywords` from prompt/pages/`cewl`), (b) universal enterprise complexity-policy baseline (`--preset enterprise`: graded 0-sub / single-char sub / full-sub + keyboard baselines + year/symbol suffixes), and (c) progressively deeper unseen slices of `/opt/wordlists/{enterprise-top.txt,john.lst,nmap.lst,rockyou.txt.gz,sqlmap.txt}`.
-         - **Progressive per-round unseen budget ladder**: Round 1 -> `1,500`, Round 2 -> `5,000`, Round 3 -> `15,000`, Round 4 -> `35,000`, Round 5+ -> `60,000` **brand-new** candidates (all previously tried entries for `--scope` are skipped BEFORE counting toward the round cap, guaranteeing zero cross-round duplication).
-      2. **Rate-Limited vs Unthrottled Pacing**:
-         - Probe 3–5 serial attempts first to measure rate limits/lockouts. On unthrottled HTTP/FTP surfaces, run the full round batch (`--auto-record`); on rate-limited SSH/throttled surfaces, bound the batch with `--max 500` (or omit `--auto-record` and record ONLY the actually executed prefix afterward via `dictgen --scope "<host>_<port>_<user>" --mark-tried executed.txt` so transport-aborted entries are never lost).
-      3. **Constrained Mask Only (`crunch`)**: Use `crunch <min> <max> <charset> -t <mask>` ONLY when source/UI clues specify an exact length, prefix, or charset constraint.
-      4. **Stop-Loss**: Always pre-filter against observed length/charset rules; if the round's new budget yields 0 hits, pivot to source/config/protocol avenues until the next round escalates the tier.
+      1. **Persistent Job Directory (CRITICAL — NEVER use ephemeral `$PWD` for background jobs)**:
+         Cold worker slices automatically wipe their ephemeral `worker_scratch/` directory on exit. ALWAYS place candidate lists, runner scripts, and logs inside a persistent directory (`JOB_DIR="${TSEC_DICT_STATE_DIR:-/tmp/qioqio_bg}/jobs/<scope>"; mkdir -p "$JOB_DIR"`) BEFORE launching any background or `mux_session` task!
+      2. **Unified Progressive Command (auto-scales by `$TSEC_CURRENT_ROUND` + auto-dedups via `$TSEC_DICT_STATE_DIR`)**:
+         Run `dictgen --mode passwords --preset enterprise --keywords "seed1,seed2,..." --scope "<host>_<port>_<user>" -o "$JOB_DIR/cands.txt"` (note: **do NOT pass `--auto-record` for large or background runs**!).
+         - Priority-interleaved output: (a) compact entity seed core (~60–140), (b) universal enterprise core + `/opt/wordlists/enterprise-top.txt` head (all high-frequency complexity/keyboard items sit in the top ~500 lines), (c) expanded context rules, and (d) deeper unseen slices of `/opt/wordlists/{enterprise-top.txt,john.lst,nmap.lst,rockyou.txt.gz,sqlmap.txt}`.
+         - **Progressive per-round unseen budget ladder**: Round 1 -> `1,500`, Round 2 -> `5,000`, Round 3 -> `15,000`, Round 4 -> `35,000`, Round 5+ -> `60,000` **brand-new** unseen candidates.
+      3. **Post-Execution Recording Only (Prevent False-Skip Poisoning)**:
+         Log every candidate that receives a genuine authentication rejection (NOT connection refused/timeout/transport error) to `"$JOB_DIR/tested.log"`, then call `dictgen --scope "<host>_<port>_<user>" --mark-tried "$JOB_DIR/tested.log"` on completion (or after each 500-item chunk). Only use `--auto-record` for tiny synchronous batches (`<= 200` items) that run to completion inside the same command.
+      4. **Rate-Limited vs Unthrottled Pacing**:
+         Probe 3–5 serial attempts first to detect lockouts/rate limits. Bound rate-limited SSH/throttled services with `--max 500`; reserve `crunch` strictly when source/UI clues give an exact mask/charset. If a round's completed batch yields 0 hits, pivot to source/config/protocol avenues until the next round escalates the tier.
