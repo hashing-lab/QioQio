@@ -1,6 +1,8 @@
 //! Prompt rendering, JSON payload parsing, and endpoint extraction helpers for [`FrontierDriver`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -13,13 +15,13 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     ProbeArtifactInput, ProbeFactInput, ProbeInvariantInput,
 };
 use qioqio_plugins::m14_frontier_ledger::{
-    AccessEdge, ArtifactKind, ArtifactRecord, ArtifactStatus, AssetLeaseRecord, EvidenceKind,
-    EvidenceRecord, FrontierCell, FrontierCellState, FrontierScoringContext, FrontierSinkRecord,
-    FrontierSummary, FrontierTrust, InvariantPriority, InvariantScope, MergeCellSpec,
-    ProtocolInvariant, ReprioritizeCellSpec, SinkAliasOverlayLine, SupersedeEvidenceSpec,
-    UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec, WaitCondition,
+    AccessEdge, ArtifactKind, ArtifactRecord, ArtifactStatus, AssetLeaseRecord, CarrierBrief,
+    CarrierBriefUpdateSpec, EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState,
+    FrontierScoringContext, FrontierSinkRecord, FrontierSummary, FrontierTrust, InvariantPriority,
+    InvariantScope, MergeCellSpec, ProtocolInvariant, ReprioritizeCellSpec, SinkAliasOverlayLine,
+    SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec, WaitCondition,
     compute_priority_breakdown_with_context, emit_m14_ledger_log, extract_target_host, fnv1a_64,
-    format_compact_topology_summary, hosts_match, normalize_host_key,
+    format_carrier_brief_lines, format_compact_topology_summary, hosts_match, normalize_host_key,
 };
 use serde::Deserialize;
 
@@ -164,6 +166,8 @@ pub(crate) struct SynthesizerDirective {
     pub update_artifact_status: Vec<UpdateArtifactStatusSpec>,
     #[serde(default)]
     pub topology_edges: Vec<UpsertTopologyEdgeSpec>,
+    #[serde(default)]
+    pub brief_updates: Vec<CarrierBriefUpdateSpec>,
     #[serde(default)]
     pub goal_complete: bool,
     #[serde(default)]
@@ -562,6 +566,8 @@ pub(crate) fn parse_synthesizer_directive_checked(
         "alias_overlays",
         "supersede_evidence",
         "update_artifact_status",
+        "topology_edges",
+        "brief_updates",
         "goal_complete",
         "reset_environment",
         "final_summary",
@@ -656,6 +662,17 @@ pub(crate) fn parse_synthesizer_directive_checked(
                 arr.iter()
                     .filter_map(|v| {
                         serde_json::from_value::<UpsertTopologyEdgeSpec>(v.clone()).ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        brief_updates: map
+            .get("brief_updates")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        serde_json::from_value::<CarrierBriefUpdateSpec>(v.clone()).ok()
                     })
                     .collect()
             })
@@ -1006,6 +1023,100 @@ pub(crate) fn render_synthesizer_prompt_delta_with_context(
     )
 }
 
+pub(crate) const DEFAULT_SYNTH_SPILL_PEEK_FILES: usize = 2;
+pub(crate) const DEFAULT_SYNTH_SPILL_PEEK_CHARS: usize = 600;
+pub(crate) const MAX_SYNTH_BRIEF_UPDATES_PER_TICK: usize = 2;
+
+/// Bounded read-only spill excerpt loader for `SynthesizerGear::DeepReplan`.
+///
+/// Strictly confines all candidate `spill_path` reads inside canonicalized `allowed_roots`
+/// (rejecting path traversal / symlinks escaping allowed directories) and reads at most
+/// `max_chars_per_file` characters from up to `max_files` recently referenced spill files.
+pub(crate) fn load_bounded_spill_excerpts(
+    evidence: &[EvidenceRecord],
+    allowed_roots: &[PathBuf],
+    max_files: usize,
+    max_chars_per_file: usize,
+) -> Vec<(String, String)> {
+    if max_files == 0 || max_chars_per_file == 0 || allowed_roots.is_empty() {
+        return Vec::new();
+    }
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter(|r| r.is_dir())
+        .collect();
+    if canon_roots.is_empty() {
+        return Vec::new();
+    }
+
+    // Prioritize InterestingPrimitives / Deliverables first, then newest VerifiedFacts.
+    let mut candidates: Vec<&EvidenceRecord> = evidence
+        .iter()
+        .filter(|e| e.spill_path.as_deref().is_some_and(|p| !p.trim().is_empty()))
+        .collect();
+    candidates.sort_by(|a, b| {
+        let rank = |k: EvidenceKind| match k {
+            EvidenceKind::InterestingPrimitive => 2u8,
+            EvidenceKind::Deliverable => 1u8,
+            EvidenceKind::VerifiedFact => 0u8,
+        };
+        rank(b.kind)
+            .cmp(&rank(a.kind))
+            .then_with(|| b.recorded_at.cmp(&a.recorded_at))
+            .then_with(|| b.ledger_version.cmp(&a.ledger_version))
+    });
+
+    let mut out = Vec::new();
+    let mut seen_canon = BTreeSet::new();
+    let max_raw_bytes = (max_chars_per_file.saturating_mul(4)).max(256) as u64;
+    for rec in candidates {
+        if out.len() >= max_files {
+            break;
+        }
+        let Some(raw_path) = rec.spill_path.as_deref().map(str::trim) else {
+            continue;
+        };
+        let p = Path::new(raw_path);
+        let resolved = if p.is_absolute() {
+            std::fs::canonicalize(p).ok()
+        } else {
+            canon_roots
+                .iter()
+                .find_map(|root| std::fs::canonicalize(root.join(p)).ok())
+        };
+        let Some(canon_file) = resolved else {
+            continue;
+        };
+        if !canon_file.is_file()
+            || !canon_roots.iter().any(|root| canon_file.starts_with(root))
+            || !seen_canon.insert(canon_file.clone())
+        {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&canon_file) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if file.take(max_raw_bytes).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let compact = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clipped: String = compact.chars().take(max_chars_per_file).collect();
+        if !clipped.is_empty() {
+            out.push((format!("{} ({})", rec.key, raw_path), clipped));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_synthesizer_prompt_delta_with_topology(
     goal_prompt: &str,
@@ -1017,6 +1128,39 @@ pub(crate) fn render_synthesizer_prompt_delta_with_topology(
     active_assets: &[AssetLeaseRecord],
     artifacts: &[ArtifactRecord],
     access_edges: &[AccessEdge],
+    last_synthesized_version: u64,
+    limits: SynthesizerPromptLimits,
+) -> String {
+    render_synthesizer_prompt_full(
+        goal_prompt,
+        trigger_reason,
+        summary,
+        existing_cells,
+        invariants,
+        evidence,
+        active_assets,
+        artifacts,
+        access_edges,
+        &[],
+        &[],
+        last_synthesized_version,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_synthesizer_prompt_full(
+    goal_prompt: &str,
+    trigger_reason: &str,
+    summary: &FrontierSummary,
+    existing_cells: &[FrontierCell],
+    invariants: &[ProtocolInvariant],
+    evidence: &[EvidenceRecord],
+    active_assets: &[AssetLeaseRecord],
+    artifacts: &[ArtifactRecord],
+    access_edges: &[AccessEdge],
+    carrier_briefs: &[CarrierBrief],
+    spill_excerpts: &[(String, String)],
     last_synthesized_version: u64,
     limits: SynthesizerPromptLimits,
 ) -> String {
@@ -1214,6 +1358,15 @@ pub(crate) fn render_synthesizer_prompt_delta_with_topology(
         lines.push("active_topology_edges:".to_owned());
         lines.push(topo_block);
     }
+    if limits.gear == SynthesizerGear::DeepReplan && !carrier_briefs.is_empty() {
+        lines.push("carrier_briefs (bounded working memory per carrier):".to_owned());
+        for brief in carrier_briefs.iter().take(4) {
+            lines.push(format!("  [{}]", brief.carrier_key));
+            for bl in format_carrier_brief_lines(brief) {
+                lines.push(format!("  {bl}"));
+            }
+        }
+    }
     let active_artifacts: Vec<&ArtifactRecord> = artifacts
         .iter()
         .filter(|art| art.status == ArtifactStatus::Active)
@@ -1323,6 +1476,13 @@ pub(crate) fn render_synthesizer_prompt_delta_with_topology(
             }
         }
     }
+    if limits.gear == SynthesizerGear::DeepReplan && !spill_excerpts.is_empty() {
+        lines.push("spill_excerpts (bounded read-only preview of referenced raw spills):".to_owned());
+        for (label, excerpt) in spill_excerpts.iter().take(DEFAULT_SYNTH_SPILL_PEEK_FILES) {
+            lines.push(format!("  --- {label} ---"));
+            lines.push(format!("  {}", excerpt.replace('\n', "\n  ")));
+        }
+    }
     let gear_directive = match limits.gear {
         SynthesizerGear::Incremental => {
             "Mode=incremental_patch: Omit empty arrays. Focus strictly on emitting new_slices, new_invariants, or alias_overlays directly unlocked by the delta evidence above; skip retire_cells/merge_cells/supersede_evidence unless directly contradicted."
@@ -1378,8 +1538,18 @@ pub(crate) fn render_synthesizer_prompt_delta_with_topology(
     } else {
         ""
     };
+    let brief_directive = if limits.gear == SynthesizerGear::DeepReplan {
+        " Optionally emit up to 2 `brief_updates` to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`) when hypotheses or disproved boundaries materially changed."
+    } else {
+        ""
+    };
+    let brief_schema_fields = if limits.gear == SynthesizerGear::DeepReplan {
+        ",\"brief_updates\":[{\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[]}]"
+    } else {
+        ""
+    };
     lines.push(format!(
-        "instructions: {gear_directive}{hygiene_suffix}{topology_directive}{reset_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}]{topology_schema_fields},\"goal_complete\":false{reset_schema_fields},\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive}{hygiene_suffix}{topology_directive}{brief_directive}{reset_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}]{topology_schema_fields}{brief_schema_fields},\"goal_complete\":false{reset_schema_fields},\"final_summary\":\"<concise>\"}}."
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -1816,5 +1986,127 @@ mod tests {
         assert_eq!(parsed.topology_edges.len(), 1);
         assert_eq!(parsed.topology_edges[0].to_entity, "172.20.0.3:80");
         assert_eq!(parsed.topology_edges[0].aliases, vec!["192.168.10.20:80"]);
+    }
+
+    #[test]
+    fn bounded_spill_peek_enforces_confinement_and_clipping() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "qioqio_spill_peek_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let allowed = tmp_dir.join("spills");
+        let outside = tmp_dir.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let good_a = allowed.join("a.txt");
+        let good_b = allowed.join("b.txt");
+        let good_c = allowed.join("c.txt");
+        let secret_out = outside.join("secret.txt");
+        std::fs::write(&good_a, "A".repeat(900)).unwrap();
+        std::fs::write(&good_b, "line1\n\nline2\nprimitive_detail").unwrap();
+        std::fs::write(&good_c, "older_fact").unwrap();
+        std::fs::write(&secret_out, "MUST_NOT_BE_READ").unwrap();
+
+        let mut ev_outside = mk_evidence(10, EvidenceKind::InterestingPrimitive, "escape_attempt");
+        ev_outside.spill_path = Some("../outside/secret.txt".to_owned());
+        let mut ev_abs_out = mk_evidence(11, EvidenceKind::InterestingPrimitive, "abs_escape");
+        ev_abs_out.spill_path = Some(secret_out.display().to_string());
+        let mut ev_a = mk_evidence(1, EvidenceKind::VerifiedFact, "fact_a");
+        ev_a.spill_path = Some(good_a.display().to_string());
+        let mut ev_b = mk_evidence(2, EvidenceKind::InterestingPrimitive, "prim_b");
+        ev_b.spill_path = Some("b.txt".to_owned());
+        let mut ev_c = mk_evidence(3, EvidenceKind::VerifiedFact, "fact_c");
+        ev_c.spill_path = Some(good_c.display().to_string());
+
+        let excerpts = load_bounded_spill_excerpts(
+            &[ev_outside, ev_abs_out, ev_a, ev_b, ev_c],
+            &[allowed],
+            2,
+            200,
+        );
+        assert_eq!(excerpts.len(), 2, "capped at max_files=2");
+        assert!(
+            excerpts.iter().all(|(_, txt)| !txt.contains("MUST_NOT_BE_READ")),
+            "must reject relative and absolute path escapes"
+        );
+        assert!(
+            excerpts[0].0.starts_with("prim_b"),
+            "InterestingPrimitive must be prioritized first"
+        );
+        assert!(excerpts[0].1.contains("primitive_detail"));
+        assert!(excerpts.iter().all(|(_, txt)| txt.chars().count() <= 200));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn synthesizer_deep_replan_includes_brief_updates_and_spill_excerpts() {
+        let brief = CarrierBrief {
+            carrier_key: "198.51.100.10:80".to_owned(),
+            objective_state: "Analyzing backend route".to_owned(),
+            verified_premises: vec!["JSON response confirmed".to_owned()],
+            disproved_boundaries: vec!["Static path returns 404".to_owned()],
+            next_entry_hypothesis: vec!["Check POST handler".to_owned()],
+            ledger_version: 2,
+            updated_at: Utc::now(),
+        };
+        let deep_prompt = render_synthesizer_prompt_full(
+            "audit target",
+            "plateau_zero_gain_review",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&brief),
+            &[("prim_b (b.txt)".to_owned(), "excerpt_line".to_owned())],
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::DeepReplan,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(deep_prompt.contains("carrier_briefs"));
+        assert!(deep_prompt.contains("spill_excerpts"));
+        assert!(deep_prompt.contains("\"brief_updates\""));
+
+        let inc_prompt = render_synthesizer_prompt_full(
+            "audit target",
+            "new_verified_evidence",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[brief],
+            &[("prim_b (b.txt)".to_owned(), "excerpt_line".to_owned())],
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::Incremental,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(!inc_prompt.contains("carrier_briefs"));
+        assert!(!inc_prompt.contains("spill_excerpts"));
+        assert!(!inc_prompt.contains("\"brief_updates\""));
+
+        let parsed = parse_synthesizer_directive(
+            r#"{"brief_updates":[{"carrier_key":"198.51.100.10:80","objective_state":"Verified backend route","add_verified_premises":["POST works"],"set_next_entry_hypothesis":["Test auth"]}],"final_summary":"updated"}"#,
+        );
+        assert_eq!(parsed.brief_updates.len(), 1);
+        assert_eq!(parsed.brief_updates[0].carrier_key, "198.51.100.10:80");
+        assert_eq!(
+            parsed.brief_updates[0].delta.add_verified_premises,
+            vec!["POST works"]
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod rosters;
 pub mod runtime;
 pub mod slice_layout;
 pub mod slice_projection;
+pub mod steering;
 pub mod step_activity;
 pub mod tools;
 pub mod types;
@@ -71,6 +72,10 @@ pub use reasoning_imprint::{
 pub use reasoning_pacing::{
     CampaignPacingBoard, PacingLevel, ReasoningPacingConfig, WatermarkUnit,
 };
+pub use steering::{
+    DEFAULT_MAX_STEERS_PER_SLOT, DEFAULT_STEER_COOLDOWN_SECS, FocusSteeringGuard,
+    FocusSteeringRegistry, SteeringReason,
+};
 
 /// Builds a `CompileExec`-scoped plugin for cold exploration probes (such as Wave 0 seed probes)
 /// so they execute direct tools without recursively invoking `spawn_subagent`.
@@ -90,7 +95,8 @@ pub use frontier_pump::{
     SliceProjectionConfig, SliceProjectionInput, parse_probe_verdict, render_probe_slice_prompt,
     render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_invariants,
     render_probe_slice_structured, render_probe_slice_structured_bundled,
-    render_probe_slice_structured_with_context, render_probe_slice_structured_with_overlays,
+    render_probe_slice_structured_with_brief, render_probe_slice_structured_with_context,
+    render_probe_slice_structured_with_overlays,
 };
 pub use slice_layout::{
     ACTION_CONTRACT_SECTION_HEADER, DEFAULT_PRIOR_INVOCATION_CONCLUSION_CHARS,

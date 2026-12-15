@@ -14,6 +14,7 @@
 pub mod alias_overlay;
 pub mod artifacts;
 pub mod aspect_exhaustion;
+pub mod brief;
 pub mod carrier;
 pub mod coalesce;
 pub mod curation;
@@ -68,6 +69,13 @@ pub use aspect_exhaustion::{
     AspectExhaustionReport, DEFAULT_ASPECT_EXHAUSTION_INVOCATIONS, DEFAULT_ASPECT_EXHAUSTION_WAVES,
     ORTHOGONAL_ASPECT_BOOST_BONUS, ORTHOGONAL_ASPECT_BOOST_PRIORITY, ORTHOGONAL_ASPECT_BOOST_TTL,
     evaluate_aspect_exhaustion_for_cell, format_aspect_exhaustion_note,
+};
+pub use brief::{
+    CARRIER_BRIEF_KEY_PREFIX, CarrierBrief, CarrierBriefDelta, CarrierBriefUpdateSpec,
+    MAX_BRIEF_DISPROVED_BOUNDARIES, MAX_BRIEF_ITEM_CHARS, MAX_BRIEF_NEXT_HYPOTHESES,
+    MAX_BRIEF_OBJECTIVE_CHARS, MAX_BRIEF_VERIFIED_PREMISES, MAX_CARRIER_BRIEF_CHARS,
+    carrier_brief_storage_key, format_carrier_brief_lines, load_all_carrier_briefs,
+    load_carrier_brief, merge_carrier_brief_delta, normalize_carrier_brief_key,
 };
 pub use carrier::{
     ArtifactAliasIndex, BareTokenResolution, CarrierKind, CarrierRoot, CellCarrierBinding,

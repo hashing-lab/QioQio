@@ -12,17 +12,17 @@ use qioqio_core::{
     RunTermination, TokenUsage, ToolContext,
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FrontierWaveOptions, ProbeSliceOutcome, SlotGear,
+    FocusSteeringRegistry, FrontierWaveOptions, ProbeSliceOutcome, SlotGear, SteeringReason,
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, CurationKind, FrontierCellState, FrontierMatrix, FrontierSinkRecord,
-    FrontierTrust, FrontierWavePhase, claim_next_pool_cell_with_carriers, count_active_carriers,
+    FrontierTrust, FrontierWavePhase, PriorityTier, claim_next_pool_cell_with_carriers, count_active_carriers,
     count_interesting_primitives, current_ledger_version, emit_m14_curation_event,
     emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
     frontier_cell_key, ingest_frontier_records, load_access_edges, load_active_assets,
-    load_active_evidence, load_all_artifacts, load_artifacts, load_protocol_invariants,
-    merge_frontier_cells_versioned, normalize_host_key, normalize_single_remote_relative_route,
+    load_active_evidence, load_all_artifacts, load_all_carrier_briefs, load_artifacts,
+    load_protocol_invariants, merge_carrier_brief_delta, merge_frontier_cells_versioned, normalize_host_key, normalize_single_remote_relative_route,
     record_retirement_curation, refresh_reachability_bottleneck_boosts,
     register_protocol_invariant_scoped, register_surface_alias_overlay,
     reprioritize_frontier_cells_versioned, retire_frontier_cells_versioned,
@@ -34,9 +34,10 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
 use super::driver_frontier_helpers::{
-    SynthCallParams, SynthesizerDirective, SynthesizerGear, SynthesizerPromptLimits,
-    complete_synthesizer_with_repair, effective_synth_slice_cap,
-    render_synthesizer_prompt_delta_with_topology, resolve_relative_surface_uri,
+    DEFAULT_SYNTH_SPILL_PEEK_CHARS, DEFAULT_SYNTH_SPILL_PEEK_FILES,
+    MAX_SYNTH_BRIEF_UPDATES_PER_TICK, SynthCallParams, SynthesizerDirective, SynthesizerGear,
+    SynthesizerPromptLimits, complete_synthesizer_with_repair, effective_synth_slice_cap,
+    load_bounded_spill_excerpts, render_synthesizer_prompt_full, resolve_relative_surface_uri,
     resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
 };
 use super::driver_frontier_seed::stamp_local_surface_origin_host;
@@ -123,6 +124,7 @@ pub(super) async fn run_continuous_frontier_pool(
         1
     };
     let focus_limiter = Arc::new(Semaphore::new(focus_permits));
+    let steering_registry = Arc::new(FocusSteeringRegistry::new());
 
     let mut active_synth: Option<JoinHandle<BackgroundSynthOutput>> = None;
     let mut last_synthesized_version: u64 = 0;
@@ -154,6 +156,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 driver,
                 goal_prompt,
                 base_ctx,
+                &steering_registry,
                 synth_out,
                 telemetry,
                 total_usage,
@@ -178,8 +181,8 @@ pub(super) async fn run_continuous_frontier_pool(
             if let Some(handle) = active_synth.take() {
                 if let Ok(synth_out) = handle.await {
                     let _ = handle_synth_output(
-                        driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage,
-                        total_steps, &mut last_synthesized_version,
+                        driver, goal_prompt, base_ctx, &steering_registry, synth_out, telemetry,
+                        total_usage, total_steps, &mut last_synthesized_version,
                         &mut consecutive_incremental_synths, &mut last_synth_summary,
                         &mut goal_reached,
                     )
@@ -194,8 +197,8 @@ pub(super) async fn run_continuous_frontier_pool(
                     )
                     .await;
                     let _ = handle_synth_output(
-                        driver, goal_prompt, base_ctx, synth_out, telemetry, total_usage,
-                        total_steps, &mut last_synthesized_version,
+                        driver, goal_prompt, base_ctx, &steering_registry, synth_out, telemetry,
+                        total_usage, total_steps, &mut last_synthesized_version,
                         &mut consecutive_incremental_synths, &mut last_synth_summary,
                         &mut goal_reached,
                     )
@@ -342,6 +345,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 mission_context: mission_context.clone(),
                 max_wall_secs_cap: driver.compute_slot_wall_budget_cap(started.elapsed()),
                 is_resumed_session: is_resumed_session && dispatches_total <= capacity,
+                steering_registry: Some(Arc::clone(&steering_registry)),
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;
@@ -381,6 +385,7 @@ pub(super) async fn run_continuous_frontier_pool(
                         driver,
                         goal_prompt,
                         base_ctx,
+                        &steering_registry,
                         synth_out,
                         telemetry,
                         total_usage,
@@ -422,6 +427,7 @@ pub(super) async fn run_continuous_frontier_pool(
                     driver,
                     goal_prompt,
                     base_ctx,
+                    &steering_registry,
                     synth_out,
                     telemetry,
                     total_usage,
@@ -467,6 +473,7 @@ pub(super) async fn run_continuous_frontier_pool(
                     driver,
                     goal_prompt,
                     base_ctx,
+                    &steering_registry,
                     synth_out,
                     telemetry,
                     total_usage,
@@ -625,6 +632,7 @@ pub(super) async fn run_continuous_frontier_pool(
                                 driver,
                                 goal_prompt,
                                 base_ctx,
+                                &steering_registry,
                                 synth_out,
                                 telemetry,
                                 total_usage,
@@ -702,7 +710,33 @@ async fn spawn_background_synthesizer(
     let access_edges = load_access_edges(base_ctx.blackboard.as_ref())
         .await
         .unwrap_or_default();
-    let synth_prompt = render_synthesizer_prompt_delta_with_topology(
+    let carrier_briefs = if gear == SynthesizerGear::DeepReplan {
+        load_all_carrier_briefs(base_ctx.blackboard.as_ref())
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let spill_excerpts = if gear == SynthesizerGear::DeepReplan {
+        let mut allowed_roots = vec![
+            base_ctx.work_dir.join(".qioqio/spill"),
+            base_ctx.work_dir.join(".qioqio/spills"),
+            base_ctx.workspace_root.join(".qioqio/spill"),
+            base_ctx.workspace_root.join(".qioqio/spills"),
+        ];
+        if let Some(art_dir) = base_ctx.env.get(ARTIFACTS_DIR_ENV_VAR) {
+            allowed_roots.push(std::path::PathBuf::from(art_dir));
+        }
+        load_bounded_spill_excerpts(
+            &evidence,
+            &allowed_roots,
+            DEFAULT_SYNTH_SPILL_PEEK_FILES,
+            DEFAULT_SYNTH_SPILL_PEEK_CHARS,
+        )
+    } else {
+        Vec::new()
+    };
+    let synth_prompt = render_synthesizer_prompt_full(
         goal_prompt,
         trigger_reason,
         &summary,
@@ -712,6 +746,8 @@ async fn spawn_background_synthesizer(
         &active_assets,
         &artifacts,
         &access_edges,
+        &carrier_briefs,
+        &spill_excerpts,
         last_synthesized_version,
         SynthesizerPromptLimits {
             max_cells,
@@ -819,6 +855,7 @@ async fn handle_synth_output(
     driver: &FrontierDriver,
     goal_prompt: &str,
     base_ctx: &ExecutionContext,
+    steering_registry: &FocusSteeringRegistry,
     synth_out: BackgroundSynthOutput,
     telemetry: &mut FrontierDriverTelemetry,
     total_usage: &mut TokenUsage,
@@ -964,6 +1001,21 @@ async fn handle_synth_output(
         for rec in &merge_rep.records {
             emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
         }
+        for spec in &directive.merge_cells {
+            let dedup = format!("merge:{}:{}", spec.from_surface, spec.into_surface);
+            let body = format!(
+                "Surface '{}' was merged into canonical '{}'. Wrap up cleanly if your work is superseded ({}).",
+                spec.from_surface, spec.into_surface, spec.reason
+            );
+            let _ = steering_registry
+                .steer_matching_surface(
+                    &spec.from_surface,
+                    SteeringReason::TargetSupersededOrRetired,
+                    &dedup,
+                    &body,
+                )
+                .await;
+        }
     }
 
     if !directive.supersede_evidence.is_empty()
@@ -1012,6 +1064,26 @@ async fn handle_synth_output(
         for rec in &topo_rep.records {
             emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
         }
+        for edge in &directive.topology_edges {
+            let host = extract_target_host(&edge.to_entity)
+                .unwrap_or_else(|| normalize_host_key(&edge.to_entity));
+            let dedup = format!("topo:{}:{}", host, edge.fidelity.as_str());
+            let body = format!(
+                "Synthesizer recorded topology path to '{}' (fidelity={}, via={}).",
+                edge.to_entity,
+                edge.fidelity.as_str(),
+                edge.from_entity.as_deref().unwrap_or("direct")
+            );
+            let _ = steering_registry
+                .steer_matching_hosts(
+                    (!host.is_empty()).then_some(host.as_str()),
+                    None,
+                    SteeringReason::ChannelUpgrade,
+                    &dedup,
+                    &body,
+                )
+                .await;
+        }
     }
     let _ = refresh_reachability_bottleneck_boosts(base_ctx.blackboard.as_ref(), &synth_agent).await;
 
@@ -1043,6 +1115,23 @@ async fn handle_synth_output(
                 .saturating_add(reprio_rep.skipped_stale);
             for rec in &reprio_rep.records {
                 emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
+            }
+            for spec in &expanded_specs {
+                if spec.priority_tier == PriorityTier::Deferred {
+                    let dedup = format!("defer:{}", spec.surface);
+                    let body = format!(
+                        "Surface '{}' was deferred by Synthesizer ({}). Wrap up with concise findings instead of spending extra steps.",
+                        spec.surface, spec.reason
+                    );
+                    let _ = steering_registry
+                        .steer_matching_surface(
+                            &spec.surface,
+                            SteeringReason::TargetSupersededOrRetired,
+                            &dedup,
+                            &body,
+                        )
+                        .await;
+                }
             }
         }
     }
@@ -1097,6 +1186,18 @@ async fn handle_synth_output(
                         Vec::new(),
                     )
                     .await;
+                    let dedup = format!("retire:{surf_sel}");
+                    let body = format!(
+                        "Surface '{surf_sel}' was retired by Synthesizer ({note}). Stop probing this branch and emit your concise final verdict JSON."
+                    );
+                    let _ = steering_registry
+                        .steer_matching_surface(
+                            &surf_sel,
+                            SteeringReason::TargetSupersededOrRetired,
+                            &dedup,
+                            &body,
+                        )
+                        .await;
                 }
             }
         }
@@ -1146,6 +1247,54 @@ async fn handle_synth_output(
                 Vec::new(),
             )
             .await;
+            let host_opt = match &saved.scope {
+                qioqio_plugins::m14_frontier_ledger::InvariantScope::ServiceHost(h) => Some(h.as_str()),
+                qioqio_plugins::m14_frontier_ledger::InvariantScope::Global => None,
+            };
+            let dedup = format!("inv:{}", saved.key);
+            let body = format!("New constraint [{}]: {}", saved.key, saved.rule);
+            let _ = steering_registry
+                .steer_matching_hosts(
+                    host_opt,
+                    None,
+                    SteeringReason::CrossSliceEvidence,
+                    &dedup,
+                    &body,
+                )
+                .await;
+        }
+    }
+
+    if !directive.brief_updates.is_empty() {
+        for spec in directive
+            .brief_updates
+            .iter()
+            .take(MAX_SYNTH_BRIEF_UPDATES_PER_TICK)
+        {
+            if let Ok(Some(saved)) = merge_carrier_brief_delta(
+                base_ctx.blackboard.as_ref(),
+                &spec.carrier_key,
+                &spec.delta,
+                &synth_agent,
+            )
+            .await
+            {
+                emit_m14_ledger_log(
+                    base_ctx.session.as_ref(),
+                    &synth_agent,
+                    "m14_carrier_brief",
+                    format!(
+                        "updated brief [{}] v{} (premises={}, disproved={}, next={})",
+                        saved.carrier_key,
+                        saved.ledger_version,
+                        saved.verified_premises.len(),
+                        saved.disproved_boundaries.len(),
+                        saved.next_entry_hypothesis.len()
+                    ),
+                    Vec::new(),
+                )
+                .await;
+            }
         }
     }
 

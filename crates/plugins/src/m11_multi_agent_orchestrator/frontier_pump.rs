@@ -70,12 +70,14 @@ use super::reasoning_imprint::{
     SliceImprintSeedInput, apply_probe_runtime_options, build_slice_imprint_seeds,
 };
 use super::slice_layout::build_slice_projection_config;
+use super::steering::FocusSteeringRegistry;
 pub use super::slice_projection::{
     DEFAULT_EVIDENCE_CLIP_CHARS, DEFAULT_MAX_PROBE_SLICE_BYTES, DEFAULT_PROBE_EXTENSION_STEPS,
     DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, IsolatedWorkerDir,
     ProbeExtensionState, ProbeLiveSinkHook, ProbeProgressTracker, SliceProjectionConfig,
     SliceProjectionInput, render_probe_slice_structured, render_probe_slice_structured_bundled,
-    render_probe_slice_structured_with_context, render_probe_slice_structured_with_overlays,
+    render_probe_slice_structured_with_brief, render_probe_slice_structured_with_context,
+    render_probe_slice_structured_with_overlays,
 };
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 
@@ -162,6 +164,8 @@ pub struct FrontierWaveOptions {
     /// Marks the initial resumed wave when starting from a non-empty persisted `M14` ledger so
     /// skill-declared `SessionResume` imprints activate once on resume.
     pub is_resumed_session: bool,
+    /// Shared registry enabling event-driven mid-run `<steering_delta>` delivery to active slots.
+    pub steering_registry: Option<Arc<FocusSteeringRegistry>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -626,7 +630,15 @@ impl FrontierPump {
             &services,
         );
 
-        let prompt = render_probe_slice_structured_with_context(
+        let carrier_brief = crate::m14_frontier_ledger::load_carrier_brief(
+            blackboard.as_ref(),
+            cell_host.as_deref().unwrap_or(&cell.surface_key),
+        )
+        .await
+        .ok()
+        .flatten();
+
+        let prompt = render_probe_slice_structured_with_brief(
             SliceProjectionInput {
                 cell: &cell,
                 phase,
@@ -651,6 +663,7 @@ impl FrontierPump {
             &wave_opts.bundled_cells,
             &alias_overlays,
             resolved_access_path.as_ref(),
+            carrier_brief.as_ref(),
         );
 
         let _probe_grant_cleanup = super::slice_projection::ProbeSessionGrants::install(
@@ -703,6 +716,15 @@ impl FrontierPump {
             ),
             None => raw_probe_session,
         };
+        let _steering_guard = wave_opts.steering_registry.as_ref().map(|reg| {
+            reg.register_slot(
+                probe_sid.as_str(),
+                cell.surface_key.clone(),
+                cell_host.as_deref(),
+                Arc::clone(&probe_session),
+            )
+        });
+        let probe_started_at = std::time::Instant::now();
 
         let mut profiles = self.pump_config.inference_profiles.clone();
         if self.pump_config.probe_reasoning_effort != ReasoningEffort::Low
@@ -802,6 +824,9 @@ impl FrontierPump {
                         wave_phase: phase,
                         default_target_host: cell_host.clone(),
                         progress: Arc::clone(&progress_tracker),
+                        steering_registry: wave_opts.steering_registry.clone(),
+                        slot_id: Some(probe_sid.as_str().to_owned()),
+                        started_at: Some(probe_started_at),
                     })
                     .with_gear_controller(Arc::clone(&gear_controller));
                     guard = apply_probe_runtime_options(

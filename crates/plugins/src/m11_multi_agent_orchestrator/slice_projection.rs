@@ -26,6 +26,7 @@ use crate::m14_frontier_ledger::alias_overlay::{
     SurfaceAliasOverlay, superseded_prefixes_for_surface, surface_matches_overlay_prefix,
 };
 use crate::m14_frontier_ledger::artifacts::{ArtifactKind, ArtifactRecord, ArtifactStatus};
+use crate::m14_frontier_ledger::brief::{CarrierBrief, format_carrier_brief_lines};
 use crate::m14_frontier_ledger::carrier::{ArtifactAliasIndex, same_carrier_surface};
 use crate::m14_frontier_ledger::curation::{
     DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, format_curation_summary,
@@ -33,6 +34,7 @@ use crate::m14_frontier_ledger::curation::{
 use crate::m14_frontier_ledger::dimensions::{extract_target_host, hosts_match};
 use crate::m14_frontier_ledger::governance::AssetLeaseRecord;
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
+use super::steering::FocusSteeringRegistry;
 use crate::m14_frontier_ledger::reachability::AccessPath;
 use crate::m14_frontier_ledger::ledger::{
     EvidenceKind, EvidenceRecord, InvariantScope, ProtocolInvariant, ReopenScope,
@@ -289,6 +291,18 @@ pub fn render_probe_slice_structured_with_context(
     overlays: &[SurfaceAliasOverlay],
     access_path: Option<&AccessPath>,
 ) -> String {
+    render_probe_slice_structured_with_brief(input, bundled_cells, overlays, access_path, None)
+}
+
+/// Full context-aware variant that additionally projects an optional bounded [`CarrierBrief`]
+/// into the reference section (after `active_assets`, never bloating the `focus:` header).
+pub fn render_probe_slice_structured_with_brief(
+    input: SliceProjectionInput<'_>,
+    bundled_cells: &[FrontierCell],
+    overlays: &[SurfaceAliasOverlay],
+    access_path: Option<&AccessPath>,
+    carrier_brief: Option<&CarrierBrief>,
+) -> String {
     let merged_owned: Option<FrontierCell> = if bundled_cells.is_empty() {
         None
     } else {
@@ -486,6 +500,17 @@ pub fn render_probe_slice_structured_with_context(
         );
     }
 
+    // 3b. Bounded per-carrier structured working-memory brief (when available).
+    if let Some(brief) = carrier_brief {
+        let brief_lines = format_carrier_brief_lines(brief);
+        push_section_within_budget(
+            &mut middle_sections,
+            &mut remaining_bytes,
+            "carrier_brief (bounded cross-wave working memory — verify against live tool output):",
+            &brief_lines,
+        );
+    }
+
     // 4. Shared read-only Artifact index applicable to target host / global.
     // Filter out Superseded and Broken artifacts by default and highlight the newest Active
     // VerifiedScript first so cold-start workers reuse it directly.
@@ -656,6 +681,12 @@ pub struct ProbeLiveSinkHook {
     pub wave_phase: FrontierWavePhase,
     pub default_target_host: Option<String>,
     pub progress: Arc<ProbeProgressTracker>,
+    /// Optional shared mid-run steering registry for cross-slice deltas & local spin warnings.
+    pub steering_registry: Option<Arc<FocusSteeringRegistry>>,
+    /// Identifier of this active worker slot (used for self-exclusion / self-steering).
+    pub slot_id: Option<String>,
+    /// Monotonic wall-clock start instant for accurate elapsed time stamping.
+    pub started_at: Option<std::time::Instant>,
 }
 
 /// Progress-driven budget auto-extension state shared between a cold probe's runtime guard

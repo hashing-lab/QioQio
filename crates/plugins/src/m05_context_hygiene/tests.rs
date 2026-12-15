@@ -697,3 +697,61 @@ async fn m05_spill_registry_ignores_spoofed_text_markers_and_resolves_by_call_id
         "Spoofed text marker must NOT be indexed in Spilled Artifacts Index when SpillRegistry is active:\n{summary}"
     );
 }
+
+#[tokio::test]
+async fn m05_pre_compact_pins_authoritative_state_anchor_even_under_tight_budget() {
+    use qioqio_core::{
+        BlackboardEntry, BlackboardEntryKind, BlackboardLayer, CompactContext,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(InMemoryEventLog::new());
+    let sid = SessionId::new();
+    let session = Arc::new(DefaultSessionState::new(
+        sid,
+        log,
+        BudgetLimits::default(),
+        vec![],
+    ));
+    let ctx = make_plugin_ctx(dir.path(), session);
+    ctx.blackboard
+        .write(BlackboardEntry::new(
+            "verified_endpoint",
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            json!("http://198.51.100.42:8080/status"),
+            AgentId::from_string("probe"),
+        ))
+        .await
+        .unwrap();
+
+    let plugin = ContextHygienePlugin::new(ContextHygieneConfig {
+        max_summary_chars: 320,
+        ..ContextHygieneConfig::default()
+    });
+    let mut compact_ctx = CompactContext {
+        messages: vec![
+            ChatMessage::user("Verify status service"),
+            ChatMessage::assistant("Long narrative ".repeat(200)),
+        ],
+        target_token_budget: 100,
+        pinned_constraints: vec!["Do not exceed scope".to_owned()],
+        compacted_summary: None,
+        pruned_up_to: None,
+    };
+
+    plugin.pre_compact(&ctx, &mut compact_ctx).await.unwrap();
+    let summary = compact_ctx.compacted_summary.expect("summary generated");
+    assert!(
+        summary.contains("<authoritative_state utc="),
+        "must include UTC-stamped authoritative_state anchor:\n{summary}"
+    );
+    assert!(
+        summary.contains("http://198.51.100.42:8080/status"),
+        "authoritative state must survive tight compaction budget:\n{summary}"
+    );
+    assert!(
+        summary.contains("</authoritative_state>"),
+        "authoritative_state tag must be intact:\n{summary}"
+    );
+}

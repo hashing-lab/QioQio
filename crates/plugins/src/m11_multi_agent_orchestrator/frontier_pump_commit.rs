@@ -18,6 +18,7 @@ use crate::m14_frontier_ledger::FrontierLedgerPlugin;
 use crate::m14_frontier_ledger::artifacts::{
     ARTIFACT_KEY_PREFIX, ArtifactCommitRequest, commit_artifact_in_workdir,
 };
+use crate::m14_frontier_ledger::brief::{CARRIER_BRIEF_KEY_PREFIX, merge_carrier_brief_delta};
 use crate::m14_frontier_ledger::curation::CURATION_KEY_PREFIX;
 use crate::m14_frontier_ledger::governance::{ASSET_LEASE_KEY_PREFIX, load_prefix_damping_map};
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
@@ -61,6 +62,7 @@ pub(super) async fn load_fallback_core_facts(blackboard: &dyn BlackboardStore) -
                 && !e.key.starts_with(INVOCATION_KEY_PREFIX)
                 && !e.key.starts_with(SERVICE_IDENTITY_KEY_PREFIX)
                 && !e.key.starts_with(CURATION_KEY_PREFIX)
+                && !e.key.starts_with(CARRIER_BRIEF_KEY_PREFIX)
         })
         .take(8)
         .map(|e| {
@@ -338,6 +340,15 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         if let Some(plugin) = bb_plugin {
             plugin.record_verified_fact_signal(parent_session_id, verified_facts_added);
         }
+    }
+
+    // 3b. Merge optional bounded CarrierBriefDelta into per-carrier working-memory brief.
+    if let Some(delta) = &verdict.brief_delta
+        && !delta.is_empty()
+    {
+        let brief_target = cell_host.as_deref().unwrap_or(&cell.surface_key);
+        let _ =
+            merge_carrier_brief_delta(blackboard.as_ref(), brief_target, delta, &probe_agent).await;
     }
 
     // 4. Record structured cell outcome in FrontierMatrix (primary + any bundled sibling cells).

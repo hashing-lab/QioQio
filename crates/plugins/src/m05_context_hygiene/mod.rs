@@ -304,28 +304,39 @@ impl HarnessPlugin for ContextHygienePlugin {
                 anchor_blocks.push(anchor);
             }
         }
+        let authoritative_body = if !anchor_blocks.is_empty() {
+            Some(anchor_blocks.join("\n\n"))
+        } else {
+            digest::render_blackboard_snapshot(ctx.blackboard.as_ref()).await
+        };
+        let authoritative_section = authoritative_body.as_deref().map(|body| {
+            digest::render_authoritative_state_block(body, digest::MAX_AUTHORITATIVE_STATE_CHARS)
+        });
 
-        let raw_summary = digest::build_compaction_digest_full(
+        let raw_summary = digest::build_compaction_digest_without_bb_section(
             &compact_ctx.messages,
             compact_ctx.pinned_constraints.len(),
             sticky_goal.as_deref(),
             ctx.blackboard.as_ref(),
-            &anchor_blocks,
             self.spill_registry.as_deref(),
         )
         .await;
 
+        let pinned_prefix = match authoritative_section {
+            Some(auth) => format!("{header}\n{auth}"),
+            None => header,
+        };
         let budget_chars = self
             .config
             .max_summary_chars
             .min(compact_ctx.target_token_budget.saturating_mul(4))
             .max(128);
-        // The header is exempt from the budget; only the digest body is bounded.
+        // Sticky header + deterministic <authoritative_state> anchor are exempt from body truncation.
         let body_budget = budget_chars
-            .saturating_sub(header.chars().count())
+            .saturating_sub(pinned_prefix.chars().count())
             .max(128);
         let bounded = head_chars_safe(&raw_summary, body_budget);
-        compact_ctx.compacted_summary = Some(format!("{header}\n{bounded}"));
+        compact_ctx.compacted_summary = Some(format!("{pinned_prefix}\n{bounded}"));
 
         Ok(HookDecision::Continue)
     }

@@ -35,6 +35,19 @@ const MAX_TOOL_LEDGER_ITEMS: usize = 28;
 const MAX_ASSISTANT_FINDINGS: usize = 8;
 const MAX_ASSISTANT_SNIPPET_CHARS: usize = 280;
 const MAX_SPILL_INDEX_ITEMS: usize = 24;
+pub const MAX_AUTHORITATIVE_STATE_CHARS: usize = 2_400;
+
+/// Wraps deterministic ledger/blackboard ground truth in an explicit `<authoritative_state>`
+/// block stamped with UTC wall-clock time so post-compaction reasoning cannot hallucinate over
+/// objective ledger state.
+pub fn render_authoritative_state_block(anchor_body: &str, max_chars: usize) -> String {
+    let trimmed = anchor_body.trim();
+    let utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let clipped = head_chars_safe(trimmed, max_chars.max(128));
+    format!(
+        "<authoritative_state utc=\"{utc}\" source=\"ledger_ground_truth\">\n[Blackboard Verified Facts & Frontier Progress]\n{clipped}\n</authoritative_state>"
+    )
+}
 
 /// Formats the canonical cross-plugin (`M05` + `M13`) spill marker.
 pub fn format_unified_spill_tag(path: &str, bytes: usize, lines: usize, hint: &str) -> String {
@@ -341,7 +354,7 @@ fn format_bb_value_compact(entry: &BlackboardEntry) -> String {
 }
 
 /// Builds a compact snapshot of active `M04` verified facts and `FrontierMatrix` progress/closed ledger.
-async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> Option<String> {
+pub(crate) async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> Option<String> {
     let core = store
         .list(BlackboardQuery {
             layer: Some(BlackboardLayer::Core),
@@ -551,6 +564,46 @@ pub async fn build_compaction_digest_full(
     provider_anchors: &[String],
     spill_registry: Option<&SpillRegistry>,
 ) -> String {
+    build_compaction_digest_inner(
+        messages,
+        pinned_count,
+        sticky_goal,
+        blackboard,
+        provider_anchors,
+        spill_registry,
+        true,
+    )
+    .await
+}
+
+pub(crate) async fn build_compaction_digest_without_bb_section(
+    messages: &[ChatMessage],
+    pinned_count: usize,
+    sticky_goal: Option<&str>,
+    blackboard: &dyn BlackboardStore,
+    spill_registry: Option<&SpillRegistry>,
+) -> String {
+    build_compaction_digest_inner(
+        messages,
+        pinned_count,
+        sticky_goal,
+        blackboard,
+        &[],
+        spill_registry,
+        false,
+    )
+    .await
+}
+
+async fn build_compaction_digest_inner(
+    messages: &[ChatMessage],
+    pinned_count: usize,
+    sticky_goal: Option<&str>,
+    blackboard: &dyn BlackboardStore,
+    provider_anchors: &[String],
+    spill_registry: Option<&SpillRegistry>,
+    include_bb_section: bool,
+) -> String {
     let primary_prompt = messages
         .iter()
         .find(|m| m.role == Role::User)
@@ -740,7 +793,9 @@ pub async fn build_compaction_digest_full(
             .join("\n")
     };
 
-    let bb_section = if !provider_anchors.is_empty() {
+    let bb_section = if !include_bb_section {
+        None
+    } else if !provider_anchors.is_empty() {
         Some(provider_anchors.join("\n\n"))
     } else {
         render_blackboard_snapshot(blackboard).await

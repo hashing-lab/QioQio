@@ -22,6 +22,7 @@ use crate::m02_progressive_skills::{
 };
 
 use crate::m14_frontier_ledger::artifacts::ArtifactKind;
+use crate::m14_frontier_ledger::brief::CarrierBriefDelta;
 use crate::m14_frontier_ledger::ledger::{
     EvidenceKind, InvariantPriority, InvariantScope, ReopenScope, emit_m14_ledger_log,
 };
@@ -41,6 +42,7 @@ use super::reasoning_imprint::{
     ProbeImprintBridge, ReasoningImprintTracker, format_slice_budget_clock_with_think,
 };
 use super::reasoning_pacing::{CampaignPacingBoard, ReasoningPacingConfig};
+use super::steering::SteeringReason;
 use super::step_activity::ToolStepObservation;
 use super::slice_projection::{
     DEFAULT_MAX_PROBE_SLICE_BYTES, ProbeExtensionState, ProbeLiveSinkHook,
@@ -143,6 +145,8 @@ pub struct ProbeVerdict {
     pub discovered_new_surfaces: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expandable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_delta: Option<CarrierBriefDelta>,
     #[serde(default)]
     pub summary: String,
 }
@@ -192,7 +196,7 @@ pub fn probe_verdict_schema_compact() -> String {
         ArtifactKind::StructuredData.as_str()
     );
     format!(
-        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"scope\":\"<concrete_scope_key>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\",\"supersedes\":\"<optional_old_ref>\"}}],\"summary\":\"<concise>\"}}"
+        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"scope\":\"<concrete_scope_key>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\",\"supersedes\":\"<optional_old_ref>\"}}],\"brief_delta\":{{\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[]}},\"summary\":\"<concise>\"}}"
     )
 }
 
@@ -249,6 +253,10 @@ fn parse_probe_verdict_tolerant(slice: &str) -> Option<ProbeVerdict> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         expandable: map.get("expandable").and_then(Value::as_bool),
+        brief_delta: map
+            .get("brief_delta")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok()),
         summary: map
             .get("summary")
             .and_then(Value::as_str)
@@ -356,6 +364,7 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         differential_signal: false,
         discovered_new_surfaces: false,
         expandable: None,
+        brief_delta: None,
         summary: raw.trim().chars().take(240).collect(),
     }
 }
@@ -799,7 +808,7 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             .gear_controller
             .as_ref()
             .map_or(0, |c| c.tool_exec_timeout_secs());
-        let out = if tool_timeout_secs > 0 {
+        let mut out = if tool_timeout_secs > 0 {
             match tokio::time::timeout(Duration::from_secs(tool_timeout_secs), next.call(call)).await
             {
                 Ok(res) => res?,
@@ -811,6 +820,18 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             next.call(call).await?
         };
         drop(_active_tool);
+        if let Some(hook) = &self.live_sink
+            && let Some(slot_start) = hook.started_at
+        {
+            out.metadata.insert(
+                "elapsed_wall_secs".to_owned(),
+                serde_json::json!(slot_start.elapsed().as_secs()),
+            );
+            out.metadata.insert(
+                "utc_clock".to_owned(),
+                serde_json::json!(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            );
+        }
         let exit_code = out
             .metadata
             .get("exit_code")
@@ -858,6 +879,56 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                     hook.progress.record_gain_call_id(call_id.as_str());
                     if let Some(ec) = &self.effort_controller {
                         ec.record_ledger_delta();
+                    }
+                }
+                if let Some(reg) = &hook.steering_registry {
+                    let host_ref = hook.default_target_host.as_deref();
+                    let self_slot = hook.slot_id.as_deref();
+                    if rep.leases_registered > 0 {
+                        let dedup = format!(
+                            "lease:{}:{}:{}",
+                            host_ref.unwrap_or("global"),
+                            step_now,
+                            rep.leases_registered
+                        );
+                        let body = format!(
+                            "A sibling worker registered {} new active channel/lease(s) (host={}); prefer the verified channel over slower paths if relevant.",
+                            rep.leases_registered,
+                            host_ref.unwrap_or("shared")
+                        );
+                        let _ = reg
+                            .steer_matching_hosts(
+                                host_ref,
+                                self_slot,
+                                SteeringReason::ChannelUpgrade,
+                                &dedup,
+                                &body,
+                            )
+                            .await;
+                    } else if rep.services_rebound > 0 || breakthroughs > 0 {
+                        let dedup = format!(
+                            "delta:{}:{}:{}:{}",
+                            host_ref.unwrap_or("global"),
+                            rep.services_rebound,
+                            rep.cross_surface_primitives_recorded,
+                            rep.deliverables_recorded
+                        );
+                        let body = format!(
+                            "Sibling worker committed ledger updates (host={}, deliverables={}, cross_surface_primitives={}, services_rebound={}); avoid duplicating solved steps.",
+                            host_ref.unwrap_or("shared"),
+                            rep.deliverables_recorded,
+                            rep.cross_surface_primitives_recorded,
+                            rep.services_rebound
+                        );
+                        let _ = reg
+                            .steer_matching_hosts(
+                                host_ref,
+                                self_slot,
+                                SteeringReason::CrossSliceEvidence,
+                                &dedup,
+                                &body,
+                            )
+                            .await;
                     }
                 }
             }
@@ -911,6 +982,18 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             let act_snap = ctrl.activity_snapshot();
             loop_stall_steps = act_snap.loop_stall_steps;
             zero_variance_streak = act_snap.homogeneous_non_delta_streak;
+            if (loop_stall_steps >= 2 || zero_variance_streak >= 3)
+                && let Some(hook) = &self.live_sink
+                && let (Some(reg), Some(sid)) = (&hook.steering_registry, hook.slot_id.as_deref())
+            {
+                let dedup = format!("spin:{sid}");
+                let body = format!(
+                    "Repeated low-variance actions detected (loop_stall={loop_stall_steps}, zero_variance_streak={zero_variance_streak}). Pivot strategy, test an orthogonal hypothesis, or wrap up cleanly with verified findings."
+                );
+                let _ = reg
+                    .steer_slot(sid, SteeringReason::LocalSpinWarning, &dedup, &body)
+                    .await;
+            }
         }
         self.imprint_bridge.on_tool_completed(
             &ctx.session_id,
