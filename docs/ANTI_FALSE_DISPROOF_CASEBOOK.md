@@ -99,7 +99,12 @@ flowchart TD
 ## 六、避坑指南：做不好会引入什么副作用？（PPT 辩证页素材）
 
 1. **反剪枝退化（什么都关不掉）**：若一刀切禁止 `retire_cells`，死 IP、已解决阶段、静态噪声会撑爆队列 → 必须按**结构退场 vs 经验未命中**分流，经验未命中走 `Deferred` 软降权。
-2. **暗度陈仓绕过（Prose Smuggling）**：8 起事故里有 4 起藏在 `verified_premises` 或 `frontier/invariant/*` 而非 `disproved_boundaries` → 治理必须覆盖 `ProbeVerdict`、`CarrierBrief`、`Invariant`、跨轮 `tsec_runner` 与持久化状态全部入口。
+2. **暗度陈仓绕过（Prose Smuggling）与负向信号误标（现场实证）**：
+   - **Invariant 偷渡排他禁令**：在历史 8 起事故中有 4 起藏在 `verified_premises` / `frontier/invariant/*`；并在上线首版反假证伪后的盲测中再次实证——机制成功拦住了 `HardClosed` 与 `retire_cells`（0 误封），但模型随即把*“已排除纯周期 XOR → 只搜索非周期生成器”*的逻辑滑坡写进了全局 `ProtocolInvariant`（强制 `Apply every protocol_invariant` 反而把含循环移位的周期密钥真解排除）；
+   - **`InterestingPrimitive` 负向误标**：同一轮中模型将纯淘汰结论（*“已排除某类生成器”*）标为 `kind="interesting_primitive"`，误触发了宿主的 `+5m` 突破延期；
+   - **通用治理规则**：
+     - `new_invariants` **仅限记录可直接观测的外部环境/协议硬事实**，严禁写入“禁止搜索某类假设 / 只允许搜索 X”的排他禁令或策略建议；并在 `DeepReplan` 停滞审计时主动 `retire_invariants` 违规偷渡的搜索禁令；
+     - `interesting_primitive` **仅限正向异常 / 新能力 / 有效差异信号**，严禁用于记录纯负向淘汰结果。
 3. **Schema 膨胀导致 JSON 解析失败**：实测 `glm-5.4` 已在复杂 Synthesizer JSON 上连续解析失败 2 次 → 绝不加多层嵌套必填结构，冷 Worker 仅加 2 个轻量可选字段，`Incremental` 零新增字段；同时**不设单条字符截断上限**（防截断丢失 `tested_scope` / `untested_gap` 关键细节），改由 `DeepReplan` 撤回/归并旧条目控制体积。
 4. **领域规则污染通用内核**：绝不靠匹配 `"dead"` / `"530"` / `"$_POST"` 等硬编码正则做拦截，完全靠强类型枚举与结构不变量，才能在软件排障、性能调优、代码审计、安全研究等所有场景通用复用。
 5. **效率影响评估（是否会拖慢解题）**：
