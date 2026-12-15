@@ -205,7 +205,7 @@ fn extract_json_slice(raw: &str) -> Option<&str> {
     (start < end).then_some(&trimmed[start..=end])
 }
 
-fn parse_invariants_value(val: &serde_json::Value) -> Vec<ProbeInvariantInput> {
+pub(crate) fn parse_invariants_value(val: &serde_json::Value) -> Vec<ProbeInvariantInput> {
     let mut out = Vec::new();
     match val {
         serde_json::Value::Array(items) => {
@@ -241,7 +241,7 @@ fn parse_invariants_value(val: &serde_json::Value) -> Vec<ProbeInvariantInput> {
     out
 }
 
-fn parse_slices_value(val: &serde_json::Value) -> Vec<FrontierSinkRecord> {
+pub(crate) fn parse_slices_value(val: &serde_json::Value) -> Vec<FrontierSinkRecord> {
     let Some(items) = val.as_array() else {
         return Vec::new();
     };
@@ -269,7 +269,7 @@ fn parse_slices_value(val: &serde_json::Value) -> Vec<FrontierSinkRecord> {
     out
 }
 
-fn parse_retire_cells_value(val: &serde_json::Value) -> Vec<RetireCellDirective> {
+pub(crate) fn parse_retire_cells_value(val: &serde_json::Value) -> Vec<RetireCellDirective> {
     let Some(items) = val.as_array() else {
         return Vec::new();
     };
@@ -293,7 +293,7 @@ fn parse_retire_cells_value(val: &serde_json::Value) -> Vec<RetireCellDirective>
     out
 }
 
-fn parse_retire_invariants_value(val: &serde_json::Value) -> Vec<String> {
+pub(crate) fn parse_retire_invariants_value(val: &serde_json::Value) -> Vec<String> {
     let Some(items) = val.as_array() else {
         return Vec::new();
     };
@@ -324,7 +324,14 @@ pub(crate) fn clip_diagnostic_preview(raw: &str) -> String {
 
 pub(crate) fn render_synthesizer_repair_prompt(parse_err: &str) -> String {
     format!(
-        "Your previous reply could not be parsed as valid JSON ({parse_err}). Do NOT include markdown prose or commentary. Return ONLY a single valid compact JSON object matching this exact schema: {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<optional_ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<optional_asset_id>\"],\"starting_artifact\":\"<optional_artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<optional_asset_id>\"],\"starting_artifact\":\"<optional_artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}],\"goal_complete\":false,\"final_summary\":\"<concise>\"}}."
+        "Your previous reply could not be accepted ({parse_err}). Fix ONLY the broken fields/syntax and return clean Action-Tagged JSONL (ONE flat JSON object per line, <=2 nesting levels, NO markdown fences, end with a `summary` line):\n\
+        {{\"op\":\"slice\",\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"computation_and_transform\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"tier\":\"critical|high|normal|low|deferred\",\"ev\":[\"<ev_id>\"],\"reuse\":[\"<asset_id>\"],\"start\":\"<artifact_id>\",\"hypothesis\":\"<positive experiment contract>\",\"avoid\":[\"<pitfall>\"]}}\n\
+        {{\"op\":\"reprio\",\"surface\":\"<exact_or_prefix>\",\"dim\":\"<optional>\",\"tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<concise>\",\"hypothesis\":\"<optional>\"}}\n\
+        {{\"op\":\"invariant\",\"key\":\"...\",\"rule\":\"<observed external fact only>\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}\n\
+        {{\"op\":\"retire_cell\",\"surface\":\"<exact_or_prefix>\",\"dim\":\"<optional>\",\"closure_proof\":\"structural_absence|exhaustive_domain|contradicted_by_invariant\",\"reason\":\"<concise>\"}}\n\
+        {{\"op\":\"retire_inv\",\"key\":\"<obsolete_key>\"}}\n\
+        {{\"op\":\"merge\",\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dim\":\"<optional>\",\"reason\":\"<concise>\"}}\n\
+        {{\"op\":\"summary\",\"goal_complete\":false,\"text\":\"<concise <=200 chars>\"}}"
     )
 }
 
@@ -434,15 +441,33 @@ pub(crate) async fn complete_synthesizer_with_repair(
     .await?;
     let mut usage = resp.usage;
 
-    let (directive, final_raw) = match parse_synthesizer_directive_checked(&resp.content) {
-        Ok(dir) => (dir, resp.content),
+    let (directive, final_raw) = match super::driver_frontier_parse::parse_synthesizer_directive_with_report(&resp.content) {
+        Ok(report) => {
+            if !report.dropped_items.is_empty() || report.repaired_deterministically {
+                emit_m14_ledger_log(
+                    session,
+                    synth_agent,
+                    "frontier_synthesizer",
+                    format!(
+                        "WARN directive partial/repaired (accepted={}, dropped={}, det_repair={}) | {}",
+                        report.accepted_ops,
+                        report.dropped_items.len(),
+                        report.repaired_deterministically,
+                        report.dropped_items.join("; ")
+                    ),
+                    Vec::new(),
+                )
+                .await;
+            }
+            (report.directive, resp.content)
+        }
         Err(parse_err) => {
             emit_m14_ledger_log(
                 session,
                 synth_agent,
                 "frontier_synthesizer",
                 format!(
-                    "WARN parse failed ({parse_err}); retrying once with JSON repair | {}",
+                    "WARN parse failed ({parse_err}); retrying once with JSONL repair | {}",
                     clip_diagnostic_preview(&resp.content)
                 ),
                 Vec::new(),
@@ -460,8 +485,24 @@ pub(crate) async fn complete_synthesizer_with_repair(
             match complete_via_stream(llm, repair_req, None, None, params.liveness).await {
                 Ok(repaired) => {
                     usage.accumulate(&repaired.usage);
-                    match parse_synthesizer_directive_checked(&repaired.content) {
-                        Ok(dir) => (dir, repaired.content),
+                    match super::driver_frontier_parse::parse_synthesizer_directive_with_report(&repaired.content) {
+                        Ok(report) => {
+                            if !report.dropped_items.is_empty() {
+                                emit_m14_ledger_log(
+                                    session,
+                                    synth_agent,
+                                    "frontier_synthesizer",
+                                    format!(
+                                        "WARN repaired directive had {} dropped item(s) | {}",
+                                        report.dropped_items.len(),
+                                        report.dropped_items.join("; ")
+                                    ),
+                                    Vec::new(),
+                                )
+                                .await;
+                            }
+                            (report.directive, repaired.content)
+                        }
                         Err(err2) => {
                             emit_m14_ledger_log(
                                 session,
@@ -567,154 +608,8 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
 pub(crate) fn parse_synthesizer_directive_checked(
     raw: &str,
 ) -> Result<SynthesizerDirective, String> {
-    const KNOWN_KEYS: &[&str] = &[
-        "new_slices",
-        "new_invariants",
-        "reprioritize_cells",
-        "retire_cells",
-        "reopen_cells",
-        "retire_invariants",
-        "merge_cells",
-        "alias_overlays",
-        "supersede_evidence",
-        "update_artifact_status",
-        "topology_edges",
-        "brief_updates",
-        "goal_complete",
-        "reset_environment",
-        "final_summary",
-    ];
-    let slice = extract_json_slice(raw).ok_or_else(|| "no JSON object found in reply".to_owned())?;
-    if let Ok(parsed) = serde_json::from_str::<SynthesizerDirective>(slice) {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(slice)
-        {
-            if KNOWN_KEYS.iter().any(|k| map.contains_key(*k)) {
-                return Ok(parsed);
-            }
-            return Err("JSON object contains none of the SynthesizerDirective keys".to_owned());
-        }
-        return Ok(parsed);
-    }
-    let val = serde_json::from_str::<serde_json::Value>(slice)
-        .map_err(|err| format!("invalid JSON syntax: {err}"))?;
-    let Some(map) = val.as_object() else {
-        return Err("top-level JSON value is not an object".to_owned());
-    };
-    if !KNOWN_KEYS.iter().any(|k| map.contains_key(*k)) {
-        return Err("JSON object contains none of the SynthesizerDirective keys".to_owned());
-    }
-    Ok(SynthesizerDirective {
-        new_slices: map
-            .get("new_slices")
-            .map(parse_slices_value)
-            .unwrap_or_default(),
-        new_invariants: map
-            .get("new_invariants")
-            .map(parse_invariants_value)
-            .unwrap_or_default(),
-        retire_cells: map
-            .get("retire_cells")
-            .map(parse_retire_cells_value)
-            .unwrap_or_default(),
-        reopen_cells: map
-            .get("reopen_cells")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| serde_json::from_value::<ReopenCellSpec>(v.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        retire_invariants: map
-            .get("retire_invariants")
-            .map(parse_retire_invariants_value)
-            .unwrap_or_default(),
-        merge_cells: map
-            .get("merge_cells")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| serde_json::from_value::<MergeCellSpec>(v.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        reprioritize_cells: map
-            .get("reprioritize_cells")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| serde_json::from_value::<ReprioritizeCellSpec>(v.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        alias_overlays: map
-            .get("alias_overlays")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| serde_json::from_value::<SinkAliasOverlayLine>(v.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        supersede_evidence: map
-            .get("supersede_evidence")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| serde_json::from_value::<SupersedeEvidenceSpec>(v.clone()).ok())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        update_artifact_status: map
-            .get("update_artifact_status")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| {
-                        serde_json::from_value::<UpdateArtifactStatusSpec>(v.clone()).ok()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        topology_edges: map
-            .get("topology_edges")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| {
-                        serde_json::from_value::<UpsertTopologyEdgeSpec>(v.clone()).ok()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        brief_updates: map
-            .get("brief_updates")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| {
-                        serde_json::from_value::<CarrierBriefUpdateSpec>(v.clone()).ok()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        goal_complete: map
-            .get("goal_complete")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        reset_environment: map
-            .get("reset_environment")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        reset_reason: map
-            .get("reset_reason")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned),
-        final_summary: map
-            .get("final_summary")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned),
-    })
+    super::driver_frontier_parse::parse_synthesizer_directive_with_report(raw)
+        .map(|report| report.directive)
 }
 
 pub(crate) fn parse_synthesizer_directive(raw: &str) -> SynthesizerDirective {
@@ -1566,7 +1461,7 @@ pub(crate) fn render_synthesizer_prompt_full(
         }
         SynthesizerGear::DeepReplan => {
             if limits.anti_false_disproof {
-                "Mode=deep_replan: Audit active_invariants, carrier_briefs, and existing_frontier_cells for contradictions, completed-stage drift, or overbroad negative conclusions. Negative-premise audit: inspect `negative_claims_audit`, `active_invariants`, and `[worker-scoped]` `disproved_boundaries` for bounded probes that missed an untested complement (alternate operation order, decoded constants, alternate input channel/state, or transient transport errors); retire any invariant that smuggled a search-exclusion ban or strategy prescription (reserve `new_invariants` strictly for directly observed external environment/protocol facts), retract overbroad boundaries via `brief_updates[].remove_disproved_boundaries`, and emit up to 2 `reopen_cells` ONLY with a strictly non-overlapping `required_new_scope`. Mission-anchor check: before deferring a blocking frontier or revisiting an already-settled upstream host, check `<mission_anchors>` verbatim and verify whether every explicit entity, component, or constraint in the original brief has already been tested on the current blocking surface. Self-artifact & settled-host guard: NEVER emit `new_slices` targeting temporary/staging output files or scratch dumps written by prior workers (only target pre-existing environment surfaces), and do NOT reprioritize an already-settled upstream host back to `critical` unless a concrete downstream evidence ID unlocks a brand-new causal dependency on that host. Prefer soft demotion (`reprioritize_cells` -> `deferred`) over `retire_cells` for empirical probe misses; reserve `retire_cells` with `closure_proof=\"structural_absence\"|\"exhaustive_domain\"|\"contradicted_by_invariant\"` for proven structural/lifecycle closure. Retire rules via retire_invariants ONLY when already proven completed, directly contradicted by verified_evidence, or improperly encoding a search-exclusion ban; merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
+                "Mode=deep_replan: Audit active_invariants, carrier_briefs, execution_diversity_telemetry, and existing_frontier_cells for contradictions, completed-stage drift, or overbroad negative conclusions. Negative-premise & Anti-Loop Audit: (1) Inspect `negative_claims_audit`, `active_invariants`, and `[worker-scoped]` `disproved_boundaries` for bounded probes that missed an untested complement; retire any invariant that smuggled a search-exclusion ban or strategy prescription (reserve `invariant` ops strictly for directly observed external environment/protocol facts), retract overbroad boundaries via `brief` op `remove_disproved_boundaries`, and emit up to 2 `reopen` ops ONLY with a strictly non-overlapping `required_new_scope`. (2) Hypothesis-Family Quotienting & Composition-Depth Escalation: when a blocking cell has >=3 tried scopes or `execution_diversity_telemetry` shows high operator homogeneity, extract the shared unproven premises of prior attempts (e.g., single-step depth-1 ops, closed single-domain operators, stateless independence), invert at least one premise, escalate composition depth (depth 1 -> depth 2 -> depth 3) incorporating unobserved standard operator categories, and encode that positive experiment contract in each emitted slice's `hypothesis` field. (3) Object-to-Sink Causal Disconnect Check: if confirmed data/state objects remain unexplained by already-reversed control flow or a constant/disconnected output sink, pivot explicitly from white-box control-flow tracing to bounded black-box synthesis over a complete primitive basis. Mission-anchor check: before deferring a blocking frontier or revisiting an already-settled upstream host, check `<mission_anchors>` verbatim and verify whether every explicit entity, component, or constraint in the original brief has already been tested on the current blocking surface. Self-artifact & settled-host guard: NEVER emit `slice` ops targeting temporary/staging output files or scratch dumps written by prior workers (only target pre-existing environment surfaces), and do NOT reprioritize an already-settled upstream host back to `critical` unless a concrete downstream evidence ID unlocks a brand-new causal dependency on that host. Prefer soft demotion (`reprio` -> `deferred`) over `retire_cell` for empirical probe misses; reserve `retire_cell` with `closure_proof=\"structural_absence\"|\"exhaustive_domain\"|\"contradicted_by_invariant\"` for proven structural/lifecycle closure. Retire rules via `retire_inv` ONLY when already proven completed, directly contradicted by verified_evidence, or improperly encoding a search-exclusion ban; merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal `slice` ops."
             } else {
                 "Mode=deep_replan: Audit active_invariants and existing_frontier_cells for contradictions, completed-stage drift, or questionable premises. Mission-anchor check: before deferring a blocking frontier or revisiting an already-settled upstream host, check `<mission_anchors>` verbatim and verify whether every explicit entity, component, or constraint in the original brief has already been tested on the current blocking surface. Self-artifact & settled-host guard: NEVER emit `new_slices` targeting temporary/staging output files or scratch dumps written by prior workers (only target pre-existing environment surfaces), and do NOT reprioritize an already-settled upstream host back to `critical` unless a concrete downstream evidence ID unlocks a brand-new causal dependency on that host. Retire rules via retire_invariants ONLY when already proven completed or directly contradicted by verified_evidence; when findings conflict or a premise looks uncertain/unverified, prefer emitting a concrete verification slice in new_slices (with linked_evidence_ids) or adjusting priority via reprioritize_cells so the next worker re-checks it with live tool output. Merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
             }
@@ -1610,13 +1505,13 @@ pub(crate) fn render_synthesizer_prompt_full(
     } else {
         ""
     };
-    let topology_schema_fields = if show_topology_schema {
-        ",\"topology_edges\":[{\"from_entity\":\"<upstream_host_or_origin>\",\"to_entity\":\"<downstream_host>\",\"fidelity\":\"direct|stateful_bidirectional|stateless_forward|indirect_hint\",\"bidirectional\":false,\"constraint_keys\":[\"<short_token>\"],\"aliases\":[\"<logical_alias>\"],\"reason\":\"<=120 chars\"}]"
+    let topology_schema_line = if show_topology_schema {
+        "\n{\"op\":\"edge\",\"from_entity\":\"<upstream_host_or_origin>\",\"to_entity\":\"<downstream_host>\",\"fidelity\":\"direct|stateful_bidirectional|stateless_forward|indirect_hint\",\"bidirectional\":false,\"constraint_keys\":[\"<short_token>\"],\"aliases\":[\"<logical_alias>\"],\"reason\":\"<concise>\"}"
     } else {
         ""
     };
     let reset_directive = if limits.environment_resettable {
-        " Set `reset_environment`: true (with concise `reset_reason`) ONLY when verified evidence proves the external target environment is irreversibly corrupted, permanently locked out, or broken and must be recreated before the next round (leave false during normal progress so live state/handles are preserved)."
+        " Set `reset_environment`: true (with concise `reset_reason`) on the final `summary` op ONLY when verified evidence proves the external target environment is irreversibly corrupted, permanently locked out, or broken and must be recreated before the next round (leave false during normal progress so live state/handles are preserved)."
     } else {
         ""
     };
@@ -1627,24 +1522,35 @@ pub(crate) fn render_synthesizer_prompt_full(
     };
     let brief_directive = if limits.gear == SynthesizerGear::DeepReplan {
         if limits.anti_false_disproof {
-            " Optionally emit up to 2 `brief_updates` to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`, `remove_disproved_boundaries`) and up to 2 `reopen_cells` with non-overlapping `required_new_scope` when auditing negative premises."
+            " Optionally emit up to 2 `brief` ops to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`, `remove_disproved_boundaries`) and up to 2 `reopen` ops with non-overlapping `required_new_scope` when auditing negative premises."
         } else {
-            " Optionally emit up to 2 `brief_updates` to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`) when hypotheses or disproved boundaries materially changed."
+            " Optionally emit up to 2 `brief` ops to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`) when hypotheses or disproved boundaries materially changed."
         }
     } else {
         ""
     };
-    let brief_schema_fields = if limits.gear == SynthesizerGear::DeepReplan {
+    let brief_schema_lines = if limits.gear == SynthesizerGear::DeepReplan {
         if limits.anti_false_disproof {
-            ",\"reopen_cells\":[{\"surface\":\"<exact>\",\"dimension\":\"<optional>\",\"required_new_scope\":\"<non_overlapping_gap>\",\"reason\":\"<concise>\"}],\"brief_updates\":[{\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[],\"remove_disproved_boundaries\":[]}]"
+            "\n{\"op\":\"reopen\",\"surface\":\"<exact>\",\"dim\":\"<optional>\",\"required_new_scope\":\"<non_overlapping_gap>\",\"reason\":\"<concise>\"}\n{\"op\":\"brief\",\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[],\"remove_disproved_boundaries\":[]}"
         } else {
-            ",\"brief_updates\":[{\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[]}]"
+            "\n{\"op\":\"brief\",\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[]}"
         }
     } else {
         ""
     };
     lines.push(format!(
-        "instructions: {gear_directive}{hygiene_suffix}{topology_directive}{brief_directive}{reset_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `priority_tier` (`critical|high|normal|low|deferred`), `linked_evidence_ids`, and compact `handoff` (`reuse_handles`, `starting_artifact`, `avoid_pitfalls`) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprioritize_cells` to non-destructively promote high-value targets (optionally attaching `handoff`) or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias_overlays` (`{{\"active_prefix\":\"...\",\"supersedes_prefix\":\"...\",\"reason\":\"<=120 chars\"}}`) to non-destructively supersede replaced prefixes without deleting history. Use `update_artifact_status` to mark obsolete or broken shared artifacts as `superseded` or `broken`. Return ONLY compact JSON (keep final_summary <= 200 chars, omit empty arrays): {{\"new_slices\":[{{\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"linked_evidence_ids\":[\"<ev_id>\"],\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"reprioritize_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"priority_tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<=120 chars\",\"handoff\":{{\"reuse_handles\":[\"<asset_id>\"],\"starting_artifact\":\"<artifact_id>\",\"avoid_pitfalls\":[\"<=120 chars\"]}}}}],\"alias_overlays\":[{{\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}],\"retire_cells\":[{{\"surface\":\"<exact_or_prefix>\",\"dimension\":\"<optional>\",\"reason\":\"<concise>\"}}],\"retire_invariants\":[\"<obsolete_key>\"],\"merge_cells\":[{{\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dimension\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"supersede_evidence\":[{{\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<=120 chars\"}}],\"update_artifact_status\":[{{\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<=120 chars\"}}]{topology_schema_fields}{brief_schema_fields},\"goal_complete\":false{reset_schema_fields},\"final_summary\":\"<concise>\"}}."
+        "instructions: {gear_directive}{hygiene_suffix}{topology_directive}{brief_directive}{reset_directive} Output at most {slice_cap} genuinely NEW concrete slices not already in existing_frontier_cells. Each `uri` MUST be a clean structural surface identifier (e.g. `scheme://host:port/path`, `METHOD /path?param1&param2`, or `carrier::symbol`; NEVER put concrete payloads or commands into query values). Prefer the 6 canonical `AnalysisAspect` names for `dims`: `structure_and_surface`, `state_and_identity`, `dataflow_and_input`, `computation_and_transform`, `runtime_and_trace`, `dependency_and_pivot` (optional granular single-token tags without spaces are preserved verbatim in `intent_tags`); `trust` MUST be one of \"confirmed\"|\"inferred\"|\"isolated_noise\"; optional `tier` (`critical|high|normal|low|deferred`), `ev` (linked evidence IDs), and flat handoff fields (`reuse`, `start`, positive `hypothesis` experiment contract, and `avoid` pitfalls) bind new/promoted slices to causal evidence and pre-flight guidance. Use `reprio` ops to non-destructively promote high-value targets or demote low-yield targets (`deferred`/`low`) without hard-closing them. Use `alias` ops to non-destructively supersede replaced prefixes without deleting history. Use `artifact` ops to mark obsolete or broken shared artifacts as `superseded` or `broken`.\n\
+Return ONLY Action-Tagged JSONL (one flat JSON object per line, <=2 nesting levels, omit unneeded ops, end with a `summary` line; in DeepReplan you may precede ops with a 2-3 line `<audit>...</audit>` note):\n\
+{{\"op\":\"slice\",\"uri\":\"<endpoint_or_artifact_id>\",\"dims\":[\"state_and_identity\",\"dataflow_and_input\"],\"trust\":\"confirmed|inferred|isolated_noise\",\"tier\":\"critical|high|normal|low|deferred\",\"ev\":[\"<ev_id>\"],\"reuse\":[\"<asset_id>\"],\"start\":\"<artifact_id>\",\"hypothesis\":\"<positive experiment contract to test first>\",\"avoid\":[\"<pitfall>\"]}}\n\
+{{\"op\":\"invariant\",\"key\":\"...\",\"rule\":\"<observed external fact only>\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}\n\
+{{\"op\":\"reprio\",\"surface\":\"<exact_or_prefix>\",\"dim\":\"<optional>\",\"tier\":\"critical|high|normal|low|deferred\",\"reason\":\"<concise>\",\"reuse\":[\"<asset_id>\"],\"start\":\"<artifact_id>\",\"hypothesis\":\"<optional>\",\"avoid\":[\"<pitfall>\"]}}\n\
+{{\"op\":\"alias\",\"active_prefix\":\"<new>\",\"supersedes_prefix\":\"<old>\",\"reason\":\"<concise>\"}}\n\
+{{\"op\":\"retire_cell\",\"surface\":\"<exact_or_prefix>\",\"dim\":\"<optional>\",\"closure_proof\":\"structural_absence|exhaustive_domain|contradicted_by_invariant\",\"reason\":\"<concise>\"}}\n\
+{{\"op\":\"retire_inv\",\"key\":\"<obsolete_key>\"}}\n\
+{{\"op\":\"merge\",\"from_surface\":\"<alias>\",\"into_surface\":\"<canonical>\",\"dim\":\"<optional>\",\"reason\":\"<concise>\"}}\n\
+{{\"op\":\"supersede\",\"old_key\":\"<fact_key>\",\"superseded_by\":\"<optional>\",\"reason\":\"<concise>\"}}\n\
+{{\"op\":\"artifact\",\"artifact_ref\":\"<id_or_name>\",\"status\":\"superseded|broken|active\",\"reason\":\"<concise>\"}}{topology_schema_line}{brief_schema_lines}\n\
+{{\"op\":\"summary\",\"goal_complete\":false{reset_schema_fields},\"text\":\"<concise <=200 chars>\"}}"
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
@@ -2003,7 +1909,8 @@ mod tests {
         );
         assert!(prompt.contains("verify=`curl -sS -i http://127.0.0.1:18080/health`"));
         assert!(prompt.contains("note=\"local port forward\""));
-        assert!(prompt.contains("\"handoff\""));
+        assert!(prompt.contains("\"hypothesis\""));
+        assert!(prompt.contains("\"avoid\""));
         assert!(
             !prompt.contains("\"reset_environment\""),
             "default non-resettable prompt must omit reset_environment field"
@@ -2084,7 +1991,7 @@ mod tests {
             SynthesizerPromptLimits::default(),
         );
         assert!(multi_prompt.contains("active_topology_edges:"));
-        assert!(multi_prompt.contains("\"topology_edges\""));
+        assert!(multi_prompt.contains("\"op\":\"edge\""));
 
         let parsed = parse_synthesizer_directive(
             r#"{"topology_edges":[{"from_entity":"10.0.1.10:80","to_entity":"172.20.0.3:80","fidelity":"stateless_forward","constraint_keys":["serial_only"],"aliases":["192.168.10.20:80"],"reason":"forward relay"}],"final_summary":"ok"}"#,
@@ -2181,7 +2088,7 @@ mod tests {
         );
         assert!(deep_prompt.contains("carrier_briefs"));
         assert!(deep_prompt.contains("spill_excerpts"));
-        assert!(deep_prompt.contains("\"brief_updates\""));
+        assert!(deep_prompt.contains("\"op\":\"brief\""));
 
         let inc_prompt = render_synthesizer_prompt_full(
             "audit target",
@@ -2203,7 +2110,7 @@ mod tests {
         );
         assert!(!inc_prompt.contains("carrier_briefs"));
         assert!(!inc_prompt.contains("spill_excerpts"));
-        assert!(!inc_prompt.contains("\"brief_updates\""));
+        assert!(!inc_prompt.contains("\"op\":\"brief\""));
 
         let parsed = parse_synthesizer_directive(
             r#"{"brief_updates":[{"carrier_key":"198.51.100.10:80","objective_state":"Verified backend route","add_verified_premises":["POST works"],"set_next_entry_hypothesis":["Test auth"]}],"final_summary":"updated"}"#,
@@ -2328,7 +2235,7 @@ mod tests {
         );
         assert!(enabled_deep.contains("negative_claims_audit"));
         assert!(enabled_deep.contains("GAP_TAIL_UNTRUNCATED"));
-        assert!(enabled_deep.contains("\"reopen_cells\""));
+        assert!(enabled_deep.contains("\"op\":\"reopen\""));
         assert!(enabled_deep.contains("\"remove_disproved_boundaries\""));
 
         // Disabled toggle omits all anti-false-disproof additions cleanly.
@@ -2352,7 +2259,7 @@ mod tests {
             },
         );
         assert!(!disabled_deep.contains("negative_claims_audit"));
-        assert!(!disabled_deep.contains("\"reopen_cells\""));
+        assert!(!disabled_deep.contains("\"op\":\"reopen\""));
         assert!(!disabled_deep.contains("\"remove_disproved_boundaries\""));
 
         // Incremental mode never injects negative_claims_audit even when enabled.
@@ -2377,6 +2284,6 @@ mod tests {
             },
         );
         assert!(!enabled_inc.contains("negative_claims_audit"));
-        assert!(!enabled_inc.contains("\"reopen_cells\""));
+        assert!(!enabled_inc.contains("\"op\":\"reopen\""));
     }
 }

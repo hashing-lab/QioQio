@@ -35,6 +35,9 @@ use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
+use super::driver_frontier_ast_telemetry::{
+    compute_script_diversity_report, inject_diversity_telemetry_into_synth_prompt,
+};
 use super::driver_frontier_council::{
     CouncilCallParams, inject_council_opinions_into_synth_prompt, run_deep_replan_council,
 };
@@ -746,7 +749,7 @@ async fn spawn_background_synthesizer(
         .frontier_ledger()
         .map(|m14| m14.anti_false_disproof_enabled())
         .unwrap_or(true);
-    let synth_prompt = render_synthesizer_prompt_full(
+    let mut synth_prompt = render_synthesizer_prompt_full(
         goal_prompt,
         trigger_reason,
         &summary,
@@ -768,6 +771,20 @@ async fn spawn_background_synthesizer(
             anti_false_disproof,
         },
     );
+    if gear == SynthesizerGear::DeepReplan {
+        let mut script_roots = vec![
+            base_ctx.work_dir.join(".qioqio/worker_scratch"),
+            base_ctx.workspace_root.join(".qioqio/worker_scratch"),
+        ];
+        if let Some(art_dir) = base_ctx.env.get(ARTIFACTS_DIR_ENV_VAR) {
+            script_roots.push(std::path::PathBuf::from(art_dir).join("scripts"));
+        }
+        let diversity_block = compute_script_diversity_report(&script_roots).format_block();
+        if !diversity_block.is_empty() {
+            synth_prompt =
+                inject_diversity_telemetry_into_synth_prompt(&synth_prompt, &diversity_block);
+        }
+    }
     let is_final = trigger_reason == "frontier_exhausted_final_synthesis";
     let tools = driver
         .tool_registry()
