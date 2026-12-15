@@ -11,9 +11,9 @@ imprints:
       args_regex: '(?i)(?:_next/static|webpack|sourceMappingURL|static/js/|\.chunk\.js|bundle\.js)'
       exit_codes: [0, 1]
     require_context_regex: '(?i)(?:next\.?js|react|vue|angular|webpack|express|spring|tomcat|nginx|php|flask|django)'
-    cancel_on_args_regex: '(?i)(?:find|rg|grep|ls)\b.{0,80}(?:/opt/pocs|/root/nuclei-templates).{0,60}(?:next|react|vue|spring|express|tomcat|nginx|php|flask|django)'
+    cancel_on_args_regex: '(?i)(?:kb-search|(?:find|rg|grep|ls)\b.{0,80}(?:/opt/pocs|/root/nuclei-templates)).{0,60}(?:next|react|vue|spring|express|tomcat|nginx|php|flask|django)'
     body: |
       Static frontend bundle inspection detected — avoid spending multiple turns scraping client chunks when a versioned web framework or runtime is identified:
       1. List every observed stack layer separately (application, web framework, runtime, and reverse proxy).
-      2. Query local reference templates for each underlying framework/runtime (`find /opt/pocs /root/nuclei-templates -iname '*<framework>*'`), not only the outer app name.
+      2. Query local reference templates with tiered `kb-search <framework> <runtime> --limit 8` (returns templates/scripts first, then snippets, then docs), not only the outer app name.
       3. Inspect server-side routing, serialization, and versioned framework handlers before pulling additional static client bundles.
