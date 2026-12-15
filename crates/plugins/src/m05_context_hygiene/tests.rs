@@ -754,4 +754,62 @@ async fn m05_pre_compact_pins_authoritative_state_anchor_even_under_tight_budget
         summary.contains("</authoritative_state>"),
         "authoritative_state tag must be intact:\n{summary}"
     );
+    assert!(
+        summary.contains("<mission_anchors immutable=\"true\">"),
+        "authoritative_state must pin mission_anchors:\n{summary}"
+    );
+}
+
+#[tokio::test]
+async fn m05_pre_compact_preserves_long_mission_anchors_without_truncation() {
+    use qioqio_core::{
+        BlackboardEntry, BlackboardEntryKind, BlackboardLayer, CompactContext,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(InMemoryEventLog::new());
+    let sid = SessionId::new();
+    let session = Arc::new(DefaultSessionState::new(
+        sid,
+        log,
+        BudgetLimits::default(),
+        vec![],
+    ));
+    let ctx = make_plugin_ctx(dir.path(), session);
+    ctx.blackboard
+        .write(BlackboardEntry::new(
+            "verified_fact",
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            json!("ok"),
+            AgentId::from_string("probe"),
+        ))
+        .await
+        .unwrap();
+
+    let tail_marker = "UNTRUNCATED_END_ANCHOR_XYZ";
+    let long_mission = format!("{} {tail_marker}", "Detailed mission requirement. ".repeat(80));
+    assert!(long_mission.chars().count() > sticky_goal::STICKY_GOAL_MAX_CHARS);
+
+    let plugin = ContextHygienePlugin::new(ContextHygieneConfig {
+        max_summary_chars: 320,
+        ..ContextHygieneConfig::default()
+    });
+    let mut compact_ctx = CompactContext {
+        messages: vec![
+            ChatMessage::user(long_mission),
+            ChatMessage::assistant("Narrative ".repeat(100)),
+        ],
+        target_token_budget: 120,
+        pinned_constraints: vec![],
+        compacted_summary: None,
+        pruned_up_to: None,
+    };
+
+    plugin.pre_compact(&ctx, &mut compact_ctx).await.unwrap();
+    let summary = compact_ctx.compacted_summary.expect("summary generated");
+    assert!(
+        summary.contains(tail_marker),
+        "long mission anchor must survive compaction verbatim without truncation:\n{summary}"
+    );
 }

@@ -37,8 +37,8 @@ use super::driver_frontier_helpers::{
     DEFAULT_SYNTH_SPILL_PEEK_CHARS, DEFAULT_SYNTH_SPILL_PEEK_FILES,
     MAX_SYNTH_BRIEF_UPDATES_PER_TICK, SynthCallParams, SynthesizerDirective, SynthesizerGear,
     SynthesizerPromptLimits, complete_synthesizer_with_repair, effective_synth_slice_cap,
-    load_bounded_spill_excerpts, render_synthesizer_prompt_full, resolve_relative_surface_uri,
-    resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
+    is_harness_internal_scratch_uri, load_bounded_spill_excerpts, render_synthesizer_prompt_full,
+    resolve_relative_surface_uri, resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
 };
 use super::driver_frontier_seed::stamp_local_surface_origin_host;
 use super::timeout_scale::effective_synth_timeout_ms;
@@ -889,6 +889,9 @@ async fn handle_synth_output(
     }
 
     let slice_cap = synth_out.slice_cap.max(1);
+    directive
+        .new_slices
+        .retain(|s| !is_harness_internal_scratch_uri(&s.uri));
     directive.new_slices.truncate(slice_cap);
     let synth_summary = directive
         .final_summary

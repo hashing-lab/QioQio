@@ -1182,7 +1182,7 @@ pub(crate) fn render_synthesizer_prompt_full(
     let mut lines = vec![
         "<frontier_synthesizer_slice>".to_owned(),
         format!("trigger: {trigger_reason}"),
-        format!("goal: {goal_prompt}"),
+        format!("<mission_anchors immutable=\"true\">\n{goal_prompt}\n</mission_anchors>"),
         format!(
             "frontier_summary: covered={}/{} confirmed_uncovered={} reopen={} scoped_tried={} verified={} hard_closed={} waiting={}",
             summary.covered,
@@ -1488,7 +1488,7 @@ pub(crate) fn render_synthesizer_prompt_full(
             "Mode=incremental_patch: Omit empty arrays. Focus strictly on emitting new_slices, new_invariants, or alias_overlays directly unlocked by the delta evidence above; skip retire_cells/merge_cells/supersede_evidence unless directly contradicted."
         }
         SynthesizerGear::DeepReplan => {
-            "Mode=deep_replan: Audit active_invariants and existing_frontier_cells for contradictions, completed-stage drift, or questionable premises. Retire rules via retire_invariants ONLY when already proven completed or directly contradicted by verified_evidence; when findings conflict or a premise looks uncertain/unverified, prefer emitting a concrete verification slice in new_slices (with linked_evidence_ids) or adjusting priority via reprioritize_cells so the next worker re-checks it with live tool output. Merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
+            "Mode=deep_replan: Audit active_invariants and existing_frontier_cells for contradictions, completed-stage drift, or questionable premises. Mission-anchor check: before deferring a blocking frontier or revisiting an already-settled upstream host, check `<mission_anchors>` verbatim and verify whether every explicit entity, component, or constraint in the original brief has already been tested on the current blocking surface. Self-artifact & settled-host guard: NEVER emit `new_slices` targeting temporary/staging output files or scratch dumps written by prior workers (only target pre-existing environment surfaces), and do NOT reprioritize an already-settled upstream host back to `critical` unless a concrete downstream evidence ID unlocks a brand-new causal dependency on that host. Retire rules via retire_invariants ONLY when already proven completed or directly contradicted by verified_evidence; when findings conflict or a premise looks uncertain/unverified, prefer emitting a concrete verification slice in new_slices (with linked_evidence_ids) or adjusting priority via reprioritize_cells so the next worker re-checks it with live tool output. Merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
         }
     };
     let mut hygiene_notes: Vec<String> = Vec::new();
@@ -1553,6 +1553,16 @@ pub(crate) fn render_synthesizer_prompt_full(
     ));
     lines.push("</frontier_synthesizer_slice>".to_owned());
     lines.join("\n")
+}
+
+/// Returns true when a proposed surface URI points into harness-managed ephemeral worker
+/// scratch or spill storage rather than an actual target surface.
+pub(crate) fn is_harness_internal_scratch_uri(uri: &str) -> bool {
+    let norm = uri.trim().replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/worker_scratch/")
+        || norm.starts_with("worker_scratch/")
+        || norm.contains("/.qioqio/spills/")
+        || norm.starts_with(".qioqio/spills/")
 }
 
 #[cfg(test)]
@@ -2108,5 +2118,48 @@ mod tests {
             parsed.brief_updates[0].delta.add_verified_premises,
             vec!["POST works"]
         );
+    }
+
+    #[test]
+    fn synthesizer_preserves_untruncated_mission_anchors_and_filters_internal_scratch_uris() {
+        let tail_marker = "EXPLICIT_TAIL_ENTITY_TOKEN_999";
+        let long_goal = format!("{} {tail_marker}", "Context sentence. ".repeat(140));
+        assert!(long_goal.chars().count() > 2_000);
+
+        let prompt = render_synthesizer_prompt_full(
+            &long_goal,
+            "plateau_zero_gain_review",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::DeepReplan,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(prompt.contains("<mission_anchors immutable=\"true\">"));
+        assert!(
+            prompt.contains(tail_marker),
+            "mission_anchors must NOT truncate long task briefs"
+        );
+        assert!(prompt.contains("Mission-anchor check:"));
+        assert!(prompt.contains("Self-artifact & settled-host guard:"));
+
+        assert!(is_harness_internal_scratch_uri(
+            "file:///work/.qioqio/worker_scratch/worker-1/out.txt"
+        ));
+        assert!(is_harness_internal_scratch_uri(
+            ".qioqio/spills/0001_bash.txt"
+        ));
+        assert!(!is_harness_internal_scratch_uri(
+            "http://198.51.100.10:8080/api/status"
+        ));
     }
 }

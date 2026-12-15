@@ -14,22 +14,17 @@ use qioqio_core::{ChatMessage, CompactContext, EventEnvelope, EventPayload, Plug
 pub const STICKY_GOAL_TAG: &str = "[STICKY_GOAL]";
 /// `HookDecision.decision` value used by `/goal` audit events.
 pub const STICKY_GOAL_AUDIT_DECISION: &str = "sticky_goal";
-/// Upper bound (chars) for a goal line so summaries stay within budget.
+/// Legacy advisory constant kept for public API compatibility.
+/// `normalize_goal_text` preserves the full untruncated mission goal verbatim.
 pub const STICKY_GOAL_MAX_CHARS: usize = 1_200;
 /// Marker prefix of the system message produced by a previous compaction.
 const SUMMARY_PREFIX: &str = "Compaction summary:";
 
-/// Collapses whitespace (including newlines) and bounds the text so the goal fits on one
-/// line of a newline-joined constraint list and can be extracted losslessly.
+/// Collapses whitespace (including newlines) onto one clean line without truncating the goal,
+/// so every explicit mission entity and constraint survives compaction verbatim.
 pub fn normalize_goal_text(raw: &str) -> String {
     let compact: Vec<&str> = raw.split_whitespace().collect();
-    let joined = compact.join(" ");
-    if joined.chars().count() <= STICKY_GOAL_MAX_CHARS {
-        return joined;
-    }
-    let mut cut: String = joined.chars().take(STICKY_GOAL_MAX_CHARS).collect();
-    cut.push('…');
-    cut
+    compact.join(" ")
 }
 
 /// Pinned-constraint line for an explicit `/goal` update.

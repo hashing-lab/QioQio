@@ -310,7 +310,11 @@ impl HarnessPlugin for ContextHygienePlugin {
             digest::render_blackboard_snapshot(ctx.blackboard.as_ref()).await
         };
         let authoritative_section = authoritative_body.as_deref().map(|body| {
-            digest::render_authoritative_state_block(body, digest::MAX_AUTHORITATIVE_STATE_CHARS)
+            digest::render_authoritative_state_block_with_mission(
+                sticky_goal.as_deref(),
+                body,
+                digest::MAX_AUTHORITATIVE_STATE_CHARS,
+            )
         });
 
         let raw_summary = digest::build_compaction_digest_without_bb_section(

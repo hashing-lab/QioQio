@@ -41,11 +41,27 @@ pub const MAX_AUTHORITATIVE_STATE_CHARS: usize = 2_400;
 /// block stamped with UTC wall-clock time so post-compaction reasoning cannot hallucinate over
 /// objective ledger state.
 pub fn render_authoritative_state_block(anchor_body: &str, max_chars: usize) -> String {
+    render_authoritative_state_block_with_mission(None, anchor_body, max_chars)
+}
+
+/// Wraps deterministic ledger/blackboard ground truth together with an optional untruncated
+/// `<mission_anchors>` block so original task entities and constraints never fade across
+/// multi-hop compactions.
+pub fn render_authoritative_state_block_with_mission(
+    mission_anchor: Option<&str>,
+    anchor_body: &str,
+    max_chars: usize,
+) -> String {
     let trimmed = anchor_body.trim();
     let utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
     let clipped = head_chars_safe(trimmed, max_chars.max(128));
+    let mission_block = mission_anchor
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("<mission_anchors immutable=\"true\">\n{m}\n</mission_anchors>\n"))
+        .unwrap_or_default();
     format!(
-        "<authoritative_state utc=\"{utc}\" source=\"ledger_ground_truth\">\n[Blackboard Verified Facts & Frontier Progress]\n{clipped}\n</authoritative_state>"
+        "<authoritative_state utc=\"{utc}\" source=\"ledger_ground_truth\">\n{mission_block}[Blackboard Verified Facts & Frontier Progress]\n{clipped}\n</authoritative_state>"
     )
 }
 
