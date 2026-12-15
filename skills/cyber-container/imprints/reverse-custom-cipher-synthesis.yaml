@@ -1,0 +1,16 @@
+imprints:
+  - id: container_reverse_custom_cipher_synthesis
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: zero_variance_streak
+      min_steps: 3
+    require_context_regex: '(?i)(?:xortool|findcrypt|keystream|ciphertext|disas|objdump|rizin|ghidra|bytecode|jumptable|rodata|dead[_ -]?code|printable|crib)'
+    body: |
+      Zero-variance streak on opaque binary/ciphertext analysis — stop testing isolated linear/XOR guesses one by one and pivot to systematic synthesis:
+      - Check whether visible control flow is already fully reversed yet still disconnected from the output sink (obfuscated, masked, or compiler-elided inner logic).
+      - Write ONE bounded Python composite byte-cipher / ARX synthesizer covering the full lightweight primitive basis (`XOR`, modular `+`/`-`, bit-rotation `rol`/`ror 1..7`, nibble/bit swap, and stateful chaining) across composition depth 1..3: test all non-commutative step orders, treat unknown 1-byte constants as a free `0..255` sweep whenever the search space is `< 10^6`, and filter by printable-ASCII / known format constraints.
+      - Do NOT restrict constants only to literals observed in `.rodata`/`.text` when an unreferenced 1-byte constant sweep costs milliseconds.
