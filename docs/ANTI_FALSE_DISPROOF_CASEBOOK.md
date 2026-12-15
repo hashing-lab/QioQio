@@ -91,8 +91,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | **1. 强类型证据与关闭证明（`M14`）** | 新增 `ClosureProofKind`（`BoundedSample` 默认 / `StructuralAbsence` / `ExhaustiveDomain` / `ContradictedByInvariant`）与 `untested_gap`；`HardClosed` 记录 `closure_proof`、`closure_origin`、`closed_at_version`。 | 彻底拆开「局部探测未命中」与「结构/穷举证伪」，不再让冷 Worker 单方面永久封死表面。 |
 | **2. 护栏化 `retire_cells`（软降权优先）** | 区分**结构/生命周期退场**（主机轮转、已解决、结构缺失 → 允许 `HardClosed`）与**经验探测未命中**（`BoundedSample` 或未探测单元 → 宿主自动转为 `PriorityTier::Deferred`）；保护 `InProgress` / `InterestingPrimitive` 关联单元。 | 杜绝 `a-18` / `b-02` 式整页误杀；`Deferred` 既让路给正交面、不阻塞停止门禁，又保留可重开通道。 |
-| **3. 可撤回、带归属的 `CarrierBrief` + 跨轮分栏** | 新增 `remove_disproved_boundaries`；`DisprovedBoundary` 携带 `[worker-scoped \| tested=... \| gap=...]` 或 `[synth-audited]`（兼容旧字符串）；`tsec_runner.py` 跨轮透传将受限负向结论与 `[VerifiedFact]` 分栏呈现；持久化去重状态严格排除传输异常。 | 消除“假边界一旦写入永世不得翻身”与 `.tried` 污染问题。 |
-| **4. 停滞期 `DeepReplan` 翻案 + 三道防震荡锁** | 仅在 `DeepReplan` 注入精简 `negative_claims_audit`（`<=8` 条），允许最多 `2` 条 `reopen_cells`；宿主硬锁：**① `MAX_CELL_REOPENS = 2`**（`MergeAlias` 和已交付永不重开）；**② 必填 `required_new_scope` 且确定性去重**；**③ 保持 JSON 结构极简**防止模型解析失败。 | 既能在卡死时精准补洞翻案，又绝不引发无限重试、队列震荡或 JSON 膨胀。 |
+| **3. 可撤回、带归属的 `CarrierBrief` + 跨轮分栏** | 新增 `remove_disproved_boundaries`；`DisprovedBoundary` 携带 `[worker-scoped \| tested=... \| gap=...]` 或 `[synth-audited]`（兼容旧字符串，**不设单条字符上限、不截断**，靠撤回/归并控体量）；`tsec_runner.py` 跨轮透传将受限负向结论与 `[VerifiedFact]` 分栏呈现；持久化去重状态严格排除传输异常。 | 消除“假边界一旦写入永世不得翻身”、截断丢失测试盲区、以及 `.tried` 污染问题。 |
+| **4. 停滞期 `DeepReplan` 翻案 + 三道防震荡锁 + 总开关** | 仅在 `DeepReplan` 注入 `negative_claims_audit`，允许最多 `2` 条 `reopen_cells`；宿主硬锁：**① `MAX_CELL_REOPENS = 2`**（`MergeAlias` 和已交付永不重开）；**② 必填 `required_new_scope` 且确定性去重**；**③ 保持 JSON 结构极简**；并提供显式总开关（`anti_false_disproof` / `QIOQIO_ANTI_FALSE_DISPROOF=1\|0` / `TSEC_ANTI_FALSE_DISPROOF=1\|0`）支持一键启停与 A/B 消融。 | 既能在卡死时精准补洞翻案，又绝不引发无限重试、队列震荡或 JSON 膨胀，且随时可做对照评测。 |
 
 ---
 
@@ -100,8 +100,12 @@ flowchart TD
 
 1. **反剪枝退化（什么都关不掉）**：若一刀切禁止 `retire_cells`，死 IP、已解决阶段、静态噪声会撑爆队列 → 必须按**结构退场 vs 经验未命中**分流，经验未命中走 `Deferred` 软降权。
 2. **暗度陈仓绕过（Prose Smuggling）**：8 起事故里有 4 起藏在 `verified_premises` 或 `frontier/invariant/*` 而非 `disproved_boundaries` → 治理必须覆盖 `ProbeVerdict`、`CarrierBrief`、`Invariant`、跨轮 `tsec_runner` 与持久化状态全部入口。
-3. **Schema 膨胀导致 JSON 解析失败**：实测 `glm-5.4` 已在复杂 Synthesizer JSON 上连续解析失败 2 次 → 绝不加多层嵌套必填结构，冷 Worker 仅加 2 个轻量可选字段（~35 tokens），`Incremental` 零新增字段。
+3. **Schema 膨胀导致 JSON 解析失败**：实测 `glm-5.4` 已在复杂 Synthesizer JSON 上连续解析失败 2 次 → 绝不加多层嵌套必填结构，冷 Worker 仅加 2 个轻量可选字段，`Incremental` 零新增字段；同时**不设单条字符截断上限**（防截断丢失 `tested_scope` / `untested_gap` 关键细节），改由 `DeepReplan` 撤回/归并旧条目控制体积。
 4. **领域规则污染通用内核**：绝不靠匹配 `"dead"` / `"530"` / `"$_POST"` 等硬编码正则做拦截，完全靠强类型枚举与结构不变量，才能在软件排障、性能调优、代码审计、安全研究等所有场景通用复用。
+5. **效率影响评估（是否会拖慢解题）**：
+   - **顺风/简单题**：几乎零拖慢（`Incremental` 零额外调用、零重开；`Deferred` 严格让位于 `Tier 1` 新暴露面且不阻塞停止门禁）；
+   - **多轮/难题**：历史 8 起假证伪单次浪费 20~90 分钟，停滞期花 1~2 分钟精准补洞是净大幅提速；
+   - **可验证性**：通过 `QIOQIO_ANTI_FALSE_DISPROOF=1|0` / `TSEC_ANTI_FALSE_DISPROOF=1|0` 总开关支持直接 A/B 消融对比。
 
 ---
 
