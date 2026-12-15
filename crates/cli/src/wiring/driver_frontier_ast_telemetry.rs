@@ -268,10 +268,22 @@ pub(crate) fn analyze_script_source(src: &str) -> (BTreeSet<SyntaxOpCategory>, u
 }
 
 fn is_candidate_script(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+    if matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("py" | "js" | "ts" | "rs" | "c" | "go" | "sh")
-    )
+    ) {
+        return true;
+    }
+    // Cross-round archived worker scripts under `artifacts/invocations/<sha256>` are extensionless.
+    path.extension().is_none()
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("invocations"))
 }
 
 fn collect_recent_scripts(roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -317,6 +329,9 @@ pub(crate) fn compute_script_diversity_report(roots: &[PathBuf]) -> ScriptDivers
             continue;
         };
         let bounded = &bytes[..bytes.len().min(MAX_SCRIPT_BYTES)];
+        if bounded.contains(&0) {
+            continue;
+        }
         let src = String::from_utf8_lossy(bounded);
         let (cats, chain) = analyze_script_source(&src);
         if cats.is_empty() {
@@ -420,5 +435,22 @@ mod tests {
         assert!(cats.contains(&SyntaxOpCategory::ArithAddSub));
         assert!(cats.contains(&SyntaxOpCategory::StatefulRecurrence));
         assert!(chain >= 3, "expected >=3 distinct chained ops, got {chain}");
+    }
+
+    #[test]
+    fn scans_extensionless_archived_invocations_and_skips_binaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio_ast_invocations_test_{}",
+            std::process::id()
+        ));
+        let inv = dir.join("invocations");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&inv).unwrap();
+        fs::write(inv.join("deadbeef01"), "for i in range(10):\n    x = a[i] ^ b[i]\n").unwrap();
+        fs::write(inv.join("deadbeef02"), b"\x7fELF\x00\x01\x02\x03binary").unwrap();
+        let report = compute_script_diversity_report(std::slice::from_ref(&inv));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(report.scripts_analyzed, 1);
+        assert!(report.category_counts.contains_key(&SyntaxOpCategory::BitwiseXor));
     }
 }

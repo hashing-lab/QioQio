@@ -142,12 +142,52 @@ pub(super) async fn run_continuous_frontier_pool(
     let mut zero_gain_completions: u32 = 0;
     let mut last_synthesized_primitives: usize = 0;
     let mut last_synth_completion: usize = 0;
-    let mut consecutive_incremental_synths: u32 = 0;
+    let mut consecutive_incremental_synths: u32 =
+        load_persisted_incremental_synths(base_ctx.blackboard.as_ref()).await;
     let mut last_synth_summary: Option<String> = None;
     let mut termination = RunTermination::Completed;
     let mut goal_reached = false;
 
+    // On a resumed multi-round session, immediately run an opening `DeepReplan` (with AST
+    // diversity telemetry + Multi-Model Council when configured) BEFORE Slot #1 claims any stale
+    // pre-resume cell, whenever council consultants are active or `QIOQIO_RESUME_DEEP_REPLAN=1`.
+    let resume_deep_replan_env = std::env::var("QIOQIO_RESUME_DEEP_REPLAN")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if is_resumed_session
+        && (!driver.council_consultants().is_empty() || resume_deep_replan_env)
+        && !driver.is_target_goal_satisfied(base_ctx).await?
+    {
+        let synth_out = run_synthesizer_snapshot(
+            driver,
+            goal_prompt,
+            base_ctx,
+            "resume_round_deep_replan",
+            last_synthesized_version,
+            consecutive_incremental_synths,
+        )
+        .await;
+        let _ = handle_synth_output(
+            driver,
+            goal_prompt,
+            base_ctx,
+            &steering_registry,
+            synth_out,
+            telemetry,
+            total_usage,
+            total_steps,
+            &mut last_synthesized_version,
+            &mut consecutive_incremental_synths,
+            &mut last_synth_summary,
+            &mut goal_reached,
+        )
+        .await?;
+    }
+
     loop {
+        if goal_reached {
+            break;
+        }
         if base_ctx
             .cancel_rx
             .as_ref()
@@ -778,6 +818,7 @@ async fn spawn_background_synthesizer(
         ];
         if let Some(art_dir) = base_ctx.env.get(ARTIFACTS_DIR_ENV_VAR) {
             script_roots.push(std::path::PathBuf::from(art_dir).join("scripts"));
+            script_roots.push(std::path::PathBuf::from(art_dir).join("invocations"));
         }
         let diversity_block = compute_script_diversity_report(&script_roots).format_block();
         if !diversity_block.is_empty() {
@@ -947,6 +988,12 @@ async fn handle_synth_output(
             *consecutive_incremental_synths = consecutive_incremental_synths.saturating_add(1);
         }
     }
+    save_persisted_incremental_synths(
+        base_ctx.blackboard.as_ref(),
+        *consecutive_incremental_synths,
+        &synth_agent,
+    )
+    .await;
 
     let slice_cap = synth_out.slice_cap.max(1);
     directive
@@ -1532,4 +1579,38 @@ pub(crate) async fn normalize_synth_new_slices_for_ledger(
         });
         stamp_local_surface_origin_host(records, norm_host.as_deref());
     }
+}
+
+const SYNTH_CADENCE_BB_KEY: &str = "frontier/meta/synth_cadence";
+
+async fn load_persisted_incremental_synths(store: &dyn qioqio_core::BlackboardStore) -> u32 {
+    store
+        .read(SYNTH_CADENCE_BB_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|entry| {
+            entry
+                .value
+                .get("consecutive_incremental")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+async fn save_persisted_incremental_synths(
+    store: &dyn qioqio_core::BlackboardStore,
+    consecutive_incremental: u32,
+    author: &AgentId,
+) {
+    let _ = store
+        .write(qioqio_core::BlackboardEntry::new(
+            SYNTH_CADENCE_BB_KEY,
+            qioqio_core::BlackboardLayer::Working,
+            qioqio_core::BlackboardEntryKind::Fact,
+            json!({ "consecutive_incremental": consecutive_incremental }),
+            author.clone(),
+        ))
+        .await;
 }

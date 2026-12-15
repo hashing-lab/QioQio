@@ -309,7 +309,7 @@ pub(crate) async fn run_deep_replan_council(
                     ));
                 } else {
                     diagnostics.push(format!(
-                        "{label}[{}]({model}): ok {} chars ({elapsed_ms}ms)",
+                        "{label}[{}]({model}): ok {} chars ({elapsed_ms}ms) | {trimmed}",
                         role.as_str(),
                         trimmed.chars().count()
                     ));

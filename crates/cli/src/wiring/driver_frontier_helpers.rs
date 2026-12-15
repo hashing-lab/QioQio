@@ -59,7 +59,8 @@ impl SynthesizerGear {
         match trigger_reason {
             "plateau_zero_gain_review"
             | "frontier_exhausted_final_synthesis"
-            | "budget_exhausted_final_curation" => Self::DeepReplan,
+            | "budget_exhausted_final_curation"
+            | "resume_round_deep_replan" => Self::DeepReplan,
             _ => Self::Incremental,
         }
     }
