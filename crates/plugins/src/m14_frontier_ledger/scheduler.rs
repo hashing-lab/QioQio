@@ -29,10 +29,11 @@ use super::matrix::{
     FrontierSummary, FrontierTrust,
 };
 use super::policy::{
-    BoostReason, FrontierScoringContext, FrontierWavePhase, MAX_PREREQ_LEASE_BONUS,
-    PREREQ_BOOST_TTL_VERSIONS, PriorityBoostLease, PriorityTier, fnv1a_64,
-    is_expandable_scoped_cell, is_mutating_frontier_cell, normalize_surface_identity,
-    phase1_dispatch_tier, rank_frontier_queue_with_context, upsert_boost_lease,
+    BoostReason, ClosureOrigin, ClosureProofKind, FrontierScoringContext, FrontierWavePhase,
+    MAX_CELL_REOPENS, MAX_PREREQ_LEASE_BONUS, PREREQ_BOOST_TTL_VERSIONS, PriorityBoostLease,
+    PriorityTier, fnv1a_64, is_expandable_scoped_cell, is_mutating_frontier_cell,
+    normalize_surface_identity, phase1_dispatch_tier, rank_frontier_queue_with_context,
+    upsert_boost_lease,
 };
 use super::reachability::{compute_reachability_bottleneck_hosts, load_access_edges};
 use super::service_registry::{load_service_identities, resolve_service_entity_key};
@@ -1131,18 +1132,31 @@ impl FrontierMatrix {
         let now = Utc::now();
 
         for mut cell in cells {
-            if cell.is_sealed_deliverable() {
+            if cell.is_sealed_deliverable() || cell.reopen_count >= MAX_CELL_REOPENS {
                 continue;
             }
-            let FrontierCellState::ScopedTried {
-                scopes, expandable, ..
-            } = &cell.state
-            else {
+            let prior_from_state: Option<BTreeSet<String>> = match &cell.state {
+                FrontierCellState::ScopedTried {
+                    scopes, expandable, ..
+                } => {
+                    if cell.circuit_broken && !*expandable {
+                        None
+                    } else {
+                        Some(scopes.clone())
+                    }
+                }
+                FrontierCellState::HardClosed { .. }
+                    if is_cross_surface
+                        && cell.closure_origin != ClosureOrigin::MergeAlias
+                        && cell.closure_proof != ClosureProofKind::StructuralAbsence =>
+                {
+                    Some(BTreeSet::new())
+                }
+                _ => None,
+            };
+            let Some(mut prior_scopes) = prior_from_state else {
                 continue;
             };
-            if cell.circuit_broken && !*expandable {
-                continue;
-            }
             let s_low = cell.surface_key.to_ascii_lowercase();
             let p_low = cell.path_prefix.to_ascii_lowercase();
             let d_low = cell.dimension.to_ascii_lowercase();
@@ -1159,7 +1173,6 @@ impl FrontierMatrix {
             if !matches_target && !matches_same_host {
                 continue;
             }
-            let mut prior_scopes = scopes.clone();
             for rec in &cell.tried_scopes {
                 prior_scopes.insert(rec.scope_key.clone());
             }
@@ -1169,6 +1182,7 @@ impl FrontierMatrix {
                 prior_scopes,
             };
             cell.reopen_reason = Some(reason);
+            cell.reopen_count = cell.reopen_count.saturating_add(1);
             cell.zero_gain_streak = 0;
             cell.consecutive_scoped_strikes = 0;
             cell.circuit_broken = false;

@@ -16,12 +16,14 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use qioqio_plugins::m14_frontier_ledger::{
     AccessEdge, ArtifactKind, ArtifactRecord, ArtifactStatus, AssetLeaseRecord, CarrierBrief,
-    CarrierBriefUpdateSpec, EvidenceKind, EvidenceRecord, FrontierCell, FrontierCellState,
-    FrontierScoringContext, FrontierSinkRecord, FrontierSummary, FrontierTrust, InvariantPriority,
-    InvariantScope, MergeCellSpec, ProtocolInvariant, ReprioritizeCellSpec, SinkAliasOverlayLine,
+    CarrierBriefUpdateSpec, ClosureOrigin, ClosureProofKind, EvidenceKind, EvidenceRecord,
+    FrontierCell, FrontierCellState, FrontierScoringContext, FrontierSinkRecord, FrontierSummary,
+    FrontierTrust, InvariantPriority, InvariantScope, MAX_CELL_REOPENS, MergeCellSpec,
+    PriorityTier, ProtocolInvariant, ReopenCellSpec, ReprioritizeCellSpec, SinkAliasOverlayLine,
     SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec, WaitCondition,
-    compute_priority_breakdown_with_context, emit_m14_ledger_log, extract_target_host, fnv1a_64,
-    format_carrier_brief_lines, format_compact_topology_summary, hosts_match, normalize_host_key,
+    cell_tried_scope_keys, compute_priority_breakdown_with_context, emit_m14_ledger_log,
+    extract_target_host, fnv1a_64, format_carrier_brief_lines, format_compact_topology_summary,
+    hosts_match, normalize_host_key,
 };
 use serde::Deserialize;
 
@@ -92,6 +94,8 @@ impl SynthesizerGear {
     }
 }
 
+pub(crate) const MAX_SYNTH_REOPENS_PER_TICK: usize = 2;
+
 /// Typed structural prompt projection limits for the stateless `Synthesizer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SynthesizerPromptLimits {
@@ -100,6 +104,7 @@ pub(crate) struct SynthesizerPromptLimits {
     pub max_slices: usize,
     pub gear: SynthesizerGear,
     pub environment_resettable: bool,
+    pub anti_false_disproof: bool,
 }
 
 impl Default for SynthesizerPromptLimits {
@@ -110,6 +115,7 @@ impl Default for SynthesizerPromptLimits {
             max_slices: 6,
             gear: SynthesizerGear::DeepReplan,
             environment_resettable: false,
+            anti_false_disproof: true,
         }
     }
 }
@@ -140,6 +146,8 @@ pub(crate) struct RetireCellDirective {
     #[serde(default, alias = "dim")]
     pub dimension: Option<String>,
     #[serde(default)]
+    pub closure_proof: ClosureProofKind,
+    #[serde(default)]
     pub reason: Option<String>,
 }
 
@@ -152,6 +160,8 @@ pub(crate) struct SynthesizerDirective {
     pub new_invariants: Vec<ProbeInvariantInput>,
     #[serde(default)]
     pub retire_cells: Vec<RetireCellDirective>,
+    #[serde(default)]
+    pub reopen_cells: Vec<ReopenCellSpec>,
     #[serde(default)]
     pub retire_invariants: Vec<String>,
     #[serde(default)]
@@ -275,6 +285,7 @@ fn parse_retire_cells_value(val: &serde_json::Value) -> Vec<RetireCellDirective>
             out.push(RetireCellDirective {
                 surface: s.trim().to_owned(),
                 dimension: None,
+                closure_proof: ClosureProofKind::BoundedSample,
                 reason: None,
             });
         }
@@ -561,6 +572,7 @@ pub(crate) fn parse_synthesizer_directive_checked(
         "new_invariants",
         "reprioritize_cells",
         "retire_cells",
+        "reopen_cells",
         "retire_invariants",
         "merge_cells",
         "alias_overlays",
@@ -603,6 +615,15 @@ pub(crate) fn parse_synthesizer_directive_checked(
         retire_cells: map
             .get("retire_cells")
             .map(parse_retire_cells_value)
+            .unwrap_or_default(),
+        reopen_cells: map
+            .get("reopen_cells")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<ReopenCellSpec>(v.clone()).ok())
+                    .collect()
+            })
             .unwrap_or_default(),
         retire_invariants: map
             .get("retire_invariants")
@@ -1489,19 +1510,79 @@ pub(crate) fn render_synthesizer_prompt_full(
             lines.push(format!("  {}", excerpt.replace('\n', "\n  ")));
         }
     }
+    if limits.gear == SynthesizerGear::DeepReplan && limits.anti_false_disproof {
+        let negative_audit_rows: Vec<String> = existing_cells
+            .iter()
+            .filter(|c| {
+                !c.is_sealed_deliverable()
+                    && c.closure_origin != ClosureOrigin::MergeAlias
+                    && (matches!(c.state, FrontierCellState::HardClosed { .. })
+                        || c.circuit_broken
+                        || c.priority_tier == Some(PriorityTier::Deferred))
+            })
+            .take(8)
+            .map(|c| {
+                let scopes = cell_tried_scope_keys(c);
+                let gaps: Vec<&str> = c
+                    .tried_scopes
+                    .iter()
+                    .filter_map(|r| {
+                        r.untested_gap
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect();
+                let state_tag = match &c.state {
+                    FrontierCellState::HardClosed { .. } => {
+                        format!("hard_closed:{}", c.closure_proof.as_str())
+                    }
+                    _ if c.circuit_broken => "circuit_broken".to_owned(),
+                    _ => "deferred".to_owned(),
+                };
+                format!(
+                    "  - ({}, {}) [{}] reopens={}/{} tried=[{}] untested_gaps=[{}]",
+                    c.surface_key,
+                    c.dimension,
+                    state_tag,
+                    c.reopen_count,
+                    MAX_CELL_REOPENS,
+                    scopes.join(", "),
+                    gaps.join(" ; ")
+                )
+            })
+            .collect();
+        if !negative_audit_rows.is_empty() {
+            lines.push(
+                "negative_claims_audit (review bounded negative cells & carrier_brief disproved_boundaries for untested gaps before accepting a stall):"
+                    .to_owned(),
+            );
+            lines.extend(negative_audit_rows);
+        }
+    }
     let gear_directive = match limits.gear {
         SynthesizerGear::Incremental => {
             "Mode=incremental_patch: Omit empty arrays. Focus strictly on emitting new_slices, new_invariants, or alias_overlays directly unlocked by the delta evidence above; skip retire_cells/merge_cells/supersede_evidence unless directly contradicted."
         }
         SynthesizerGear::DeepReplan => {
-            "Mode=deep_replan: Audit active_invariants and existing_frontier_cells for contradictions, completed-stage drift, or questionable premises. Mission-anchor check: before deferring a blocking frontier or revisiting an already-settled upstream host, check `<mission_anchors>` verbatim and verify whether every explicit entity, component, or constraint in the original brief has already been tested on the current blocking surface. Self-artifact & settled-host guard: NEVER emit `new_slices` targeting temporary/staging output files or scratch dumps written by prior workers (only target pre-existing environment surfaces), and do NOT reprioritize an already-settled upstream host back to `critical` unless a concrete downstream evidence ID unlocks a brand-new causal dependency on that host. Retire rules via retire_invariants ONLY when already proven completed or directly contradicted by verified_evidence; when findings conflict or a premise looks uncertain/unverified, prefer emitting a concrete verification slice in new_slices (with linked_evidence_ids) or adjusting priority via reprioritize_cells so the next worker re-checks it with live tool output. Merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
+            if limits.anti_false_disproof {
+                "Mode=deep_replan: Audit active_invariants, carrier_briefs, and existing_frontier_cells for contradictions, completed-stage drift, or overbroad negative conclusions. Negative-premise audit: inspect `negative_claims_audit` and `[worker-scoped]` `disproved_boundaries` for bounded probes that missed an untested complement (alternate operation order, decoded constants, alternate input channel/state, or transient transport errors); retract overbroad boundaries via `brief_updates[].remove_disproved_boundaries` and emit up to 2 `reopen_cells` ONLY with a strictly non-overlapping `required_new_scope`. Mission-anchor check: before deferring a blocking frontier or revisiting an already-settled upstream host, check `<mission_anchors>` verbatim and verify whether every explicit entity, component, or constraint in the original brief has already been tested on the current blocking surface. Self-artifact & settled-host guard: NEVER emit `new_slices` targeting temporary/staging output files or scratch dumps written by prior workers (only target pre-existing environment surfaces), and do NOT reprioritize an already-settled upstream host back to `critical` unless a concrete downstream evidence ID unlocks a brand-new causal dependency on that host. Prefer soft demotion (`reprioritize_cells` -> `deferred`) over `retire_cells` for empirical probe misses; reserve `retire_cells` with `closure_proof=\"structural_absence\"|\"exhaustive_domain\"|\"contradicted_by_invariant\"` for proven structural/lifecycle closure. Retire rules via retire_invariants ONLY when already proven completed or directly contradicted by verified_evidence; merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
+            } else {
+                "Mode=deep_replan: Audit active_invariants and existing_frontier_cells for contradictions, completed-stage drift, or questionable premises. Mission-anchor check: before deferring a blocking frontier or revisiting an already-settled upstream host, check `<mission_anchors>` verbatim and verify whether every explicit entity, component, or constraint in the original brief has already been tested on the current blocking surface. Self-artifact & settled-host guard: NEVER emit `new_slices` targeting temporary/staging output files or scratch dumps written by prior workers (only target pre-existing environment surfaces), and do NOT reprioritize an already-settled upstream host back to `critical` unless a concrete downstream evidence ID unlocks a brand-new causal dependency on that host. Retire rules via retire_invariants ONLY when already proven completed or directly contradicted by verified_evidence; when findings conflict or a premise looks uncertain/unverified, prefer emitting a concrete verification slice in new_slices (with linked_evidence_ids) or adjusting priority via reprioritize_cells so the next worker re-checks it with live tool output. Merge alias cells, supersede contradicted non-deliverable facts, and emit high-value orthogonal new_slices."
+            }
         }
     };
     let mut hygiene_notes: Vec<String> = Vec::new();
     if active_backlog >= 12 {
-        hygiene_notes.push(format!(
-            "Queue backlog is high ({active_backlog} pending cells): prioritize reprioritize_cells, merge_cells, or retire_cells to converge the queue before expanding."
-        ));
+        if limits.anti_false_disproof {
+            hygiene_notes.push(format!(
+                "Queue backlog is high ({active_backlog} pending cells): prioritize reprioritize_cells (deferred/low) and merge_cells to converge the queue before expanding; avoid blanket retire_cells on unprobed surfaces."
+            ));
+        } else {
+            hygiene_notes.push(format!(
+                "Queue backlog is high ({active_backlog} pending cells): prioritize reprioritize_cells, merge_cells, or retire_cells to converge the queue before expanding."
+            ));
+        }
     }
     if active_inv_count >= 10 {
         hygiene_notes.push(format!(
@@ -1545,12 +1626,20 @@ pub(crate) fn render_synthesizer_prompt_full(
         ""
     };
     let brief_directive = if limits.gear == SynthesizerGear::DeepReplan {
-        " Optionally emit up to 2 `brief_updates` to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`) when hypotheses or disproved boundaries materially changed."
+        if limits.anti_false_disproof {
+            " Optionally emit up to 2 `brief_updates` to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`, `remove_disproved_boundaries`) and up to 2 `reopen_cells` with non-overlapping `required_new_scope` when auditing negative premises."
+        } else {
+            " Optionally emit up to 2 `brief_updates` to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`) when hypotheses or disproved boundaries materially changed."
+        }
     } else {
         ""
     };
     let brief_schema_fields = if limits.gear == SynthesizerGear::DeepReplan {
-        ",\"brief_updates\":[{\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[]}]"
+        if limits.anti_false_disproof {
+            ",\"reopen_cells\":[{\"surface\":\"<exact>\",\"dimension\":\"<optional>\",\"required_new_scope\":\"<non_overlapping_gap>\",\"reason\":\"<concise>\"}],\"brief_updates\":[{\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[],\"remove_disproved_boundaries\":[]}]"
+        } else {
+            ",\"brief_updates\":[{\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[]}]"
+        }
     } else {
         ""
     };
@@ -1805,6 +1894,7 @@ mod tests {
                 max_slices: 6,
                 gear: SynthesizerGear::Incremental,
                 environment_resettable: false,
+                anti_false_disproof: true,
             },
         );
         assert!(prompt.contains("Queue backlog is high (26 pending cells)"));
@@ -2066,7 +2156,7 @@ mod tests {
             carrier_key: "198.51.100.10:80".to_owned(),
             objective_state: "Analyzing backend route".to_owned(),
             verified_premises: vec!["JSON response confirmed".to_owned()],
-            disproved_boundaries: vec!["Static path returns 404".to_owned()],
+            disproved_boundaries: vec!["Static path returns 404".into()],
             next_entry_hypothesis: vec!["Check POST handler".to_owned()],
             ledger_version: 2,
             updated_at: Utc::now(),
@@ -2167,5 +2257,126 @@ mod tests {
         assert!(!is_harness_internal_scratch_uri(
             "http://198.51.100.10:8080/api/status"
         ));
+    }
+
+    #[test]
+    fn synthesizer_anti_false_disproof_toggle_controls_negative_audit_and_reopen_schema() {
+        let mut cell = FrontierCell {
+            cell_key: "cell-neg".to_owned(),
+            surface_key: "file://./app".to_owned(),
+            dimension: "computation_and_transform".to_owned(),
+            path_prefix: "/app".to_owned(),
+            state: FrontierCellState::HardClosed {
+                evidence_event_id: "ev-close".to_owned(),
+            },
+            base_priority: 1.0,
+            is_decoy_candidate: false,
+            trust: FrontierTrust::Confirmed,
+            consecutive_scoped_strikes: 0,
+            zero_gain_streak: 0,
+            circuit_broken: false,
+            circuit_break_reason: None,
+            last_fact_version: None,
+            evidence_event_id: Some("ev-close".to_owned()),
+            meta: None,
+            tried_scopes: vec![qioqio_plugins::m14_frontier_ledger::TriedScopeRecord {
+                scope_key: "subset_1".to_owned(),
+                evidence_event_id: "ev-1".to_owned(),
+                recorded_at: Utc::now(),
+                differential_signal: false,
+                untested_gap: Some(format!(
+                    "Untested composition order {} GAP_TAIL_UNTRUNCATED",
+                    "x ".repeat(120)
+                )),
+            }],
+            reopen_reason: None,
+            canonical_dimension: None,
+            intent_tags: BTreeSet::new(),
+            sub_anchors: BTreeSet::new(),
+            linked_evidence_ids: BTreeSet::new(),
+            wait_condition: WaitCondition::None,
+            priority_tier: None,
+            active_boosts: Vec::new(),
+            created_at_version: 1,
+            reopened_at_version: 0,
+            reopen_count: 0,
+            closure_proof: ClosureProofKind::BoundedSample,
+            closure_origin: ClosureOrigin::Worker,
+            closed_at_version: 2,
+            last_priority_breakdown: None,
+            ledger_version: 2,
+            updated_at: Utc::now(),
+        };
+        let enabled_deep = render_synthesizer_prompt_full(
+            "analyze target",
+            "plateau_zero_gain_review",
+            &FrontierSummary::default(),
+            std::slice::from_ref(&cell),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::DeepReplan,
+                anti_false_disproof: true,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(enabled_deep.contains("negative_claims_audit"));
+        assert!(enabled_deep.contains("GAP_TAIL_UNTRUNCATED"));
+        assert!(enabled_deep.contains("\"reopen_cells\""));
+        assert!(enabled_deep.contains("\"remove_disproved_boundaries\""));
+
+        // Disabled toggle omits all anti-false-disproof additions cleanly.
+        let disabled_deep = render_synthesizer_prompt_full(
+            "analyze target",
+            "plateau_zero_gain_review",
+            &FrontierSummary::default(),
+            std::slice::from_ref(&cell),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::DeepReplan,
+                anti_false_disproof: false,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(!disabled_deep.contains("negative_claims_audit"));
+        assert!(!disabled_deep.contains("\"reopen_cells\""));
+        assert!(!disabled_deep.contains("\"remove_disproved_boundaries\""));
+
+        // Incremental mode never injects negative_claims_audit even when enabled.
+        cell.priority_tier = Some(PriorityTier::Deferred);
+        let enabled_inc = render_synthesizer_prompt_full(
+            "analyze target",
+            "new_verified_evidence",
+            &FrontierSummary::default(),
+            std::slice::from_ref(&cell),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::Incremental,
+                anti_false_disproof: true,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(!enabled_inc.contains("negative_claims_audit"));
+        assert!(!enabled_inc.contains("\"reopen_cells\""));
     }
 }

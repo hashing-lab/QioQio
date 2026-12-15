@@ -145,7 +145,7 @@ async fn synthesizer_malformed_json_triggers_single_repair_retry_with_zero_prefi
     let raw_llm: Arc<dyn LlmProvider> = Arc::new(QueueLlm::new(vec![
         r#"{"outcome":"verified","scope":"baseline","differential_signal":true,"discovered_new_surfaces":false,"new_facts":[{"key":"lead_1","kind":"interesting_primitive","value":"obs"}],"new_invariants":[],"summary":"verified dim_a"}"#,
         "```json\n{\"new_slices\": [{\"uri\": \"GET /broken\"",
-        r#"{"new_slices":[],"new_invariants":[{"key":"proto_x","rule":"header X-Mode required"}],"retire_cells":[{"surface":"(GET /svc?q, dim_b)","reason":"superseded"}],"retire_invariants":[],"goal_complete":true,"final_summary":"repaired cleanly"}"#,
+        r#"{"new_slices":[],"new_invariants":[{"key":"proto_x","rule":"header X-Mode required"}],"retire_cells":[{"surface":"(GET /svc?q, dim_b)","closure_proof":"structural_absence","reason":"superseded"}],"retire_invariants":[],"goal_complete":true,"final_summary":"repaired cleanly"}"#,
     ]));
     let guard = Arc::new(PrefixStabilityGuard::new(raw_llm));
     let guarded_llm: Arc<dyn LlmProvider> = guard.clone();

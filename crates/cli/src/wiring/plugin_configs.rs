@@ -532,6 +532,14 @@ pub(crate) fn build_m14_plugin(
     blackboard: Arc<dyn qioqio_core::BlackboardStore>,
 ) -> Arc<FrontierLedgerPlugin> {
     let m14 = &profile.plugins.config.m14_frontier_ledger;
+    let enable_anti_false_disproof = std::env::var("QIOQIO_ANTI_FALSE_DISPROOF")
+        .ok()
+        .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            _ => m14.enable_anti_false_disproof,
+        })
+        .unwrap_or(m14.enable_anti_false_disproof);
     let cfg = FrontierLedgerConfig {
         max_projection_chars: m14.max_projection_chars.max(512),
         circuit_breaker_strikes: m14.circuit_breaker_strikes.max(1),
@@ -543,6 +551,7 @@ pub(crate) fn build_m14_plugin(
         evidence_clip_chars: m14.evidence_clip_chars.max(120),
         lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
         enable_dimension_convergence: m14.enable_dimension_convergence,
+        enable_anti_false_disproof,
     };
     Arc::new(FrontierLedgerPlugin::new(cfg, blackboard))
 }

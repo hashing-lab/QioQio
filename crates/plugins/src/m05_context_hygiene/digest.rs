@@ -451,17 +451,18 @@ pub(crate) async fn render_blackboard_snapshot(store: &dyn BlackboardStore) -> O
         .iter()
         .filter_map(|c| match &c.state {
             FrontierCellState::HardClosed { evidence_event_id } => Some(format!(
-                "- [HardClosed] {} [{}]: ev={}",
+                "- [HardClosed] {} [{}] (proof={}): ev={}",
                 c.surface_key,
                 c.dimension,
-                head_chars_safe(evidence_event_id, 48)
+                c.closure_proof.as_str(),
+                evidence_event_id
             )),
             _ => None,
         })
         .take(10)
         .collect();
     if !hard_closed_ledger.is_empty() {
-        lines.push("HardClosed Surfaces (structurally ruled out):".to_owned());
+        lines.push("HardClosed Surfaces (with closure proof):".to_owned());
         lines.extend(hard_closed_ledger);
     }
 

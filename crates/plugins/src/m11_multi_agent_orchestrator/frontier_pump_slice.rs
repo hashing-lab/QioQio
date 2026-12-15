@@ -27,7 +27,7 @@ use crate::m14_frontier_ledger::ledger::{
     EvidenceKind, InvariantPriority, InvariantScope, ReopenScope, emit_m14_ledger_log,
 };
 use crate::m14_frontier_ledger::matrix::FrontierUpdateKind;
-use crate::m14_frontier_ledger::policy::{ProbeDisposition, ScopeDescriptor};
+use crate::m14_frontier_ledger::policy::{ClosureProofKind, ProbeDisposition, ScopeDescriptor};
 use crate::m14_frontier_ledger::scheduler::count_active_carriers;
 use crate::m14_frontier_ledger::sink::{
     FRONTIER_SINK_ENV_VAR, SinkIngestContext, ingest_frontier_sink_delta_extended,
@@ -145,6 +145,10 @@ pub struct ProbeVerdict {
     pub discovered_new_surfaces: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expandable: Option<bool>,
+    #[serde(default)]
+    pub closure_proof: ClosureProofKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested_gap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_delta: Option<CarrierBriefDelta>,
     #[serde(default)]
@@ -195,8 +199,12 @@ pub fn probe_verdict_schema_compact() -> String {
         ArtifactKind::BinarySample.as_str(),
         ArtifactKind::StructuredData.as_str()
     );
+    let p_bounded = ClosureProofKind::BoundedSample.as_str();
+    let p_struct = ClosureProofKind::StructuralAbsence.as_str();
+    let p_exhaust = ClosureProofKind::ExhaustiveDomain.as_str();
+    let p_inv = ClosureProofKind::ContradictedByInvariant.as_str();
     format!(
-        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"scope\":\"<concrete_scope_key>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\",\"supersedes\":\"<optional_old_ref>\"}}],\"brief_delta\":{{\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[]}},\"summary\":\"<concise>\"}}"
+        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"closure_proof\":\"{p_bounded}|{p_struct}|{p_exhaust}|{p_inv}\",\"scope\":\"<concrete_scope_key>\",\"untested_gap\":\"<optional_untested_complement>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\",\"supersedes\":\"<optional_old_ref>\"}}],\"brief_delta\":{{\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[]}},\"summary\":\"<concise>\"}}"
     )
 }
 
@@ -253,6 +261,17 @@ fn parse_probe_verdict_tolerant(slice: &str) -> Option<ProbeVerdict> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         expandable: map.get("expandable").and_then(Value::as_bool),
+        closure_proof: map
+            .get("closure_proof")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        untested_gap: map
+            .get("untested_gap")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         brief_delta: map
             .get("brief_delta")
             .cloned()
@@ -364,6 +383,8 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         differential_signal: false,
         discovered_new_surfaces: false,
         expandable: None,
+        closure_proof: ClosureProofKind::BoundedSample,
+        untested_gap: None,
         brief_delta: None,
         summary: raw.trim().chars().take(240).collect(),
     }

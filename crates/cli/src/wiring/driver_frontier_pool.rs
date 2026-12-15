@@ -16,16 +16,18 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
-    ARTIFACTS_DIR_ENV_VAR, CurationKind, FrontierCellState, FrontierMatrix, FrontierSinkRecord,
-    FrontierTrust, FrontierWavePhase, PriorityTier, claim_next_pool_cell_with_carriers, count_active_carriers,
-    count_interesting_primitives, current_ledger_version, emit_m14_curation_event,
-    emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
-    frontier_cell_key, ingest_frontier_records, load_access_edges, load_active_assets,
-    load_active_evidence, load_all_artifacts, load_all_carrier_briefs, load_artifacts,
-    load_protocol_invariants, merge_carrier_brief_delta, merge_frontier_cells_versioned, normalize_host_key, normalize_single_remote_relative_route,
-    record_retirement_curation, refresh_reachability_bottleneck_boosts,
-    register_protocol_invariant_scoped, register_surface_alias_overlay,
-    reprioritize_frontier_cells_versioned, retire_frontier_cells_versioned,
+    ARTIFACTS_DIR_ENV_VAR, BoundaryAuthor, ClosureProofKind, CurationKind, FrontierCellState,
+    FrontierMatrix, FrontierSinkRecord, FrontierTrust, FrontierWavePhase, PriorityTier,
+    claim_next_pool_cell_with_carriers, count_active_carriers, count_interesting_primitives,
+    current_ledger_version, emit_m14_curation_event, emit_m14_ledger_log,
+    evaluate_aspect_exhaustion_for_cell, extract_target_host, frontier_cell_key,
+    ingest_frontier_records, load_access_edges, load_active_assets, load_active_evidence,
+    load_all_artifacts, load_all_carrier_briefs, load_artifacts, load_protocol_invariants,
+    merge_carrier_brief_delta, merge_frontier_cells_versioned, normalize_host_key,
+    normalize_single_remote_relative_route, record_retirement_curation,
+    refresh_reachability_bottleneck_boosts, register_protocol_invariant_scoped,
+    register_surface_alias_overlay, reopen_frontier_cells_versioned,
+    reprioritize_frontier_cells_versioned, retire_frontier_cells_versioned_with_guard,
     retire_protocol_invariant, supersede_evidence_versioned, update_artifact_status_versioned,
     upsert_topology_edges_versioned,
 };
@@ -35,10 +37,11 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
 use super::driver_frontier_helpers::{
     DEFAULT_SYNTH_SPILL_PEEK_CHARS, DEFAULT_SYNTH_SPILL_PEEK_FILES,
-    MAX_SYNTH_BRIEF_UPDATES_PER_TICK, SynthCallParams, SynthesizerDirective, SynthesizerGear,
-    SynthesizerPromptLimits, complete_synthesizer_with_repair, effective_synth_slice_cap,
-    is_harness_internal_scratch_uri, load_bounded_spill_excerpts, render_synthesizer_prompt_full,
-    resolve_relative_surface_uri, resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
+    MAX_SYNTH_BRIEF_UPDATES_PER_TICK, MAX_SYNTH_REOPENS_PER_TICK, SynthCallParams,
+    SynthesizerDirective, SynthesizerGear, SynthesizerPromptLimits,
+    complete_synthesizer_with_repair, effective_synth_slice_cap, is_harness_internal_scratch_uri,
+    load_bounded_spill_excerpts, render_synthesizer_prompt_full, resolve_relative_surface_uri,
+    resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
 };
 use super::driver_frontier_seed::stamp_local_surface_origin_host;
 use super::timeout_scale::effective_synth_timeout_ms;
@@ -736,6 +739,10 @@ async fn spawn_background_synthesizer(
     } else {
         Vec::new()
     };
+    let anti_false_disproof = driver
+        .frontier_ledger()
+        .map(|m14| m14.anti_false_disproof_enabled())
+        .unwrap_or(true);
     let synth_prompt = render_synthesizer_prompt_full(
         goal_prompt,
         trigger_reason,
@@ -755,6 +762,7 @@ async fn spawn_background_synthesizer(
             max_slices: driver.config().max_slices_per_synthesis,
             gear,
             environment_resettable: driver.config().environment_resettable,
+            anti_false_disproof,
         },
     );
     let is_final = trigger_reason == "frontier_exhausted_final_synthesis";
@@ -1138,6 +1146,10 @@ async fn handle_synth_output(
             }
         }
     }
+    let anti_false_disproof = driver
+        .frontier_ledger()
+        .map(|m14| m14.anti_false_disproof_enabled())
+        .unwrap_or(true);
     for rc in &directive.retire_cells {
         let mut targets = vec![rc.surface.clone()];
         if let Some(origin) = &single_origin {
@@ -1146,13 +1158,23 @@ async fn handle_synth_output(
                 targets.push(resolved);
             }
         }
+        let effective_proof = if anti_false_disproof
+            && synth_out.gear == SynthesizerGear::Incremental
+            && rc.closure_proof != ClosureProofKind::StructuralAbsence
+        {
+            ClosureProofKind::BoundedSample
+        } else {
+            rc.closure_proof
+        };
         for surf_sel in targets {
-            if let Ok(rep) = retire_frontier_cells_versioned(
+            if let Ok(rep) = retire_frontier_cells_versioned_with_guard(
                 base_ctx.blackboard.as_ref(),
                 &surf_sel,
                 rc.dimension.as_deref(),
                 Some(synth_out.snapshot_version),
                 &synth_event_id,
+                effective_proof,
+                anti_false_disproof,
                 &synth_agent,
             )
             .await
@@ -1160,6 +1182,22 @@ async fn handle_synth_output(
                 telemetry.stale_retirements_skipped = telemetry
                     .stale_retirements_skipped
                     .saturating_add(rep.skipped_stale_version);
+                if rep.soft_demoted > 0 {
+                    let note = rc.reason.as_deref().unwrap_or("bounded_retire_soft_demoted");
+                    emit_m14_ledger_log(
+                        base_ctx.session.as_ref(),
+                        &synth_agent,
+                        "m14_cell",
+                        format!(
+                            "soft-demoted {} cells matching {} to deferred (proof={}) | {note}",
+                            rep.soft_demoted,
+                            surf_sel,
+                            effective_proof.as_str()
+                        ),
+                        Vec::new(),
+                    )
+                    .await;
+                }
                 if rep.retired > 0 {
                     let note = rc.reason.as_deref().unwrap_or("synthesizer_retired");
                     let applied_v = current_ledger_version(base_ctx.blackboard.as_ref())
@@ -1202,6 +1240,35 @@ async fn handle_synth_output(
                         )
                         .await;
                 }
+            }
+        }
+    }
+
+    if anti_false_disproof
+        && synth_out.gear == SynthesizerGear::DeepReplan
+        && !directive.reopen_cells.is_empty()
+    {
+        let mut bounded_reopens = directive
+            .reopen_cells
+            .iter()
+            .take(MAX_SYNTH_REOPENS_PER_TICK)
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(origin) = &single_origin {
+            for spec in &mut bounded_reopens {
+                spec.surface = resolve_relative_surface_uri(&spec.surface, origin);
+            }
+        }
+        if let Ok(rep) = reopen_frontier_cells_versioned(
+            base_ctx.blackboard.as_ref(),
+            &bounded_reopens,
+            synth_out.snapshot_version,
+            &synth_agent,
+        )
+        .await
+        {
+            for rec in &rep.records {
+                emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
             }
         }
     }
@@ -1274,10 +1341,19 @@ async fn handle_synth_output(
             .iter()
             .take(MAX_SYNTH_BRIEF_UPDATES_PER_TICK)
         {
+            let mut delta = spec.delta.clone();
+            if anti_false_disproof {
+                delta.stamp_disproved_boundaries(
+                    BoundaryAuthor::SynthesizerAudited,
+                    None,
+                    None,
+                    Some(&synth_event_id),
+                );
+            }
             if let Ok(Some(saved)) = merge_carrier_brief_delta(
                 base_ctx.blackboard.as_ref(),
                 &spec.carrier_key,
-                &spec.delta,
+                &delta,
                 &synth_agent,
             )
             .await

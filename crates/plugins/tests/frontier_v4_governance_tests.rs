@@ -201,6 +201,8 @@ async fn deliverable_is_deduplicated_and_seals_cell_against_cross_surface_reopen
             differential_signal: false,
             discovered_new_surfaces: false,
             expandable: Some(true),
+            closure_proof: Default::default(),
+            untested_gap: None,
             author: author.clone(),
         },
         3,
@@ -313,6 +315,8 @@ async fn aspect_exhaustion_pauses_zero_gain_aspect_and_activates_orthogonal_aspe
                 differential_signal: false,
                 discovered_new_surfaces: false,
                 expandable: Some(true),
+                closure_proof: Default::default(),
+                untested_gap: None,
                 author: author.clone(),
             },
             5,
@@ -529,4 +533,203 @@ fn real_cyber_skills_compile_modular_imprint_files_synthesizer_rules_and_new_tri
             .any(|b| b.contains("PHP variable-name normalization")),
         "ZeroVarianceStreak on HTTP/PHP context must push web parser quirks card"
     );
+}
+
+#[tokio::test]
+async fn anti_false_disproof_guards_hard_close_retire_and_bounded_reopen() {
+    use qioqio_plugins::m14_frontier_ledger::{
+        ClosureProofKind, MAX_CELL_REOPENS, PriorityTier, ReopenCellSpec, current_ledger_version,
+        reopen_frontier_cells_versioned, retire_frontier_cells_versioned_with_guard,
+    };
+
+    let store = InMemoryBlackboardStore::new();
+    let author = AgentId::from_string("probe-1");
+    let synth = AgentId::from_string("synthesizer");
+
+    let (cell, _) = FrontierMatrix::upsert_canonical_cell(
+        &store,
+        "http://198.51.100.50:8080/svc",
+        "computation_and_transform",
+        1.0,
+        FrontierTrust::Confirmed,
+        None,
+        None,
+        &[],
+        WaitCondition::None,
+        &author,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 1. With anti-false-disproof ON, unproven HardClosed (default BoundedSample) downgrades to
+    //    ScopedTried(expandable=true) and preserves untruncated untested_gap.
+    let long_gap = format!("untested_alternate_order_{}", "segment_".repeat(80));
+    let guarded = FrontierMatrix::record_cell_result_with_guard(
+        &store,
+        None,
+        FrontierCellUpdate::new(
+            &cell.surface_key,
+            &cell.dimension,
+            FrontierUpdateKind::HardClosed,
+            "ev-1",
+            author.clone(),
+        )
+        .with_scope("subset_a")
+        .with_expandable(false)
+        .with_untested_gap(long_gap.clone()),
+        5,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(guarded.rejected_unproven_hard_close);
+    assert!(matches!(
+        guarded.cell.state,
+        FrontierCellState::ScopedTried {
+            expandable: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        guarded.cell.tried_scopes[0].untested_gap.as_deref(),
+        Some(long_gap.as_str())
+    );
+
+    // 2. Guarded retire_cells soft-demotes BoundedSample to PriorityTier::Deferred instead of HardClosed.
+    let snap1 = current_ledger_version(&store).await.unwrap();
+    let ret_rep = retire_frontier_cells_versioned_with_guard(
+        &store,
+        &cell.surface_key,
+        Some(&cell.dimension),
+        Some(snap1),
+        "ev-ret-1",
+        ClosureProofKind::BoundedSample,
+        true,
+        &synth,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ret_rep.retired, 0);
+    assert_eq!(ret_rep.soft_demoted, 1);
+    let after_demote = FrontierMatrix::get_cell(&store, &cell.surface_key, &cell.dimension)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_demote.priority_tier, Some(PriorityTier::Deferred));
+    assert!(!matches!(after_demote.state, FrontierCellState::HardClosed { .. }));
+
+    // 3. Reopen requires non-overlapping required_new_scope and caps at MAX_CELL_REOPENS (2).
+    let snap2 = current_ledger_version(&store).await.unwrap();
+    let dup_reopen = reopen_frontier_cells_versioned(
+        &store,
+        &[ReopenCellSpec {
+            surface: cell.surface_key.clone(),
+            dimension: Some(cell.dimension.clone()),
+            required_new_scope: "subset_a".to_owned(),
+            reason: "duplicate scope must be rejected".to_owned(),
+            linked_evidence_ids: Vec::new(),
+            handoff: None,
+        }],
+        snap2,
+        &synth,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup_reopen.applied, 0);
+    assert_eq!(dup_reopen.skipped_noop, 1);
+
+    for i in 1..=MAX_CELL_REOPENS {
+        let snap_i = current_ledger_version(&store).await.unwrap();
+        let rep = reopen_frontier_cells_versioned(
+            &store,
+            &[ReopenCellSpec {
+                surface: cell.surface_key.clone(),
+                dimension: Some(cell.dimension.clone()),
+                required_new_scope: format!("gap_scope_{i}"),
+                reason: format!("audit gap #{i}"),
+                linked_evidence_ids: Vec::new(),
+                handoff: None,
+            }],
+            snap_i,
+            &synth,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.applied, 1);
+        // Transition back to ScopedTried so next reopen can be tested.
+        FrontierMatrix::record_cell_result_with_guard(
+            &store,
+            None,
+            FrontierCellUpdate::new(
+                &cell.surface_key,
+                &cell.dimension,
+                FrontierUpdateKind::ScopedTried,
+                format!("ev-reopen-{i}"),
+                author.clone(),
+            )
+            .with_scope(format!("gap_scope_{i}")),
+            5,
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Reopen #3 exceeds MAX_CELL_REOPENS and is deterministically blocked.
+    let snap_cap = current_ledger_version(&store).await.unwrap();
+    let over_cap = reopen_frontier_cells_versioned(
+        &store,
+        &[ReopenCellSpec {
+            surface: cell.surface_key.clone(),
+            dimension: Some(cell.dimension.clone()),
+            required_new_scope: "gap_scope_3".to_owned(),
+            reason: "should exceed cap".to_owned(),
+            linked_evidence_ids: Vec::new(),
+            handoff: None,
+        }],
+        snap_cap,
+        &synth,
+    )
+    .await
+    .unwrap();
+    assert_eq!(over_cap.applied, 0);
+    assert_eq!(over_cap.skipped_protected, 1);
+
+    // 4. With toggle OFF (enforce_anti_false_disproof = false), baseline HardClosed works immediately.
+    let (cell_off, _) = FrontierMatrix::upsert_canonical_cell(
+        &store,
+        "http://198.51.100.50:8080/off",
+        "computation_and_transform",
+        1.0,
+        FrontierTrust::Confirmed,
+        None,
+        None,
+        &[],
+        WaitCondition::None,
+        &author,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let unguarded = FrontierMatrix::record_cell_result_with_guard(
+        &store,
+        None,
+        FrontierCellUpdate::new(
+            &cell_off.surface_key,
+            &cell_off.dimension,
+            FrontierUpdateKind::HardClosed,
+            "ev-off",
+            author,
+        ),
+        5,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!unguarded.rejected_unproven_hard_close);
+    assert!(matches!(
+        unguarded.cell.state,
+        FrontierCellState::HardClosed { .. }
+    ));
 }

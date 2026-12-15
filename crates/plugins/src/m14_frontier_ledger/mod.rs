@@ -71,11 +71,12 @@ pub use aspect_exhaustion::{
     evaluate_aspect_exhaustion_for_cell, format_aspect_exhaustion_note,
 };
 pub use brief::{
-    CARRIER_BRIEF_KEY_PREFIX, CarrierBrief, CarrierBriefDelta, CarrierBriefUpdateSpec,
-    MAX_BRIEF_DISPROVED_BOUNDARIES, MAX_BRIEF_ITEM_CHARS, MAX_BRIEF_NEXT_HYPOTHESES,
-    MAX_BRIEF_OBJECTIVE_CHARS, MAX_BRIEF_VERIFIED_PREMISES, MAX_CARRIER_BRIEF_CHARS,
-    carrier_brief_storage_key, format_carrier_brief_lines, load_all_carrier_briefs,
-    load_carrier_brief, merge_carrier_brief_delta, normalize_carrier_brief_key,
+    BoundaryAuthor, CARRIER_BRIEF_KEY_PREFIX, CarrierBrief, CarrierBriefDelta,
+    CarrierBriefUpdateSpec, DisprovedBoundary, MAX_BRIEF_DISPROVED_BOUNDARIES,
+    MAX_BRIEF_ITEM_CHARS, MAX_BRIEF_NEXT_HYPOTHESES, MAX_BRIEF_OBJECTIVE_CHARS,
+    MAX_BRIEF_VERIFIED_PREMISES, MAX_CARRIER_BRIEF_CHARS, carrier_brief_storage_key,
+    format_carrier_brief_lines, load_all_carrier_briefs, load_carrier_brief,
+    merge_carrier_brief_delta, normalize_carrier_brief_key,
 };
 pub use carrier::{
     ArtifactAliasIndex, BareTokenResolution, CarrierKind, CarrierRoot, CellCarrierBinding,
@@ -89,9 +90,10 @@ pub use curation::{
     CURATION_KEY_PREFIX, CurationActor, CurationApplyReport, CurationKind,
     DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,
     MAX_MERGED_ALIASES_PER_CELL, MAX_SYNTH_TOPOLOGY_EDGES_PER_TICK, MergeCellSpec,
-    ReprioritizeCellSpec, SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec,
-    cell_merged_aliases, emit_m14_curation_event, format_curation_summary, load_curations,
-    load_curations_for_target, merge_frontier_cells_versioned, record_retirement_curation,
+    ReopenCellSpec, ReprioritizeCellSpec, SupersedeEvidenceSpec, UpdateArtifactStatusSpec,
+    UpsertTopologyEdgeSpec, cell_merged_aliases, emit_m14_curation_event, format_curation_summary,
+    load_curations, load_curations_for_target, merge_frontier_cells_versioned,
+    record_retirement_curation, reopen_frontier_cells_versioned,
     reprioritize_frontier_cells_versioned, supersede_evidence_versioned,
     update_artifact_status_versioned, upsert_topology_edges_versioned,
 };
@@ -109,7 +111,8 @@ pub use governance::{
     load_prefix_damping_map, mark_asset_stale, observe_prefix_response,
     prefix_damping_storage_key, recover_orphaned_in_progress_cells, register_asset_lease,
     register_asset_lease_with_origin, retire_frontier_cells, retire_frontier_cells_scoped,
-    retire_frontier_cells_versioned, supersede_entries,
+    retire_frontier_cells_versioned, retire_frontier_cells_versioned_with_guard,
+    supersede_entries,
 };
 pub use lease_host::{
     AssetLeaseKind, DEFAULT_LEASE_HEALTH_CHECK_TIMEOUT_MS, DetachedLeaseManager,
@@ -134,13 +137,14 @@ pub use matrix::{
     frontier_cell_key, is_shallow_syntax_or_gateway_error, load_frontier_summary,
 };
 pub use policy::{
-    BoostReason, DispatchTier, ENV_ERROR_DECAY_BASE, EXPONENTIAL_DECAY_BASE,
-    FrontierScoringContext, FrontierWavePhase, MAX_CAUSAL_BONUS, MAX_EFFECTIVE_PRIORITY,
-    MAX_PREREQ_LEASE_BONUS, MIN_DECAYED_PRIORITY, PREREQ_BOOST_TTL_VERSIONS, Phase1DispatchTier,
-    PriorityBoostLease, PriorityBreakdown, PriorityTier, ProbeDisposition, QUEUE_SNAPSHOT_KEY,
-    QueuePrioritySnapshot, REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest,
-    ScopeDuplicateCheck, TriedScopeRecord, canonicalize_surface_key, cell_tried_scope_keys,
-    check_duplicate_scope, compute_effective_priority, compute_effective_priority_with_context,
+    BoostReason, ClosureOrigin, ClosureProofKind, DispatchTier, ENV_ERROR_DECAY_BASE,
+    EXPONENTIAL_DECAY_BASE, FrontierScoringContext, FrontierWavePhase, MAX_CAUSAL_BONUS,
+    MAX_CELL_REOPENS, MAX_EFFECTIVE_PRIORITY, MAX_PREREQ_LEASE_BONUS, MIN_DECAYED_PRIORITY,
+    PREREQ_BOOST_TTL_VERSIONS, Phase1DispatchTier, PriorityBoostLease, PriorityBreakdown,
+    PriorityTier, ProbeDisposition, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot,
+    REOPEN_PRIORITY_BONUS, ScopeDescriptor, ScopeDigest, ScopeDuplicateCheck, TriedScopeRecord,
+    canonicalize_surface_key, cell_tried_scope_keys, check_duplicate_scope,
+    compute_effective_priority, compute_effective_priority_with_context,
     compute_priority_breakdown_with_context, dispatch_tier_with_context,
     env_error_backoff_multiplier, exponential_backoff_multiplier, fnv1a_64,
     has_active_differential_signal, is_bounded_subset_scope, is_expandable_scoped_cell,
@@ -255,6 +259,8 @@ pub struct FrontierLedgerConfig {
     pub lease_health_check_timeout_ms: u64,
     #[serde(default = "default_true")]
     pub enable_dimension_convergence: bool,
+    #[serde(default = "default_true")]
+    pub enable_anti_false_disproof: bool,
 }
 
 impl Default for FrontierLedgerConfig {
@@ -270,6 +276,7 @@ impl Default for FrontierLedgerConfig {
             evidence_clip_chars: default_evidence_clip_chars(),
             lease_health_check_timeout_ms: default_lease_health_check_timeout_ms(),
             enable_dimension_convergence: true,
+            enable_anti_false_disproof: true,
         }
     }
 }
@@ -304,6 +311,10 @@ impl FrontierLedgerPlugin {
 
     pub fn config(&self) -> &FrontierLedgerConfig {
         &self.config
+    }
+
+    pub fn anti_false_disproof_enabled(&self) -> bool {
+        self.config.enable_anti_false_disproof
     }
 
     pub fn set_lease_invalidation_enabled(&self, enabled: bool) {

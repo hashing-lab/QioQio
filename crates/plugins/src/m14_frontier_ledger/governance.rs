@@ -4,7 +4,7 @@
 //! - Active asset lease lifecycle & stale invalidation on auth/transport failures
 //!   (`401 Unauthorized`, `ECONNREFUSED`, or explicit superseding evidence)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use qioqio_core::{
@@ -19,6 +19,8 @@ use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
 use super::dimensions::{ExplorationDimension, bump_ledger_version};
 use super::lease_host::AssetLeaseKind;
+use super::ledger::{EvidenceKind, load_active_evidence};
+use super::policy::{ClosureOrigin, ClosureProofKind, PriorityTier};
 use super::reachability::{derive_and_upsert_edge_from_lease, mark_edges_stale_for_lease};
 use super::scheduler::unlock_waiting_cells_on_lease;
 
@@ -493,6 +495,10 @@ fn parse_scoped_cell_selector<'a>(
 pub struct RetireCellsReport {
     pub retired: usize,
     pub skipped_stale_version: usize,
+    #[serde(default)]
+    pub soft_demoted: usize,
+    #[serde(default)]
+    pub skipped_protected: usize,
 }
 
 /// Retires (marks `HardClosed`) non-verified frontier cells matching an exact surface or
@@ -508,6 +514,37 @@ pub async fn retire_frontier_cells_versioned(
     evidence_event_id: &str,
     author: &AgentId,
 ) -> CoreResult<RetireCellsReport> {
+    retire_frontier_cells_versioned_with_guard(
+        store,
+        selector,
+        dimension,
+        max_cell_version,
+        evidence_event_id,
+        ClosureProofKind::StructuralAbsence,
+        false,
+        author,
+    )
+    .await
+}
+
+/// Guarded version of [`retire_frontier_cells_versioned`] that enforces the domain-agnostic
+/// anti-false-disproof discipline when `enforce_anti_false_disproof` is `true`:
+/// - Protects `InProgress`, `ReopenCandidate`, sealed deliverable cells, and cells linked to
+///   active `InterestingPrimitive`/`Deliverable` evidence (`skipped_protected`).
+/// - Automatically soft-demotes (`PriorityTier::Deferred`, clearing active boosts) instead of
+///   hard-closing whenever `closure_proof == BoundedSample` OR a prefix match hits an unprobed
+///   `Uncovered` cell (`soft_demoted`).
+#[allow(clippy::too_many_arguments)]
+pub async fn retire_frontier_cells_versioned_with_guard(
+    store: &dyn BlackboardStore,
+    selector: &str,
+    dimension: Option<&str>,
+    max_cell_version: Option<u64>,
+    evidence_event_id: &str,
+    closure_proof: ClosureProofKind,
+    enforce_anti_false_disproof: bool,
+    author: &AgentId,
+) -> CoreResult<RetireCellsReport> {
     let (raw_sel, target_dim) = parse_scoped_cell_selector(selector, dimension);
     let ev_id = evidence_event_id.trim();
     if raw_sel.is_empty() || ev_id.is_empty() {
@@ -517,6 +554,23 @@ pub async fn retire_frontier_cells_versioned(
     let norm_sel = super::policy::normalize_surface_identity(raw_sel);
     let allow_prefix = raw_sel.len() >= 4 && norm_sel != "/";
     let aliases = super::carrier::ArtifactAliasIndex::load(store).await?;
+
+    let protected_evidence_ids: BTreeSet<String> = if enforce_anti_false_disproof {
+        load_active_evidence(store)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev.kind,
+                    EvidenceKind::InterestingPrimitive | EvidenceKind::Deliverable
+                )
+            })
+            .flat_map(|ev| [ev.id, ev.key])
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
 
     let cells = super::matrix::FrontierMatrix::load_all(store).await?;
     let mut report = RetireCellsReport::default();
@@ -557,11 +611,44 @@ pub async fn retire_frontier_cells_versioned(
             report.skipped_stale_version += 1;
             continue;
         }
+        if enforce_anti_false_disproof {
+            let linked_protected = !protected_evidence_ids.is_empty()
+                && cell
+                    .linked_evidence_ids
+                    .iter()
+                    .any(|id| protected_evidence_ids.contains(id));
+            let is_structural = closure_proof == ClosureProofKind::StructuralAbsence;
+            let live_protected = !is_structural
+                && matches!(
+                    cell.state,
+                    super::matrix::FrontierCellState::InProgress { .. }
+                        | super::matrix::FrontierCellState::ReopenCandidate { .. }
+                );
+            if cell.is_sealed_deliverable() || (!is_structural && linked_protected) || live_protected
+            {
+                report.skipped_protected += 1;
+                continue;
+            }
+            let unprobed_prefix_hit =
+                !exact && matches!(cell.state, super::matrix::FrontierCellState::Uncovered);
+            if !closure_proof.allows_hard_close() || unprobed_prefix_hit {
+                cell.priority_tier = Some(PriorityTier::Deferred);
+                cell.active_boosts.clear();
+                cell.ledger_version = bump_ledger_version(store, author).await?;
+                cell.updated_at = now;
+                super::matrix::FrontierMatrix::write_cell(store, &cell, author).await?;
+                report.soft_demoted += 1;
+                continue;
+            }
+        }
         cell.state = super::matrix::FrontierCellState::HardClosed {
             evidence_event_id: ev_id.to_owned(),
         };
+        cell.closure_proof = closure_proof;
+        cell.closure_origin = ClosureOrigin::Synthesizer;
         cell.evidence_event_id = Some(ev_id.to_owned());
         cell.ledger_version = bump_ledger_version(store, author).await?;
+        cell.closed_at_version = cell.ledger_version;
         cell.updated_at = now;
         super::matrix::FrontierMatrix::write_cell(store, &cell, author).await?;
         report.retired += 1;

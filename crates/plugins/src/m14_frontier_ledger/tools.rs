@@ -260,6 +260,16 @@ pub(crate) fn parse_cell_update_args(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         expandable: args.get("expandable").and_then(Value::as_bool),
+        closure_proof: args
+            .get("closure_proof")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+        untested_gap: args
+            .get("untested_gap")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         author,
     })
 }

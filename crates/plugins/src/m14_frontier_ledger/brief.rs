@@ -20,14 +20,145 @@ use super::dimensions::{bump_ledger_version, extract_target_host, normalize_host
 use super::policy::fnv1a_64;
 
 pub const CARRIER_BRIEF_KEY_PREFIX: &str = "frontier/brief/";
-pub const MAX_CARRIER_BRIEF_CHARS: usize = 2_500;
-pub const MAX_BRIEF_OBJECTIVE_CHARS: usize = 280;
-pub const MAX_BRIEF_ITEM_CHARS: usize = 200;
+pub const MAX_CARRIER_BRIEF_CHARS: usize = usize::MAX;
+pub const MAX_BRIEF_OBJECTIVE_CHARS: usize = usize::MAX;
+pub const MAX_BRIEF_ITEM_CHARS: usize = usize::MAX;
 pub const MAX_BRIEF_VERIFIED_PREMISES: usize = 5;
 pub const MAX_BRIEF_DISPROVED_BOUNDARIES: usize = 5;
 pub const MAX_BRIEF_NEXT_HYPOTHESES: usize = 2;
 
-/// Bounded 4-section structured narrative brief pinned per cohesive carrier/host.
+/// Author tier for a recorded [`DisprovedBoundary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryAuthor {
+    #[default]
+    WorkerScoped,
+    SynthesizerAudited,
+}
+
+impl BoundaryAuthor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkerScoped => "worker-scoped",
+            Self::SynthesizerAudited => "synth-audited",
+        }
+    }
+}
+
+/// Structured, untruncated negative boundary attached to a [`CarrierBrief`].
+/// Deserializes transparently from either a legacy plain string or a structured JSON object.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct DisprovedBoundary {
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested_gap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_event_id: Option<String>,
+    #[serde(default)]
+    pub author_kind: BoundaryAuthor,
+}
+
+impl DisprovedBoundary {
+    pub fn from_claim(claim: impl Into<String>) -> Self {
+        Self {
+            claim: claim.into(),
+            tested_scope: None,
+            untested_gap: None,
+            evidence_event_id: None,
+            author_kind: BoundaryAuthor::WorkerScoped,
+        }
+    }
+
+    pub fn format_display(&self) -> String {
+        let mut meta = vec![self.author_kind.as_str().to_owned()];
+        if let Some(ref s) = self.tested_scope
+            && !s.trim().is_empty()
+        {
+            meta.push(format!("tested={}", s.trim()));
+        }
+        if let Some(ref g) = self.untested_gap
+            && !g.trim().is_empty()
+        {
+            meta.push(format!("gap={}", g.trim()));
+        }
+        if let Some(ref ev) = self.evidence_event_id
+            && !ev.trim().is_empty()
+        {
+            meta.push(format!("ev={}", ev.trim()));
+        }
+        format!("[{}] {}", meta.join(" | "), self.claim)
+    }
+}
+
+impl From<String> for DisprovedBoundary {
+    fn from(value: String) -> Self {
+        Self::from_claim(value)
+    }
+}
+
+impl From<&str> for DisprovedBoundary {
+    fn from(value: &str) -> Self {
+        Self::from_claim(value)
+    }
+}
+
+impl PartialEq<&str> for DisprovedBoundary {
+    fn eq(&self, other: &&str) -> bool {
+        self.claim == *other
+    }
+}
+
+impl PartialEq<String> for DisprovedBoundary {
+    fn eq(&self, other: &String) -> bool {
+        self.claim == *other
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DisprovedBoundaryWire {
+    Plain(String),
+    Structured {
+        #[serde(alias = "boundary", alias = "text", alias = "summary")]
+        claim: String,
+        #[serde(default, alias = "scope")]
+        tested_scope: Option<String>,
+        #[serde(default, alias = "gap")]
+        untested_gap: Option<String>,
+        #[serde(default, alias = "evidence_id")]
+        evidence_event_id: Option<String>,
+        #[serde(default)]
+        author_kind: BoundaryAuthor,
+    },
+}
+
+impl<'de> Deserialize<'de> for DisprovedBoundary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match DisprovedBoundaryWire::deserialize(deserializer)? {
+            DisprovedBoundaryWire::Plain(s) => Ok(Self::from_claim(s)),
+            DisprovedBoundaryWire::Structured {
+                claim,
+                tested_scope,
+                untested_gap,
+                evidence_event_id,
+                author_kind,
+            } => Ok(Self {
+                claim,
+                tested_scope,
+                untested_gap,
+                evidence_event_id,
+                author_kind,
+            }),
+        }
+    }
+}
+
+/// 4-section structured narrative brief pinned per cohesive carrier/host (zero character truncation).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarrierBrief {
     pub carrier_key: String,
@@ -36,7 +167,7 @@ pub struct CarrierBrief {
     #[serde(default)]
     pub verified_premises: Vec<String>,
     #[serde(default)]
-    pub disproved_boundaries: Vec<String>,
+    pub disproved_boundaries: Vec<DisprovedBoundary>,
     #[serde(default)]
     pub next_entry_hypothesis: Vec<String>,
     #[serde(default)]
@@ -52,11 +183,13 @@ pub struct CarrierBriefDelta {
     #[serde(default, alias = "verified_premises")]
     pub add_verified_premises: Vec<String>,
     #[serde(default, alias = "disproved_boundaries")]
-    pub add_disproved_boundaries: Vec<String>,
+    pub add_disproved_boundaries: Vec<DisprovedBoundary>,
     #[serde(default, alias = "next_entry_hypothesis")]
     pub set_next_entry_hypothesis: Vec<String>,
     #[serde(default)]
     pub remove_premises: Vec<String>,
+    #[serde(default, alias = "retract_disproved_boundaries")]
+    pub remove_disproved_boundaries: Vec<String>,
 }
 
 impl CarrierBriefDelta {
@@ -73,12 +206,45 @@ impl CarrierBriefDelta {
             && self
                 .add_disproved_boundaries
                 .iter()
-                .all(|s| s.trim().is_empty())
+                .all(|b| b.claim.trim().is_empty())
             && self
                 .set_next_entry_hypothesis
                 .iter()
                 .all(|s| s.trim().is_empty())
             && self.remove_premises.iter().all(|s| s.trim().is_empty())
+            && self
+                .remove_disproved_boundaries
+                .iter()
+                .all(|s| s.trim().is_empty())
+    }
+
+    /// Stamps host-authoritative provenance onto all `add_disproved_boundaries` entries
+    /// without truncating any field.
+    pub fn stamp_disproved_boundaries(
+        &mut self,
+        author_kind: BoundaryAuthor,
+        tested_scope: Option<&str>,
+        untested_gap: Option<&str>,
+        evidence_event_id: Option<&str>,
+    ) {
+        for b in &mut self.add_disproved_boundaries {
+            b.author_kind = author_kind;
+            if b.tested_scope.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+                && let Some(scope) = tested_scope.map(str::trim).filter(|s| !s.is_empty())
+            {
+                b.tested_scope = Some(scope.to_owned());
+            }
+            if b.untested_gap.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+                && let Some(gap) = untested_gap.map(str::trim).filter(|s| !s.is_empty())
+            {
+                b.untested_gap = Some(gap.to_owned());
+            }
+            if b.evidence_event_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+                && let Some(ev) = evidence_event_id.map(str::trim).filter(|s| !s.is_empty())
+            {
+                b.evidence_event_id = Some(ev.to_owned());
+            }
+        }
     }
 }
 
@@ -91,14 +257,9 @@ pub struct CarrierBriefUpdateSpec {
     pub delta: CarrierBriefDelta,
 }
 
-fn compact_clip(raw: &str, max_chars: usize) -> String {
-    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = single.chars().take(max_chars).collect();
-    if single.chars().count() > max_chars && max_chars > 3 {
-        out.truncate(out.char_indices().rev().nth(2).map_or(0, |(i, _)| i));
-        out.push_str("...");
-    }
-    out
+/// Normalizes runs of whitespace without truncating any characters.
+fn normalize_whitespace_untruncated(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Canonicalizes a carrier/host/surface identifier into a stable brief key.
@@ -179,7 +340,7 @@ pub async fn load_all_carrier_briefs(store: &dyn BlackboardStore) -> CoreResult<
 
 fn push_bounded_dedup(items: &mut Vec<String>, additions: &[String], max_items: usize) {
     for raw in additions {
-        let cleaned = compact_clip(raw, MAX_BRIEF_ITEM_CHARS);
+        let cleaned = normalize_whitespace_untruncated(raw);
         if cleaned.is_empty() {
             continue;
         }
@@ -193,24 +354,48 @@ fn push_bounded_dedup(items: &mut Vec<String>, additions: &[String], max_items: 
     }
 }
 
-fn enforce_brief_size_cap(brief: &mut CarrierBrief) {
-    while format_carrier_brief_lines(brief).join("\n").len() > MAX_CARRIER_BRIEF_CHARS {
-        if brief.disproved_boundaries.len() > 1 {
-            brief.disproved_boundaries.remove(0);
-        } else if brief.verified_premises.len() > 1 {
-            brief.verified_premises.remove(0);
-        } else if brief.next_entry_hypothesis.len() > 1 {
-            brief.next_entry_hypothesis.remove(0);
-        } else if brief.objective_state.chars().count() > 120 {
-            brief.objective_state = compact_clip(&brief.objective_state, 120);
-        } else {
-            break;
+fn push_bounded_disproved_dedup(
+    items: &mut Vec<DisprovedBoundary>,
+    additions: &[DisprovedBoundary],
+    max_items: usize,
+) {
+    for raw in additions {
+        let claim = normalize_whitespace_untruncated(&raw.claim);
+        if claim.is_empty() {
+            continue;
         }
+        let cleaned = DisprovedBoundary {
+            claim,
+            tested_scope: raw
+                .tested_scope
+                .as_deref()
+                .map(normalize_whitespace_untruncated)
+                .filter(|s| !s.is_empty()),
+            untested_gap: raw
+                .untested_gap
+                .as_deref()
+                .map(normalize_whitespace_untruncated)
+                .filter(|s| !s.is_empty()),
+            evidence_event_id: raw
+                .evidence_event_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            author_kind: raw.author_kind,
+        };
+        let lower = cleaned.claim.to_ascii_lowercase();
+        items.retain(|existing| existing.claim.to_ascii_lowercase() != lower);
+        items.push(cleaned);
+    }
+    if items.len() > max_items {
+        let drop_n = items.len() - max_items;
+        items.drain(..drop_n);
     }
 }
 
-/// Applies `delta` incrementally onto the [`CarrierBrief`] for `carrier_key`, enforces hard
-/// section & byte bounds, bumps `ledger_version`, and persists the updated brief.
+/// Applies `delta` incrementally onto the [`CarrierBrief`] for `carrier_key` without truncating
+/// any item text, bumps `ledger_version`, and persists the updated brief.
 pub async fn merge_carrier_brief_delta(
     store: &dyn BlackboardStore,
     carrier_key: &str,
@@ -246,13 +431,43 @@ pub async fn merge_carrier_brief_delta(
         }
     }
 
+    if !delta.remove_disproved_boundaries.is_empty() {
+        let needles: Vec<String> = delta
+            .remove_disproved_boundaries
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !needles.is_empty() {
+            brief.disproved_boundaries.retain(|b| {
+                let cl = b.claim.to_ascii_lowercase();
+                let sl = b
+                    .tested_scope
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let gl = b
+                    .untested_gap
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                !needles.iter().any(|n| {
+                    cl == *n
+                        || cl.contains(n.as_str())
+                        || sl.contains(n.as_str())
+                        || gl.contains(n.as_str())
+                })
+            });
+        }
+    }
+
     if let Some(obj) = delta
         .objective_state
         .as_deref()
-        .map(str::trim)
+        .map(normalize_whitespace_untruncated)
         .filter(|s| !s.is_empty())
     {
-        brief.objective_state = compact_clip(obj, MAX_BRIEF_OBJECTIVE_CHARS);
+        brief.objective_state = obj;
     }
 
     push_bounded_dedup(
@@ -260,7 +475,7 @@ pub async fn merge_carrier_brief_delta(
         &delta.add_verified_premises,
         MAX_BRIEF_VERIFIED_PREMISES,
     );
-    push_bounded_dedup(
+    push_bounded_disproved_dedup(
         &mut brief.disproved_boundaries,
         &delta.add_disproved_boundaries,
         MAX_BRIEF_DISPROVED_BOUNDARIES,
@@ -269,7 +484,7 @@ pub async fn merge_carrier_brief_delta(
     let next_cleaned: Vec<String> = delta
         .set_next_entry_hypothesis
         .iter()
-        .map(|s| compact_clip(s, MAX_BRIEF_ITEM_CHARS))
+        .map(|s| normalize_whitespace_untruncated(s))
         .filter(|s| !s.is_empty())
         .collect();
     if !next_cleaned.is_empty() {
@@ -278,7 +493,6 @@ pub async fn merge_carrier_brief_delta(
         brief.next_entry_hypothesis = deduped;
     }
 
-    enforce_brief_size_cap(&mut brief);
     brief.ledger_version = bump_ledger_version(store, author).await?;
     brief.updated_at = Utc::now();
 
@@ -298,7 +512,7 @@ pub async fn merge_carrier_brief_delta(
     Ok(Some(brief))
 }
 
-/// Formats a [`CarrierBrief`] into compact reference-section lines for cold worker slices.
+/// Formats a [`CarrierBrief`] into untruncated reference-section lines for cold worker slices.
 pub fn format_carrier_brief_lines(brief: &CarrierBrief) -> Vec<String> {
     let mut lines = Vec::new();
     if !brief.objective_state.is_empty() {
@@ -314,9 +528,14 @@ pub fn format_carrier_brief_lines(brief: &CarrierBrief) -> Vec<String> {
         ));
     }
     if !brief.disproved_boundaries.is_empty() {
+        let rendered: Vec<String> = brief
+            .disproved_boundaries
+            .iter()
+            .map(DisprovedBoundary::format_display)
+            .collect();
         lines.push(format!(
             "  - disproved_boundaries: {}",
-            brief.disproved_boundaries.join(" | ")
+            rendered.join(" | ")
         ));
     }
     if !brief.next_entry_hypothesis.is_empty() {

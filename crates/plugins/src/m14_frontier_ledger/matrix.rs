@@ -37,12 +37,12 @@ use super::governance::{
 use super::ledger::load_active_evidence;
 pub use super::policy::{derive_path_prefix, is_shallow_syntax_or_gateway_error};
 use super::policy::{
-    FrontierScoringContext, FrontierWavePhase, PriorityBoostLease, PriorityBreakdown,
-    PriorityTier, ProbeDisposition, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot, ScopeDescriptor,
-    ScopeDuplicateCheck, TriedScopeRecord, canonicalize_surface_key, check_duplicate_scope,
-    compute_effective_priority, compute_priority_breakdown_with_context, default_expandable_true,
-    fnv1a_64, is_bounded_subset_scope, is_expandable_scoped_cell, is_transport_failure_event,
-    rank_frontier_queue_with_context,
+    ClosureOrigin, ClosureProofKind, FrontierScoringContext, FrontierWavePhase, PriorityBoostLease,
+    PriorityBreakdown, PriorityTier, ProbeDisposition, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot,
+    ScopeDescriptor, ScopeDuplicateCheck, TriedScopeRecord, canonicalize_surface_key,
+    check_duplicate_scope, compute_effective_priority, compute_priority_breakdown_with_context,
+    default_expandable_true, fnv1a_64, is_bounded_subset_scope, is_expandable_scoped_cell,
+    is_transport_failure_event, rank_frontier_queue_with_context,
 };
 use super::scheduler::{
     boost_upstream_privilege_cells_for_waiter, claim_cells, pop_fair_wave_batch,
@@ -294,6 +294,14 @@ pub struct FrontierCell {
     pub created_at_version: u64,
     #[serde(default)]
     pub reopened_at_version: u64,
+    #[serde(default)]
+    pub reopen_count: u8,
+    #[serde(default)]
+    pub closure_proof: ClosureProofKind,
+    #[serde(default)]
+    pub closure_origin: ClosureOrigin,
+    #[serde(default)]
+    pub closed_at_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_priority_breakdown: Option<PriorityBreakdown>,
     #[serde(default)]
@@ -453,6 +461,10 @@ pub struct FrontierCellUpdate {
     pub discovered_new_surfaces: bool,
     #[serde(default)]
     pub expandable: Option<bool>,
+    #[serde(default)]
+    pub closure_proof: ClosureProofKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested_gap: Option<String>,
     pub author: AgentId,
 }
 
@@ -464,6 +476,8 @@ pub struct FrontierUpdateResult {
     pub rejected_duplicate_scope: bool,
     #[serde(default)]
     pub rejected_shallow_hard_close: bool,
+    #[serde(default)]
+    pub rejected_unproven_hard_close: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_scope_advisory: Option<String>,
     pub downgraded_to_env_error: bool,
@@ -776,6 +790,10 @@ impl FrontierMatrix {
             active_boosts: Vec::new(),
             created_at_version: ver,
             reopened_at_version: 0,
+            reopen_count: 0,
+            closure_proof: ClosureProofKind::BoundedSample,
+            closure_origin: ClosureOrigin::Worker,
+            closed_at_version: 0,
             last_priority_breakdown: None,
             ledger_version: ver,
             updated_at: Utc::now(),
@@ -814,6 +832,19 @@ impl FrontierMatrix {
         update: FrontierCellUpdate,
         max_strikes: u32,
     ) -> CoreResult<FrontierUpdateResult> {
+        Self::record_cell_result_with_guard(store, event_log, update, max_strikes, false).await
+    }
+
+    /// Records a probe outcome on a frontier cell, optionally enforcing the domain-agnostic
+    /// anti-false-disproof discipline (fail-closed `HardClosed` proof requirement and first-attempt
+    /// `expandable: false` protection).
+    pub async fn record_cell_result_with_guard(
+        store: &dyn BlackboardStore,
+        event_log: Option<&dyn EventLog>,
+        update: FrontierCellUpdate,
+        max_strikes: u32,
+        enforce_anti_false_disproof: bool,
+    ) -> CoreResult<FrontierUpdateResult> {
         let max_strikes = max_strikes.max(1);
         let mut cell = match Self::get_cell(store, &update.surface_key, &update.dimension).await? {
             Some(existing) => existing,
@@ -837,6 +868,7 @@ impl FrontierMatrix {
                 rejected_circuit_broken: true,
                 rejected_duplicate_scope: false,
                 rejected_shallow_hard_close: false,
+                rejected_unproven_hard_close: false,
                 duplicate_scope_advisory: None,
                 downgraded_to_env_error: false,
                 tripped_circuit_breaker: false,
@@ -861,6 +893,7 @@ impl FrontierMatrix {
         };
 
         let mut rejected_shallow_hard_close = false;
+        let mut rejected_unproven_hard_close = false;
         if effective_outcome == FrontierUpdateKind::HardClosed {
             let is_bounded = update.expandable == Some(true)
                 || update.scope_descriptor.is_some()
@@ -874,9 +907,12 @@ impl FrontierMatrix {
                 } else {
                     false
                 };
-            if is_bounded || is_shallow {
+            let is_unproven = enforce_anti_false_disproof
+                && !update.closure_proof.allows_hard_close();
+            if is_bounded || is_shallow || is_unproven {
                 effective_outcome = FrontierUpdateKind::ScopedTried;
                 rejected_shallow_hard_close = is_shallow;
+                rejected_unproven_hard_close = is_unproven;
             }
         }
 
@@ -901,6 +937,8 @@ impl FrontierMatrix {
                 cell.state = FrontierCellState::HardClosed {
                     evidence_event_id: update.evidence_event_id.clone(),
                 };
+                cell.closure_proof = update.closure_proof;
+                cell.closure_origin = ClosureOrigin::Worker;
                 cell.consecutive_scoped_strikes = 0;
                 cell.zero_gain_streak = 0;
                 cell.reopen_reason = None;
@@ -963,6 +1001,7 @@ impl FrontierMatrix {
                             rejected_circuit_broken: false,
                             rejected_duplicate_scope: true,
                             rejected_shallow_hard_close,
+                            rejected_unproven_hard_close,
                             duplicate_scope_advisory: dup.advisory,
                             downgraded_to_env_error: false,
                             tripped_circuit_breaker: false,
@@ -988,6 +1027,12 @@ impl FrontierMatrix {
                     FrontierCellState::ScopedTried { attempts, .. } => *attempts,
                     _ => cell.tried_scopes.len() as u32,
                 };
+                let untested_gap = update
+                    .untested_gap
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 if let Some(scope_key) = scope_opt {
                     scopes.insert(scope_key.to_owned());
                     cell.tried_scopes.push(TriedScopeRecord {
@@ -995,9 +1040,27 @@ impl FrontierMatrix {
                         evidence_event_id: update.evidence_event_id.clone(),
                         recorded_at: now,
                         differential_signal: update.differential_signal,
+                        untested_gap,
+                    });
+                } else if let Some(gap) = untested_gap {
+                    let fallback_scope =
+                        format!("probe_attempt_{}", prev_attempts.saturating_add(1));
+                    scopes.insert(fallback_scope.clone());
+                    cell.tried_scopes.push(TriedScopeRecord {
+                        scope_key: fallback_scope,
+                        evidence_event_id: update.evidence_event_id.clone(),
+                        recorded_at: now,
+                        differential_signal: update.differential_signal,
+                        untested_gap: Some(gap),
                     });
                 }
-                let expandable = if rejected_shallow_hard_close {
+                let block_first_attempt_freeze = enforce_anti_false_disproof
+                    && prev_attempts == 0
+                    && !update.closure_proof.allows_hard_close();
+                let expandable = if rejected_shallow_hard_close
+                    || rejected_unproven_hard_close
+                    || block_first_attempt_freeze
+                {
                     true
                 } else {
                     update.expandable.unwrap_or(true)
@@ -1061,6 +1124,9 @@ impl FrontierMatrix {
         };
 
         cell.ledger_version = bump_ledger_version(store, &update.author).await?;
+        if effective_outcome == FrontierUpdateKind::HardClosed {
+            cell.closed_at_version = cell.ledger_version;
+        }
         cell.updated_at = now;
         Self::write_cell(store, &cell, &update.author).await?;
 
@@ -1079,6 +1145,7 @@ impl FrontierMatrix {
             rejected_circuit_broken: false,
             rejected_duplicate_scope: false,
             rejected_shallow_hard_close,
+            rejected_unproven_hard_close,
             duplicate_scope_advisory: None,
             downgraded_to_env_error,
             tripped_circuit_breaker,

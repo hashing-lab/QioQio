@@ -300,8 +300,15 @@ pub(crate) fn render_focus_header(
         };
         header_lines.push(tried_hdr);
         for rec in cell.tried_scopes.iter().rev().take(8) {
+            let gap_part = rec
+                .untested_gap
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|g| format!(" [untested_gap: {g}]"))
+                .unwrap_or_default();
             header_lines.push(format!(
-                "{indent}  - {} (evidence_event_id={})",
+                "{indent}  - {} (evidence_event_id={}){gap_part}",
                 rec.scope_key, rec.evidence_event_id
             ));
         }
@@ -350,7 +357,7 @@ pub(crate) fn render_action_contract_footer(
     let schema_json = super::frontier_pump_slice::probe_verdict_schema_compact();
 
     let instructions_body = format!(
-        "{scope_rule}{bundle_rule}Apply every protocol_invariant. Reuse pinned_deliverables, shared_artifacts (${ENV_ARTIFACTS_DIR}), and verified_evidence instead of redoing completed work. Execution boundary: NEVER cross into parallel independent services/hosts (emit verified cross-asset leads as kind=\"{e_prim}\" + reopen_scope=\"{r_cross}\", and inferred candidate entries to ${ENV_FRONTIER_SINK} strictly with trust=\"{t_inf}\"—NEVER write unverified guesses as \"{e_fact}\" or \"{t_conf}\"); for same-host steps tightly coupled to live transient session state, prefer committing reusable scripts to ${ENV_ARTIFACTS_DIR} and registering live tunnel/proxy leases via ${ENV_FRONTIER_SINK} first, or verify the immediate next step within budget if inseparable. Stream discoveries/evidence/artifacts/leases to ${ENV_FRONTIER_SINK} in real time (objective sink gains keep active focus alive and enable budget escalation). Set disposition=\"{d_auth}\" if gated by privilege or \"{d_unreach}\" if unreachable. NEVER return {k_hard} on bounded samples or gateway/auth errors; return {k_scoped} with a concrete scope_key. Reserve kind=\"{e_deliv}\" ONLY when outcome=\"{k_verified}\" and a final mission deliverable is proven. Return ONLY a JSON object: {schema_json}."
+        "{scope_rule}{bundle_rule}Apply every protocol_invariant. Reuse pinned_deliverables, shared_artifacts (${ENV_ARTIFACTS_DIR}), and verified_evidence instead of redoing completed work. Execution boundary: NEVER cross into parallel independent services/hosts (emit verified cross-asset leads as kind=\"{e_prim}\" + reopen_scope=\"{r_cross}\", and inferred candidate entries to ${ENV_FRONTIER_SINK} strictly with trust=\"{t_inf}\"—NEVER write unverified guesses as \"{e_fact}\" or \"{t_conf}\"); for same-host steps tightly coupled to live transient session state, prefer committing reusable scripts to ${ENV_ARTIFACTS_DIR} and registering live tunnel/proxy leases via ${ENV_FRONTIER_SINK} first, or verify the immediate next step within budget if inseparable. Stream discoveries/evidence/artifacts/leases to ${ENV_FRONTIER_SINK} in real time (objective sink gains keep active focus alive and enable budget escalation). Set disposition=\"{d_auth}\" if gated by privilege or \"{d_unreach}\" if unreachable. Negative-evidence discipline: NEVER return {k_hard} on bounded samples or gateway/auth/transport errors (requires non-bounded_sample closure_proof); return {k_scoped} with a concrete scope_key and state the exact untested complement in `untested_gap` instead of claiming a whole family is dead. Reserve kind=\"{e_deliv}\" ONLY when outcome=\"{k_verified}\" and a final mission deliverable is proven. Return ONLY a JSON object: {schema_json}."
     );
 
     if inverted_pyramid {

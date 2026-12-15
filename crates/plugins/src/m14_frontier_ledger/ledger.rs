@@ -742,6 +742,16 @@ pub fn format_frontier_cell_line(
     } else {
         String::new()
     };
+    let gaps: Vec<&str> = cell
+        .tried_scopes
+        .iter()
+        .filter_map(|r| r.untested_gap.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .collect();
+    let gaps_suffix = if gaps.is_empty() {
+        String::new()
+    } else {
+        format!(" untested_gaps=[{}]", gaps.join(" ; "))
+    };
     let state_label = match &cell.state {
         FrontierCellState::Uncovered => "uncovered".to_owned(),
         FrontierCellState::InProgress { .. } => "in_progress".to_owned(),
@@ -749,7 +759,10 @@ pub fn format_frontier_cell_line(
             format!("verified(ev:{evidence_event_id})")
         }
         FrontierCellState::HardClosed { evidence_event_id } => {
-            format!("hard_closed(ev:{evidence_event_id})")
+            format!(
+                "hard_closed(proof:{},ev:{evidence_event_id})",
+                cell.closure_proof.as_str()
+            )
         }
         FrontierCellState::ScopedTried {
             expandable,
@@ -766,8 +779,8 @@ pub fn format_frontier_cell_line(
         FrontierCellState::ReopenCandidate { reason, .. } => format!("reopen({reason})"),
     };
     format!(
-        "- frontier[{}] ({}, {}) prio={:.4} state={}{}{}",
-        trust_tag, cell.surface_key, cell.dimension, eff_prio, state_label, streak_suffix, scopes_suffix
+        "- frontier[{}] ({}, {}) prio={:.4} state={}{}{}{}",
+        trust_tag, cell.surface_key, cell.dimension, eff_prio, state_label, streak_suffix, scopes_suffix, gaps_suffix
     )
 }
 

@@ -19,6 +19,7 @@ async fn carrier_brief_merges_incrementally_and_enforces_section_and_size_bounds
             add_disproved_boundaries: vec!["Anonymous admin write returns 403".into()],
             set_next_entry_hypothesis: vec!["Check session token refresh route".into()],
             remove_premises: Vec::new(),
+            remove_disproved_boundaries: Vec::new(),
         },
         &author,
     )
@@ -54,6 +55,7 @@ async fn carrier_brief_merges_incrementally_and_enforces_section_and_size_bounds
             ],
             set_next_entry_hypothesis: vec!["h1".into(), "h2".into(), "h3".into()],
             remove_premises: vec!["TLS disabled".into()],
+            remove_disproved_boundaries: Vec::new(),
         },
         &author,
     )
@@ -76,7 +78,7 @@ async fn carrier_brief_merges_incrementally_and_enforces_section_and_size_bounds
         .expect("brief loaded by matching host");
     assert_eq!(loaded.carrier_key, "198.51.100.10:8080");
     let rendered = format_carrier_brief_lines(&loaded).join("\n");
-    assert!(rendered.len() <= MAX_CARRIER_BRIEF_CHARS);
+    assert!(!rendered.is_empty());
     assert!(rendered.contains("objective:"));
     assert!(rendered.contains("disproved_boundaries:"));
 }
@@ -121,7 +123,7 @@ async fn carrier_brief_projects_into_reference_section_not_focus_header() {
         carrier_key: "198.51.100.10:8080".to_owned(),
         objective_state: "Auth endpoint identified; checking token validation".to_owned(),
         verified_premises: vec!["JSON API v2".to_owned()],
-        disproved_boundaries: vec!["Default demo credentials rejected".to_owned()],
+        disproved_boundaries: vec!["Default demo credentials rejected".into()],
         next_entry_hypothesis: vec!["Inspect session refresh header".to_owned()],
         ledger_version: 4,
         updated_at: Utc::now(),
@@ -160,4 +162,58 @@ async fn carrier_brief_projects_into_reference_section_not_focus_header() {
     assert!(ref_part.contains("carrier_brief (bounded cross-wave working memory"));
     assert!(ref_part.contains("Auth endpoint identified; checking token validation"));
     assert!(ref_part.contains("Default demo credentials rejected"));
+}
+
+#[tokio::test]
+async fn carrier_brief_preserves_untruncated_boundaries_and_supports_retraction() {
+    let store = InMemoryBlackboardStore::new();
+    let author = AgentId::from_string("probe-1");
+    let long_claim = format!(
+        "Tested exact subset A without hit; {} END_CLAIM_SENTINEL",
+        "detail ".repeat(120)
+    );
+    let long_gap = format!(
+        "Did not test alternate composition order or decoded immediate; {} END_GAP_SENTINEL",
+        "gap ".repeat(100)
+    );
+    let mut delta = CarrierBriefDelta {
+        add_disproved_boundaries: vec![DisprovedBoundary::from_claim(long_claim.clone())],
+        ..CarrierBriefDelta::default()
+    };
+    delta.stamp_disproved_boundaries(
+        BoundaryAuthor::WorkerScoped,
+        Some("subset_A"),
+        Some(&long_gap),
+        Some("ev-42"),
+    );
+
+    let saved = merge_carrier_brief_delta(&store, "198.51.100.55:9000", &delta, &author)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.disproved_boundaries.len(), 1);
+    assert!(saved.disproved_boundaries[0].claim.ends_with("END_CLAIM_SENTINEL"));
+    assert_eq!(
+        saved.disproved_boundaries[0].untested_gap.as_deref(),
+        Some(normalize_whitespace_untruncated(&long_gap).as_str())
+    );
+    let rendered = format_carrier_brief_lines(&saved).join("\n");
+    assert!(rendered.contains("worker-scoped | tested=subset_A | gap="));
+    assert!(rendered.contains("END_GAP_SENTINEL"));
+    assert!(rendered.contains("END_CLAIM_SENTINEL"));
+
+    // Synthesizer retracts the overbroad boundary via remove_disproved_boundaries.
+    let retracted = merge_carrier_brief_delta(
+        &store,
+        "198.51.100.55:9000",
+        &CarrierBriefDelta {
+            remove_disproved_boundaries: vec!["subset_A".into()],
+            ..CarrierBriefDelta::default()
+        },
+        &AgentId::from_string("synthesizer"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(retracted.disproved_boundaries.is_empty());
 }

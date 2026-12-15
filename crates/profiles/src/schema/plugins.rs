@@ -736,6 +736,8 @@ pub struct M14FrontierLedgerConfig {
     pub enable_dimension_convergence: bool,
     #[serde(default = "default_true")]
     pub enable_service_rebind: bool,
+    #[serde(default = "default_true")]
+    pub enable_anti_false_disproof: bool,
 }
 
 impl Default for M14FrontierLedgerConfig {
@@ -765,6 +767,7 @@ impl Default for M14FrontierLedgerConfig {
             enable_async_synthesizer: true,
             enable_dimension_convergence: true,
             enable_service_rebind: true,
+            enable_anti_false_disproof: true,
         }
     }
 }

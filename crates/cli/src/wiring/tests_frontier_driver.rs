@@ -538,6 +538,7 @@ async fn test2_frontier_driver_4_cold_waves_synthesizer_prefix_stability_and_inv
     let raw_llm = Arc::new(ScriptedRecordingLlm::new(vec![
         json!({
             "outcome": "hard_closed",
+            "closure_proof": "structural_absence",
             "new_invariants": [{
                 "key": "api_version",
                 "rule": "X-Api-Version: 2 header is mandatory on all /api/* requests"
@@ -561,8 +562,8 @@ async fn test2_frontier_driver_4_cold_waves_synthesizer_prefix_stability_and_inv
             "goal_complete": false,
             "final_summary": "Synthesized step2 leak with api_version invariant"
         }),
-        json!({ "outcome": "hard_closed", "summary": "step3 closed" }),
-        json!({ "outcome": "hard_closed", "summary": "step4 closed" }),
+        json!({ "outcome": "hard_closed", "closure_proof": "structural_absence", "summary": "step3 closed" }),
+        json!({ "outcome": "hard_closed", "closure_proof": "structural_absence", "summary": "step4 closed" }),
     ]));
     let guarded_llm = Arc::new(PrefixStabilityGuard::new(
         Arc::clone(&raw_llm) as Arc<dyn LlmProvider>,

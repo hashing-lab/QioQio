@@ -53,7 +53,8 @@ use super::service_registry::{
     load_service_identities, register_service_identity,
 };
 use super::policy::{
-    FrontierScoringContext, PriorityTier, canonicalize_surface_key, normalize_surface_identity,
+    ClosureOrigin, ClosureProofKind, FrontierScoringContext, MAX_CELL_REOPENS, PriorityTier,
+    canonicalize_surface_key, check_duplicate_scope, normalize_surface_identity,
 };
 
 pub const CURATION_KEY_PREFIX: &str = "frontier/curation/";
@@ -86,6 +87,7 @@ pub enum CurationKind {
     RetireCells,
     RetireInvariant,
     ReprioritizeCells,
+    ReopenCells,
     UpdateArtifactStatus,
     UpsertTopology,
 }
@@ -98,10 +100,30 @@ impl CurationKind {
             Self::RetireCells => "retire_cells",
             Self::RetireInvariant => "retire_invariant",
             Self::ReprioritizeCells => "reprioritize_cells",
+            Self::ReopenCells => "reopen_cells",
             Self::UpdateArtifactStatus => "update_artifact_status",
             Self::UpsertTopology => "upsert_topology",
         }
     }
+}
+
+/// Narrow Synthesizer (`DeepReplan`) directive to reopen a previously closed or circuit-broken
+/// cell to test a strictly non-overlapping `required_new_scope` gap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReopenCellSpec {
+    #[serde(alias = "target", alias = "uri")]
+    pub surface: String,
+    #[serde(default, alias = "dim")]
+    pub dimension: Option<String>,
+    /// Mandatory concrete, non-overlapping scope describing the untested gap to probe next.
+    #[serde(alias = "new_scope", alias = "gap_scope")]
+    pub required_new_scope: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub linked_evidence_ids: Vec<String>,
+    #[serde(default)]
+    pub handoff: Option<SliceHandoff>,
 }
 
 /// Narrow Synthesizer directive for upserting a non-lease logical reachability edge or registering
@@ -520,6 +542,9 @@ pub async fn merge_frontier_cells_versioned(
             src.state = FrontierCellState::HardClosed {
                 evidence_event_id: merge_marker.clone(),
             };
+            src.closure_proof = ClosureProofKind::StructuralAbsence;
+            src.closure_origin = ClosureOrigin::MergeAlias;
+            src.closed_at_version = applied_version;
             src.evidence_event_id = Some(merge_marker);
             src.ledger_version = applied_version;
             src.updated_at = now;
@@ -1240,6 +1265,7 @@ pub async fn load_curations_for_target(
             | CurationKind::SupersedeEvidence
             | CurationKind::RetireCells
             | CurationKind::ReprioritizeCells
+            | CurationKind::ReopenCells
             | CurationKind::UpdateArtifactStatus
             | CurationKind::UpsertTopology => {
                 let surf_hit = rec
@@ -1320,6 +1346,200 @@ pub async fn emit_m14_curation_event(
         diags,
     )
     .await;
+}
+
+/// Reopens previously closed (`HardClosed` / `ScopedTried` / `EnvError` / circuit-broken) cells
+/// under strict anti-oscillation invariants:
+/// 1. Optimistic `snapshot_version` guard (`cell.ledger_version <= snapshot_version`).
+/// 2. Sealed deliverable cells, `Verified`/`InProgress` cells, and `ClosureOrigin::MergeAlias`
+///    cells are never reopened.
+/// 3. Hard reopen cap (`cell.reopen_count < MAX_CELL_REOPENS`).
+/// 4. Mandatory non-empty `required_new_scope` verified disjoint from prior scopes via
+///    `check_duplicate_scope` (no truncation applied to `required_new_scope` or `reason`).
+pub async fn reopen_frontier_cells_versioned(
+    store: &dyn BlackboardStore,
+    specs: &[ReopenCellSpec],
+    snapshot_version: u64,
+    author: &AgentId,
+) -> CoreResult<CurationApplyReport> {
+    let mut report = CurationApplyReport::default();
+    if specs.is_empty() {
+        return Ok(report);
+    }
+    let aliases = ArtifactAliasIndex::load(store).await?;
+    let active_evidence = load_active_evidence(store).await.unwrap_or_default();
+    let primitive_ids: BTreeSet<String> = active_evidence
+        .into_iter()
+        .filter(|e| e.kind == EvidenceKind::InterestingPrimitive)
+        .flat_map(|e| [e.id, e.key])
+        .collect();
+
+    for spec in specs {
+        let raw_sel = spec.surface.trim();
+        let req_scope = spec.required_new_scope.trim();
+        if raw_sel.is_empty() || req_scope.is_empty() {
+            report.skipped_noop += 1;
+            continue;
+        }
+        let canon_sel = canonicalize_surface_key(raw_sel);
+        let norm_sel = normalize_surface_identity(raw_sel);
+        let target_dim = spec.dimension.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let cells = FrontierMatrix::load_all(store).await?;
+        let mut matched_any = false;
+        for mut cell in cells {
+            if let Some(dim) = target_dim {
+                let exact_dim = cell.dimension.eq_ignore_ascii_case(dim);
+                let canon_match = cell.canonical_dimension.is_some_and(|cd| {
+                    cd.as_str().eq_ignore_ascii_case(dim)
+                        || super::dimensions::ExplorationDimension::from_raw(dim).0 == cd
+                });
+                if !exact_dim && !canon_match {
+                    continue;
+                }
+            }
+            let cell_norm = normalize_surface_identity(&cell.surface_key);
+            let exact = cell.surface_key == raw_sel
+                || cell.surface_key == canon_sel
+                || cell_norm == norm_sel
+                || same_carrier_surface(&cell.surface_key, raw_sel, &aliases);
+            if !exact {
+                continue;
+            }
+            matched_any = true;
+            if cell.ledger_version > snapshot_version {
+                report.skipped_stale += 1;
+                continue;
+            }
+            if cell.is_sealed_deliverable()
+                || cell.closure_origin == ClosureOrigin::MergeAlias
+                || matches!(
+                    cell.state,
+                    FrontierCellState::Verified { .. }
+                        | FrontierCellState::InProgress { .. }
+                        | FrontierCellState::Uncovered
+                        | FrontierCellState::ReopenCandidate { .. }
+                )
+            {
+                report.skipped_protected += 1;
+                continue;
+            }
+            if cell.reopen_count >= MAX_CELL_REOPENS {
+                report.skipped_protected += 1;
+                continue;
+            }
+            let dup = check_duplicate_scope(&cell, req_scope);
+            if dup.is_duplicate {
+                report.skipped_noop += 1;
+                continue;
+            }
+
+            let mut prior_scopes: BTreeSet<String> = cell
+                .tried_scopes
+                .iter()
+                .map(|r| r.scope_key.clone())
+                .collect();
+            if let FrontierCellState::ScopedTried { scopes, .. } = &cell.state {
+                prior_scopes.extend(scopes.iter().cloned());
+            }
+
+            let reason_clean = spec.reason.trim();
+            let reopen_reason = if reason_clean.is_empty() {
+                format!("gap:{req_scope}")
+            } else {
+                format!("gap:{req_scope} ({reason_clean})")
+            };
+            cell.state = FrontierCellState::ReopenCandidate {
+                reason: reopen_reason.clone(),
+                prior_scopes,
+            };
+            cell.reopen_reason = Some(reopen_reason.clone());
+            cell.reopen_count = cell.reopen_count.saturating_add(1);
+            cell.zero_gain_streak = 0;
+            cell.consecutive_scoped_strikes = 0;
+            cell.circuit_broken = false;
+            cell.circuit_break_reason = None;
+            cell.wait_condition = WaitCondition::None;
+
+            let mut has_primitive_link = false;
+            for eid in &spec.linked_evidence_ids {
+                let t = eid.trim();
+                if !t.is_empty() {
+                    if primitive_ids.contains(t) {
+                        has_primitive_link = true;
+                    }
+                    cell.linked_evidence_ids.insert(t.to_owned());
+                }
+            }
+            // Speculative gap reopens enter at Normal priority (never inflating to Critical)
+            // unless linked to an active InterestingPrimitive.
+            if has_primitive_link {
+                cell.priority_tier = Some(PriorityTier::High);
+            } else if matches!(
+                cell.priority_tier,
+                None | Some(PriorityTier::Low) | Some(PriorityTier::Deferred)
+            ) {
+                cell.priority_tier = Some(PriorityTier::Normal);
+            }
+
+            // Record the mandatory gap scope in cell.meta["open_unknowns"] without truncation.
+            let meta_obj = cell
+                .meta
+                .get_or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut();
+            if let Some(obj) = meta_obj {
+                let unknowns = obj
+                    .entry("open_unknowns".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = unknowns.as_array_mut() {
+                    let entry = format!("required_new_scope: {req_scope}");
+                    if !arr.iter().any(|v| v.as_str() == Some(entry.as_str())) {
+                        arr.push(Value::String(entry));
+                    }
+                }
+            }
+            if let Some(handoff) = &spec.handoff {
+                cell.set_handoff(handoff);
+            }
+
+            let now = Utc::now();
+            let applied_version = bump_ledger_version(store, author).await?;
+            cell.reopened_at_version = applied_version;
+            cell.ledger_version = applied_version;
+            cell.updated_at = now;
+            FrontierMatrix::write_cell(store, &cell, author).await?;
+
+            let target_host = extract_target_host(&cell.surface_key);
+            let hash = fnv1a_hex(
+                format!("reopen\0{}\0{}\0{applied_version}", cell.cell_key, req_scope).as_bytes(),
+            );
+            let record = LedgerCurationRecord {
+                id: format!("cur-reopen-{}", &hash[..10]),
+                kind: CurationKind::ReopenCells,
+                actor: CurationActor::FrontierSynthesizer,
+                snapshot_version,
+                applied_version,
+                source_key: cell.cell_key.clone(),
+                destination_key: Some(format!(
+                    "reopen:{}/{}",
+                    cell.reopen_count, MAX_CELL_REOPENS
+                )),
+                target_surface: Some(cell.surface_key.clone()),
+                target_host,
+                reason: reopen_reason,
+                migrated_sub_anchors: Vec::new(),
+                migrated_tried_scopes: Vec::new(),
+                recorded_at: now,
+            };
+            persist_curation_record(store, &record, author).await?;
+            report.applied += 1;
+            report.records.push(record);
+        }
+        if !matched_any {
+            report.skipped_noop += 1;
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

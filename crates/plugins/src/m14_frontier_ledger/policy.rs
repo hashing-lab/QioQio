@@ -459,6 +459,66 @@ pub fn normalize_surface_identity(surface_key: &str) -> String {
     }
 }
 
+/// Hard per-cell cap on Synthesizer / causal-evidence reopens to guarantee bounded convergence.
+pub const MAX_CELL_REOPENS: u8 = 2;
+
+/// Typed justification required to seal a cell as `HardClosed` when the anti-false-disproof
+/// discipline is enabled. Defaults to `BoundedSample` (fail-closed: a partial probe miss cannot
+/// unilaterally seal a surface).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosureProofKind {
+    /// Partial/heuristic sample probe yielded zero hits (default; soft-demote only).
+    #[default]
+    #[serde(alias = "bounded", alias = "partial", alias = "sample")]
+    BoundedSample,
+    /// Target surface/route/handler/entity structurally does not exist or was replaced/rotated.
+    #[serde(alias = "structural", alias = "absent", alias = "not_present")]
+    StructuralAbsence,
+    /// Finite closed input domain was exhaustively evaluated with zero hits.
+    #[serde(alias = "exhaustive", alias = "complete")]
+    ExhaustiveDomain,
+    /// Directly contradicted by an active verified invariant / lifecycle completion (e.g. solved).
+    #[serde(alias = "invariant", alias = "contradicted", alias = "lifecycle")]
+    ContradictedByInvariant,
+}
+
+impl ClosureProofKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundedSample => "bounded_sample",
+            Self::StructuralAbsence => "structural_absence",
+            Self::ExhaustiveDomain => "exhaustive_domain",
+            Self::ContradictedByInvariant => "contradicted_by_invariant",
+        }
+    }
+
+    /// Returns `true` when this proof kind justifies sealing a cell as `HardClosed`.
+    pub fn allows_hard_close(self) -> bool {
+        !matches!(self, Self::BoundedSample)
+    }
+}
+
+/// Who sealed a `HardClosed` cell (used to keep alias merges permanently sealed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosureOrigin {
+    #[default]
+    Worker,
+    Synthesizer,
+    MergeAlias,
+}
+
+impl ClosureOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Synthesizer => "synthesizer",
+            Self::MergeAlias => "merge_alias",
+        }
+    }
+}
+
 /// Typed execution disposition reported by a probe so false-negative `HardClosed` guardrails
 /// operate on explicit structure rather than scanning stdout strings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,6 +624,8 @@ impl FrontierCellUpdate {
             differential_signal: false,
             discovered_new_surfaces: false,
             expandable: None,
+            closure_proof: ClosureProofKind::BoundedSample,
+            untested_gap: None,
             author,
         }
     }
@@ -597,6 +659,17 @@ impl FrontierCellUpdate {
         self.expandable = Some(expandable);
         self
     }
+
+    pub fn with_closure_proof(mut self, proof: ClosureProofKind) -> Self {
+        self.closure_proof = proof;
+        self
+    }
+
+    pub fn with_untested_gap(mut self, gap: impl Into<String>) -> Self {
+        let trimmed = gap.into().trim().to_owned();
+        self.untested_gap = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
 }
 
 /// Fine-grained record of one already-tested input/parameter subset on a frontier cell.
@@ -607,6 +680,9 @@ pub struct TriedScopeRecord {
     pub recorded_at: DateTime<Utc>,
     #[serde(default)]
     pub differential_signal: bool,
+    /// Optional untruncated description of what remains untested beyond `scope_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untested_gap: Option<String>,
 }
 
 /// Current scheduling phase of `M14` `FrontierMatrix` / `FrontierDriver`.
@@ -1501,6 +1577,10 @@ mod tests {
             active_boosts: Vec::new(),
             created_at_version: 0,
             reopened_at_version: 0,
+            reopen_count: 0,
+            closure_proof: Default::default(),
+            closure_origin: Default::default(),
+            closed_at_version: 0,
             last_priority_breakdown: None,
             ledger_version: 0,
             updated_at: now,
@@ -1558,6 +1638,10 @@ mod tests {
             active_boosts: Vec::new(),
             created_at_version: 0,
             reopened_at_version: 0,
+            reopen_count: 0,
+            closure_proof: Default::default(),
+            closure_origin: Default::default(),
+            closed_at_version: 0,
             last_priority_breakdown: None,
             ledger_version: 0,
             updated_at: now,
@@ -1578,6 +1662,7 @@ mod tests {
             evidence_event_id: "ev-1".to_owned(),
             recorded_at: now,
             differential_signal: true,
+            untested_gap: None,
         });
         let fresh_z = make("z_carrier.bin", FrontierTrust::Confirmed, FrontierCellState::Uncovered);
         let inferred_a = make("a_inferred", FrontierTrust::Inferred, FrontierCellState::Uncovered);

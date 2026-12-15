@@ -18,7 +18,9 @@ use crate::m14_frontier_ledger::FrontierLedgerPlugin;
 use crate::m14_frontier_ledger::artifacts::{
     ARTIFACT_KEY_PREFIX, ArtifactCommitRequest, commit_artifact_in_workdir,
 };
-use crate::m14_frontier_ledger::brief::{CARRIER_BRIEF_KEY_PREFIX, merge_carrier_brief_delta};
+use crate::m14_frontier_ledger::brief::{
+    BoundaryAuthor, CARRIER_BRIEF_KEY_PREFIX, merge_carrier_brief_delta,
+};
 use crate::m14_frontier_ledger::curation::CURATION_KEY_PREFIX;
 use crate::m14_frontier_ledger::governance::{ASSET_LEASE_KEY_PREFIX, load_prefix_damping_map};
 use crate::m14_frontier_ledger::lease_host::DetachedLeaseManager;
@@ -30,7 +32,7 @@ use crate::m14_frontier_ledger::ledger::{
 use crate::m14_frontier_ledger::matrix::{
     FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind,
 };
-use crate::m14_frontier_ledger::policy::normalize_surface_identity;
+use crate::m14_frontier_ledger::policy::{ClosureProofKind, normalize_surface_identity};
 use crate::m14_frontier_ledger::provenance::{
     INVOCATION_KEY_PREFIX, ProvenanceConfig, capture_probe_invocations,
 };
@@ -342,17 +344,30 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         }
     }
 
-    // 3b. Merge optional bounded CarrierBriefDelta into per-carrier working-memory brief.
+    let anti_false_disproof =
+        frontier_ledger.is_some_and(FrontierLedgerPlugin::anti_false_disproof_enabled);
+    let raw_scope = verdict.scope.filter(|s| !s.trim().is_empty());
+
+    // 3b. Merge optional CarrierBriefDelta into per-carrier working-memory brief.
     if let Some(delta) = &verdict.brief_delta
         && !delta.is_empty()
     {
+        let mut stamped = delta.clone();
+        if anti_false_disproof {
+            stamped.stamp_disproved_boundaries(
+                BoundaryAuthor::WorkerScoped,
+                raw_scope.as_deref(),
+                verdict.untested_gap.as_deref(),
+                Some(&evidence_event_id),
+            );
+        }
         let brief_target = cell_host.as_deref().unwrap_or(&cell.surface_key);
         let _ =
-            merge_carrier_brief_delta(blackboard.as_ref(), brief_target, delta, &probe_agent).await;
+            merge_carrier_brief_delta(blackboard.as_ref(), brief_target, &stamped, &probe_agent)
+                .await;
     }
 
     // 4. Record structured cell outcome in FrontierMatrix (primary + any bundled sibling cells).
-    let raw_scope = verdict.scope.filter(|s| !s.trim().is_empty());
     let effective_scope = match verdict.outcome {
         FrontierUpdateKind::ScopedTried => raw_scope
             .clone()
@@ -360,7 +375,7 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         _ => raw_scope.clone(),
     };
     let discovered_any = verdict.discovered_new_surfaces || sink_discovered;
-    let update_res = FrontierMatrix::record_cell_result(
+    let update_res = FrontierMatrix::record_cell_result_with_guard(
         blackboard.as_ref(),
         Some(probe_log.as_ref()),
         FrontierCellUpdate {
@@ -375,26 +390,37 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
             differential_signal: verdict.differential_signal,
             discovered_new_surfaces: discovered_any,
             expandable: verdict.expandable,
+            closure_proof: verdict.closure_proof,
+            untested_gap: verdict.untested_gap.clone(),
             author: probe_agent.clone(),
         },
         circuit_breaker_strikes,
+        anti_false_disproof,
     )
     .await?;
 
     for sib in bundled_cells {
-        let sib_scope = match verdict.outcome {
+        let sib_outcome = if anti_false_disproof
+            && verdict.outcome == FrontierUpdateKind::HardClosed
+            && verdict.closure_proof != ClosureProofKind::StructuralAbsence
+        {
+            FrontierUpdateKind::ScopedTried
+        } else {
+            verdict.outcome
+        };
+        let sib_scope = match sib_outcome {
             FrontierUpdateKind::ScopedTried => raw_scope
                 .clone()
                 .or_else(|| Some(sib.dimension.clone())),
             _ => raw_scope.clone(),
         };
-        let _ = FrontierMatrix::record_cell_result(
+        let _ = FrontierMatrix::record_cell_result_with_guard(
             blackboard.as_ref(),
             Some(probe_log.as_ref()),
             FrontierCellUpdate {
                 surface_key: sib.surface_key.clone(),
                 dimension: sib.dimension.clone(),
-                outcome: verdict.outcome,
+                outcome: sib_outcome,
                 scope: sib_scope,
                 scope_descriptor: verdict.scope_descriptor.clone(),
                 disposition: verdict.disposition,
@@ -403,9 +429,12 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
                 differential_signal: verdict.differential_signal,
                 discovered_new_surfaces: discovered_any,
                 expandable: verdict.expandable,
+                closure_proof: verdict.closure_proof,
+                untested_gap: verdict.untested_gap.clone(),
                 author: probe_agent.clone(),
             },
             circuit_breaker_strikes,
+            anti_false_disproof,
         )
         .await;
     }
