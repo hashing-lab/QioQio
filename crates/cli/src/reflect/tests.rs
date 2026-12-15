@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,8 +24,9 @@ use super::imprint_sim::{
     CorpusEpisodeSpec, SimGateVerdict, compare_sim_reports, load_corpus_episodes, simulate_corpus,
 };
 use super::proposals::{
-    ImprintOverlayProposal, ReflectionProposalBundle, ResourceGapProposal, lint_anti_overfit,
-    validate_proposal_bundle,
+    ImprintOverlayProposal, ProposalKind, ReflectionProposalBundle, ResourceGapProposal,
+    ReusableNoteProposal, ValidationOptions, lint_anti_overfit, parse_proposal_kinds,
+    validate_proposal_bundle, validate_proposal_bundle_with_options,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -601,6 +602,9 @@ async fn async_reflector_self_corrects_and_apply_writes_isolated_overlay_loaded_
         out_dir,
         model: "mock-reflector".to_owned(),
         max_self_correction_retries: 1,
+        focus_instructions: Vec::new(),
+        allowed_kinds: BTreeSet::new(),
+        sanitize_gate_enabled: true,
     };
 
     let artifact = run_async_reflection(&cfg, &episodes, Some(mock_llm.clone()))
@@ -712,4 +716,165 @@ fn resource_gap_proposal_checks_slug_and_size() {
     let outcome = validate_proposal_bundle(&bundle, &[], &[builtin], &[], &[], &base).unwrap();
     assert!(outcome.accepted.resource_gaps.is_empty());
     assert_eq!(outcome.rejected.len(), 1);
+}
+
+#[test]
+fn parse_proposal_kinds_handles_aliases_and_rejects_unknown() {
+    let parsed = parse_proposal_kinds(&[
+        "reusable_notes,resource-gaps".to_owned(),
+        "tuning".to_owned(),
+    ])
+    .unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert!(parsed.contains(&ProposalKind::ReusableNotes));
+    assert!(parsed.contains(&ProposalKind::ResourceGaps));
+    assert!(parsed.contains(&ProposalKind::TuningSuggestions));
+
+    let all = parse_proposal_kinds(&["reusable_notes".to_owned(), "all".to_owned()]).unwrap();
+    assert!(all.is_empty(), "'all' expands to unrestricted kind allowlist");
+
+    assert!(parse_proposal_kinds(&["nonexistent_kind".to_owned()]).is_err());
+}
+
+#[test]
+fn sanitize_gate_toggle_allows_correlated_details_when_disabled_and_never_truncates_notes() {
+    let tmp = TestTempDir::new("gate_toggle");
+    let builtin = tmp.path().join("builtin");
+    create_sample_builtin_skill(&builtin);
+    let base = simulate_corpus(&[], std::slice::from_ref(&builtin), &[], &[]).unwrap();
+
+    // Long untruncated note (>12KB) containing a private IPv4 and session path for correlated tasks.
+    let long_body = format!(
+        "# Shared Environment Notes\n- Shared service host: 10.20.30.40:8080\n- Cached workspace path: /tmp/qioqio-shared/tool.bin\n{}\nTAIL_MARKER_PRESERVED_VERBATIM",
+        "- verified tool behavior line\n".repeat(450)
+    );
+    assert!(long_body.len() > 12_000);
+
+    let bundle = ReflectionProposalBundle {
+        reusable_notes: vec![ReusableNoteProposal {
+            proposal_id: "rn_shared_env".to_owned(),
+            scope: "global_env".to_owned(),
+            title: "Shared Environment & Tooling".to_owned(),
+            rationale: "Reuse verified tool paths and correlated host details".to_owned(),
+            markdown: long_body.clone(),
+        }],
+        tuning_suggestions: vec!["should be filtered out when kinds=reusable_notes".to_owned()],
+        ..ReflectionProposalBundle::default()
+    };
+
+    // 1) Gate enabled (default): private IPv4 is rejected.
+    let gated = validate_proposal_bundle_with_options(
+        &bundle,
+        &[],
+        std::slice::from_ref(&builtin),
+        &[],
+        &[],
+        &base,
+        &ValidationOptions {
+            sanitize_gate_enabled: true,
+            allowed_kinds: BTreeSet::from([ProposalKind::ReusableNotes]),
+        },
+    )
+    .unwrap();
+    assert!(gated.accepted.reusable_notes.is_empty());
+    assert_eq!(gated.rejected.len(), 1);
+    assert!(gated.rejected[0].reason.contains("anti-overfit violation"));
+    assert!(gated.accepted.tuning_suggestions.is_empty());
+
+    // 2) Gate disabled: correlated details AND full untruncated >12KB markdown pass verbatim.
+    let ungated = validate_proposal_bundle_with_options(
+        &bundle,
+        &[],
+        std::slice::from_ref(&builtin),
+        &[],
+        &[],
+        &base,
+        &ValidationOptions {
+            sanitize_gate_enabled: false,
+            allowed_kinds: BTreeSet::from([ProposalKind::ReusableNotes]),
+        },
+    )
+    .unwrap();
+    assert_eq!(ungated.rejected.len(), 0);
+    assert_eq!(ungated.accepted.reusable_notes.len(), 1);
+    assert_eq!(ungated.accepted.reusable_notes[0].markdown, long_body);
+    assert!(
+        ungated.accepted.reusable_notes[0]
+            .markdown
+            .contains("10.20.30.40:8080")
+    );
+    assert!(
+        ungated.accepted.reusable_notes[0]
+            .markdown
+            .ends_with("TAIL_MARKER_PRESERVED_VERBATIM")
+    );
+    assert!(ungated.accepted.tuning_suggestions.is_empty());
+}
+
+#[tokio::test]
+async fn reflect_run_passes_custom_focus_and_emits_untruncated_reusable_notes_md() {
+    let tmp = TestTempDir::new("custom_focus");
+    let builtin = tmp.path().join("builtin");
+    create_sample_builtin_skill(&builtin);
+
+    let ep = tmp.path().join("corpus/ep1/events.jsonl");
+    write_events_jsonl(&ep, search_zero_hit_events_exit_0());
+    let episodes = vec![CorpusEpisodeSpec {
+        id: "ep1".to_owned(),
+        events_path: ep,
+        tags: vec![],
+        is_resumed: false,
+        expected_imprints: vec![],
+        forbidden_imprints: vec![],
+    }];
+
+    let long_md = format!(
+        "- Tool check: /usr/local/bin/sample-cli works with `--static`.\n{}\nEND_SENTINEL",
+        "- Detail row\n".repeat(300)
+    );
+    let resp = json!({
+        "summary": "Distilled tool environment notes.",
+        "reusable_notes": [{
+            "proposal_id": "rn_env_tools",
+            "scope": "global_env",
+            "title": "Container Tool Inventory & Quirks",
+            "rationale": "Avoid redundant environment probing across runs",
+            "markdown": long_md,
+        }],
+        "tuning_suggestions": ["ignored because kinds=reusable_notes"]
+    })
+    .to_string();
+
+    let mock_llm = Arc::new(SequenceMockLlm::new(vec![resp]));
+    let out_dir = tmp.path().join("reports");
+    let focus_text = "Document verified container binaries, broken flags, and reusable workflows for subsequent runs.";
+    let cfg = ReflectRunConfig {
+        corpus_path: tmp.path().join("corpus"),
+        skill_roots: vec![builtin],
+        overlay_roots: vec![],
+        skill_filter: vec!["alpha-skill".to_owned()],
+        out_dir,
+        model: "mock-reflector".to_owned(),
+        max_self_correction_retries: 1,
+        focus_instructions: vec![focus_text.to_owned()],
+        allowed_kinds: BTreeSet::from([ProposalKind::ReusableNotes]),
+        sanitize_gate_enabled: false,
+    };
+
+    let artifact = run_async_reflection(&cfg, &episodes, Some(mock_llm.clone()))
+        .await
+        .unwrap();
+    let prompts = mock_llm.seen_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("## Custom Distillation Focus"));
+    assert!(prompts[0].contains(focus_text));
+    assert!(prompts[0].contains("Populate ONLY these fields: `reusable_notes`"));
+
+    assert_eq!(artifact.accepted_count, 1);
+    assert_eq!(artifact.rejected_count, 0);
+    assert!(artifact.reusable_notes_path.is_file());
+    let notes_md = std::fs::read_to_string(&artifact.reusable_notes_path).unwrap();
+    assert!(notes_md.contains("Container Tool Inventory & Quirks"));
+    assert!(notes_md.contains("END_SENTINEL"));
+    assert!(artifact.outcome.accepted.tuning_suggestions.is_empty());
 }

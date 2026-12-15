@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use qioqio_core::LlmProvider;
 use qioqio_profiles::loader::QioqioHome;
 use serde_json::json;
@@ -14,6 +14,7 @@ use crate::mock_script::ScriptedMockLlm;
 use crate::reflect::actor::{ReflectRunConfig, run_async_reflection};
 use crate::reflect::apply::apply_reflection_proposals;
 use crate::reflect::imprint_sim::{compare_sim_reports, load_corpus_episodes, simulate_corpus};
+use crate::reflect::proposals::parse_proposal_kinds;
 
 use super::llm::build_llm_for_role;
 use super::llm_chain::{build_env_llm_pool, resolve_reflect_env_llm_chain};
@@ -156,6 +157,20 @@ async fn exec_reflect_run(args: ReflectRunArgs) -> Result<()> {
         }
     };
 
+    let mut focus_instructions = args.focus;
+    if let Some(ref focus_path) = args.focus_file {
+        let content = std::fs::read_to_string(focus_path).with_context(|| {
+            format!(
+                "failed to read --focus-file '{}'",
+                focus_path.display()
+            )
+        })?;
+        if !content.trim().is_empty() {
+            focus_instructions.push(content);
+        }
+    }
+    let allowed_kinds = parse_proposal_kinds(&args.kinds)?;
+
     let cfg = ReflectRunConfig {
         corpus_path: args.corpus,
         skill_roots,
@@ -164,6 +179,9 @@ async fn exec_reflect_run(args: ReflectRunArgs) -> Result<()> {
         out_dir,
         model,
         max_self_correction_retries: args.max_retries,
+        focus_instructions,
+        allowed_kinds,
+        sanitize_gate_enabled: !args.no_sanitize_gate,
     };
 
     let artifact = run_async_reflection(&cfg, &episodes, provider).await?;

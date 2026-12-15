@@ -4,10 +4,11 @@
 //! single-target IP/UUID/path overfitting, malformed YAML/regexes, or trigger patches that
 //! increase cross-domain false positives in `imprint_sim`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use qioqio_plugins::m02_progressive_skills::{SkillImprintSpec, compile_skill_imprints, parse_skill_md};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -21,12 +22,102 @@ use super::imprint_sim::{
 
 pub const MAX_IMPRINT_BODY_BYTES: usize = 1_600;
 pub const MAX_IMPRINT_BODY_LINES: usize = 25;
-pub const MAX_REFERENCE_DOC_BYTES: usize = 6_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    ReusableNotes,
+    TriggerPatches,
+    NewImprints,
+    SkillPatches,
+    ResourceGaps,
+    TuningSuggestions,
+}
+
+impl ProposalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReusableNotes => "reusable_notes",
+            Self::TriggerPatches => "trigger_patches",
+            Self::NewImprints => "new_imprints",
+            Self::SkillPatches => "skill_patches",
+            Self::ResourceGaps => "resource_gaps",
+            Self::TuningSuggestions => "tuning_suggestions",
+        }
+    }
+}
+
+/// Parses `--kinds` values into a normalized set (empty set means all kinds allowed).
+pub fn parse_proposal_kinds(raw: &[String]) -> Result<BTreeSet<ProposalKind>> {
+    let mut out = BTreeSet::new();
+    for item in raw {
+        for part in item.split(',') {
+            let token = part.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                continue;
+            }
+            match token.as_str() {
+                "all" | "*" => return Ok(BTreeSet::new()),
+                "reusable_notes" | "reusable-notes" | "notes" => {
+                    out.insert(ProposalKind::ReusableNotes);
+                }
+                "trigger_patches" | "trigger-patches" | "triggers" => {
+                    out.insert(ProposalKind::TriggerPatches);
+                }
+                "new_imprints" | "new-imprints" | "imprints" => {
+                    out.insert(ProposalKind::NewImprints);
+                }
+                "skill_patches" | "skill-patches" | "skills" => {
+                    out.insert(ProposalKind::SkillPatches);
+                }
+                "resource_gaps" | "resource-gaps" | "resources" => {
+                    out.insert(ProposalKind::ResourceGaps);
+                }
+                "tuning_suggestions" | "tuning-suggestions" | "tuning" => {
+                    out.insert(ProposalKind::TuningSuggestions);
+                }
+                other => {
+                    bail!(
+                        "unknown reflect proposal kind '{}'; expected one of: reusable_notes, trigger_patches, new_imprints, skill_patches, resource_gaps, tuning_suggestions, all",
+                        other
+                    );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidationOptions {
+    /// When `true` (default), enforces `SecretRedactor` + `lint_anti_overfit` (private IPv4,
+    /// ephemeral UUID, session paths). Set `false` when correlated tasks need concrete details.
+    pub sanitize_gate_enabled: bool,
+    /// When non-empty, only proposals whose kind is in this set are accepted.
+    pub allowed_kinds: BTreeSet<ProposalKind>,
+}
+
+impl Default for ValidationOptions {
+    fn default() -> Self {
+        Self {
+            sanitize_gate_enabled: true,
+            allowed_kinds: BTreeSet::new(),
+        }
+    }
+}
+
+impl ValidationOptions {
+    pub fn allows(&self, kind: ProposalKind) -> bool {
+        self.allowed_kinds.is_empty() || self.allowed_kinds.contains(&kind)
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ReflectionProposalBundle {
     #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub reusable_notes: Vec<ReusableNoteProposal>,
     #[serde(default)]
     pub trigger_patches: Vec<ImprintOverlayProposal>,
     #[serde(default)]
@@ -37,6 +128,18 @@ pub struct ReflectionProposalBundle {
     pub resource_gaps: Vec<ResourceGapProposal>,
     #[serde(default)]
     pub tuning_suggestions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReusableNoteProposal {
+    pub proposal_id: String,
+    /// Target reuse bucket slug (e.g. "global_env" or a task-category slug).
+    pub scope: String,
+    pub title: String,
+    #[serde(default)]
+    pub rationale: String,
+    /// Untruncated markdown content preserved verbatim (subject to optional sanitize gate).
+    pub markdown: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,9 +231,45 @@ fn validate_slug(raw: &str) -> Result<String, String> {
     validate_skill_name(raw).map_err(|e| e.to_string())
 }
 
+fn maybe_sanitize(
+    text: &str,
+    redactor: &SecretRedactor,
+    sanitize_gate_enabled: bool,
+) -> Result<String, String> {
+    if !sanitize_gate_enabled {
+        return Ok(text.to_owned());
+    }
+    let clean = redactor.redact_str(text);
+    lint_anti_overfit(&clean)?;
+    Ok(clean)
+}
+
+fn validate_single_reusable_note(
+    prop: &ReusableNoteProposal,
+    redactor: &SecretRedactor,
+    sanitize_gate_enabled: bool,
+) -> Result<ReusableNoteProposal, String> {
+    validate_slug(&prop.scope)?;
+    if prop.title.trim().is_empty() {
+        return Err("reusable note title is empty".to_owned());
+    }
+    if prop.markdown.trim().is_empty() {
+        return Err("reusable note markdown is empty".to_owned());
+    }
+    let clean_title = maybe_sanitize(&prop.title, redactor, sanitize_gate_enabled)?;
+    let clean_rationale = maybe_sanitize(&prop.rationale, redactor, sanitize_gate_enabled)?;
+    let clean_md = maybe_sanitize(&prop.markdown, redactor, sanitize_gate_enabled)?;
+    let mut cleaned = prop.clone();
+    cleaned.title = clean_title;
+    cleaned.rationale = clean_rationale;
+    cleaned.markdown = clean_md;
+    Ok(cleaned)
+}
+
 fn validate_single_imprint(
     prop: &ImprintOverlayProposal,
     redactor: &SecretRedactor,
+    sanitize_gate_enabled: bool,
 ) -> Result<ImprintOverlayProposal, String> {
     validate_slug(&prop.target_skill)?;
     validate_slug(&prop.imprint.id)?;
@@ -150,8 +289,7 @@ fn validate_single_imprint(
             MAX_IMPRINT_BODY_LINES
         ));
     }
-    let clean_body = redactor.redact_str(&prop.imprint.body);
-    lint_anti_overfit(&clean_body)?;
+    let clean_body = maybe_sanitize(&prop.imprint.body, redactor, sanitize_gate_enabled)?;
 
     // Ensure every declared regex compiles cleanly via the real M02 compiler.
     let mut cleaned = prop.clone();
@@ -175,10 +313,10 @@ fn validate_single_imprint(
 fn validate_single_skill(
     prop: &SkillOverlayProposal,
     redactor: &SecretRedactor,
+    sanitize_gate_enabled: bool,
 ) -> Result<SkillOverlayProposal, String> {
     validate_slug(&prop.skill_name)?;
-    let clean_md = redactor.redact_str(&prop.markdown);
-    lint_anti_overfit(&clean_md)?;
+    let clean_md = maybe_sanitize(&prop.markdown, redactor, sanitize_gate_enabled)?;
     let (fm, body) = parse_skill_md(&clean_md).map_err(|e| format!("invalid SKILL.md: {e}"))?;
     if fm.name != prop.skill_name {
         return Err(format!(
@@ -197,27 +335,21 @@ fn validate_single_skill(
 fn validate_single_resource(
     prop: &ResourceGapProposal,
     redactor: &SecretRedactor,
+    sanitize_gate_enabled: bool,
 ) -> Result<ResourceGapProposal, String> {
     validate_slug(&prop.target_skill)?;
     validate_slug(&prop.reference_slug)?;
     if prop.markdown.trim().is_empty() {
         return Err("resource reference markdown is empty".to_owned());
     }
-    if prop.markdown.len() > MAX_REFERENCE_DOC_BYTES {
-        return Err(format!(
-            "resource reference exceeds {}B budget",
-            MAX_REFERENCE_DOC_BYTES
-        ));
-    }
-    let clean_md = redactor.redact_str(&prop.markdown);
-    lint_anti_overfit(&clean_md)?;
+    let clean_md = maybe_sanitize(&prop.markdown, redactor, sanitize_gate_enabled)?;
     let mut cleaned = prop.clone();
     cleaned.markdown = clean_md;
     Ok(cleaned)
 }
 
 /// Runs all 4 deterministic gates (schema/compile + sanitizer + anti-overfit + M02 replay sim)
-/// against a candidate `ReflectionProposalBundle`.
+/// against a candidate `ReflectionProposalBundle` using default options.
 pub fn validate_proposal_bundle(
     raw: &ReflectionProposalBundle,
     episodes: &[CorpusEpisodeSpec],
@@ -226,55 +358,114 @@ pub fn validate_proposal_bundle(
     skill_filter: &[String],
     baseline_sim: &ImprintSimReport,
 ) -> Result<ValidatedReflectionOutcome> {
+    validate_proposal_bundle_with_options(
+        raw,
+        episodes,
+        skill_roots,
+        existing_overlay_roots,
+        skill_filter,
+        baseline_sim,
+        &ValidationOptions::default(),
+    )
+}
+
+/// Runs deterministic validation against a candidate `ReflectionProposalBundle` with configurable
+/// sanitization gate and proposal-kind filtering.
+pub fn validate_proposal_bundle_with_options(
+    raw: &ReflectionProposalBundle,
+    episodes: &[CorpusEpisodeSpec],
+    skill_roots: &[PathBuf],
+    existing_overlay_roots: &[PathBuf],
+    skill_filter: &[String],
+    baseline_sim: &ImprintSimReport,
+    options: &ValidationOptions,
+) -> Result<ValidatedReflectionOutcome> {
     let redactor = SecretRedactor::from_profile(&qioqio_profiles::ProfileConfig::default(), Vec::new());
+    let sanitize = options.sanitize_gate_enabled;
+
+    let summary = if sanitize {
+        redactor.redact_str(&raw.summary)
+    } else {
+        raw.summary.clone()
+    };
+    let tuning_suggestions = if options.allows(ProposalKind::TuningSuggestions) {
+        raw.tuning_suggestions
+            .iter()
+            .map(|s| {
+                if sanitize {
+                    redactor.redact_str(s)
+                } else {
+                    s.clone()
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut accepted = ReflectionProposalBundle {
-        summary: redactor.redact_str(&raw.summary),
-        tuning_suggestions: raw
-            .tuning_suggestions
-            .iter()
-            .map(|s| redactor.redact_str(s))
-            .collect(),
+        summary,
+        tuning_suggestions,
         ..ReflectionProposalBundle::default()
     };
     let mut rejected = Vec::new();
 
-    // 1. Validate static schema, sanitizer, and anti-overfit lint per proposal.
+    // 1. Validate static schema, optional sanitizer/anti-overfit lint per allowed proposal kind.
+    if options.allows(ProposalKind::ReusableNotes) {
+        for p in &raw.reusable_notes {
+            match validate_single_reusable_note(p, &redactor, sanitize) {
+                Ok(ok) => accepted.reusable_notes.push(ok),
+                Err(reason) => rejected.push(RejectedProposal {
+                    proposal_id: p.proposal_id.clone(),
+                    reason,
+                }),
+            }
+        }
+    }
+
     let mut candidate_imprints = Vec::new();
-    for p in &raw.trigger_patches {
-        match validate_single_imprint(p, &redactor) {
-            Ok(ok) => candidate_imprints.push((true, ok)),
-            Err(reason) => rejected.push(RejectedProposal {
-                proposal_id: p.proposal_id.clone(),
-                reason,
-            }),
+    if options.allows(ProposalKind::TriggerPatches) {
+        for p in &raw.trigger_patches {
+            match validate_single_imprint(p, &redactor, sanitize) {
+                Ok(ok) => candidate_imprints.push((true, ok)),
+                Err(reason) => rejected.push(RejectedProposal {
+                    proposal_id: p.proposal_id.clone(),
+                    reason,
+                }),
+            }
         }
     }
-    for p in &raw.new_imprints {
-        match validate_single_imprint(p, &redactor) {
-            Ok(ok) => candidate_imprints.push((false, ok)),
-            Err(reason) => rejected.push(RejectedProposal {
-                proposal_id: p.proposal_id.clone(),
-                reason,
-            }),
+    if options.allows(ProposalKind::NewImprints) {
+        for p in &raw.new_imprints {
+            match validate_single_imprint(p, &redactor, sanitize) {
+                Ok(ok) => candidate_imprints.push((false, ok)),
+                Err(reason) => rejected.push(RejectedProposal {
+                    proposal_id: p.proposal_id.clone(),
+                    reason,
+                }),
+            }
         }
     }
-    for p in &raw.skill_patches {
-        match validate_single_skill(p, &redactor) {
-            Ok(ok) => accepted.skill_patches.push(ok),
-            Err(reason) => rejected.push(RejectedProposal {
-                proposal_id: p.proposal_id.clone(),
-                reason,
-            }),
+    if options.allows(ProposalKind::SkillPatches) {
+        for p in &raw.skill_patches {
+            match validate_single_skill(p, &redactor, sanitize) {
+                Ok(ok) => accepted.skill_patches.push(ok),
+                Err(reason) => rejected.push(RejectedProposal {
+                    proposal_id: p.proposal_id.clone(),
+                    reason,
+                }),
+            }
         }
     }
-    for p in &raw.resource_gaps {
-        match validate_single_resource(p, &redactor) {
-            Ok(ok) => accepted.resource_gaps.push(ok),
-            Err(reason) => rejected.push(RejectedProposal {
-                proposal_id: p.proposal_id.clone(),
-                reason,
-            }),
+    if options.allows(ProposalKind::ResourceGaps) {
+        for p in &raw.resource_gaps {
+            match validate_single_resource(p, &redactor, sanitize) {
+                Ok(ok) => accepted.resource_gaps.push(ok),
+                Err(reason) => rejected.push(RejectedProposal {
+                    proposal_id: p.proposal_id.clone(),
+                    reason,
+                }),
+            }
         }
     }
 

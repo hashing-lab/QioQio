@@ -6,6 +6,7 @@
 //! and zero-token M02 `imprint_sim`), performs at most one bounded self-correction retry when
 //! the gate rejects proposals, and atomically writes reviewable reports + unified diffs.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,8 +24,8 @@ use super::digest::{
 };
 use super::imprint_sim::{CorpusEpisodeSpec, simulate_corpus};
 use super::proposals::{
-    ReflectionProposalBundle, ValidatedReflectionOutcome, render_imprint_overlay_yaml,
-    validate_proposal_bundle,
+    ProposalKind, ReflectionProposalBundle, ValidatedReflectionOutcome, ValidationOptions,
+    render_imprint_overlay_yaml, validate_proposal_bundle_with_options,
 };
 
 #[derive(Clone, Debug)]
@@ -36,6 +37,12 @@ pub struct ReflectRunConfig {
     pub out_dir: PathBuf,
     pub model: String,
     pub max_self_correction_retries: usize,
+    /// Optional custom distillation focus instructions passed verbatim to the reflector LLM.
+    pub focus_instructions: Vec<String>,
+    /// Optional proposal-kind allowlist (empty = all kinds allowed).
+    pub allowed_kinds: BTreeSet<ProposalKind>,
+    /// Whether to enforce deterministic anti-overfit & secret-redaction sanitization gate.
+    pub sanitize_gate_enabled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,18 +52,28 @@ pub struct ReflectRunArtifact {
     pub proposals_json_path: PathBuf,
     pub kb_gaps_path: PathBuf,
     pub reusable_assets_path: PathBuf,
+    pub reusable_notes_path: PathBuf,
     pub tuning_recommendations_path: PathBuf,
     pub accepted_count: usize,
     pub rejected_count: usize,
     pub outcome: ValidatedReflectionOutcome,
 }
 
-const REFLECTOR_SYSTEM_PROMPT: &str = "\
-You are an offline skill & trigger reflection engineer.
+const REFLECTOR_SYSTEM_PROMPT_CORE: &str = "\
+You are an offline skill, trigger, and reusable-knowledge reflection engineer.
 Analyze the deterministic execution digest and current M02 push-imprint inventory.
 Output STRICTLY ONE valid JSON object matching this schema (no prose outside JSON):
 {
-  \"summary\": \"concise 2-4 sentence summary\",
+  \"summary\": \"concise summary of distilled findings\",
+  \"reusable_notes\": [
+    {
+      \"proposal_id\": \"rn_unique_slug\",
+      \"scope\": \"global_env_or_category_slug\",
+      \"title\": \"concise topic title\",
+      \"rationale\": \"why this saves time or avoids pitfalls in subsequent tasks\",
+      \"markdown\": \"structured markdown note (no artificial length truncation; preserve complete concrete tool paths, flags, quirks, and verified workarounds)\"
+    }
+  ],
   \"trigger_patches\": [
     {
       \"proposal_id\": \"tp_unique_slug\",
@@ -97,9 +114,23 @@ Output STRICTLY ONE valid JSON object matching this schema (no prose outside JSO
   \"tuning_suggestions\": [\"optional profile parameter suggestion\"]
 }
 Hard rules:
-- NEVER hardcode private IP addresses, ephemeral task IDs, session paths, or secret/UUID literals.
-- Keep every proposal generalizable across tasks and compact.
+- Follow any `## Custom Distillation Focus` instructions and `## Requested Output Kinds` constraints strictly; leave unrequested arrays empty `[]`.
+- `scope` in `reusable_notes` MUST be a single slug (`[A-Za-z0-9_-]+`, e.g. `global_env` or a task-category slug).
 - Only propose trigger patches that improve recall WITHOUT increasing cross-domain false positives.";
+
+fn build_reflector_system_prompt(sanitize_gate_enabled: bool) -> String {
+    let mut prompt = REFLECTOR_SYSTEM_PROMPT_CORE.to_owned();
+    if sanitize_gate_enabled {
+        prompt.push_str(
+            "\n- Sanitization gate is ENABLED: NEVER hardcode private IP addresses, ephemeral task UUIDs, session paths, or secret literals; keep every proposal generalizable across tasks.",
+        );
+    } else {
+        prompt.push_str(
+            "\n- Sanitization gate is DISABLED for correlated tasks: concrete environment endpoints, internal hosts, shared paths, or state observed across related tasks MAY be preserved verbatim when directly useful to subsequent tasks.",
+        );
+    }
+    prompt
+}
 
 fn extract_json_object(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -135,19 +166,37 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 fn build_reflector_user_prompt(
     digest: &CorpusDigest,
     current_rules_json: &str,
+    focus_instructions: &[String],
+    allowed_kinds: &BTreeSet<ProposalKind>,
     prior_rejections: Option<&str>,
 ) -> String {
     let digest_json = serde_json::to_string_pretty(digest).unwrap_or_default();
     let mut prompt = String::new();
+    if !focus_instructions.is_empty() {
+        let _ = writeln!(prompt, "## Custom Distillation Focus");
+        for inst in focus_instructions {
+            let trimmed = inst.trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(prompt, "- {trimmed}");
+            }
+        }
+        prompt.push('\n');
+    }
+    if !allowed_kinds.is_empty() {
+        let names: Vec<&str> = allowed_kinds.iter().map(|k| k.as_str()).collect();
+        let _ = writeln!(
+            prompt,
+            "## Requested Output Kinds\nPopulate ONLY these fields: `{}`. Leave all other arrays empty `[]`.\n",
+            names.join(", ")
+        );
+    }
     let _ = writeln!(
         prompt,
-        "## Deterministic Execution Digest\n```json\n{}\n```\n",
-        truncate_utf8(&digest_json, 18_000)
+        "## Deterministic Execution Digest\n```json\n{digest_json}\n```\n",
     );
     let _ = writeln!(
         prompt,
-        "## Current Active M02 Imprints\n```json\n{}\n```\n",
-        truncate_utf8(current_rules_json, 10_000)
+        "## Current Active M02 Imprints\n```json\n{current_rules_json}\n```\n",
     );
     if let Some(rej) = prior_rejections {
         let _ = writeln!(
@@ -162,11 +211,12 @@ fn build_reflector_user_prompt(
 async fn invoke_reflector_llm(
     provider: &Arc<dyn LlmProvider>,
     model: &str,
+    system_prompt: &str,
     user_prompt: String,
 ) -> Result<ReflectionProposalBundle> {
     let req = LlmRequest {
         model: model.to_owned(),
-        static_system_prefix: REFLECTOR_SYSTEM_PROMPT.to_owned(),
+        static_system_prefix: system_prompt.to_owned(),
         messages: vec![ChatMessage::user(user_prompt)],
         tools: Vec::new(),
         visible_tool_mask: None,
@@ -223,16 +273,29 @@ pub async fn run_async_reflection(
         .collect();
     let current_rules_json = serde_json::to_string_pretty(&current_specs)?;
 
+    let validation_opts = ValidationOptions {
+        sanitize_gate_enabled: cfg.sanitize_gate_enabled,
+        allowed_kinds: cfg.allowed_kinds.clone(),
+    };
+    let system_prompt = build_reflector_system_prompt(cfg.sanitize_gate_enabled);
+
     let outcome = if let Some(llm) = provider {
-        let first_prompt = build_reflector_user_prompt(&digest, &current_rules_json, None);
-        let first_bundle = invoke_reflector_llm(&llm, &cfg.model, first_prompt).await?;
-        let mut validated = validate_proposal_bundle(
+        let first_prompt = build_reflector_user_prompt(
+            &digest,
+            &current_rules_json,
+            &cfg.focus_instructions,
+            &cfg.allowed_kinds,
+            None,
+        );
+        let first_bundle = invoke_reflector_llm(&llm, &cfg.model, &system_prompt, first_prompt).await?;
+        let mut validated = validate_proposal_bundle_with_options(
             &first_bundle,
             episodes,
             &cfg.skill_roots,
             &cfg.overlay_roots,
             &cfg.skill_filter,
             &baseline_sim,
+            &validation_opts,
         )?;
         let mut retries = 0usize;
         while !validated.rejected.is_empty() && retries < cfg.max_self_correction_retries {
@@ -241,16 +304,23 @@ pub async fn run_async_reflection(
             for r in &validated.rejected {
                 let _ = writeln!(diag, "- `{}` rejected: {}", r.proposal_id, r.reason);
             }
-            let retry_prompt =
-                build_reflector_user_prompt(&digest, &current_rules_json, Some(&diag));
-            if let Ok(revised) = invoke_reflector_llm(&llm, &cfg.model, retry_prompt).await
-                && let Ok(revalidated) = validate_proposal_bundle(
+            let retry_prompt = build_reflector_user_prompt(
+                &digest,
+                &current_rules_json,
+                &cfg.focus_instructions,
+                &cfg.allowed_kinds,
+                Some(&diag),
+            );
+            if let Ok(revised) =
+                invoke_reflector_llm(&llm, &cfg.model, &system_prompt, retry_prompt).await
+                && let Ok(revalidated) = validate_proposal_bundle_with_options(
                     &revised,
                     episodes,
                     &cfg.skill_roots,
                     &cfg.overlay_roots,
                     &cfg.skill_filter,
                     &baseline_sim,
+                    &validation_opts,
                 )
             {
                 validated = revalidated;
@@ -307,12 +377,14 @@ pub async fn run_async_reflection(
 
     let kb_gaps_path = report_dir.join("kb_gaps.md");
     let reusable_assets_path = report_dir.join("reusable_assets.md");
+    let reusable_notes_path = report_dir.join("reusable_notes.md");
     let tuning_recommendations_path = report_dir.join("tuning_recommendations.md");
     let proposals_json_path = report_dir.join("proposals.json");
     let report_md_path = report_dir.join("report.md");
 
     std::fs::write(&kb_gaps_path, render_kb_gaps_md(&digest))?;
     std::fs::write(&reusable_assets_path, render_reusable_assets_md(&digest))?;
+    std::fs::write(&reusable_notes_path, render_reusable_notes_md(&outcome))?;
     std::fs::write(
         &tuning_recommendations_path,
         render_tuning_recommendations_md(&digest),
@@ -323,10 +395,11 @@ pub async fn run_async_reflection(
     )?;
     std::fs::write(
         &report_md_path,
-        render_reflection_report_md(&digest, &outcome, &report_dir),
+        render_reflection_report_md(&digest, &outcome, &report_dir, cfg.sanitize_gate_enabled),
     )?;
 
-    let accepted_count = outcome.accepted.trigger_patches.len()
+    let accepted_count = outcome.accepted.reusable_notes.len()
+        + outcome.accepted.trigger_patches.len()
         + outcome.accepted.new_imprints.len()
         + outcome.accepted.skill_patches.len()
         + outcome.accepted.resource_gaps.len();
@@ -338,6 +411,7 @@ pub async fn run_async_reflection(
         proposals_json_path,
         kb_gaps_path,
         reusable_assets_path,
+        reusable_notes_path,
         tuning_recommendations_path,
         accepted_count,
         rejected_count,
@@ -345,14 +419,36 @@ pub async fn run_async_reflection(
     })
 }
 
+fn render_reusable_notes_md(outcome: &ValidatedReflectionOutcome) -> String {
+    let mut md = String::from("# Distilled Reusable Notes\n");
+    if outcome.accepted.reusable_notes.is_empty() {
+        md.push_str("\n_No reusable notes were emitted in this reflection run._\n");
+        return md;
+    }
+    for note in &outcome.accepted.reusable_notes {
+        let _ = writeln!(md, "\n## [{}] {} (`{}`)\n", note.scope, note.title, note.proposal_id);
+        if !note.rationale.trim().is_empty() {
+            let _ = writeln!(md, "_Rationale: {}_\n", note.rationale.trim());
+        }
+        let _ = writeln!(md, "{}", note.markdown.trim_end());
+    }
+    md
+}
+
 fn render_reflection_report_md(
     digest: &CorpusDigest,
     outcome: &ValidatedReflectionOutcome,
     report_dir: &Path,
+    sanitize_gate_enabled: bool,
 ) -> String {
     let mut md = String::from("# Async Reflection & Skill Evolution Report\n\n");
     let _ = writeln!(md, "- Corpus: `{}` ({} episodes)", digest.corpus_root, digest.episode_count);
     let _ = writeln!(md, "- Report directory: `{}`", report_dir.display());
+    let _ = writeln!(
+        md,
+        "- Deterministic sanitize gate: `{}`",
+        if sanitize_gate_enabled { "enabled" } else { "disabled" }
+    );
     if !outcome.accepted.summary.is_empty() {
         let _ = writeln!(md, "\n## Summary\n\n{}", outcome.accepted.summary);
     }
@@ -374,12 +470,20 @@ fn render_reflection_report_md(
     let _ = writeln!(md, "\n## Accepted Proposals (Isolated Overlay Only)\n");
     let _ = writeln!(
         md,
-        "- Trigger patches: `{}` | New imprints: `{}` | Skill patches: `{}` | Resource references: `{}`",
+        "- Reusable notes: `{}` | Trigger patches: `{}` | New imprints: `{}` | Skill patches: `{}` | Resource references: `{}`",
+        outcome.accepted.reusable_notes.len(),
         outcome.accepted.trigger_patches.len(),
         outcome.accepted.new_imprints.len(),
         outcome.accepted.skill_patches.len(),
         outcome.accepted.resource_gaps.len()
     );
+    for n in &outcome.accepted.reusable_notes {
+        let _ = writeln!(
+            md,
+            "- [Note] `{}` (scope=`{}`) — {}: {}",
+            n.proposal_id, n.scope, n.title, n.rationale
+        );
+    }
     for p in outcome
         .accepted
         .trigger_patches

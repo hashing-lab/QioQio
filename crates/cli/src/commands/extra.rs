@@ -638,6 +638,24 @@ pub struct ReflectRunArgs {
     #[arg(long = "max-retries", default_value_t = 1)]
     pub max_retries: usize,
 
+    /// Custom distillation focus instruction(s) passed verbatim to the reflector (repeatable)
+    #[arg(long = "focus")]
+    pub focus: Vec<String>,
+
+    /// Path to a UTF-8 file containing custom distillation focus instructions
+    #[arg(long = "focus-file")]
+    pub focus_file: Option<PathBuf>,
+
+    /// Restrict output to specific proposal kinds (comma-separated or repeatable:
+    /// reusable_notes, trigger_patches, new_imprints, skill_patches, resource_gaps,
+    /// tuning_suggestions, all)
+    #[arg(long = "kinds", value_delimiter = ',')]
+    pub kinds: Vec<String>,
+
+    /// Disable deterministic anti-overfit and secret-redaction gate (use when tasks are correlated)
+    #[arg(long = "no-sanitize-gate", alias = "no-anti-overfit")]
+    pub no_sanitize_gate: bool,
+
     /// Immediately stage accepted proposals into this isolated overlay directory (physically refuses builtin skills/)
     #[arg(long = "stage-overlay")]
     pub stage_overlay: Option<PathBuf>,
