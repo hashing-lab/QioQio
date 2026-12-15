@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::progress::ProgressReporter;
 
 use super::DEFAULT_STATIC_PREFIX;
+use super::driver_frontier_council::CouncilConsultant;
 use super::driver_frontier_helpers::{
     DEFAULT_SYNTH_FINAL_TIMEOUT_SECS, DEFAULT_SYNTH_INCREMENTAL_MAX_CELLS, DEFAULT_SYNTH_MAX_CELLS,
     DEFAULT_SYNTH_MAX_EVIDENCE, DEFAULT_SYNTH_TIMEOUT_SECS, SynthesizerGear,
@@ -68,6 +69,8 @@ pub struct FrontierDriverConfig {
     /// Optional dedicated model ID for `SynthesizerGear::DeepReplan` (e.g. from
     /// `QIOQIO_DEEP_REPLAN_LLM_MODEL`), falling back to `synthesizer_model` when `None`.
     pub deep_replan_model: Option<String>,
+    /// Per-consultant wall timeout budget (ms) for `DeepReplan` multi-model consultation.
+    pub council_timeout_ms: u64,
     pub synthesizer_effort: Option<qioqio_core::ReasoningEffort>,
     pub synthesizer_gears: SynthesizerGearProfiles,
     pub concurrency: usize,
@@ -109,6 +112,7 @@ impl Default for FrontierDriverConfig {
             worker_model: "worker".to_owned(),
             synthesizer_model: "planner".to_owned(),
             deep_replan_model: None,
+            council_timeout_ms: super::llm_chain::DEFAULT_COUNCIL_TIMEOUT_MS,
             synthesizer_effort: None,
             synthesizer_gears: SynthesizerGearProfiles::default(),
             concurrency: 3,
@@ -216,6 +220,7 @@ impl FrontierDriverConfig {
             worker_model,
             synthesizer_model,
             deep_replan_model,
+            council_timeout_ms: super::llm_chain::resolve_council_timeout_ms(),
             synthesizer_effort,
             synthesizer_gears,
             concurrency: m11.frontier_pump_concurrency.max(1),
@@ -288,6 +293,7 @@ pub struct FrontierDriver {
     pump: FrontierPump,
     synthesizer_llm: Arc<dyn LlmProvider>,
     deep_replan_llm: Option<Arc<dyn LlmProvider>>,
+    council_consultants: Vec<CouncilConsultant>,
     tool_registry: Arc<RwLock<ToolRegistry>>,
     frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     lease_manager: Arc<DetachedLeaseManager>,
@@ -313,6 +319,7 @@ impl FrontierDriver {
             pump,
             synthesizer_llm,
             deep_replan_llm: None,
+            council_consultants: Vec::new(),
             tool_registry,
             frontier_ledger,
             lease_manager,
@@ -350,6 +357,15 @@ impl FrontierDriver {
     pub fn with_deep_replan_llm(mut self, llm: Arc<dyn LlmProvider>) -> Self {
         self.deep_replan_llm = Some(llm);
         self
+    }
+
+    pub fn with_council_consultants(mut self, consultants: Vec<CouncilConsultant>) -> Self {
+        self.council_consultants = consultants;
+        self
+    }
+
+    pub(crate) fn council_consultants(&self) -> &[CouncilConsultant] {
+        &self.council_consultants
     }
 
     pub(crate) fn synthesizer_llm(&self) -> &Arc<dyn LlmProvider> {

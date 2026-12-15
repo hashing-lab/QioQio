@@ -35,6 +35,9 @@ use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::driver_frontier::{FrontierDriver, FrontierDriverTelemetry};
+use super::driver_frontier_council::{
+    CouncilCallParams, inject_council_opinions_into_synth_prompt, run_deep_replan_council,
+};
 use super::driver_frontier_helpers::{
     DEFAULT_SYNTH_SPILL_PEEK_CHARS, DEFAULT_SYNTH_SPILL_PEEK_FILES,
     MAX_SYNTH_BRIEF_UPDATES_PER_TICK, MAX_SYNTH_REOPENS_PER_TICK, SynthCallParams,
@@ -789,10 +792,39 @@ async fn spawn_background_synthesizer(
     let static_prefix = driver.effective_synthesizer_prefix().to_owned();
     let reason = trigger_reason.to_owned();
     let liveness = driver.pump().liveness_tracker();
+    let council_consultants = if gear == SynthesizerGear::DeepReplan {
+        driver.council_consultants().to_vec()
+    } else {
+        Vec::new()
+    };
+    let council_timeout_ms = driver
+        .config()
+        .council_timeout_ms
+        .min((timeout_ms / 2).max(15_000));
 
     Ok(tokio::spawn(async move {
         let synth_agent = AgentId::from_string("frontier-synthesizer");
-        let result = complete_synthesizer_with_repair(
+        let (effective_prompt, council_usage) = if council_consultants.is_empty() {
+            (synth_prompt, TokenUsage::default())
+        } else {
+            let (opinions, c_usage) = run_deep_replan_council(
+                &council_consultants,
+                session.as_ref(),
+                CouncilCallParams {
+                    static_system_prefix: &static_prefix,
+                    tools: tools.clone(),
+                    base_synth_prompt: &synth_prompt,
+                    timeout_ms: council_timeout_ms,
+                    liveness: liveness.as_ref(),
+                },
+            )
+            .await;
+            (
+                inject_council_opinions_into_synth_prompt(&synth_prompt, &opinions),
+                c_usage,
+            )
+        };
+        let mut result = complete_synthesizer_with_repair(
             llm.as_ref(),
             session.as_ref(),
             &synth_agent,
@@ -800,7 +832,7 @@ async fn spawn_background_synthesizer(
                 model: &model,
                 static_system_prefix: &static_prefix,
                 tools,
-                synth_prompt,
+                synth_prompt: effective_prompt,
                 is_final,
                 effort_override,
                 budget_tokens,
@@ -810,6 +842,9 @@ async fn spawn_background_synthesizer(
             },
         )
         .await;
+        if let Ok((ref mut usage, _, _)) = result {
+            usage.accumulate(&council_usage);
+        }
         BackgroundSynthOutput {
             trigger_reason: reason,
             gear,

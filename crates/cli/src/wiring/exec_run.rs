@@ -643,7 +643,7 @@ pub(super) async fn exec_run_inner(
                 Some(Arc::clone(&shared_rl_tracker)),
             )?;
             let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
-                qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg),
+                qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone()),
             );
             Some(TracingLlmProvider::wrap(
                 guarded,
@@ -653,6 +653,29 @@ pub(super) async fn exec_run_inner(
         } else {
             None
         };
+        let mut council_consultants = Vec::new();
+        if mock_script.is_none() {
+            for member in super::llm_chain::resolve_council_env_llm_chains() {
+                let (pool, _) = super::llm_chain::build_env_llm_pool(
+                    &profile,
+                    &member.chain,
+                    Some(Arc::clone(&shared_rl_tracker)),
+                )?;
+                let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
+                    qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone()),
+                );
+                let traced = TracingLlmProvider::wrap(
+                    guarded,
+                    format!("frontier-{}", member.label),
+                    Arc::clone(&llm_trace),
+                );
+                council_consultants.push(super::driver_frontier_council::CouncilConsultant {
+                    label: member.label,
+                    model: member.chain.primary().model.clone(),
+                    llm: traced,
+                });
+            }
+        }
         for rule in &forced_skill_iron_rules {
             let _ = base_ctx.session.pin_constraint(rule.clone()).await;
         }
@@ -685,6 +708,9 @@ pub(super) async fn exec_run_inner(
         .with_rate_limit_tracker(shared_rl_tracker);
         if let Some(deep_llm) = deep_replan_llm {
             driver = driver.with_deep_replan_llm(deep_llm);
+        }
+        if !council_consultants.is_empty() {
+            driver = driver.with_council_consultants(council_consultants);
         }
         driver.run(&args.prompt, &base_ctx).await?
     } else {

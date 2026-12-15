@@ -14,6 +14,7 @@ pub mod daemon_attach;
 pub mod daemon_bridge;
 pub mod debate;
 pub mod driver_frontier;
+pub(crate) mod driver_frontier_council;
 pub(crate) mod driver_frontier_helpers;
 pub(crate) mod driver_frontier_pool;
 pub(crate) mod driver_frontier_seed;

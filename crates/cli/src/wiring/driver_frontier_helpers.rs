@@ -343,7 +343,7 @@ pub(crate) struct SynthCallParams<'a> {
 
 /// Consumes a streaming model call until `Done` so long thinking/generation turns are protected
 /// by chunk-idle heartbeats rather than killed by a fixed non-streaming total HTTP wall timeout.
-async fn complete_via_stream(
+pub(crate) async fn complete_via_stream(
     llm: &dyn LlmProvider,
     request: LlmRequest,
     budget_tokens: Option<u32>,

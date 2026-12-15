@@ -24,6 +24,8 @@ pub const DEFAULT_TIER_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_STREAM_IDLE_MS: u64 = 120_000;
 pub const DEFAULT_BREAKER_THRESHOLD: u32 = 3;
 pub const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 30_000;
+pub const DEFAULT_COUNCIL_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_COUNCIL_MEMBERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvLlmProtocol {
@@ -64,6 +66,12 @@ pub struct EnvLlmChainSpec {
     pub stream_idle_ms: u64,
     pub breaker_threshold: u32,
     pub breaker_cooldown_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CouncilMemberSpec {
+    pub label: String,
+    pub chain: EnvLlmChainSpec,
 }
 
 impl EnvLlmChainSpec {
@@ -501,9 +509,125 @@ pub fn resolve_deep_replan_env_llm_chain() -> Option<EnvLlmChainSpec> {
     resolve_deep_replan_env_llm_chain_with(|k| std::env::var(k).ok())
 }
 
+/// Resolves optional parallel consultation LLM chains for `SynthesizerGear::DeepReplan`.
+///
+/// Supports two ergonomic configuration forms (combinable, capped at [`MAX_COUNCIL_MEMBERS`]):
+/// 1. Indexed heterogeneous endpoints: `QIOQIO_COUNCIL_1_LLM_*` .. `QIOQIO_COUNCIL_4_LLM_*`
+///    (each supports `_MODEL`, optional `_URL`, `_KEY`, `_PROTOCOL`, `_FALLBACK_*`, `_LAST_RESORT_*`).
+/// 2. Comma-separated same-provider shorthand: `QIOQIO_COUNCIL_MODELS=model-a,model-b`
+///    (inherits primary endpoint credentials from `QIOQIO_LLM_*` and cascades failover tiers).
+///
+/// Returns an empty `Vec` when unset (feature disabled by default).
+pub fn resolve_council_env_llm_chains_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Vec<CouncilMemberSpec> {
+    let base = resolve_env_llm_chain_with(&get_env);
+    let mut members: Vec<CouncilMemberSpec> = Vec::new();
+    let mut seen: Vec<(EnvLlmProtocol, String, String)> = Vec::new();
+
+    for idx in 1..=MAX_COUNCIL_MEMBERS {
+        let prefix = format!("QIOQIO_COUNCIL_{idx}_LLM");
+        if let Some(chain) = resolve_override_env_llm_chain_with(
+            &get_env,
+            &prefix,
+            "council-primary",
+            "council-fallback",
+            "council-last-resort",
+            base.as_ref(),
+        ) {
+            let p = chain.primary();
+            let sig = (
+                p.protocol,
+                p.url.trim_end_matches('/').to_owned(),
+                p.model.clone(),
+            );
+            if !seen.contains(&sig) {
+                seen.push(sig);
+                members.push(CouncilMemberSpec {
+                    label: format!("council-{idx}"),
+                    chain,
+                });
+            }
+        }
+    }
+
+    if let Some(raw_models) = non_empty(&get_env, "QIOQIO_COUNCIL_MODELS")
+        && let Some(base_chain) = base.as_ref()
+    {
+        let base_primary = base_chain.primary();
+        for model_raw in raw_models.split(',') {
+            if members.len() >= MAX_COUNCIL_MEMBERS {
+                break;
+            }
+            let model = model_raw.trim();
+            if model.is_empty() {
+                continue;
+            }
+            let sig = (
+                base_primary.protocol,
+                base_primary.url.trim_end_matches('/').to_owned(),
+                model.to_owned(),
+            );
+            if seen.contains(&sig) {
+                continue;
+            }
+            seen.push(sig);
+            let mut tiers = Vec::with_capacity(base_chain.tiers.len() + 1);
+            push_unique_tier(
+                &mut tiers,
+                EnvLlmTier {
+                    label: "council-primary",
+                    protocol: base_primary.protocol,
+                    url: base_primary.url.clone(),
+                    model: model.to_owned(),
+                    api_key: base_primary.api_key.clone(),
+                },
+            );
+            for tail in &base_chain.tiers {
+                push_unique_tier(&mut tiers, tail.clone());
+            }
+            let idx = members.len() + 1;
+            members.push(CouncilMemberSpec {
+                label: format!("council-{idx}"),
+                chain: EnvLlmChainSpec {
+                    tiers,
+                    tier_timeout_ms: base_chain.tier_timeout_ms,
+                    stream_idle_ms: base_chain.stream_idle_ms,
+                    breaker_threshold: base_chain.breaker_threshold,
+                    breaker_cooldown_ms: base_chain.breaker_cooldown_ms,
+                },
+            });
+        }
+    }
+
+    members
+}
+
+pub fn resolve_council_env_llm_chains() -> Vec<CouncilMemberSpec> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    resolve_council_env_llm_chains_with(|k| std::env::var(k).ok())
+}
+
+pub fn resolve_council_timeout_ms_with(get_env: impl Fn(&str) -> Option<String>) -> u64 {
+    parse_u64_env(
+        &get_env,
+        "QIOQIO_COUNCIL_TIMEOUT_MS",
+        DEFAULT_COUNCIL_TIMEOUT_MS,
+    )
+}
+
+pub fn resolve_council_timeout_ms() -> u64 {
+    if cfg!(test) {
+        return DEFAULT_COUNCIL_TIMEOUT_MS;
+    }
+    resolve_council_timeout_ms_with(|k| std::env::var(k).ok())
+}
+
 pub fn collect_env_llm_chain_secrets() -> Vec<String> {
     let mut secrets = Vec::new();
-    for spec in [
+    let mut specs: Vec<EnvLlmChainSpec> = [
         resolve_env_llm_chain(),
         resolve_synth_env_llm_chain(),
         resolve_deep_replan_env_llm_chain(),
@@ -511,7 +635,9 @@ pub fn collect_env_llm_chain_secrets() -> Vec<String> {
     ]
     .into_iter()
     .flatten()
-    {
+    .collect();
+    specs.extend(resolve_council_env_llm_chains().into_iter().map(|m| m.chain));
+    for spec in specs {
         for s in spec.secret_literals() {
             if !secrets.contains(&s) {
                 secrets.push(s);
@@ -857,5 +983,43 @@ mod tests {
         assert_eq!(synth.tiers[0].api_key, None);
         assert_eq!(synth.tiers[1].model, "glm-5.3");
         assert_eq!(synth.tiers[1].api_key.as_deref(), Some("sk-glm-secret-1234"));
+    }
+
+    #[test]
+    fn council_resolves_indexed_heterogeneous_and_shorthand_models_deduplicated() {
+        let env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://glm.local/api/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-glm-primary-1234"),
+            ("QIOQIO_LLM_FALLBACK_URL", "https://ds.local/v1"),
+            ("QIOQIO_LLM_FALLBACK_MODEL", "deepseek-4.1-flash"),
+            ("QIOQIO_LLM_FALLBACK_PROTOCOL", "openai"),
+            ("QIOQIO_COUNCIL_1_LLM_URL", "https://peer.local/v1"),
+            ("QIOQIO_COUNCIL_1_LLM_MODEL", "peer-reasoner"),
+            ("QIOQIO_COUNCIL_1_LLM_KEY", "sk-peer-secret-9999"),
+            ("QIOQIO_COUNCIL_1_LLM_PROTOCOL", "openai"),
+            ("QIOQIO_COUNCIL_MODELS", "glm-5.4, glm-5.4"),
+        ]);
+        let members = resolve_council_env_llm_chains_with(&env);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].label, "council-1");
+        assert_eq!(members[0].chain.primary().model, "peer-reasoner");
+        assert_eq!(members[0].chain.primary().protocol, EnvLlmProtocol::OpenAi);
+        assert_eq!(
+            members[0].chain.primary().api_key.as_deref(),
+            Some("sk-peer-secret-9999")
+        );
+        assert_eq!(members[1].chain.primary().model, "glm-5.4");
+        assert_eq!(
+            members[1].chain.primary().api_key.as_deref(),
+            Some("sk-glm-primary-1234")
+        );
+        let tail_models: Vec<&str> = members[1]
+            .chain
+            .tiers
+            .iter()
+            .map(|t| t.model.as_str())
+            .collect();
+        assert_eq!(tail_models, vec!["glm-5.4", "glm-5.3", "deepseek-4.1-flash"]);
     }
 }
