@@ -37,7 +37,7 @@ use super::scheduler::{link_evidence_to_matching_cells, unlock_waiting_cells_on_
 pub const EVIDENCE_KEY_PREFIX: &str = "frontier/evidence/";
 pub const INVARIANT_KEY_PREFIX: &str = "frontier/invariant/";
 pub const MAX_PROTOCOL_INVARIANTS: usize = 64;
-pub const MAX_PROTOCOL_INVARIANT_CHARS: usize = 120;
+pub const MAX_PROTOCOL_INVARIANT_CHARS: usize = usize::MAX;
 
 /// Scope determining which cold probe slices receive a [`ProtocolInvariant`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -485,14 +485,13 @@ pub fn format_evidence_log_line(rec: &EvidenceRecord) -> String {
         .map(|p| format!(" spill={p}"))
         .unwrap_or_default();
     let val_s = serde_json::to_string(&rec.value).unwrap_or_else(|_| "null".to_owned());
-    let clipped: String = val_s.chars().take(200).collect();
     format!(
         "+{} [{}]{}{}: {}",
         rec.kind.as_str(),
         rec.key,
         target,
         spill,
-        clipped
+        val_s
     )
 }
 
@@ -635,12 +634,6 @@ pub async fn register_protocol_invariant_scoped(
         return Err(CoreError::Blackboard(
             "protocol invariant rule must not be empty".to_owned(),
         ));
-    }
-    let char_len = rule.chars().count();
-    if char_len > MAX_PROTOCOL_INVARIANT_CHARS {
-        return Err(CoreError::Blackboard(format!(
-            "protocol invariant rule exceeds {MAX_PROTOCOL_INVARIANT_CHARS} chars (got {char_len}); keep invariants concise and objective"
-        )));
     }
 
     let capacity = max_invariants.max(1);

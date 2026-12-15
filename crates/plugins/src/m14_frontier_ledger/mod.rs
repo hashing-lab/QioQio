@@ -170,7 +170,8 @@ pub use reachability::{
 };
 pub use scheduler::{
     ClaimedPoolCell, DEFAULT_ORIGIN_HOST_KEY, LOCAL_CARRIER_HOST_KEY,
-    MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER, boost_upstream_privilege_cells,
+    MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER, boost_deep_replan_surfaces,
+    boost_upstream_privilege_cells,
     boost_upstream_privilege_cells_for_waiter, boost_upstream_reachability_cells_for_waiter,
     cell_carrier_key, cell_host_lock_key, claim_next_pool_cell,
     claim_next_pool_cell_with_carriers, count_active_carriers, count_active_carriers_for_phase,

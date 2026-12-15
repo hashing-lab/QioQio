@@ -356,7 +356,11 @@ pub fn render_probe_slice_structured_with_brief(
         .saturating_add(ref_banner_cost);
     let mut remaining_bytes = input.config.max_slice_bytes.saturating_sub(reserved);
     let mut middle_sections: Vec<String> = Vec::new();
-    let clip_len = input.config.evidence_clip_chars.max(120);
+    let clip_len = if input.config.evidence_clip_chars == 0 {
+        0
+    } else {
+        input.config.evidence_clip_chars.max(120)
+    };
 
     // Prepare exempt-pinned reference sections up front so a large mission prompt can never evict
     // pinned deliverables, scoped protocol invariants, or iron rules under tight slice budgets.

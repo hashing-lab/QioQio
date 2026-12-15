@@ -1003,7 +1003,7 @@ async fn handle_synth_output(
     let synth_summary = directive
         .final_summary
         .clone()
-        .unwrap_or_else(|| final_raw.chars().take(220).collect());
+        .unwrap_or_else(|| final_raw.trim().to_owned());
     let synth_event_id = base_ctx
         .session
         .append_event(EventEnvelope::new(
@@ -1393,6 +1393,17 @@ async fn handle_synth_output(
             &synth_agent,
         )
         .await;
+        // Grant a temporary, self-revoking `DeepReplanPivot` boost (+0.25) to newly emitted
+        // `DeepReplan` (including Multi-Model Council) uncovered high/critical slices so Slot #1
+        // immediately executes fresh orthogonal proposals ahead of stale pre-replan reopen cells.
+        if synth_out.gear == SynthesizerGear::DeepReplan {
+            boost_deep_replan_new_slices(
+                base_ctx.blackboard.as_ref(),
+                &directive.new_slices,
+                &synth_agent,
+            )
+            .await;
+        }
     }
 
     for inv in &directive.new_invariants {
@@ -1489,7 +1500,7 @@ async fn handle_synth_output(
             "environment_lifecycle",
             format!(
                 "reset_recommended: {}",
-                reset_reason.chars().take(160).collect::<String>()
+                reset_reason.trim().to_owned()
             ),
             Vec::new(),
         )
@@ -1582,6 +1593,34 @@ pub(crate) async fn normalize_synth_new_slices_for_ledger(
 }
 
 const SYNTH_CADENCE_BB_KEY: &str = "frontier/meta/synth_cadence";
+const DEEP_REPLAN_PIVOT_BOOST_TTL: u64 = 30;
+
+async fn boost_deep_replan_new_slices(
+    store: &dyn qioqio_core::BlackboardStore,
+    slices: &[FrontierSinkRecord],
+    author: &AgentId,
+) {
+    let target_uris: Vec<String> = slices
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.priority_tier,
+                None | Some(PriorityTier::Critical) | Some(PriorityTier::High)
+            )
+        })
+        .map(|s| s.uri.clone())
+        .collect();
+    if target_uris.is_empty() {
+        return;
+    }
+    let _ = qioqio_plugins::m14_frontier_ledger::boost_deep_replan_surfaces(
+        store,
+        &target_uris,
+        DEEP_REPLAN_PIVOT_BOOST_TTL,
+        author,
+    )
+    .await;
+}
 
 async fn load_persisted_incremental_synths(store: &dyn qioqio_core::BlackboardStore) -> u32 {
     store

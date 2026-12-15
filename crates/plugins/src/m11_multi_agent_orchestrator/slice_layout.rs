@@ -55,6 +55,9 @@ const FALLBACK_COMPACT_FACT_CHARS: usize = 80;
 static SPILL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn clip_chars(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 || max_chars == usize::MAX {
+        return raw.to_owned();
+    }
     let mut chars = raw.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -719,7 +722,11 @@ pub(crate) fn build_slice_projection_config(
     };
     super::slice_projection::SliceProjectionConfig {
         max_slice_bytes: raw_slice_bytes.max(512),
-        evidence_clip_chars: pump_cfg.evidence_clip_chars.max(120),
+        evidence_clip_chars: if pump_cfg.evidence_clip_chars == 0 {
+            0
+        } else {
+            pump_cfg.evidence_clip_chars.max(120)
+        },
         ..super::slice_projection::SliceProjectionConfig::default()
     }
     .with_layout(opts.slice_layout)

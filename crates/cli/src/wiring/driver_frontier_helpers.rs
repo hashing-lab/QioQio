@@ -35,10 +35,6 @@ pub(crate) const DEFAULT_SYNTH_FINAL_TIMEOUT_SECS: u64 = 240;
 pub(crate) const DEFAULT_SEED_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_SYNTH_MAX_DELIVERABLES: usize = 8;
 const SYNTH_ACTIVE_CELL_SHARE_PCT: usize = 60;
-const SEED_SUMMARY_CLIP_CHARS: usize = 240;
-const SYNTH_FALLBACK_SUMMARY_CLIP_CHARS: usize = 360;
-const SYNTH_DIAG_PREVIEW_CHARS: usize = 240;
-const SYNTH_VALUE_CLIP_CHARS: usize = 220;
 const MAX_GOAL_ENDPOINTS: usize = 4;
 const SYNTH_DEEP_REPLAN_INTERVAL: u32 = 3;
 const SYNTH_DEEP_REPLAN_BACKLOG_THRESHOLD: usize = 20;
@@ -316,11 +312,7 @@ pub(crate) fn parse_retire_invariants_value(val: &serde_json::Value) -> Vec<Stri
 }
 
 pub(crate) fn clip_diagnostic_preview(raw: &str) -> String {
-    let compact: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    compact.chars().take(SYNTH_DIAG_PREVIEW_CHARS).collect()
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(crate) fn render_synthesizer_repair_prompt(parse_err: &str) -> String {
@@ -543,7 +535,7 @@ pub(crate) async fn complete_synthesizer_with_repair(
 pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
     let Some(slice) = extract_json_slice(raw) else {
         return SeedProbePayload {
-            summary: raw.trim().chars().take(SEED_SUMMARY_CLIP_CHARS).collect(),
+            summary: raw.trim().to_owned(),
             ..Default::default()
         };
     };
@@ -597,7 +589,7 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
         };
     }
     SeedProbePayload {
-        summary: raw.trim().chars().take(SEED_SUMMARY_CLIP_CHARS).collect(),
+        summary: raw.trim().to_owned(),
         ..Default::default()
     }
 }
@@ -615,8 +607,7 @@ pub(crate) fn parse_synthesizer_directive_checked(
 
 pub(crate) fn parse_synthesizer_directive(raw: &str) -> SynthesizerDirective {
     parse_synthesizer_directive_checked(raw).unwrap_or_else(|_| SynthesizerDirective {
-        final_summary: (!raw.trim().is_empty())
-            .then(|| raw.trim().chars().take(SYNTH_FALLBACK_SUMMARY_CLIP_CHARS).collect()),
+        final_summary: (!raw.trim().is_empty()).then(|| raw.trim().to_owned()),
         ..Default::default()
     })
 }
@@ -1384,7 +1375,7 @@ pub(crate) fn render_synthesizer_prompt_full(
                 target,
                 rec.evidence_event_id,
                 spill,
-                val_s.chars().take(SYNTH_VALUE_CLIP_CHARS).collect::<String>()
+                val_s
             ));
         }
         if !folded_by_host.is_empty() {

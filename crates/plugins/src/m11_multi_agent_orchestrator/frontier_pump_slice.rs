@@ -339,7 +339,7 @@ pub async fn emit_llm_outage_if_matched(
                 EventPayload::VerificationResult {
                     verifier: "llm_outage".to_owned(),
                     passed: false,
-                    summary: err_text.trim().chars().take(360).collect(),
+                    summary: err_text.trim().to_owned(),
                     diagnostics: Vec::new(),
                 },
             ))
@@ -389,7 +389,7 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         closure_proof: ClosureProofKind::BoundedSample,
         untested_gap: None,
         brief_delta: None,
-        summary: raw.trim().chars().take(240).collect(),
+        summary: raw.trim().to_owned(),
     }
 }
 

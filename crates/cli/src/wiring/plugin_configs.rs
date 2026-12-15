@@ -548,7 +548,11 @@ pub(crate) fn build_m14_plugin(
         enforce_evidence_events: m14.enforce_evidence_events,
         default_sink_dimensions: m14.default_sink_dimensions.clone(),
         max_protocol_invariants: m14.max_protocol_invariants.max(1),
-        evidence_clip_chars: m14.evidence_clip_chars.max(120),
+        evidence_clip_chars: if m14.evidence_clip_chars == 0 {
+            0
+        } else {
+            m14.evidence_clip_chars.max(120)
+        },
         lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
         enable_dimension_convergence: m14.enable_dimension_convergence,
         enable_anti_false_disproof,
@@ -648,7 +652,11 @@ pub(crate) fn build_m11_runtime_options(
             extension_timeout_secs: m11.frontier_pump_extension_timeout_secs,
             max_extensions: m11.frontier_pump_max_extensions,
             isolate_worker_cwd: m11.isolate_worker_cwd,
-            evidence_clip_chars: m14.evidence_clip_chars.max(120),
+            evidence_clip_chars: if m14.evidence_clip_chars == 0 {
+            0
+        } else {
+            m14.evidence_clip_chars.max(120)
+        },
             lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
             inference_profiles,
             focus_escalation,

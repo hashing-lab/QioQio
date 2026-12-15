@@ -59,7 +59,7 @@ use super::policy::{
 };
 
 pub const CURATION_KEY_PREFIX: &str = "frontier/curation/";
-pub const MAX_CURATION_REASON_CHARS: usize = 120;
+pub const MAX_CURATION_REASON_CHARS: usize = usize::MAX;
 pub const DEFAULT_SLICE_CURATION_LIMIT: usize = 4;
 pub const MAX_MERGED_ALIASES_PER_CELL: usize = 16;
 
@@ -249,13 +249,7 @@ fn clip_reason(raw: &str) -> String {
     if trimmed.is_empty() {
         return "synthesizer_curation".to_owned();
     }
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(MAX_CURATION_REASON_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{head}...")
-    } else {
-        head
-    }
+    trimmed.to_owned()
 }
 
 fn curation_storage_key(id: &str) -> String {

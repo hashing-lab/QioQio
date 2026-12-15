@@ -166,8 +166,7 @@ impl AccessPath {
                 constraints.join(",")
             )
         };
-        let raw = format!("{}{suffix}", segs.join(" "));
-        raw.chars().take(220).collect()
+        format!("{}{suffix}", segs.join(" "))
     }
 }
 

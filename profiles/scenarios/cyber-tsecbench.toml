@@ -90,7 +90,8 @@ circuit_breaker_strikes = 3
 enable_lease_invalidation = true
 isomorphic_damping_threshold = 5
 enforce_evidence_events = true
-max_projection_chars = 12000
+max_projection_chars = 65536
+evidence_clip_chars = 0
 default_sink_dimensions = ["state_and_identity", "dataflow_and_input"]
 anneal_budget_remaining_pct = 20
 synthesizer_plateau_waves = 3
@@ -135,10 +136,10 @@ enable_frontier_pump = true
 frontier_pump_concurrency = 3      # 单题 FrontierPump 默认并发槽数（多容器托管时由 tsec_runner 自动压到 2，单载体题自动合流为 1）
 frontier_pump_max_steps = 12             # Probe 浅探单槽步数上限
 frontier_pump_timeout_secs = 180         # Probe 浅探单槽默认超时（秒）
-frontier_pump_slice_chars = 16384        # Probe 冷 Worker 切片上限（16KB 倒金字塔；回退值 65536）
-frontier_pump_focus_slice_chars = 32768  # Focus 深入 Worker 切片上限（32KB）
-max_expanded_evidence_items = 4          # 切片内完整展开的高优证据条数，其余压缩为单行指针
-max_mission_digest_chars = 5120          # 超过 5KB 的任务描述自动落盘 mission_context.md，切片仅留摘要与路径
+frontier_pump_slice_chars = 65536        # Probe 冷 Worker 切片上限（64KB，避免截断证据与上下文）
+frontier_pump_focus_slice_chars = 131072 # Focus 深入 Worker 切片上限（128KB）
+max_expanded_evidence_items = 20         # 切片内完整展开的高优证据条数，其余压缩为单行指针
+max_mission_digest_chars = 32768         # 超过 32KB 的任务描述自动落盘 mission_context.md，保留完整任务背景
 frontier_pump_zero_variance_yield_steps = 12 # 连续 12 步输出结构零方差且无账本增量时提前软回收 Focus 槽位
 
 [plugins.config.m13_output_compressor]
@@ -189,12 +190,12 @@ max_reasoning_chars = 4000      # WrapUp 结案纯思考硬上限（字符，无
 max_reasoning_secs = 30         # WrapUp 结案纯思考耗时兜底上限（秒）
 
 [model.model_overrides.reasoning_guard.synthesizer]
-max_reasoning_chars = 8000      # Synthesizer 常规增量调度硬上限（字符）
-max_reasoning_secs = 35         # Synthesizer 常规增量调度耗时兜底上限（秒）
+max_reasoning_chars = 0         # 0=取消思考字符截断，仅保留墙钟超时兜底
+max_reasoning_secs = 45         # Synthesizer 常规增量调度耗时兜底上限（秒）
 
 [model.model_overrides.reasoning_guard.synthesizer_deep]
-max_reasoning_chars = 14000     # Synthesizer 停滞深度重规划硬上限（字符）
-max_reasoning_secs = 55         # Synthesizer 停滞深度重规划耗时兜底上限（秒）
+max_reasoning_chars = 0         # 0=取消深度规划/会诊思考字符截断，仅保留墙钟超时兜底
+max_reasoning_secs = 90         # Synthesizer 停滞深度重规划耗时兜底上限（秒）
 
 [model.model_overrides.reasoning_guard.soft_pacing]
 probe_chars = 3500              # Probe 软水位（字符）：超线不断流，下一轮注入 L1 节拍钢印（D5）

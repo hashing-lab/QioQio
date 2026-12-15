@@ -649,7 +649,10 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                 trigger = Some(SalvageTrigger::RepetitiveSimulation);
                                 break;
                             }
-                            if spin_detector
+                            if matches!(
+                                tier,
+                                ReasoningGuardTier::Probe | ReasoningGuardTier::Focus
+                            ) && spin_detector
                                 .enforce_exceeded(limits.max_reasoning_chars, acc.total_chars())
                             {
                                 trigger = Some(SalvageTrigger::SpinDetected);

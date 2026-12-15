@@ -102,6 +102,7 @@ pub enum BoostReason {
     UnblockPrivilege,
     UnblockReachability,
     OrthogonalAspectPivot,
+    DeepReplanPivot,
 }
 
 impl BoostReason {
@@ -110,6 +111,7 @@ impl BoostReason {
             Self::UnblockPrivilege => "unblock_privilege",
             Self::UnblockReachability => "unblock_reachability",
             Self::OrthogonalAspectPivot => "orthogonal_aspect_pivot",
+            Self::DeepReplanPivot => "deep_replan_pivot",
         }
     }
 }
@@ -865,6 +867,9 @@ fn is_boost_lease_valid(
         BoostReason::OrthogonalAspectPivot => {
             let _ = cell;
             !ctx.active_waiting_cell_keys.is_empty()
+        }
+        BoostReason::DeepReplanPivot => {
+            !cell.state.is_covered() && cell.zero_gain_streak == 0
         }
     }
 }

@@ -284,9 +284,19 @@ pub(crate) async fn run_deep_replan_council(
                 max_tokens: None,
                 timeout_ms: Some(timeout_ms),
             };
+            let unbounded_limits = qioqio_llm::ReasoningPhaseLimits {
+                max_reasoning_chars: 0,
+                max_reasoning_secs: 0,
+            };
             let outcome = tokio::time::timeout(
                 wall_limit,
-                complete_via_stream(consultant.llm.as_ref(), req, None, None, liveness.as_ref()),
+                complete_via_stream(
+                    consultant.llm.as_ref(),
+                    req,
+                    None,
+                    Some(unbounded_limits),
+                    liveness.as_ref(),
+                ),
             )
             .await;
             let elapsed_ms = started.elapsed().as_millis();

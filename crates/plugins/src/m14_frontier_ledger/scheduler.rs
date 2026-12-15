@@ -672,6 +672,7 @@ async fn reclaim_boost_leases_for_unlocked(
                     .granted_for_key
                     .as_deref()
                     .is_none_or(|k| !unlocked_keys.contains(k)),
+                BoostReason::DeepReplanPivot => true,
             }
         });
         if cell.active_boosts.len() < before {
@@ -1253,6 +1254,52 @@ pub(super) async fn summarize_frontier_matrix(
         }
     }
     Ok(out)
+}
+
+/// Grants a temporary, self-revoking `DeepReplanPivot` boost lease (+0.25) to newly emitted
+/// uncovered `DeepReplan` slices so Slot #1 immediately prioritizes fresh orthogonal proposals
+/// ahead of stale pre-replan `ReopenCandidate` cells.
+pub async fn boost_deep_replan_surfaces(
+    store: &dyn BlackboardStore,
+    surface_uris: &[String],
+    ttl_versions: u64,
+    author: &AgentId,
+) -> CoreResult<usize> {
+    if surface_uris.is_empty() {
+        return Ok(0);
+    }
+    let target_surfaces: HashSet<String> = surface_uris
+        .iter()
+        .map(|u| super::dimensions::canonicalize_surface_key_structural(u))
+        .collect();
+    let mut cells = FrontierMatrix::load_all(store).await?;
+    let cur_v = current_ledger_version(store).await?;
+    let mut boosted = 0usize;
+    for cell in &mut cells {
+        if cell.state.is_covered() || cell.zero_gain_streak > 0 {
+            continue;
+        }
+        let canon = super::dimensions::canonicalize_surface_key_structural(&cell.surface_key);
+        if !target_surfaces.contains(&canon) && !target_surfaces.contains(&cell.surface_key) {
+            continue;
+        }
+        upsert_boost_lease(
+            &mut cell.active_boosts,
+            PriorityBoostLease {
+                reason: BoostReason::DeepReplanPivot,
+                granted_for_key: None,
+                target_host: None,
+                bonus: MAX_PREREQ_LEASE_BONUS,
+                granted_at_version: cur_v,
+                ttl_versions,
+            },
+        );
+        cell.ledger_version = bump_ledger_version(store, author).await?;
+        cell.updated_at = Utc::now();
+        FrontierMatrix::write_cell(store, cell, author).await?;
+        boosted += 1;
+    }
+    Ok(boosted)
 }
 
 #[cfg(test)]
