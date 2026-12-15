@@ -143,14 +143,15 @@ imprints:
     max_fires_per_session: 2
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|jump[_-]?host|bastion|pivot\s+to\s+\d)'
+    require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|jump[_-]?host|bastion|pivot\s+to\s+\d)'
     suppress_on_history_regex: '(?i)(?:SOCKS5\s+listening|socks5://127\.0\.0\.1|proxychains4\s+-q\s+-f)'
-    cancel_on_args_regex: '(?i)\b(?:chisel|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost|socat)\b'
+    cancel_on_args_regex: '(?i)\b(?:chisel|frps?|frpc|suo5|stowaway|ligolo|proxychains4?|sshuttle|gost|socat|iodine|dnscat)\b'
     body: |
       Multi-hop internal network context detected — prioritize building a persistent bidirectional tunnel/SOCKS5 proxy FIRST before running multi-target probes:
-      - Check `active_assets` first to reuse any already-active tunnel/forward handle.
-      - If no active tunnel exists and boundary execution is available, deploy a persistent bidirectional tunnel managed in `mux_session` (`chisel` reverse SOCKS5, `gost`, `suo5`, `stowaway`, `ligolo-ng`, `sshuttle`, or `socat`/Python TCP forwarder) with a local `./pc.conf` for `proxychains4 -q -f ./pc.conf` (never edit `/etc/proxychains4.conf`), and immediately register it via `$QIOQIO_FRONTIER_SINK` (`record_kind: "lease"`, including `local_listen_addr` and `verify_cmd`).
-      - Do NOT rely on stateless single-request HTTP/gopher relays for interactive/encrypted TCP protocols (SSH, FTP, DB sessions).
+      - Check `active_assets` first to reuse any already-active tunnel/forward handle; if it fails `verify_cmd`, mark it stale (`status:"stale"` + `invalidated_reason`) instead of silently rebuilding.
+      - Selection priority by egress condition (top wins; `/usr/local/bin/{ligolo-agent,chisel,frpc,gost}` and `/opt/tool/{stowaway-agent,suo5}` are all statically linked for cross-distro Linux/Alpine compatibility): arbitrary outbound TCP → `ligolo-ng` (`ligolo-proxy` + `ligolo-agent` L3 TUN route) or `chisel` reverse SOCKS5 or `frp` (`frps`/`frpc` with `tcp_mux` & auto-reconnect, in `mux_session`); HTTP(S)-only egress → `suo5` or `gost` HTTP-CONNECT chain; SSH-only path → `sshuttle` transparent subnet route; multi-level cascade (A→B→C) → `stowaway` (2.2MB static agent; admin needs TTY in `mux_session`) or `gost -F` chains; DNS-only egress → `iodine`/`dnscat`; fallback only for a single short-lived port → `socat`/Python TCP forwarder (avoid `socat fork` for sustained concurrent traffic).
+      - Consume through one local entry and register it: `proxychains4 -q -f ./pc.conf` (never edit `/etc/proxychains4.conf`) or `curl --socks5-hostname 127.0.0.1:1080`, then immediately register the tunnel via `$QIOQIO_FRONTIER_SINK` (`record_kind: "lease"`, including `local_listen_addr` and `verify_cmd`).
+      - Do NOT rely on stateless single-request HTTP relays for interactive or encrypted TCP sessions.
   - id: container_sqli_auth_tooling
     priority: normal
     decay_turns: 1
