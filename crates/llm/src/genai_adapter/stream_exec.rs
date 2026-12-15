@@ -84,10 +84,14 @@ impl GenaiLlmProvider {
         let model = request.model.clone();
         let coalesce_anthropic = attempt.endpoint.adapter_kind == "anthropic"
             || self.config.uses_anthropic_adapter(&request.model);
+        let allow_wrapup_tc = self.wrapup_tool_choice_none_supported.load(Ordering::Relaxed);
+        let preserve_wrapup_tools =
+            super::request_map::should_preserve_wrapup_tools(request, allow_wrapup_tc);
         let chat_req = to_genai_request(
             request,
             self.config.use_previous_response_id,
             coalesce_anthropic,
+            preserve_wrapup_tools,
         );
         let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
         let built = to_genai_options(
@@ -96,8 +100,10 @@ impl GenaiLlmProvider {
             true,
             attempt.max_tokens,
             allow_budget,
+            preserve_wrapup_tools,
         );
         let sent_budget_tokens = built.sent_budget_tokens;
+        let sent_tool_choice_none = built.sent_tool_choice_none;
         if let Some(label) = &built.wire_effort_label {
             crate::reasoning_guard::record_active_wire_effort(label);
         }
@@ -114,6 +120,7 @@ impl GenaiLlmProvider {
         .map_err(|err| AttemptError::Genai {
             err,
             sent_budget_tokens,
+            sent_tool_choice_none,
         })?;
 
         let resolved_model = {
@@ -138,6 +145,7 @@ impl GenaiLlmProvider {
                     return Err(AttemptError::Genai {
                         err,
                         sent_budget_tokens,
+                        sent_tool_choice_none,
                     });
                 }
                 None => {

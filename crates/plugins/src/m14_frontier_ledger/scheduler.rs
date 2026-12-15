@@ -1268,10 +1268,14 @@ pub async fn boost_deep_replan_surfaces(
     if surface_uris.is_empty() {
         return Ok(0);
     }
-    let target_surfaces: HashSet<String> = surface_uris
-        .iter()
-        .map(|u| super::dimensions::canonicalize_surface_key_structural(u))
-        .collect();
+    let aliases = ArtifactAliasIndex::load(store).await?;
+    let mut target_surfaces: HashSet<String> = HashSet::new();
+    for u in surface_uris {
+        let resolved = resolve_carrier_root(u, &aliases).canonical_surface;
+        target_surfaces.insert(super::dimensions::canonicalize_surface_key_structural(&resolved));
+        target_surfaces.insert(resolved);
+        target_surfaces.insert(super::dimensions::canonicalize_surface_key_structural(u));
+    }
     let mut cells = FrontierMatrix::load_all(store).await?;
     let cur_v = current_ledger_version(store).await?;
     let mut boosted = 0usize;

@@ -27,7 +27,10 @@ pub use config::{
 };
 pub(crate) use config::model_glob_matches;
 use config::{apply_endpoint_override, longest_prefix_override};
-use request_map::{is_budget_tokens_unsupported_error, to_genai_options, to_genai_request};
+use request_map::{
+    is_budget_tokens_unsupported_error, is_tool_choice_none_unsupported_error,
+    should_preserve_wrapup_tools, to_genai_options, to_genai_request,
+};
 use response_map::from_genai_response;
 use stream_exec::hint_stream;
 
@@ -40,6 +43,7 @@ enum AttemptError {
     Genai {
         err: genai::Error,
         sent_budget_tokens: bool,
+        sent_tool_choice_none: bool,
     },
     Timeout(String),
     /// Already a `CoreError` with nothing left to learn from it.
@@ -59,6 +63,7 @@ pub struct GenaiLlmProvider {
     config: GenaiProviderConfig,
     client: Client,
     budget_tokens_supported: AtomicBool,
+    wrapup_tool_choice_none_supported: AtomicBool,
 }
 
 impl std::fmt::Debug for GenaiLlmProvider {
@@ -112,6 +117,7 @@ impl GenaiLlmProvider {
             config,
             client,
             budget_tokens_supported: AtomicBool::new(true),
+            wrapup_tool_choice_none_supported: AtomicBool::new(true),
         })
     }
 
@@ -126,6 +132,13 @@ impl GenaiLlmProvider {
     /// Returns `true` while `thinking.budget_tokens` has not been rejected by the upstream gateway.
     pub fn budget_tokens_supported(&self) -> bool {
         self.budget_tokens_supported.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` while keeping `tools` + `tool_choice: none` on `WrapUp` turns has not been
+    /// rejected by the upstream gateway.
+    pub fn wrapup_tool_choice_none_supported(&self) -> bool {
+        self.wrapup_tool_choice_none_supported
+            .load(Ordering::Relaxed)
     }
 
     /// Adaptive output-ceiling manager consulted before every request.
@@ -227,10 +240,13 @@ impl GenaiLlmProvider {
         let model = request.model.clone();
         let coalesce_anthropic = attempt.endpoint.adapter_kind == "anthropic"
             || self.config.uses_anthropic_adapter(&request.model);
+        let allow_wrapup_tc = self.wrapup_tool_choice_none_supported.load(Ordering::Relaxed);
+        let preserve_wrapup_tools = should_preserve_wrapup_tools(request, allow_wrapup_tc);
         let chat_req = to_genai_request(
             request,
             self.config.use_previous_response_id,
             coalesce_anthropic,
+            preserve_wrapup_tools,
         );
         let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
         let built = to_genai_options(
@@ -239,8 +255,10 @@ impl GenaiLlmProvider {
             false,
             attempt.max_tokens,
             allow_budget,
+            preserve_wrapup_tools,
         );
         let sent_budget_tokens = built.sent_budget_tokens;
+        let sent_tool_choice_none = built.sent_tool_choice_none;
         if let Some(label) = &built.wire_effort_label {
             crate::reasoning_guard::record_active_wire_effort(label);
         }
@@ -262,6 +280,7 @@ impl GenaiLlmProvider {
         .map_err(|err| AttemptError::Genai {
             err,
             sent_budget_tokens,
+            sent_tool_choice_none,
         })?;
 
         Ok(from_genai_response(resp, &model))
@@ -279,6 +298,7 @@ impl LlmProvider for GenaiLlmProvider {
         let (deadline, timeout_ms) = self.complete_deadline(&request);
         let mut budget = self.probe_budget();
         let mut retried_budget_fallback = false;
+        let mut retried_tool_choice_fallback = false;
         loop {
             match self.exec_complete(&request, &attempt, deadline, timeout_ms).await {
                 Ok(mut resp) => {
@@ -290,7 +310,22 @@ impl LlmProvider for GenaiLlmProvider {
                 Err(AttemptError::Genai {
                     err,
                     sent_budget_tokens,
+                    sent_tool_choice_none,
                 }) => {
+                    if sent_tool_choice_none
+                        && !retried_tool_choice_fallback
+                        && is_tool_choice_none_unsupported_error(&err)
+                    {
+                        self.wrapup_tool_choice_none_supported
+                            .store(false, Ordering::Relaxed);
+                        retried_tool_choice_fallback = true;
+                        tracing::warn!(
+                            provider = %self.config.provider_id,
+                            model = %request.model,
+                            "gateway rejected wrapup tool_choice=none; latching off and retrying without tools"
+                        );
+                        continue;
+                    }
                     if sent_budget_tokens
                         && !retried_budget_fallback
                         && is_budget_tokens_unsupported_error(&err)
@@ -328,6 +363,7 @@ impl LlmProvider for GenaiLlmProvider {
         };
         let mut budget = self.probe_budget();
         let mut retried_budget_fallback = false;
+        let mut retried_tool_choice_fallback = false;
         let handshake = loop {
             match self
                 .open_stream(&request, &attempt, handshake_deadline, handshake_ms)
@@ -337,7 +373,22 @@ impl LlmProvider for GenaiLlmProvider {
                 Err(AttemptError::Genai {
                     err,
                     sent_budget_tokens,
+                    sent_tool_choice_none,
                 }) => {
+                    if sent_tool_choice_none
+                        && !retried_tool_choice_fallback
+                        && is_tool_choice_none_unsupported_error(&err)
+                    {
+                        self.wrapup_tool_choice_none_supported
+                            .store(false, Ordering::Relaxed);
+                        retried_tool_choice_fallback = true;
+                        tracing::warn!(
+                            provider = %self.config.provider_id,
+                            model = %request.model,
+                            "gateway rejected wrapup tool_choice=none during stream handshake; latching off and retrying without tools"
+                        );
+                        continue;
+                    }
                     if sent_budget_tokens
                         && !retried_budget_fallback
                         && is_budget_tokens_unsupported_error(&err)

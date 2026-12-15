@@ -15,7 +15,7 @@ use super::config::{
     AnthropicEffortRelayMode, EndpointOverride, GenaiProviderConfig, MinEffortFloorScope,
     ModelWireOverride, RoleBudgetTokens, scope_thinking_budget_tokens,
 };
-use super::request_map::{clamp_min_effort, to_genai_options};
+use super::request_map::{clamp_min_effort, should_preserve_wrapup_tools, to_genai_options};
 use super::GenaiLlmProvider;
 use crate::reasoning_guard::{
     ReasoningCallHook, ReasoningEndedBy, ReasoningGuardTier, ReasoningPhaseGuardConfig,
@@ -168,9 +168,16 @@ fn clamp_min_effort_and_options_respect_tool_turns_scope_and_minimal_bypass() {
         }]);
     let mut masked_wrapup = make_request("custom-v1", ReasoningEffort::Low, true);
     masked_wrapup.visible_tool_mask = Some(BTreeSet::new());
-    let built = to_genai_options(&masked_wrapup, &cfg, false, None, true);
+    let built = to_genai_options(&masked_wrapup, &cfg, false, None, true, false);
     assert_eq!(built.wire_effort_label.as_deref(), Some("low"));
     assert!(!built.sent_budget_tokens);
+    assert!(!built.sent_tool_choice_none);
+
+    // Even when `preserve_wrapup_tools = true` keeps `tools` on the wire for KV-cache preservation,
+    // `has_tools` for `MinEffortFloorScope::ToolTurns` still sees empty effective tools -> stays low.
+    let built_preserved = to_genai_options(&masked_wrapup, &cfg, false, None, true, true);
+    assert_eq!(built_preserved.wire_effort_label.as_deref(), Some("low"));
+    assert!(built_preserved.sent_tool_choice_none);
 }
 
 #[tokio::test]
@@ -406,4 +413,166 @@ async fn budget_tokens_fallback_on_stream_and_wire_effort_flows_to_observation()
         "observation must capture post-clamp wire effort"
     );
     assert_eq!(obs.cache_read_tokens, Some(320));
+}
+
+#[tokio::test]
+async fn should_preserve_wrapup_tools_only_activates_for_masked_wrapup_turns() {
+    let mut wrapup_req = make_request("custom-m", ReasoningEffort::Low, true);
+    wrapup_req.visible_tool_mask = Some(BTreeSet::new());
+
+    // Scoped WrapUp tier activates tool preservation when allowed.
+    let active = scope_reasoning_guard_tier(ReasoningGuardTier::WrapUp, async {
+        (
+            should_preserve_wrapup_tools(&wrapup_req, true),
+            should_preserve_wrapup_tools(&wrapup_req, false),
+        )
+    })
+    .await;
+    assert!(active.0);
+    assert!(!active.1);
+
+    // Unscoped Minimal/Zero masked turn also classifies as WrapUp.
+    let mut minimal_wrapup = make_request("custom-m", ReasoningEffort::Minimal, true);
+    minimal_wrapup.visible_tool_mask = Some(BTreeSet::new());
+    assert!(should_preserve_wrapup_tools(&minimal_wrapup, true));
+
+    // Synthesizer / Council requests with masked tools MUST NOT keep worker tools on the wire.
+    let mut synth_req = make_request("custom-m", ReasoningEffort::High, true);
+    synth_req.visible_tool_mask = Some(BTreeSet::new());
+    let synth_active = scope_reasoning_guard_tier(ReasoningGuardTier::Synthesizer, async {
+        should_preserve_wrapup_tools(&synth_req, true)
+    })
+    .await;
+    assert!(!synth_active);
+    assert!(!should_preserve_wrapup_tools(&synth_req, true));
+
+    // Unmasked normal worker turn MUST NOT send tool_choice=none even under WrapUp scope.
+    let normal_req = make_request("custom-m", ReasoningEffort::Medium, true);
+    assert!(!should_preserve_wrapup_tools(&normal_req, true));
+}
+
+#[tokio::test]
+async fn wrapup_preserves_tools_with_tool_choice_none_and_falls_back_on_400_anthropic() {
+    let (base_url, server) = spawn_recording_http_server(vec![
+        (
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"type":"invalid_request_error","message":"tool_choice type none is not supported with thinking"}}"#,
+        ),
+        ("200 OK", "application/json", anthropic_json_reply("ok-1")),
+        ("200 OK", "application/json", anthropic_json_reply("ok-2")),
+    ])
+    .await;
+
+    let provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("custom-anthropic")
+            .with_endpoint(
+                EndpointOverride::new()
+                    .with_base_url(base_url)
+                    .with_adapter_kind("anthropic")
+                    .with_api_key("test-key"),
+            )
+            .with_model_wire_overrides(vec![ModelWireOverride {
+                model_pattern: "custom-*".to_owned(),
+                min_reasoning_effort: Some(ReasoningEffort::Medium),
+                min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
+                anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
+                thinking_budget_tokens: None,
+            }]),
+    )
+    .unwrap();
+
+    assert!(provider.wrapup_tool_choice_none_supported());
+
+    let make_wrapup = || {
+        let mut req = make_request("custom-m", ReasoningEffort::Low, true);
+        req.visible_tool_mask = Some(BTreeSet::new());
+        req
+    };
+
+    // 1. First WrapUp sends tools + tool_choice={"type":"none"} -> 400 -> latches off & retries without tools.
+    let resp1 = scope_reasoning_guard_tier(
+        ReasoningGuardTier::WrapUp,
+        provider.complete(make_wrapup()),
+    )
+    .await
+    .expect("WrapUp must recover automatically when gateway rejects tool_choice=none");
+    assert_eq!(resp1.content, "ok-1");
+    assert!(
+        !provider.wrapup_tool_choice_none_supported(),
+        "provider must latch wrapup_tool_choice_none_supported=false after HTTP 400 rejection"
+    );
+
+    // 2. Subsequent WrapUp directly omits tools and tool_choice (zero extra 400 round-trips).
+    let resp2 = scope_reasoning_guard_tier(
+        ReasoningGuardTier::WrapUp,
+        provider.complete(make_wrapup()),
+    )
+    .await
+    .expect("subsequent WrapUp must succeed directly");
+    assert_eq!(resp2.content, "ok-2");
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        bodies[0]["tools"].as_array().is_some_and(|a| a.len() == 1),
+        "initial WrapUp attempt must preserve worker tools for KV-cache, got: {}",
+        bodies[0]
+    );
+    assert_eq!(bodies[0]["tool_choice"]["type"], "none");
+    assert_eq!(bodies[0]["output_config"]["effort"], "low");
+
+    assert!(
+        bodies[1].get("tools").is_none()
+            || bodies[1]["tools"].as_array().is_some_and(Vec::is_empty),
+        "fallback retry must strip tools, got: {}",
+        bodies[1]
+    );
+    assert!(bodies[1].get("tool_choice").is_none());
+    assert_eq!(bodies[1]["output_config"]["effort"], "low");
+
+    assert!(
+        bodies[2].get("tools").is_none()
+            || bodies[2]["tools"].as_array().is_some_and(Vec::is_empty),
+        "latched WrapUp must omit tools directly, got: {}",
+        bodies[2]
+    );
+    assert!(bodies[2].get("tool_choice").is_none());
+}
+
+#[tokio::test]
+async fn wrapup_preserves_tools_with_string_tool_choice_none_on_openai_wire() {
+    let openai_ok = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"summary-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}"#;
+    let (base_url, server) = spawn_recording_http_server(vec![
+        ("200 OK", "application/json", openai_ok),
+    ])
+    .await;
+
+    let provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("custom-openai").with_endpoint(
+            EndpointOverride::new()
+                .with_base_url(base_url)
+                .with_adapter_kind("openai")
+                .with_api_key("test-key"),
+        ),
+    )
+    .unwrap();
+
+    let mut req = make_request("deepseek-chat", ReasoningEffort::Low, true);
+    req.visible_tool_mask = Some(BTreeSet::new());
+
+    let resp = scope_reasoning_guard_tier(ReasoningGuardTier::WrapUp, provider.complete(req))
+        .await
+        .unwrap();
+    assert_eq!(resp.content, "summary-ok");
+    assert!(provider.wrapup_tool_choice_none_supported());
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert!(
+        bodies[0]["tools"].as_array().is_some_and(|a| a.len() == 1),
+        "OpenAI/DeepSeek WrapUp must preserve tools on wire, got: {}",
+        bodies[0]
+    );
+    assert_eq!(bodies[0]["tool_choice"], "none");
 }

@@ -874,6 +874,21 @@ fn is_boost_lease_valid(
     }
 }
 
+fn has_active_deep_replan_pivot(cell: &FrontierCell, ctx: &FrontierScoringContext) -> bool {
+    let trust = cell.effective_trust();
+    if trust == FrontierTrust::IsolatedNoise || cell.priority_tier == Some(PriorityTier::Deferred) {
+        return false;
+    }
+    if cell.state.is_covered() || cell.zero_gain_streak > 0 {
+        return false;
+    }
+    let cell_stem = normalize_surface_identity(&cell.surface_key);
+    cell.active_boosts.iter().any(|lease| {
+        lease.reason == BoostReason::DeepReplanPivot
+            && is_boost_lease_valid(lease, cell, &cell_stem, ctx)
+    })
+}
+
 /// Computes the full auditable multi-factor [`PriorityBreakdown`] for `cell` under `ctx`:
 /// `S = ClampTrust([B + M_causal + L_prereq + Q_struct] * D_attempt * D_prefix * D_stem)`.
 pub fn compute_priority_breakdown_with_context(
@@ -882,6 +897,7 @@ pub fn compute_priority_breakdown_with_context(
 ) -> PriorityBreakdown {
     let trust = cell.effective_trust();
     let tier = dispatch_tier_with_context(cell, ctx);
+    let deep_replan_pivot = has_active_deep_replan_pivot(cell, ctx);
 
     // 1. Intrinsic base B(c) gated by PriorityTier & FrontierTrust.
     let raw_base = if let Some(pt) = cell.priority_tier {
@@ -894,10 +910,14 @@ pub fn compute_priority_breakdown_with_context(
         };
         cell.base_priority.clamp(0.05, legacy_cap)
     };
-    let intrinsic_base = match trust {
-        FrontierTrust::IsolatedNoise => raw_base.min(DECOY_FLOOR),
-        FrontierTrust::Inferred => raw_base.clamp(0.05, INFERRED_PRIORITY),
-        FrontierTrust::Confirmed => raw_base.clamp(0.05, 1.40),
+    let intrinsic_base = if deep_replan_pivot {
+        raw_base.max(PriorityTier::Critical.base_score())
+    } else {
+        match trust {
+            FrontierTrust::IsolatedNoise => raw_base.min(DECOY_FLOOR),
+            FrontierTrust::Inferred => raw_base.clamp(0.05, INFERRED_PRIORITY),
+            FrontierTrust::Confirmed => raw_base.clamp(0.05, 1.40),
+        }
     };
 
     // 2. Causal evidence & breakthrough momentum M_causal <= 0.55.
@@ -1012,10 +1032,16 @@ pub fn compute_priority_breakdown_with_context(
     {
         effective = effective.max(MIN_DECAYED_PRIORITY);
     }
-    effective = match trust {
-        FrontierTrust::IsolatedNoise => effective.clamp(0.0, DECOY_FLOOR),
-        FrontierTrust::Inferred => effective.clamp(MIN_DECAYED_PRIORITY, INFERRED_PRIORITY),
-        FrontierTrust::Confirmed => effective.clamp(MIN_DECAYED_PRIORITY, MAX_EFFECTIVE_PRIORITY),
+    effective = if deep_replan_pivot {
+        effective.clamp(MIN_DECAYED_PRIORITY, MAX_EFFECTIVE_PRIORITY)
+    } else {
+        match trust {
+            FrontierTrust::IsolatedNoise => effective.clamp(0.0, DECOY_FLOOR),
+            FrontierTrust::Inferred => effective.clamp(MIN_DECAYED_PRIORITY, INFERRED_PRIORITY),
+            FrontierTrust::Confirmed => {
+                effective.clamp(MIN_DECAYED_PRIORITY, MAX_EFFECTIVE_PRIORITY)
+            }
+        }
     };
 
     PriorityBreakdown {
@@ -1238,6 +1264,9 @@ pub fn dispatch_tier_with_context(
     let trust = cell.effective_trust();
     if trust == FrontierTrust::IsolatedNoise {
         return DispatchTier::LowPriority;
+    }
+    if has_active_deep_replan_pivot(cell, ctx) {
+        return DispatchTier::BreakthroughOrReopen;
     }
     if trust == FrontierTrust::Inferred || cell.priority_tier == Some(PriorityTier::Deferred) {
         return DispatchTier::ActiveDifferentialOrDeferred;

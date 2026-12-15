@@ -227,10 +227,63 @@ fn map_messages_for_anthropic(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
     out
 }
 
+/// Returns `true` when a `WrapUp` turn masks all tools (`visible_tool_mask = Some(empty)`) on a
+/// request that still carries the worker's original tool list, so we can keep `tools` on the wire
+/// alongside `tool_choice: none` to preserve 100% of the prior worker conversation KV-cache.
+///
+/// Strictly scoped to `WrapUp` turns (never `Synthesizer` or `Council`).
+pub(super) fn should_preserve_wrapup_tools(
+    req: &LlmRequest,
+    tool_choice_none_allowed: bool,
+) -> bool {
+    if !tool_choice_none_allowed || req.tools.is_empty() {
+        return false;
+    }
+    if !req
+        .visible_tool_mask
+        .as_ref()
+        .is_some_and(std::collections::BTreeSet::is_empty)
+    {
+        return false;
+    }
+    let tier = current_reasoning_guard_tier().unwrap_or_else(|| classify_request_tier(req));
+    matches!(tier, crate::reasoning_guard::ReasoningGuardTier::WrapUp)
+}
+
+pub(super) fn is_tool_choice_none_unsupported_error(err: &genai::Error) -> bool {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let mentions_field = lower.contains("tool_choice")
+        || lower.contains("toolchoice")
+        || (lower.contains("tools") && lower.contains("none"));
+    if !mentions_field {
+        return false;
+    }
+    let is_client_4xx = lower.contains("400")
+        || lower.contains("422")
+        || lower.contains("invalid_request")
+        || lower.contains("bad request");
+    if !is_client_4xx {
+        return false;
+    }
+    lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("not allowed")
+        || lower.contains("unknown")
+        || lower.contains("unrecognized")
+        || lower.contains("invalid")
+        || lower.contains("unexpected")
+        || lower.contains("cannot be")
+        || lower.contains("must be")
+        || lower.contains("not permitted")
+        || lower.contains("thinking")
+}
+
 pub(super) fn to_genai_request(
     req: &LlmRequest,
     use_previous_response_id: bool,
     coalesce_anthropic_user_turns: bool,
+    preserve_wrapup_tools: bool,
 ) -> ChatRequest {
     let messages: Vec<GenaiMessage> = if coalesce_anthropic_user_turns {
         map_messages_for_anthropic(&req.messages)
@@ -243,9 +296,13 @@ pub(super) fn to_genai_request(
         chat_req = chat_req.with_system(req.static_system_prefix.clone());
     }
 
-    let effective_tools = req.effective_tools();
-    if !effective_tools.is_empty() {
-        let tools: Vec<Tool> = effective_tools.into_iter().map(to_genai_tool).collect();
+    let wire_tools: Vec<&ToolSpec> = if preserve_wrapup_tools {
+        req.tools.iter().collect()
+    } else {
+        req.effective_tools()
+    };
+    if !wire_tools.is_empty() {
+        let tools: Vec<Tool> = wire_tools.into_iter().map(to_genai_tool).collect();
         chat_req = chat_req.with_tools(tools);
     }
 
@@ -354,6 +411,7 @@ pub(super) fn is_budget_tokens_unsupported_error(err: &genai::Error) -> bool {
 pub(super) struct BuiltChatOptions {
     pub options: ChatOptions,
     pub sent_budget_tokens: bool,
+    pub sent_tool_choice_none: bool,
     pub wire_effort_label: Option<String>,
 }
 
@@ -365,6 +423,7 @@ pub(super) fn to_genai_options(
     streaming: bool,
     max_tokens: Option<u32>,
     budget_tokens_allowed: bool,
+    preserve_wrapup_tools: bool,
 ) -> BuiltChatOptions {
     let mut opts = ChatOptions::default()
         .with_capture_reasoning_content(config.capture_reasoning_content)
@@ -422,7 +481,9 @@ pub(super) fn to_genai_options(
         == AnthropicEffortRelayMode::OutputConfigEffort
         && config.uses_anthropic_adapter(&req.model);
     let mut sent_budget_tokens = false;
+    let mut sent_tool_choice_none = false;
     let mut wire_effort_label: Option<String> = None;
+    let mut extra_body_map = serde_json::Map::new();
 
     if let Some(raw_effort) = req.reasoning_effort.or(effective_floor) {
         let effort = clamp_min_effort(
@@ -436,23 +497,15 @@ pub(super) fn to_genai_options(
             wire_effort_label = Some(label.to_owned());
             if let Some(budget) = active_budget_tokens {
                 sent_budget_tokens = true;
-                opts = opts.with_extra_body(json!({
-                    "output_config": {
-                        "effort": label,
-                    },
-                    "thinking": {
-                        "type": "enabled",
-                        "budget_tokens": budget,
-                    }
-                }));
+                extra_body_map.insert("output_config".to_owned(), json!({ "effort": label }));
+                extra_body_map.insert(
+                    "thinking".to_owned(),
+                    json!({ "type": "enabled", "budget_tokens": budget }),
+                );
             } else if !budget_tokens_allowed {
                 // Gateway previously rejected `thinking.budget_tokens`; emit effort-only via
                 // `output_config.effort` without letting `genai` inject legacy `budget_tokens`.
-                opts = opts.with_extra_body(json!({
-                    "output_config": {
-                        "effort": label,
-                    }
-                }));
+                extra_body_map.insert("output_config".to_owned(), json!({ "effort": label }));
             } else {
                 // Avoid emitting `thinking: {"type": "disabled"}` (which mandatory-thinking
                 // Anthropic-compatible endpoints reject with HTTP 400) while always relaying
@@ -461,13 +514,8 @@ pub(super) fn to_genai_options(
                     ReasoningEffort::Zero => GenaiReasoningEffort::Low,
                     other => map_reasoning_effort(other),
                 };
-                opts = opts
-                    .with_reasoning_effort(mapped)
-                    .with_extra_body(json!({
-                        "output_config": {
-                            "effort": label,
-                        }
-                    }));
+                opts = opts.with_reasoning_effort(mapped);
+                extra_body_map.insert("output_config".to_owned(), json!({ "effort": label }));
             }
         } else {
             wire_effort_label = Some(effort_label(effort).to_owned());
@@ -481,15 +529,28 @@ pub(super) fn to_genai_options(
     } else if let Some(budget) = active_budget_tokens {
         sent_budget_tokens = true;
         if relay_anthropic_effort {
-            opts = opts.with_extra_body(json!({
-                "thinking": {
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                }
-            }));
+            extra_body_map.insert(
+                "thinking".to_owned(),
+                json!({ "type": "enabled", "budget_tokens": budget }),
+            );
         } else {
             opts = opts.with_reasoning_effort(GenaiReasoningEffort::Budget(budget));
         }
+    }
+
+    if preserve_wrapup_tools {
+        sent_tool_choice_none = true;
+        let is_anthropic = config.uses_anthropic_adapter(&req.model);
+        let choice_val = if is_anthropic {
+            json!({ "type": "none" })
+        } else {
+            json!("none")
+        };
+        extra_body_map.insert("tool_choice".to_owned(), choice_val);
+    }
+
+    if !extra_body_map.is_empty() {
+        opts = opts.with_extra_body(Value::Object(extra_body_map));
     }
 
     if let Some(cache_hint) = req.cache_hint.as_ref().or(config.default_cache_hint.as_ref()) {
@@ -504,6 +565,7 @@ pub(super) fn to_genai_options(
     BuiltChatOptions {
         options: opts,
         sent_budget_tokens,
+        sent_tool_choice_none,
         wire_effort_label,
     }
 }

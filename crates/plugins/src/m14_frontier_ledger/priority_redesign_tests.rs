@@ -1478,3 +1478,152 @@ async fn test_environment_epoch_controls_volatile_fence_idempotently() {
     assert_eq!(load_environment_epoch(&store).await.unwrap().as_deref(), Some("inst-2"));
     assert!(check_and_update_environment_epoch(&store, Some("inst-2"), &author).await.unwrap());
 }
+
+#[tokio::test]
+async fn test_deep_replan_pivot_promotes_uncovered_slice_above_stale_reopen_and_auto_expires() {
+    use crate::m14_frontier_ledger::scheduler::boost_deep_replan_surfaces;
+
+    let store = InMemoryBlackboardStore::new();
+    let author = AgentId::from_string("test-replan-pivot");
+
+    // 1. Seed a stale ReopenCandidate cell (BreakthroughOrReopen tier, ~1.40 score).
+    FrontierMatrix::upsert_canonical_cell_with_tier(
+        &store,
+        "local://work/stale_module",
+        "computation_and_transform",
+        PriorityTier::Critical.base_score(),
+        Some(PriorityTier::Critical),
+        FrontierTrust::Confirmed,
+        Some("ev-old-1"),
+        None,
+        &[],
+        WaitCondition::None,
+        &author,
+    )
+    .await
+    .unwrap();
+    FrontierMatrix::record_cell_result(
+        &store,
+        None,
+        FrontierCellUpdate::new(
+            "local://work/stale_module",
+            "computation_and_transform",
+            FrontierUpdateKind::ScopedTried,
+            "ev-old-probe",
+            author.clone(),
+        )
+        .with_scope("initial_pass"),
+        3,
+    )
+    .await
+    .unwrap();
+    // Reopen it so it sits in DispatchTier::BreakthroughOrReopen.
+    let stale_key = frontier_cell_key(
+        "local://work/stale_module",
+        "computation_and_transform",
+    );
+    let mut stale_cell = FrontierMatrix::get_cell(
+        &store,
+        "local://work/stale_module",
+        "computation_and_transform",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    stale_cell.state = FrontierCellState::ReopenCandidate {
+        reason: "prior reopen".to_owned(),
+        prior_scopes: BTreeSet::new(),
+    };
+    stale_cell.zero_gain_streak = 0;
+    stale_cell.reopened_at_version = current_ledger_version(&store).await.unwrap();
+    store
+        .write(BlackboardEntry::new(
+            stale_key.clone(),
+            BlackboardLayer::Working,
+            BlackboardEntryKind::Fact,
+            serde_json::to_value(&stale_cell).unwrap(),
+            author.clone(),
+        ))
+        .await
+        .unwrap();
+
+    // 2. DeepReplan / Council emits a brand-new Inferred + High slice with a `::sub_anchor`
+    //    and grants DeepReplanPivot using the raw emitted URI.
+    FrontierMatrix::upsert_canonical_cell_with_tier(
+        &store,
+        "local://work/orthogonal_pivot::stage2",
+        "computation_and_transform",
+        PriorityTier::High.base_score(),
+        Some(PriorityTier::High),
+        FrontierTrust::Inferred,
+        Some("ev-replan-1"),
+        None,
+        &[],
+        WaitCondition::None,
+        &author,
+    )
+    .await
+    .unwrap();
+    let boosted = boost_deep_replan_surfaces(
+        &store,
+        &["local://work/orthogonal_pivot::stage2".to_owned()],
+        16,
+        &author,
+    )
+    .await
+    .unwrap();
+    assert_eq!(boosted, 1);
+
+    // 3. Newly pivoted Inferred/High slice MUST jump to DispatchTier::BreakthroughOrReopen
+    //    and strictly outrank the stale ReopenCandidate cell in Slot #1.
+    let (_, ranked) = FrontierMatrix::peek_ranked_queue(&store).await.unwrap();
+    assert_eq!(
+        ranked[0].1.surface_key,
+        "work/orthogonal_pivot",
+        "DeepReplanPivot slice must take Slot #1 ahead of stale ReopenCandidate"
+    );
+    let pivot_bd = ranked[0]
+        .1
+        .last_priority_breakdown
+        .as_ref()
+        .expect("pivot cell must carry breakdown");
+    let stale_bd = ranked
+        .iter()
+        .find(|(_, c)| c.surface_key == "work/stale_module")
+        .and_then(|(_, c)| c.last_priority_breakdown.as_ref())
+        .expect("stale cell must carry breakdown");
+    assert_eq!(
+        pivot_bd.dispatch_tier,
+        DispatchTier::BreakthroughOrReopen.as_u8()
+    );
+    assert!(
+        pivot_bd.effective_priority > stale_bd.effective_priority,
+        "DeepReplanPivot score ({:.4}) must strictly exceed stale ReopenCandidate ({:.4})",
+        pivot_bd.effective_priority,
+        stale_bd.effective_priority
+    );
+
+    // 4. Once probed (ScopedTried, zero_gain_streak > 0), DeepReplanPivot auto-expires so
+    //    it never pins the queue permanently.
+    FrontierMatrix::record_cell_result(
+        &store,
+        None,
+        FrontierCellUpdate::new(
+            "work/orthogonal_pivot",
+            "computation_and_transform",
+            FrontierUpdateKind::ScopedTried,
+            "ev-pivot-probe",
+            author.clone(),
+        )
+        .with_scope("pivot_test"),
+        3,
+    )
+    .await
+    .unwrap();
+    let (_, ranked_after) = FrontierMatrix::peek_ranked_queue(&store).await.unwrap();
+    assert_eq!(
+        ranked_after[0].1.surface_key,
+        "work/stale_module",
+        "after probing the pivot cell, DeepReplanPivot must auto-expire and yield Slot #1"
+    );
+}
