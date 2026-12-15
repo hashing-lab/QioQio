@@ -36,13 +36,14 @@ pub use enforcer::{
     extract_iron_rules, messages_contain_forced_skill_sha, propagate_iron_rules_to_subagent,
     strip_untrusted_user_blocks,
 };
-use enforcer::compile_skill_contract;
+use enforcer::{compile_skill_contract_with_mode, render_forced_skill_index_block};
 pub use imprints::{
     CompactionObserver, CompiledImprintRule, DEFAULT_COOLDOWN_TURNS, DEFAULT_DECAY_TURNS,
     DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, ImprintCoordinatorConfig,
     ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome, ImprintTriggerSpec,
-    RecencyImprintCoordinator, SkillImprintSpec, append_ephemeral_tail, compile_skill_imprints,
-    effective_visible_tool_names, extract_user_context_text,
+    RecencyImprintCoordinator, SkillImprintMode, SkillImprintSpec, append_ephemeral_tail,
+    compile_skill_imprints, effective_visible_tool_names, extract_user_context_text,
+    filter_imprints_by_mode,
 };
 
 pub use overlay::{
@@ -88,6 +89,10 @@ impl Default for ProgressiveSkillsConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct M02PolicyOptions {
     pub untrusted_repo: bool,
@@ -101,6 +106,10 @@ pub struct M02PolicyOptions {
     pub force_enable: Vec<String>,
     #[serde(default)]
     pub quarantine_workspace_skills: bool,
+    #[serde(default)]
+    pub imprint_mode: SkillImprintMode,
+    #[serde(default = "default_true")]
+    pub inject_forced_skill_body: bool,
 }
 
 impl Default for M02PolicyOptions {
@@ -119,6 +128,8 @@ impl Default for M02PolicyOptions {
             inject_interactive_terminal_rule: true,
             force_enable: Vec::new(),
             quarantine_workspace_skills: false,
+            imprint_mode: SkillImprintMode::Full,
+            inject_forced_skill_body: true,
         }
     }
 }
@@ -146,6 +157,16 @@ impl M02PolicyOptions {
 
     pub fn with_quarantine_workspace_skills(mut self, enabled: bool) -> Self {
         self.quarantine_workspace_skills = enabled;
+        self
+    }
+
+    pub fn with_imprint_mode(mut self, mode: SkillImprintMode) -> Self {
+        self.imprint_mode = mode;
+        self
+    }
+
+    pub fn with_inject_forced_skill_body(mut self, enabled: bool) -> Self {
+        self.inject_forced_skill_body = enabled;
         self
     }
 }
@@ -501,13 +522,22 @@ impl ProgressiveSkillsPlugin {
             let Ok((_fm, body)) = parse_skill_md(&raw) else {
                 continue;
             };
-            let contract = compile_skill_contract(entry, &raw, &body);
-            blocks.push(format!(
-                "<forced_skill name=\"{}\" sha256=\"{}\">\n{}\n</forced_skill>",
-                contract.name,
-                contract.sha256,
-                body.trim()
-            ));
+            let contract = compile_skill_contract_with_mode(
+                entry,
+                &raw,
+                &body,
+                self.policy_options.imprint_mode,
+            );
+            if self.policy_options.inject_forced_skill_body {
+                blocks.push(format!(
+                    "<forced_skill name=\"{}\" sha256=\"{}\">\n{}\n</forced_skill>",
+                    contract.name,
+                    contract.sha256,
+                    body.trim()
+                ));
+            } else {
+                blocks.push(render_forced_skill_index_block(entry, &contract));
+            }
             for rule in &contract.iron_rules {
                 let pinned = format!("[PINNED][skill:{}] {rule}", contract.name);
                 if seen_rules.insert(pinned.clone()) {
@@ -767,6 +797,8 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             &self.activations,
             &mut contracts_guard,
             &live_force_enable,
+            self.policy_options.imprint_mode,
+            self.policy_options.inject_forced_skill_body,
             model_ctx.messages,
             model_ctx.visible_tool_mask,
         )

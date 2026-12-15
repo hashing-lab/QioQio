@@ -196,6 +196,63 @@ impl SkillImprintSpec {
     }
 }
 
+/// Controls which declarative recency imprints are active at runtime (default: `Full`).
+///
+/// - `Full`: All declared imprints active (both proactive `worker_cold_start` and reactive).
+/// - `ReactiveOnly`: Drops proactive `worker_cold_start` imprints while keeping stall, error,
+///   spill, zero-variance, and contract-rejection recovery imprints active.
+/// - `Off`: Disables all recency imprints (command guards and `skill_load` appendices remain active).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillImprintMode {
+    #[default]
+    Full,
+    ReactiveOnly,
+    Off,
+}
+
+impl SkillImprintMode {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" | "all" | "on" | "true" | "1" => Some(Self::Full),
+            "reactive_only" | "reactive" | "stall_only" | "on_stall" => Some(Self::ReactiveOnly),
+            "off" | "none" | "disabled" | "false" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ReactiveOnly => "reactive_only",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn allows_trigger(self, trigger: &ImprintTriggerSpec) -> bool {
+        match self {
+            Self::Full => true,
+            Self::ReactiveOnly => !matches!(trigger, ImprintTriggerSpec::WorkerColdStart),
+            Self::Off => false,
+        }
+    }
+}
+
+/// Filters compiled imprint rules according to the configured [`SkillImprintMode`].
+pub fn filter_imprints_by_mode(
+    rules: Vec<CompiledImprintRule>,
+    mode: SkillImprintMode,
+) -> Vec<CompiledImprintRule> {
+    match mode {
+        SkillImprintMode::Full => rules,
+        SkillImprintMode::ReactiveOnly => rules
+            .into_iter()
+            .filter(|r| mode.allows_trigger(&r.spec.trigger))
+            .collect(),
+        SkillImprintMode::Off => Vec::new(),
+    }
+}
+
 /// Coordinator-wide runtime tuning parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImprintCoordinatorConfig {

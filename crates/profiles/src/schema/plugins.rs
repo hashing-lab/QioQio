@@ -176,6 +176,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_imprint_mode() -> String {
+    "full".to_owned()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct M02ProgressiveSkillsConfig {
@@ -188,6 +192,14 @@ pub struct M02ProgressiveSkillsConfig {
     pub force_enable: Vec<String>,
     #[serde(default)]
     pub quarantine_workspace_skills: bool,
+    /// Recency imprint trigger policy: `"full"` (default), `"reactive_only"`, or `"off"`.
+    #[serde(default = "default_imprint_mode")]
+    pub imprint_mode: String,
+    /// When `true` (default), `force_enable` skills inject their full inline body into the static
+    /// prefix; when `false`, only a compact index pointer + contracts/iron_rules are injected so
+    /// strong models can call `skill_load` on demand.
+    #[serde(default = "default_true")]
+    pub inject_forced_skill_body: bool,
 }
 
 impl Default for M02ProgressiveSkillsConfig {
@@ -198,6 +210,8 @@ impl Default for M02ProgressiveSkillsConfig {
             max_inline_skill_bytes: 16_384,
             force_enable: Vec::new(),
             quarantine_workspace_skills: false,
+            imprint_mode: default_imprint_mode(),
+            inject_forced_skill_body: true,
         }
     }
 }

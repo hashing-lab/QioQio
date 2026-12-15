@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 
 use super::imprints::{
     CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
-    RecencyImprintCoordinator, append_ephemeral_tail, compile_skill_imprints,
-    effective_visible_tool_names, extract_user_context_text,
+    RecencyImprintCoordinator, SkillImprintMode, append_ephemeral_tail, compile_skill_imprints,
+    effective_visible_tool_names, extract_user_context_text, filter_imprints_by_mode,
 };
 use super::rules::parse_skill_md;
 use super::sha256::sha256_hex;
@@ -193,8 +193,11 @@ pub fn extract_iron_rules(fm: &SkillFrontmatter, body: &str) -> Vec<String> {
 /// Returns `true` when the full `<forced_skill name="..." sha256="...">` body with matching
 /// `sha256` is already present in active conversation messages (not pruned by M05 compaction).
 pub fn messages_contain_forced_skill_sha(messages: &[ChatMessage], skill_name: &str, sha256: &str) -> bool {
-    let needle = format!("<forced_skill name=\"{skill_name}\" sha256=\"{sha256}\">");
-    messages.iter().any(|m| m.content.contains(&needle))
+    let full_needle = format!("<forced_skill name=\"{skill_name}\" sha256=\"{sha256}\">");
+    let idx_needle = format!("<forced_skill_index name=\"{skill_name}\" sha256=\"{sha256}\"");
+    messages
+        .iter()
+        .any(|m| m.content.contains(&full_needle) || m.content.contains(&idx_needle))
 }
 
 #[derive(serde::Deserialize)]
@@ -262,6 +265,47 @@ fn load_modular_imprint_files(entry: &SkillEntry) -> Vec<super::imprints::SkillI
     loaded
 }
 
+pub(crate) fn render_forced_skill_index_block(entry: &SkillEntry, contract: &ActiveSkillContract) -> String {
+    // Prefer explicit alias keys (no '/') over auto-discovered `references/<file>` duplicates
+    // pointing to the same relative path.
+    let mut by_target: std::collections::BTreeMap<&std::path::Path, &str> =
+        std::collections::BTreeMap::new();
+    for (key, rel) in &entry.frontmatter.appendices {
+        let entry_slot = by_target.entry(rel.as_path()).or_insert(key.as_str());
+        if entry_slot.contains('/') && !key.contains('/') {
+            *entry_slot = key.as_str();
+        }
+    }
+    let mut appendix_keys: Vec<&str> = by_target.into_values().collect();
+    appendix_keys.sort_unstable();
+    let desc = entry.frontmatter.description.trim();
+    if appendix_keys.is_empty() {
+        format!(
+            "<forced_skill_index name=\"{}\" sha256=\"{}\">{desc} Load full body on demand via `skill_load(name=\"{}\", section=\"body\")`.</forced_skill_index>",
+            contract.name, contract.sha256, contract.name
+        )
+    } else {
+        format!(
+            "<forced_skill_index name=\"{}\" sha256=\"{}\" appendices=\"{}\">{desc} Load full body or appendices on demand via `skill_load(name=\"{}\", section=\"body\"|\"appendix\")`.</forced_skill_index>",
+            contract.name,
+            contract.sha256,
+            appendix_keys.join(","),
+            contract.name
+        )
+    }
+}
+
+pub(crate) fn compile_skill_contract_with_mode(
+    entry: &SkillEntry,
+    raw: &str,
+    body: &str,
+    imprint_mode: SkillImprintMode,
+) -> ActiveSkillContract {
+    let mut contract = compile_skill_contract(entry, raw, body);
+    contract.imprints = filter_imprints_by_mode(contract.imprints, imprint_mode);
+    contract
+}
+
 pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) -> ActiveSkillContract {
     let sha256 = sha256_hex(raw.as_bytes());
     let mut compiled = Vec::new();
@@ -327,12 +371,15 @@ pub(crate) fn compile_skill_contract(entry: &SkillEntry, raw: &str, body: &str) 
 /// Evaluates `force_enable` + explicit user skill mentions, unlocks tools in
 /// `visible_tool_mask`, pins core iron rules into `M05`, and appends either `<forced_skill>`
 /// full text or `<forced_skill_reminder>` short anchor strictly in the dynamic message layer.
+#[allow(clippy::too_many_arguments)]
 pub async fn enforce_skills_before_model(
     ctx: &PluginContext,
     catalog: &SkillCatalog,
     activations: &SkillActivationLedger,
     contracts: &mut SessionContractStore,
     force_enable: &[String],
+    imprint_mode: SkillImprintMode,
+    inject_forced_skill_body: bool,
     messages: &mut Vec<ChatMessage>,
     visible_tool_mask: &mut Option<BTreeSet<String>>,
 ) -> CoreResult<()> {
@@ -377,7 +424,7 @@ pub async fn enforce_skills_before_model(
             continue;
         };
 
-        let contract = compile_skill_contract(entry, &raw, &body);
+        let contract = compile_skill_contract_with_mode(entry, &raw, &body, imprint_mode);
         if let Some(mask) = visible_tool_mask.as_mut() {
             for tool_name in &contract.unlock_tools {
                 if !tool_name.trim().is_empty() {
@@ -401,12 +448,16 @@ pub async fn enforce_skills_before_model(
                 contract.name
             ));
         } else {
-            let block = format!(
-                "<forced_skill name=\"{}\" sha256=\"{}\">\n{}\n</forced_skill>",
-                contract.name,
-                contract.sha256,
-                body.trim()
-            );
+            let block = if inject_forced_skill_body || !static_force_set.contains(&skill_name) {
+                format!(
+                    "<forced_skill name=\"{}\" sha256=\"{}\">\n{}\n</forced_skill>",
+                    contract.name,
+                    contract.sha256,
+                    body.trim()
+                )
+            } else {
+                render_forced_skill_index_block(entry, &contract)
+            };
             // Profile-level `force_enable` skills are static for the entire session, so placing
             // them right after the leading Stage 1 skill index lets provider KV caches reuse them
             // across all turns instead of re-tokenizing the full skill body un-cached at the tail.

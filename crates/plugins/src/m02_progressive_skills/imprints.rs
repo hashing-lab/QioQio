@@ -31,7 +31,7 @@ pub use spec::{
     DEFAULT_MIN_CONSECUTIVE_ERRORS, DEFAULT_MIN_FALLBACK_STREAK, DEFAULT_MIN_STALL_STEPS,
     DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, ImprintCoordinatorConfig,
     ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome, ImprintTriggerSpec,
-    SkillImprintSpec, compile_skill_imprints,
+    SkillImprintMode, SkillImprintSpec, compile_skill_imprints, filter_imprints_by_mode,
 };
 
 use matching::{

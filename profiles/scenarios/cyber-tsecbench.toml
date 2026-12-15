@@ -78,6 +78,8 @@ agents_md_paths = []
 max_inline_skill_bytes = 16384
 force_enable = ["cyber", "cyber-container"]
 quarantine_workspace_skills = true
+imprint_mode = "full"             # "full"（默认全开）| "reactive_only"（仅卡壳/报错触发，跳过 cold_start 教导）| "off"（关闭钢印）
+inject_forced_skill_body = true   # true（默认静态注入正文）| false（仅保留契约/铁律 + 按需 skill_load 附录）
 
 [plugins.config.m03_deferred_tools]
 enable_codemode = false

@@ -10,7 +10,7 @@ use qioqio_core::{
 use qioqio_llm::RateLimitTracker;
 use qioqio_plugins::m01_exact_search::{ExactSearchConfig, ExactSearchPlugin};
 use qioqio_plugins::m02_progressive_skills::{
-    M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin,
+    M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin, SkillImprintMode,
 };
 use qioqio_plugins::m03_deferred_tools::{DeferredToolsConfig, DeferredToolsPlugin};
 use qioqio_plugins::m04_state_blackboard::{BlackboardPluginConfig, StateBlackboardPlugin};
@@ -397,11 +397,28 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     skill_roots.push(builtin_dir.clone());
                 }
                 let overlay_roots = super::profile::resolve_skill_overlay_dirs();
+                let resolved_imprint_mode = std::env::var("QIOQIO_SKILL_IMPRINT_MODE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|raw| SkillImprintMode::parse_str(&raw))
+                    .or_else(|| SkillImprintMode::parse_str(&m02.imprint_mode))
+                    .unwrap_or(SkillImprintMode::Full);
+                let resolved_inject_forced_body = std::env::var("QIOQIO_SKILL_INJECT_FORCED_BODY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => Some(true),
+                        "0" | "false" | "no" | "off" => Some(false),
+                        _ => None,
+                    })
+                    .unwrap_or(m02.inject_forced_skill_body);
                 let policy_opts = M02PolicyOptions::default()
                     .with_interactive_terminal_rule(!is_hosted)
                     .with_untrusted_repo(effective_untrusted)
                     .with_force_enable(m02.force_enable.clone())
-                    .with_quarantine_workspace_skills(m02.quarantine_workspace_skills);
+                    .with_quarantine_workspace_skills(m02.quarantine_workspace_skills)
+                    .with_imprint_mode(resolved_imprint_mode)
+                    .with_inject_forced_skill_body(resolved_inject_forced_body);
                 let plugin = Arc::new(
                     ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
                         skill_roots,

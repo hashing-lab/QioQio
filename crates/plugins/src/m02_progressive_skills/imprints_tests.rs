@@ -899,3 +899,118 @@ fn fallback_streak_and_recurring_triggers_decay_and_cooldown_without_infinite_re
         "command already matching cancel_on_args_regex must not fire imprint"
     );
 }
+
+#[test]
+fn skill_imprint_mode_and_forced_body_switch_default_on_and_filter_cleanly() {
+    use crate::m02_progressive_skills::{
+        M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin, SkillImprintMode,
+        filter_imprints_by_mode,
+    };
+
+    // Default policy options must keep both switches enabled (default ON).
+    let default_opts = M02PolicyOptions::default();
+    assert_eq!(default_opts.imprint_mode, SkillImprintMode::Full);
+    assert!(default_opts.inject_forced_skill_body);
+    assert_eq!(SkillImprintMode::parse_str("full"), Some(SkillImprintMode::Full));
+    assert_eq!(
+        SkillImprintMode::parse_str("reactive_only"),
+        Some(SkillImprintMode::ReactiveOnly)
+    );
+    assert_eq!(
+        SkillImprintMode::parse_str("stall_only"),
+        Some(SkillImprintMode::ReactiveOnly)
+    );
+    assert_eq!(SkillImprintMode::parse_str("off"), Some(SkillImprintMode::Off));
+
+    // Verify filter_imprints_by_mode across Full / ReactiveOnly / Off.
+    let compiled = compile_skill_imprints(
+        "demo",
+        &[
+            make_rule(
+                "cold_card",
+                ImprintPriority::Normal,
+                ImprintTriggerSpec::WorkerColdStart,
+                "Cold start tip",
+            ),
+            make_rule(
+                "stall_card",
+                ImprintPriority::High,
+                ImprintTriggerSpec::StallWarning { min_stall_steps: 2 },
+                "Stall recovery tip",
+            ),
+        ],
+    );
+    assert_eq!(
+        filter_imprints_by_mode(compiled.clone(), SkillImprintMode::Full).len(),
+        2
+    );
+    let reactive = filter_imprints_by_mode(compiled.clone(), SkillImprintMode::ReactiveOnly);
+    assert_eq!(reactive.len(), 1);
+    assert_eq!(reactive[0].spec.id, "stall_card");
+    assert!(filter_imprints_by_mode(compiled, SkillImprintMode::Off).is_empty());
+
+    // Verify render_forced_skills_static_bundle honors both switches while preserving contracts/iron_rules.
+    let tmp = std::env::temp_dir().join(format!(
+        "qioqio_m02_switch_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let skill_dir = tmp.join("skills/demo-switch");
+    std::fs::create_dir_all(skill_dir.join("references")).expect("mkdir");
+    std::fs::write(skill_dir.join("references/guide.md"), "# Guide\nDetails.\n").expect("write app");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        r#"---
+name: demo-switch
+description: "Demo switch skill"
+appendices:
+  guide: references/guide.md
+iron_rules:
+  - "MUST obey iron rule"
+imprints:
+  - id: demo_cold
+    trigger:
+      kind: worker_cold_start
+    body: "Cold tip"
+  - id: demo_stall
+    trigger:
+      kind: stall_warning
+      min_stall_steps: 2
+    body: "Stall tip"
+---
+LONG_INLINE_BODY_MARKER
+"#,
+    )
+    .expect("write SKILL.md");
+
+    let cfg = ProgressiveSkillsConfig {
+        skill_roots: vec![tmp.join("skills")],
+        ..ProgressiveSkillsConfig::default()
+    };
+
+    // 1. Default ON: full body + all imprints.
+    let plugin_full = ProgressiveSkillsPlugin::new(cfg.clone()).with_policy_options(
+        M02PolicyOptions::default().with_force_enable(vec!["demo-switch".to_owned()]),
+    );
+    let full_bundle = plugin_full.render_forced_skills_static_bundle(&tmp, &tmp);
+    assert!(full_bundle.prefix_block.contains("LONG_INLINE_BODY_MARKER"));
+    assert_eq!(full_bundle.imprints.len(), 2);
+    assert_eq!(full_bundle.iron_rules.len(), 1);
+
+    // 2. ReactiveOnly + inject_forced_skill_body=false: compact index + stall imprint only + iron_rules preserved.
+    let plugin_light = ProgressiveSkillsPlugin::new(cfg).with_policy_options(
+        M02PolicyOptions::default()
+            .with_force_enable(vec!["demo-switch".to_owned()])
+            .with_imprint_mode(SkillImprintMode::ReactiveOnly)
+            .with_inject_forced_skill_body(false),
+    );
+    let light_bundle = plugin_light.render_forced_skills_static_bundle(&tmp, &tmp);
+    assert!(!light_bundle.prefix_block.contains("LONG_INLINE_BODY_MARKER"));
+    assert!(light_bundle.prefix_block.contains("<forced_skill_index name=\"demo-switch\""));
+    assert!(light_bundle.prefix_block.contains("appendices=\"guide\""));
+    assert_eq!(light_bundle.imprints.len(), 1);
+    assert_eq!(light_bundle.imprints[0].spec.id, "demo_stall");
+    assert_eq!(light_bundle.iron_rules.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
