@@ -601,25 +601,58 @@ pub(super) async fn exec_run_inner(
             effective_default_role.as_str()
         };
         let shared_rl_tracker = orch.rate_limit_tracker();
-        let (raw_synth_llm, _) = super::llm::build_llm_for_role_with_guard_and_tracker(
-            &profile,
-            synth_role,
-            mock_script.as_ref(),
-            Some(Arc::clone(&shared_rl_tracker)),
-        )?;
+        let synth_guard_cfg =
+            super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+                &profile,
+                &forced_skill_reasoning_prohibitions,
+            );
+        let (raw_synth_llm, synth_trace_label) = if mock_script.is_none()
+            && let Some(synth_chain) = super::llm_chain::resolve_synth_env_llm_chain()
+        {
+            let (pool, _) = super::llm_chain::build_env_llm_pool(
+                &profile,
+                &synth_chain,
+                Some(Arc::clone(&shared_rl_tracker)),
+            )?;
+            (pool, "frontier-synth-env".to_owned())
+        } else {
+            let (llm, _) = super::llm::build_llm_for_role_with_guard_and_tracker(
+                &profile,
+                synth_role,
+                mock_script.as_ref(),
+                Some(Arc::clone(&shared_rl_tracker)),
+            )?;
+            (llm, format!("frontier-synth-{synth_role}"))
+        };
         let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> =
             Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
                 raw_synth_llm,
-                super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
-                    &profile,
-                    &forced_skill_reasoning_prohibitions,
-                ),
+                synth_guard_cfg.clone(),
             ));
         let synth_llm = TracingLlmProvider::wrap(
             guarded_synth_llm,
-            format!("frontier-synth-{synth_role}"),
+            synth_trace_label,
             Arc::clone(&llm_trace),
         );
+        let deep_replan_llm = if mock_script.is_none()
+            && let Some(deep_chain) = super::llm_chain::resolve_deep_replan_env_llm_chain()
+        {
+            let (pool, _) = super::llm_chain::build_env_llm_pool(
+                &profile,
+                &deep_chain,
+                Some(Arc::clone(&shared_rl_tracker)),
+            )?;
+            let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
+                qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg),
+            );
+            Some(TracingLlmProvider::wrap(
+                guarded,
+                "frontier-synth-deep-replan",
+                Arc::clone(&llm_trace),
+            ))
+        } else {
+            None
+        };
         for rule in &forced_skill_iron_rules {
             let _ = base_ctx.session.pin_constraint(rule.clone()).await;
         }
@@ -639,7 +672,7 @@ pub(super) async fn exec_run_inner(
         };
         driver_cfg.static_system_prefix = frontier_worker_static_prefix;
         driver_cfg.synthesizer_system_prefix = Some(planning_prefix);
-        let driver = FrontierDriver::new(
+        let mut driver = FrontierDriver::new(
             driver_cfg,
             orch.build_frontier_pump()
                 .with_liveness_tracker(Arc::clone(&liveness)),
@@ -650,6 +683,9 @@ pub(super) async fn exec_run_inner(
         .with_seed_plugins(frontier_seed_plugins)
         .with_progress(Arc::clone(&progress))
         .with_rate_limit_tracker(shared_rl_tracker);
+        if let Some(deep_llm) = deep_replan_llm {
+            driver = driver.with_deep_replan_llm(deep_llm);
+        }
         driver.run(&args.prompt, &base_ctx).await?
     } else {
         SessionDriver::run(SessionDriverInput {

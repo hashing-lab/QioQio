@@ -776,9 +776,9 @@ async fn spawn_background_synthesizer(
     } else {
         driver.config().synthesizer_timeout_secs.saturating_mul(1_000)
     });
-    let llm = Arc::clone(driver.synthesizer_llm());
+    let llm = Arc::clone(driver.synthesizer_llm_for_gear(gear));
     let session = Arc::clone(&base_ctx.session);
-    let model = driver.config().synthesizer_model.clone();
+    let model = driver.config().synthesizer_model_for_gear(gear).to_owned();
     let gear_prof = match gear {
         SynthesizerGear::Incremental => driver.config().synthesizer_gears.incremental,
         SynthesizerGear::DeepReplan => driver.config().synthesizer_gears.deep,

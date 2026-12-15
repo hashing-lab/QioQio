@@ -46,8 +46,8 @@ use crate::progress::ProgressReporter;
 use super::DEFAULT_STATIC_PREFIX;
 use super::driver_frontier_helpers::{
     DEFAULT_SYNTH_FINAL_TIMEOUT_SECS, DEFAULT_SYNTH_INCREMENTAL_MAX_CELLS, DEFAULT_SYNTH_MAX_CELLS,
-    DEFAULT_SYNTH_MAX_EVIDENCE, DEFAULT_SYNTH_TIMEOUT_SECS, extract_fallback_root_surfaces,
-    extract_goal_endpoints,
+    DEFAULT_SYNTH_MAX_EVIDENCE, DEFAULT_SYNTH_TIMEOUT_SECS, SynthesizerGear,
+    extract_fallback_root_surfaces, extract_goal_endpoints,
 };
 use super::driver_frontier_pool::run_continuous_frontier_pool;
 use super::driver_frontier_seed::run_cold_seed_probe;
@@ -65,6 +65,9 @@ pub struct FrontierDriverConfig {
     pub synthesizer_system_prefix: Option<String>,
     pub worker_model: String,
     pub synthesizer_model: String,
+    /// Optional dedicated model ID for `SynthesizerGear::DeepReplan` (e.g. from
+    /// `QIOQIO_DEEP_REPLAN_LLM_MODEL`), falling back to `synthesizer_model` when `None`.
+    pub deep_replan_model: Option<String>,
     pub synthesizer_effort: Option<qioqio_core::ReasoningEffort>,
     pub synthesizer_gears: SynthesizerGearProfiles,
     pub concurrency: usize,
@@ -105,6 +108,7 @@ impl Default for FrontierDriverConfig {
             synthesizer_system_prefix: None,
             worker_model: "worker".to_owned(),
             synthesizer_model: "planner".to_owned(),
+            deep_replan_model: None,
             synthesizer_effort: None,
             synthesizer_gears: SynthesizerGearProfiles::default(),
             concurrency: 3,
@@ -165,20 +169,32 @@ impl FrontierDriverConfig {
             .and_then(|r| r.model.clone())
             .or_else(|| profile.model.classifier_model.clone())
             .unwrap_or_else(|| profile.model.default_model.clone());
-        let synthesizer_model = profile
+        let mut synthesizer_model = profile
             .roles
             .get("planner")
             .or_else(|| profile.roles.get("reviewer"))
             .and_then(|r| r.model.clone())
             .unwrap_or_else(|| profile.model.default_model.clone());
-
-        let active_planner_model =
+        let mut active_planner_model =
             super::model_override::effective_active_model_for_role(profile, "planner");
+        if let Some(synth_chain) = super::llm_chain::resolve_synth_env_llm_chain() {
+            synthesizer_model = synth_chain.primary().model.clone();
+            active_planner_model = synthesizer_model.clone();
+        }
         let mut synthesizer_gears =
             super::model_override::resolve_synthesizer_gear_profiles(profile, &active_planner_model);
         if synthesizer_gears == SynthesizerGearProfiles::default() {
             synthesizer_gears =
                 super::model_override::resolve_synthesizer_gear_profiles(profile, &synthesizer_model);
+        }
+        let deep_replan_model = super::llm_chain::resolve_deep_replan_env_llm_chain()
+            .map(|chain| chain.primary().model.clone());
+        if let Some(deep_model) = deep_replan_model.as_deref() {
+            let deep_gears =
+                super::model_override::resolve_synthesizer_gear_profiles(profile, deep_model);
+            if deep_gears != SynthesizerGearProfiles::default() {
+                synthesizer_gears.deep = deep_gears.deep;
+            }
         }
         let synthesizer_effort = synthesizer_gears.incremental.effort.or_else(|| {
             super::model_override::resolve_synthesizer_effort_override(
@@ -199,6 +215,7 @@ impl FrontierDriverConfig {
             synthesizer_system_prefix: None,
             worker_model,
             synthesizer_model,
+            deep_replan_model,
             synthesizer_effort,
             synthesizer_gears,
             concurrency: m11.frontier_pump_concurrency.max(1),
@@ -233,6 +250,16 @@ impl FrontierDriverConfig {
                 .unwrap_or(false),
         }
     }
+
+    pub(crate) fn synthesizer_model_for_gear(&self, gear: SynthesizerGear) -> &str {
+        match gear {
+            SynthesizerGear::DeepReplan => self
+                .deep_replan_model
+                .as_deref()
+                .unwrap_or(&self.synthesizer_model),
+            SynthesizerGear::Incremental => &self.synthesizer_model,
+        }
+    }
 }
 
 /// Objective diagnostic report produced alongside `AgentRunOutcome`.
@@ -260,6 +287,7 @@ pub struct FrontierDriver {
     config: FrontierDriverConfig,
     pump: FrontierPump,
     synthesizer_llm: Arc<dyn LlmProvider>,
+    deep_replan_llm: Option<Arc<dyn LlmProvider>>,
     tool_registry: Arc<RwLock<ToolRegistry>>,
     frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     lease_manager: Arc<DetachedLeaseManager>,
@@ -284,6 +312,7 @@ impl FrontierDriver {
             config,
             pump,
             synthesizer_llm,
+            deep_replan_llm: None,
             tool_registry,
             frontier_ledger,
             lease_manager,
@@ -318,8 +347,23 @@ impl FrontierDriver {
         &self.pump
     }
 
+    pub fn with_deep_replan_llm(mut self, llm: Arc<dyn LlmProvider>) -> Self {
+        self.deep_replan_llm = Some(llm);
+        self
+    }
+
     pub(crate) fn synthesizer_llm(&self) -> &Arc<dyn LlmProvider> {
         &self.synthesizer_llm
+    }
+
+    pub(crate) fn synthesizer_llm_for_gear(&self, gear: SynthesizerGear) -> &Arc<dyn LlmProvider> {
+        match gear {
+            SynthesizerGear::DeepReplan => self
+                .deep_replan_llm
+                .as_ref()
+                .unwrap_or(&self.synthesizer_llm),
+            SynthesizerGear::Incremental => &self.synthesizer_llm,
+        }
     }
 
     pub(crate) fn tool_registry(&self) -> &Arc<RwLock<ToolRegistry>> {

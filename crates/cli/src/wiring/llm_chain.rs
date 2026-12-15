@@ -305,12 +305,214 @@ pub fn resolve_reflect_env_llm_chain() -> Option<EnvLlmChainSpec> {
     resolve_reflect_env_llm_chain_with(|k| std::env::var(k).ok())
 }
 
+fn read_tier_inheriting(
+    get_env: &impl Fn(&str) -> Option<String>,
+    prefix: &str,
+    label: &'static str,
+    base_tier: Option<&EnvLlmTier>,
+    default_protocol: EnvLlmProtocol,
+) -> Option<EnvLlmTier> {
+    let model = non_empty(get_env, &format!("{prefix}_MODEL"))?;
+    let explicit_url = non_empty(get_env, &format!("{prefix}_URL"));
+    let (url, inherited_url) = match explicit_url {
+        Some(u) => (u, false),
+        None => (base_tier?.url.clone(), true),
+    };
+    let inherited_proto = if inherited_url {
+        base_tier.map_or(default_protocol, |t| t.protocol)
+    } else {
+        default_protocol
+    };
+    let proto_raw = non_empty(get_env, &format!("{prefix}_PROTOCOL"));
+    let protocol = EnvLlmProtocol::parse(proto_raw.as_deref(), inherited_proto);
+    let explicit_key = non_empty(get_env, &format!("{prefix}_KEY"));
+    // Never leak a base tier's API key onto a different custom endpoint URL.
+    let same_endpoint = inherited_url
+        || base_tier.is_some_and(|b| b.url.trim_end_matches('/') == url.trim_end_matches('/'));
+    let api_key = match explicit_key {
+        Some(k) => Some(k),
+        None if same_endpoint => base_tier.and_then(|t| t.api_key.clone()),
+        None => None,
+    };
+    Some(EnvLlmTier {
+        label,
+        protocol,
+        url,
+        model,
+        api_key,
+    })
+}
+
+fn push_unique_tier(tiers: &mut Vec<EnvLlmTier>, tier: EnvLlmTier) {
+    let norm_url = tier.url.trim_end_matches('/');
+    let exists = tiers.iter().any(|existing| {
+        existing.protocol == tier.protocol
+            && existing.model == tier.model
+            && existing.url.trim_end_matches('/') == norm_url
+    });
+    if !exists {
+        tiers.push(tier);
+    }
+}
+
+fn resolve_override_env_llm_chain_with(
+    get_env: &impl Fn(&str) -> Option<String>,
+    prefix: &str,
+    primary_label: &'static str,
+    fallback_label: &'static str,
+    last_resort_label: &'static str,
+    base_chain: Option<&EnvLlmChainSpec>,
+) -> Option<EnvLlmChainSpec> {
+    let base_primary = base_chain.map(EnvLlmChainSpec::primary);
+    let base_proto = base_primary.map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
+    let primary = read_tier_inheriting(get_env, prefix, primary_label, base_primary, base_proto);
+    let default_proto = primary.as_ref().map_or(base_proto, |t| t.protocol);
+    let fallback = read_tier_inheriting(
+        get_env,
+        &format!("{prefix}_FALLBACK"),
+        fallback_label,
+        None,
+        default_proto,
+    );
+    let last_resort = read_tier_inheriting(
+        get_env,
+        &format!("{prefix}_LAST_RESORT"),
+        last_resort_label,
+        None,
+        default_proto,
+    );
+
+    if primary.is_none() && fallback.is_none() && last_resort.is_none() {
+        return None;
+    }
+
+    let swap = is_truthy(get_env, &format!("{prefix}_CHAIN_SWAP"));
+    let mut tiers = Vec::with_capacity(6);
+    match (primary, fallback) {
+        (Some(p), Some(f)) if swap => {
+            push_unique_tier(&mut tiers, f);
+            push_unique_tier(&mut tiers, p);
+        }
+        (Some(p), Some(f)) => {
+            push_unique_tier(&mut tiers, p);
+            push_unique_tier(&mut tiers, f);
+        }
+        (Some(p), None) => push_unique_tier(&mut tiers, p),
+        (None, Some(f)) => push_unique_tier(&mut tiers, f),
+        (None, None) => {}
+    }
+    if let Some(lr) = last_resort {
+        push_unique_tier(&mut tiers, lr);
+    }
+    // Cascade automatically into the base failover chain (e.g. glm-5.4 -> glm-5.3 -> fallback)
+    // so quota exhaustion or model-specific failures never strand the synthesizer.
+    if let Some(base) = base_chain {
+        for tier in &base.tiers {
+            push_unique_tier(&mut tiers, tier.clone());
+        }
+    }
+    if tiers.is_empty() {
+        return None;
+    }
+
+    let default_timeout = base_chain.map_or(DEFAULT_TIER_TIMEOUT_MS, |b| b.tier_timeout_ms);
+    let default_idle = base_chain.map_or(DEFAULT_STREAM_IDLE_MS, |b| b.stream_idle_ms);
+    let default_threshold = base_chain.map_or(DEFAULT_BREAKER_THRESHOLD, |b| b.breaker_threshold);
+    let default_cooldown = base_chain.map_or(DEFAULT_BREAKER_COOLDOWN_MS, |b| b.breaker_cooldown_ms);
+
+    Some(EnvLlmChainSpec {
+        tiers,
+        tier_timeout_ms: parse_u64_env(
+            get_env,
+            &format!("{prefix}_TIER_TIMEOUT_MS"),
+            default_timeout,
+        ),
+        stream_idle_ms: parse_u64_env(
+            get_env,
+            &format!("{prefix}_STREAM_IDLE_MS"),
+            default_idle,
+        ),
+        breaker_threshold: parse_u32_env(
+            get_env,
+            &format!("{prefix}_BREAKER_THRESHOLD"),
+            default_threshold,
+        ),
+        breaker_cooldown_ms: parse_u64_env(
+            get_env,
+            &format!("{prefix}_BREAKER_COOLDOWN_MS"),
+            default_cooldown,
+        ),
+    })
+}
+
+/// Resolves an optional dedicated Synthesizer LLM chain from `QIOQIO_SYNTH_LLM_*`.
+///
+/// Supports shorthand same-provider overrides (`QIOQIO_SYNTH_LLM_MODEL=...` inheriting
+/// `URL`/`KEY`/`PROTOCOL` from `QIOQIO_LLM_*`) as well as full cross-provider overrides.
+/// Always appends deduplicated failover tiers from `QIOQIO_LLM_*`.
+/// Returns `None` when no `QIOQIO_SYNTH_LLM_*` tier is configured.
+pub fn resolve_synth_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let base = resolve_env_llm_chain_with(&get_env);
+    resolve_override_env_llm_chain_with(
+        &get_env,
+        "QIOQIO_SYNTH_LLM",
+        "synth-primary",
+        "synth-fallback",
+        "synth-last-resort",
+        base.as_ref(),
+    )
+}
+
+pub fn resolve_synth_env_llm_chain() -> Option<EnvLlmChainSpec> {
+    if cfg!(test) {
+        return None;
+    }
+    resolve_synth_env_llm_chain_with(|k| std::env::var(k).ok())
+}
+
+/// Resolves an optional dedicated `DeepReplan` Synthesizer LLM chain from
+/// `QIOQIO_DEEP_REPLAN_LLM_*`.
+///
+/// Supports shorthand same-provider overrides (`QIOQIO_DEEP_REPLAN_LLM_MODEL=glm-5.4`
+/// inheriting endpoint credentials from `QIOQIO_SYNTH_LLM_*` or `QIOQIO_LLM_*`) as well
+/// as full cross-provider overrides, cascading cleanly into the synth/primary failover chain.
+/// Returns `None` when no `QIOQIO_DEEP_REPLAN_LLM_*` tier is configured.
+pub fn resolve_deep_replan_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let synth_or_primary =
+        resolve_synth_env_llm_chain_with(&get_env).or_else(|| resolve_env_llm_chain_with(&get_env));
+    resolve_override_env_llm_chain_with(
+        &get_env,
+        "QIOQIO_DEEP_REPLAN_LLM",
+        "deep-replan-primary",
+        "deep-replan-fallback",
+        "deep-replan-last-resort",
+        synth_or_primary.as_ref(),
+    )
+}
+
+pub fn resolve_deep_replan_env_llm_chain() -> Option<EnvLlmChainSpec> {
+    if cfg!(test) {
+        return None;
+    }
+    resolve_deep_replan_env_llm_chain_with(|k| std::env::var(k).ok())
+}
+
 pub fn collect_env_llm_chain_secrets() -> Vec<String> {
-    let mut secrets = resolve_env_llm_chain()
-        .map(|spec| spec.secret_literals())
-        .unwrap_or_default();
-    if let Some(reflect_spec) = resolve_reflect_env_llm_chain() {
-        for s in reflect_spec.secret_literals() {
+    let mut secrets = Vec::new();
+    for spec in [
+        resolve_env_llm_chain(),
+        resolve_synth_env_llm_chain(),
+        resolve_deep_replan_env_llm_chain(),
+        resolve_reflect_env_llm_chain(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for s in spec.secret_literals() {
             if !secrets.contains(&s) {
                 secrets.push(s);
             }
@@ -319,11 +521,11 @@ pub fn collect_env_llm_chain_secrets() -> Vec<String> {
     secrets
 }
 
-type CachedEnvPool = Mutex<Option<(EnvLlmChainSpec, Arc<FailoverProviderPool>)>>;
+type CachedEnvPool = Mutex<Vec<(EnvLlmChainSpec, Arc<FailoverProviderPool>)>>;
 
 fn shared_pool_cache() -> &'static CachedEnvPool {
     static CACHE: OnceLock<CachedEnvPool> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn build_fresh_env_pool(
@@ -407,13 +609,14 @@ pub(crate) fn build_env_llm_pool(
     let pool = if cfg!(test) {
         build_fresh_env_pool(profile, spec, rate_limit_tracker)?
     } else if let Ok(mut guard) = shared_pool_cache().lock() {
-        if let Some((cached_spec, cached_pool)) = guard.as_ref()
-            && cached_spec == spec
-        {
+        if let Some((_, cached_pool)) = guard.iter().find(|(cached_spec, _)| cached_spec == spec) {
             Arc::clone(cached_pool)
         } else {
             let fresh = build_fresh_env_pool(profile, spec, rate_limit_tracker)?;
-            *guard = Some((spec.clone(), Arc::clone(&fresh)));
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push((spec.clone(), Arc::clone(&fresh)));
             fresh
         }
     } else {
@@ -613,5 +816,46 @@ mod tests {
         ]))
         .expect("falls back to QIOQIO_LLM_*");
         assert_eq!(fallback.primary().model, "worker-model");
+    }
+
+    #[test]
+    fn deep_replan_shorthand_model_inherits_endpoint_and_cascades_failover() {
+        let env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://glm.local/api/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-glm-primary-1234"),
+            ("QIOQIO_LLM_PROTOCOL", "anthropic"),
+            ("QIOQIO_LLM_FALLBACK_URL", "https://ds.local/v1"),
+            ("QIOQIO_LLM_FALLBACK_MODEL", "deepseek-4.1-flash"),
+            ("QIOQIO_LLM_FALLBACK_KEY", "sk-ds-fallback-5678"),
+            ("QIOQIO_LLM_FALLBACK_PROTOCOL", "openai"),
+            ("QIOQIO_DEEP_REPLAN_LLM_MODEL", "glm-5.4"),
+        ]);
+        assert!(resolve_synth_env_llm_chain_with(&env).is_none());
+        let deep = resolve_deep_replan_env_llm_chain_with(&env)
+            .expect("shorthand deep_replan model resolves");
+        let models: Vec<&str> = deep.tiers.iter().map(|t| t.model.as_str()).collect();
+        assert_eq!(models, vec!["glm-5.4", "glm-5.3", "deepseek-4.1-flash"]);
+        assert_eq!(deep.tiers[0].url, "https://glm.local/api/anthropic");
+        assert_eq!(deep.tiers[0].api_key.as_deref(), Some("sk-glm-primary-1234"));
+        assert_eq!(deep.tiers[0].protocol, EnvLlmProtocol::Anthropic);
+        assert_eq!(deep.tiers[2].protocol, EnvLlmProtocol::OpenAi);
+    }
+
+    #[test]
+    fn synth_custom_url_does_not_leak_primary_api_key() {
+        let env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://glm.local/api/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-glm-secret-1234"),
+            ("QIOQIO_SYNTH_LLM_URL", "https://other.local/v1"),
+            ("QIOQIO_SYNTH_LLM_MODEL", "custom-synth"),
+            ("QIOQIO_SYNTH_LLM_PROTOCOL", "openai"),
+        ]);
+        let synth = resolve_synth_env_llm_chain_with(&env).expect("custom synth chain");
+        assert_eq!(synth.tiers[0].model, "custom-synth");
+        assert_eq!(synth.tiers[0].api_key, None);
+        assert_eq!(synth.tiers[1].model, "glm-5.3");
+        assert_eq!(synth.tiers[1].api_key.as_deref(), Some("sk-glm-secret-1234"));
     }
 }
