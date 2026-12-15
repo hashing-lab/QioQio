@@ -679,14 +679,85 @@ fn all_repo_skill_md_files_parse_and_compile_imprints_cleanly() {
                 panic!("failed to parse {}: {e}", skill_md.display())
             });
         parsed_skills += 1;
-        if fm.imprints.is_empty() {
+
+        // Every declared appendix must exist inside the skill directory.
+        let skill_dir = entry.path();
+        for (key, rel) in &fm.appendices {
+            let full = skill_dir.join(rel);
+            assert!(
+                full.is_file(),
+                "skill '{}' appendix '{}' points to missing file {}",
+                fm.name,
+                key,
+                full.display()
+            );
+        }
+
+        // Every modular imprint YAML on disk under imprints/ must be registered in imprint_files,
+        // and every registered imprint_files entry must exist and parse cleanly.
+        let mut all_specs = fm.imprints.clone();
+        let registered: std::collections::BTreeSet<std::path::PathBuf> =
+            fm.imprint_files.iter().cloned().collect();
+        for rel in &fm.imprint_files {
+            let full = skill_dir.join(rel);
+            assert!(
+                full.is_file(),
+                "skill '{}' imprint_files entry '{}' does not exist",
+                fm.name,
+                rel.display()
+            );
+        }
+        let imprints_dir = skill_dir.join("imprints");
+        if imprints_dir.is_dir() {
+            for yaml_entry in std::fs::read_dir(&imprints_dir).expect("read imprints dir") {
+                let yaml_path = yaml_entry.expect("yaml entry").path();
+                if yaml_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| matches!(ext, "yaml" | "yml"))
+                {
+                    let rel = yaml_path
+                        .strip_prefix(&skill_dir)
+                        .expect("strip skill dir")
+                        .to_path_buf();
+                    assert!(
+                        registered.contains(&rel),
+                        "skill '{}' has unregistered orphan imprint file '{}'",
+                        fm.name,
+                        rel.display()
+                    );
+                }
+            }
+        }
+        if !fm.imprint_files.is_empty() {
+            let skill_entry = crate::m02_progressive_skills::SkillEntry {
+                frontmatter: fm.clone(),
+                skill_md_path: skill_md.clone(),
+                skill_dir: skill_dir.clone(),
+                overlay_dirs: Vec::new(),
+            };
+            let modular =
+                crate::m02_progressive_skills::enforcer::load_modular_imprint_files_pub(
+                    &skill_entry,
+                );
+            assert!(
+                modular.len() >= fm.imprint_files.len(),
+                "skill '{}' failed to load one or more imprint_files (loaded {} from {} files)",
+                fm.name,
+                modular.len(),
+                fm.imprint_files.len()
+            );
+            all_specs.extend(modular);
+        }
+
+        if all_specs.is_empty() {
             continue;
         }
         skills_with_imprints += 1;
-        let compiled = compile_skill_imprints(&fm.name, &fm.imprints);
+        let compiled = compile_skill_imprints(&fm.name, &all_specs);
         assert_eq!(
             compiled.len(),
-            fm.imprints.len(),
+            all_specs.len(),
             "skill '{}' had malformed or duplicate imprint cards",
             fm.name
         );
@@ -731,9 +802,9 @@ fn all_repo_skill_md_files_parse_and_compile_imprints_cleanly() {
                 );
             }
         }
-        // Verify RegexSet compiles across all rules in the skill.
+        // Verify RegexSet compiles across all inline + modular rules in the skill.
         let coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
-        assert_eq!(coord.rule_count(), fm.imprints.len());
+        assert_eq!(coord.rule_count(), all_specs.len());
     }
     assert!(parsed_skills >= 4);
     assert!(

@@ -1,0 +1,14 @@
+imprints:
+  - id: container_forensics_recovery_triage
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:usb\.capdata|usbhid|sslkeylogfile|pngcheck|ihdr|idat|spectrogram|steganography|stego|\bext4\b|deleted\s+file|git\s+reflog|lost-found|docker\s+save|\.wh\.|zipdetails|pdf-parser|olevba|\.(?:wav|flac|png|bmp|docx|xlsx|pdf|img|vmdk)\b)'
+    cancel_on_tools: [skill_load]
+    suppress_on_history_regex: 'forensics-recovery-pcap'
+    body: |
+      Forensics / file-format / protocol recovery context detected — check common blind spots early (PNG IHDR CRC excludes length field & trailing IEND; ZIP pseudo-encryption; PDF multiple `%%EOF`; USB HID modifier byte + signed mouse deltas; Docker `.wh.` lower layers; read-only disk imaging before carving).
+      - Load the full Forensics, PCAP & Data Recovery handbook: `skill_load(name="cyber-container", section="appendix", appendix_name="forensics-recovery-pcap")`.

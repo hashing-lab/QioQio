@@ -1,0 +1,14 @@
+imprints:
+  - id: container_pwn_elf_abi_triage
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 1
+    trigger:
+      kind: worker_cold_start
+    require_context_regex: '(?i)(?:checksec|full\s+relro|stack\s+canary|\brop(?:chain|gadget)?\b|\bglibc\b|libc\.so\.6|sigsegv|movaps|core\s+dump|pwntools|fmtstr|ret2libc|heap\s+chunk|setvbuf)'
+    cancel_on_tools: [skill_load]
+    suppress_on_history_regex: 'reverse-pwn-elf'
+    body: |
+      ELF / low-level binary ABI context detected — check mitigations (`checksec`), dynamic relocs/symbol versions (`readelf -d`, `readelf --dyn-syms --version-info`), x86_64 16-byte `%rsp` alignment before `call` (`movaps` SIGSEGV), and pipe vs TTY `stdio` buffering.
+      - Load the full multi-runtime RE, `-O2` DCE traps, `angr`/`z3` pruning & ELF ABI checklist: `skill_load(name="cyber-container", section="appendix", appendix_name="reverse-pwn-elf")`.
