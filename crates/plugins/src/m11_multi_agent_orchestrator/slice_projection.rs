@@ -45,8 +45,9 @@ use crate::m14_frontier_ledger::provenance::PriorInvocationRecord;
 use crate::state_bridge::consts::DEFAULT_WORKER_SCRATCH_DIR_REL;
 
 use super::slice_layout::{
-    REFERENCE_SECTION_HEADER, assemble_slice, format_evidence_entry, format_evidence_lines,
-    format_prior_invocation_line, prepare_mission_section, push_section_within_budget,
+    REFERENCE_SECTION_HEADER, assemble_slice, extract_mission_anchors_block,
+    format_evidence_entry, format_evidence_lines, format_prior_invocation_line,
+    prepare_mission_section, prepare_mission_section_with_override, push_section_within_budget,
     render_action_contract_footer, render_focus_header, section_byte_cost,
 };
 use super::types::SliceLayoutConfig;
@@ -330,7 +331,18 @@ pub fn render_probe_slice_structured_with_brief(
     let cell_host = extract_target_host(&cell.surface_key);
     let inverted = input.config.inverted_pyramid_layout;
 
-    let header = render_focus_header(&input, cell, bundled_cells, access_path);
+    let lifted_mission = input
+        .mission_context
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| extract_mission_anchors_block(raw).map(|(anchor, rest)| (anchor, rest, raw)));
+    let base_header = render_focus_header(&input, cell, bundled_cells, access_path);
+    let header = match &lifted_mission {
+        Some((anchor, _, _)) => format!(
+            "{base_header}\n<mission_anchors immutable=\"true\">\n{anchor}\n</mission_anchors>"
+        ),
+        None => base_header,
+    };
     let footer = render_action_contract_footer(input.phase, !bundled_cells.is_empty(), inverted);
     let ref_banner_cost = if inverted {
         REFERENCE_SECTION_HEADER.len().saturating_add(1)
@@ -432,7 +444,13 @@ pub fn render_probe_slice_structured_with_brief(
         .saturating_add(section_byte_cost(IRON_RULES_HDR, &rule_lines));
 
     // 0. Mission context or spilled mission_digest + full_path pointer.
-    if let Some((mission_hdr, mission_lines)) = prepare_mission_section(&input) {
+    let mission_section = match &lifted_mission {
+        Some((_, rest, raw_full)) => {
+            prepare_mission_section_with_override(rest, raw_full, &input)
+        }
+        None => prepare_mission_section(&input),
+    };
+    if let Some((mission_hdr, mission_lines)) = mission_section {
         let avail_for_mission = remaining_bytes.saturating_sub(pinned_reserved);
         let mut mission_budget = avail_for_mission;
         push_section_within_budget(

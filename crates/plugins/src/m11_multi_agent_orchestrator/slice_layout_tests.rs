@@ -659,3 +659,63 @@ fn slice_layout_config_defaults_and_domain_agnostic_copy_audit() {
         );
     }
 }
+
+#[test]
+fn mission_anchors_lifted_untruncated_above_reference_without_duplication() {
+    let dir = tempfile::tempdir().unwrap();
+    let cell = make_cell("http://198.51.100.10:8080/api", "state_and_identity");
+    let tail_entity = "CANONICAL_ANCHOR_TAIL_TOKEN_42";
+    let anchor_body = format!("{} {tail_entity}", "Core task constraint. ".repeat(40));
+    let long_background = "Verbose multi-round background note. ".repeat(120);
+    let mission_prompt = format!(
+        "Intro line\n\n<mission_anchors>\n{anchor_body}\n</mission_anchors>\n\n{long_background}"
+    );
+
+    let rendered = render_probe_slice_structured(SliceProjectionInput {
+        cell: &cell,
+        phase: FrontierWavePhase::BreadthFirst,
+        mission_context: Some(&mission_prompt),
+        invariants: &[],
+        active_assets: &[],
+        artifacts: &[],
+        prior_invocations: &[],
+        evidence: &[],
+        curations: &[],
+        fallback_core_facts: &[],
+        iron_rules: &[],
+        max_steps: 6,
+        work_dir: Some(dir.path()),
+        artifacts_dir: Some(dir.path()),
+        config: SliceProjectionConfig {
+            max_slice_bytes: 6_000,
+            max_mission_digest_chars: Some(256),
+            inverted_pyramid_layout: true,
+            ..SliceProjectionConfig::default()
+        },
+    });
+
+    let focus_pos = rendered.find(FOCUS_SECTION_HEADER).expect("focus header");
+    let anchor_pos = rendered
+        .find("<mission_anchors immutable=\"true\">")
+        .expect("lifted mission_anchors block");
+    let ref_pos = rendered
+        .find(REFERENCE_SECTION_HEADER)
+        .expect("reference header");
+    assert!(
+        focus_pos < anchor_pos && anchor_pos < ref_pos,
+        "mission_anchors must be pinned between focus: and reference:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(tail_entity),
+        "mission_anchors must NOT be truncated even when max_mission_digest_chars is small:\n{rendered}"
+    );
+    assert_eq!(
+        rendered.matches(tail_entity).count(),
+        1,
+        "lifted mission_anchors must NOT be duplicated in mission_digest:\n{rendered}"
+    );
+    // Spilled mission_context.md on disk still preserves the full original prompt verbatim.
+    let spilled = std::fs::read_to_string(dir.path().join(MISSION_CONTEXT_SPILL_FILENAME))
+        .expect("spilled mission_context.md");
+    assert_eq!(spilled, mission_prompt.trim());
+}

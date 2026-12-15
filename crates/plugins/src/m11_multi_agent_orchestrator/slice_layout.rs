@@ -397,19 +397,64 @@ pub(crate) fn spill_mission_context(
     None
 }
 
+/// Extracts an explicit `<mission_anchors>...</mission_anchors>` (or `<mission_anchors ...>`)
+/// block verbatim without truncation, returning `(anchor_body, remaining_context)` so callers
+/// can pin core task anchors above `reference` without duplicating them inside `mission_digest`.
+pub(crate) fn extract_mission_anchors_block(raw: &str) -> Option<(String, String)> {
+    let open_start = raw.find("<mission_anchors")?;
+    let after_tag = &raw[open_start + "<mission_anchors".len()..];
+    let next_ch = after_tag.chars().next()?;
+    if next_ch != '>' && !next_ch.is_whitespace() {
+        return None;
+    }
+    let open_end_rel = after_tag.find('>')?;
+    let body_start = open_start + "<mission_anchors".len() + open_end_rel + 1;
+    let close_rel = raw[body_start..].find("</mission_anchors>")?;
+    let body_end = body_start + close_rel;
+    let close_end = body_end + "</mission_anchors>".len();
+
+    let anchor_body = raw[body_start..body_end].trim();
+    if anchor_body.is_empty() {
+        return None;
+    }
+    let prefix = raw[..open_start].trim();
+    let suffix = raw[close_end..].trim();
+    let remaining = match (prefix.is_empty(), suffix.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => prefix.to_owned(),
+        (true, false) => suffix.to_owned(),
+        (false, false) => format!("{prefix}\n\n{suffix}"),
+    };
+    Some((anchor_body.to_owned(), remaining))
+}
+
 /// Prepares either the verbatim `mission_context` section (when `max_mission_digest_chars` is `None`
 /// or the prompt fits within the digest limit) or a concise `mission_digest` + spilled `full_path`.
 pub(crate) fn prepare_mission_section(
     input: &SliceProjectionInput<'_>,
 ) -> Option<(String, Vec<String>)> {
     let raw_ctx = input.mission_context.map(str::trim).filter(|s| !s.is_empty())?;
+    prepare_mission_section_with_override(raw_ctx, raw_ctx, input)
+}
+
+/// Same as [`prepare_mission_section`], but spills `full_spill_ctx` to disk while projecting
+/// `projected_ctx` (used when `<mission_anchors>` has already been lifted above `reference`).
+pub(crate) fn prepare_mission_section_with_override(
+    projected_ctx: &str,
+    full_spill_ctx: &str,
+    input: &SliceProjectionInput<'_>,
+) -> Option<(String, Vec<String>)> {
+    let projected = projected_ctx.trim();
+    if projected.is_empty() {
+        return None;
+    }
 
     if let Some(digest_cap) = input.config.max_mission_digest_chars {
         let cap = digest_cap.max(1);
-        let total_chars = raw_ctx.chars().count();
+        let total_chars = projected.chars().count();
         if total_chars > cap {
-            let spilled = spill_mission_context(raw_ctx, input.artifacts_dir, input.work_dir);
-            let digest = clip_chars(raw_ctx, cap);
+            let spilled = spill_mission_context(full_spill_ctx, input.artifacts_dir, input.work_dir);
+            let digest = clip_chars(projected, cap);
             let mut lines = Vec::new();
             let header = match spilled {
                 Some(path) => {
@@ -426,7 +471,7 @@ pub(crate) fn prepare_mission_section(
         }
     }
 
-    let clipped = clip_chars(raw_ctx, input.config.max_mission_context_chars.max(256));
+    let clipped = clip_chars(projected, input.config.max_mission_context_chars.max(256));
     let ctx_lines: Vec<String> = clipped.lines().map(|l| format!("  {l}")).collect();
     Some((
         "mission_context (authoritative task goal & verification contract):".to_owned(),

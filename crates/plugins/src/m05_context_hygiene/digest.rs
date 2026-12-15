@@ -58,7 +58,13 @@ pub fn render_authoritative_state_block_with_mission(
     let mission_block = mission_anchor
         .map(str::trim)
         .filter(|m| !m.is_empty())
-        .map(|m| format!("<mission_anchors immutable=\"true\">\n{m}\n</mission_anchors>\n"))
+        .map(|m| {
+            if m.contains("<mission_anchors") && m.contains("</mission_anchors>") {
+                format!("{m}\n")
+            } else {
+                format!("<mission_anchors immutable=\"true\">\n{m}\n</mission_anchors>\n")
+            }
+        })
         .unwrap_or_default();
     format!(
         "<authoritative_state utc=\"{utc}\" source=\"ledger_ground_truth\">\n{mission_block}[Blackboard Verified Facts & Frontier Progress]\n{clipped}\n</authoritative_state>"

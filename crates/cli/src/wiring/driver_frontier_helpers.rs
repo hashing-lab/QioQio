@@ -1179,10 +1179,16 @@ pub(crate) fn render_synthesizer_prompt_full(
         .count();
     let slice_cap = effective_synth_slice_cap(limits.max_slices, active_backlog);
     let active_inv_count = invariants.len();
+    let mission_anchor_block =
+        if goal_prompt.contains("<mission_anchors") && goal_prompt.contains("</mission_anchors>") {
+            goal_prompt.to_owned()
+        } else {
+            format!("<mission_anchors immutable=\"true\">\n{goal_prompt}\n</mission_anchors>")
+        };
     let mut lines = vec![
         "<frontier_synthesizer_slice>".to_owned(),
         format!("trigger: {trigger_reason}"),
-        format!("<mission_anchors immutable=\"true\">\n{goal_prompt}\n</mission_anchors>"),
+        mission_anchor_block,
         format!(
             "frontier_summary: covered={}/{} confirmed_uncovered={} reopen={} scoped_tried={} verified={} hard_closed={} waiting={}",
             summary.covered,
