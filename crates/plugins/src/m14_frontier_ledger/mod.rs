@@ -119,7 +119,8 @@ pub use lease_host::{
     DetachedLeaseSpec, LeaseHealth, check_lease_liveness, is_pid_alive, load_live_verified_assets,
 };
 pub use ledger::{
-    EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceRecord, EvidenceWriteInput, EvidenceWriteOutcome,
+    EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceProgressState, EvidenceRecord, EvidenceWriteInput,
+    EvidenceWriteOutcome,
     INVARIANT_KEY_PREFIX, InvariantPriority, InvariantScope, MAX_PROTOCOL_INVARIANT_CHARS,
     MAX_PROTOCOL_INVARIANTS, ProtocolInvariant, ReopenScope, canonical_deliverable_fingerprint,
     count_externally_verified_deliverables, count_interesting_primitives,

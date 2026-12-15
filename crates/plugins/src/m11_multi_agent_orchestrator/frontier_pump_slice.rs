@@ -24,7 +24,8 @@ use crate::m02_progressive_skills::{
 use crate::m14_frontier_ledger::artifacts::ArtifactKind;
 use crate::m14_frontier_ledger::brief::CarrierBriefDelta;
 use crate::m14_frontier_ledger::ledger::{
-    EvidenceKind, InvariantPriority, InvariantScope, ReopenScope, emit_m14_ledger_log,
+    EvidenceKind, EvidenceProgressState, InvariantPriority, InvariantScope, ReopenScope,
+    emit_m14_ledger_log,
 };
 use crate::m14_frontier_ledger::matrix::FrontierUpdateKind;
 use crate::m14_frontier_ledger::policy::{ClosureProofKind, ProbeDisposition, ScopeDescriptor};
@@ -80,6 +81,8 @@ pub struct ProbeFactInput {
     pub value: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_path: Option<String>,
+    #[serde(default, alias = "progress")]
+    pub progress_state: EvidenceProgressState,
     #[serde(default)]
     pub reopen_scope: ReopenScope,
     #[serde(default)]

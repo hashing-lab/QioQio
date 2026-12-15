@@ -1346,6 +1346,7 @@ async fn test_reusable_handle_sink_and_slice_handoff_projection() {
     let handoff = SliceHandoff {
         reuse_handles: vec!["fwd-port-18080".to_owned()],
         starting_artifact: Some("scripts/client_helper.py".to_owned()),
+        hypothesis: None,
         avoid_pitfalls: vec!["service B rate-limits concurrent bursts; use serial backoff".to_owned()],
     };
     ingest_frontier_records(
@@ -1401,6 +1402,7 @@ async fn test_reusable_handle_sink_and_slice_handoff_projection() {
     let updated_handoff = SliceHandoff {
         reuse_handles: vec!["fwd-port-18080".to_owned()],
         starting_artifact: None,
+        hypothesis: None,
         avoid_pitfalls: vec!["updated pitfall: endpoint requires session cookie".to_owned()],
     };
     let cur_rep = reprioritize_frontier_cells_versioned(

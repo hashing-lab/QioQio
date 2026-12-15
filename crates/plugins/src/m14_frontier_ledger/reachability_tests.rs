@@ -165,6 +165,7 @@ async fn lease_derives_edge_prefers_higher_fidelity_and_invalidates_without_ghos
     cell.set_handoff(&SliceHandoff {
         reuse_handles: vec!["existing-handle".to_owned()],
         starting_artifact: None,
+        hypothesis: None,
         avoid_pitfalls: Vec::new(),
     });
     let rendered = render_probe_slice_structured_with_context(

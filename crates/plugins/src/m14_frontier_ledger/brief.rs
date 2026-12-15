@@ -17,6 +17,7 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 
 use super::dimensions::{bump_ledger_version, extract_target_host, normalize_host_key};
+use super::matrix::{deserialize_opt_string_or_first, deserialize_string_or_vec};
 use super::policy::fnv1a_64;
 
 pub const CARRIER_BRIEF_KEY_PREFIX: &str = "frontier/brief/";
@@ -175,20 +176,60 @@ pub struct CarrierBrief {
     pub updated_at: DateTime<Utc>,
 }
 
+fn deserialize_boundaries_one_or_many<'de, D>(
+    deserializer: D,
+) -> Result<Vec<DisprovedBoundary>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => Ok(items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<DisprovedBoundary>(v).ok())
+            .collect()),
+        other => Ok(serde_json::from_value::<DisprovedBoundary>(other)
+            .ok()
+            .into_iter()
+            .collect()),
+    }
+}
+
 /// Incremental update delta emitted by a worker's `ProbeVerdict` or a `DeepReplan` Synthesizer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarrierBriefDelta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_first"
+    )]
     pub objective_state: Option<String>,
-    #[serde(default, alias = "verified_premises")]
+    #[serde(
+        default,
+        alias = "verified_premises",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
     pub add_verified_premises: Vec<String>,
-    #[serde(default, alias = "disproved_boundaries")]
+    #[serde(
+        default,
+        alias = "disproved_boundaries",
+        deserialize_with = "deserialize_boundaries_one_or_many"
+    )]
     pub add_disproved_boundaries: Vec<DisprovedBoundary>,
-    #[serde(default, alias = "next_entry_hypothesis")]
+    #[serde(
+        default,
+        alias = "next_entry_hypothesis",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
     pub set_next_entry_hypothesis: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub remove_premises: Vec<String>,
-    #[serde(default, alias = "retract_disproved_boundaries")]
+    #[serde(
+        default,
+        alias = "retract_disproved_boundaries",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
     pub remove_disproved_boundaries: Vec<String>,
 }
 

@@ -91,6 +91,32 @@ impl EvidenceKind {
     }
 }
 
+/// Typed progress state for an evidence emission so in-progress / planned status announcements
+/// (`Pending`, `Planned`) are deterministically separated from completed empirical observations
+/// (`Observed`) and cannot trigger breakthrough extensions as `InterestingPrimitive`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceProgressState {
+    #[default]
+    #[serde(alias = "completed", alias = "done", alias = "verified")]
+    Observed,
+    #[serde(alias = "running", alias = "in_progress", alias = "launched")]
+    Pending,
+    #[serde(alias = "next", alias = "hypothesis", alias = "todo")]
+    Planned,
+}
+
+impl EvidenceProgressState {
+    pub fn effective_evidence_kind(self, requested: EvidenceKind) -> EvidenceKind {
+        match (self, requested) {
+            (Self::Pending | Self::Planned, EvidenceKind::InterestingPrimitive) => {
+                EvidenceKind::VerifiedFact
+            }
+            (_, kind) => kind,
+        }
+    }
+}
+
 /// Strictly structured objective evidence record bound to an execution event ID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceRecord {

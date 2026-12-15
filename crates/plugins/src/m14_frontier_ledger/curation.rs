@@ -42,6 +42,7 @@ use super::ledger::{
 };
 use super::matrix::{
     FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust, SliceHandoff,
+    deserialize_lenient_handoff, deserialize_string_or_vec,
 };
 use super::reachability::{
     AccessEdge, ChannelFidelity, EdgeStatus, MAX_EDGE_CONSTRAINTS, ORIGIN_ENTITY_ID,
@@ -120,9 +121,9 @@ pub struct ReopenCellSpec {
     pub required_new_scope: String,
     #[serde(default)]
     pub reason: String,
-    #[serde(default)]
+    #[serde(default, alias = "ev", deserialize_with = "deserialize_string_or_vec")]
     pub linked_evidence_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_handoff")]
     pub handoff: Option<SliceHandoff>,
 }
 
@@ -138,7 +139,7 @@ pub struct UpsertTopologyEdgeSpec {
     pub fidelity: ChannelFidelity,
     #[serde(default)]
     pub bidirectional: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub constraint_keys: Vec<String>,
     #[serde(default)]
     pub status: Option<EdgeStatus>,
@@ -174,7 +175,11 @@ pub struct ReprioritizeCellSpec {
     pub priority_tier: PriorityTier,
     #[serde(default)]
     pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_handoff"
+    )]
     pub handoff: Option<SliceHandoff>,
 }
 

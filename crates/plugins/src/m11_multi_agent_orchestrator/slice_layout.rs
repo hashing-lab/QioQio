@@ -247,6 +247,9 @@ pub(crate) fn render_focus_header(
         if let Some(ref art) = handoff.starting_artifact {
             header_lines.push(format!("{indent}  starting_artifact: {art}"));
         }
+        if let Some(ref hyp) = handoff.hypothesis {
+            header_lines.push(format!("{indent}  hypothesis: {hyp}"));
+        }
         if !handoff.avoid_pitfalls.is_empty() {
             header_lines.push(format!(
                 "{indent}  avoid_pitfalls: {}",

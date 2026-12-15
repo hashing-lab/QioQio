@@ -38,10 +38,12 @@ use super::governance::{
     AssetLeaseRecord, AssetStatus, mark_asset_stale, register_asset_lease_with_origin,
 };
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
-use super::ledger::{EvidenceKind, EvidenceWriteInput, ReopenScope, record_evidence};
+use super::ledger::{
+    EvidenceKind, EvidenceProgressState, EvidenceWriteInput, ReopenScope, record_evidence,
+};
 use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, HANDOFF_META_KEY,
-    INFERRED_PRIORITY, SliceHandoff,
+    INFERRED_PRIORITY, SliceHandoff, deserialize_lenient_handoff, deserialize_string_or_vec,
 };
 use super::policy::PriorityTier;
 use super::service_registry::{
@@ -109,7 +111,12 @@ pub struct FrontierSinkRecord {
     pub priority: Option<f64>,
     #[serde(default, alias = "tier", skip_serializing_if = "Option::is_none")]
     pub priority_tier: Option<PriorityTier>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        alias = "ev",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
     pub linked_evidence_ids: Vec<String>,
     #[serde(default)]
     pub meta: Option<Value>,
@@ -119,7 +126,11 @@ pub struct FrontierSinkRecord {
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_artifact_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_handoff"
+    )]
     pub handoff: Option<SliceHandoff>,
 }
 
@@ -137,7 +148,9 @@ pub struct SinkEvidenceLine {
     pub spill_path: Option<String>,
     #[serde(default)]
     pub reopen_scope: ReopenScope,
-    #[serde(default)]
+    #[serde(default, alias = "progress")]
+    pub progress_state: EvidenceProgressState,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub supersedes: Vec<String>,
 }
 
@@ -576,12 +589,15 @@ pub async fn ingest_frontier_sink_delta_extended(
             },
             SinkRecordKind::Evidence => match serde_json::from_value::<SinkEvidenceLine>(val) {
                 Ok(ev_line) if !ev_line.key.trim().is_empty() => {
+                    let effective_kind = ev_line
+                        .progress_state
+                        .effective_evidence_kind(ev_line.kind);
                     if let Ok(out) = record_evidence(
                         store,
                         ingest_ctx.event_log,
                         false,
                         EvidenceWriteInput {
-                            kind: ev_line.kind,
+                            kind: effective_kind,
                             key: ev_line.key,
                             target_surface: ev_line.target,
                             value: ev_line.value,

@@ -283,7 +283,7 @@ pub(super) async fn commit_probe_verdict(ctx: ProbeCommitContext<'_>) -> CoreRes
         {
             EvidenceKind::VerifiedFact
         } else {
-            fact.kind
+            fact.progress_state.effective_evidence_kind(fact.kind)
         };
         let reopen_scope = if fact.is_credential_or_pivot == Some(true) {
             ReopenScope::CrossSurface

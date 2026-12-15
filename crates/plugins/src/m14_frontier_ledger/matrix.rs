@@ -55,16 +55,129 @@ pub const HANDOFF_META_KEY: &str = "handoff";
 const MAX_HANDOFF_ITEMS: usize = 4;
 const MAX_HANDOFF_ITEM_CHARS: usize = 160;
 
+/// Lenient serde deserializer accepting either a JSON array of strings, a single scalar string,
+/// or `null` (defaulting to empty `Vec`). Prevents a single scalar-vs-array typo in model JSON
+/// from silently dropping an entire slice or curation directive.
+pub fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_owned()])
+            }
+        }
+        Value::Array(items) => Ok(items
+            .into_iter()
+            .filter_map(|item| match item {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect()),
+        Value::Number(n) => Ok(vec![n.to_string()]),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Lenient serde deserializer for `Option<String>` accepting a string, an array of strings (joined
+/// with `"; "`), or `null`.
+pub fn deserialize_opt_string_or_first<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+            Ok((!parts.is_empty()).then(|| parts.join("; ")))
+        }
+        Value::Number(n) => Ok(Some(n.to_string())),
+        _ => Ok(None),
+    }
+}
+
+/// Lenient serde deserializer for `Option<SliceHandoff>` so malformed optional handoff payloads
+/// degrade cleanly (converting a plain string to `hypothesis` or degrading invalid types to
+/// `None`) instead of dropping the enclosing slice or curation item.
+pub fn deserialize_lenient_handoff<'de, D>(
+    deserializer: D,
+) -> Result<Option<SliceHandoff>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| SliceHandoff {
+                hypothesis: Some(trimmed.to_owned()),
+                ..SliceHandoff::default()
+            }))
+        }
+        Value::Object(_) => Ok(serde_json::from_value::<SliceHandoff>(val).ok()),
+        _ => Ok(None),
+    }
+}
+
 /// Domain-agnostic pre-flight guidance attached by the Synthesizer to a frontier slice so the next
-/// cold worker reuses established handles/artifacts and skips already-excluded pitfalls with zero
-/// extra planning round-trips.
+/// cold worker reuses established handles/artifacts, executes an explicit positive experiment
+/// contract (`hypothesis`), and skips already-excluded pitfalls with zero extra planning round-trips.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliceHandoff {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        alias = "reuse",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
     pub reuse_handles: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "start",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_first"
+    )]
     pub starting_artifact: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Positive experiment contract for the cold worker to test first (untruncated).
+    #[serde(
+        default,
+        alias = "required_scope",
+        alias = "experiment",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_first"
+    )]
+    pub hypothesis: Option<String>,
+    #[serde(
+        default,
+        alias = "avoid",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_string_or_vec"
+    )]
     pub avoid_pitfalls: Vec<String>,
 }
 
@@ -84,6 +197,11 @@ impl SliceHandoff {
         }
     }
 
+    fn normalize_untruncated(raw: &str) -> Option<String> {
+        let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!compact.is_empty()).then_some(compact)
+    }
+
     pub fn sanitized(&self) -> Self {
         let mut reuse_handles = Vec::new();
         for item in &self.reuse_handles {
@@ -100,12 +218,16 @@ impl SliceHandoff {
             .starting_artifact
             .as_deref()
             .and_then(Self::clip_field);
+        let hypothesis = self
+            .hypothesis
+            .as_deref()
+            .and_then(Self::normalize_untruncated);
         let mut avoid_pitfalls = Vec::new();
         for item in &self.avoid_pitfalls {
             if avoid_pitfalls.len() >= MAX_HANDOFF_ITEMS {
                 break;
             }
-            if let Some(clean) = Self::clip_field(item)
+            if let Some(clean) = Self::normalize_untruncated(item)
                 && !avoid_pitfalls.iter().any(|existing| existing == &clean)
             {
                 avoid_pitfalls.push(clean);
@@ -114,6 +236,7 @@ impl SliceHandoff {
         Self {
             reuse_handles,
             starting_artifact,
+            hypothesis,
             avoid_pitfalls,
         }
     }
@@ -122,6 +245,12 @@ impl SliceHandoff {
         self.reuse_handles.is_empty()
             && self
                 .starting_artifact
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && self
+                .hypothesis
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
