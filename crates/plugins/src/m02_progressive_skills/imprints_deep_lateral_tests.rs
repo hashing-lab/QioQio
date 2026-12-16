@@ -11,6 +11,7 @@ use super::*;
 
 const REENUM: &str = "post-foothold-reenum.yaml";
 const TRIAGE: &str = "privesc-and-escape-triage.yaml";
+const EXPLOIT_LOOKUP: &str = "privesc-exploit-lookup.yaml";
 
 #[derive(serde::Deserialize)]
 struct ImprintFile {
@@ -269,6 +270,18 @@ fn privesc_escape_triage_fires_only_on_explicit_leads() {
             "cat /etc/hosts",
             "10.0.0.5 db.internal db\n",
         ),
+        (
+            "getcap -r / 2>/dev/null",
+            "/usr/bin/python3.10 cap_setuid=ep\n",
+        ),
+        (
+            "getcap -r / 2>/dev/null",
+            "/usr/bin/tar = cap_dac_read_search+ep\n",
+        ),
+        (
+            "whoami /priv",
+            "SeImpersonatePrivilege        Impersonate a client after authentication Enabled\n",
+        ),
     ] {
         let mut coord = coord_for(TRIAGE);
         assert!(
@@ -341,6 +354,7 @@ fn privesc_escape_triage_fires_only_on_explicit_leads() {
         "deep-lateral-privesc",
         "kb-search gtfobins",
         "kb-search lolbas",
+        "searchsploit --disable-colour --cve",
         "/opt/tool/pspy64",
         "/opt/tool/lse.sh",
         "/opt/tool/deepce.sh",
@@ -348,6 +362,103 @@ fn privesc_escape_triage_fires_only_on_explicit_leads() {
     ] {
         assert!(cards[0].contains(needle), "card must mention {needle}");
     }
+}
+
+#[test]
+fn privesc_exploit_lookup_fires_on_local_cves_and_cancels_on_searchsploit_or_kb_search() {
+    let spec = load_single(EXPLOIT_LOOKUP);
+    assert_eq!(spec.id, "container_privesc_exploit_lookup");
+    assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
+    assert_eq!(spec.suppress_window_turns, Some(10));
+    assert_eq!(spec.max_fires_per_session, Some(3));
+
+    // Positive triggers: les.sh/linpeas CVE hits + vulnerable local binary versions.
+    for (command, output) in [
+        (
+            "ssh user@10.0.0.41 '/tmp/les.sh'",
+            "[+] [CVE-2022-0847] dirtypipe\n   Details: https://dirtypipe.cm4all.com/\n   Exposure: highly probable\n",
+        ),
+        (
+            "ssh user@10.0.0.41 '/tmp/les.sh'",
+            "   Exposure: probable\n   Tags: ubuntu=20.04\n",
+        ),
+        (
+            "ssh user@10.0.0.41 'sudo -V | head -2'",
+            "Sudo version 1.8.31\nSudoers policy plugin version 1.8.31\n",
+        ),
+        (
+            "ssh user@10.0.0.41 'pkexec --version'",
+            "pkexec version 0.105\n",
+        ),
+    ] {
+        let mut coord = coord_for(EXPLOIT_LOOKUP);
+        exec(&mut coord, "bash_pty", &json!({"command": command}), output);
+        let cards = coord.render_for_turn(false, None);
+        assert_eq!(cards.len(), 1, "must fire for `{command}` output");
+        for needle in [
+            "searchsploit --disable-colour --cve",
+            "searchsploit -m",
+            "kb-search",
+            "musl-gcc -static",
+        ] {
+            assert!(cards[0].contains(needle), "card must mention {needle}");
+        }
+    }
+
+    // Negative cases: web nuclei CVE hits and patched modern sudo/pkexec must stay silent.
+    for (command, output) in [
+        (
+            "nuclei -u http://10.0.0.41",
+            "[CVE-2023-22515] [http] [critical] http://10.0.0.41/setup/setupadministrator.action\n",
+        ),
+        (
+            "sudo -V | head -2",
+            "Sudo version 1.9.16p2\n",
+        ),
+        (
+            "pkexec --version",
+            "pkexec version 125\n",
+        ),
+    ] {
+        let mut coord = coord_for(EXPLOIT_LOOKUP);
+        assert!(
+            !fires(&mut coord, command, output),
+            "must stay silent for `{command}` output"
+        );
+    }
+
+    // Running `searchsploit` cancels the active card and opens the rolling quiet window.
+    let mut coord = coord_for(EXPLOIT_LOOKUP);
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "ssh user@10.0.0.41 '/tmp/les.sh'"}),
+        "[+] [CVE-2022-0847] dirtypipe\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 1);
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "searchsploit --disable-colour --cve 2022-0847"}),
+        "Linux Kernel 5.8 < 5.16.11 - Local Privilege Escalation (DirtyPipe) | linux/local/50808.c\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 0);
+    assert!(coord.render_for_turn(false, None).is_empty());
+
+    // Early generic web `kb-search nginx` must NOT suppress later privesc triage.
+    let mut triage = coord_for(TRIAGE);
+    exec(
+        &mut triage,
+        "bash_pty",
+        &json!({"command": "kb-search nginx 1.18 --limit 8"}),
+        "/opt/cheatsheet/hacktricks/nginx.md\n",
+    );
+    assert!(triage.render_for_turn(false, None).is_empty());
+    assert!(fires(
+        &mut triage,
+        "ssh user@10.0.0.42 'getcap -r /'",
+        "/usr/bin/python3.10 cap_setuid=ep\n"
+    ));
 }
 
 #[test]
