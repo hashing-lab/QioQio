@@ -556,7 +556,8 @@ impl FrontierDriver {
                     self.run_cold_seed_probe(goal_prompt, base_ctx, &iron_rules).await?;
                 total_steps = total_steps.saturating_add(seed_steps);
                 total_usage.accumulate(&seed_usage);
-                if seed_complete || self.is_target_goal_satisfied(base_ctx).await? {
+                let target_satisfied = self.is_target_goal_satisfied(base_ctx).await?;
+                if target_satisfied || (self.config.target_flags == 0 && seed_complete) {
                     let final_out = self
                         .render_final_summary(
                             base_ctx,

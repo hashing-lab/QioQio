@@ -91,6 +91,44 @@ struct BackgroundSynthOutput {
     result: Result<(TokenUsage, SynthesizerDirective, String)>,
 }
 
+/// Determines whether a Synthesizer `goal_complete: true` directive may terminate the pool early.
+///
+/// When `target_flags > 0`, counted deliverable goals MUST be externally/verified satisfied —
+/// exhausting currently known high-priority cells cannot bypass missing deliverables.
+/// When `target_flags == 0` (open-ended tasks), completing all high-priority cells suffices.
+#[inline]
+pub(super) fn should_accept_goal_complete(
+    target_flags: usize,
+    target_goal_satisfied: bool,
+    high_priority_remaining: usize,
+) -> bool {
+    if target_flags > 0 {
+        target_goal_satisfied
+    } else {
+        high_priority_remaining == 0
+    }
+}
+
+/// Determines whether an empty-frontier `DeepReplan` rescue synthesis should run.
+///
+/// For counted goals (`unmet_goal == true`), tracks dedicated empty-frontier rescue counts
+/// independently of routine incremental synthesizer invocations so multi-deliverable rounds
+/// still get a `DeepReplan` pass even after several incremental waves.
+#[inline]
+pub(super) fn should_run_exhausted_final_synthesis(
+    unmet_goal: bool,
+    ev_count: usize,
+    total_synth_invocations: usize,
+    consecutive_exhausted_synths: u32,
+    total_exhausted_synths: u32,
+) -> bool {
+    if unmet_goal {
+        consecutive_exhausted_synths < 2 && total_exhausted_synths < 4
+    } else {
+        ev_count > 0 && total_synth_invocations < 1 && total_exhausted_synths < 1
+    }
+}
+
 pub(super) struct PoolExecutionSummary {
     pub termination: RunTermination,
     pub goal_reached: bool,
@@ -196,6 +234,8 @@ pub(super) async fn run_continuous_frontier_pool(
     let mut consecutive_incremental_synths: u32 =
         load_persisted_incremental_synths(base_ctx.blackboard.as_ref()).await;
     let mut last_synth_summary: Option<String> = None;
+    let mut consecutive_exhausted_synths: u32 = 0;
+    let mut total_exhausted_synths: u32 = 0;
     let mut termination = RunTermination::Completed;
     let mut goal_reached = false;
 
@@ -423,6 +463,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 break;
             };
             dispatches_total += 1;
+            consecutive_exhausted_synths = 0;
             let slot_seq = dispatches_total;
             let active_sibling_slots: Vec<String> =
                 in_flight_slot_labels.values().cloned().collect();
@@ -610,10 +651,15 @@ pub(super) async fn run_continuous_frontier_pool(
                 .map(|v| v.len())
                 .unwrap_or(0);
             let unmet_goal = driver.config().target_flags > 0 && !goal_reached;
-            let max_exhausted_synth = if unmet_goal { 2 } else { 1 };
-            if (ev_count > 0 || unmet_goal)
-                && telemetry.synthesizer_invocations < max_exhausted_synth
-            {
+            if should_run_exhausted_final_synthesis(
+                unmet_goal,
+                ev_count,
+                telemetry.synthesizer_invocations,
+                consecutive_exhausted_synths,
+                total_exhausted_synths,
+            ) {
+                consecutive_exhausted_synths = consecutive_exhausted_synths.saturating_add(1);
+                total_exhausted_synths = total_exhausted_synths.saturating_add(1);
                 let budget_horizon = SynthBudgetHorizon {
                     remaining_budget_pct: Some(remaining_pct),
                     remaining_wall_secs: driver.remaining_wall_secs(started.elapsed()),
@@ -1794,8 +1840,20 @@ async fn handle_synth_output(
         *last_synth_summary = Some(s);
     }
     if directive.goal_complete {
-        let post_s = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
-        if post_s.high_priority_remaining == 0 || driver.is_target_goal_satisfied(base_ctx).await? {
+        let target_flags = driver.config().target_flags;
+        let target_satisfied = if target_flags > 0 {
+            driver.is_target_goal_satisfied(base_ctx).await?
+        } else {
+            false
+        };
+        let high_prio_rem = if target_flags == 0 {
+            FrontierMatrix::summary(base_ctx.blackboard.as_ref())
+                .await?
+                .high_priority_remaining
+        } else {
+            0
+        };
+        if should_accept_goal_complete(target_flags, target_satisfied, high_prio_rem) {
             *goal_reached = true;
             return Ok(true);
         }
@@ -2323,5 +2381,38 @@ mod council_attribution_tests {
         assert!(prompt.contains("batch=round-2"));
         assert!(prompt.contains("ev=ev-22"));
         assert!(prompt.contains("http://198.51.100.5:8080/old_api"));
+    }
+
+    #[test]
+    fn counted_target_goal_complete_requires_target_satisfaction_not_empty_high_priority() {
+        // Multi-deliverable target (e.g. 6 flags) with 0 high-priority remaining but only 4/6
+        // deliverables satisfied MUST NOT accept premature goal_complete early exit.
+        assert!(!should_accept_goal_complete(6, false, 0));
+        assert!(!should_accept_goal_complete(1, false, 0));
+        assert!(should_accept_goal_complete(6, true, 3));
+        assert!(should_accept_goal_complete(1, true, 0));
+
+        // Open-ended target (`target_flags == 0`) retains high-priority exhaustion semantics.
+        assert!(should_accept_goal_complete(0, false, 0));
+        assert!(!should_accept_goal_complete(0, false, 2));
+    }
+
+    #[test]
+    fn exhausted_final_synthesis_runs_for_unmet_counted_goals_after_incremental_synths() {
+        // Even after 5 normal incremental synths in a multi-deliverable round, emptying the
+        // frontier while the goal is still unmet MUST trigger rescue DeepReplan synthesis.
+        assert!(should_run_exhausted_final_synthesis(true, 12, 5, 0, 0));
+        assert!(should_run_exhausted_final_synthesis(true, 12, 6, 1, 1));
+        // Consecutive empty-frontier retries stop at 2 to prevent looping when no cells are added.
+        assert!(!should_run_exhausted_final_synthesis(true, 12, 7, 2, 2));
+        // After a worker dispatches (resetting consecutive to 0), additional rescue passes work up to cap 4.
+        assert!(should_run_exhausted_final_synthesis(true, 12, 9, 0, 2));
+        assert!(should_run_exhausted_final_synthesis(true, 12, 10, 0, 3));
+        assert!(!should_run_exhausted_final_synthesis(true, 12, 11, 0, 4));
+
+        // Open-ended goals keep exact single-synthesis-when-unsynthesized behavior.
+        assert!(should_run_exhausted_final_synthesis(false, 3, 0, 0, 0));
+        assert!(!should_run_exhausted_final_synthesis(false, 3, 1, 0, 0));
+        assert!(!should_run_exhausted_final_synthesis(false, 0, 0, 0, 0));
     }
 }
