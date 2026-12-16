@@ -165,7 +165,7 @@ pub(super) async fn run_continuous_frontier_pool(
     let mut in_flight_host_counts: HashMap<String, usize> = HashMap::new();
     let mut in_flight_carrier_counts: HashMap<String, usize> = HashMap::new();
     let mut in_flight_surfaces: HashSet<String> = HashSet::new();
-    let mut in_flight_dimensions: HashSet<String> = HashSet::new();
+    let mut in_flight_dimension_counts: HashMap<String, usize> = HashMap::new();
     let mut in_flight_slot_labels: BTreeMap<usize, String> = BTreeMap::new();
     let mut in_flight_phase1: usize = 0;
     let mut deep_replan_triggered: bool = false;
@@ -373,11 +373,13 @@ pub(super) async fn run_continuous_frontier_pool(
             && is_resumed_or_post_plateau
             && adapted_capacity >= 2
         {
+            let active_dimensions: HashSet<String> =
+                in_flight_dimension_counts.keys().cloned().collect();
             count_ready_distinct_non_mutating_aspects(
                 base_ctx.blackboard.as_ref(),
                 annealing,
                 in_flight_phase1 > 0,
-                &in_flight_dimensions,
+                &active_dimensions,
             )
             .await
             .unwrap_or(0)
@@ -399,6 +401,8 @@ pub(super) async fn run_continuous_frontier_pool(
             && in_flight.len() < effective_capacity
             && dispatches_total < max_dispatches
         {
+            let active_dimensions: HashSet<String> =
+                in_flight_dimension_counts.keys().cloned().collect();
             let claimed = claim_next_pool_cell_with_dimensions(
                 base_ctx.blackboard.as_ref(),
                 &tool_ctx.agent_id,
@@ -407,7 +411,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 &in_flight_host_counts,
                 &in_flight_carrier_counts,
                 &in_flight_surfaces,
-                &in_flight_dimensions,
+                &active_dimensions,
                 orthogonal_dual_slot,
                 in_flight_phase1 > 0,
             )
@@ -436,7 +440,9 @@ pub(super) async fn run_continuous_frontier_pool(
                 .entry(carrier_key.clone())
                 .or_insert(0) += 1;
             in_flight_surfaces.insert(surface_norm.clone());
-            in_flight_dimensions.insert(canonical_dimension.clone());
+            *in_flight_dimension_counts
+                .entry(canonical_dimension.clone())
+                .or_insert(0) += 1;
             in_flight_slot_labels.insert(
                 slot_seq,
                 format!("({}, {})", slot.cell.surface_key, slot.cell.dimension),
@@ -563,8 +569,11 @@ pub(super) async fn run_continuous_frontier_pool(
         // frontier exhaustion, or invoke final synthesis if evidence exists / goal unmet.
         if in_flight.is_empty() {
             if let Some(handle) = active_synth.take() {
-                if let Ok(synth_out) = handle.await
-                    && handle_synth_output(
+                if let Ok(synth_out) = handle.await {
+                    if synth_out.gear == SynthesizerGear::DeepReplan {
+                        deep_replan_triggered = true;
+                    }
+                    if handle_synth_output(
                         driver,
                         goal_prompt,
                         base_ctx,
@@ -579,8 +588,9 @@ pub(super) async fn run_continuous_frontier_pool(
                         &mut goal_reached,
                     )
                     .await?
-                {
-                    break;
+                    {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -703,7 +713,12 @@ pub(super) async fn run_continuous_frontier_pool(
                     }
                 }
                 in_flight_surfaces.remove(&done.surface_norm);
-                in_flight_dimensions.remove(&done.canonical_dimension);
+                if let Some(cnt) = in_flight_dimension_counts.get_mut(&done.canonical_dimension) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        in_flight_dimension_counts.remove(&done.canonical_dimension);
+                    }
+                }
                 in_flight_slot_labels.remove(&done.slot_seq);
                 if done.phase == FrontierWavePhase::BreadthFirst {
                     in_flight_phase1 = in_flight_phase1.saturating_sub(1);
