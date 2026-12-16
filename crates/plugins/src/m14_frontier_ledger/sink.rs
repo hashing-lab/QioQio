@@ -43,7 +43,8 @@ use super::ledger::{
 };
 use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, HANDOFF_META_KEY,
-    INFERRED_PRIORITY, SliceHandoff, deserialize_lenient_handoff, deserialize_string_or_vec,
+    INFERRED_PRIORITY, SliceHandoff, deserialize_lenient_handoff, deserialize_opt_string_or_first,
+    deserialize_string_or_vec,
 };
 use super::policy::PriorityTier;
 use super::service_registry::{
@@ -132,6 +133,15 @@ pub struct FrontierSinkRecord {
         deserialize_with = "deserialize_lenient_handoff"
     )]
     pub handoff: Option<SliceHandoff>,
+    #[serde(
+        default,
+        alias = "consultant",
+        alias = "source_consultant",
+        alias = "from_consultant",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_first"
+    )]
+    pub origin_consultant: Option<String>,
 }
 
 /// Typed real-time evidence JSONL line appended to `$QIOQIO_FRONTIER_SINK`.

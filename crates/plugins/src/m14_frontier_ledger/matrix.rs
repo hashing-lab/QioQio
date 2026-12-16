@@ -484,6 +484,27 @@ impl FrontierCell {
         }
     }
 
+    pub fn origin_consultant(&self) -> Option<super::council_scoring::ConsultantOrigin> {
+        self.meta
+            .as_ref()
+            .and_then(|v| v.get(super::council_scoring::ORIGIN_CONSULTANT_META_KEY))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    pub fn set_origin_consultant(&mut self, origin: &super::council_scoring::ConsultantOrigin) {
+        if let Ok(val) = serde_json::to_value(origin)
+            && let Some(map) = self
+                .meta
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+        {
+            map.insert(
+                super::council_scoring::ORIGIN_CONSULTANT_META_KEY.to_owned(),
+                val,
+            );
+        }
+    }
+
     pub fn effective_trust(&self) -> FrontierTrust {
         if self.is_decoy_candidate || self.trust == FrontierTrust::IsolatedNoise {
             FrontierTrust::IsolatedNoise
@@ -872,9 +893,31 @@ impl FrontierMatrix {
             {
                 changed = true;
             }
-            if existing.meta.is_none() && meta.is_some() {
-                existing.meta = meta;
-                changed = true;
+            if let Some(incoming_meta) = meta {
+                if existing.meta.is_none() {
+                    existing.meta = Some(incoming_meta);
+                    changed = true;
+                } else if let (Some(Value::Object(dst)), Value::Object(src)) =
+                    (existing.meta.as_mut(), incoming_meta)
+                {
+                    let can_update_mutable = !matches!(
+                        existing.state,
+                        FrontierCellState::Verified { .. } | FrontierCellState::HardClosed { .. }
+                    );
+                    for (k, v) in src {
+                        let is_updatable_key = k == HANDOFF_META_KEY
+                            || k == super::council_scoring::ORIGIN_CONSULTANT_META_KEY;
+                        if is_updatable_key && can_update_mutable {
+                            if dst.get(&k) != Some(&v) {
+                                dst.insert(k, v);
+                                changed = true;
+                            }
+                        } else if !dst.contains_key(&k) {
+                            dst.insert(k, v);
+                            changed = true;
+                        }
+                    }
+                }
             }
             if changed {
                 existing.ledger_version = bump_ledger_version(store, author).await?;

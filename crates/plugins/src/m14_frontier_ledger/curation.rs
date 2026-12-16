@@ -31,6 +31,7 @@ use super::carrier::{
     ArtifactAliasIndex, resolve_carrier_root, same_carrier_surface,
 };
 use super::coalesce::ShortToken;
+use super::council_scoring::ConsultantOrigin;
 use super::dimensions::{
     AnalysisAspect, WaitCondition, bump_ledger_version, extract_target_host, hosts_match,
     normalize_host_key,
@@ -42,7 +43,7 @@ use super::ledger::{
 };
 use super::matrix::{
     FrontierCell, FrontierCellState, FrontierMatrix, FrontierTrust, SliceHandoff,
-    deserialize_lenient_handoff, deserialize_string_or_vec,
+    deserialize_lenient_handoff, deserialize_opt_string_or_first, deserialize_string_or_vec,
 };
 use super::reachability::{
     AccessEdge, ChannelFidelity, EdgeStatus, MAX_EDGE_CONSTRAINTS, ORIGIN_ENTITY_ID,
@@ -125,6 +126,17 @@ pub struct ReopenCellSpec {
     pub linked_evidence_ids: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_lenient_handoff")]
     pub handoff: Option<SliceHandoff>,
+    #[serde(
+        default,
+        alias = "consultant",
+        alias = "source_consultant",
+        alias = "from_consultant",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_first"
+    )]
+    pub origin_consultant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_origin: Option<ConsultantOrigin>,
 }
 
 /// Narrow Synthesizer directive for upserting a non-lease logical reachability edge or registering
@@ -181,6 +193,17 @@ pub struct ReprioritizeCellSpec {
         deserialize_with = "deserialize_lenient_handoff"
     )]
     pub handoff: Option<SliceHandoff>,
+    #[serde(
+        default,
+        alias = "consultant",
+        alias = "source_consultant",
+        alias = "from_consultant",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_first"
+    )]
+    pub origin_consultant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_origin: Option<ConsultantOrigin>,
 }
 
 /// Synthesizer directive requesting semantic merge of a duplicate/alias cell into a canonical cell.
@@ -496,6 +519,11 @@ pub async fn merge_frontier_cells_versioned(
                 && let Some(src_handoff) = src.handoff()
             {
                 dest.set_handoff(&src_handoff);
+            }
+            if dest.origin_consultant().is_none()
+                && let Some(src_origin) = src.origin_consultant()
+            {
+                dest.set_origin_consultant(&src_origin);
             }
             if trust_rank(src.effective_trust()) > trust_rank(dest.effective_trust()) {
                 dest.trust = src.effective_trust();
@@ -1120,7 +1148,13 @@ pub async fn reprioritize_frontier_cells_versioned(
                 .map(SliceHandoff::sanitized)
                 .filter(|h| !h.is_empty());
             let handoff_changed = clean_handoff.is_some() && cell.handoff() != clean_handoff;
-            if cell.priority_tier == Some(spec.priority_tier) && !handoff_changed {
+            let promotes_origin = matches!(spec.priority_tier, PriorityTier::High | PriorityTier::Critical)
+                && spec.resolved_origin.is_some()
+                && cell.origin_consultant() != spec.resolved_origin;
+            if cell.priority_tier == Some(spec.priority_tier)
+                && !handoff_changed
+                && !promotes_origin
+            {
                 report.skipped_noop += 1;
                 continue;
             }
@@ -1132,6 +1166,11 @@ pub async fn reprioritize_frontier_cells_versioned(
             }
             if let Some(ref h) = clean_handoff {
                 cell.set_handoff(h);
+            }
+            if promotes_origin
+                && let Some(ref origin) = spec.resolved_origin
+            {
+                cell.set_origin_consultant(origin);
             }
             let applied_version = bump_ledger_version(store, author).await?;
             cell.ledger_version = applied_version;
@@ -1499,6 +1538,9 @@ pub async fn reopen_frontier_cells_versioned(
             }
             if let Some(handoff) = &spec.handoff {
                 cell.set_handoff(handoff);
+            }
+            if let Some(ref origin) = spec.resolved_origin {
+                cell.set_origin_consultant(origin);
             }
 
             let now = Utc::now();
@@ -1945,6 +1987,8 @@ mod tests {
                 priority_tier: PriorityTier::Low,
                 reason: "low-yield subtree".to_owned(),
                 handoff: None,
+                origin_consultant: None,
+                resolved_origin: None,
             }],
             snap,
             &author,

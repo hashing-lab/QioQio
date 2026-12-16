@@ -17,6 +17,7 @@ pub mod aspect_exhaustion;
 pub mod brief;
 pub mod carrier;
 pub mod coalesce;
+pub mod council_scoring;
 pub mod curation;
 pub mod dimensions;
 pub mod governance;
@@ -86,6 +87,13 @@ pub use carrier::{
     same_carrier_surface, sole_known_remote_host_from, strip_local_locator_scheme,
 };
 pub use coalesce::{DEFAULT_MAX_SHORT_TOKEN_LEN, ShortToken, split_carrier_and_sub_anchor};
+pub use council_scoring::{
+    COUNCIL_SCOREBOARD_KEY, ConsultantOrigin, CouncilAdjudicationOp, CouncilRoundSeatOutcome,
+    CouncilScoreEvent, CouncilScoreboard, CouncilSeatMeta, CouncilSeatScore, CouncilVerdict,
+    ORIGIN_CONSULTANT_META_KEY, ScoreStatus, WorkerOutcomeAttribution,
+    has_slot_breakthrough_evidence, load_council_scoreboard, mint_attribution_id,
+    resolve_consultant_ref, save_council_scoreboard,
+};
 pub use curation::{
     CURATION_KEY_PREFIX, CurationActor, CurationApplyReport, CurationKind,
     DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,

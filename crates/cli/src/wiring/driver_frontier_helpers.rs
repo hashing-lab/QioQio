@@ -176,6 +176,8 @@ pub(crate) struct SynthesizerDirective {
     #[serde(default)]
     pub brief_updates: Vec<CarrierBriefUpdateSpec>,
     #[serde(default)]
+    pub council_adjudications: Vec<qioqio_plugins::m14_frontier_ledger::CouncilAdjudicationOp>,
+    #[serde(default)]
     pub goal_complete: bool,
     #[serde(default)]
     pub reset_environment: bool,

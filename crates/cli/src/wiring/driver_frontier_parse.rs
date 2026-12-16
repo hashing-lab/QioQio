@@ -7,9 +7,9 @@
 
 use qioqio_plugins::m11_multi_agent_orchestrator::ProbeInvariantInput;
 use qioqio_plugins::m14_frontier_ledger::{
-    CarrierBriefUpdateSpec, FrontierSinkRecord, MergeCellSpec, ReopenCellSpec,
-    ReprioritizeCellSpec, SinkAliasOverlayLine, SliceHandoff, SupersedeEvidenceSpec,
-    UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec,
+    CarrierBriefUpdateSpec, CouncilAdjudicationOp, FrontierSinkRecord, MergeCellSpec,
+    ReopenCellSpec, ReprioritizeCellSpec, SinkAliasOverlayLine, SliceHandoff,
+    SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec,
 };
 use serde_json::{Map, Value};
 
@@ -31,6 +31,8 @@ const LEGACY_KNOWN_KEYS: &[&str] = &[
     "update_artifact_status",
     "topology_edges",
     "brief_updates",
+    "council_adjudications",
+    "council_eval",
     "goal_complete",
     "reset_environment",
     "final_summary",
@@ -454,6 +456,16 @@ fn apply_action_op(
                 Err(e) => dropped.push(format!("op[{idx}](brief): {e}")),
             }
         }
+        "council_eval" | "council_adjudication" | "adjudicate" => {
+            match serde_json::from_value::<CouncilAdjudicationOp>(val) {
+                Ok(spec) if !spec.seat.trim().is_empty() => {
+                    dir.council_adjudications.push(spec);
+                    *accepted_ops += 1;
+                }
+                Ok(_) => dropped.push(format!("op[{idx}](council_eval): empty seat")),
+                Err(e) => dropped.push(format!("op[{idx}](council_eval): {e}")),
+            }
+        }
         "summary" | "commit" => {
             if let Some(gc) = obj.get("goal_complete").and_then(Value::as_bool) {
                 dir.goal_complete = gc;
@@ -617,6 +629,22 @@ fn merge_legacy_object(
                     *accepted_ops += 1;
                 }
                 Err(e) => dropped.push(format!("brief_updates[{i}]: {e}")),
+            }
+        }
+    }
+    if let Some(arr) = map
+        .get("council_adjudications")
+        .or_else(|| map.get("council_eval"))
+        .and_then(Value::as_array)
+    {
+        for (i, item) in arr.iter().enumerate() {
+            match serde_json::from_value::<CouncilAdjudicationOp>(item.clone()) {
+                Ok(spec) if !spec.seat.trim().is_empty() => {
+                    dir.council_adjudications.push(spec);
+                    *accepted_ops += 1;
+                }
+                Ok(_) => dropped.push(format!("council_adjudications[{i}]: empty seat")),
+                Err(e) => dropped.push(format!("council_adjudications[{i}]: {e}")),
             }
         }
     }
@@ -818,5 +846,52 @@ mod tests {
         let err = parse_synthesizer_directive_with_report(bad)
             .expect_err("all-dropped new_slices must fail so repair retry fires");
         assert!(err.contains("all 1 new_slices dropped"));
+    }
+
+    #[test]
+    fn parses_origin_consultant_and_council_eval_jsonl_and_tolerates_malformed_tags() {
+        use qioqio_plugins::m14_frontier_ledger::CouncilVerdict;
+
+        let raw = r#"{"op":"slice","uri":"artifact::blob31","dims":["computation_and_transform"],"trust":"inferred","tier":"critical","origin_consultant":"council-2","hypothesis":"Test composite depth-3 ARX"}
+{"op":"slice","uri":"artifact::other","dims":["dataflow_and_input"],"origin_consultant":{"bad":true}}
+{"op":"reopen","surface":"artifact::blob31","dim":"computation_and_transform","required_new_scope":"depth3_const","origin_consultant":["council-1"]}
+{"op":"reprio","surface":"artifact::other","tier":"high","reason":"promote","origin_consultant":"council-2"}
+{"op":"council_eval","seat":"council-1","verdict":"rejected_contradicts_evidence","reason":"conflicts with ev-2"}
+{"op":"council_eval","seat":"council-2","verdict":"adopted","reason":"novel synthesis path"}
+{"op":"council_eval","seat":"council-3","verdict":"weird_unknown_tag"}
+{"op":"summary","text":"done"}"#;
+
+        let report = parse_synthesizer_directive_with_report(raw).expect("lenient council ops");
+        assert_eq!(report.directive.new_slices.len(), 2);
+        assert_eq!(
+            report.directive.new_slices[0].origin_consultant.as_deref(),
+            Some("council-2")
+        );
+        // Non-string malformed origin_consultant degrades to None without dropping the slice.
+        assert_eq!(report.directive.new_slices[1].origin_consultant, None);
+        assert_eq!(
+            report.directive.reopen_cells[0].origin_consultant.as_deref(),
+            Some("council-1")
+        );
+        assert_eq!(
+            report.directive.reprioritize_cells[0]
+                .origin_consultant
+                .as_deref(),
+            Some("council-2")
+        );
+        assert_eq!(report.directive.council_adjudications.len(), 3);
+        assert_eq!(
+            report.directive.council_adjudications[0].verdict,
+            CouncilVerdict::RejectedContradictsEvidence
+        );
+        assert_eq!(
+            report.directive.council_adjudications[1].verdict,
+            CouncilVerdict::Adopted
+        );
+        assert_eq!(
+            report.directive.council_adjudications[2].verdict,
+            CouncilVerdict::Noted
+        );
+        assert!(report.dropped_items.is_empty());
     }
 }

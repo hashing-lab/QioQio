@@ -2,7 +2,7 @@
 //! single-flight background `Synthesizer` with optimistic `snapshot_version` merge guards
 //! for [`FrontierDriver`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,20 +16,21 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
-    ARTIFACTS_DIR_ENV_VAR, BoundaryAuthor, ClosureProofKind, CurationKind, FrontierCellState,
-    FrontierMatrix, FrontierSinkRecord, FrontierTrust, FrontierWavePhase, PriorityTier,
-    claim_next_pool_cell_with_carriers, count_active_carriers, count_interesting_primitives,
-    current_ledger_version, emit_m14_curation_event, emit_m14_ledger_log,
-    evaluate_aspect_exhaustion_for_cell, extract_target_host, frontier_cell_key,
-    ingest_frontier_records, load_access_edges, load_active_assets, load_active_evidence,
-    load_all_artifacts, load_all_carrier_briefs, load_artifacts, load_protocol_invariants,
-    merge_carrier_brief_delta, merge_frontier_cells_versioned, normalize_host_key,
-    normalize_single_remote_relative_route, record_retirement_curation,
-    refresh_reachability_bottleneck_boosts, register_protocol_invariant_scoped,
-    register_surface_alias_overlay, reopen_frontier_cells_versioned,
-    reprioritize_frontier_cells_versioned, retire_frontier_cells_versioned_with_guard,
-    retire_protocol_invariant, supersede_evidence_versioned, update_artifact_status_versioned,
-    upsert_topology_edges_versioned,
+    ARTIFACTS_DIR_ENV_VAR, BoundaryAuthor, ClosureProofKind, ConsultantOrigin, CurationKind,
+    FrontierCellState, FrontierMatrix, FrontierSinkRecord, FrontierTrust, FrontierWavePhase,
+    ORIGIN_CONSULTANT_META_KEY, PriorityTier, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot,
+    WorkerOutcomeAttribution, claim_next_pool_cell_with_carriers, count_active_carriers,
+    count_interesting_primitives, current_ledger_version, emit_m14_curation_event,
+    emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
+    frontier_cell_key, has_slot_breakthrough_evidence, ingest_frontier_records, load_access_edges,
+    load_active_assets, load_active_evidence, load_all_artifacts, load_all_carrier_briefs,
+    load_artifacts, load_council_scoreboard, load_protocol_invariants, merge_carrier_brief_delta,
+    merge_frontier_cells_versioned, normalize_host_key, normalize_single_remote_relative_route,
+    record_retirement_curation, refresh_reachability_bottleneck_boosts,
+    register_protocol_invariant_scoped, register_surface_alias_overlay,
+    reopen_frontier_cells_versioned, reprioritize_frontier_cells_versioned, resolve_consultant_ref,
+    retire_frontier_cells_versioned_with_guard, retire_protocol_invariant, save_council_scoreboard,
+    supersede_evidence_versioned, update_artifact_status_versioned, upsert_topology_edges_versioned,
 };
 use serde_json::json;
 use tokio::task::{JoinHandle, JoinSet};
@@ -39,7 +40,8 @@ use super::driver_frontier_ast_telemetry::{
     compute_script_diversity_report, inject_diversity_telemetry_into_synth_prompt,
 };
 use super::driver_frontier_council::{
-    CouncilCallParams, inject_council_opinions_into_synth_prompt, run_deep_replan_council,
+    CouncilCallParams, CouncilRoundReport, inject_council_opinions_into_synth_prompt,
+    run_deep_replan_council,
 };
 use super::driver_frontier_helpers::{
     DEFAULT_SYNTH_SPILL_PEEK_CHARS, DEFAULT_SYNTH_SPILL_PEEK_FILES,
@@ -60,6 +62,10 @@ struct CompletedWorkerSlot {
     is_mutating: bool,
     annealing: bool,
     pre_total_cells: usize,
+    slot_started: Instant,
+    pre_ledger_version: u64,
+    pre_breakthrough_version: u64,
+    origin_consultants: Vec<ConsultantOrigin>,
     outcome: ProbeSliceOutcome,
 }
 
@@ -68,6 +74,7 @@ struct BackgroundSynthOutput {
     gear: SynthesizerGear,
     snapshot_version: u64,
     slice_cap: usize,
+    council_round: Option<CouncilRoundReport>,
     result: Result<(TokenUsage, SynthesizerDirective, String)>,
 }
 
@@ -356,6 +363,28 @@ pub(super) async fn run_continuous_frontier_pool(
                 .await
                 .map(|s| s.total)
                 .unwrap_or(0);
+            let slot_started = Instant::now();
+            let pre_ledger_version = current_ledger_version(base_ctx.blackboard.as_ref())
+                .await
+                .unwrap_or(0);
+            let pre_breakthrough_version =
+                read_queue_breakthrough_version(base_ctx.blackboard.as_ref()).await;
+            let mut origin_consultants: Vec<ConsultantOrigin> = Vec::new();
+            let mut seen_attr_ids: HashSet<String> = HashSet::new();
+            for orig in slot
+                .cell
+                .origin_consultant()
+                .into_iter()
+                .chain(
+                    slot.bundled_cells
+                        .iter()
+                        .filter_map(qioqio_plugins::FrontierCell::origin_consultant),
+                )
+            {
+                if seen_attr_ids.insert(orig.attribution_id.clone()) {
+                    origin_consultants.push(orig);
+                }
+            }
             let pump = driver.pump().clone();
             let bb = Arc::clone(&base_ctx.blackboard);
             let parent_sid = base_ctx.session_id.clone();
@@ -420,6 +449,10 @@ pub(super) async fn run_continuous_frontier_pool(
                     is_mutating,
                     annealing,
                     pre_total_cells,
+                    slot_started,
+                    pre_ledger_version,
+                    pre_breakthrough_version,
+                    origin_consultants,
                     outcome,
                 })
             });
@@ -618,6 +651,10 @@ pub(super) async fn run_continuous_frontier_pool(
                     zero_gain_completions = 0;
                 } else {
                     zero_gain_completions = zero_gain_completions.saturating_add(1);
+                }
+
+                if !done.origin_consultants.is_empty() {
+                    record_council_slot_outcome(base_ctx, &done).await;
                 }
 
                 if driver.is_target_goal_satisfied(base_ctx).await? {
@@ -862,10 +899,10 @@ async fn spawn_background_synthesizer(
 
     Ok(tokio::spawn(async move {
         let synth_agent = AgentId::from_string("frontier-synthesizer");
-        let (effective_prompt, council_usage) = if council_consultants.is_empty() {
-            (synth_prompt, TokenUsage::default())
+        let (effective_prompt, council_usage, council_round) = if council_consultants.is_empty() {
+            (synth_prompt, TokenUsage::default(), None)
         } else {
-            let (opinions, c_usage) = run_deep_replan_council(
+            let report = run_deep_replan_council(
                 &council_consultants,
                 session.as_ref(),
                 CouncilCallParams {
@@ -877,10 +914,9 @@ async fn spawn_background_synthesizer(
                 },
             )
             .await;
-            (
-                inject_council_opinions_into_synth_prompt(&synth_prompt, &opinions),
-                c_usage,
-            )
+            let injected = inject_council_opinions_into_synth_prompt(&synth_prompt, &report.opinions);
+            let usage = report.total_usage;
+            (injected, usage, Some(report))
         };
         let mut result = complete_synthesizer_with_repair(
             llm.as_ref(),
@@ -908,6 +944,7 @@ async fn spawn_background_synthesizer(
             gear,
             snapshot_version,
             slice_cap: effective_slice_cap,
+            council_round,
             result,
         }
     }))
@@ -938,6 +975,7 @@ async fn run_synthesizer_snapshot(
                 gear: SynthesizerGear::for_trigger(trigger_reason),
                 snapshot_version: last_synthesized_version,
                 slice_cap: driver.config().max_slices_per_synthesis.max(1),
+                council_round: None,
                 result: Err(anyhow::anyhow!("synthesizer task join error: {err}")),
             },
         },
@@ -946,6 +984,7 @@ async fn run_synthesizer_snapshot(
             gear: SynthesizerGear::for_trigger(trigger_reason),
             snapshot_version: last_synthesized_version,
             slice_cap: driver.config().max_slices_per_synthesis.max(1),
+            council_round: None,
             result: Err(err),
         },
     }
@@ -967,6 +1006,23 @@ async fn handle_synth_output(
     goal_reached: &mut bool,
 ) -> Result<bool> {
     let synth_agent = AgentId::from_string("frontier-synthesizer");
+    // Stage (a): record council round availability/latency/usage even if Lead transiently fails.
+    let council_context = if let Some(ref round) = synth_out.council_round {
+        if !round.seat_outcomes.is_empty() {
+            let mut board = load_council_scoreboard(base_ctx.blackboard.as_ref())
+                .await
+                .unwrap_or_default();
+            let round_seq = board.record_council_round(&round.seat_outcomes);
+            let _ = save_council_scoreboard(base_ctx.blackboard.as_ref(), &board, &synth_agent)
+                .await;
+            Some((round_seq, round.active_seats()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (usage, mut directive, final_raw) = match synth_out.result {
         Ok(ok) => ok,
         Err(err) => {
@@ -981,6 +1037,18 @@ async fn handle_synth_output(
             return Ok(false);
         }
     };
+
+    // Stage (b.1): resolve and stamp `ConsultantOrigin` onto Lead-adopted slices, reopens, and
+    // promoted (`High`/`Critical`) reprioritizations before applying mutations.
+    let mut adopted_by_seat: BTreeMap<String, u64> = BTreeMap::new();
+    if let Some((round_seq, ref active_seats)) = council_context {
+        stamp_directive_consultant_origins(
+            &mut directive,
+            round_seq,
+            active_seats,
+            &mut adopted_by_seat,
+        );
+    }
 
     match synth_out.gear {
         SynthesizerGear::DeepReplan => *consecutive_incremental_synths = 0,
@@ -1406,6 +1474,20 @@ async fn handle_synth_output(
         }
     }
 
+    // Stage (b.2): persist Lead adjudication verdicts & effective adopted counts on scoreboard.
+    if let Some((round_seq, ref active_seats)) = council_context {
+        let mut board = load_council_scoreboard(base_ctx.blackboard.as_ref())
+            .await
+            .unwrap_or_default();
+        board.record_lead_adjudication(
+            round_seq,
+            active_seats,
+            &adopted_by_seat,
+            &directive.council_adjudications,
+        );
+        let _ = save_council_scoreboard(base_ctx.blackboard.as_ref(), &board, &synth_agent).await;
+    }
+
     for inv in &directive.new_invariants {
         if let Ok(saved) = register_protocol_invariant_scoped(
             base_ctx.blackboard.as_ref(),
@@ -1652,4 +1734,220 @@ async fn save_persisted_incremental_synths(
             author.clone(),
         ))
         .await;
+}
+
+async fn read_queue_breakthrough_version(store: &dyn qioqio_core::BlackboardStore) -> u64 {
+    store
+        .read(QUEUE_SNAPSHOT_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|entry| serde_json::from_value::<QueuePrioritySnapshot>(entry.value).ok())
+        .map(|snap| snap.breakthrough_version)
+        .unwrap_or(0)
+}
+
+fn stamp_directive_consultant_origins(
+    directive: &mut SynthesizerDirective,
+    round_seq: u64,
+    active_seats: &[qioqio_plugins::m14_frontier_ledger::CouncilSeatMeta],
+    adopted_by_seat: &mut BTreeMap<String, u64>,
+) {
+    for slice in &mut directive.new_slices {
+        if let Some(raw) = slice.origin_consultant.as_deref()
+            && let Some(seat) = resolve_consultant_ref(raw, active_seats)
+        {
+            let origin = ConsultantOrigin::from_seat(seat, round_seq, &slice.uri);
+            if let Ok(val) = serde_json::to_value(&origin) {
+                let map = slice
+                    .meta
+                    .get_or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                if let Some(obj) = map.as_object_mut() {
+                    obj.insert(ORIGIN_CONSULTANT_META_KEY.to_owned(), val);
+                }
+            }
+            *adopted_by_seat.entry(seat.seat_key.clone()).or_insert(0) += 1;
+        }
+    }
+    for spec in &mut directive.reopen_cells {
+        if let Some(raw) = spec.origin_consultant.as_deref()
+            && let Some(seat) = resolve_consultant_ref(raw, active_seats)
+        {
+            let target = format!("{}:{}", spec.surface, spec.required_new_scope);
+            spec.resolved_origin = Some(ConsultantOrigin::from_seat(seat, round_seq, &target));
+            *adopted_by_seat.entry(seat.seat_key.clone()).or_insert(0) += 1;
+        }
+    }
+    for spec in &mut directive.reprioritize_cells {
+        if matches!(spec.priority_tier, PriorityTier::High | PriorityTier::Critical)
+            && let Some(raw) = spec.origin_consultant.as_deref()
+            && let Some(seat) = resolve_consultant_ref(raw, active_seats)
+        {
+            spec.resolved_origin =
+                Some(ConsultantOrigin::from_seat(seat, round_seq, &spec.surface));
+            *adopted_by_seat.entry(seat.seat_key.clone()).or_insert(0) += 1;
+        }
+    }
+}
+
+async fn record_council_slot_outcome(base_ctx: &ExecutionContext, done: &CompletedWorkerSlot) {
+    let bb = base_ctx.blackboard.as_ref();
+    let elapsed_secs = done.slot_started.elapsed().as_secs_f64();
+    let env_error = matches!(done.outcome.new_state, FrontierCellState::EnvError { .. })
+        || done.outcome.downgraded_to_env_error;
+
+    let slot_breakthrough = if env_error {
+        false
+    } else {
+        let verified_state = matches!(done.outcome.new_state, FrontierCellState::Verified { .. });
+        let fresh_bt_ev = has_slot_breakthrough_evidence(
+            bb,
+            done.pre_ledger_version,
+            &done.outcome.evidence_event_id,
+            &done.outcome.surface_key,
+        )
+        .await
+        .unwrap_or(false);
+        let post_bt_v = if done.outcome.verified_facts_added > 0 {
+            read_queue_breakthrough_version(bb).await
+        } else {
+            done.pre_breakthrough_version
+        };
+        verified_state || fresh_bt_ev || post_bt_v > done.pre_breakthrough_version
+    };
+
+    let has_gain = !env_error
+        && (done.outcome.verified_facts_added > 0
+            || done.outcome.invariants_added > 0
+            || done.outcome.reopened_cells > 0
+            || slot_breakthrough);
+
+    let attr = WorkerOutcomeAttribution {
+        surface: done.outcome.surface_key.clone(),
+        facts_added: done.outcome.verified_facts_added,
+        has_gain,
+        breakthrough: slot_breakthrough,
+        elapsed_secs,
+        env_error,
+    };
+
+    let mut board = load_council_scoreboard(bb).await.unwrap_or_default();
+    let mut changed = false;
+    for origin in &done.origin_consultants {
+        if board.record_worker_outcome(origin, &attr) {
+            changed = true;
+        }
+    }
+    if changed {
+        let synth_agent = AgentId::from_string("frontier-synthesizer");
+        let _ = save_council_scoreboard(bb, &board, &synth_agent).await;
+    }
+}
+
+#[cfg(test)]
+mod council_attribution_tests {
+    use super::*;
+    use qioqio_core::InMemoryBlackboardStore;
+    use qioqio_plugins::m14_frontier_ledger::{
+        CouncilAdjudicationOp, CouncilRoundSeatOutcome, CouncilSeatMeta, CouncilVerdict,
+        ScoreStatus,
+    };
+
+    #[tokio::test]
+    async fn stamp_and_score_end_to_end_across_slice_and_worker_outcomes() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("frontier-synthesizer");
+        let seats = vec![
+            CouncilSeatMeta::new("council-1", "glm-5.4", "premise_loop_auditor"),
+            CouncilSeatMeta::new("council-2", "deepseek-flash", "clean_room_constructor"),
+        ];
+
+        let mut board = load_council_scoreboard(&store).await.unwrap();
+        let r1 = board.record_council_round(&[
+            CouncilRoundSeatOutcome {
+                seat: seats[0].clone(),
+                ok: true,
+                latency_ms: 8000,
+                output_chars: 1400,
+                input_tokens: 2000,
+                output_tokens: 500,
+                cached_tokens: 0,
+                error_kind: None,
+            },
+            CouncilRoundSeatOutcome {
+                seat: seats[1].clone(),
+                ok: true,
+                latency_ms: 4000,
+                output_chars: 2200,
+                input_tokens: 2000,
+                output_tokens: 700,
+                cached_tokens: 1500,
+                error_kind: None,
+            },
+        ]);
+
+        let mut dir = SynthesizerDirective {
+            new_slices: vec![FrontierSinkRecord {
+                uri: "local://work/target_blob".to_owned(),
+                dims: vec!["computation_and_transform".to_owned()],
+                trust: FrontierTrust::Inferred,
+                priority_tier: Some(PriorityTier::Critical),
+                origin_consultant: Some("council-2".to_owned()),
+                ..Default::default()
+            }],
+            council_adjudications: vec![CouncilAdjudicationOp {
+                seat: "council-1".to_owned(),
+                verdict: CouncilVerdict::RejectedContradictsEvidence,
+                reason: Some("contradicts ev-1".to_owned()),
+            }],
+            ..SynthesizerDirective::default()
+        };
+
+        let mut adopted = BTreeMap::new();
+        stamp_directive_consultant_origins(&mut dir, r1, &seats, &mut adopted);
+        assert_eq!(adopted.get(&seats[1].seat_key).copied(), Some(1));
+        assert!(dir.new_slices[0].meta.as_ref().unwrap().get(ORIGIN_CONSULTANT_META_KEY).is_some());
+
+        ingest_frontier_records(
+            &store,
+            &dir.new_slices,
+            &["computation_and_transform"],
+            Some("ev-synth-1"),
+            &author,
+        )
+        .await
+        .unwrap();
+        let cell = FrontierMatrix::get_cell(&store, "work/target_blob", "computation_and_transform")
+            .await
+            .unwrap()
+            .expect("ingested slice cell");
+        let origin = cell
+            .origin_consultant()
+            .expect("ingested cell must preserve origin_consultant");
+        assert_eq!(origin.seat_key, seats[1].seat_key);
+
+        board.record_lead_adjudication(r1, &seats, &adopted, &dir.council_adjudications);
+        board.record_worker_outcome(
+            &origin,
+            &WorkerOutcomeAttribution {
+                surface: cell.surface_key.clone(),
+                facts_added: 2,
+                has_gain: true,
+                breakthrough: true,
+                elapsed_secs: 24.0,
+                env_error: false,
+            },
+        );
+        save_council_scoreboard(&store, &board, &author)
+            .await
+            .unwrap();
+
+        let reloaded = load_council_scoreboard(&store).await.unwrap();
+        let s_ds = &reloaded.seats[&seats[1].seat_key];
+        let s_glm = &reloaded.seats[&seats[0].seat_key];
+        assert_eq!(s_ds.status, ScoreStatus::Scored);
+        assert_eq!(s_ds.net_score, Some(85.0));
+        assert_eq!(s_glm.status, ScoreStatus::Scored);
+        assert_eq!(s_glm.net_score, Some(-15.0));
+    }
 }

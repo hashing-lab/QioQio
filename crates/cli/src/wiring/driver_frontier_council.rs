@@ -25,6 +25,7 @@ use qioqio_core::{
     LlmProvider, LlmRequest, ReasoningEffort, SessionState, TokenUsage, ToolSpec,
 };
 use qioqio_plugins::LivenessTracker;
+use qioqio_plugins::m14_frontier_ledger::{CouncilRoundSeatOutcome, CouncilSeatMeta};
 use tokio::task::JoinSet;
 
 use super::driver_frontier_helpers::complete_via_stream;
@@ -201,6 +202,21 @@ Do NOT guess individual parameters. Propose 1-2 method-level pivots (e.g., switc
     )
 }
 
+/// Full report from one parallel `DeepReplan` council fanout round, combining successful peer
+/// opinions with per-seat availability, latency, and token telemetry for contribution scoring.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CouncilRoundReport {
+    pub opinions: Vec<CouncilOpinion>,
+    pub seat_outcomes: Vec<CouncilRoundSeatOutcome>,
+    pub total_usage: TokenUsage,
+}
+
+impl CouncilRoundReport {
+    pub(crate) fn active_seats(&self) -> Vec<CouncilSeatMeta> {
+        self.seat_outcomes.iter().map(|o| o.seat.clone()).collect()
+    }
+}
+
 /// Injects untruncated peer-review opinions into the Lead `DeepReplan` Synthesizer prompt under
 /// Anti-Consensus, Anti-False-Rejection, and Explore Portfolio Quota adjudication rules.
 pub(crate) fn inject_council_opinions_into_synth_prompt(
@@ -217,6 +233,7 @@ pub(crate) fn inject_council_opinions_into_synth_prompt(
         - Anti-Consensus: Agreement across models on a familiar direction is a WEAK signal (often a shared high-prior trap). Prioritize orthogonal novelty over vote count.\n\
         - Anti-False-Rejection: Do NOT reject a novel explore proposal merely because it is not yet proven; rejecting an orthogonal proposal requires citing a directly contradicting `evidence_id` or an already-exhaustive `disproved_boundary`. Consistent-with-evidence hypotheses are admissible.\n\
         - Explore Portfolio Quota: Reserve at least 1-2 `critical`/`high` `slice` or `reopen` ops for premise-breaking orthogonal proposals (with explicit positive `hypothesis` contracts) rather than spending all slots refining already-stalled lines.\n\
+        - Contribution Attribution: On any `slice`, `reopen`, or promoted (`high`/`critical`) `reprio` op adopted from a consultant, include `\"origin_consultant\":\"<label>\"` (e.g. `\"council-1\"`; omit for Lead-originated ops). Optionally emit at most one compact `{\"op\":\"council_eval\",\"seat\":\"<label>\",\"verdict\":\"adopted|rejected_duplicate|rejected_contradicts_evidence|noted\",\"reason\":\"<=120 chars\"}` per seat.\n\
         You remain the single authoritative Action-Tagged JSONL emitter.\n",
     );
     for op in opinions {
@@ -249,9 +266,9 @@ pub(crate) async fn run_deep_replan_council(
     consultants: &[CouncilConsultant],
     session: &dyn SessionState,
     params: CouncilCallParams<'_>,
-) -> (Vec<CouncilOpinion>, TokenUsage) {
+) -> CouncilRoundReport {
     if consultants.is_empty() {
-        return (Vec::new(), TokenUsage::default());
+        return CouncilRoundReport::default();
     }
 
     let total = consultants.len();
@@ -305,6 +322,7 @@ pub(crate) async fn run_deep_replan_council(
     }
 
     let mut ordered: Vec<(usize, CouncilOpinion)> = Vec::new();
+    let mut ordered_outcomes: Vec<(usize, CouncilRoundSeatOutcome)> = Vec::new();
     let mut total_usage = TokenUsage::default();
     let mut diagnostics: Vec<String> = Vec::new();
     while let Some(joined) = set.join_next().await {
@@ -312,16 +330,43 @@ pub(crate) async fn run_deep_replan_council(
             Ok((idx, role, label, model, elapsed_ms, Ok(Ok(resp)))) => {
                 total_usage.accumulate(&resp.usage);
                 let trimmed = resp.content.trim();
+                let chars = trimmed.chars().count() as u64;
+                let seat = CouncilSeatMeta::new(label.clone(), model.clone(), role.as_str());
                 if trimmed.is_empty() {
                     diagnostics.push(format!(
                         "{label}[{}]({model}): empty ({elapsed_ms}ms)",
                         role.as_str()
                     ));
+                    ordered_outcomes.push((
+                        idx,
+                        CouncilRoundSeatOutcome {
+                            seat,
+                            ok: false,
+                            latency_ms: elapsed_ms as u64,
+                            output_chars: 0,
+                            input_tokens: resp.usage.input_tokens,
+                            output_tokens: resp.usage.output_tokens,
+                            cached_tokens: resp.usage.cached_tokens,
+                            error_kind: Some("empty".to_owned()),
+                        },
+                    ));
                 } else {
                     diagnostics.push(format!(
-                        "{label}[{}]({model}): ok {} chars ({elapsed_ms}ms) | {trimmed}",
-                        role.as_str(),
-                        trimmed.chars().count()
+                        "{label}[{}]({model}): ok {chars} chars ({elapsed_ms}ms) | {trimmed}",
+                        role.as_str()
+                    ));
+                    ordered_outcomes.push((
+                        idx,
+                        CouncilRoundSeatOutcome {
+                            seat,
+                            ok: true,
+                            latency_ms: elapsed_ms as u64,
+                            output_chars: chars,
+                            input_tokens: resp.usage.input_tokens,
+                            output_tokens: resp.usage.output_tokens,
+                            cached_tokens: resp.usage.cached_tokens,
+                            error_kind: None,
+                        },
                     ));
                     ordered.push((
                         idx,
@@ -334,13 +379,41 @@ pub(crate) async fn run_deep_replan_council(
                     ));
                 }
             }
-            Ok((_, role, label, model, elapsed_ms, Ok(Err(err)))) => {
+            Ok((idx, role, label, model, elapsed_ms, Ok(Err(err)))) => {
+                let seat = CouncilSeatMeta::new(label.clone(), model.clone(), role.as_str());
+                ordered_outcomes.push((
+                    idx,
+                    CouncilRoundSeatOutcome {
+                        seat,
+                        ok: false,
+                        latency_ms: elapsed_ms as u64,
+                        output_chars: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_tokens: 0,
+                        error_kind: Some("error".to_owned()),
+                    },
+                ));
                 diagnostics.push(format!(
                     "{label}[{}]({model}): err ({elapsed_ms}ms): {err}",
                     role.as_str()
                 ));
             }
-            Ok((_, role, label, model, elapsed_ms, Err(_))) => {
+            Ok((idx, role, label, model, elapsed_ms, Err(_))) => {
+                let seat = CouncilSeatMeta::new(label.clone(), model.clone(), role.as_str());
+                ordered_outcomes.push((
+                    idx,
+                    CouncilRoundSeatOutcome {
+                        seat,
+                        ok: false,
+                        latency_ms: elapsed_ms as u64,
+                        output_chars: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_tokens: 0,
+                        error_kind: Some("timeout".to_owned()),
+                    },
+                ));
                 diagnostics.push(format!(
                     "{label}[{}]({model}): timeout ({elapsed_ms}ms)",
                     role.as_str()
@@ -353,7 +426,10 @@ pub(crate) async fn run_deep_replan_council(
     }
 
     ordered.sort_by_key(|(idx, _)| *idx);
+    ordered_outcomes.sort_by_key(|(idx, _)| *idx);
     let opinions: Vec<CouncilOpinion> = ordered.into_iter().map(|(_, op)| op).collect();
+    let seat_outcomes: Vec<CouncilRoundSeatOutcome> =
+        ordered_outcomes.into_iter().map(|(_, o)| o).collect();
 
     let council_agent = AgentId::from_string("frontier-council");
     let _ = session
@@ -375,7 +451,11 @@ pub(crate) async fn run_deep_replan_council(
         ))
         .await;
 
-    (opinions, total_usage)
+    CouncilRoundReport {
+        opinions,
+        seat_outcomes,
+        total_usage,
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +538,8 @@ Return ONLY Action-Tagged JSONL (one flat JSON object per line):\n{\"op\":\"summ
         assert!(injected.contains("Anti-Consensus"));
         assert!(injected.contains("Anti-False-Rejection"));
         assert!(injected.contains("Explore Portfolio Quota"));
+        assert!(injected.contains("origin_consultant"));
+        assert!(injected.contains("council_eval"));
         assert!(
             injected.ends_with(
                 "\nReturn ONLY Action-Tagged JSONL (one flat JSON object per line):\n{\"op\":\"summary\",\"text\":\"ok\"}"
@@ -498,7 +580,7 @@ Return ONLY Action-Tagged JSONL (one flat JSON object per line):\n{\"op\":\"summ
             },
         ];
 
-        let (opinions, usage) = run_deep_replan_council(
+        let report = run_deep_replan_council(
             &consultants,
             &session,
             CouncilCallParams {
@@ -511,10 +593,19 @@ Return ONLY Action-Tagged JSONL (one flat JSON object per line):\n{\"op\":\"summ
         )
         .await;
 
-        assert_eq!(opinions.len(), 2);
-        assert_eq!(opinions[0].role, CouncilRole::PremiseLoopAuditor);
-        assert_eq!(opinions[1].role, CouncilRole::ReverseConstraintReasoner);
-        assert_eq!(usage.input_tokens, 200);
-        assert_eq!(usage.output_tokens, 80);
+        assert_eq!(report.opinions.len(), 2);
+        assert_eq!(report.opinions[0].role, CouncilRole::PremiseLoopAuditor);
+        assert_eq!(
+            report.opinions[1].role,
+            CouncilRole::ReverseConstraintReasoner
+        );
+        assert_eq!(report.total_usage.input_tokens, 200);
+        assert_eq!(report.total_usage.output_tokens, 80);
+        assert_eq!(report.seat_outcomes.len(), 3);
+        assert!(report.seat_outcomes[0].ok);
+        assert!(!report.seat_outcomes[1].ok);
+        assert_eq!(report.seat_outcomes[1].error_kind.as_deref(), Some("error"));
+        assert!(report.seat_outcomes[2].ok);
+        assert_eq!(report.seat_outcomes[0].input_tokens, 100);
     }
 }
