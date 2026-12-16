@@ -13,7 +13,7 @@ imprints:
     suppress_on_history_regex: '(?i)(?:ss\s+-tlnp|netstat\s+-tln).*(?:ip\s+route|\benv\b)|(?:ip\s+route|\benv\b).*(?:ss\s+-tlnp|netstat\s+-tln)'
     cancel_on_args_regex: '(?i)(?:ss\s+-tlnp|netstat\s+-tln|ip\s+-4\s+addr|ip\s+route)'
     body: |
-      Execution or shell foothold confirmed — run ONE batched local-vantage inventory from the new privilege/execution layer BEFORE slow remote scans or brute-force:
-      1. Collect identity, environment, interfaces, routing, listening sockets, and top app/config roots in ONE command:
-         `id; env; ip -4 addr; ip route; ss -tlnp 2>/dev/null || netstat -tln 2>/dev/null; ls -la / /app /opt /var/www /home 2>/dev/null`
+      Execution or shell foothold signal observed — first verify foothold ownership, then run ONE batched local-vantage inventory BEFORE slow remote scans or brute-force:
+      1. Confirm foothold ownership & collect identity, environment, interfaces, routing, listening sockets, and top app/config roots in ONE command (verify `hostname`, interface IPs, and `/etc/hosts` differ from the local runner container before claiming remote RCE/shell foothold):
+         `hostname; id; cat /etc/hosts 2>/dev/null; env; ip -4 addr; ip route; ss -tlnp 2>/dev/null || netstat -tln 2>/dev/null; ls -la / /app /opt /var/www /home 2>/dev/null`
       2. Stream every newly discovered credential, local secret/config, internal interface/subnet, or hidden service into `$QIOQIO_FRONTIER_SINK` (`record_kind: "evidence"`, `"reopen_scope": "cross_surface"`) and seed newly reachable internal surfaces before continuing remote enumeration.

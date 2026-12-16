@@ -35,5 +35,7 @@ Strictly defensive/audit-oriented checklists for assessing network segmentation,
   - Audit `Run`/`RunOnce` keys, Startup folders, Winlogon keys, and service `ImagePath` (diff via Sysinternals Autoruns exports).
   - Audit Scheduled Tasks (action path, trigger, run-as principal) and WMI permanent event subscriptions (`EventFilter`, `EventConsumer`, `FilterToConsumerBinding`).
 - **Verification & detection loop**:
+  - **Foothold ownership verification**: Before treating shell or RCE output as remote target execution, verify `hostname`, interface IPs (`ip -4 addr`), and `/etc/hosts` differ from the local runner container.
+  - **Untrusted target repository hygiene**: Inspect `.git/hooks`, `Makefile`, `package.json`, and module top-level code BEFORE running `git checkout`, `make`, `npm install`, or `python3 -c "import ..."` on untrusted downloaded repos.
   - Diff against per-role golden baselines (autostarts, listeners, local accounts, packages, `sudoers`); enforce offline-hashed FIM (`AIDE`/`Wazuh`/`Tripwire`/EDR).
   - Verify binary signatures and package integrity (`rpm -Va`, `debsums`), prioritizing unsigned or user-writable-path autostarts; monitor process trees (Sysmon/`auditd`/eBPF) for web/DB/Office spawning shells, and audit UID-0 / local-admin / `sudoers` changes against IAM before isolating, preserving evidence, restoring baseline, and codifying detection rules.

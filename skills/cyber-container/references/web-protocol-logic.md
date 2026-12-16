@@ -27,3 +27,14 @@ Use this Stage-3 reference when auditing web applications, APIs, auth/session la
 ## 5. GraphQL & WebSocket Contracts
 - **GraphQL**: Check introspection exposure, query depth / alias count / complexity limits, batching behavior, and per-resolver object-level authorization (not just top-level query gating).
 - **WebSocket lifecycle**: Check handshake `Origin` validation, max frame payload enforcement, per-message schema/auth validation, and token expiration/revocation propagation on long-lived connections.
+
+## 6. Recon Hygiene, Honeypot Early-Stop & No-Egress RCE Exfiltration
+- **First-hop redirect inspection**: Perform initial HTTP recon without auto-following redirects (`allow_redirects=False` / `curl -sS -i` without `-L`) to capture `3xx Location`, `Set-Cookie`, and intermediate proxy headers; follow redirects deliberately afterward so legitimate OAuth/SSO/login chains work intact.
+- **Dynamic honeypot / tarpit early-stop**: Probe 2–3 random nonexistent paths or bogus credentials first; if status, size, and body structure stay identical across random invalid inputs, stop brute-forcing immediately, record the wildcard baseline, and pivot.
+- **Target-safe scan pacing**: Rate-limit live template scanners and network fuzzers (e.g. `nuclei -rl 20 -c 10 -etags dos,fuzz`, bounded `ffuf -rate`) against target services; never throttle local offline cracking or binary compute.
+- **5-way no-egress RCE exfiltration checklist**:
+  1. Write output to a readable webroot or static assets directory and fetch over HTTP.
+  2. Inline echo via HTTP response body, custom header, or triggered error message.
+  3. Timing (`sleep`) or boolean status/branch side-channel.
+  4. `Content-Length` / response-size differential encoding.
+  5. Append to or inspect a readable application, access, or static log file.
