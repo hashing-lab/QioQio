@@ -370,6 +370,7 @@ fn resolve_override_env_llm_chain_with(
     fallback_label: &'static str,
     last_resort_label: &'static str,
     base_chain: Option<&EnvLlmChainSpec>,
+    cascade_to_base: bool,
 ) -> Option<EnvLlmChainSpec> {
     let base_primary = base_chain.map(EnvLlmChainSpec::primary);
     let base_proto = base_primary.map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
@@ -413,8 +414,12 @@ fn resolve_override_env_llm_chain_with(
         push_unique_tier(&mut tiers, lr);
     }
     // Cascade automatically into the base failover chain (e.g. glm-5.4 -> glm-5.3 -> fallback)
-    // so quota exhaustion or model-specific failures never strand the synthesizer.
-    if let Some(base) = base_chain {
+    // for critical roles (Synthesizer / DeepReplan) so quota exhaustion never strands planning.
+    // Advisory council seats opt out (`cascade_to_base = false`) so an exhausted peer channel is
+    // cleanly skipped rather than silently impersonating the base model.
+    if cascade_to_base
+        && let Some(base) = base_chain
+    {
         for tier in &base.tiers {
             push_unique_tier(&mut tiers, tier.clone());
         }
@@ -470,6 +475,7 @@ pub fn resolve_synth_env_llm_chain_with(
         "synth-fallback",
         "synth-last-resort",
         base.as_ref(),
+        true,
     )
 }
 
@@ -499,6 +505,7 @@ pub fn resolve_deep_replan_env_llm_chain_with(
         "deep-replan-fallback",
         "deep-replan-last-resort",
         synth_or_primary.as_ref(),
+        true,
     )
 }
 
@@ -534,6 +541,7 @@ pub fn resolve_council_env_llm_chains_with(
             "council-fallback",
             "council-last-resort",
             base.as_ref(),
+            false,
         ) {
             let p = chain.primary();
             let sig = (
@@ -572,7 +580,7 @@ pub fn resolve_council_env_llm_chains_with(
                 continue;
             }
             seen.push(sig);
-            let mut tiers = Vec::with_capacity(base_chain.tiers.len() + 1);
+            let mut tiers = Vec::with_capacity(1);
             push_unique_tier(
                 &mut tiers,
                 EnvLlmTier {
@@ -583,9 +591,6 @@ pub fn resolve_council_env_llm_chains_with(
                     api_key: base_primary.api_key.clone(),
                 },
             );
-            for tail in &base_chain.tiers {
-                push_unique_tier(&mut tiers, tail.clone());
-            }
             let idx = members.len() + 1;
             members.push(CouncilMemberSpec {
                 label: format!("council-{idx}"),
@@ -1014,12 +1019,21 @@ mod tests {
             members[1].chain.primary().api_key.as_deref(),
             Some("sk-glm-primary-1234")
         );
-        let tail_models: Vec<&str> = members[1]
+        // Advisory council seats stay isolated on their own configured channel (no silent cascade
+        // into base tiers) so an out-of-quota peer channel is cleanly skipped without impersonation.
+        let seat0_models: Vec<&str> = members[0]
             .chain
             .tiers
             .iter()
             .map(|t| t.model.as_str())
             .collect();
-        assert_eq!(tail_models, vec!["glm-5.4", "glm-5.3", "deepseek-4.1-flash"]);
+        assert_eq!(seat0_models, vec!["peer-reasoner"]);
+        let seat1_models: Vec<&str> = members[1]
+            .chain
+            .tiers
+            .iter()
+            .map(|t| t.model.as_str())
+            .collect();
+        assert_eq!(seat1_models, vec!["glm-5.4"]);
     }
 }

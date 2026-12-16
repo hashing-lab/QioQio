@@ -381,6 +381,18 @@ pub(crate) async fn run_deep_replan_council(
             }
             Ok((idx, role, label, model, elapsed_ms, Ok(Err(err)))) => {
                 let seat = CouncilSeatMeta::new(label.clone(), model.clone(), role.as_str());
+                let err_lower = err.to_string().to_ascii_lowercase();
+                let is_quota_or_auth = err_lower.contains("402")
+                    || err_lower.contains("401")
+                    || err_lower.contains("403")
+                    || err_lower.contains("insufficient")
+                    || err_lower.contains("quota")
+                    || err_lower.contains("balance");
+                let error_kind = if is_quota_or_auth {
+                    "skipped_quota"
+                } else {
+                    "error"
+                };
                 ordered_outcomes.push((
                     idx,
                     CouncilRoundSeatOutcome {
@@ -391,13 +403,20 @@ pub(crate) async fn run_deep_replan_council(
                         input_tokens: 0,
                         output_tokens: 0,
                         cached_tokens: 0,
-                        error_kind: Some("error".to_owned()),
+                        error_kind: Some(error_kind.to_owned()),
                     },
                 ));
-                diagnostics.push(format!(
-                    "{label}[{}]({model}): err ({elapsed_ms}ms): {err}",
-                    role.as_str()
-                ));
+                if is_quota_or_auth {
+                    diagnostics.push(format!(
+                        "{label}[{}]({model}): skipped_quota ({elapsed_ms}ms)",
+                        role.as_str()
+                    ));
+                } else {
+                    diagnostics.push(format!(
+                        "{label}[{}]({model}): err ({elapsed_ms}ms): {err}",
+                        role.as_str()
+                    ));
+                }
             }
             Ok((idx, role, label, model, elapsed_ms, Err(_))) => {
                 let seat = CouncilSeatMeta::new(label.clone(), model.clone(), role.as_str());

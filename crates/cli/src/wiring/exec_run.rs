@@ -655,11 +655,23 @@ pub(super) async fn exec_run_inner(
         };
         let mut council_consultants = Vec::new();
         if mock_script.is_none() {
+            let primary_url = super::llm_chain::resolve_env_llm_chain()
+                .map(|c| c.primary().url.trim_end_matches('/').to_ascii_lowercase());
             for member in super::llm_chain::resolve_council_env_llm_chains() {
+                let same_host = primary_url.as_deref()
+                    == Some(
+                        member
+                            .chain
+                            .primary()
+                            .url
+                            .trim_end_matches('/')
+                            .to_ascii_lowercase()
+                            .as_str(),
+                    );
                 let (pool, _) = super::llm_chain::build_env_llm_pool(
                     &profile,
                     &member.chain,
-                    Some(Arc::clone(&shared_rl_tracker)),
+                    same_host.then(|| Arc::clone(&shared_rl_tracker)),
                 )?;
                 let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
                     qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone()),
