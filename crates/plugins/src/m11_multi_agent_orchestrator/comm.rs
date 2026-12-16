@@ -1216,13 +1216,15 @@ impl SubagentCommHub {
                 _ = &mut inbox_fut, if wake_on_message => {}
                 _ = tokio::time::sleep(remaining) => {
                     accumulated_messages.extend(self.take_undelivered_messages(filter));
-                    let final_subs = self.snapshot(filter);
+                    let (final_subs, has_new_completion) =
+                        self.snapshot_with_completion_check(filter, after_seq);
                     let still_running = final_subs
                         .iter()
                         .any(|s| s.status == SubagentStatus::Running);
+                    let timed_out = still_running && !(wait_any && has_new_completion);
                     return Ok(build_result(
                         !still_running && !final_subs.is_empty(),
-                        still_running,
+                        timed_out,
                         final_subs,
                         accumulated_messages,
                     ));

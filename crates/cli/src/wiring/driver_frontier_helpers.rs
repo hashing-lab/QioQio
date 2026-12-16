@@ -446,7 +446,7 @@ pub(crate) async fn complete_synthesizer_with_repair(
     .await?;
     let mut usage = resp.usage;
 
-    let (directive, final_raw) = match parse_synthesizer_directive_with_deferred_report(&resp.content) {
+    let (directive, final_raw) = match super::driver_frontier_parse::parse_synthesizer_directive_with_report(&resp.content) {
         Ok(report) => {
             if !report.dropped_items.is_empty() || report.repaired_deterministically {
                 emit_m14_ledger_log(
@@ -490,7 +490,7 @@ pub(crate) async fn complete_synthesizer_with_repair(
             match complete_via_stream(llm, repair_req, None, None, params.liveness).await {
                 Ok(repaired) => {
                     usage.accumulate(&repaired.usage);
-                    match parse_synthesizer_directive_with_deferred_report(&repaired.content) {
+                    match super::driver_frontier_parse::parse_synthesizer_directive_with_report(&repaired.content) {
                         Ok(report) => {
                             if !report.dropped_items.is_empty() {
                                 emit_m14_ledger_log(
@@ -606,212 +606,6 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
     }
 }
 
-fn is_defer_alt_op_name(op: &str) -> bool {
-    matches!(
-        op.trim().to_ascii_lowercase().as_str(),
-        "defer_alt" | "defer_alternative" | "deferred_alternative" | "defer_alternatives"
-    )
-}
-
-fn parse_deferred_alt_item(val: &serde_json::Value) -> Result<DeferredAlternativeSpec, String> {
-    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(DeferredAlternativeSpec {
-            label: s.to_owned(),
-            reason: String::new(),
-            batch_tag: None,
-            evidence_id: None,
-        });
-    }
-    let spec = serde_json::from_value::<DeferredAlternativeSpec>(val.clone())
-        .map_err(|e| e.to_string())?;
-    if spec.label.trim().is_empty() {
-        return Err("empty label / surface_or_hypothesis".to_owned());
-    }
-    Ok(spec)
-}
-
-fn extract_legacy_deferred_alts(
-    map: &serde_json::Map<String, serde_json::Value>,
-    out: &mut Vec<DeferredAlternativeSpec>,
-    drops: &mut Vec<String>,
-) {
-    let Some(arr) = map
-        .get("deferred_alternatives")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return;
-    };
-    for (i, item) in arr.iter().enumerate() {
-        match parse_deferred_alt_item(item) {
-            Ok(spec) => out.push(spec),
-            Err(e) => drops.push(format!("deferred_alternatives[{i}]: {e}")),
-        }
-    }
-}
-
-/// Wrapper around [`super::driver_frontier_parse::parse_synthesizer_directive_with_report`] that
-/// additionally accepts optional `{"op":"defer_alt", ...}` JSONL ops and legacy
-/// `"deferred_alternatives": [...]` arrays without modifying the core parser module.
-pub(crate) fn parse_synthesizer_directive_with_deferred_report(
-    raw: &str,
-) -> Result<super::driver_frontier_parse::DirectiveParseReport, String> {
-    use super::driver_frontier_parse::{
-        DirectiveParseReport, extract_balanced_json_objects,
-        parse_synthesizer_directive_with_report, try_deterministic_json_repair,
-    };
-
-    // Fast path for a single legacy JSON directive object (possibly containing `deferred_alternatives`).
-    let trimmed = raw.trim();
-    if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && s < e
-    {
-        let whole = &trimmed[s..=e];
-        let looks_like_action_stream = whole.contains("\"op\":") || whole.contains("\"op\" :");
-        if !looks_like_action_stream
-            && let Some((serde_json::Value::Object(map), was_repaired)) =
-                try_deterministic_json_repair(whole)
-            && map.contains_key("deferred_alternatives")
-        {
-            let mut deferred = Vec::new();
-            let mut deferred_drops = Vec::new();
-            extract_legacy_deferred_alts(&map, &mut deferred, &mut deferred_drops);
-            return match parse_synthesizer_directive_with_report(raw) {
-                Ok(mut report) => {
-                    report.accepted_ops += deferred.len();
-                    report.directive.deferred_alternatives.extend(deferred);
-                    report.dropped_items.extend(deferred_drops);
-                    report.repaired_deterministically |= was_repaired;
-                    Ok(report)
-                }
-                Err(err)
-                    if err == "JSON object contains none of the SynthesizerDirective keys or ops" =>
-                {
-                    if deferred.is_empty() && !deferred_drops.is_empty() {
-                        Err(format!(
-                            "all directive items dropped ({})",
-                            deferred_drops.join("; ")
-                        ))
-                    } else {
-                        let accepted_ops = deferred.len();
-                        Ok(DirectiveParseReport {
-                            directive: SynthesizerDirective {
-                                deferred_alternatives: deferred,
-                                ..Default::default()
-                            },
-                            accepted_ops,
-                            dropped_items: deferred_drops,
-                            repaired_deterministically: was_repaired,
-                        })
-                    }
-                }
-                Err(err) => Err(err),
-            };
-        }
-    }
-
-    let chunks = extract_balanced_json_objects(raw);
-    if chunks.is_empty() {
-        return parse_synthesizer_directive_with_report(raw);
-    }
-
-    let raw_base = raw.as_ptr() as usize;
-    let mut defer_op_spans: Vec<(usize, usize)> = Vec::new();
-    let mut deferred_ops: Vec<DeferredAlternativeSpec> = Vec::new();
-    let mut deferred_drops: Vec<String> = Vec::new();
-    let mut any_repaired = false;
-    let mut found_legacy_deferred = false;
-
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let Some((serde_json::Value::Object(map), was_repaired)) =
-            try_deterministic_json_repair(chunk)
-        else {
-            continue;
-        };
-        if let Some(op_name) = map
-            .get("op")
-            .or_else(|| map.get("action"))
-            .and_then(serde_json::Value::as_str)
-            && is_defer_alt_op_name(op_name)
-        {
-            any_repaired |= was_repaired;
-            let start = chunk.as_ptr() as usize - raw_base;
-            defer_op_spans.push((start, start + chunk.len()));
-            match parse_deferred_alt_item(&serde_json::Value::Object(map)) {
-                Ok(spec) => deferred_ops.push(spec),
-                Err(e) => deferred_drops.push(format!("op[{idx}](defer_alt): {e}")),
-            }
-        } else if map.contains_key("deferred_alternatives") {
-            any_repaired |= was_repaired;
-            found_legacy_deferred = true;
-            extract_legacy_deferred_alts(&map, &mut deferred_ops, &mut deferred_drops);
-        }
-    }
-
-    if defer_op_spans.is_empty() && !found_legacy_deferred {
-        return parse_synthesizer_directive_with_report(raw);
-    }
-
-    let filtered_raw = if defer_op_spans.is_empty() {
-        raw.to_owned()
-    } else {
-        let mut bytes = raw.as_bytes().to_vec();
-        for (start, end) in defer_op_spans {
-            if end <= bytes.len() {
-                bytes[start..end].fill(b' ');
-            }
-        }
-        String::from_utf8(bytes).unwrap_or_else(|_| raw.to_owned())
-    };
-
-    if extract_balanced_json_objects(&filtered_raw).is_empty() {
-        if deferred_ops.is_empty() {
-            return Err(format!(
-                "all directive items dropped ({})",
-                deferred_drops.join("; ")
-            ));
-        }
-        let accepted_ops = deferred_ops.len();
-        return Ok(DirectiveParseReport {
-            directive: SynthesizerDirective {
-                deferred_alternatives: deferred_ops,
-                ..Default::default()
-            },
-            accepted_ops,
-            dropped_items: deferred_drops,
-            repaired_deterministically: any_repaired,
-        });
-    }
-
-    match parse_synthesizer_directive_with_report(&filtered_raw) {
-        Ok(mut report) => {
-            report.accepted_ops += deferred_ops.len();
-            report.directive.deferred_alternatives.extend(deferred_ops);
-            report.dropped_items.extend(deferred_drops);
-            report.repaired_deterministically |= any_repaired;
-            Ok(report)
-        }
-        Err(err)
-            if !deferred_ops.is_empty()
-                && (err.starts_with("all directive items dropped (")
-                    || err == "JSON object contains none of the SynthesizerDirective keys or ops") =>
-        {
-            let mut drops = vec![err];
-            drops.extend(deferred_drops);
-            let accepted_ops = deferred_ops.len();
-            Ok(DirectiveParseReport {
-                directive: SynthesizerDirective {
-                    deferred_alternatives: deferred_ops,
-                    ..Default::default()
-                },
-                accepted_ops,
-                dropped_items: drops,
-                repaired_deterministically: any_repaired,
-            })
-        }
-        Err(err) => Err(err),
-    }
-}
-
 /// Resiliently parses a [`SynthesizerDirective`], accepting minor container shape variants
 /// (such as `new_invariants` as a `{key: rule}` object map or string items in `retire_cells`)
 /// while returning `Err` when the reply is not a valid directive JSON object so the caller can
@@ -819,7 +613,8 @@ pub(crate) fn parse_synthesizer_directive_with_deferred_report(
 pub(crate) fn parse_synthesizer_directive_checked(
     raw: &str,
 ) -> Result<SynthesizerDirective, String> {
-    parse_synthesizer_directive_with_deferred_report(raw).map(|report| report.directive)
+    super::driver_frontier_parse::parse_synthesizer_directive_with_report(raw)
+        .map(|report| report.directive)
 }
 
 pub(crate) fn parse_synthesizer_directive(raw: &str) -> SynthesizerDirective {
@@ -2743,7 +2538,7 @@ mod tests {
 {"op":"defer_alt","label":"http://198.51.100.10:8080/legacy-v1","reason":"superseded by active v2 route","batch_tag":"wave-3","evidence_id":"ev-14"}
 {"op":"defer_alt","surface_or_hypothesis":"single-stage linear transform model","reason":"contradicted by non-linear sample output","ev":"ev-19"}
 {"op":"summary","goal_complete":false,"text":"focused on v2"}"#;
-        let report = parse_synthesizer_directive_with_deferred_report(jsonl)
+        let report = super::super::driver_frontier_parse::parse_synthesizer_directive_with_report(jsonl)
             .expect("JSONL with defer_alt must parse");
         assert!(
             report.dropped_items.is_empty(),

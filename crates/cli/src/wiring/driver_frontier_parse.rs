@@ -7,8 +7,8 @@
 
 use qioqio_plugins::m11_multi_agent_orchestrator::ProbeInvariantInput;
 use qioqio_plugins::m14_frontier_ledger::{
-    CarrierBriefUpdateSpec, CouncilAdjudicationOp, FrontierSinkRecord, MergeCellSpec,
-    ReopenCellSpec, ReprioritizeCellSpec, SinkAliasOverlayLine, SliceHandoff,
+    CarrierBriefUpdateSpec, CouncilAdjudicationOp, DeferredAlternativeSpec, FrontierSinkRecord,
+    MergeCellSpec, ReopenCellSpec, ReprioritizeCellSpec, SinkAliasOverlayLine, SliceHandoff,
     SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec,
 };
 use serde_json::{Map, Value};
@@ -31,6 +31,7 @@ const LEGACY_KNOWN_KEYS: &[&str] = &[
     "update_artifact_status",
     "topology_edges",
     "brief_updates",
+    "deferred_alternatives",
     "council_adjudications",
     "council_eval",
     "goal_complete",
@@ -456,6 +457,15 @@ fn apply_action_op(
                 Err(e) => dropped.push(format!("op[{idx}](brief): {e}")),
             }
         }
+        "defer_alt" | "defer_alternative" | "deferred_alternative" | "defer_alternatives" => {
+            match parse_deferred_alt_item(&val) {
+                Ok(spec) => {
+                    dir.deferred_alternatives.push(spec);
+                    *accepted_ops += 1;
+                }
+                Err(e) => dropped.push(format!("op[{idx}](defer_alt): {e}")),
+            }
+        }
         "council_eval" | "council_adjudication" | "adjudicate" => {
             match serde_json::from_value::<CouncilAdjudicationOp>(val) {
                 Ok(spec) if !spec.seat.trim().is_empty() => {
@@ -663,7 +673,35 @@ fn merge_legacy_object(
         dir.final_summary = Some(fs.to_owned());
         *accepted_ops += 1;
     }
+    if let Some(arr) = map.get("deferred_alternatives").and_then(Value::as_array) {
+        for (i, item) in arr.iter().enumerate() {
+            match parse_deferred_alt_item(item) {
+                Ok(spec) => {
+                    dir.deferred_alternatives.push(spec);
+                    *accepted_ops += 1;
+                }
+                Err(e) => dropped.push(format!("deferred_alternatives[{i}]: {e}")),
+            }
+        }
+    }
     raw_slices_attempted
+}
+
+fn parse_deferred_alt_item(val: &Value) -> Result<DeferredAlternativeSpec, String> {
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(DeferredAlternativeSpec {
+            label: s.to_owned(),
+            reason: String::new(),
+            batch_tag: None,
+            evidence_id: None,
+        });
+    }
+    let spec = serde_json::from_value::<DeferredAlternativeSpec>(val.clone())
+        .map_err(|e| e.to_string())?;
+    if spec.label.trim().is_empty() {
+        return Err("empty label / surface_or_hypothesis".to_owned());
+    }
+    Ok(spec)
 }
 
 /// Parses either Action-Tagged JSONL ops or a legacy single-object JSON directive with
