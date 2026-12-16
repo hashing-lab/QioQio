@@ -1632,7 +1632,7 @@ pub(crate) fn render_synthesizer_prompt_with_deferred(
         ""
     };
     let reset_directive = if limits.environment_resettable {
-        " Set `reset_environment`: true (with concise `reset_reason`) on the final `summary` op ONLY when verified evidence proves the external target environment is irreversibly corrupted, permanently locked out, or broken and must be recreated before the next round (leave false during normal progress so live state/handles are preserved)."
+        " Set `reset_environment`: true (with a concrete, specific `reset_reason`) on the final `summary` op ONLY when verified evidence proves a previously working external target service or state is irreversibly corrupted, permanently locked out, or persistently broken and must be recreated (NEVER trigger for ordinary HTTP 403/404/500 responses to probe/exploit inputs or normal progress where live state/handles must be preserved)."
     } else {
         ""
     };
