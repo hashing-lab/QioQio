@@ -153,11 +153,18 @@ pub fn resolve_env_llm_chain_with(
     let default_proto = primary
         .as_ref()
         .map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
-    let fallback = read_tier(&get_env, "QIOQIO_LLM_FALLBACK", "fallback", default_proto);
-    let last_resort = read_tier(
+    let fallback = read_tier_inheriting(
+        &get_env,
+        "QIOQIO_LLM_FALLBACK",
+        "fallback",
+        primary.as_ref(),
+        default_proto,
+    );
+    let last_resort = read_tier_inheriting(
         &get_env,
         "QIOQIO_LLM_LAST_RESORT",
         "last-resort",
+        primary.as_ref(),
         default_proto,
     );
 
@@ -1035,5 +1042,32 @@ mod tests {
             .map(|t| t.model.as_str())
             .collect();
         assert_eq!(seat1_models, vec!["glm-5.4"]);
+    }
+
+    #[test]
+    fn fallback_shorthand_inherits_primary_url_and_key_without_leaking_cross_host() {
+        let same_host = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://glm.local/api/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-glm-runtime-key"),
+            ("QIOQIO_LLM_FALLBACK_MODEL", "glm-5.4"),
+        ]);
+        let chain = resolve_env_llm_chain_with(&same_host).expect("same-host fallback chain");
+        assert_eq!(chain.tiers.len(), 2);
+        assert_eq!(chain.tiers[0].model, "glm-5.3");
+        assert_eq!(chain.tiers[1].model, "glm-5.4");
+        assert_eq!(chain.tiers[1].url, "https://glm.local/api/anthropic");
+        assert_eq!(chain.tiers[1].api_key.as_deref(), Some("sk-glm-runtime-key"));
+
+        let diff_host = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://glm.local/api/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-glm-runtime-key"),
+            ("QIOQIO_LLM_FALLBACK_URL", "https://other.local/v1"),
+            ("QIOQIO_LLM_FALLBACK_MODEL", "other-model"),
+        ]);
+        let chain2 = resolve_env_llm_chain_with(&diff_host).expect("diff-host fallback chain");
+        assert_eq!(chain2.tiers[1].url, "https://other.local/v1");
+        assert_eq!(chain2.tiers[1].api_key, None);
     }
 }
