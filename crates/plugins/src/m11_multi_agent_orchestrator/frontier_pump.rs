@@ -74,10 +74,11 @@ use super::steering::FocusSteeringRegistry;
 pub use super::slice_projection::{
     DEFAULT_EVIDENCE_CLIP_CHARS, DEFAULT_MAX_PROBE_SLICE_BYTES, DEFAULT_PROBE_EXTENSION_STEPS,
     DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS, DEFAULT_PROBE_MAX_EXTENSIONS, IsolatedWorkerDir,
-    ProbeExtensionState, ProbeLiveSinkHook, ProbeProgressTracker, SliceProjectionConfig,
-    SliceProjectionInput, render_probe_slice_structured, render_probe_slice_structured_bundled,
-    render_probe_slice_structured_with_brief, render_probe_slice_structured_with_context,
-    render_probe_slice_structured_with_overlays,
+    ProbeExtensionState, ProbeLiveSinkHook, ProbeProgressTracker, SHARED_WORKSPACE_ENV_VAR,
+    SliceProjectionConfig, SliceProjectionInput, render_probe_slice_structured,
+    render_probe_slice_structured_bundled, render_probe_slice_structured_with_brief,
+    render_probe_slice_structured_with_context, render_probe_slice_structured_with_overlays,
+    render_probe_slice_structured_with_workspace, resolve_shared_workspace_dir,
 };
 use super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 
@@ -169,6 +170,12 @@ pub struct FrontierWaveOptions {
     /// Summaries (e.g. `"(surface_key, aspect)"`) of sibling slots currently in flight so
     /// concurrent workers avoid duplicating parallel work.
     pub active_sibling_slots: Vec<String>,
+    /// Optional persistent cross-round shared workspace surfaced via `$QIOQIO_SHARED_WORKSPACE`
+    /// while each worker still runs in its own ephemeral `lane-<safe_tag>/` scratch directory.
+    pub shared_workspace: Option<PathBuf>,
+    /// Optional lane identifier prefix (e.g. `"slot-1"`) used to create non-clobbering
+    /// `lane-<safe_tag>/` scratch directories under `<base>/.qioqio/worker_scratch/`.
+    pub lane_tag: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -384,6 +391,9 @@ impl FrontierPump {
         let sem = Arc::new(Semaphore::new(cells.len().max(1)));
         let parent_sid = parent_session_id.clone();
 
+        let shared_ws_active =
+            resolve_shared_workspace_dir(&tool_ctx.env, wave_opts.shared_workspace.as_deref())
+                .is_some();
         let mut join_set = JoinSet::new();
         for (idx, cell) in cells.into_iter().enumerate() {
             let pump = self.clone();
@@ -392,7 +402,10 @@ impl FrontierPump {
             let tctx = tool_ctx.clone();
             let permit_sem = Arc::clone(&sem);
             let parent_sid = parent_sid.clone();
-            let wopts = wave_opts.clone();
+            let mut wopts = wave_opts.clone();
+            if shared_ws_active && wopts.lane_tag.is_none() {
+                wopts.lane_tag = Some(format!("slot-{}", idx + 1));
+            }
             join_set.spawn(async move {
                 let _permit = permit_sem
                     .acquire_owned()
@@ -572,13 +585,52 @@ impl FrontierPump {
         )
         .await
         .unwrap_or_default();
+        let shared_workspace =
+            resolve_shared_workspace_dir(&tool_ctx.env, wave_opts.shared_workspace.as_deref());
+        if !tool_ctx.read_only
+            && let Some(ref sw) = shared_workspace
+        {
+            let _ = std::fs::create_dir_all(sw);
+        }
+        let use_lane_dir = shared_workspace.is_some() || wave_opts.lane_tag.is_some();
         let (isolated_dir, preexisting_cwd_files) =
             if self.pump_config.isolate_worker_cwd && !tool_ctx.read_only {
-                let dir = IsolatedWorkerDir::create(&tool_ctx.work_dir, probe_sid.as_str())
-                    .unwrap_or_else(|_| IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone()));
+                let dir = if use_lane_dir {
+                    let effective_lane_tag = match wave_opts
+                        .lane_tag
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(tag) => {
+                            let short_sid: String = probe_sid.as_str().chars().take(12).collect();
+                            format!("{tag}-{short_sid}")
+                        }
+                        None => probe_sid.as_str().to_owned(),
+                    };
+                    IsolatedWorkerDir::create_lane(
+                        &tool_ctx.work_dir,
+                        &effective_lane_tag,
+                        shared_workspace.clone(),
+                    )
+                    .unwrap_or_else(|_| {
+                        IsolatedWorkerDir::passthrough_with_shared(
+                            tool_ctx.work_dir.clone(),
+                            shared_workspace.clone(),
+                        )
+                    })
+                } else {
+                    IsolatedWorkerDir::create(&tool_ctx.work_dir, probe_sid.as_str())
+                        .unwrap_or_else(|_| {
+                            IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone())
+                        })
+                };
                 (dir, std::collections::BTreeSet::new())
             } else {
-                let dir = IsolatedWorkerDir::passthrough(tool_ctx.work_dir.clone());
+                let dir = IsolatedWorkerDir::passthrough_with_shared(
+                    tool_ctx.work_dir.clone(),
+                    shared_workspace.clone(),
+                );
                 let pre = crate::m14_frontier_ledger::snapshot_existing_files(dir.path());
                 (dir, pre)
             };
@@ -588,6 +640,12 @@ impl FrontierPump {
             probe_env.insert(
                 ARTIFACTS_DIR_ENV_VAR.to_owned(),
                 dir.display().to_string(),
+            );
+        }
+        if let Some(ref sw) = shared_workspace {
+            probe_env.insert(
+                SHARED_WORKSPACE_ENV_VAR.to_owned(),
+                sw.display().to_string(),
             );
         }
 
@@ -641,7 +699,7 @@ impl FrontierPump {
         .ok()
         .flatten();
 
-        let prompt = render_probe_slice_structured_with_brief(
+        let prompt = render_probe_slice_structured_with_workspace(
             SliceProjectionInput {
                 cell: &cell,
                 phase,
@@ -668,15 +726,19 @@ impl FrontierPump {
             &alias_overlays,
             resolved_access_path.as_ref(),
             carrier_brief.as_ref(),
+            shared_workspace.as_deref(),
         );
 
-        let _probe_grant_cleanup = super::slice_projection::ProbeSessionGrants::install(
-            parent_session_id,
-            probe_sid.clone(),
-            &tool_ctx.workspace_root,
-            artifacts_dir.as_deref(),
-            &worker_cwd,
-        );
+        let _probe_grant_cleanup =
+            super::slice_projection::ProbeSessionGrants::install_with_shared_workspace(
+                parent_session_id,
+                probe_sid.clone(),
+                &tool_ctx.workspace_root,
+                artifacts_dir.as_deref(),
+                &worker_cwd,
+                shared_workspace.as_deref(),
+                tool_ctx.read_only,
+            );
         let hard_deadlock_secs = gear_controller.deadlock_safety_cap_secs();
         let max_steps_ceiling = if max_steps == 0
             || (escalation_cfg.enabled

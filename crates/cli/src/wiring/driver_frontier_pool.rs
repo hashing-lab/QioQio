@@ -13,20 +13,23 @@ use qioqio_core::{
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     FocusSteeringRegistry, FrontierWaveOptions, ProbeSliceOutcome, SlotGear, SteeringReason,
+    resolve_shared_workspace_dir,
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, BoundaryAuthor, ClosureProofKind, ConsultantOrigin,
-    CurationKind, FrontierCellState, FrontierMatrix, FrontierSinkRecord, FrontierTrust,
-    FrontierWavePhase, ORIGIN_CONSULTANT_META_KEY, PriorityTier, QUEUE_SNAPSHOT_KEY,
-    QueuePrioritySnapshot, WorkerOutcomeAttribution, claim_next_pool_cell_with_dimensions,
-    count_active_carriers, count_interesting_primitives, count_ready_distinct_non_mutating_aspects,
-    current_ledger_version, emit_m14_curation_event,
-    emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
-    frontier_cell_key, has_slot_breakthrough_evidence, ingest_frontier_records, load_access_edges,
-    load_active_assets, load_active_evidence, load_all_artifacts, load_all_carrier_briefs,
-    load_artifacts, load_council_scoreboard, load_protocol_invariants, merge_carrier_brief_delta,
-    merge_frontier_cells_versioned, normalize_host_key, normalize_single_remote_relative_route,
+    CurationKind, DEFAULT_DEEP_REPLAN_DEFERRED_ALTS_LIMIT, FrontierCellState, FrontierMatrix,
+    FrontierSinkRecord, FrontierTrust, FrontierWavePhase, MAX_DEFERRED_ALTS_PER_TICK,
+    ORIGIN_CONSULTANT_META_KEY, PriorityTier, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot,
+    WorkerOutcomeAttribution, claim_next_pool_cell_with_dimensions, count_active_carriers,
+    count_interesting_primitives, count_ready_distinct_non_mutating_aspects,
+    current_ledger_version, emit_m14_curation_event, emit_m14_ledger_log,
+    evaluate_aspect_exhaustion_for_cell, extract_target_host, frontier_cell_key,
+    has_slot_breakthrough_evidence, ingest_frontier_records, load_access_edges, load_active_assets,
+    load_active_evidence, load_all_artifacts, load_all_carrier_briefs, load_artifacts,
+    load_council_scoreboard, load_deferred_alternatives, load_protocol_invariants,
+    merge_carrier_brief_delta, merge_frontier_cells_versioned, normalize_host_key,
+    normalize_single_remote_relative_route, record_deferred_alternatives_versioned,
     record_retirement_curation, refresh_reachability_bottleneck_boosts,
     register_protocol_invariant_scoped, register_surface_alias_overlay,
     reopen_frontier_cells_versioned, reprioritize_frontier_cells_versioned, resolve_consultant_ref,
@@ -49,8 +52,8 @@ use super::driver_frontier_helpers::{
     MAX_SYNTH_BRIEF_UPDATES_PER_TICK, MAX_SYNTH_REOPENS_PER_TICK, SynthCallParams,
     SynthesizerDirective, SynthesizerGear, SynthesizerPromptLimits,
     complete_synthesizer_with_repair, effective_synth_slice_cap, is_harness_internal_scratch_uri,
-    load_bounded_spill_excerpts, render_synthesizer_prompt_full, resolve_relative_surface_uri,
-    resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
+    load_bounded_spill_excerpts, render_synthesizer_prompt_with_deferred,
+    resolve_relative_surface_uri, resolve_single_goal_origin, resolve_sole_ledger_remote_origin,
 };
 use super::driver_frontier_seed::stamp_local_surface_origin_host;
 use super::timeout_scale::effective_synth_timeout_ms;
@@ -515,6 +518,8 @@ pub(super) async fn run_continuous_frontier_pool(
             } else {
                 SlotGear::Probe
             };
+            let shared_workspace = resolve_shared_workspace_dir(&tctx.env, None)
+                .or_else(|| resolve_shared_workspace_dir(&base_ctx.env, None));
             let wave_opts = FrontierWaveOptions {
                 concurrency: Some(capacity),
                 max_steps_per_probe: Some(max_steps),
@@ -529,6 +534,8 @@ pub(super) async fn run_continuous_frontier_pool(
                 is_resumed_session: is_resumed_session && dispatches_total <= capacity,
                 steering_registry: Some(Arc::clone(&steering_registry)),
                 active_sibling_slots,
+                shared_workspace,
+                lane_tag: Some(format!("slot-{slot_seq}")),
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;
@@ -969,11 +976,21 @@ async fn spawn_background_synthesizer(
     } else {
         Vec::new()
     };
+    let deferred_alternatives = if gear == SynthesizerGear::DeepReplan {
+        load_deferred_alternatives(
+            base_ctx.blackboard.as_ref(),
+            DEFAULT_DEEP_REPLAN_DEFERRED_ALTS_LIMIT,
+        )
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let anti_false_disproof = driver
         .frontier_ledger()
         .map(|m14| m14.anti_false_disproof_enabled())
         .unwrap_or(true);
-    let mut synth_prompt = render_synthesizer_prompt_full(
+    let mut synth_prompt = render_synthesizer_prompt_with_deferred(
         goal_prompt,
         trigger_reason,
         &summary,
@@ -985,6 +1002,7 @@ async fn spawn_background_synthesizer(
         &access_edges,
         &carrier_briefs,
         &spill_excerpts,
+        &deferred_alternatives,
         last_synthesized_version,
         SynthesizerPromptLimits {
             max_cells,
@@ -1003,6 +1021,12 @@ async fn spawn_background_synthesizer(
             base_ctx.work_dir.join(".qioqio/worker_scratch"),
             base_ctx.workspace_root.join(".qioqio/worker_scratch"),
         ];
+        if let Some(shared_ws) = resolve_shared_workspace_dir(&base_ctx.env, None) {
+            let shared_scratch = shared_ws.join(".qioqio/worker_scratch");
+            if !script_roots.contains(&shared_scratch) {
+                script_roots.push(shared_scratch);
+            }
+        }
         if let Some(art_dir) = base_ctx.env.get(ARTIFACTS_DIR_ENV_VAR) {
             script_roots.push(std::path::PathBuf::from(art_dir).join("scripts"));
             script_roots.push(std::path::PathBuf::from(art_dir).join("invocations"));
@@ -1721,6 +1745,27 @@ async fn handle_synth_output(
         }
     }
 
+    if !directive.deferred_alternatives.is_empty() {
+        let bounded_deferred: Vec<_> = directive
+            .deferred_alternatives
+            .iter()
+            .take(MAX_DEFERRED_ALTS_PER_TICK)
+            .cloned()
+            .collect();
+        if let Ok(defer_rep) = record_deferred_alternatives_versioned(
+            base_ctx.blackboard.as_ref(),
+            &bounded_deferred,
+            synth_out.snapshot_version,
+            &synth_agent,
+        )
+        .await
+        {
+            for rec in &defer_rep.records {
+                emit_m14_curation_event(base_ctx.session.as_ref(), &synth_agent, rec).await;
+            }
+        }
+    }
+
     if driver.config().environment_resettable && directive.reset_environment {
         let reset_reason = directive
             .reset_reason
@@ -2225,5 +2270,58 @@ mod council_attribution_tests {
         .await
         .unwrap();
         assert!(slot3.is_none(), "no duplicate canonical aspect may be dispatched concurrently");
+    }
+
+    #[tokio::test]
+    async fn deferred_alternatives_roundtrip_from_directive_to_m14_and_deep_replan_snapshot() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("frontier-synthesizer");
+
+        let raw = r#"{"op":"defer_alt","label":"worker_branch_b","reason":"redundant with canonical parser path","batch_tag":"round-2","evidence_id":"ev-22"}
+{"op":"defer_alt","surface_or_hypothesis":"http://198.51.100.5:8080/old_api","reason":"endpoint retired with 410","ev":"ev-23"}
+{"op":"summary","goal_complete":false,"text":"deferred low-yield branches"}"#;
+        let dir = super::super::driver_frontier_helpers::parse_synthesizer_directive_checked(raw)
+            .expect("valid directive");
+        assert_eq!(dir.deferred_alternatives.len(), 2);
+
+        let rep = record_deferred_alternatives_versioned(
+            &store,
+            &dir.deferred_alternatives,
+            4,
+            &author,
+        )
+        .await
+        .expect("persist deferred alternatives");
+        assert_eq!(rep.applied, 2);
+
+        let loaded = load_deferred_alternatives(&store, DEFAULT_DEEP_REPLAN_DEFERRED_ALTS_LIMIT)
+            .await
+            .expect("load deferred alternatives");
+        assert_eq!(loaded.len(), 2);
+
+        let prompt = render_synthesizer_prompt_with_deferred(
+            "verify backend endpoints",
+            "plateau_zero_gain_review",
+            &qioqio_plugins::m14_frontier_ledger::FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &loaded,
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::DeepReplan,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(prompt.contains("deferred_alternatives (do NOT re-propose"));
+        assert!(prompt.contains("worker_branch_b"));
+        assert!(prompt.contains("batch=round-2"));
+        assert!(prompt.contains("ev=ev-22"));
+        assert!(prompt.contains("http://198.51.100.5:8080/old_api"));
     }
 }

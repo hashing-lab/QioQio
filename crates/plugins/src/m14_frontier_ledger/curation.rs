@@ -60,9 +60,13 @@ use super::policy::{
 };
 
 pub const CURATION_KEY_PREFIX: &str = "frontier/curation/";
+pub const DEFERRED_ALT_ID_PREFIX: &str = "deferred-alt-";
 pub const MAX_CURATION_REASON_CHARS: usize = usize::MAX;
 pub const DEFAULT_SLICE_CURATION_LIMIT: usize = 4;
 pub const MAX_MERGED_ALIASES_PER_CELL: usize = 16;
+pub const MAX_RETAINED_DEFERRED_ALTERNATIVES: usize = 24;
+pub const DEFAULT_DEEP_REPLAN_DEFERRED_ALTS_LIMIT: usize = 8;
+pub const MAX_DEFERRED_ALTS_PER_TICK: usize = 6;
 
 /// Typed actor attribution for ledger curation events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +96,7 @@ pub enum CurationKind {
     ReopenCells,
     UpdateArtifactStatus,
     UpsertTopology,
+    DeferredAlternative,
 }
 
 impl CurationKind {
@@ -105,8 +110,33 @@ impl CurationKind {
             Self::ReopenCells => "reopen_cells",
             Self::UpdateArtifactStatus => "update_artifact_status",
             Self::UpsertTopology => "upsert_topology",
+            Self::DeferredAlternative => "deferred_alternative",
         }
     }
+}
+
+/// Synthesizer directive archiving a deliberately rejected or deferred sibling branch/hypothesis
+/// so future `DeepReplan` rounds avoid re-proposing it unless new evidence invalidates the reason.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredAlternativeSpec {
+    #[serde(
+        alias = "surface_or_hypothesis",
+        alias = "surface",
+        alias = "hypothesis",
+        alias = "branch"
+    )]
+    pub label: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, alias = "batch", skip_serializing_if = "Option::is_none")]
+    pub batch_tag: Option<String>,
+    #[serde(
+        default,
+        alias = "ev",
+        alias = "ev_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub evidence_id: Option<String>,
 }
 
 /// Narrow Synthesizer (`DeepReplan`) directive to reopen a previously closed or circuit-broken
@@ -249,6 +279,10 @@ pub struct LedgerCurationRecord {
     pub migrated_sub_anchors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub migrated_tried_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
     pub reason: String,
     pub recorded_at: DateTime<Utc>,
 }
@@ -599,6 +633,8 @@ pub async fn merge_frontier_cells_versioned(
                 destination_key: Some(format!("{} ({})", dest.surface_key, dest.dimension)),
                 migrated_sub_anchors: migrated_anchors,
                 migrated_tried_scopes: migrated_scopes,
+                batch_tag: None,
+                evidence_id: None,
                 reason: clip_reason(&spec.reason),
                 recorded_at: now,
             };
@@ -719,6 +755,8 @@ pub async fn supersede_evidence_versioned(
             destination_key: replaced_by,
             migrated_sub_anchors: Vec::new(),
             migrated_tried_scopes: Vec::new(),
+            batch_tag: None,
+            evidence_id: None,
             reason: clip_reason(&spec.reason),
             recorded_at: now,
         };
@@ -838,6 +876,8 @@ pub async fn update_artifact_status_versioned(
                 destination_key: Some(spec.status.as_str().to_owned()),
                 migrated_sub_anchors: Vec::new(),
                 migrated_tried_scopes: Vec::new(),
+                batch_tag: None,
+                evidence_id: None,
                 reason: clip_reason(&spec.reason),
                 recorded_at: now,
             };
@@ -980,6 +1020,8 @@ pub async fn upsert_topology_edges_versioned(
             destination_key: Some(edge_id),
             migrated_sub_anchors: Vec::new(),
             migrated_tried_scopes: Vec::new(),
+            batch_tag: None,
+            evidence_id: None,
             reason: clip_reason(&spec.reason),
             recorded_at: now,
         };
@@ -1197,6 +1239,8 @@ pub async fn reprioritize_frontier_cells_versioned(
                 destination_key: Some(spec.priority_tier.as_str().to_owned()),
                 migrated_sub_anchors: Vec::new(),
                 migrated_tried_scopes: Vec::new(),
+                batch_tag: None,
+                evidence_id: None,
                 reason: clip_reason(&spec.reason),
                 recorded_at: now,
             };
@@ -1242,11 +1286,184 @@ pub async fn record_retirement_curation(
         destination_key: None,
         migrated_sub_anchors: Vec::new(),
         migrated_tried_scopes: Vec::new(),
+        batch_tag: None,
+        evidence_id: None,
         reason: clip_reason(reason),
         recorded_at: now,
     };
     persist_curation_record(store, &record, author).await?;
     Ok(record)
+}
+
+fn normalize_deferred_alt_label(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_opt_tag(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Persists deliberately deferred/rejected sibling branches with deterministic deduplication and
+/// bounded retention (`MAX_RETAINED_DEFERRED_ALTERNATIVES`), archiving older overflow records into
+/// `BlackboardLayer::Archive` so provenance stays append-only while active recall stays compact.
+pub async fn record_deferred_alternatives_versioned(
+    store: &dyn BlackboardStore,
+    specs: &[DeferredAlternativeSpec],
+    snapshot_version: u64,
+    author: &AgentId,
+) -> CoreResult<CurationApplyReport> {
+    record_deferred_alternatives_versioned_with_cap(
+        store,
+        specs,
+        snapshot_version,
+        MAX_RETAINED_DEFERRED_ALTERNATIVES,
+        author,
+    )
+    .await
+}
+
+/// Variant of [`record_deferred_alternatives_versioned`] allowing a custom active retention cap.
+pub async fn record_deferred_alternatives_versioned_with_cap(
+    store: &dyn BlackboardStore,
+    specs: &[DeferredAlternativeSpec],
+    snapshot_version: u64,
+    max_retained: usize,
+    author: &AgentId,
+) -> CoreResult<CurationApplyReport> {
+    let mut report = CurationApplyReport::default();
+    if specs.is_empty() {
+        return Ok(report);
+    }
+
+    let mut seen_in_batch: BTreeSet<String> = BTreeSet::new();
+    for spec in specs {
+        let label = normalize_deferred_alt_label(&spec.label);
+        if label.is_empty() {
+            report.skipped_noop += 1;
+            continue;
+        }
+        let dedup_key = label.to_ascii_lowercase();
+        if !seen_in_batch.insert(dedup_key.clone()) {
+            report.skipped_noop += 1;
+            continue;
+        }
+
+        let reason = clip_reason(&spec.reason);
+        let batch_tag = clean_opt_tag(spec.batch_tag.as_deref());
+        let evidence_id = clean_opt_tag(spec.evidence_id.as_deref());
+        let hash = fnv1a_hex(format!("deferred_alt\0{dedup_key}").as_bytes());
+        let id = format!("{DEFERRED_ALT_ID_PREFIX}{}", &hash[..12]);
+        let storage_key = curation_storage_key(&id);
+
+        if let Some(existing_entry) = store.read(&storage_key).await?
+            && !is_entry_stale(&existing_entry)
+            && let Ok(existing) =
+                serde_json::from_value::<LedgerCurationRecord>(existing_entry.value)
+            && existing.kind == CurationKind::DeferredAlternative
+            && existing.source_key == label
+            && existing.reason == reason
+            && existing.batch_tag == batch_tag
+            && existing.evidence_id == evidence_id
+        {
+            report.skipped_noop += 1;
+            continue;
+        }
+
+        let now = Utc::now();
+        let applied_version = bump_ledger_version(store, author).await?;
+        let target_host = extract_target_host(&label);
+        let target_surface = (target_host.is_some() || label.starts_with('/') || label.contains("::"))
+            .then(|| label.clone());
+        let record = LedgerCurationRecord {
+            id,
+            kind: CurationKind::DeferredAlternative,
+            actor: CurationActor::FrontierSynthesizer,
+            snapshot_version,
+            applied_version,
+            target_surface,
+            target_host,
+            source_key: label,
+            destination_key: None,
+            migrated_sub_anchors: Vec::new(),
+            migrated_tried_scopes: Vec::new(),
+            batch_tag,
+            evidence_id,
+            reason,
+            recorded_at: now,
+        };
+        persist_curation_record(store, &record, author).await?;
+        report.records.push(record);
+        report.applied += 1;
+    }
+
+    // Enforce bounded active retention by archiving oldest overflow entries beyond `cap`.
+    let cap = max_retained.max(1);
+    let active = load_deferred_alternatives(store, LEDGER_QUERY_TOP_K).await?;
+    if active.len() > cap {
+        for overflow in &active[cap..] {
+            let archived = BlackboardEntry::new(
+                curation_storage_key(&overflow.id),
+                BlackboardLayer::Archive,
+                BlackboardEntryKind::Fact,
+                serde_json::to_value(overflow)?,
+                author.clone(),
+            );
+            store.write(archived).await?;
+        }
+    }
+
+    Ok(report)
+}
+
+/// Loads up to `limit` newest active (non-archived) [`CurationKind::DeferredAlternative`] records.
+pub async fn load_deferred_alternatives(
+    store: &dyn BlackboardStore,
+    limit: usize,
+) -> CoreResult<Vec<LedgerCurationRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let entries = store
+        .list(BlackboardQuery {
+            layer: None,
+            kind: None,
+            prefix: Some(format!("{CURATION_KEY_PREFIX}{DEFERRED_ALT_ID_PREFIX}")),
+            top_k: LEDGER_QUERY_TOP_K,
+        })
+        .await?;
+    let mut out = Vec::new();
+    for entry in entries {
+        if is_entry_stale(&entry) {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_value::<LedgerCurationRecord>(entry.value)
+            && rec.kind == CurationKind::DeferredAlternative
+        {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.applied_version
+            .cmp(&a.applied_version)
+            .then_with(|| b.recorded_at.cmp(&a.recorded_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// Formats one concise line representing a deferred sibling branch for `DeepReplan` snapshots.
+pub fn format_deferred_alternative_line(rec: &LedgerCurationRecord) -> String {
+    let mut meta = vec![format!("v{}", rec.applied_version)];
+    if let Some(batch) = rec.batch_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        meta.push(format!("batch={batch}"));
+    }
+    if let Some(ev) = rec.evidence_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        meta.push(format!("ev={ev}"));
+    }
+    format!("{} [{}]: {}", rec.source_key, meta.join(", "), rec.reason)
 }
 
 /// Loads all persisted [`LedgerCurationRecord`] entries sorted newest-first.
@@ -1261,6 +1478,9 @@ pub async fn load_curations(store: &dyn BlackboardStore) -> CoreResult<Vec<Ledge
         .await?;
     let mut out = Vec::new();
     for entry in entries {
+        if is_entry_stale(&entry) {
+            continue;
+        }
         if let Ok(rec) = serde_json::from_value::<LedgerCurationRecord>(entry.value) {
             out.push(rec);
         }
@@ -1299,6 +1519,7 @@ pub async fn load_curations_for_target(
     for rec in all {
         let relevant = match rec.kind {
             CurationKind::RetireInvariant => true,
+            CurationKind::DeferredAlternative => false,
             CurationKind::MergeCells
             | CurationKind::SupersedeEvidence
             | CurationKind::RetireCells
@@ -1570,6 +1791,8 @@ pub async fn reopen_frontier_cells_versioned(
                 reason: reopen_reason,
                 migrated_sub_anchors: Vec::new(),
                 migrated_tried_scopes: Vec::new(),
+                batch_tag: None,
+                evidence_id: None,
                 recorded_at: now,
             };
             persist_curation_record(store, &record, author).await?;
@@ -2026,5 +2249,118 @@ mod tests {
         );
         assert_eq!(tier_of("http://10.0.0.10:8080/svc_other/sibling").await, None);
         assert_eq!(tier_of("http://10.0.0.11:8080/svc/probed").await, None);
+    }
+
+    #[tokio::test]
+    async fn deferred_alternatives_deduplicate_update_and_enforce_bounded_retention() {
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("synthesizer");
+
+        // 1. Deduplicates within the same batch (case & whitespace normalized) and persists fields.
+        let rep1 = record_deferred_alternatives_versioned(
+            &store,
+            &[
+                DeferredAlternativeSpec {
+                    label: "  Branch   Alpha  ".to_owned(),
+                    reason: "slower than primary pipeline".to_owned(),
+                    batch_tag: Some("wave-1".to_owned()),
+                    evidence_id: Some("ev-10".to_owned()),
+                },
+                DeferredAlternativeSpec {
+                    label: "branch alpha".to_owned(),
+                    reason: "duplicate in same batch".to_owned(),
+                    batch_tag: None,
+                    evidence_id: None,
+                },
+                DeferredAlternativeSpec {
+                    label: "   ".to_owned(),
+                    reason: "empty label ignored".to_owned(),
+                    batch_tag: None,
+                    evidence_id: None,
+                },
+            ],
+            1,
+            &author,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep1.applied, 1);
+        assert_eq!(rep1.skipped_noop, 2);
+        assert_eq!(rep1.records[0].kind, CurationKind::DeferredAlternative);
+        assert_eq!(rep1.records[0].source_key, "Branch Alpha");
+        assert_eq!(rep1.records[0].batch_tag.as_deref(), Some("wave-1"));
+        assert_eq!(rep1.records[0].evidence_id.as_deref(), Some("ev-10"));
+
+        // 2. Re-submitting identical record is an idempotent no-op.
+        let rep_dup = record_deferred_alternatives_versioned(
+            &store,
+            &[DeferredAlternativeSpec {
+                label: "Branch Alpha".to_owned(),
+                reason: "slower than primary pipeline".to_owned(),
+                batch_tag: Some("wave-1".to_owned()),
+                evidence_id: Some("ev-10".to_owned()),
+            }],
+            2,
+            &author,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep_dup.applied, 0);
+        assert_eq!(rep_dup.skipped_noop, 1);
+
+        // 3. Updating reason on same normalized label overwrites in place without creating duplicates.
+        let rep_upd = record_deferred_alternatives_versioned(
+            &store,
+            &[DeferredAlternativeSpec {
+                label: "branch   alpha".to_owned(),
+                reason: "disproved by schema check".to_owned(),
+                batch_tag: Some("wave-2".to_owned()),
+                evidence_id: Some("ev-15".to_owned()),
+            }],
+            3,
+            &author,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep_upd.applied, 1);
+        let active_after_upd = load_deferred_alternatives(&store, 10).await.unwrap();
+        assert_eq!(active_after_upd.len(), 1);
+        assert_eq!(active_after_upd[0].reason, "disproved by schema check");
+        assert_eq!(active_after_upd[0].batch_tag.as_deref(), Some("wave-2"));
+        assert_eq!(active_after_upd[0].evidence_id.as_deref(), Some("ev-15"));
+        let line = format_deferred_alternative_line(&active_after_upd[0]);
+        assert!(line.contains("batch=wave-2"));
+        assert!(line.contains("ev=ev-15"));
+        assert!(line.contains("disproved by schema check"));
+
+        // Deferred alternatives do not crowd out worker-scoped ledger_curations slices.
+        let worker_curations = load_curations_for_target(&store, "Branch Alpha", None, 4)
+            .await
+            .unwrap();
+        assert!(worker_curations.is_empty());
+
+        // 4. Bounded retention: inserting 30 distinct alternatives retains only the newest 24 active
+        //    entries while archiving overflow records in BlackboardLayer::Archive.
+        let many: Vec<DeferredAlternativeSpec> = (1..=30)
+            .map(|i| DeferredAlternativeSpec {
+                label: format!("sibling_branch_{i:02}"),
+                reason: format!("deferred reason {i}"),
+                batch_tag: Some(format!("b{i}")),
+                evidence_id: None,
+            })
+            .collect();
+        let rep_many = record_deferred_alternatives_versioned(&store, &many, 10, &author)
+            .await
+            .unwrap();
+        assert_eq!(rep_many.applied, 30);
+
+        let retained = load_deferred_alternatives(&store, 100).await.unwrap();
+        assert_eq!(retained.len(), MAX_RETAINED_DEFERRED_ALTERNATIVES);
+        assert_eq!(retained[0].source_key, "sibling_branch_30");
+        assert_eq!(retained[retained.len() - 1].source_key, "sibling_branch_07");
+        assert!(
+            !retained.iter().any(|r| r.source_key == "sibling_branch_01"),
+            "oldest overflow deferred alternatives must be archived"
+        );
     }
 }

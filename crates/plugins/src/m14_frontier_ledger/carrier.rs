@@ -190,12 +190,14 @@ fn normalize_posix_lexical(raw: &str) -> String {
 }
 
 fn strip_worker_scratch_prefix(path: &str) -> &str {
-    if let Some(idx) = path.find(WORKER_SCRATCH_MARKER) {
-        let after_marker = &path[idx + WORKER_SCRATCH_MARKER.len()..];
-        if let Some(slash_idx) = after_marker.find('/') {
-            let tail = &after_marker[slash_idx + 1..];
-            if !tail.is_empty() {
-                return tail;
+    for marker in [WORKER_SCRATCH_MARKER, ".qioqio/worker_scratch/lane-"] {
+        if let Some(idx) = path.find(marker) {
+            let after_marker = &path[idx + marker.len()..];
+            if let Some(slash_idx) = after_marker.find('/') {
+                let tail = &after_marker[slash_idx + 1..];
+                if !tail.is_empty() {
+                    return tail;
+                }
             }
         }
     }
@@ -889,6 +891,10 @@ mod tests {
         assert_eq!(
             normalize_local_carrier_path("/ws/.qioqio/worker_scratch/worker-01/dir/../item.dat"),
             "item.dat"
+        );
+        assert_eq!(
+            normalize_local_carrier_path("/ws/.qioqio/worker_scratch/lane-slot-1/sub/item.dat"),
+            "sub/item.dat"
         );
         assert_eq!(
             normalize_local_carrier_path("./a//b/../c.dat/"),

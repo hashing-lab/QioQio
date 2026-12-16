@@ -322,7 +322,8 @@ impl OrchestratorSubagentDelegate {
             pm.mount(
                 Arc::new(
                     SubagentScopePlugin::new(req.strategy)
-                        .with_message_leader(allow_message_leader),
+                        .with_message_leader(allow_message_leader)
+                        .with_comm_telemetry(Arc::clone(&self.comm_hub), subagent_id.to_owned()),
                 ),
                 &mut scope_reg,
             )?;

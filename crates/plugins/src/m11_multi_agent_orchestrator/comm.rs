@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use qioqio_core::{
@@ -28,6 +28,9 @@ pub use super::comm_acp::{
     ACP_TO_LEADER_MARKER, AcpSubagentSessionBridge, parse_acp_to_leader_line,
 };
 
+/// Bounded capacity of the monotonic lifecycle event ring maintained by [`SubagentCommHub`].
+pub const SUBAGENT_EVENT_RING_CAPACITY: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentStatus {
@@ -35,6 +38,50 @@ pub enum SubagentStatus {
     Completed,
     Failed,
     Aborted,
+}
+
+impl SubagentStatus {
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+/// Lifecycle event categories tracked in [`SubagentCommHub`]'s bounded 256-entry ring buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentLifecycleEventKind {
+    Spawned,
+    StatusChanged,
+    ToolCall,
+    MessageToLeader,
+    Steered,
+    Completed,
+    Failed,
+    Aborted,
+}
+
+/// One bounded lifecycle observation recorded with a strictly monotonic `seq`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentLifecycleEvent {
+    pub seq: u64,
+    pub subagent_id: String,
+    pub role: String,
+    pub kind: SubagentLifecycleEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<SubagentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Result of [`SubagentCommHub::events_since`], signaling eviction or hub restart via `reset`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentEventSlice {
+    pub events: Vec<SubagentLifecycleEvent>,
+    pub latest_seq: u64,
+    pub reset: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +135,18 @@ pub struct SubagentSnapshot {
     pub message_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<SubagentOutcome>,
+    /// Wall-clock seconds elapsed since registration (frozen upon terminal completion).
+    #[serde(default)]
+    pub elapsed_secs: u64,
+    /// Total tool invocations observed for this subagent.
+    #[serde(default)]
+    pub tool_calls: u64,
+    /// Most recently observed tool name executed by this subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    /// Seconds elapsed since the most recent lifecycle, tool, steering, or message event.
+    #[serde(default)]
+    pub last_event_age_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +162,18 @@ pub struct WaitSubagentResult {
     pub timed_out: bool,
     pub subagents: Vec<SubagentSnapshot>,
     pub messages: Vec<SubagentMessage>,
+    /// `true` when at least one matching subagent is in a terminal state (e.g. `wait_any` wake-up).
+    #[serde(default)]
+    pub any_completed: bool,
+    /// Incremental lifecycle events strictly after `after_seq` (populated when `after_seq` is requested).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<SubagentLifecycleEvent>,
+    /// Latest monotonic lifecycle sequence on the hub at return time.
+    #[serde(default)]
+    pub latest_seq: u64,
+    /// `true` when the requested `after_seq` was evicted from the bounded ring or post-dates a restart.
+    #[serde(default)]
+    pub events_reset: bool,
 }
 
 pub enum LiveSubagentTransport {
@@ -134,10 +205,22 @@ struct SubagentEntry {
     outcome: Option<SubagentOutcome>,
     finished_notify: Arc<Notify>,
     created_seq: u64,
+    started_at: Instant,
+    finished_at: Option<Instant>,
+    last_event_at: Instant,
+    tool_calls: u64,
+    last_tool: Option<String>,
+    completed_seq: Option<u64>,
 }
 
 impl SubagentEntry {
-    fn snapshot(&self) -> SubagentSnapshot {
+    fn snapshot_at(&self, now: Instant) -> SubagentSnapshot {
+        let elapsed_secs = self
+            .finished_at
+            .unwrap_or(now)
+            .saturating_duration_since(self.started_at)
+            .as_secs();
+        let last_event_age_secs = now.saturating_duration_since(self.last_event_at).as_secs();
         SubagentSnapshot {
             subagent_id: self.subagent_id.clone(),
             role: self.role.clone(),
@@ -147,6 +230,78 @@ impl SubagentEntry {
             steering_count: self.steering_count,
             message_count: self.message_count,
             outcome: self.outcome.clone(),
+            elapsed_secs,
+            tool_calls: self.tool_calls,
+            last_tool: self.last_tool.clone(),
+            last_event_age_secs,
+        }
+    }
+
+    fn snapshot(&self) -> SubagentSnapshot {
+        self.snapshot_at(Instant::now())
+    }
+}
+
+struct LifecycleEventRing {
+    capacity: usize,
+    latest_seq: u64,
+    events: VecDeque<SubagentLifecycleEvent>,
+}
+
+impl LifecycleEventRing {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            latest_seq: 0,
+            events: VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn push(
+        &mut self,
+        subagent_id: impl Into<String>,
+        role: impl Into<String>,
+        kind: SubagentLifecycleEventKind,
+        status: Option<SubagentStatus>,
+        tool_name: Option<String>,
+        detail: Option<String>,
+    ) -> u64 {
+        self.latest_seq = self.latest_seq.saturating_add(1);
+        let seq = self.latest_seq;
+        if self.events.len() >= self.capacity {
+            self.events.pop_front();
+        }
+        self.events.push_back(SubagentLifecycleEvent {
+            seq,
+            subagent_id: subagent_id.into(),
+            role: role.into(),
+            kind,
+            status,
+            tool_name,
+            detail,
+            timestamp: Utc::now(),
+        });
+        seq
+    }
+
+    fn events_since(&self, after_seq: u64) -> SubagentEventSlice {
+        let earliest_seq = self.events.front().map(|e| e.seq);
+        let reset = after_seq > self.latest_seq
+            || earliest_seq.is_some_and(|first| after_seq.saturating_add(1) < first);
+        let events = if after_seq > self.latest_seq {
+            self.events.iter().cloned().collect()
+        } else {
+            self.events
+                .iter()
+                .filter(|e| e.seq > after_seq)
+                .cloned()
+                .collect()
+        };
+        SubagentEventSlice {
+            events,
+            latest_seq: self.latest_seq,
+            reset,
         }
     }
 }
@@ -166,7 +321,9 @@ pub struct SubagentCommHub {
     parent_session: StdRwLock<Option<Arc<dyn SessionState>>>,
     entries: StdMutex<BTreeMap<String, SubagentEntry>>,
     inbox: StdMutex<VecDeque<LeaderInboxItem>>,
+    event_ring: StdMutex<LifecycleEventRing>,
     any_change_notify: Arc<Notify>,
+    any_completion_notify: Arc<Notify>,
     inbox_notify: Arc<Notify>,
 }
 
@@ -184,9 +341,95 @@ impl SubagentCommHub {
             parent_session: StdRwLock::new(parent_session),
             entries: StdMutex::new(BTreeMap::new()),
             inbox: StdMutex::new(VecDeque::new()),
+            event_ring: StdMutex::new(LifecycleEventRing::new(SUBAGENT_EVENT_RING_CAPACITY)),
             any_change_notify: Arc::new(Notify::new()),
+            any_completion_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// Queries lifecycle events strictly newer than `after_seq` from the bounded 256-entry ring.
+    /// Sets `reset = true` whenever `after_seq` is older than the earliest retained sequence
+    /// (eviction) or greater than `latest_seq` (hub restart).
+    pub fn events_since(&self, after_seq: u64) -> SubagentEventSlice {
+        let Ok(ring) = self.event_ring.lock() else {
+            return SubagentEventSlice {
+                events: Vec::new(),
+                latest_seq: 0,
+                reset: after_seq > 0,
+            };
+        };
+        ring.events_since(after_seq)
+    }
+
+    /// Returns the latest monotonic sequence number recorded in the lifecycle event ring.
+    pub fn latest_event_seq(&self) -> u64 {
+        self.event_ring
+            .lock()
+            .map(|ring| ring.latest_seq)
+            .unwrap_or(0)
+    }
+
+    fn record_lifecycle_event(
+        &self,
+        subagent_id: &str,
+        role: &str,
+        kind: SubagentLifecycleEventKind,
+        status: Option<SubagentStatus>,
+        tool_name: Option<String>,
+        detail: Option<String>,
+    ) -> u64 {
+        let Ok(mut ring) = self.event_ring.lock() else {
+            return 0;
+        };
+        ring.push(subagent_id, role, kind, status, tool_name, detail)
+    }
+
+    /// Lightweight health-telemetry hook recording a tool invocation observed on `subagent_id`.
+    pub fn record_tool_activity(
+        &self,
+        subagent_id: &str,
+        tool_name: &str,
+        detail: Option<&str>,
+    ) {
+        let trimmed_tool = tool_name.trim();
+        if trimmed_tool.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let clean_detail = detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(160).collect::<String>());
+        let role = if let Ok(mut map) = self.entries.lock() {
+            if let Some(entry) = map.get_mut(subagent_id) {
+                entry.tool_calls = entry.tool_calls.saturating_add(1);
+                entry.last_tool = Some(trimmed_tool.to_owned());
+                entry.last_event_at = now;
+                let status = entry.status;
+                let role = entry.role.clone();
+                self.record_lifecycle_event(
+                    subagent_id,
+                    &role,
+                    SubagentLifecycleEventKind::ToolCall,
+                    Some(status),
+                    Some(trimmed_tool.to_owned()),
+                    clean_detail,
+                );
+                return;
+            }
+            "unknown".to_owned()
+        } else {
+            "unknown".to_owned()
+        };
+        self.record_lifecycle_event(
+            subagent_id,
+            &role,
+            SubagentLifecycleEventKind::ToolCall,
+            None,
+            Some(trimmed_tool.to_owned()),
+            clean_detail,
+        );
     }
 
     pub fn set_parent_session(&self, session: Option<Arc<dyn SessionState>>) {
@@ -239,12 +482,14 @@ impl SubagentCommHub {
         task_preview: String,
     ) {
         let created_seq = self.seq.load(Ordering::Relaxed);
+        let now = Instant::now();
         if let Ok(mut map) = self.entries.lock() {
+            let preview_detail = (!task_preview.trim().is_empty()).then(|| task_preview.clone());
             map.insert(
                 subagent_id.clone(),
                 SubagentEntry {
-                    subagent_id,
-                    role,
+                    subagent_id: subagent_id.clone(),
+                    role: role.clone(),
                     executor,
                     task_preview,
                     status: SubagentStatus::Running,
@@ -257,7 +502,21 @@ impl SubagentCommHub {
                     outcome: None,
                     finished_notify: Arc::new(Notify::new()),
                     created_seq,
+                    started_at: now,
+                    finished_at: None,
+                    last_event_at: now,
+                    tool_calls: 0,
+                    last_tool: None,
+                    completed_seq: None,
                 },
+            );
+            self.record_lifecycle_event(
+                &subagent_id,
+                &role,
+                SubagentLifecycleEventKind::Spawned,
+                Some(SubagentStatus::Running),
+                None,
+                preview_detail,
             );
         }
     }
@@ -275,23 +534,41 @@ impl SubagentCommHub {
         type PendingNativeSteers = (Arc<dyn SessionState>, Vec<(String, String)>);
         let mut flush_native: Option<PendingNativeSteers> = None;
         let created_seq = self.seq.load(Ordering::Relaxed);
+        let now = Instant::now();
 
         if let Ok(mut map) = self.entries.lock() {
-            let (queued_steers, cancel_requested, existing_notify) =
-                if let Some(prev) = map.get_mut(&subagent_id) {
-                    let prev_transport =
-                        std::mem::replace(&mut prev.transport, LiveSubagentTransport::Closed);
-                    let notify = Arc::clone(&prev.finished_notify);
-                    match prev_transport {
-                        LiveSubagentTransport::Pending {
-                            pending_steers,
-                            cancel_requested,
-                        } => (pending_steers, cancel_requested, notify),
-                        _ => (Vec::new(), false, notify),
-                    }
-                } else {
-                    (Vec::new(), false, Arc::new(Notify::new()))
-                };
+            let existed = map.contains_key(&subagent_id);
+            let (
+                queued_steers,
+                cancel_requested,
+                existing_notify,
+                started_at,
+                tool_calls,
+                last_tool,
+            ) = if let Some(prev) = map.get_mut(&subagent_id) {
+                let prev_transport =
+                    std::mem::replace(&mut prev.transport, LiveSubagentTransport::Closed);
+                let notify = Arc::clone(&prev.finished_notify);
+                let prev_started = prev.started_at;
+                let prev_calls = prev.tool_calls;
+                let prev_tool = prev.last_tool.clone();
+                match prev_transport {
+                    LiveSubagentTransport::Pending {
+                        pending_steers,
+                        cancel_requested,
+                    } => (
+                        pending_steers,
+                        cancel_requested,
+                        notify,
+                        prev_started,
+                        prev_calls,
+                        prev_tool,
+                    ),
+                    _ => (Vec::new(), false, notify, prev_started, prev_calls, prev_tool),
+                }
+            } else {
+                (Vec::new(), false, Arc::new(Notify::new()), now, 0, None)
+            };
 
             match &transport {
                 LiveSubagentTransport::Native {
@@ -326,11 +603,22 @@ impl SubagentCommHub {
                 .get(&subagent_id)
                 .map_or(0, |existing| existing.message_count);
 
+            let ev_kind = if existed {
+                SubagentLifecycleEventKind::StatusChanged
+            } else {
+                SubagentLifecycleEventKind::Spawned
+            };
+            let ev_detail = if existed {
+                Some(format!("transport_attached:{executor}"))
+            } else {
+                (!task_preview.trim().is_empty()).then(|| task_preview.clone())
+            };
+
             map.insert(
                 subagent_id.clone(),
                 SubagentEntry {
-                    subagent_id,
-                    role,
+                    subagent_id: subagent_id.clone(),
+                    role: role.clone(),
                     executor,
                     task_preview,
                     status: SubagentStatus::Running,
@@ -340,7 +628,21 @@ impl SubagentCommHub {
                     outcome: None,
                     finished_notify: existing_notify,
                     created_seq,
+                    started_at,
+                    finished_at: None,
+                    last_event_at: now,
+                    tool_calls,
+                    last_tool,
+                    completed_seq: None,
                 },
+            );
+            self.record_lifecycle_event(
+                &subagent_id,
+                &role,
+                ev_kind,
+                Some(SubagentStatus::Running),
+                None,
+                ev_detail,
             );
         }
 
@@ -359,20 +661,50 @@ impl SubagentCommHub {
         status: SubagentStatus,
         outcome: Option<SubagentOutcome>,
     ) {
-        let notify = if let Ok(mut map) = self.entries.lock() {
+        let now = Instant::now();
+        let detail = outcome
+            .as_ref()
+            .map(|o| o.summary.trim().chars().take(160).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let ev_kind = match status {
+            SubagentStatus::Completed => SubagentLifecycleEventKind::Completed,
+            SubagentStatus::Failed => SubagentLifecycleEventKind::Failed,
+            SubagentStatus::Aborted => SubagentLifecycleEventKind::Aborted,
+            SubagentStatus::Running => SubagentLifecycleEventKind::StatusChanged,
+        };
+        let (notify, is_terminal) = if let Ok(mut map) = self.entries.lock() {
             if let Some(entry) = map.get_mut(subagent_id) {
                 entry.status = status;
                 entry.transport = LiveSubagentTransport::Closed;
                 entry.outcome = outcome;
-                Some(Arc::clone(&entry.finished_notify))
+                entry.last_event_at = now;
+                if status.is_terminal() {
+                    entry.finished_at = Some(now);
+                }
+                let role = entry.role.clone();
+                let ev_seq = self.record_lifecycle_event(
+                    subagent_id,
+                    &role,
+                    ev_kind,
+                    Some(status),
+                    None,
+                    detail,
+                );
+                if status.is_terminal() {
+                    entry.completed_seq = Some(ev_seq);
+                }
+                (Some(Arc::clone(&entry.finished_notify)), status.is_terminal())
             } else {
-                None
+                (None, false)
             }
         } else {
-            None
+            (None, false)
         };
         if let Some(n) = notify {
             n.notify_waiters();
+        }
+        if is_terminal {
+            self.any_completion_notify.notify_waiters();
         }
         self.any_change_notify.notify_waiters();
     }
@@ -445,10 +777,25 @@ impl SubagentCommHub {
                 .await;
         }
 
-        if let Ok(mut map) = self.entries.lock()
-            && let Some(entry) = map.get_mut(from_subagent_id)
-        {
-            entry.message_count = entry.message_count.saturating_add(1);
+        let now = Instant::now();
+        let msg_preview: String = msg.content.chars().take(120).collect();
+        let detail = Some(format!("[{}] {msg_preview}", msg.kind.as_str()));
+        if let Ok(mut map) = self.entries.lock() {
+            let status = if let Some(entry) = map.get_mut(from_subagent_id) {
+                entry.message_count = entry.message_count.saturating_add(1);
+                entry.last_event_at = now;
+                Some(entry.status)
+            } else {
+                None
+            };
+            self.record_lifecycle_event(
+                from_subagent_id,
+                role,
+                SubagentLifecycleEventKind::MessageToLeader,
+                status,
+                None,
+                detail,
+            );
         }
         if let Ok(mut inbox) = self.inbox.lock() {
             inbox.push_back(LeaderInboxItem {
@@ -540,6 +887,7 @@ impl SubagentCommHub {
                 .get_mut(&key)
                 .ok_or_else(|| CoreError::NotFound(format!("subagent '{target}' not found")))?;
             entry.steering_count = entry.steering_count.saturating_add(1);
+            entry.last_event_at = Instant::now();
             let subagent_id = entry.subagent_id.clone();
             let role = entry.role.clone();
             match &mut entry.transport {
@@ -605,6 +953,16 @@ impl SubagentCommHub {
                 }
             }
         };
+
+        let steer_preview: String = body.chars().take(120).collect();
+        self.record_lifecycle_event(
+            &result.subagent_id,
+            &result.role,
+            SubagentLifecycleEventKind::Steered,
+            Some(SubagentStatus::Running),
+            None,
+            Some(format!("mode={} {steer_preview}", result.mode)),
+        );
 
         if let Some(parent_session) = self.parent_session.read().ok().and_then(|g| g.clone()) {
             let _ = parent_session
@@ -694,67 +1052,180 @@ impl SubagentCommHub {
         map.values().map(SubagentEntry::snapshot).collect()
     }
 
+    fn snapshot_with_completion_check(
+        &self,
+        filter: Option<&str>,
+        after_seq: Option<u64>,
+    ) -> (Vec<SubagentSnapshot>, bool) {
+        let now = Instant::now();
+        let Ok(map) = self.entries.lock() else {
+            return (Vec::new(), false);
+        };
+        let ring_reset = after_seq.is_some_and(|cursor| {
+            self.event_ring
+                .lock()
+                .map(|ring| cursor > ring.latest_seq)
+                .unwrap_or(false)
+        });
+        let matches_new_completion = |entry: &SubagentEntry| -> bool {
+            if !entry.status.is_terminal() {
+                return false;
+            }
+            match after_seq {
+                Some(cursor) => {
+                    ring_reset || entry.completed_seq.is_some_and(|seq| seq > cursor)
+                }
+                None => true,
+            }
+        };
+        if let Some(t) = filter {
+            if let Some(key) = Self::resolve_target_key_locked(&map, t, false)
+                && let Some(entry) = map.get(&key)
+            {
+                return (vec![entry.snapshot_at(now)], matches_new_completion(entry));
+            }
+            return (Vec::new(), false);
+        }
+        let mut subs = Vec::with_capacity(map.len());
+        let mut has_new_completion = false;
+        for entry in map.values() {
+            if matches_new_completion(entry) {
+                has_new_completion = true;
+            }
+            subs.push(entry.snapshot_at(now));
+        }
+        (subs, has_new_completion)
+    }
+
+    /// Waits reactively until any single matching subagent transitions to a terminal state
+    /// (`Completed`, `Failed`, or `Aborted`), or until `timeout` expires.
+    pub async fn wait_any_completion(
+        &self,
+        target: Option<&str>,
+        timeout: Duration,
+    ) -> CoreResult<WaitSubagentResult> {
+        self.wait_for_with_options(target, timeout, false, true, None)
+            .await
+    }
+
     pub async fn wait_for(
         &self,
         target: Option<&str>,
         timeout: Duration,
         wake_on_message: bool,
     ) -> CoreResult<WaitSubagentResult> {
+        self.wait_for_with_options(target, timeout, wake_on_message, false, None)
+            .await
+    }
+
+    /// Extended reactive wait supporting single-worker completion wake-up (`wait_any`) and
+    /// monotonic lifecycle event ring cursors (`after_seq`).
+    pub async fn wait_for_with_options(
+        &self,
+        target: Option<&str>,
+        timeout: Duration,
+        wake_on_message: bool,
+        wait_any: bool,
+        after_seq: Option<u64>,
+    ) -> CoreResult<WaitSubagentResult> {
         let deadline = tokio::time::Instant::now() + timeout;
         let filter = target.map(str::trim).filter(|s| !s.is_empty());
         let mut accumulated_messages = Vec::new();
 
+        let build_result = |completed: bool,
+                            timed_out: bool,
+                            subagents: Vec<SubagentSnapshot>,
+                            messages: Vec<SubagentMessage>| {
+            let any_completed = subagents.iter().any(|s| s.status.is_terminal());
+            let (events, latest_seq, events_reset) = match after_seq {
+                Some(cursor) => {
+                    let slice = self.events_since(cursor);
+                    (slice.events, slice.latest_seq, slice.reset)
+                }
+                None => (Vec::new(), self.latest_event_seq(), false),
+            };
+            WaitSubagentResult {
+                completed,
+                timed_out,
+                subagents,
+                messages,
+                any_completed,
+                events,
+                latest_seq,
+                events_reset,
+            }
+        };
+
         loop {
+            // Enable notifications BEFORE inspecting hub state to eliminate lost-wakeup races.
+            let change_fut = self.any_change_notify.notified();
+            let completion_fut = self.any_completion_notify.notified();
+            let inbox_fut = self.inbox_notify.notified();
+            tokio::pin!(change_fut);
+            tokio::pin!(completion_fut);
+            tokio::pin!(inbox_fut);
+            change_fut.as_mut().enable();
+            completion_fut.as_mut().enable();
+            inbox_fut.as_mut().enable();
+
             accumulated_messages.extend(self.take_undelivered_messages(filter));
-            let subagents = self.snapshot(filter);
+            let (subagents, has_new_completion) =
+                self.snapshot_with_completion_check(filter, after_seq);
             let has_running = subagents
                 .iter()
                 .any(|s| s.status == SubagentStatus::Running);
 
             if !has_running {
-                return Ok(WaitSubagentResult {
-                    completed: !subagents.is_empty(),
-                    timed_out: false,
+                return Ok(build_result(
+                    !subagents.is_empty(),
+                    false,
                     subagents,
-                    messages: accumulated_messages,
-                });
+                    accumulated_messages,
+                ));
+            }
+            if wait_any && has_new_completion {
+                return Ok(build_result(
+                    false,
+                    false,
+                    subagents,
+                    accumulated_messages,
+                ));
             }
             if wake_on_message && !accumulated_messages.is_empty() {
-                return Ok(WaitSubagentResult {
-                    completed: false,
-                    timed_out: false,
+                return Ok(build_result(
+                    false,
+                    false,
                     subagents,
-                    messages: accumulated_messages,
-                });
+                    accumulated_messages,
+                ));
             }
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Ok(WaitSubagentResult {
-                    completed: false,
-                    timed_out: true,
+                return Ok(build_result(
+                    false,
+                    true,
                     subagents,
-                    messages: accumulated_messages,
-                });
+                    accumulated_messages,
+                ));
             }
 
-            let change_fut = self.any_change_notify.notified();
-            let inbox_fut = self.inbox_notify.notified();
             tokio::select! {
-                _ = change_fut => {}
-                _ = inbox_fut, if wake_on_message => {}
+                _ = &mut completion_fut, if wait_any => {}
+                _ = &mut change_fut => {}
+                _ = &mut inbox_fut, if wake_on_message => {}
                 _ = tokio::time::sleep(remaining) => {
                     accumulated_messages.extend(self.take_undelivered_messages(filter));
                     let final_subs = self.snapshot(filter);
                     let still_running = final_subs
                         .iter()
                         .any(|s| s.status == SubagentStatus::Running);
-                    return Ok(WaitSubagentResult {
-                        completed: !still_running && !final_subs.is_empty(),
-                        timed_out: still_running,
-                        subagents: final_subs,
-                        messages: accumulated_messages,
-                    });
+                    return Ok(build_result(
+                        !still_running && !final_subs.is_empty(),
+                        still_running,
+                        final_subs,
+                        accumulated_messages,
+                    ));
                 }
             }
         }

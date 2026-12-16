@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -6,6 +7,8 @@ use qioqio_core::{
     PluginContext, PluginMetadata, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
 use qioqio_tools::SubagentStrategy;
+
+use super::super::comm::SubagentCommHub;
 
 pub(crate) fn static_search_allowed_tools() -> BTreeSet<String> {
     [
@@ -44,6 +47,7 @@ pub(crate) struct SubagentScopePlugin {
     meta: PluginMetadata,
     strategy: SubagentStrategy,
     allowed: BTreeSet<String>,
+    comm_telemetry: Option<(Arc<SubagentCommHub>, String)>,
 }
 
 impl SubagentScopePlugin {
@@ -62,6 +66,7 @@ impl SubagentScopePlugin {
             },
             strategy,
             allowed,
+            comm_telemetry: None,
         }
     }
 
@@ -71,6 +76,15 @@ impl SubagentScopePlugin {
         } else {
             self.allowed.remove("message_leader");
         }
+        self
+    }
+
+    pub(crate) fn with_comm_telemetry(
+        mut self,
+        comm_hub: Arc<SubagentCommHub>,
+        subagent_id: String,
+    ) -> Self {
+        self.comm_telemetry = Some((comm_hub, subagent_id));
         self
     }
 }
@@ -129,6 +143,9 @@ impl HarnessPlugin for SubagentScopePlugin {
                 "subagent strategy {:?} forbids tool '{}'",
                 self.strategy, call.name
             )));
+        }
+        if let Some((ref comm_hub, ref subagent_id)) = self.comm_telemetry {
+            comm_hub.record_tool_activity(subagent_id, &call.name, None);
         }
         next.call(call).await
     }

@@ -63,6 +63,35 @@ pub const DEFAULT_SLICE_MAX_EVIDENCE: usize = 48;
 pub const DEFAULT_PROBE_EXTENSION_STEPS: usize = 8;
 pub const DEFAULT_PROBE_EXTENSION_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_PROBE_MAX_EXTENSIONS: u8 = 2;
+/// Environment variable pointing cold workers to a persistent cross-round shared workspace
+/// directory while each concurrent worker still executes in its own ephemeral `lane-<tag>/` cwd.
+pub const SHARED_WORKSPACE_ENV_VAR: &str = "QIOQIO_SHARED_WORKSPACE";
+
+/// Resolves an optional persistent cross-round shared workspace directory from an explicit
+/// override, worker `ToolContext.env`, or process `QIOQIO_SHARED_WORKSPACE` env var.
+pub fn resolve_shared_workspace_dir(
+    env: &std::collections::BTreeMap<String, String>,
+    explicit: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return Some(path.to_path_buf());
+    }
+    if let Some(raw) = env
+        .get(SHARED_WORKSPACE_ENV_VAR)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(raw));
+    }
+    std::env::var(SHARED_WORKSPACE_ENV_VAR)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Typed configuration governing cold-worker context slice projection budgets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,6 +334,27 @@ pub fn render_probe_slice_structured_with_brief(
     access_path: Option<&AccessPath>,
     carrier_brief: Option<&CarrierBrief>,
 ) -> String {
+    render_probe_slice_structured_with_workspace(
+        input,
+        bundled_cells,
+        overlays,
+        access_path,
+        carrier_brief,
+        None,
+    )
+}
+
+/// Full context-aware variant that additionally surfaces a persistent cross-round
+/// `shared_workspace` (`$QIOQIO_SHARED_WORKSPACE`) in the non-truncatable `focus:` header while
+/// keeping `input.work_dir` as the worker's isolated per-lane scratch directory.
+pub fn render_probe_slice_structured_with_workspace(
+    input: SliceProjectionInput<'_>,
+    bundled_cells: &[FrontierCell],
+    overlays: &[SurfaceAliasOverlay],
+    access_path: Option<&AccessPath>,
+    carrier_brief: Option<&CarrierBrief>,
+    shared_workspace: Option<&Path>,
+) -> String {
     let merged_owned: Option<FrontierCell> = if bundled_cells.is_empty() {
         None
     } else {
@@ -337,7 +387,14 @@ pub fn render_probe_slice_structured_with_brief(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|raw| extract_mission_anchors_block(raw).map(|(anchor, rest)| (anchor, rest, raw)));
-    let base_header = render_focus_header(&input, cell, bundled_cells, access_path);
+    let mut base_header = render_focus_header(&input, cell, bundled_cells, access_path);
+    if let Some(shared_dir) = shared_workspace {
+        let indent = if inverted { "  " } else { "" };
+        base_header.push_str(&format!(
+            "\n{indent}shared_workspace: {} (persistent cross-round ${SHARED_WORKSPACE_ENV_VAR}; store reusable scripts and extracted files here; keep ephemeral temp files in work_dir)",
+            shared_dir.display()
+        ));
+    }
     let header = match &lifted_mission {
         Some((anchor, _, _)) => format!(
             "{base_header}\n<mission_anchors immutable=\"true\">\n{anchor}\n</mission_anchors>"
@@ -776,26 +833,65 @@ impl ProbeExtensionState {
     }
 }
 
-/// RAII ephemeral worker `$PWD` directory isolated under `<base>/.qioqio/worker_scratch/worker-<id>`.
-/// Automatically deleted when the cold worker completes so free-text scratch files never leak.
+/// RAII ephemeral worker `$PWD` directory isolated under `<base>/.qioqio/worker_scratch/worker-<id>`
+/// or `<base>/.qioqio/worker_scratch/lane-<safe_tag>`.
+/// Automatically deleted when the cold worker completes so free-text scratch files never leak,
+/// while leaving any configured persistent `shared_workspace` untouched across rounds.
 pub struct IsolatedWorkerDir {
     path: PathBuf,
+    shared_workspace: Option<PathBuf>,
     cleanup: bool,
+}
+
+fn sanitize_worker_tag(raw: &str) -> String {
+    let safe: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if safe.is_empty() {
+        "default".to_owned()
+    } else {
+        safe
+    }
 }
 
 impl IsolatedWorkerDir {
     pub fn create(base_dir: &Path, worker_tag: &str) -> std::io::Result<Self> {
-        let safe_tag: String = worker_tag
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .take(48)
-            .collect();
+        let safe_tag = sanitize_worker_tag(worker_tag);
         let path = base_dir
             .join(DEFAULT_WORKER_SCRATCH_DIR_REL)
             .join(format!("worker-{safe_tag}"));
         std::fs::create_dir_all(&path)?;
         Ok(Self {
             path,
+            shared_workspace: None,
+            cleanup: true,
+        })
+    }
+
+    /// Creates a non-clobbering per-worker scratch lane under
+    /// `<base_dir>/.qioqio/worker_scratch/lane-<safe_tag>/` while retaining an optional pointer
+    /// to a persistent cross-round `shared_workspace` (which is NEVER deleted on drop).
+    pub fn create_lane(
+        base_dir: &Path,
+        lane_tag: &str,
+        shared_workspace: Option<PathBuf>,
+    ) -> std::io::Result<Self> {
+        let safe_tag = sanitize_worker_tag(lane_tag);
+        let path = base_dir
+            .join(DEFAULT_WORKER_SCRATCH_DIR_REL)
+            .join(format!("lane-{safe_tag}"));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self {
+            path,
+            shared_workspace,
             cleanup: true,
         })
     }
@@ -803,12 +899,29 @@ impl IsolatedWorkerDir {
     pub fn passthrough(existing: PathBuf) -> Self {
         Self {
             path: existing,
+            shared_workspace: None,
+            cleanup: false,
+        }
+    }
+
+    pub fn passthrough_with_shared(existing: PathBuf, shared_workspace: Option<PathBuf>) -> Self {
+        Self {
+            path: existing,
+            shared_workspace,
             cleanup: false,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn shared_workspace(&self) -> Option<&Path> {
+        self.shared_workspace.as_deref()
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.cleanup
     }
 }
 
@@ -824,6 +937,7 @@ impl Drop for IsolatedWorkerDir {
 pub(crate) struct ProbeSessionGrants(qioqio_core::SessionId);
 
 impl ProbeSessionGrants {
+    #[allow(dead_code)]
     pub(crate) fn install(
         parent_session_id: &qioqio_core::SessionId,
         probe_sid: qioqio_core::SessionId,
@@ -831,16 +945,44 @@ impl ProbeSessionGrants {
         artifacts_dir: Option<&Path>,
         worker_cwd: &Path,
     ) -> Self {
+        Self::install_with_shared_workspace(
+            parent_session_id,
+            probe_sid,
+            workspace_root,
+            artifacts_dir,
+            worker_cwd,
+            None,
+            false,
+        )
+    }
+
+    pub(crate) fn install_with_shared_workspace(
+        parent_session_id: &qioqio_core::SessionId,
+        probe_sid: qioqio_core::SessionId,
+        workspace_root: &Path,
+        artifacts_dir: Option<&Path>,
+        worker_cwd: &Path,
+        shared_workspace: Option<&Path>,
+        read_only: bool,
+    ) -> Self {
         let mut parent_reads =
             qioqio_tools::explicit_read_grants::list_session_read_grants(parent_session_id);
         parent_reads.push(workspace_root.to_path_buf());
         if let Some(dir) = artifacts_dir {
             parent_reads.push(dir.to_path_buf());
         }
+        if let Some(shared) = shared_workspace {
+            parent_reads.push(shared.to_path_buf());
+        }
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&probe_sid, parent_reads);
         let mut parent_writes =
             qioqio_tools::approved_write_scope::list_session_writable_roots(parent_session_id);
         parent_writes.push(worker_cwd.to_path_buf());
+        if !read_only
+            && let Some(shared) = shared_workspace
+        {
+            parent_writes.push(shared.to_path_buf());
+        }
         qioqio_tools::approved_write_scope::grant_session_writable_roots(&probe_sid, parent_writes);
         Self(probe_sid)
     }

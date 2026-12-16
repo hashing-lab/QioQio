@@ -22,6 +22,8 @@ pub mod types;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_batch2;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -39,9 +41,10 @@ use qioqio_tools::{SpawnSubagentTool, SubagentDelegate};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub use comm::{
-    ACP_TO_LEADER_MARKER, AcpSubagentSessionBridge, LiveSubagentTransport, SteerDeliveryResult,
-    SubagentCommHub, SubagentMessage, SubagentMessageKind, SubagentSnapshot, SubagentStatus,
-    WaitSubagentResult, parse_acp_to_leader_line,
+    ACP_TO_LEADER_MARKER, AcpSubagentSessionBridge, LiveSubagentTransport,
+    SUBAGENT_EVENT_RING_CAPACITY, SteerDeliveryResult, SubagentCommHub, SubagentEventSlice,
+    SubagentLifecycleEvent, SubagentLifecycleEventKind, SubagentMessage, SubagentMessageKind,
+    SubagentSnapshot, SubagentStatus, WaitSubagentResult, parse_acp_to_leader_line,
 };
 pub use delegate::OrchestratorSubagentDelegate;
 pub use frontier_pump_gear::{
@@ -92,11 +95,12 @@ pub use frontier_pump::{
     FrontierPumpConfig, FrontierWaveOptions, FrontierWaveResult, IsolatedWorkerDir,
     ProbeArtifactInput, ProbeExtensionState, ProbeFactInput, ProbeInvariantInput,
     ProbeLiveSinkHook, ProbeProgressTracker, ProbeSliceOutcome, ProbeVerdict, PumpFrontierWaveTool,
-    SliceProjectionConfig, SliceProjectionInput, parse_probe_verdict, render_probe_slice_prompt,
-    render_probe_slice_prompt_for_phase, render_probe_slice_prompt_with_invariants,
-    render_probe_slice_structured, render_probe_slice_structured_bundled,
-    render_probe_slice_structured_with_brief, render_probe_slice_structured_with_context,
-    render_probe_slice_structured_with_overlays,
+    SHARED_WORKSPACE_ENV_VAR, SliceProjectionConfig, SliceProjectionInput, parse_probe_verdict,
+    render_probe_slice_prompt, render_probe_slice_prompt_for_phase,
+    render_probe_slice_prompt_with_invariants, render_probe_slice_structured,
+    render_probe_slice_structured_bundled, render_probe_slice_structured_with_brief,
+    render_probe_slice_structured_with_context, render_probe_slice_structured_with_overlays,
+    render_probe_slice_structured_with_workspace, resolve_shared_workspace_dir,
 };
 pub use slice_layout::{
     ACTION_CONTRACT_SECTION_HEADER, DEFAULT_PRIOR_INVOCATION_CONCLUSION_CHARS,

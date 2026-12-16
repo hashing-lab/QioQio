@@ -107,6 +107,10 @@ impl SessionState for AcpSubagentSessionBridge {
     }
 
     async fn append_event(&self, event: EventEnvelope) -> CoreResult<EventId> {
+        if let EventPayload::ToolCall { ref tool_name, .. } = event.payload {
+            self.comm_hub
+                .record_tool_activity(&self.subagent_id, tool_name, None);
+        }
         if self.comm_hub.is_subagent_to_leader_enabled()
             && let EventPayload::ExternalAgentOutput {
                 ref stream,

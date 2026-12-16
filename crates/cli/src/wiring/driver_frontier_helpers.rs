@@ -16,14 +16,16 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use qioqio_plugins::m14_frontier_ledger::{
     AccessEdge, ArtifactKind, ArtifactRecord, ArtifactStatus, AssetLeaseRecord, CarrierBrief,
-    CarrierBriefUpdateSpec, ClosureOrigin, ClosureProofKind, EvidenceKind, EvidenceRecord,
+    CarrierBriefUpdateSpec, ClosureOrigin, ClosureProofKind,
+    DEFAULT_DEEP_REPLAN_DEFERRED_ALTS_LIMIT, DeferredAlternativeSpec, EvidenceKind, EvidenceRecord,
     FrontierCell, FrontierCellState, FrontierScoringContext, FrontierSinkRecord, FrontierSummary,
-    FrontierTrust, InvariantPriority, InvariantScope, MAX_CELL_REOPENS, MergeCellSpec,
-    PriorityTier, ProtocolInvariant, ReopenCellSpec, ReprioritizeCellSpec, SinkAliasOverlayLine,
-    SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec, WaitCondition,
-    cell_tried_scope_keys, compute_priority_breakdown_with_context, emit_m14_ledger_log,
-    extract_target_host, fnv1a_64, format_carrier_brief_lines, format_compact_topology_summary,
-    hosts_match, normalize_host_key,
+    FrontierTrust, InvariantPriority, InvariantScope, LedgerCurationRecord, MAX_CELL_REOPENS,
+    MergeCellSpec, PriorityTier, ProtocolInvariant, ReopenCellSpec, ReprioritizeCellSpec,
+    SinkAliasOverlayLine, SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec,
+    WaitCondition, cell_tried_scope_keys, compute_priority_breakdown_with_context,
+    emit_m14_ledger_log, extract_target_host, fnv1a_64, format_carrier_brief_lines,
+    format_compact_topology_summary, format_deferred_alternative_line, hosts_match,
+    normalize_host_key,
 };
 use serde::Deserialize;
 
@@ -181,6 +183,8 @@ pub(crate) struct SynthesizerDirective {
     pub topology_edges: Vec<UpsertTopologyEdgeSpec>,
     #[serde(default)]
     pub brief_updates: Vec<CarrierBriefUpdateSpec>,
+    #[serde(default)]
+    pub deferred_alternatives: Vec<DeferredAlternativeSpec>,
     #[serde(default)]
     pub council_adjudications: Vec<qioqio_plugins::m14_frontier_ledger::CouncilAdjudicationOp>,
     #[serde(default)]
@@ -442,7 +446,7 @@ pub(crate) async fn complete_synthesizer_with_repair(
     .await?;
     let mut usage = resp.usage;
 
-    let (directive, final_raw) = match super::driver_frontier_parse::parse_synthesizer_directive_with_report(&resp.content) {
+    let (directive, final_raw) = match parse_synthesizer_directive_with_deferred_report(&resp.content) {
         Ok(report) => {
             if !report.dropped_items.is_empty() || report.repaired_deterministically {
                 emit_m14_ledger_log(
@@ -486,7 +490,7 @@ pub(crate) async fn complete_synthesizer_with_repair(
             match complete_via_stream(llm, repair_req, None, None, params.liveness).await {
                 Ok(repaired) => {
                     usage.accumulate(&repaired.usage);
-                    match super::driver_frontier_parse::parse_synthesizer_directive_with_report(&repaired.content) {
+                    match parse_synthesizer_directive_with_deferred_report(&repaired.content) {
                         Ok(report) => {
                             if !report.dropped_items.is_empty() {
                                 emit_m14_ledger_log(
@@ -602,6 +606,212 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
     }
 }
 
+fn is_defer_alt_op_name(op: &str) -> bool {
+    matches!(
+        op.trim().to_ascii_lowercase().as_str(),
+        "defer_alt" | "defer_alternative" | "deferred_alternative" | "defer_alternatives"
+    )
+}
+
+fn parse_deferred_alt_item(val: &serde_json::Value) -> Result<DeferredAlternativeSpec, String> {
+    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(DeferredAlternativeSpec {
+            label: s.to_owned(),
+            reason: String::new(),
+            batch_tag: None,
+            evidence_id: None,
+        });
+    }
+    let spec = serde_json::from_value::<DeferredAlternativeSpec>(val.clone())
+        .map_err(|e| e.to_string())?;
+    if spec.label.trim().is_empty() {
+        return Err("empty label / surface_or_hypothesis".to_owned());
+    }
+    Ok(spec)
+}
+
+fn extract_legacy_deferred_alts(
+    map: &serde_json::Map<String, serde_json::Value>,
+    out: &mut Vec<DeferredAlternativeSpec>,
+    drops: &mut Vec<String>,
+) {
+    let Some(arr) = map
+        .get("deferred_alternatives")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    for (i, item) in arr.iter().enumerate() {
+        match parse_deferred_alt_item(item) {
+            Ok(spec) => out.push(spec),
+            Err(e) => drops.push(format!("deferred_alternatives[{i}]: {e}")),
+        }
+    }
+}
+
+/// Wrapper around [`super::driver_frontier_parse::parse_synthesizer_directive_with_report`] that
+/// additionally accepts optional `{"op":"defer_alt", ...}` JSONL ops and legacy
+/// `"deferred_alternatives": [...]` arrays without modifying the core parser module.
+pub(crate) fn parse_synthesizer_directive_with_deferred_report(
+    raw: &str,
+) -> Result<super::driver_frontier_parse::DirectiveParseReport, String> {
+    use super::driver_frontier_parse::{
+        DirectiveParseReport, extract_balanced_json_objects,
+        parse_synthesizer_directive_with_report, try_deterministic_json_repair,
+    };
+
+    // Fast path for a single legacy JSON directive object (possibly containing `deferred_alternatives`).
+    let trimmed = raw.trim();
+    if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && s < e
+    {
+        let whole = &trimmed[s..=e];
+        let looks_like_action_stream = whole.contains("\"op\":") || whole.contains("\"op\" :");
+        if !looks_like_action_stream
+            && let Some((serde_json::Value::Object(map), was_repaired)) =
+                try_deterministic_json_repair(whole)
+            && map.contains_key("deferred_alternatives")
+        {
+            let mut deferred = Vec::new();
+            let mut deferred_drops = Vec::new();
+            extract_legacy_deferred_alts(&map, &mut deferred, &mut deferred_drops);
+            return match parse_synthesizer_directive_with_report(raw) {
+                Ok(mut report) => {
+                    report.accepted_ops += deferred.len();
+                    report.directive.deferred_alternatives.extend(deferred);
+                    report.dropped_items.extend(deferred_drops);
+                    report.repaired_deterministically |= was_repaired;
+                    Ok(report)
+                }
+                Err(err)
+                    if err == "JSON object contains none of the SynthesizerDirective keys or ops" =>
+                {
+                    if deferred.is_empty() && !deferred_drops.is_empty() {
+                        Err(format!(
+                            "all directive items dropped ({})",
+                            deferred_drops.join("; ")
+                        ))
+                    } else {
+                        let accepted_ops = deferred.len();
+                        Ok(DirectiveParseReport {
+                            directive: SynthesizerDirective {
+                                deferred_alternatives: deferred,
+                                ..Default::default()
+                            },
+                            accepted_ops,
+                            dropped_items: deferred_drops,
+                            repaired_deterministically: was_repaired,
+                        })
+                    }
+                }
+                Err(err) => Err(err),
+            };
+        }
+    }
+
+    let chunks = extract_balanced_json_objects(raw);
+    if chunks.is_empty() {
+        return parse_synthesizer_directive_with_report(raw);
+    }
+
+    let raw_base = raw.as_ptr() as usize;
+    let mut defer_op_spans: Vec<(usize, usize)> = Vec::new();
+    let mut deferred_ops: Vec<DeferredAlternativeSpec> = Vec::new();
+    let mut deferred_drops: Vec<String> = Vec::new();
+    let mut any_repaired = false;
+    let mut found_legacy_deferred = false;
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let Some((serde_json::Value::Object(map), was_repaired)) =
+            try_deterministic_json_repair(chunk)
+        else {
+            continue;
+        };
+        if let Some(op_name) = map
+            .get("op")
+            .or_else(|| map.get("action"))
+            .and_then(serde_json::Value::as_str)
+            && is_defer_alt_op_name(op_name)
+        {
+            any_repaired |= was_repaired;
+            let start = chunk.as_ptr() as usize - raw_base;
+            defer_op_spans.push((start, start + chunk.len()));
+            match parse_deferred_alt_item(&serde_json::Value::Object(map)) {
+                Ok(spec) => deferred_ops.push(spec),
+                Err(e) => deferred_drops.push(format!("op[{idx}](defer_alt): {e}")),
+            }
+        } else if map.contains_key("deferred_alternatives") {
+            any_repaired |= was_repaired;
+            found_legacy_deferred = true;
+            extract_legacy_deferred_alts(&map, &mut deferred_ops, &mut deferred_drops);
+        }
+    }
+
+    if defer_op_spans.is_empty() && !found_legacy_deferred {
+        return parse_synthesizer_directive_with_report(raw);
+    }
+
+    let filtered_raw = if defer_op_spans.is_empty() {
+        raw.to_owned()
+    } else {
+        let mut bytes = raw.as_bytes().to_vec();
+        for (start, end) in defer_op_spans {
+            if end <= bytes.len() {
+                bytes[start..end].fill(b' ');
+            }
+        }
+        String::from_utf8(bytes).unwrap_or_else(|_| raw.to_owned())
+    };
+
+    if extract_balanced_json_objects(&filtered_raw).is_empty() {
+        if deferred_ops.is_empty() {
+            return Err(format!(
+                "all directive items dropped ({})",
+                deferred_drops.join("; ")
+            ));
+        }
+        let accepted_ops = deferred_ops.len();
+        return Ok(DirectiveParseReport {
+            directive: SynthesizerDirective {
+                deferred_alternatives: deferred_ops,
+                ..Default::default()
+            },
+            accepted_ops,
+            dropped_items: deferred_drops,
+            repaired_deterministically: any_repaired,
+        });
+    }
+
+    match parse_synthesizer_directive_with_report(&filtered_raw) {
+        Ok(mut report) => {
+            report.accepted_ops += deferred_ops.len();
+            report.directive.deferred_alternatives.extend(deferred_ops);
+            report.dropped_items.extend(deferred_drops);
+            report.repaired_deterministically |= any_repaired;
+            Ok(report)
+        }
+        Err(err)
+            if !deferred_ops.is_empty()
+                && (err.starts_with("all directive items dropped (")
+                    || err == "JSON object contains none of the SynthesizerDirective keys or ops") =>
+        {
+            let mut drops = vec![err];
+            drops.extend(deferred_drops);
+            let accepted_ops = deferred_ops.len();
+            Ok(DirectiveParseReport {
+                directive: SynthesizerDirective {
+                    deferred_alternatives: deferred_ops,
+                    ..Default::default()
+                },
+                accepted_ops,
+                dropped_items: drops,
+                repaired_deterministically: any_repaired,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Resiliently parses a [`SynthesizerDirective`], accepting minor container shape variants
 /// (such as `new_invariants` as a `{key: rule}` object map or string items in `retire_cells`)
 /// while returning `Err` when the reply is not a valid directive JSON object so the caller can
@@ -609,8 +819,7 @@ pub(crate) fn parse_seed_payload(raw: &str) -> SeedProbePayload {
 pub(crate) fn parse_synthesizer_directive_checked(
     raw: &str,
 ) -> Result<SynthesizerDirective, String> {
-    super::driver_frontier_parse::parse_synthesizer_directive_with_report(raw)
-        .map(|report| report.directive)
+    parse_synthesizer_directive_with_deferred_report(raw).map(|report| report.directive)
 }
 
 pub(crate) fn parse_synthesizer_directive(raw: &str) -> SynthesizerDirective {
@@ -1064,6 +1273,7 @@ pub(crate) fn render_synthesizer_prompt_delta_with_topology(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_synthesizer_prompt_full(
     goal_prompt: &str,
@@ -1077,6 +1287,41 @@ pub(crate) fn render_synthesizer_prompt_full(
     access_edges: &[AccessEdge],
     carrier_briefs: &[CarrierBrief],
     spill_excerpts: &[(String, String)],
+    last_synthesized_version: u64,
+    limits: SynthesizerPromptLimits,
+) -> String {
+    render_synthesizer_prompt_with_deferred(
+        goal_prompt,
+        trigger_reason,
+        summary,
+        existing_cells,
+        invariants,
+        evidence,
+        active_assets,
+        artifacts,
+        access_edges,
+        carrier_briefs,
+        spill_excerpts,
+        &[],
+        last_synthesized_version,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_synthesizer_prompt_with_deferred(
+    goal_prompt: &str,
+    trigger_reason: &str,
+    summary: &FrontierSummary,
+    existing_cells: &[FrontierCell],
+    invariants: &[ProtocolInvariant],
+    evidence: &[EvidenceRecord],
+    active_assets: &[AssetLeaseRecord],
+    artifacts: &[ArtifactRecord],
+    access_edges: &[AccessEdge],
+    carrier_briefs: &[CarrierBrief],
+    spill_excerpts: &[(String, String)],
+    deferred_alternatives: &[LedgerCurationRecord],
     last_synthesized_version: u64,
     limits: SynthesizerPromptLimits,
 ) -> String {
@@ -1524,6 +1769,18 @@ pub(crate) fn render_synthesizer_prompt_full(
             lines.extend(negative_audit_rows);
         }
     }
+    if limits.gear == SynthesizerGear::DeepReplan && !deferred_alternatives.is_empty() {
+        lines.push(
+            "deferred_alternatives (do NOT re-propose a previously deferred alternative unless new evidence invalidates its deferral reason):"
+                .to_owned(),
+        );
+        for rec in deferred_alternatives
+            .iter()
+            .take(DEFAULT_DEEP_REPLAN_DEFERRED_ALTS_LIMIT)
+        {
+            lines.push(format!("  - {}", format_deferred_alternative_line(rec)));
+        }
+    }
     let gear_directive = match limits.gear {
         SynthesizerGear::Incremental => {
             "Mode=incremental_patch: Omit empty arrays. Focus strictly on emitting new_slices, new_invariants (directly observed external environment/protocol facts only—never search-exclusion bans or strategy prescriptions), or alias_overlays directly unlocked by the delta evidence above; skip retire_cells/merge_cells/supersede_evidence unless directly contradicted."
@@ -1591,18 +1848,18 @@ pub(crate) fn render_synthesizer_prompt_full(
     };
     let brief_directive = if limits.gear == SynthesizerGear::DeepReplan {
         if limits.anti_false_disproof {
-            " Optionally emit up to 2 `brief` ops to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`, `remove_disproved_boundaries`) and up to 2 `reopen` ops with non-overlapping `required_new_scope` when auditing negative premises."
+            " Optionally emit up to 2 `brief` ops to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`, `remove_disproved_boundaries`), up to 2 `reopen` ops with non-overlapping `required_new_scope` when auditing negative premises, and `defer_alt` ops to archive rejected/deferred sibling branches."
         } else {
-            " Optionally emit up to 2 `brief` ops to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`) when hypotheses or disproved boundaries materially changed."
+            " Optionally emit up to 2 `brief` ops to refresh per-carrier working-memory briefs (`objective_state`, `add_verified_premises`, `add_disproved_boundaries`, `set_next_entry_hypothesis`, `remove_premises`) when hypotheses or disproved boundaries materially changed, and `defer_alt` ops to archive rejected/deferred sibling branches."
         }
     } else {
         ""
     };
     let brief_schema_lines = if limits.gear == SynthesizerGear::DeepReplan {
         if limits.anti_false_disproof {
-            "\n{\"op\":\"reopen\",\"surface\":\"<exact>\",\"dim\":\"<optional>\",\"required_new_scope\":\"<non_overlapping_gap>\",\"reason\":\"<concise>\"}\n{\"op\":\"brief\",\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[],\"remove_disproved_boundaries\":[]}"
+            "\n{\"op\":\"reopen\",\"surface\":\"<exact>\",\"dim\":\"<optional>\",\"required_new_scope\":\"<non_overlapping_gap>\",\"reason\":\"<concise>\"}\n{\"op\":\"brief\",\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[],\"remove_disproved_boundaries\":[]}\n{\"op\":\"defer_alt\",\"label\":\"<surface_or_hypothesis>\",\"reason\":\"<concise>\",\"batch_tag\":\"<optional>\",\"evidence_id\":\"<optional>\"}"
         } else {
-            "\n{\"op\":\"brief\",\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[]}"
+            "\n{\"op\":\"brief\",\"carrier_key\":\"<host_or_carrier>\",\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[],\"remove_premises\":[]}\n{\"op\":\"defer_alt\",\"label\":\"<surface_or_hypothesis>\",\"reason\":\"<concise>\",\"batch_tag\":\"<optional>\",\"evidence_id\":\"<optional>\"}"
         }
     } else {
         ""
@@ -2477,5 +2734,139 @@ mod tests {
         );
         assert!(healthy.contains("budget_horizon: remaining_pct=72% remaining_wall=600s annealing=false"));
         assert!(!healthy.contains("budget_guidance:"));
+    }
+
+    #[test]
+    fn synthesizer_parses_defer_alt_and_legacy_deferred_alternatives_and_renders_deep_replan() {
+        // 1. Action-Tagged JSONL with mixed ops + defer_alt (both `label` and `surface_or_hypothesis`).
+        let jsonl = r#"{"op":"slice","uri":"http://198.51.100.10:8080/v2/api","dims":["dataflow_and_input"],"trust":"confirmed","tier":"high"}
+{"op":"defer_alt","label":"http://198.51.100.10:8080/legacy-v1","reason":"superseded by active v2 route","batch_tag":"wave-3","evidence_id":"ev-14"}
+{"op":"defer_alt","surface_or_hypothesis":"single-stage linear transform model","reason":"contradicted by non-linear sample output","ev":"ev-19"}
+{"op":"summary","goal_complete":false,"text":"focused on v2"}"#;
+        let report = parse_synthesizer_directive_with_deferred_report(jsonl)
+            .expect("JSONL with defer_alt must parse");
+        assert!(
+            report.dropped_items.is_empty(),
+            "defer_alt must not trigger unknown-op drop warnings: {:?}",
+            report.dropped_items
+        );
+        assert_eq!(report.directive.new_slices.len(), 1);
+        assert_eq!(report.directive.deferred_alternatives.len(), 2);
+        assert_eq!(
+            report.directive.deferred_alternatives[0].label,
+            "http://198.51.100.10:8080/legacy-v1"
+        );
+        assert_eq!(
+            report.directive.deferred_alternatives[0].batch_tag.as_deref(),
+            Some("wave-3")
+        );
+        assert_eq!(
+            report.directive.deferred_alternatives[0].evidence_id.as_deref(),
+            Some("ev-14")
+        );
+        assert_eq!(
+            report.directive.deferred_alternatives[1].label,
+            "single-stage linear transform model"
+        );
+        assert_eq!(
+            report.directive.deferred_alternatives[1].evidence_id.as_deref(),
+            Some("ev-19")
+        );
+
+        // 2. Standalone defer_alt JSONL succeeds cleanly.
+        let standalone_jsonl =
+            r#"{"op":"defer_alt","label":"branch-alpha","reason":"lower yield than branch-beta"}"#;
+        let only_defer = parse_synthesizer_directive_checked(standalone_jsonl)
+            .expect("standalone defer_alt op must parse");
+        assert_eq!(only_defer.deferred_alternatives.len(), 1);
+        assert_eq!(only_defer.deferred_alternatives[0].label, "branch-alpha");
+
+        // 3. Legacy single-object JSON fallback (both combined and standalone).
+        let legacy = r#"{
+            "deferred_alternatives": [
+                {"surface_or_hypothesis": "GET /deprecated/export", "reason": "returns 410 Gone", "batch_tag": "b2", "evidence_id": "ev-7"}
+            ],
+            "final_summary": "archived deprecated branch"
+        }"#;
+        let legacy_dir =
+            parse_synthesizer_directive_checked(legacy).expect("legacy deferred_alternatives");
+        assert_eq!(legacy_dir.deferred_alternatives.len(), 1);
+        assert_eq!(
+            legacy_dir.deferred_alternatives[0].label,
+            "GET /deprecated/export"
+        );
+        assert_eq!(
+            legacy_dir.final_summary.as_deref(),
+            Some("archived deprecated branch")
+        );
+
+        let legacy_only = r#"{"deferred_alternatives":[{"label":"alt-only","reason":"skipped"}]}"#;
+        let legacy_only_dir = parse_synthesizer_directive_checked(legacy_only)
+            .expect("standalone legacy deferred_alternatives");
+        assert_eq!(legacy_only_dir.deferred_alternatives.len(), 1);
+
+        // 4. DeepReplan renders deferred_alternatives + 1-line anti-repeat note + defer_alt schema;
+        //    Incremental mode omits both cleanly.
+        let rec = LedgerCurationRecord {
+            id: "deferred-alt-1234567890ab".to_owned(),
+            kind: qioqio_plugins::m14_frontier_ledger::CurationKind::DeferredAlternative,
+            actor: qioqio_plugins::m14_frontier_ledger::CurationActor::FrontierSynthesizer,
+            snapshot_version: 5,
+            applied_version: 6,
+            target_surface: Some("http://198.51.100.10:8080/legacy-v1".to_owned()),
+            target_host: Some("198.51.100.10:8080".to_owned()),
+            source_key: "http://198.51.100.10:8080/legacy-v1".to_owned(),
+            destination_key: None,
+            migrated_sub_anchors: Vec::new(),
+            migrated_tried_scopes: Vec::new(),
+            batch_tag: Some("wave-3".to_owned()),
+            evidence_id: Some("ev-14".to_owned()),
+            reason: "superseded by active v2 route".to_owned(),
+            recorded_at: Utc::now(),
+        };
+        let deep = render_synthesizer_prompt_with_deferred(
+            "verify target service",
+            "plateau_zero_gain_review",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&rec),
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::DeepReplan,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(deep.contains("deferred_alternatives (do NOT re-propose a previously deferred alternative unless new evidence invalidates its deferral reason):"));
+        assert!(deep.contains("http://198.51.100.10:8080/legacy-v1 [v6, batch=wave-3, ev=ev-14]: superseded by active v2 route"));
+        assert!(deep.contains("\"op\":\"defer_alt\""));
+
+        let inc = render_synthesizer_prompt_with_deferred(
+            "verify target service",
+            "new_verified_evidence",
+            &FrontierSummary::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[rec],
+            0,
+            SynthesizerPromptLimits {
+                gear: SynthesizerGear::Incremental,
+                ..SynthesizerPromptLimits::default()
+            },
+        );
+        assert!(!inc.contains("deferred_alternatives ("));
+        assert!(!inc.contains("\"op\":\"defer_alt\""));
     }
 }

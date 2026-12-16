@@ -258,15 +258,14 @@ pub fn normalize_artifact_origin_path(source_path: &Path, work_dir: Option<&Path
         return None;
     }
     let slash_norm = raw.replace('\\', "/");
-    let stripped_scratch = if let Some(idx) = slash_norm.find(".qioqio/worker_scratch/worker-") {
-        let after = &slash_norm[idx + ".qioqio/worker_scratch/worker-".len()..];
-        after
-            .find('/')
-            .map(|slash| &after[slash + 1..])
-            .unwrap_or(slash_norm.as_str())
-    } else {
-        slash_norm.as_str()
-    };
+    let stripped_scratch = [".qioqio/worker_scratch/worker-", ".qioqio/worker_scratch/lane-"]
+        .into_iter()
+        .find_map(|marker| {
+            let idx = slash_norm.find(marker)?;
+            let after = &slash_norm[idx + marker.len()..];
+            after.find('/').map(|slash| &after[slash + 1..])
+        })
+        .unwrap_or(slash_norm.as_str());
     let mut cleaned = stripped_scratch.trim();
     while let Some(rest) = cleaned.strip_prefix("./") {
         cleaned = rest;
@@ -645,6 +644,13 @@ mod tests {
                 None
             ),
             Some("sample.dat".to_owned())
+        );
+        assert_eq!(
+            normalize_artifact_origin_path(
+                Path::new("/data/campaign/round-1/work/.qioqio/worker_scratch/lane-slot-2/sub/sample.dat"),
+                None
+            ),
+            Some("sub/sample.dat".to_owned())
         );
         assert_eq!(
             normalize_artifact_origin_path(Path::new("/opt/shared/tool.dat"), Some(wd)),

@@ -96,14 +96,18 @@ pub use council_scoring::{
 };
 pub use curation::{
     CURATION_KEY_PREFIX, CurationActor, CurationApplyReport, CurationKind,
-    DEFAULT_SLICE_CURATION_LIMIT, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,
-    MAX_MERGED_ALIASES_PER_CELL, MAX_SYNTH_TOPOLOGY_EDGES_PER_TICK, MergeCellSpec,
-    ReopenCellSpec, ReprioritizeCellSpec, SupersedeEvidenceSpec, UpdateArtifactStatusSpec,
-    UpsertTopologyEdgeSpec, cell_merged_aliases, emit_m14_curation_event, format_curation_summary,
-    load_curations, load_curations_for_target, merge_frontier_cells_versioned,
-    record_retirement_curation, reopen_frontier_cells_versioned,
-    reprioritize_frontier_cells_versioned, supersede_evidence_versioned,
-    update_artifact_status_versioned, upsert_topology_edges_versioned,
+    DEFERRED_ALT_ID_PREFIX, DEFAULT_DEEP_REPLAN_DEFERRED_ALTS_LIMIT, DEFAULT_SLICE_CURATION_LIMIT,
+    DeferredAlternativeSpec, LedgerCurationRecord, MAX_CURATION_REASON_CHARS,
+    MAX_DEFERRED_ALTS_PER_TICK, MAX_MERGED_ALIASES_PER_CELL, MAX_RETAINED_DEFERRED_ALTERNATIVES,
+    MAX_SYNTH_TOPOLOGY_EDGES_PER_TICK, MergeCellSpec, ReopenCellSpec, ReprioritizeCellSpec,
+    SupersedeEvidenceSpec, UpdateArtifactStatusSpec, UpsertTopologyEdgeSpec, cell_merged_aliases,
+    emit_m14_curation_event, format_curation_summary, format_deferred_alternative_line,
+    load_curations, load_curations_for_target, load_deferred_alternatives,
+    merge_frontier_cells_versioned, record_deferred_alternatives_versioned,
+    record_deferred_alternatives_versioned_with_cap, record_retirement_curation,
+    reopen_frontier_cells_versioned, reprioritize_frontier_cells_versioned,
+    supersede_evidence_versioned, update_artifact_status_versioned,
+    upsert_topology_edges_versioned,
 };
 pub use dimensions::{
     AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY,

@@ -161,6 +161,16 @@ impl Tool for WaitSubagentTool {
                     "type": "boolean",
                     "default": true,
                     "description": "When true, return immediately if a running subagent sends a proactive message to the leader."
+                },
+                "wait_any": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, wake up as soon as any single matching subagent reaches a terminal state instead of waiting for all."
+                },
+                "after_seq": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional monotonic lifecycle event cursor; returns incremental events after this sequence with latest_seq and events_reset."
                 }
             }),
         );
@@ -188,13 +198,27 @@ impl Tool for WaitSubagentTool {
             .get("wake_on_message")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let wait_any = args
+            .get("wait_any")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let after_seq = args.get("after_seq").and_then(Value::as_u64);
         let res = self
             .comm_hub
-            .wait_for(target, Duration::from_secs(timeout_secs), wake_on_message)
+            .wait_for_with_options(
+                target,
+                Duration::from_secs(timeout_secs),
+                wake_on_message,
+                wait_any,
+                after_seq,
+            )
             .await?;
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&res)?)
             .with_metadata("completed", json!(res.completed))
+            .with_metadata("any_completed", json!(res.any_completed))
             .with_metadata("timed_out", json!(res.timed_out))
-            .with_metadata("message_count", json!(res.messages.len())))
+            .with_metadata("message_count", json!(res.messages.len()))
+            .with_metadata("latest_seq", json!(res.latest_seq))
+            .with_metadata("events_reset", json!(res.events_reset)))
     }
 }
