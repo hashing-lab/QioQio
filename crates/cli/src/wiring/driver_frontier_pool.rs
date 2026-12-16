@@ -1593,7 +1593,7 @@ pub(crate) async fn normalize_synth_new_slices_for_ledger(
 }
 
 const SYNTH_CADENCE_BB_KEY: &str = "frontier/meta/synth_cadence";
-const DEEP_REPLAN_PIVOT_BOOST_TTL: u64 = 30;
+const DEEP_REPLAN_PIVOT_BOOST_TTL: u64 = 128;
 
 async fn boost_deep_replan_new_slices(
     store: &dyn qioqio_core::BlackboardStore,
