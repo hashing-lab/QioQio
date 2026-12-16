@@ -191,78 +191,74 @@ impl ReasoningPhaseGuardConfig {
         }
     }
 
-    /// Resolves effective guard configuration for `model`, merging the most specific matching
-    /// [`ReasoningGuardModelOverride`] on top of base thresholds.
+    /// Resolves effective guard configuration for `model`, layering all matching
+    /// [`ReasoningGuardModelOverride`] rules from least specific (`*`) to most specific
+    /// (breaking equal-specificity ties in declaration order so later overlays win).
     pub fn effective_for_model(&self, model: &str) -> Self {
-        let mut best: Option<((bool, usize), usize, &ReasoningGuardModelOverride)> = None;
-        for (idx, rule) in self.model_overrides.iter().enumerate() {
-            if !crate::genai_adapter::model_glob_matches(&rule.model_pattern, model) {
-                continue;
-            }
-            let trimmed = rule.model_pattern.trim();
-            let spec = (
-                !trimmed.contains('*'),
-                trimmed.chars().filter(|&c| c != '*').count(),
-            );
-            let replace = match best {
-                None => true,
-                Some((best_spec, best_idx, _)) => {
-                    spec > best_spec || (spec == best_spec && idx > best_idx)
-                }
-            };
-            if replace {
-                best = Some((spec, idx, rule));
-            }
-        }
+        let mut matched: Vec<((bool, usize), usize, &ReasoningGuardModelOverride)> = self
+            .model_overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| crate::genai_adapter::model_glob_matches(&rule.model_pattern, model))
+            .map(|(idx, rule)| {
+                let trimmed = rule.model_pattern.trim();
+                let spec = (
+                    !trimmed.contains('*'),
+                    trimmed.chars().filter(|&c| c != '*').count(),
+                );
+                (spec, idx, rule)
+            })
+            .collect();
+        matched.sort_by_key(|&(spec, idx, _)| (spec, idx));
+
         let mut eff = self.clone();
         eff.model_overrides.clear();
-        let Some((_, _, rule)) = best else {
-            return eff;
-        };
-        if let Some(enabled) = rule.enabled {
-            eff.enabled = enabled;
-        }
-        if let Some(v) = rule.probe_max_reasoning_chars {
-            eff.probe.max_reasoning_chars = v;
-        }
-        if let Some(v) = rule.probe_max_reasoning_secs {
-            eff.probe.max_reasoning_secs = v;
-        }
-        if let Some(v) = rule.focus_max_reasoning_chars {
-            eff.focus.max_reasoning_chars = v;
-        }
-        if let Some(v) = rule.focus_max_reasoning_secs {
-            eff.focus.max_reasoning_secs = v;
-        }
-        if let Some(v) = rule.wrapup_max_reasoning_chars {
-            eff.wrapup.max_reasoning_chars = v;
-        }
-        if let Some(v) = rule.wrapup_max_reasoning_secs {
-            eff.wrapup.max_reasoning_secs = v;
-        }
-        if rule.synthesizer_max_reasoning_chars.is_some()
-            || rule.synthesizer_max_reasoning_secs.is_some()
-        {
-            let mut synth = eff.synthesizer.unwrap_or(eff.focus);
-            if let Some(v) = rule.synthesizer_max_reasoning_chars {
-                synth.max_reasoning_chars = v;
+        for (_, _, rule) in matched {
+            if let Some(enabled) = rule.enabled {
+                eff.enabled = enabled;
             }
-            if let Some(v) = rule.synthesizer_max_reasoning_secs {
-                synth.max_reasoning_secs = v;
+            if let Some(v) = rule.probe_max_reasoning_chars {
+                eff.probe.max_reasoning_chars = v;
             }
-            eff.synthesizer = Some(synth);
-        }
-        if let Some(v) = rule.salvage_head_chars {
-            eff.salvage_head_chars = v;
-        }
-        if let Some(v) = rule.salvage_tail_chars {
-            eff.salvage_tail_chars = v;
-        }
-        if let Some(v) = rule.repetition_warmup_chars {
-            eff.repetition.warmup_chars = v;
-        }
-        if let Some(spin_override) = rule.spin {
-            spin_override.apply_to(&mut eff.spin);
+            if let Some(v) = rule.probe_max_reasoning_secs {
+                eff.probe.max_reasoning_secs = v;
+            }
+            if let Some(v) = rule.focus_max_reasoning_chars {
+                eff.focus.max_reasoning_chars = v;
+            }
+            if let Some(v) = rule.focus_max_reasoning_secs {
+                eff.focus.max_reasoning_secs = v;
+            }
+            if let Some(v) = rule.wrapup_max_reasoning_chars {
+                eff.wrapup.max_reasoning_chars = v;
+            }
+            if let Some(v) = rule.wrapup_max_reasoning_secs {
+                eff.wrapup.max_reasoning_secs = v;
+            }
+            if rule.synthesizer_max_reasoning_chars.is_some()
+                || rule.synthesizer_max_reasoning_secs.is_some()
+            {
+                let mut synth = eff.synthesizer.unwrap_or(eff.focus);
+                if let Some(v) = rule.synthesizer_max_reasoning_chars {
+                    synth.max_reasoning_chars = v;
+                }
+                if let Some(v) = rule.synthesizer_max_reasoning_secs {
+                    synth.max_reasoning_secs = v;
+                }
+                eff.synthesizer = Some(synth);
+            }
+            if let Some(v) = rule.salvage_head_chars {
+                eff.salvage_head_chars = v;
+            }
+            if let Some(v) = rule.salvage_tail_chars {
+                eff.salvage_tail_chars = v;
+            }
+            if let Some(v) = rule.repetition_warmup_chars {
+                eff.repetition.warmup_chars = v;
+            }
+            if let Some(spin_override) = rule.spin {
+                spin_override.apply_to(&mut eff.spin);
+            }
         }
         eff
     }

@@ -3,7 +3,8 @@ imprints:
     priority: high
     decay_turns: 1
     cooldown_turns: 6
-    max_fires_per_session: 2
+    suppression_scope: target
+    max_fires_per_target: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: tool_output_regex

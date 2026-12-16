@@ -15,6 +15,8 @@ fn make_rule(id: &str, priority: ImprintPriority, trigger: ImprintTriggerSpec, b
         decay_turns: DEFAULT_DECAY_TURNS,
         cooldown_turns: DEFAULT_COOLDOWN_TURNS,
         max_fires_per_session: None,
+        suppression_scope: SuppressionScope::Session,
+        suppress_window_turns: None,
         suppress_during_wrapup: None,
         suppress_on_ledger_delta: false,
         cancel_on_tools: Vec::new(),

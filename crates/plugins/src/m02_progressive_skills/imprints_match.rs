@@ -286,3 +286,107 @@ pub(crate) fn scan_output_head_tail(
         }
     }
 }
+
+pub(crate) const DEFAULT_TARGET_KEY: &str = "__default__";
+
+fn re_url_origin() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bhttps?://(?:[^/\s@]+@)?([A-Za-z0-9._-]+(?::\d{1,5})?)")
+            .expect("url origin re")
+    })
+}
+
+fn re_ipv4_endpoint() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^0-9.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?::(\d{1,5}))?(?:[^0-9.]|$)",
+        )
+        .expect("ipv4 endpoint re")
+    })
+}
+
+fn re_scope_flag() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)--scope(?:=|\s+)['"]?([A-Za-z0-9._:@/-]+)['"]?"#).expect("scope flag re")
+    })
+}
+
+fn is_loopback_target(key: &str) -> bool {
+    let host = key.split_once(':').map_or(key, |(h, _)| h);
+    matches!(host, "127.0.0.1" | "localhost" | "0.0.0.0" | "::1")
+}
+
+/// Extracts purely syntactic, domain-agnostic target identifiers from command or output text:
+/// URL origins (`host[:port]`), IPv4 addresses (`ip[:port]`), and explicit `--scope <token>`.
+///
+/// Loopback endpoints (such as local proxy listeners `127.0.0.1:1080`) are dropped whenever at
+/// least one non-loopback target is present so proxied requests stay scoped to the remote target.
+/// Returns `["__default__"]` when no explicit target identifier is found.
+pub(crate) fn extract_target_keys(text: &str) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    let mut has_explicit_port_for_host = BTreeSet::new();
+
+    for cap in re_url_origin().captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let norm = m.as_str().trim_end_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                if let Some((host, _)) = norm.split_once(':') {
+                    has_explicit_port_for_host.insert(host.to_owned());
+                }
+                keys.insert(norm);
+            }
+        }
+    }
+
+    for cap in re_ipv4_endpoint().captures_iter(text) {
+        let Some(ip_match) = cap.get(1) else {
+            continue;
+        };
+        let ip = ip_match.as_str().to_ascii_lowercase();
+        if let Some(port_match) = cap.get(2) {
+            has_explicit_port_for_host.insert(ip.clone());
+            keys.insert(format!("{ip}:{}", port_match.as_str()));
+        } else if !has_explicit_port_for_host.contains(&ip) {
+            keys.insert(ip);
+        }
+    }
+
+    for cap in re_scope_flag().captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let norm = m.as_str().trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                keys.insert(format!("scope:{norm}"));
+            }
+        }
+    }
+
+    if keys.is_empty() {
+        return vec![DEFAULT_TARGET_KEY.to_owned()];
+    }
+
+    let has_non_loopback = keys
+        .iter()
+        .any(|k| !k.starts_with("scope:") && !is_loopback_target(k));
+    if has_non_loopback {
+        keys.retain(|k| k.starts_with("scope:") || !is_loopback_target(k));
+    }
+
+    keys.into_iter().collect()
+}
+
+/// Checks whether `target` is covered by `suppressed_targets` either by exact match or by a
+/// suppressed bare host matching a `host:port` endpoint.
+pub(crate) fn is_target_suppressed(suppressed: &BTreeSet<String>, target: &str) -> bool {
+    if suppressed.contains(target) {
+        return true;
+    }
+    if let Some((host, _)) = target.split_once(':')
+        && suppressed.contains(host)
+    {
+        return true;
+    }
+    false
+}

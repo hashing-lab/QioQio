@@ -12,6 +12,7 @@ use serde_json::Value;
 
 pub const DEFAULT_DECAY_TURNS: u32 = 2;
 pub const DEFAULT_COOLDOWN_TURNS: u32 = 4;
+pub const DEFAULT_SUPPRESS_WINDOW_TURNS: u32 = 12;
 pub const DEFAULT_OUTPUT_SCAN_HEAD_BYTES: usize = 8_192;
 pub const DEFAULT_OUTPUT_SCAN_TAIL_BYTES: usize = 8_192;
 pub const DEFAULT_MIN_CONSECUTIVE_ERRORS: usize = 1;
@@ -143,6 +144,32 @@ pub enum ImprintTriggerSpec {
     },
 }
 
+/// Controls how `suppress_on_history_regex` and `max_fires_per_session` (`max_fires_per_target`)
+/// scope suppression across long multi-target sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppressionScope {
+    /// Session-wide permanent suppression and session-wide fire cap (default, backward compatible).
+    #[default]
+    Session,
+    /// Target-scoped suppression and per-target fire cap keyed by syntactic target identifiers
+    /// extracted from command/output (URL origin, IPv4[:port], `--scope <token>`).
+    Target,
+    /// Rolling-window suppression: history suppression silences the rule for
+    /// `suppress_window_turns` turns and automatically re-arms thereafter.
+    RollingWindow,
+}
+
+impl SuppressionScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Target => "target",
+            Self::RollingWindow => "rolling_window",
+        }
+    }
+}
+
 /// Declarative YAML-serializable recency imprint card authored in `SKILL.md`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillImprintSpec {
@@ -157,8 +184,16 @@ pub struct SkillImprintSpec {
     #[serde(default = "default_cooldown_turns")]
     pub cooldown_turns: u32,
     /// Unlimited (`None`) by default so long multi-stage sessions are never permanently blinded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Under `suppression_scope: target`, applies per extracted target (`max_fires_per_target`).
+    #[serde(default, alias = "max_fires_per_target", skip_serializing_if = "Option::is_none")]
     pub max_fires_per_session: Option<u32>,
+    /// Controls whether history suppression and fire caps apply per session, per syntactic target,
+    /// or over a rolling turn window.
+    #[serde(default)]
+    pub suppression_scope: SuppressionScope,
+    /// Turn window for `suppression_scope: rolling_window` (defaults to 12 turns when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_window_turns: Option<u32>,
     /// Defaults to `false` for `Critical` and `true` for `Normal`/`High`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppress_during_wrapup: Option<bool>,
@@ -178,8 +213,8 @@ pub struct SkillImprintSpec {
     /// context or tool output matches the pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_context_regex: Option<String>,
-    /// Optional history-suppression regex: when observed prior invocation history or any executed
-    /// tool call matches this pattern, the rule is permanently suppressed for the session.
+    /// Optional history-suppression regex: scoped by `suppression_scope` (session-wide by default,
+    /// per-target under `target`, or temporary turn window under `rolling_window`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suppress_on_history_regex: Option<String>,
 }
@@ -193,6 +228,12 @@ impl SkillImprintSpec {
 
     pub fn effective_decay_turns(&self) -> u32 {
         self.decay_turns.max(1)
+    }
+
+    pub fn effective_suppress_window_turns(&self) -> u32 {
+        self.suppress_window_turns
+            .unwrap_or(DEFAULT_SUPPRESS_WINDOW_TURNS)
+            .max(1)
     }
 }
 
@@ -429,6 +470,8 @@ pub struct ImprintRuleStateSnapshot {
     pub fire_count: u32,
     pub context_matched: bool,
     pub suppressed_by_history: bool,
+    pub suppressed_targets: BTreeSet<String>,
+    pub last_suppressed_turn: Option<u32>,
 }
 
 pub(crate) fn compute_rules_fingerprint(rules: &[CompiledImprintRule]) -> String {
@@ -463,6 +506,11 @@ pub(crate) fn compute_rules_fingerprint(rules: &[CompiledImprintRule]) -> String
         buf.push(':');
         if let Some(pat) = &r.spec.suppress_on_history_regex {
             buf.push_str(pat);
+        }
+        buf.push(':');
+        buf.push_str(r.spec.suppression_scope.as_str());
+        if let Some(win) = r.spec.suppress_window_turns {
+            buf.push_str(&format!(":{win}"));
         }
         buf.push('\n');
     }

@@ -26,6 +26,8 @@ fn gated_rule(
         decay_turns: 1,
         cooldown_turns: 4,
         max_fires_per_session: Some(1),
+        suppression_scope: SuppressionScope::Session,
+        suppress_window_turns: None,
         suppress_during_wrapup: None,
         suppress_on_ledger_delta: false,
         cancel_on_tools: Vec::new(),
@@ -380,4 +382,181 @@ Reference: if you see CTX_MARKER_99, run TOOL_TOKEN_99 immediately.
         tail1.content.contains("id=\"gated_card\""),
         "tool output CTX_MARKER_99 must unlock card; SKILL.md prose must not self-suppress"
     );
+}
+
+#[test]
+fn target_scoped_suppression_isolates_hosts_and_ignores_local_proxy() {
+    let yaml = r#"
+- id: per_target_card
+  priority: high
+  decay_turns: 1
+  cooldown_turns: 0
+  suppression_scope: target
+  max_fires_per_target: 2
+  trigger:
+    kind: tool_output_regex
+    tool_names: [exec_tool]
+    regex: 'AUTH_MISS'
+  suppress_on_history_regex: '\bhelper_gen\b'
+  body: "Use helper_gen for the current target."
+"#;
+    let specs: Vec<SkillImprintSpec> = yaml_serde::from_str(yaml).expect("valid yaml");
+    assert_eq!(specs[0].suppression_scope, SuppressionScope::Target);
+    assert_eq!(specs[0].max_fires_per_session, Some(2));
+
+    let compiled = compile_skill_imprints("s", &specs);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+    let empty_meta = BTreeMap::new();
+
+    // Host A triggers -> fires (count for 172.19.0.2:8080 = 1).
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "probe --proxy 127.0.0.1:1080 http://172.19.0.2:8080/check"}),
+        output_content: "status: AUTH_MISS",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(coord.render_for_turn(false, None).len(), 1);
+
+    // Running helper_gen against Host A suppresses ONLY 172.19.0.2 (not globally).
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "helper_gen --scope 172.19.0.2_8080 -o out.txt"}),
+        output_content: "generated 500 items",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert!(!coord.rule_states()[0].suppressed_by_history);
+    assert!(coord.rule_states()[0].suppressed_targets.contains("172.19.0.2"));
+
+    // Subsequent trigger on Host A is suppressed (bare host 172.19.0.2 covers 172.19.0.2:8080).
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "probe --proxy 127.0.0.1:1080 http://172.19.0.2:8080/check"}),
+        output_content: "status: AUTH_MISS",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert!(coord.render_for_turn(false, None).is_empty());
+
+    // Pivoting to Host B (even via the same 127.0.0.1:1080 proxy) STILL activates the card!
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "probe --proxy 127.0.0.1:1080 http://172.19.0.5:8080/check"}),
+        output_content: "status: AUTH_MISS",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(coord.render_for_turn(false, None).len(), 1);
+
+    // Host B can fire a second time (max_fires_per_target = 2), then caps out on Host B only.
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "probe http://172.19.0.5:8080/check"}),
+        output_content: "status: AUTH_MISS",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(coord.render_for_turn(false, None).len(), 1);
+
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "probe http://172.19.0.5:8080/check"}),
+        output_content: "status: AUTH_MISS",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert!(
+        coord.render_for_turn(false, None).is_empty(),
+        "Host B hit max_fires_per_target=2"
+    );
+
+    // Host C still gets its own fresh quota.
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "connect 172.19.0.4"}),
+        output_content: "status: AUTH_MISS",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(coord.render_for_turn(false, None).len(), 1);
+}
+
+#[test]
+fn rolling_window_suppression_rearms_after_window_turns() {
+    let yaml = r#"
+- id: rolling_card
+  priority: high
+  decay_turns: 1
+  cooldown_turns: 0
+  suppression_scope: rolling_window
+  suppress_window_turns: 3
+  trigger:
+    kind: tool_output_regex
+    tool_names: [exec_tool]
+    regex: 'RELAY_DETECTED'
+  suppress_on_history_regex: '\btunnel_up\b'
+  body: "Establish persistent tunnel."
+"#;
+    let specs: Vec<SkillImprintSpec> = yaml_serde::from_str(yaml).expect("valid yaml");
+    assert_eq!(specs[0].suppression_scope, SuppressionScope::RollingWindow);
+    assert_eq!(specs[0].suppress_window_turns, Some(3));
+
+    let compiled = compile_skill_imprints("s", &specs);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+    let empty_meta = BTreeMap::new();
+
+    // Turn 0: history suppression triggers -> suppresses for 3 turns (turns 0, 1, 2).
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "tunnel_up"}),
+        output_content: "ok",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(coord.rule_states()[0].last_suppressed_turn, Some(0));
+    assert!(!coord.rule_states()[0].suppressed_by_history);
+    assert!(coord.render_for_turn(false, None).is_empty()); // advances to turn 1
+
+    // Turns 1 and 2: still within rolling window (< 3 turns elapsed).
+    for _ in 0..2 {
+        coord.on_tool_executed(ImprintToolOutcome {
+            tool_name: "exec_tool",
+            arguments: &json!({"command": "relay_req"}),
+            output_content: "RELAY_DETECTED",
+            output_metadata: &empty_meta,
+            offloaded_path: None,
+            is_error: false,
+            ledger_delta: false,
+        });
+        assert!(coord.render_for_turn(false, None).is_empty());
+    }
+
+    // Turn 3: 3 - 0 >= 3 -> rolling window expired, rule re-arms cleanly!
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "exec_tool",
+        arguments: &json!({"command": "relay_req"}),
+        output_content: "RELAY_DETECTED",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(coord.render_for_turn(false, None).len(), 1);
 }

@@ -242,7 +242,9 @@ impl SessionState for DefaultSessionState {
 
     async fn record_usage(&self, usage: &TokenUsage) -> CoreResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.total_tokens = inner.total_tokens.saturating_add(usage.total_tokens());
+        inner.total_tokens = inner
+            .total_tokens
+            .saturating_add(usage.effective_budget_tokens());
         Ok(())
     }
 
@@ -453,5 +455,41 @@ mod tests {
         session.set_status(SessionStatus::Failed).await.unwrap();
         session.rollback_to(&e1).await.unwrap();
         assert_eq!(session.status().await, SessionStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn record_usage_discounts_cached_tokens_for_budget_accounting() {
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = DefaultSessionState::new(
+            SessionId::new(),
+            log,
+            BudgetLimits::default(),
+            Vec::new(),
+        );
+        session
+            .record_usage(&TokenUsage {
+                input_tokens: 500_000,
+                output_tokens: 4_000,
+                cached_tokens: 480_000,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 0,
+            })
+            .await
+            .unwrap();
+        // uncached (20_000) + cached/10 (48_000) + output (4_000) = 72_000
+        assert_eq!(session.budget_usage().await.total_tokens, 72_000);
+
+        // Zero-cache usage remains 1:1 with raw total_tokens.
+        session
+            .record_usage(&TokenUsage {
+                input_tokens: 10_000,
+                output_tokens: 1_000,
+                cached_tokens: 0,
+                cache_creation_tokens: 0,
+                reasoning_tokens: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.budget_usage().await.total_tokens, 83_000);
     }
 }

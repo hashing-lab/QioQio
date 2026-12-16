@@ -15,7 +15,7 @@ pub use inference_override::{
     ReasoningGuardOverride, ReasoningGuardOverrideSpec, ReasoningGuardTierOverride,
     RoleBudgetTokensOverride, RoleEffortOverrides, RoleEffortsOverride, SoftPacingOverrideSpec,
     SpinDetectorOverrideSpec, SpinMode, WatermarkUnit, model_pattern_matches,
-    select_model_override,
+    resolve_merged_model_override, select_model_override,
 };
 pub use model_roles::{
     AcpTemplate, DriverKind, FailoverConfig, ModelDefaultsConfig, ReasoningSandwichConfig,

@@ -169,6 +169,20 @@ impl TokenUsage {
         self.total_tokens()
     }
 
+    /// Cache-discounted token count used for budget-limit accounting (`BudgetUsage`):
+    /// `uncached_input + cached_input / 10 + output_tokens`.
+    ///
+    /// When `cached_tokens == 0`, equals [`Self::total_tokens`]. When prompt caching hits at high
+    /// rates (e.g. 95%+ KV-cache reuse across long multi-stage sessions), cached input tokens are
+    /// weighted at 10% so high-cache-hit fast models are not prematurely stopped by `max_tokens`.
+    pub fn effective_budget_tokens(&self) -> u64 {
+        let cached = self.cached_tokens.min(self.input_tokens);
+        let uncached_input = self.input_tokens.saturating_sub(cached);
+        uncached_input
+            .saturating_add(cached / 10)
+            .saturating_add(self.output_tokens)
+    }
+
     pub fn accumulate(&mut self, other: &TokenUsage) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
@@ -280,6 +294,26 @@ mod tests {
 
         assert_eq!(a.total_tokens(), 150);
         assert_eq!(a.total(), 150);
+        assert_eq!(a.effective_budget_tokens(), 80 + 2 + 50);
+
+        let no_cache = TokenUsage {
+            input_tokens: 100_000,
+            output_tokens: 2_000,
+            cached_tokens: 0,
+            cache_creation_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(no_cache.effective_budget_tokens(), no_cache.total_tokens());
+
+        let high_cache = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 5_000,
+            cached_tokens: 960_000,
+            cache_creation_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        assert_eq!(high_cache.total_tokens(), 1_005_000);
+        assert_eq!(high_cache.effective_budget_tokens(), 40_000 + 96_000 + 5_000);
 
         a.accumulate(&b);
         assert_eq!(a.input_tokens, u64::MAX);

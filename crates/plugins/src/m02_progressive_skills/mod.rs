@@ -39,11 +39,11 @@ pub use enforcer::{
 use enforcer::{compile_skill_contract_with_mode, render_forced_skill_index_block};
 pub use imprints::{
     CompactionObserver, CompiledImprintRule, DEFAULT_COOLDOWN_TURNS, DEFAULT_DECAY_TURNS,
-    DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, ImprintCoordinatorConfig,
-    ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome, ImprintTriggerSpec,
-    RecencyImprintCoordinator, SkillImprintMode, SkillImprintSpec, append_ephemeral_tail,
-    compile_skill_imprints, effective_visible_tool_names, extract_user_context_text,
-    filter_imprints_by_mode,
+    DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, DEFAULT_SUPPRESS_WINDOW_TURNS,
+    ImprintCoordinatorConfig, ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome,
+    ImprintTriggerSpec, RecencyImprintCoordinator, SkillImprintMode, SkillImprintSpec,
+    SuppressionScope, append_ephemeral_tail, compile_skill_imprints, effective_visible_tool_names,
+    extract_user_context_text, filter_imprints_by_mode,
 };
 
 pub use overlay::{

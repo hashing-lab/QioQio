@@ -34,7 +34,8 @@ pub use schema::{
     ReasoningGuardTierOverride, ReasoningSandwichConfig, RoleBinding, RoleBudgetTokensOverride,
     RoleEffortOverrides, RoleEffortsOverride, SCAFFOLD_PLUGIN_IDS, SafetyConfig, SandboxConfig,
     ScenarioMetaConfig, SoftPacingOverrideSpec, SpinDetectorOverrideSpec, SpinMode, TopologyKind,
-    UserAuxConfig, WatermarkUnit, model_pattern_matches, select_model_override,
+    UserAuxConfig, WatermarkUnit, model_pattern_matches, resolve_merged_model_override,
+    select_model_override,
 };
 
 pub use qioqio_core::{

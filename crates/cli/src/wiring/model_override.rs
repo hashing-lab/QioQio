@@ -15,7 +15,7 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 use qioqio_profiles::{
     GatewayThinkingMode, MinEffortFloorScope as ProfileMinEffortFloorScope, ProfileConfig,
     RoleBudgetTokensOverride, SpinDetectorOverrideSpec, SpinMode,
-    WatermarkUnit as ProfileWatermarkUnit, select_model_override,
+    WatermarkUnit as ProfileWatermarkUnit, resolve_merged_model_override,
 };
 
 use super::llm_chain::resolve_env_llm_chain;
@@ -115,13 +115,14 @@ pub(crate) fn build_model_wire_overrides(profile: &ProfileConfig) -> Vec<ModelWi
 }
 
 /// Resolves per-role [`FrontierInferenceProfiles`] (`probe`, `focus`, `wrapup`) for `model_id`
-/// using the most specific matching [`qioqio_profiles::ModelInferenceOverride`].
+/// by layering all matching [`qioqio_profiles::ModelInferenceOverride`] entries from least to
+/// most specific.
 pub(crate) fn resolve_frontier_inference_profiles(
     profile: &ProfileConfig,
     model_id: &str,
 ) -> FrontierInferenceProfiles {
     let mut profiles = FrontierInferenceProfiles::default();
-    if let Some(rule) = select_model_override(&profile.model.model_overrides, model_id) {
+    if let Some(rule) = resolve_merged_model_override(&profile.model.model_overrides, model_id) {
         if let Some(eff) = rule.role_efforts.probe {
             profiles.probe.reasoning_effort = eff;
         }
@@ -155,7 +156,7 @@ pub(crate) fn resolve_synthesizer_effort_override(
     profile: &ProfileConfig,
     model_id: &str,
 ) -> Option<ReasoningEffort> {
-    select_model_override(&profile.model.model_overrides, model_id)
+    resolve_merged_model_override(&profile.model.model_overrides, model_id)
         .and_then(|rule| rule.role_efforts.synthesizer)
 }
 
@@ -165,7 +166,7 @@ pub(crate) fn resolve_synthesizer_gear_profiles(
     profile: &ProfileConfig,
     model_id: &str,
 ) -> SynthesizerGearProfiles {
-    let Some(rule) = select_model_override(&profile.model.model_overrides, model_id) else {
+    let Some(rule) = resolve_merged_model_override(&profile.model.model_overrides, model_id) else {
         return SynthesizerGearProfiles::default();
     };
     let scale = timeout_scale();
@@ -223,7 +224,7 @@ pub(crate) fn resolve_effort_policy(
     model_id: &str,
 ) -> EffortPolicyConfig {
     let mut cfg = EffortPolicyConfig::default();
-    let Some(rule) = select_model_override(&profile.model.model_overrides, model_id) else {
+    let Some(rule) = resolve_merged_model_override(&profile.model.model_overrides, model_id) else {
         return cfg;
     };
     cfg.role_efforts = RoleEffortPolicy {
@@ -262,8 +263,13 @@ pub(crate) fn resolve_reasoning_pacing_config(
     profile: &ProfileConfig,
     model_id: &str,
 ) -> ReasoningPacingConfig {
-    let Some(sp) = select_model_override(&profile.model.model_overrides, model_id)
-        .and_then(|rule| rule.reasoning_guard.as_ref())
+    let Some(merged) = resolve_merged_model_override(&profile.model.model_overrides, model_id)
+    else {
+        return ReasoningPacingConfig::default();
+    };
+    let Some(sp) = merged
+        .reasoning_guard
+        .as_ref()
         .and_then(|guard| guard.soft_pacing.as_ref())
     else {
         return ReasoningPacingConfig::default();
@@ -566,10 +572,10 @@ mod tests {
         .expect("cyber-tsecbench.toml must pass deny_unknown_fields and validation");
 
         let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
-        assert_eq!(m11.frontier_pump_slice_chars, 16_384);
-        assert_eq!(m11.frontier_pump_focus_slice_chars, Some(32_768));
-        assert_eq!(m11.max_expanded_evidence_items, Some(4));
-        assert_eq!(m11.max_mission_digest_chars, Some(5_120));
+        assert_eq!(m11.frontier_pump_slice_chars, 65_536);
+        assert_eq!(m11.frontier_pump_focus_slice_chars, Some(131_072));
+        assert_eq!(m11.max_expanded_evidence_items, Some(20));
+        assert_eq!(m11.max_mission_digest_chars, Some(32_768));
         assert_eq!(m11.frontier_pump_zero_variance_yield_steps, Some(12));
 
         let m14 = &profile.plugins.config.m14_frontier_ledger;
@@ -618,13 +624,13 @@ mod tests {
                 .incremental
                 .guard_limits
                 .map(|l| l.max_reasoning_chars),
-            Some(8_000)
+            Some(0)
         );
         assert_eq!(synth_gears.deep.effort, Some(ReasoningEffort::High));
         assert_eq!(synth_gears.deep.budget_tokens, Some(5120));
         assert_eq!(
             synth_gears.deep.guard_limits.map(|l| l.max_reasoning_chars),
-            Some(14_000)
+            Some(0)
         );
 
         let pacing = resolve_reasoning_pacing_config(&profile, "anthropic::glm-5.3");
@@ -646,7 +652,7 @@ mod tests {
             glm_guard
                 .limits_for(ReasoningGuardTier::Synthesizer)
                 .max_reasoning_chars,
-            8_000
+            0
         );
         assert_eq!(glm_guard.spin.mode, SpinDetectorMode::Shadow);
         assert_eq!(
@@ -656,14 +662,31 @@ mod tests {
         assert_eq!(glm_guard.spin.symbolic_density_max_cap_chars, Some(4_500));
         assert_eq!(glm_guard.spin.warmup_chars, 2_500);
 
-        // Unmatched models keep D9 default-OFF semantics cleanly.
-        let other_ep = resolve_effort_policy(&profile, "claude-sonnet-4-5");
-        assert_eq!(other_ep.focus_escalate_after_distinct_steps, 0);
-        assert_eq!(other_ep.malformed_tool_retry, 0);
-        let other_pacing = resolve_reasoning_pacing_config(&profile, "claude-sonnet-4-5");
-        assert!(!other_pacing.enabled);
-        assert!(!other_pacing.cold_start_anchor);
-        let other_guard = guard_cfg.effective_for_model("claude-sonnet-4-5");
-        assert_eq!(other_guard.spin.mode, SpinDetectorMode::Off);
+        // Non-GLM models inherit universal `*` baseline governance WITHOUT GLM-5 vendor quirks.
+        for model in ["deepseek-flash", "claude-sonnet-4-5"] {
+            let wire = wire_cfg.resolve_wire_settings(model);
+            assert_eq!(wire.min_reasoning_effort, None);
+            assert_eq!(wire.anthropic_effort_relay, AnthropicEffortRelayMode::AdapterDefault);
+            assert_eq!(wire.thinking_budget_tokens, None);
+
+            let other_ep = resolve_effort_policy(&profile, model);
+            assert_eq!(other_ep.role_efforts.probe, Some(ReasoningEffort::Medium));
+            assert_eq!(other_ep.role_efforts.wrapup, Some(ReasoningEffort::Low));
+            assert_eq!(other_ep.focus_escalate_after_distinct_steps, 4);
+            assert_eq!(other_ep.malformed_tool_retry, 1);
+
+            let other_pacing = resolve_reasoning_pacing_config(&profile, model);
+            assert!(other_pacing.enabled);
+            assert!(other_pacing.cold_start_anchor);
+
+            let other_guard = guard_cfg.effective_for_model(model);
+            assert_eq!(other_guard.spin.mode, SpinDetectorMode::Shadow);
+            assert_eq!(other_guard.spin.symbolic_density_mode, None);
+        }
+
+        // Profiles without `*` overrides preserve D9 default-OFF isolation for unmatched models.
+        let bare = ProfileConfig::default();
+        assert_eq!(resolve_effort_policy(&bare, "claude-sonnet-4-5").focus_escalate_after_distinct_steps, 0);
+        assert!(!resolve_reasoning_pacing_config(&bare, "claude-sonnet-4-5").enabled);
     }
 }

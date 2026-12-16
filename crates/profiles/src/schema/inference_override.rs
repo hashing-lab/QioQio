@@ -66,6 +66,26 @@ pub struct RoleBudgetTokensOverride {
     pub synthesizer_deep: Option<u32>,
 }
 
+impl RoleBudgetTokensOverride {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.probe.is_some() {
+            self.probe = higher.probe;
+        }
+        if higher.focus.is_some() {
+            self.focus = higher.focus;
+        }
+        if higher.wrapup.is_some() {
+            self.wrapup = higher.wrapup;
+        }
+        if higher.synthesizer.is_some() {
+            self.synthesizer = higher.synthesizer;
+        }
+        if higher.synthesizer_deep.is_some() {
+            self.synthesizer_deep = higher.synthesizer_deep;
+        }
+    }
+}
+
 /// Optional effort-escalation, malformed-tool recovery, and native thinking-budget policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -84,6 +104,32 @@ pub struct EffortPolicyOverride {
     pub thinking_budget_tokens: Option<RoleBudgetTokensOverride>,
 }
 
+impl EffortPolicyOverride {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.focus_escalate_after_distinct_steps.is_some() {
+            self.focus_escalate_after_distinct_steps = higher.focus_escalate_after_distinct_steps;
+        }
+        if higher.focus_escalate_to.is_some() {
+            self.focus_escalate_to = higher.focus_escalate_to;
+        }
+        if higher.escalation_min_hold_turns.is_some() {
+            self.escalation_min_hold_turns = higher.escalation_min_hold_turns;
+        }
+        if higher.malformed_tool_retry.is_some() {
+            self.malformed_tool_retry = higher.malformed_tool_retry;
+        }
+        if higher.malformed_tool_sticky_turns.is_some() {
+            self.malformed_tool_sticky_turns = higher.malformed_tool_sticky_turns;
+        }
+        if let Some(higher_budgets) = &higher.thinking_budget_tokens {
+            match &mut self.thinking_budget_tokens {
+                Some(base) => base.merge_from(higher_budgets),
+                None => self.thinking_budget_tokens = Some(*higher_budgets),
+            }
+        }
+    }
+}
+
 /// Optional dual-watermark soft-pacing and campaign EMA settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -98,6 +144,41 @@ pub struct SoftPacingOverrideSpec {
     pub hysteresis_clear_pct: Option<u8>,
     pub hysteresis_clear_turns: Option<u32>,
     pub cold_start_anchor: Option<bool>,
+}
+
+impl SoftPacingOverrideSpec {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.probe_chars.is_some() {
+            self.probe_chars = higher.probe_chars;
+        }
+        if higher.probe_secs.is_some() {
+            self.probe_secs = higher.probe_secs;
+        }
+        if higher.focus_chars.is_some() {
+            self.focus_chars = higher.focus_chars;
+        }
+        if higher.focus_secs.is_some() {
+            self.focus_secs = higher.focus_secs;
+        }
+        if higher.watermark_unit.is_some() {
+            self.watermark_unit = higher.watermark_unit;
+        }
+        if higher.ema_alpha_pct.is_some() {
+            self.ema_alpha_pct = higher.ema_alpha_pct;
+        }
+        if higher.soft_imprint_ttl_turns.is_some() {
+            self.soft_imprint_ttl_turns = higher.soft_imprint_ttl_turns;
+        }
+        if higher.hysteresis_clear_pct.is_some() {
+            self.hysteresis_clear_pct = higher.hysteresis_clear_pct;
+        }
+        if higher.hysteresis_clear_turns.is_some() {
+            self.hysteresis_clear_turns = higher.hysteresis_clear_turns;
+        }
+        if higher.cold_start_anchor.is_some() {
+            self.cold_start_anchor = higher.cold_start_anchor;
+        }
+    }
 }
 
 /// Optional content-level pure-reasoning spin detector configuration.
@@ -116,12 +197,58 @@ pub struct SpinDetectorOverrideSpec {
     pub symbolic_density_max_cap_chars: Option<usize>,
 }
 
+impl SpinDetectorOverrideSpec {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.mode.is_some() {
+            self.mode = higher.mode;
+        }
+        if higher.warmup_chars.is_some() {
+            self.warmup_chars = higher.warmup_chars;
+        }
+        if higher.window_chars.is_some() {
+            self.window_chars = higher.window_chars;
+        }
+        if higher.consecutive_windows.is_some() {
+            self.consecutive_windows = higher.consecutive_windows;
+        }
+        if higher.symbolic_density_min_pct.is_some() {
+            self.symbolic_density_min_pct = higher.symbolic_density_min_pct;
+        }
+        if higher.novelty_ratio_min_pct.is_some() {
+            self.novelty_ratio_min_pct = higher.novelty_ratio_min_pct;
+        }
+        if higher.context_echo_max_pct.is_some() {
+            self.context_echo_max_pct = higher.context_echo_max_pct;
+        }
+        if higher.min_cap_chars.is_some() {
+            self.min_cap_chars = higher.min_cap_chars;
+        }
+        if higher.symbolic_density_mode.is_some() {
+            self.symbolic_density_mode = higher.symbolic_density_mode;
+        }
+        if higher.symbolic_density_max_cap_chars.is_some() {
+            self.symbolic_density_max_cap_chars = higher.symbolic_density_max_cap_chars;
+        }
+    }
+}
+
 /// Optional per-tier pure-reasoning watchdog bounds (`0` disables that axis).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReasoningGuardTierOverride {
     pub max_reasoning_chars: Option<usize>,
     pub max_reasoning_secs: Option<u64>,
+}
+
+impl ReasoningGuardTierOverride {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.max_reasoning_chars.is_some() {
+            self.max_reasoning_chars = higher.max_reasoning_chars;
+        }
+        if higher.max_reasoning_secs.is_some() {
+            self.max_reasoning_secs = higher.max_reasoning_secs;
+        }
+    }
 }
 
 /// Optional `ReasoningPhaseGuard` threshold overrides scoped to a matched model family.
@@ -141,6 +268,49 @@ pub struct ReasoningGuardOverride {
     pub spin: Option<SpinDetectorOverrideSpec>,
 }
 
+impl ReasoningGuardOverride {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.enabled.is_some() {
+            self.enabled = higher.enabled;
+        }
+        let merge_tier = |dst: &mut Option<ReasoningGuardTierOverride>,
+                          src: Option<ReasoningGuardTierOverride>| {
+            if let Some(s) = src {
+                match dst {
+                    Some(d) => d.merge_from(&s),
+                    None => *dst = Some(s),
+                }
+            }
+        };
+        merge_tier(&mut self.probe, higher.probe);
+        merge_tier(&mut self.focus, higher.focus);
+        merge_tier(&mut self.wrapup, higher.wrapup);
+        merge_tier(&mut self.synthesizer, higher.synthesizer);
+        merge_tier(&mut self.synthesizer_deep, higher.synthesizer_deep);
+        if higher.salvage_head_chars.is_some() {
+            self.salvage_head_chars = higher.salvage_head_chars;
+        }
+        if higher.salvage_tail_chars.is_some() {
+            self.salvage_tail_chars = higher.salvage_tail_chars;
+        }
+        if higher.repetition_warmup_chars.is_some() {
+            self.repetition_warmup_chars = higher.repetition_warmup_chars;
+        }
+        if let Some(higher_sp) = &higher.soft_pacing {
+            match &mut self.soft_pacing {
+                Some(base) => base.merge_from(higher_sp),
+                None => self.soft_pacing = Some(higher_sp.clone()),
+            }
+        }
+        if let Some(higher_spin) = &higher.spin {
+            match &mut self.spin {
+                Some(base) => base.merge_from(higher_spin),
+                None => self.spin = Some(higher_spin.clone()),
+            }
+        }
+    }
+}
+
 /// Alias matching design-spec naming for [`ReasoningGuardOverride`].
 pub type ReasoningGuardOverrideSpec = ReasoningGuardOverride;
 
@@ -153,6 +323,26 @@ pub struct RoleEffortOverrides {
     pub synthesizer: Option<ReasoningEffort>,
     pub synthesizer_deep: Option<ReasoningEffort>,
     pub wrapup: Option<ReasoningEffort>,
+}
+
+impl RoleEffortOverrides {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.probe.is_some() {
+            self.probe = higher.probe;
+        }
+        if higher.focus.is_some() {
+            self.focus = higher.focus;
+        }
+        if higher.synthesizer.is_some() {
+            self.synthesizer = higher.synthesizer;
+        }
+        if higher.synthesizer_deep.is_some() {
+            self.synthesizer_deep = higher.synthesizer_deep;
+        }
+        if higher.wrapup.is_some() {
+            self.wrapup = higher.wrapup;
+        }
+    }
 }
 
 /// Alias matching design-spec naming for [`RoleEffortOverrides`].
@@ -191,6 +381,35 @@ impl ModelInferenceOverride {
         let exact = !trimmed.contains('*');
         let literal_len = trimmed.chars().filter(|&c| c != '*').count();
         (exact, literal_len)
+    }
+
+    /// Merges non-`None` fields from a higher-precedence override layer onto `self`.
+    pub fn merge_from(&mut self, higher: &Self) {
+        if !higher.model_pattern.trim().is_empty() {
+            self.model_pattern = higher.model_pattern.clone();
+        }
+        self.role_efforts.merge_from(&higher.role_efforts);
+        if higher.min_effort_floor.is_some() {
+            self.min_effort_floor = higher.min_effort_floor;
+        }
+        if higher.min_effort_floor_scope.is_some() {
+            self.min_effort_floor_scope = higher.min_effort_floor_scope;
+        }
+        if higher.gateway_thinking_mode.is_some() {
+            self.gateway_thinking_mode = higher.gateway_thinking_mode;
+        }
+        if let Some(higher_ep) = &higher.effort_policy {
+            match &mut self.effort_policy {
+                Some(base) => base.merge_from(higher_ep),
+                None => self.effort_policy = Some(higher_ep.clone()),
+            }
+        }
+        if let Some(higher_guard) = &higher.reasoning_guard {
+            match &mut self.reasoning_guard {
+                Some(base) => base.merge_from(higher_guard),
+                None => self.reasoning_guard = Some(higher_guard.clone()),
+            }
+        }
     }
 }
 
@@ -261,6 +480,31 @@ pub fn select_model_override<'a>(
         }
     }
     best.map(|(_, _, rule)| rule)
+}
+
+/// Resolves all matching [`ModelInferenceOverride`] layers for `model_id`, merging from least
+/// specific (e.g. `"*"`) to most specific (e.g. `"family-a*"` -> `"family-a-pro"`), with equal
+/// specificity ties merged in declaration order so later overlays win.
+pub fn resolve_merged_model_override(
+    overrides: &[ModelInferenceOverride],
+    model_id: &str,
+) -> Option<ModelInferenceOverride> {
+    let mut matched: Vec<((bool, usize), usize, &ModelInferenceOverride)> = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.matches_model(model_id))
+        .map(|(idx, rule)| (rule.specificity(), idx, rule))
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by_key(|&(spec, idx, _)| (spec, idx));
+    let mut iter = matched.into_iter().map(|(_, _, rule)| rule);
+    let mut merged = iter.next()?.clone();
+    for rule in iter {
+        merged.merge_from(rule);
+    }
+    Some(merged)
 }
 
 #[cfg(test)]
@@ -451,5 +695,118 @@ mod tests {
             "#,
         );
         assert!(bad_spin.is_err());
+    }
+
+    #[test]
+    fn resolve_merged_model_override_layers_wildcard_baseline_with_vendor_override() {
+        let rules = vec![
+            ModelInferenceOverride {
+                model_pattern: "*".to_owned(),
+                role_efforts: RoleEffortOverrides {
+                    probe: Some(ReasoningEffort::Medium),
+                    focus: Some(ReasoningEffort::Medium),
+                    wrapup: Some(ReasoningEffort::Low),
+                    synthesizer: Some(ReasoningEffort::Medium),
+                    synthesizer_deep: Some(ReasoningEffort::High),
+                },
+                effort_policy: Some(EffortPolicyOverride {
+                    focus_escalate_after_distinct_steps: Some(4),
+                    malformed_tool_retry: Some(1),
+                    ..Default::default()
+                }),
+                reasoning_guard: Some(ReasoningGuardOverride {
+                    probe: Some(ReasoningGuardTierOverride {
+                        max_reasoning_chars: Some(12_000),
+                        max_reasoning_secs: Some(75),
+                    }),
+                    spin: Some(SpinDetectorOverrideSpec {
+                        mode: Some(SpinMode::Shadow),
+                        warmup_chars: Some(2_500),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ModelInferenceOverride {
+                model_pattern: "family-x*".to_owned(),
+                min_effort_floor: Some(ReasoningEffort::Medium),
+                min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
+                gateway_thinking_mode: Some(GatewayThinkingMode::AnthropicOutputConfigEffort),
+                effort_policy: Some(EffortPolicyOverride {
+                    thinking_budget_tokens: Some(RoleBudgetTokensOverride {
+                        wrapup: Some(1024),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                reasoning_guard: Some(ReasoningGuardOverride {
+                    spin: Some(SpinDetectorOverrideSpec {
+                        symbolic_density_mode: Some(SpinMode::Enforce),
+                        symbolic_density_max_cap_chars: Some(4_500),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+
+        // Vendor model gets both `*` baseline and `family-x*` thin quirk layer merged recursively.
+        let merged_x = resolve_merged_model_override(&rules, "anthropic::family-x-pro")
+            .expect("family-x* matches");
+        assert_eq!(merged_x.role_efforts.probe, Some(ReasoningEffort::Medium));
+        assert_eq!(merged_x.role_efforts.wrapup, Some(ReasoningEffort::Low));
+        assert_eq!(merged_x.min_effort_floor, Some(ReasoningEffort::Medium));
+        assert_eq!(
+            merged_x.min_effort_floor_scope,
+            Some(MinEffortFloorScope::ToolTurns)
+        );
+        assert_eq!(
+            merged_x.gateway_thinking_mode,
+            Some(GatewayThinkingMode::AnthropicOutputConfigEffort)
+        );
+        let ep_x = merged_x.effort_policy.as_ref().expect("merged effort_policy");
+        assert_eq!(ep_x.focus_escalate_after_distinct_steps, Some(4));
+        assert_eq!(ep_x.malformed_tool_retry, Some(1));
+        assert_eq!(
+            ep_x.thinking_budget_tokens.and_then(|b| b.wrapup),
+            Some(1024)
+        );
+        let guard_x = merged_x
+            .reasoning_guard
+            .as_ref()
+            .expect("merged reasoning_guard");
+        assert_eq!(
+            guard_x.probe.and_then(|p| p.max_reasoning_chars),
+            Some(12_000)
+        );
+        let spin_x = guard_x.spin.as_ref().expect("merged spin");
+        assert_eq!(spin_x.mode, Some(SpinMode::Shadow));
+        assert_eq!(spin_x.warmup_chars, Some(2_500));
+        assert_eq!(spin_x.symbolic_density_mode, Some(SpinMode::Enforce));
+        assert_eq!(spin_x.symbolic_density_max_cap_chars, Some(4_500));
+
+        // Unmatched vendor model inherits only `*` baseline without `family-x*` quirks.
+        let merged_other =
+            resolve_merged_model_override(&rules, "other-fast-model").expect("* matches");
+        assert_eq!(merged_other.role_efforts.probe, Some(ReasoningEffort::Medium));
+        assert_eq!(merged_other.min_effort_floor, None);
+        assert_eq!(merged_other.gateway_thinking_mode, None);
+        assert_eq!(
+            merged_other
+                .effort_policy
+                .as_ref()
+                .and_then(|e| e.thinking_budget_tokens),
+            None
+        );
+        assert_eq!(
+            merged_other
+                .reasoning_guard
+                .as_ref()
+                .and_then(|g| g.spin.as_ref())
+                .and_then(|s| s.symbolic_density_mode),
+            None
+        );
     }
 }

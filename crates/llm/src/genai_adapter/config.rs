@@ -358,38 +358,50 @@ impl GenaiProviderConfig {
 
     /// Resolves full wire settings (`min_reasoning_effort`, `min_effort_floor_scope`,
     /// `anthropic_effort_relay`, and optional per-role `thinking_budget_tokens`) for `model`.
-    /// Matching [`ModelWireOverride`] values refine provider defaults; explicit provider-level
+    /// All matching [`ModelWireOverride`] rules are layered from least specific (`*`) to most
+    /// specific (with equal specificity merged in declaration order); explicit provider-level
     /// `min_reasoning_effort` (e.g. operator env override) wins when set.
     pub fn resolve_wire_settings(&self, model: &str) -> EffectiveWireSettings {
-        let mut best: Option<((bool, usize), usize, &ModelWireOverride)> = None;
-        for (idx, rule) in self.model_wire_overrides.iter().enumerate() {
-            if !rule.matches_model(model) {
-                continue;
+        let mut matched: Vec<((bool, usize), usize, &ModelWireOverride)> = self
+            .model_wire_overrides
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.matches_model(model))
+            .map(|(idx, rule)| (rule.specificity(), idx, rule))
+            .collect();
+        matched.sort_by_key(|&(spec, idx, _)| (spec, idx));
+
+        let mut floor_override: Option<ReasoningEffort> = None;
+        let mut scope = self.min_effort_floor_scope;
+        let mut relay = self.anthropic_effort_relay;
+        let mut merged_budgets = RoleBudgetTokens::default();
+        for (_, _, rule) in matched {
+            if let Some(eff) = rule.min_reasoning_effort {
+                floor_override = Some(eff);
             }
-            let spec = rule.specificity();
-            let replace = match best {
-                None => true,
-                Some((best_spec, best_idx, _)) => {
-                    spec > best_spec || (spec == best_spec && idx > best_idx)
+            if let Some(sc) = rule.min_effort_floor_scope {
+                scope = sc;
+            }
+            if let Some(r) = rule.anthropic_effort_relay {
+                relay = r;
+            }
+            if let Some(b) = rule.thinking_budget_tokens {
+                if b.probe.is_some() {
+                    merged_budgets.probe = b.probe;
                 }
-            };
-            if replace {
-                best = Some((spec, idx, rule));
+                if b.focus.is_some() {
+                    merged_budgets.focus = b.focus;
+                }
+                if b.wrapup.is_some() {
+                    merged_budgets.wrapup = b.wrapup;
+                }
+                if b.synthesizer.is_some() {
+                    merged_budgets.synthesizer = b.synthesizer;
+                }
             }
         }
-        let matched = best.map(|(_, _, r)| r);
-        let floor = self
-            .min_reasoning_effort
-            .or_else(|| matched.and_then(|r| r.min_reasoning_effort));
-        let scope = matched
-            .and_then(|r| r.min_effort_floor_scope)
-            .unwrap_or(self.min_effort_floor_scope);
-        let relay = matched
-            .and_then(|r| r.anthropic_effort_relay)
-            .unwrap_or(self.anthropic_effort_relay);
-        let budgets = matched
-            .and_then(|r| r.thinking_budget_tokens)
-            .filter(|b| !b.is_empty());
+        let floor = self.min_reasoning_effort.or(floor_override);
+        let budgets = (!merged_budgets.is_empty()).then_some(merged_budgets);
         EffectiveWireSettings {
             min_reasoning_effort: floor,
             min_effort_floor_scope: scope,
