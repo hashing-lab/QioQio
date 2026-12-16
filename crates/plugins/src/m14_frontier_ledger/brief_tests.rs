@@ -145,6 +145,7 @@ async fn carrier_brief_projects_into_reference_section_not_focus_header() {
             max_steps: 6,
             work_dir: None,
             artifacts_dir: None,
+            active_sibling_slots: Vec::new(),
             config: SliceProjectionConfig::default(),
         },
         &[],

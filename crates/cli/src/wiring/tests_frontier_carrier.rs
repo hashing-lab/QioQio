@@ -832,6 +832,7 @@ async fn test_6_async_synthesizer_curation_audit_events_and_cold_worker_disclosu
         max_steps: 12,
         work_dir: Some(ws.path()),
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     assert!(

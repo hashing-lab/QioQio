@@ -153,6 +153,8 @@ pub struct ProbeVerdict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untested_gap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_delta: Option<CarrierBriefDelta>,
     #[serde(default)]
     pub summary: String,
@@ -207,7 +209,7 @@ pub fn probe_verdict_schema_compact() -> String {
     let p_exhaust = ClosureProofKind::ExhaustiveDomain.as_str();
     let p_inv = ClosureProofKind::ContradictedByInvariant.as_str();
     format!(
-        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"closure_proof\":\"{p_bounded}|{p_struct}|{p_exhaust}|{p_inv}\",\"scope\":\"<concrete_scope_key>\",\"untested_gap\":\"<optional_untested_complement>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\",\"supersedes\":\"<optional_old_ref>\"}}],\"brief_delta\":{{\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[]}},\"summary\":\"<concise>\"}}"
+        "{{\"outcome\":\"{k_verified}|{k_hard}|{k_scoped}|{k_env}\",\"disposition\":\"{d_eval}|{d_auth}|{d_unreach}|{d_gw}\",\"closure_proof\":\"{p_bounded}|{p_struct}|{p_exhaust}|{p_inv}\",\"scope\":\"<concrete_scope_key>\",\"untested_gap\":\"<optional_untested_complement>\",\"deviation\":\"<optional>\",\"expandable\":true,\"differential_signal\":false,\"discovered_new_surfaces\":false,\"evidence_event_id\":\"<optional>\",\"new_facts\":[{{\"key\":\"...\",\"kind\":\"{e_fact}|{e_prim}|{e_deliv}\",\"target\":\"<optional>\",\"value\":...,\"spill_path\":\"<optional>\",\"reopen_scope\":\"{r_none}|{r_target}|{r_cross}\"}}],\"new_invariants\":[{{\"key\":\"...\",\"rule\":\"<=120 chars\",\"host\":\"<optional>\",\"priority\":\"normal|high|critical\"}}],\"new_artifacts\":[{{\"kind\":\"{a_kinds}\",\"source_path\":\"...\",\"target_host\":\"<optional>\",\"supersedes\":\"<optional_old_ref>\"}}],\"brief_delta\":{{\"objective_state\":\"<optional>\",\"add_verified_premises\":[],\"add_disproved_boundaries\":[],\"set_next_entry_hypothesis\":[]}},\"summary\":\"<concise>\"}}"
     )
 }
 
@@ -271,6 +273,12 @@ fn parse_probe_verdict_tolerant(slice: &str) -> Option<ProbeVerdict> {
             .unwrap_or_default(),
         untested_gap: map
             .get("untested_gap")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        deviation: map
+            .get("deviation")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -388,6 +396,7 @@ pub fn parse_probe_verdict(raw: &str) -> ProbeVerdict {
         expandable: None,
         closure_proof: ClosureProofKind::BoundedSample,
         untested_gap: None,
+        deviation: None,
         brief_delta: None,
         summary: raw.trim().to_owned(),
     }

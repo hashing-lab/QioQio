@@ -628,6 +628,7 @@ impl FrontierCellUpdate {
             expandable: None,
             closure_proof: ClosureProofKind::BoundedSample,
             untested_gap: None,
+            deviation: None,
             author,
         }
     }
@@ -672,6 +673,12 @@ impl FrontierCellUpdate {
         self.untested_gap = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
+
+    pub fn with_deviation(mut self, deviation: impl Into<String>) -> Self {
+        let trimmed = deviation.into().trim().to_owned();
+        self.deviation = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
 }
 
 /// Fine-grained record of one already-tested input/parameter subset on a frontier cell.
@@ -685,6 +692,9 @@ pub struct TriedScopeRecord {
     /// Optional untruncated description of what remains untested beyond `scope_key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untested_gap: Option<String>,
+    /// Optional contradiction reported between assigned handoff hypothesis and live observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<String>,
 }
 
 /// Current scheduling phase of `M14` `FrontierMatrix` / `FrontierDriver`.
@@ -1697,6 +1707,7 @@ mod tests {
             recorded_at: now,
             differential_signal: true,
             untested_gap: None,
+            deviation: None,
         });
         let fresh_z = make("z_carrier.bin", FrontierTrust::Confirmed, FrontierCellState::Uncovered);
         let inferred_a = make("a_inferred", FrontierTrust::Inferred, FrontierCellState::Uncovered);

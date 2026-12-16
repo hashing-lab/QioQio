@@ -16,7 +16,7 @@ use crate::m14_frontier_ledger::provenance::{EventSliceRef, PriorInvocationRecor
 
 use super::{
     ACTION_CONTRACT_SECTION_HEADER, EXECUTION_DISCIPLINE_COPY, FOCUS_SECTION_HEADER,
-    MISSION_CONTEXT_SPILL_FILENAME, REFERENCE_SECTION_HEADER,
+    MISSION_CONTEXT_SPILL_FILENAME, REFERENCE_SECTION_HEADER, UNTRUSTED_DATA_BOUNDARY_COPY,
 };
 use crate::m11_multi_agent_orchestrator::slice_projection::{
     SliceProjectionConfig, SliceProjectionInput, render_probe_slice_structured,
@@ -149,6 +149,7 @@ fn inverted_pyramid_orders_focus_before_reference_and_action_contract_at_bottom(
         max_steps: 8,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
 
@@ -214,6 +215,7 @@ fn think_broadly_removed_from_all_worker_phases_and_layouts() {
                         max_steps: 6,
                         work_dir: None,
                         artifacts_dir: None,
+                        active_sibling_slots: Vec::new(),
                         config: SliceProjectionConfig {
                             inverted_pyramid_layout: inverted,
                             ..SliceProjectionConfig::default()
@@ -275,6 +277,7 @@ fn max_expanded_evidence_items_expands_top_n_and_emits_compact_pointers_for_rest
         max_steps: 6,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig {
             max_expanded_evidence_items: Some(4),
             ..SliceProjectionConfig::default()
@@ -325,6 +328,7 @@ fn max_expanded_evidence_items_expands_top_n_and_emits_compact_pointers_for_rest
         max_steps: 6,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     for i in 1..=10 {
@@ -366,6 +370,7 @@ fn max_mission_digest_chars_spills_full_mission_and_projects_digest_with_path() 
         max_steps: 8,
         work_dir: Some(work_tmp.path()),
         artifacts_dir: Some(art_tmp.path()),
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig {
             max_mission_digest_chars: Some(512),
             ..SliceProjectionConfig::default()
@@ -406,6 +411,7 @@ fn max_mission_digest_chars_spills_full_mission_and_projects_digest_with_path() 
         max_steps: 8,
         work_dir: Some(work_tmp.path()),
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig {
             max_mission_digest_chars: Some(512),
             ..SliceProjectionConfig::default()
@@ -433,6 +439,7 @@ fn max_mission_digest_chars_spills_full_mission_and_projects_digest_with_path() 
         max_steps: 8,
         work_dir: None,
         artifacts_dir: Some(no_spill_tmp.path()),
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     assert!(rendered_full.contains("mission_context (authoritative task goal & verification contract):"));
@@ -516,6 +523,7 @@ fn tight_16kb_slice_budget_preserves_exempt_focus_pinned_sections_and_json_schem
             max_steps: 8,
             work_dir: None,
             artifacts_dir: Some(art_tmp.path()),
+            active_sibling_slots: Vec::new(),
             config: SliceProjectionConfig {
                 max_slice_bytes: 16_384,
                 max_mission_digest_chars: digest_cap,
@@ -594,6 +602,7 @@ fn prior_invocations_render_compact_single_line_conclusion_and_payload_path() {
         max_steps: 6,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
 
@@ -638,6 +647,7 @@ fn slice_layout_config_defaults_and_domain_agnostic_copy_audit() {
         max_steps: 6,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: proj,
     });
 
@@ -690,6 +700,7 @@ fn mission_anchors_lifted_untruncated_above_reference_without_duplication() {
         max_steps: 6,
         work_dir: Some(dir.path()),
         artifacts_dir: Some(dir.path()),
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig {
             max_slice_bytes: 6_000,
             max_mission_digest_chars: Some(256),
@@ -722,4 +733,66 @@ fn mission_anchors_lifted_untruncated_above_reference_without_duplication() {
     let spilled = std::fs::read_to_string(dir.path().join(MISSION_CONTEXT_SPILL_FILENAME))
         .expect("spilled mission_context.md");
     assert_eq!(spilled, mission_prompt.trim());
+}
+
+#[test]
+fn action_contract_emits_untrusted_data_boundary_and_focus_header_renders_sibling_slots() {
+    let cell = make_cell("http://service-peer.local:8080/items", "state_and_identity");
+    let rendered = render_probe_slice_structured(SliceProjectionInput {
+        cell: &cell,
+        phase: FrontierWavePhase::BreadthFirst,
+        mission_context: None,
+        invariants: &[],
+        active_assets: &[],
+        artifacts: &[],
+        prior_invocations: &[],
+        evidence: &[],
+        curations: &[],
+        fallback_core_facts: &[],
+        iron_rules: &[],
+        max_steps: 6,
+        work_dir: None,
+        artifacts_dir: None,
+        active_sibling_slots: vec![
+            "(http://service-peer.local:8080/items, dataflow_and_input)".to_owned(),
+            "(http://service-peer.local:8080/health, structure_and_surface)".to_owned(),
+        ],
+        config: SliceProjectionConfig::default(),
+    });
+
+    assert!(
+        rendered.contains(UNTRUSTED_DATA_BOUNDARY_COPY),
+        "action_contract must include untrusted-data boundary notice:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "active_sibling_slots (in-flight — DO NOT duplicate): (http://service-peer.local:8080/items, dataflow_and_input), (http://service-peer.local:8080/health, structure_and_surface)"
+        ),
+        "focus header must render active_sibling_slots when non-empty:\n{rendered}"
+    );
+
+    // Legacy non-inverted layout also includes untrusted-data notice and omits empty sibling line.
+    let legacy = render_probe_slice_structured(SliceProjectionInput {
+        cell: &cell,
+        phase: FrontierWavePhase::BreadthFirst,
+        mission_context: None,
+        invariants: &[],
+        active_assets: &[],
+        artifacts: &[],
+        prior_invocations: &[],
+        evidence: &[],
+        curations: &[],
+        fallback_core_facts: &[],
+        iron_rules: &[],
+        max_steps: 6,
+        work_dir: None,
+        artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
+        config: SliceProjectionConfig {
+            inverted_pyramid_layout: false,
+            ..SliceProjectionConfig::default()
+        },
+    });
+    assert!(legacy.contains(UNTRUSTED_DATA_BOUNDARY_COPY));
+    assert!(!legacy.contains("active_sibling_slots"));
 }

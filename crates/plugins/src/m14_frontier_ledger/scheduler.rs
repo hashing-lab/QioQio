@@ -198,6 +198,47 @@ pub async fn claim_next_pool_cell(
     .await
 }
 
+/// Counts distinct canonical [`AnalysisAspect`]s across ready non-mutating cells (unioned with
+/// `in_flight_dimensions`) for single-carrier orthogonal dual-slot eligibility.
+pub async fn count_ready_distinct_non_mutating_aspects(
+    store: &dyn BlackboardStore,
+    freeze_inferred: bool,
+    block_phase2: bool,
+    in_flight_dimensions: &HashSet<String>,
+) -> CoreResult<usize> {
+    let cells = FrontierMatrix::load_all(store).await?;
+    let overlays = load_surface_alias_overlays(store).await.unwrap_or_default();
+    let cells: Vec<FrontierCell> = if overlays.is_empty() {
+        cells
+    } else {
+        cells
+            .into_iter()
+            .filter(|c| !is_surface_superseded_by_overlay(&c.surface_key, &overlays))
+            .collect()
+    };
+    let prefix_map = load_prefix_damping_map(store).await?;
+    let evidence = load_active_evidence(store).await.unwrap_or_default();
+    let assets = load_active_assets(store).await.unwrap_or_default();
+    let cur_ver = current_ledger_version(store).await.unwrap_or(0);
+    let scoring_ctx =
+        FrontierScoringContext::build(&cells, &evidence, &assets, &prefix_map, cur_ver);
+    let (phase, ranked) = rank_frontier_queue_with_context(cells, &scoring_ctx, freeze_inferred);
+    if ranked.is_empty() || (block_phase2 && phase == FrontierWavePhase::DeepeningRecall) {
+        return Ok(in_flight_dimensions.len());
+    }
+    let mut aspects: HashSet<String> = in_flight_dimensions.clone();
+    for (_, cell) in ranked {
+        if is_mutating_frontier_cell(&cell) {
+            continue;
+        }
+        let canon = cell
+            .canonical_dimension
+            .unwrap_or_else(|| AnalysisAspect::from_raw(&cell.dimension).0);
+        aspects.insert(canon.as_str().to_owned());
+    }
+    Ok(aspects.len())
+}
+
 /// Provenance- and carrier-aware variant of [`claim_next_pool_cell`] enforcing per-carrier load
 /// balancing and canonical-surface local bundling across alias forms.
 #[allow(clippy::too_many_arguments)]
@@ -209,6 +250,38 @@ pub async fn claim_next_pool_cell_with_carriers(
     in_flight_host_counts: &HashMap<String, usize>,
     in_flight_carrier_counts: &HashMap<String, usize>,
     in_flight_surfaces: &HashSet<String>,
+    block_phase2: bool,
+) -> CoreResult<Option<ClaimedPoolCell>> {
+    let empty_dims = HashSet::new();
+    claim_next_pool_cell_with_dimensions(
+        store,
+        owner,
+        freeze_inferred,
+        locked_mutating_hosts,
+        in_flight_host_counts,
+        in_flight_carrier_counts,
+        in_flight_surfaces,
+        &empty_dims,
+        false,
+        block_phase2,
+    )
+    .await
+}
+
+/// Dimension-aware variant of [`claim_next_pool_cell_with_carriers`] supporting orthogonal
+/// single-carrier dual-slot scheduling where concurrent slots target strictly distinct canonical
+/// [`AnalysisAspect`]s without duplicating work.
+#[allow(clippy::too_many_arguments)]
+pub async fn claim_next_pool_cell_with_dimensions(
+    store: &dyn BlackboardStore,
+    owner: &AgentId,
+    freeze_inferred: bool,
+    locked_mutating_hosts: &HashSet<String>,
+    in_flight_host_counts: &HashMap<String, usize>,
+    in_flight_carrier_counts: &HashMap<String, usize>,
+    in_flight_surfaces: &HashSet<String>,
+    in_flight_dimensions: &HashSet<String>,
+    orthogonal_dual_slot: bool,
     block_phase2: bool,
 ) -> CoreResult<Option<ClaimedPoolCell>> {
     let cells = FrontierMatrix::load_all(store).await?;
@@ -258,7 +331,17 @@ pub async fn claim_next_pool_cell_with_carriers(
             if is_mut && locked_mutating_hosts.contains(&binding.host_lock_key) {
                 return None;
             }
-            if binding.kind == CarrierKind::LocalArtifact
+            if orthogonal_dual_slot {
+                if is_mut && !in_flight_dimensions.is_empty() {
+                    return None;
+                }
+                let canon_dim = cell
+                    .canonical_dimension
+                    .unwrap_or_else(|| AnalysisAspect::from_raw(&cell.dimension).0);
+                if in_flight_dimensions.contains(canon_dim.as_str()) {
+                    return None;
+                }
+            } else if binding.kind == CarrierKind::LocalArtifact
                 && MAX_CONCURRENT_SLOTS_PER_LOCAL_CARRIER <= 1
                 && in_flight_surfaces.contains(&binding.canonical_surface)
             {
@@ -332,8 +415,9 @@ pub async fn claim_next_pool_cell_with_carriers(
 
     // Bundle sibling ready aspects of the same local cohesive carrier into one continuous
     // Focus slot so zero-history cold workers never duplicate full evidence ingestion.
+    // Skip bundling during orthogonal dual-slot scheduling so the 2nd slot can claim a distinct aspect.
     let mut to_claim = vec![pick];
-    if pick_binding.kind == CarrierKind::LocalArtifact {
+    if pick_binding.kind == CarrierKind::LocalArtifact && !orthogonal_dual_slot {
         let pick_key = to_claim[0].cell_key.clone();
         let mut siblings: Vec<FrontierCell> = eligible_items
             .into_iter()

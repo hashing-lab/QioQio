@@ -16,11 +16,12 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use tokio::sync::Semaphore;
 use qioqio_plugins::m14_frontier_ledger::{
-    ARTIFACTS_DIR_ENV_VAR, BoundaryAuthor, ClosureProofKind, ConsultantOrigin, CurationKind,
-    FrontierCellState, FrontierMatrix, FrontierSinkRecord, FrontierTrust, FrontierWavePhase,
-    ORIGIN_CONSULTANT_META_KEY, PriorityTier, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot,
-    WorkerOutcomeAttribution, claim_next_pool_cell_with_carriers, count_active_carriers,
-    count_interesting_primitives, current_ledger_version, emit_m14_curation_event,
+    ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, BoundaryAuthor, ClosureProofKind, ConsultantOrigin,
+    CurationKind, FrontierCellState, FrontierMatrix, FrontierSinkRecord, FrontierTrust,
+    FrontierWavePhase, ORIGIN_CONSULTANT_META_KEY, PriorityTier, QUEUE_SNAPSHOT_KEY,
+    QueuePrioritySnapshot, WorkerOutcomeAttribution, claim_next_pool_cell_with_dimensions,
+    count_active_carriers, count_interesting_primitives, count_ready_distinct_non_mutating_aspects,
+    current_ledger_version, emit_m14_curation_event,
     emit_m14_ledger_log, evaluate_aspect_exhaustion_for_cell, extract_target_host,
     frontier_cell_key, has_slot_breakthrough_evidence, ingest_frontier_records, load_access_edges,
     load_active_assets, load_active_evidence, load_all_artifacts, load_all_carrier_briefs,
@@ -55,10 +56,12 @@ use super::driver_frontier_seed::stamp_local_surface_origin_host;
 use super::timeout_scale::effective_synth_timeout_ms;
 
 struct CompletedWorkerSlot {
+    slot_seq: usize,
     phase: FrontierWavePhase,
     host_key: String,
     carrier_key: String,
     surface_norm: String,
+    canonical_dimension: String,
     is_mutating: bool,
     annealing: bool,
     pre_total_cells: usize,
@@ -67,6 +70,13 @@ struct CompletedWorkerSlot {
     pre_breakthrough_version: u64,
     origin_consultants: Vec<ConsultantOrigin>,
     outcome: ProbeSliceOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SynthBudgetHorizon {
+    remaining_budget_pct: Option<u8>,
+    remaining_wall_secs: Option<u64>,
+    annealing: bool,
 }
 
 struct BackgroundSynthOutput {
@@ -85,17 +95,41 @@ pub(super) struct PoolExecutionSummary {
 }
 
 /// Computes effective pool concurrency: caps at `1` active Focus slot when `single_carrier_focus`
-/// is enabled and `active_carriers <= 1` (preventing parallel cold slots from contending over a
-/// single carrier/endpoint), restoring full `base_capacity` as soon as `>= 2` independent carriers
-/// exist.
+/// is enabled and `active_carriers <= 1` on cold Phase 1 (preventing parallel cold slots from
+/// contending over a single carrier/endpoint), restoring full `base_capacity` as soon as `>= 2`
+/// independent carriers exist.
+#[cfg(test)]
 pub(crate) fn effective_pool_concurrency(
     base_capacity: usize,
     active_carriers: usize,
     single_carrier_focus: bool,
 ) -> usize {
+    effective_pool_concurrency_for_state(
+        base_capacity,
+        active_carriers,
+        single_carrier_focus,
+        false,
+        0,
+    )
+}
+
+/// Extended concurrency computation that unlocks orthogonal dual-slot (`base_capacity.min(2)`) on
+/// a single carrier when `is_resumed_or_post_plateau` AND `base_capacity >= 2` AND there are
+/// `>= 2` ready non-mutating cells with distinct canonical [`AnalysisAspect`]s.
+pub(crate) fn effective_pool_concurrency_for_state(
+    base_capacity: usize,
+    active_carriers: usize,
+    single_carrier_focus: bool,
+    is_resumed_or_post_plateau: bool,
+    ready_distinct_non_mutating_aspects: usize,
+) -> usize {
     let base = base_capacity.max(1);
     if single_carrier_focus && active_carriers <= 1 {
-        1
+        if is_resumed_or_post_plateau && base >= 2 && ready_distinct_non_mutating_aspects >= 2 {
+            base.min(2)
+        } else {
+            1
+        }
     } else {
         base
     }
@@ -131,7 +165,14 @@ pub(super) async fn run_continuous_frontier_pool(
     let mut in_flight_host_counts: HashMap<String, usize> = HashMap::new();
     let mut in_flight_carrier_counts: HashMap<String, usize> = HashMap::new();
     let mut in_flight_surfaces: HashSet<String> = HashSet::new();
+    let mut in_flight_dimensions: HashSet<String> = HashSet::new();
+    let mut in_flight_slot_labels: BTreeMap<usize, String> = BTreeMap::new();
     let mut in_flight_phase1: usize = 0;
+    let mut deep_replan_triggered: bool = false;
+    let resumed_with_prior_probes = is_resumed_session
+        && FrontierMatrix::summary(base_ctx.blackboard.as_ref())
+            .await
+            .is_ok_and(|s| s.covered > 0 || s.reopen_candidates > 0 || s.env_error > 0);
     // Reserve at least 1 breadth-probe lane when concurrency > 1 so escalating Focus slots
     // cannot starve unrelated hosts in multi-node campaigns.
     let focus_permits = if capacity > 1 {
@@ -165,6 +206,14 @@ pub(super) async fn run_continuous_frontier_pool(
         && (!driver.council_consultants().is_empty() || resume_deep_replan_env)
         && !driver.is_target_goal_satisfied(base_ctx).await?
     {
+        deep_replan_triggered = true;
+        let rem_pct =
+            driver.remaining_budget_pct(*total_steps, total_usage.total(), started.elapsed());
+        let budget_horizon = SynthBudgetHorizon {
+            remaining_budget_pct: Some(rem_pct),
+            remaining_wall_secs: driver.remaining_wall_secs(started.elapsed()),
+            annealing: rem_pct < driver.config().anneal_budget_remaining_pct,
+        };
         let synth_out = run_synthesizer_snapshot(
             driver,
             goal_prompt,
@@ -172,6 +221,7 @@ pub(super) async fn run_continuous_frontier_pool(
             "resume_round_deep_replan",
             last_synthesized_version,
             consecutive_incremental_synths,
+            budget_horizon,
         )
         .await;
         let _ = handle_synth_output(
@@ -208,7 +258,11 @@ pub(super) async fn run_continuous_frontier_pool(
         if active_synth.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(handle) = active_synth.take()
             && let Ok(synth_out) = handle.await
-            && handle_synth_output(
+        {
+            if synth_out.gear == SynthesizerGear::DeepReplan {
+                deep_replan_triggered = true;
+            }
+            if handle_synth_output(
                 driver,
                 goal_prompt,
                 base_ctx,
@@ -223,8 +277,9 @@ pub(super) async fn run_continuous_frontier_pool(
                 &mut goal_reached,
             )
             .await?
-        {
-            break;
+            {
+                break;
+            }
         }
 
         let remaining_pct =
@@ -247,9 +302,14 @@ pub(super) async fn run_continuous_frontier_pool(
             } else if completions_total > 0 && !goal_reached {
                 let cur_ver = current_ledger_version(base_ctx.blackboard.as_ref()).await.unwrap_or(0);
                 if telemetry.synthesizer_invocations == 0 || cur_ver > last_synthesized_version {
+                    let budget_horizon = SynthBudgetHorizon {
+                        remaining_budget_pct: Some(remaining_pct),
+                        remaining_wall_secs: driver.remaining_wall_secs(started.elapsed()),
+                        annealing: remaining_pct < driver.config().anneal_budget_remaining_pct,
+                    };
                     let synth_out = run_synthesizer_snapshot(
                         driver, goal_prompt, base_ctx, "budget_exhausted_final_curation",
-                        last_synthesized_version, consecutive_incremental_synths,
+                        last_synthesized_version, consecutive_incremental_synths, budget_horizon,
                     )
                     .await;
                     let _ = handle_synth_output(
@@ -307,17 +367,39 @@ pub(super) async fn run_continuous_frontier_pool(
         let adapted_capacity = driver
             .rate_limit_tracker()
             .map_or(capacity, |t| t.adaptive_concurrency(capacity));
-        let effective_capacity = effective_pool_concurrency(
+        let is_resumed_or_post_plateau = resumed_with_prior_probes || deep_replan_triggered;
+        let ready_distinct_non_mutating_aspects = if single_carrier_focus_enabled
+            && active_carriers_for_cap <= 1
+            && is_resumed_or_post_plateau
+            && adapted_capacity >= 2
+        {
+            count_ready_distinct_non_mutating_aspects(
+                base_ctx.blackboard.as_ref(),
+                annealing,
+                in_flight_phase1 > 0,
+                &in_flight_dimensions,
+            )
+            .await
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        let effective_capacity = effective_pool_concurrency_for_state(
             adapted_capacity,
             active_carriers_for_cap,
             single_carrier_focus_enabled,
+            is_resumed_or_post_plateau,
+            ready_distinct_non_mutating_aspects,
         );
+        let orthogonal_dual_slot = single_carrier_focus_enabled
+            && active_carriers_for_cap <= 1
+            && effective_capacity >= 2;
         let allow_new_dispatch = completions_total == 0 || has_slot_wall_budget;
         while allow_new_dispatch
             && in_flight.len() < effective_capacity
             && dispatches_total < max_dispatches
         {
-            let claimed = claim_next_pool_cell_with_carriers(
+            let claimed = claim_next_pool_cell_with_dimensions(
                 base_ctx.blackboard.as_ref(),
                 &tool_ctx.agent_id,
                 annealing,
@@ -325,6 +407,8 @@ pub(super) async fn run_continuous_frontier_pool(
                 &in_flight_host_counts,
                 &in_flight_carrier_counts,
                 &in_flight_surfaces,
+                &in_flight_dimensions,
+                orthogonal_dual_slot,
                 in_flight_phase1 > 0,
             )
             .await?;
@@ -332,9 +416,18 @@ pub(super) async fn run_continuous_frontier_pool(
                 break;
             };
             dispatches_total += 1;
+            let slot_seq = dispatches_total;
+            let active_sibling_slots: Vec<String> =
+                in_flight_slot_labels.values().cloned().collect();
             let host_key = slot.host_key;
             let carrier_key = slot.carrier_key;
             let surface_norm = slot.canonical_surface;
+            let canonical_dimension = slot
+                .cell
+                .canonical_dimension
+                .unwrap_or_else(|| AnalysisAspect::from_raw(&slot.cell.dimension).0)
+                .as_str()
+                .to_owned();
             if slot.is_mutating {
                 locked_mutating_hosts.insert(host_key.clone());
             }
@@ -343,6 +436,11 @@ pub(super) async fn run_continuous_frontier_pool(
                 .entry(carrier_key.clone())
                 .or_insert(0) += 1;
             in_flight_surfaces.insert(surface_norm.clone());
+            in_flight_dimensions.insert(canonical_dimension.clone());
+            in_flight_slot_labels.insert(
+                slot_seq,
+                format!("({}, {})", slot.cell.surface_key, slot.cell.dimension),
+            );
             if slot.phase == FrontierWavePhase::BreadthFirst {
                 in_flight_phase1 += 1;
             }
@@ -424,6 +522,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 max_wall_secs_cap: driver.compute_slot_wall_budget_cap(started.elapsed()),
                 is_resumed_session: is_resumed_session && dispatches_total <= capacity,
                 steering_registry: Some(Arc::clone(&steering_registry)),
+                active_sibling_slots,
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;
@@ -442,10 +541,12 @@ pub(super) async fn run_continuous_frontier_pool(
                     )
                     .await?;
                 Ok(CompletedWorkerSlot {
+                    slot_seq,
                     phase,
                     host_key,
                     carrier_key,
                     surface_norm,
+                    canonical_dimension,
                     is_mutating,
                     annealing,
                     pre_total_cells,
@@ -496,6 +597,11 @@ pub(super) async fn run_continuous_frontier_pool(
             if (ev_count > 0 || unmet_goal)
                 && telemetry.synthesizer_invocations < max_exhausted_synth
             {
+                let budget_horizon = SynthBudgetHorizon {
+                    remaining_budget_pct: Some(remaining_pct),
+                    remaining_wall_secs: driver.remaining_wall_secs(started.elapsed()),
+                    annealing,
+                };
                 let synth_out = run_synthesizer_snapshot(
                     driver,
                     goal_prompt,
@@ -503,8 +609,12 @@ pub(super) async fn run_continuous_frontier_pool(
                     "frontier_exhausted_final_synthesis",
                     last_synthesized_version,
                     consecutive_incremental_synths,
+                    budget_horizon,
                 )
                 .await;
+                if synth_out.gear == SynthesizerGear::DeepReplan {
+                    deep_replan_triggered = true;
+                }
                 if handle_synth_output(
                     driver,
                     goal_prompt,
@@ -551,6 +661,9 @@ pub(super) async fn run_continuous_frontier_pool(
 
         match next_ev {
             NextEvent::Synth(Ok(synth_out)) => {
+                if synth_out.gear == SynthesizerGear::DeepReplan {
+                    deep_replan_triggered = true;
+                }
                 if handle_synth_output(
                     driver,
                     goal_prompt,
@@ -590,6 +703,8 @@ pub(super) async fn run_continuous_frontier_pool(
                     }
                 }
                 in_flight_surfaces.remove(&done.surface_norm);
+                in_flight_dimensions.remove(&done.canonical_dimension);
+                in_flight_slot_labels.remove(&done.slot_seq);
                 if done.phase == FrontierWavePhase::BreadthFirst {
                     in_flight_phase1 = in_flight_phase1.saturating_sub(1);
                 }
@@ -689,8 +804,19 @@ pub(super) async fn run_continuous_frontier_pool(
                         }
                         if plateau_trigger {
                             zero_gain_completions = 0;
+                            deep_replan_triggered = true;
                         }
                         last_synth_completion = completions_total;
+                        let rem_pct_now = driver.remaining_budget_pct(
+                            *total_steps,
+                            total_usage.total(),
+                            started.elapsed(),
+                        );
+                        let budget_horizon = SynthBudgetHorizon {
+                            remaining_budget_pct: Some(rem_pct_now),
+                            remaining_wall_secs: driver.remaining_wall_secs(started.elapsed()),
+                            annealing: rem_pct_now < driver.config().anneal_budget_remaining_pct,
+                        };
 
                         if use_background_synth {
                             active_synth = Some(
@@ -701,6 +827,7 @@ pub(super) async fn run_continuous_frontier_pool(
                                     trigger_reason,
                                     last_synthesized_version,
                                     consecutive_incremental_synths,
+                                    budget_horizon,
                                 )
                                 .await?,
                             );
@@ -712,8 +839,12 @@ pub(super) async fn run_continuous_frontier_pool(
                                 trigger_reason,
                                 last_synthesized_version,
                                 consecutive_incremental_synths,
+                                budget_horizon,
                             )
                             .await;
+                            if synth_out.gear == SynthesizerGear::DeepReplan {
+                                deep_replan_triggered = true;
+                            }
                             if handle_synth_output(
                                 driver,
                                 goal_prompt,
@@ -758,6 +889,7 @@ async fn spawn_background_synthesizer(
     trigger_reason: &str,
     last_synthesized_version: u64,
     consecutive_incremental: u32,
+    budget_horizon: SynthBudgetHorizon,
 ) -> Result<JoinHandle<BackgroundSynthOutput>> {
     let snapshot_version = current_ledger_version(base_ctx.blackboard.as_ref()).await?;
     let summary = FrontierMatrix::summary(base_ctx.blackboard.as_ref()).await?;
@@ -846,6 +978,9 @@ async fn spawn_background_synthesizer(
             gear,
             environment_resettable: driver.config().environment_resettable,
             anti_false_disproof,
+            remaining_budget_pct: budget_horizon.remaining_budget_pct,
+            remaining_wall_secs: budget_horizon.remaining_wall_secs,
+            annealing: budget_horizon.annealing,
         },
     );
     if gear == SynthesizerGear::DeepReplan {
@@ -957,6 +1092,7 @@ async fn run_synthesizer_snapshot(
     trigger_reason: &str,
     last_synthesized_version: u64,
     consecutive_incremental: u32,
+    budget_horizon: SynthBudgetHorizon,
 ) -> BackgroundSynthOutput {
     match spawn_background_synthesizer(
         driver,
@@ -965,6 +1101,7 @@ async fn run_synthesizer_snapshot(
         trigger_reason,
         last_synthesized_version,
         consecutive_incremental,
+        budget_horizon,
     )
     .await
     {
@@ -1949,5 +2086,129 @@ mod council_attribution_tests {
         assert_eq!(s_ds.net_score, Some(85.0));
         assert_eq!(s_glm.status, ScoreStatus::Scored);
         assert_eq!(s_glm.net_score, Some(-15.0));
+    }
+
+    #[tokio::test]
+    async fn single_carrier_orthogonal_dual_slot_only_unlocks_on_resumed_or_post_plateau_distinct_aspects() {
+        // Cold Phase 1 single-carrier stays at 1 even with >= 2 distinct aspects.
+        assert_eq!(effective_pool_concurrency_for_state(3, 1, true, false, 3), 1);
+        // Resumed / post-plateau with only 1 distinct aspect stays at 1.
+        assert_eq!(effective_pool_concurrency_for_state(3, 1, true, true, 1), 1);
+        // Resumed / post-plateau with base_capacity == 1 stays at 1.
+        assert_eq!(effective_pool_concurrency_for_state(1, 1, true, true, 3), 1);
+        // Resumed / post-plateau with base_capacity >= 2 and >= 2 distinct aspects unlocks min(base, 2).
+        assert_eq!(effective_pool_concurrency_for_state(3, 1, true, true, 2), 2);
+        assert_eq!(effective_pool_concurrency_for_state(2, 1, true, true, 4), 2);
+        // Multi-carrier still restores full base_capacity.
+        assert_eq!(effective_pool_concurrency_for_state(3, 2, true, true, 2), 3);
+
+        // Claiming with orthogonal_dual_slot enforces strictly distinct canonical AnalysisAspects.
+        let store = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("pool-test");
+        FrontierMatrix::upsert_cell(
+            &store,
+            "file://./target.bin",
+            "computation_and_transform",
+            1.0,
+            false,
+            &author,
+        )
+        .await
+        .unwrap();
+        FrontierMatrix::upsert_cell(
+            &store,
+            "file://./target.bin",
+            "runtime_and_trace",
+            1.0,
+            false,
+            &author,
+        )
+        .await
+        .unwrap();
+        FrontierMatrix::upsert_cell(
+            &store,
+            "file://./target.bin",
+            "vm_opcodes", // maps to computation_and_transform
+            1.0,
+            false,
+            &author,
+        )
+        .await
+        .unwrap();
+
+        let empty_set = HashSet::new();
+        let empty_counts = HashMap::new();
+        let ready_aspects =
+            count_ready_distinct_non_mutating_aspects(&store, false, false, &empty_set)
+                .await
+                .unwrap();
+        assert_eq!(ready_aspects, 2);
+
+        let slot1 = claim_next_pool_cell_with_dimensions(
+            &store,
+            &author,
+            false,
+            &empty_set,
+            &empty_counts,
+            &empty_counts,
+            &empty_set,
+            &empty_set,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("slot 1 claimed");
+        assert!(slot1.bundled_cells.is_empty(), "dual-slot mode must not bundle sibling aspects into slot 1");
+
+        let dim1 = slot1
+            .cell
+            .canonical_dimension
+            .unwrap_or_else(|| AnalysisAspect::from_raw(&slot1.cell.dimension).0)
+            .as_str()
+            .to_owned();
+        let in_flight_dims = HashSet::from([dim1.clone()]);
+        let in_flight_surfs = HashSet::from([slot1.canonical_surface.clone()]);
+
+        let slot2 = claim_next_pool_cell_with_dimensions(
+            &store,
+            &author,
+            false,
+            &empty_set,
+            &empty_counts,
+            &empty_counts,
+            &in_flight_surfs,
+            &in_flight_dims,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("slot 2 claimed on orthogonal aspect");
+        let dim2 = slot2
+            .cell
+            .canonical_dimension
+            .unwrap_or_else(|| AnalysisAspect::from_raw(&slot2.cell.dimension).0)
+            .as_str()
+            .to_owned();
+        assert_ne!(dim1, dim2, "slot 2 must target a strictly distinct canonical AnalysisAspect");
+
+        // A 3rd claim while both canonical aspects are in flight must return None.
+        let both_dims = HashSet::from([dim1, dim2]);
+        let slot3 = claim_next_pool_cell_with_dimensions(
+            &store,
+            &author,
+            false,
+            &empty_set,
+            &empty_counts,
+            &empty_counts,
+            &in_flight_surfs,
+            &both_dims,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(slot3.is_none(), "no duplicate canonical aspect may be dispatched concurrently");
     }
 }

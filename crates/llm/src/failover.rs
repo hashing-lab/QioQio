@@ -108,6 +108,22 @@ pub fn is_tier_rejection_error(err: &CoreError) -> bool {
     }
 }
 
+/// Classifies whether an error is a hard auth/balance/quota tier rejection (`[tier:401]`,
+/// `[tier:402]`, or `[tier:403]`) warranting an extended cooldown while sibling keys/tiers serve.
+pub fn is_hard_auth_or_quota_tier_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Model(msg) => {
+            msg.contains("[tier:401]")
+                || msg.contains("[tier:402]")
+                || msg.contains("[tier:403]")
+        }
+        _ => false,
+    }
+}
+
+const MIN_HARD_TIER_REJECTION_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_HARD_TIER_REJECTION_COOLDOWN: Duration = Duration::from_secs(900);
+
 /// Classifies whether an error is a content-policy / sensitive-word / moderation rejection.
 /// Like output-ceiling rejections, it is a prompt-payload problem, not a node failure: the
 /// pool must not cool the provider down or fail over because of it.
@@ -398,12 +414,17 @@ impl FailoverProviderPool {
     }
 
     pub fn is_in_cooldown(&self, index: usize) -> bool {
+        self.cooldown_remaining(index).is_some()
+    }
+
+    pub fn cooldown_remaining(&self, index: usize) -> Option<Duration> {
         let now = Instant::now();
         self.tier_states
             .lock()
             .ok()
             .and_then(|guard| guard.get(index).and_then(|s| s.cooldown_until))
-            .is_some_and(|until| now < until)
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
     }
 
     pub fn consecutive_failures(&self, index: usize) -> u32 {
@@ -444,15 +465,29 @@ impl FailoverProviderPool {
         }
     }
 
-    fn record_failure(&self, idx: usize) {
+    fn effective_failure_cooldown(&self, hard_tier_rejection: bool) -> Duration {
+        if self.config.cooldown.is_zero() {
+            return Duration::ZERO;
+        }
+        if hard_tier_rejection && self.config.cooldown >= Duration::from_secs(1) {
+            self.config
+                .cooldown
+                .saturating_mul(5)
+                .max(MIN_HARD_TIER_REJECTION_COOLDOWN)
+                .min(MAX_HARD_TIER_REJECTION_COOLDOWN)
+        } else {
+            self.config.cooldown
+        }
+    }
+
+    fn record_failure(&self, idx: usize, hard_tier_rejection: bool) {
         if let Ok(mut guard) = self.tier_states.lock()
             && let Some(slot) = guard.get_mut(idx)
         {
             slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
-            if slot.consecutive_failures >= self.breaker_threshold
-                && !self.config.cooldown.is_zero()
-            {
-                slot.cooldown_until = Some(Instant::now() + self.config.cooldown);
+            let cooldown = self.effective_failure_cooldown(hard_tier_rejection);
+            if slot.consecutive_failures >= self.breaker_threshold && !cooldown.is_zero() {
+                slot.cooldown_until = Some(Instant::now() + cooldown);
             }
         }
     }
@@ -501,13 +536,16 @@ impl LlmProvider for FailoverProviderPool {
             }
 
             let mut failures = Vec::new();
-            let mut failed_indices = Vec::new();
+            let mut failed_indices: Vec<(usize, bool)> = Vec::new();
             let mut all_rate_limited = true;
             for idx in candidates {
                 let target = &self.targets[idx];
                 let req = Self::prepare_request(&request, target);
                 match target.provider.complete(req).await {
                     Ok(resp) => {
+                        for (failed_idx, hard_tier) in &failed_indices {
+                            self.record_failure(*failed_idx, *hard_tier);
+                        }
                         self.record_success(idx);
                         self.rate_limit_tracker.observe_success();
                         return Ok(resp);
@@ -522,7 +560,7 @@ impl LlmProvider for FailoverProviderPool {
                         if !self.should_failover(&err) {
                             return Err(err);
                         }
-                        failed_indices.push(idx);
+                        failed_indices.push((idx, is_hard_auth_or_quota_tier_error(&err)));
                         failures.push(format!("{}: {err}", target.provider.provider_id()));
                     }
                 }
@@ -544,8 +582,8 @@ impl LlmProvider for FailoverProviderPool {
                 continue;
             }
 
-            for idx in failed_indices {
-                self.record_failure(idx);
+            for (idx, hard_tier) in failed_indices {
+                self.record_failure(idx, hard_tier);
             }
             last_failures = failures;
             break;
@@ -571,7 +609,7 @@ impl LlmProvider for FailoverProviderPool {
             }
 
             let mut failures = Vec::new();
-            let mut failed_indices = Vec::new();
+            let mut failed_indices: Vec<(usize, bool)> = Vec::new();
             let mut all_rate_limited = true;
             for idx in candidates {
                 let target = &self.targets[idx];
@@ -579,6 +617,9 @@ impl LlmProvider for FailoverProviderPool {
                 match target.provider.stream(req).await {
                     Ok(mut inner_rx) => match inner_rx.recv().await {
                         Some(Ok(first_chunk)) => {
+                            for (failed_idx, hard_tier) in &failed_indices {
+                                self.record_failure(*failed_idx, *hard_tier);
+                            }
                             self.record_success(idx);
                             self.rate_limit_tracker.observe_success();
                             let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -620,10 +661,13 @@ impl LlmProvider for FailoverProviderPool {
                             if !self.should_failover(&err) {
                                 return Err(err);
                             }
-                            failed_indices.push(idx);
+                            failed_indices.push((idx, is_hard_auth_or_quota_tier_error(&err)));
                             failures.push(format!("{}: {err}", target.provider.provider_id()));
                         }
                         None => {
+                            for (failed_idx, hard_tier) in &failed_indices {
+                                self.record_failure(*failed_idx, *hard_tier);
+                            }
                             self.record_success(idx);
                             self.rate_limit_tracker.observe_success();
                             let (_tx, rx) = tokio::sync::mpsc::channel(1);
@@ -640,7 +684,7 @@ impl LlmProvider for FailoverProviderPool {
                         if !self.should_failover(&err) {
                             return Err(err);
                         }
-                        failed_indices.push(idx);
+                        failed_indices.push((idx, is_hard_auth_or_quota_tier_error(&err)));
                         failures.push(format!("{}: {err}", target.provider.provider_id()));
                     }
                 }
@@ -662,8 +706,8 @@ impl LlmProvider for FailoverProviderPool {
                 continue;
             }
 
-            for idx in failed_indices {
-                self.record_failure(idx);
+            for (idx, hard_tier) in failed_indices {
+                self.record_failure(idx, hard_tier);
             }
             last_failures = failures;
             break;

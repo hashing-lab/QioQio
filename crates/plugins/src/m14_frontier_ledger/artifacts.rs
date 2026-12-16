@@ -808,11 +808,14 @@ mod tests {
             max_steps: 6,
             work_dir: None,
             artifacts_dir: Some(&art_dir),
+            active_sibling_slots: Vec::new(),
             config: SliceProjectionConfig::default(),
         });
         assert!(
             prompt.contains(&r2.artifact_id)
-                && prompt.contains("[LATEST ACTIVE VERIFIED SCRIPT — reuse directly]"),
+                && prompt.contains(
+                    "[LATEST ACTIVE VERIFIED SCRIPT — verify assumptions against live state before reusing]",
+                ),
             "prompt must highlight newest active VerifiedScript:\n{prompt}"
         );
         assert!(

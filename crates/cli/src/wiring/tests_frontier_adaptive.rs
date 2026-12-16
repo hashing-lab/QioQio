@@ -594,6 +594,7 @@ async fn t3_six_aspects_intent_tags_sub_anchor_coalescing_and_focus_escalation()
         prior_invocations: &[],
         fallback_core_facts: &[],
         iron_rules: &[],
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     assert!(rendered.contains("mission_context (authoritative task goal & verification contract):"));

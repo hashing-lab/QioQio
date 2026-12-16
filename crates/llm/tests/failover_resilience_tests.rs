@@ -441,3 +441,61 @@ async fn active_stream_survives_past_request_timeout_when_idle_timeout_is_set() 
     }
     assert_eq!(final_content, "c0c1c2c3c4c5");
 }
+
+#[tokio::test]
+async fn hard_tier_auth_quota_rejection_applies_extended_cooldown_while_zero_stays_fast() {
+    // 1. With cooldown >= 1s (30s), a [tier:402] rejection applies extended cooldown >= 300s,
+    //    while a normal transient 503 stays at base cooldown <= 30s.
+    let key0 = Arc::new(MockLlmProvider::new("key0"));
+    let key1 = Arc::new(MockLlmProvider::new("key1"));
+    let key2 = Arc::new(MockLlmProvider::new("key2"));
+    key0.push_error(CoreError::Model("[tier:402] quota exhausted".to_owned()));
+    key1.push_error(CoreError::Model("[transient:503] busy".to_owned()));
+    key2.push_text("served-by-key2");
+
+    let pool = FailoverProviderPool::from_providers(
+        "multi-key-cooldown",
+        vec![key0, key1, key2],
+        FailoverConfig {
+            cooldown: Duration::from_secs(30),
+            fail_over_on_all_model_errors: false,
+        },
+    )
+    .unwrap()
+    .with_breaker_threshold(1)
+    .with_fail_over_on_tier_rejection(true);
+
+    let resp = pool.complete(sample_request("m")).await.unwrap();
+    assert_eq!(resp.content, "served-by-key2");
+
+    let rem_key0 = pool.cooldown_remaining(0).expect("key0 must be in cooldown");
+    let rem_key1 = pool.cooldown_remaining(1).expect("key1 must be in cooldown");
+    assert!(
+        rem_key0 >= Duration::from_secs(290),
+        "hard [tier:402] cooldown should be >= 300s, got {rem_key0:?}"
+    );
+    assert!(
+        rem_key1 <= Duration::from_secs(30),
+        "normal transient 503 cooldown should remain <= 30s, got {rem_key1:?}"
+    );
+
+    // 2. With cooldown == Duration::ZERO, zero-cooldown tests remain fast (no cooldown set).
+    let z0 = Arc::new(MockLlmProvider::new("z0"));
+    let z1 = Arc::new(MockLlmProvider::new("z1"));
+    z0.push_error(CoreError::Model("[tier:401] bad key".to_owned()));
+    z1.push_text("served-by-z1");
+    let zero_pool = FailoverProviderPool::from_providers(
+        "zero-cooldown",
+        vec![z0, z1],
+        FailoverConfig {
+            cooldown: Duration::ZERO,
+            fail_over_on_all_model_errors: false,
+        },
+    )
+    .unwrap()
+    .with_breaker_threshold(1)
+    .with_fail_over_on_tier_rejection(true);
+    let z_resp = zero_pool.complete(sample_request("m")).await.unwrap();
+    assert_eq!(z_resp.content, "served-by-z1");
+    assert!(!zero_pool.is_in_cooldown(0));
+}

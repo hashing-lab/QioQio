@@ -1,0 +1,19 @@
+imprints:
+  - id: container_post_foothold_reenum
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    suppression_scope: target
+    max_fires_per_target: 2
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      regex: '(?:uid=\d+\([^)]+\)\s+gid=\d+|(?i)(?:Welcome to (?:Ubuntu|Debian|Alpine|Kali)|Last login:\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)|Authenticated to\s+\S+))'
+    suppress_on_history_regex: '(?i)(?:ss\s+-tlnp|netstat\s+-tln).*(?:ip\s+route|\benv\b)|(?:ip\s+route|\benv\b).*(?:ss\s+-tlnp|netstat\s+-tln)'
+    cancel_on_args_regex: '(?i)(?:ss\s+-tlnp|netstat\s+-tln|ip\s+-4\s+addr|ip\s+route)'
+    body: |
+      Execution or shell foothold confirmed — run ONE batched local-vantage inventory from the new privilege/execution layer BEFORE slow remote scans or brute-force:
+      1. Collect identity, environment, interfaces, routing, listening sockets, and top app/config roots in ONE command:
+         `id; env; ip -4 addr; ip route; ss -tlnp 2>/dev/null || netstat -tln 2>/dev/null; ls -la / /app /opt /var/www /home 2>/dev/null`
+      2. Stream every newly discovered credential, local secret/config, internal interface/subnet, or hidden service into `$QIOQIO_FRONTIER_SINK` (`record_kind: "evidence"`, `"reopen_scope": "cross_surface"`) and seed newly reachable internal surfaces before continuing remote enumeration.

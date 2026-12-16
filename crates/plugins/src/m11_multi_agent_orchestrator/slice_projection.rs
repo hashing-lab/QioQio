@@ -130,6 +130,7 @@ pub struct SliceProjectionInput<'a> {
     pub max_steps: usize,
     pub work_dir: Option<&'a Path>,
     pub artifacts_dir: Option<&'a Path>,
+    pub active_sibling_slots: Vec<String>,
     pub config: SliceProjectionConfig,
 }
 
@@ -569,7 +570,7 @@ pub fn render_probe_slice_structured_with_brief(
                 .unwrap_or_default();
             let latest_tag = if newest_verified_script_id.as_deref() == Some(art.artifact_id.as_str())
             {
-                " [LATEST ACTIVE VERIFIED SCRIPT — reuse directly]"
+                " [LATEST ACTIVE VERIFIED SCRIPT — verify assumptions against live state before reusing]"
             } else {
                 ""
             };
@@ -972,6 +973,7 @@ pub fn render_probe_slice_prompt_with_workdir(
         max_steps,
         work_dir,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig {
             max_slice_bytes: max_slice_chars.max(256),
             ..SliceProjectionConfig::default()

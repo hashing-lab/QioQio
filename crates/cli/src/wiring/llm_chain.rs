@@ -52,7 +52,7 @@ impl EnvLlmProtocol {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvLlmTier {
-    pub label: &'static str,
+    pub label: String,
     pub protocol: EnvLlmProtocol,
     pub url: String,
     pub model: String,
@@ -82,11 +82,12 @@ impl EnvLlmChainSpec {
     pub fn secret_literals(&self) -> Vec<String> {
         let mut secrets = Vec::new();
         for tier in &self.tiers {
-            if let Some(key) = &tier.api_key
-                && key.len() >= 8
-                && !secrets.contains(key)
-            {
-                secrets.push(key.clone());
+            if let Some(raw) = &tier.api_key {
+                for key in parse_api_key_list(raw) {
+                    if key.len() >= 8 && !secrets.contains(&key) {
+                        secrets.push(key);
+                    }
+                }
             }
         }
         secrets
@@ -122,24 +123,83 @@ fn is_truthy(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> bool {
     })
 }
 
-fn read_tier(
+fn parse_api_key_list(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|existing: &String| existing == trimmed) {
+            keys.push(trimmed.to_owned());
+        }
+    }
+    keys
+}
+
+fn read_api_keys(get_env: &impl Fn(&str) -> Option<String>, prefix: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for suffix in ["_KEY", "_KEYS"] {
+        if let Some(raw) = non_empty(get_env, &format!("{prefix}{suffix}")) {
+            for k in parse_api_key_list(&raw) {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn expand_tier_keys(
+    label: &str,
+    protocol: EnvLlmProtocol,
+    url: String,
+    model: String,
+    keys: Vec<String>,
+) -> Vec<EnvLlmTier> {
+    match keys.len() {
+        0 => vec![EnvLlmTier {
+            label: label.to_owned(),
+            protocol,
+            url,
+            model,
+            api_key: None,
+        }],
+        1 => vec![EnvLlmTier {
+            label: label.to_owned(),
+            protocol,
+            url,
+            model,
+            api_key: keys.into_iter().next(),
+        }],
+        _ => keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| EnvLlmTier {
+                label: format!("{label}-k{i}"),
+                protocol,
+                url: url.clone(),
+                model: model.clone(),
+                api_key: Some(key),
+            })
+            .collect(),
+    }
+}
+
+fn read_tier_group(
     get_env: &impl Fn(&str) -> Option<String>,
     prefix: &str,
-    label: &'static str,
+    label: &str,
     default_protocol: EnvLlmProtocol,
-) -> Option<EnvLlmTier> {
-    let url = non_empty(get_env, &format!("{prefix}_URL"))?;
-    let model = non_empty(get_env, &format!("{prefix}_MODEL"))?;
+) -> Vec<EnvLlmTier> {
+    let Some(url) = non_empty(get_env, &format!("{prefix}_URL")) else {
+        return Vec::new();
+    };
+    let Some(model) = non_empty(get_env, &format!("{prefix}_MODEL")) else {
+        return Vec::new();
+    };
     let proto_raw = non_empty(get_env, &format!("{prefix}_PROTOCOL"));
     let protocol = EnvLlmProtocol::parse(proto_raw.as_deref(), default_protocol);
-    let api_key = non_empty(get_env, &format!("{prefix}_KEY"));
-    Some(EnvLlmTier {
-        label,
-        protocol,
-        url,
-        model,
-        api_key,
-    })
+    let keys = read_api_keys(get_env, prefix);
+    expand_tier_keys(label, protocol, url, model, keys)
 }
 
 /// Resolves an optional multi-tier chain from `QIOQIO_LLM_*` environment variables.
@@ -149,43 +209,35 @@ fn read_tier(
 pub fn resolve_env_llm_chain_with(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Option<EnvLlmChainSpec> {
-    let primary = read_tier(&get_env, "QIOQIO_LLM", "primary", EnvLlmProtocol::Anthropic);
+    let primary = read_tier_group(&get_env, "QIOQIO_LLM", "primary", EnvLlmProtocol::Anthropic);
     let default_proto = primary
-        .as_ref()
+        .first()
         .map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
-    let fallback = read_tier_inheriting(
+    let fallback = read_tier_group_inheriting(
         &get_env,
         "QIOQIO_LLM_FALLBACK",
         "fallback",
-        primary.as_ref(),
+        &primary,
         default_proto,
     );
-    let last_resort = read_tier_inheriting(
+    let last_resort = read_tier_group_inheriting(
         &get_env,
         "QIOQIO_LLM_LAST_RESORT",
         "last-resort",
-        primary.as_ref(),
+        &primary,
         default_proto,
     );
 
     let swap = is_truthy(&get_env, "QIOQIO_LLM_CHAIN_SWAP");
-    let mut tiers = Vec::with_capacity(3);
-    match (primary, fallback) {
-        (Some(p), Some(f)) if swap => {
-            tiers.push(f);
-            tiers.push(p);
-        }
-        (Some(p), Some(f)) => {
-            tiers.push(p);
-            tiers.push(f);
-        }
-        (Some(p), None) => tiers.push(p),
-        (None, Some(f)) => tiers.push(f),
-        (None, None) => {}
+    let mut tiers = Vec::with_capacity(primary.len() + fallback.len() + last_resort.len());
+    if swap && !primary.is_empty() && !fallback.is_empty() {
+        tiers.extend(fallback);
+        tiers.extend(primary);
+    } else {
+        tiers.extend(primary);
+        tiers.extend(fallback);
     }
-    if let Some(lr) = last_resort {
-        tiers.push(lr);
-    }
+    tiers.extend(last_resort);
     if tiers.is_empty() {
         return None;
     }
@@ -228,22 +280,22 @@ pub fn resolve_env_llm_chain() -> Option<EnvLlmChainSpec> {
 pub fn resolve_reflect_env_llm_chain_with(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Option<EnvLlmChainSpec> {
-    let primary = read_tier(
+    let primary = read_tier_group(
         &get_env,
         "QIOQIO_REFLECT_LLM",
         "reflect-primary",
         EnvLlmProtocol::Anthropic,
     );
     let default_proto = primary
-        .as_ref()
+        .first()
         .map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
-    let fallback = read_tier(
+    let fallback = read_tier_group(
         &get_env,
         "QIOQIO_REFLECT_LLM_FALLBACK",
         "reflect-fallback",
         default_proto,
     );
-    let last_resort = read_tier(
+    let last_resort = read_tier_group(
         &get_env,
         "QIOQIO_REFLECT_LLM_LAST_RESORT",
         "reflect-last-resort",
@@ -251,23 +303,15 @@ pub fn resolve_reflect_env_llm_chain_with(
     );
 
     let swap = is_truthy(&get_env, "QIOQIO_REFLECT_LLM_CHAIN_SWAP");
-    let mut tiers = Vec::with_capacity(3);
-    match (primary, fallback) {
-        (Some(p), Some(f)) if swap => {
-            tiers.push(f);
-            tiers.push(p);
-        }
-        (Some(p), Some(f)) => {
-            tiers.push(p);
-            tiers.push(f);
-        }
-        (Some(p), None) => tiers.push(p),
-        (None, Some(f)) => tiers.push(f),
-        (None, None) => {}
+    let mut tiers = Vec::with_capacity(primary.len() + fallback.len() + last_resort.len());
+    if swap && !primary.is_empty() && !fallback.is_empty() {
+        tiers.extend(fallback);
+        tiers.extend(primary);
+    } else {
+        tiers.extend(primary);
+        tiers.extend(fallback);
     }
-    if let Some(lr) = last_resort {
-        tiers.push(lr);
-    }
+    tiers.extend(last_resort);
     if tiers.is_empty() {
         return resolve_env_llm_chain_with(get_env);
     }
@@ -320,18 +364,24 @@ pub fn resolve_reflect_env_llm_chain() -> Option<EnvLlmChainSpec> {
     resolve_reflect_env_llm_chain_with(|k| std::env::var(k).ok())
 }
 
-fn read_tier_inheriting(
+fn read_tier_group_inheriting(
     get_env: &impl Fn(&str) -> Option<String>,
     prefix: &str,
-    label: &'static str,
-    base_tier: Option<&EnvLlmTier>,
+    label: &str,
+    base_tiers: &[EnvLlmTier],
     default_protocol: EnvLlmProtocol,
-) -> Option<EnvLlmTier> {
-    let model = non_empty(get_env, &format!("{prefix}_MODEL"))?;
+) -> Vec<EnvLlmTier> {
+    let Some(model) = non_empty(get_env, &format!("{prefix}_MODEL")) else {
+        return Vec::new();
+    };
+    let base_tier = base_tiers.first();
     let explicit_url = non_empty(get_env, &format!("{prefix}_URL"));
     let (url, inherited_url) = match explicit_url {
         Some(u) => (u, false),
-        None => (base_tier?.url.clone(), true),
+        None => match base_tier {
+            Some(b) => (b.url.clone(), true),
+            None => return Vec::new(),
+        },
     };
     let inherited_proto = if inherited_url {
         base_tier.map_or(default_protocol, |t| t.protocol)
@@ -340,22 +390,28 @@ fn read_tier_inheriting(
     };
     let proto_raw = non_empty(get_env, &format!("{prefix}_PROTOCOL"));
     let protocol = EnvLlmProtocol::parse(proto_raw.as_deref(), inherited_proto);
-    let explicit_key = non_empty(get_env, &format!("{prefix}_KEY"));
+    let explicit_keys = read_api_keys(get_env, prefix);
     // Never leak a base tier's API key onto a different custom endpoint URL.
+    let norm_url = url.trim_end_matches('/');
     let same_endpoint = inherited_url
-        || base_tier.is_some_and(|b| b.url.trim_end_matches('/') == url.trim_end_matches('/'));
-    let api_key = match explicit_key {
-        Some(k) => Some(k),
-        None if same_endpoint => base_tier.and_then(|t| t.api_key.clone()),
-        None => None,
+        || base_tier.is_some_and(|b| b.url.trim_end_matches('/') == norm_url);
+    let keys = if !explicit_keys.is_empty() {
+        explicit_keys
+    } else if same_endpoint {
+        let mut inherited = Vec::new();
+        for b in base_tiers {
+            if b.url.trim_end_matches('/') == norm_url
+                && let Some(k) = &b.api_key
+                && !inherited.contains(k)
+            {
+                inherited.push(k.clone());
+            }
+        }
+        inherited
+    } else {
+        Vec::new()
     };
-    Some(EnvLlmTier {
-        label,
-        protocol,
-        url,
-        model,
-        api_key,
-    })
+    expand_tier_keys(label, protocol, url, model, keys)
 }
 
 fn push_unique_tier(tiers: &mut Vec<EnvLlmTier>, tier: EnvLlmTier) {
@@ -364,6 +420,7 @@ fn push_unique_tier(tiers: &mut Vec<EnvLlmTier>, tier: EnvLlmTier) {
         existing.protocol == tier.protocol
             && existing.model == tier.model
             && existing.url.trim_end_matches('/') == norm_url
+            && existing.api_key == tier.api_key
     });
     if !exists {
         tiers.push(tier);
@@ -379,46 +436,51 @@ fn resolve_override_env_llm_chain_with(
     base_chain: Option<&EnvLlmChainSpec>,
     cascade_to_base: bool,
 ) -> Option<EnvLlmChainSpec> {
-    let base_primary = base_chain.map(EnvLlmChainSpec::primary);
-    let base_proto = base_primary.map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
-    let primary = read_tier_inheriting(get_env, prefix, primary_label, base_primary, base_proto);
-    let default_proto = primary.as_ref().map_or(base_proto, |t| t.protocol);
-    let fallback = read_tier_inheriting(
+    let base_tiers: &[EnvLlmTier] = base_chain.map_or(&[], |c| c.tiers.as_slice());
+    let base_proto = base_tiers
+        .first()
+        .map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
+    let primary =
+        read_tier_group_inheriting(get_env, prefix, primary_label, base_tiers, base_proto);
+    let default_proto = primary.first().map_or(base_proto, |t| t.protocol);
+    let fallback = read_tier_group_inheriting(
         get_env,
         &format!("{prefix}_FALLBACK"),
         fallback_label,
-        None,
+        &[],
         default_proto,
     );
-    let last_resort = read_tier_inheriting(
+    let last_resort = read_tier_group_inheriting(
         get_env,
         &format!("{prefix}_LAST_RESORT"),
         last_resort_label,
-        None,
+        &[],
         default_proto,
     );
 
-    if primary.is_none() && fallback.is_none() && last_resort.is_none() {
+    if primary.is_empty() && fallback.is_empty() && last_resort.is_empty() {
         return None;
     }
 
     let swap = is_truthy(get_env, &format!("{prefix}_CHAIN_SWAP"));
-    let mut tiers = Vec::with_capacity(6);
-    match (primary, fallback) {
-        (Some(p), Some(f)) if swap => {
-            push_unique_tier(&mut tiers, f);
-            push_unique_tier(&mut tiers, p);
+    let mut tiers = Vec::with_capacity(primary.len() + fallback.len() + last_resort.len() + 4);
+    if swap && !primary.is_empty() && !fallback.is_empty() {
+        for t in fallback {
+            push_unique_tier(&mut tiers, t);
         }
-        (Some(p), Some(f)) => {
-            push_unique_tier(&mut tiers, p);
-            push_unique_tier(&mut tiers, f);
+        for t in primary {
+            push_unique_tier(&mut tiers, t);
         }
-        (Some(p), None) => push_unique_tier(&mut tiers, p),
-        (None, Some(f)) => push_unique_tier(&mut tiers, f),
-        (None, None) => {}
+    } else {
+        for t in primary {
+            push_unique_tier(&mut tiers, t);
+        }
+        for t in fallback {
+            push_unique_tier(&mut tiers, t);
+        }
     }
-    if let Some(lr) = last_resort {
-        push_unique_tier(&mut tiers, lr);
+    for t in last_resort {
+        push_unique_tier(&mut tiers, t);
     }
     // Cascade automatically into the base failover chain (e.g. glm-5.4 -> glm-5.3 -> fallback)
     // for critical roles (Synthesizer / DeepReplan) so quota exhaustion never strands planning.
@@ -587,17 +649,26 @@ pub fn resolve_council_env_llm_chains_with(
                 continue;
             }
             seen.push(sig);
-            let mut tiers = Vec::with_capacity(1);
-            push_unique_tier(
-                &mut tiers,
-                EnvLlmTier {
-                    label: "council-primary",
-                    protocol: base_primary.protocol,
-                    url: base_primary.url.clone(),
-                    model: model.to_owned(),
-                    api_key: base_primary.api_key.clone(),
-                },
-            );
+            let mut inherited_keys = Vec::new();
+            let norm_primary_url = base_primary.url.trim_end_matches('/');
+            for bt in &base_chain.tiers {
+                if bt.url.trim_end_matches('/') == norm_primary_url
+                    && let Some(k) = &bt.api_key
+                    && !inherited_keys.contains(k)
+                {
+                    inherited_keys.push(k.clone());
+                }
+            }
+            let mut tiers = Vec::with_capacity(inherited_keys.len().max(1));
+            for t in expand_tier_keys(
+                "council-primary",
+                base_primary.protocol,
+                base_primary.url.clone(),
+                model.to_owned(),
+                inherited_keys,
+            ) {
+                push_unique_tier(&mut tiers, t);
+            }
             let idx = members.len() + 1;
             members.push(CouncilMemberSpec {
                 label: format!("council-{idx}"),
@@ -1069,5 +1140,83 @@ mod tests {
         let chain2 = resolve_env_llm_chain_with(&diff_host).expect("diff-host fallback chain");
         assert_eq!(chain2.tiers[1].url, "https://other.local/v1");
         assert_eq!(chain2.tiers[1].api_key, None);
+    }
+
+    #[test]
+    fn multi_key_comma_expansion_preserves_within_family_order_and_redacts_all_keys() {
+        let env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://api.example.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "model-alpha"),
+            (
+                "QIOQIO_LLM_KEY",
+                " sk-alpha-key-0001 , sk-alpha-key-0002, , sk-alpha-key-0001 ",
+            ),
+            ("QIOQIO_LLM_KEYS", "sk-alpha-key-0002, sk-alpha-key-0003"),
+            ("QIOQIO_LLM_FALLBACK_URL", "https://backup.example.local/v1"),
+            ("QIOQIO_LLM_FALLBACK_MODEL", "model-beta"),
+            ("QIOQIO_LLM_FALLBACK_PROTOCOL", "openai"),
+            (
+                "QIOQIO_LLM_FALLBACK_KEYS",
+                "sk-beta-key-0001,sk-beta-key-0002",
+            ),
+        ]);
+        let spec = resolve_env_llm_chain_with(&env).expect("multi-key chain resolves");
+        let labels: Vec<&str> = spec.tiers.iter().map(|t| t.label.as_str()).collect();
+        let keys: Vec<Option<&str>> = spec.tiers.iter().map(|t| t.api_key.as_deref()).collect();
+        let models: Vec<&str> = spec.tiers.iter().map(|t| t.model.as_str()).collect();
+
+        assert_eq!(
+            labels,
+            vec![
+                "primary-k0",
+                "primary-k1",
+                "primary-k2",
+                "fallback-k0",
+                "fallback-k1",
+            ]
+        );
+        assert_eq!(
+            models,
+            vec![
+                "model-alpha",
+                "model-alpha",
+                "model-alpha",
+                "model-beta",
+                "model-beta",
+            ]
+        );
+        assert_eq!(
+            keys,
+            vec![
+                Some("sk-alpha-key-0001"),
+                Some("sk-alpha-key-0002"),
+                Some("sk-alpha-key-0003"),
+                Some("sk-beta-key-0001"),
+                Some("sk-beta-key-0002"),
+            ]
+        );
+
+        let secrets = spec.secret_literals();
+        assert_eq!(
+            secrets,
+            vec![
+                "sk-alpha-key-0001".to_owned(),
+                "sk-alpha-key-0002".to_owned(),
+                "sk-alpha-key-0003".to_owned(),
+                "sk-beta-key-0001".to_owned(),
+                "sk-beta-key-0002".to_owned(),
+            ]
+        );
+
+        // Single-key backward compatibility keeps exact label without `-k0` suffix.
+        let single = resolve_env_llm_chain_with(env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://api.example.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "model-alpha"),
+            ("QIOQIO_LLM_KEY", "sk-single-key-9999"),
+        ]))
+        .expect("single key chain");
+        assert_eq!(single.tiers.len(), 1);
+        assert_eq!(single.tiers[0].label, "primary");
+        assert_eq!(single.tiers[0].api_key.as_deref(), Some("sk-single-key-9999"));
     }
 }

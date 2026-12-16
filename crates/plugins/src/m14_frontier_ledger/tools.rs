@@ -270,6 +270,12 @@ pub(crate) fn parse_cell_update_args(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
+        deviation: args
+            .get("deviation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         author,
     })
 }

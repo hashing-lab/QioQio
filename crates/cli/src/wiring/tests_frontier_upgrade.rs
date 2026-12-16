@@ -321,6 +321,7 @@ async fn t1_slice_recall_and_non_truncatable_contract_under_130_evidence_and_15_
             max_steps: 6,
             work_dir: None,
             artifacts_dir: None,
+            active_sibling_slots: Vec::new(),
             config: SliceProjectionConfig {
                 max_slice_bytes: cap,
                 ..SliceProjectionConfig::default()
@@ -366,6 +367,7 @@ async fn t1_slice_recall_and_non_truncatable_contract_under_130_evidence_and_15_
         max_steps: 6,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     let pos_t1 = full.find("tier1-linked-marker").expect("tier 1 linked missing");

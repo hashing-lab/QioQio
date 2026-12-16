@@ -615,6 +615,8 @@ pub struct FrontierCellUpdate {
     pub closure_proof: ClosureProofKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untested_gap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<String>,
     pub author: AgentId,
 }
 
@@ -1092,6 +1094,12 @@ impl FrontierMatrix {
         let has_gain = !update.linked_new_facts.is_empty()
             || update.differential_signal
             || update.discovered_new_surfaces;
+        let deviation_clean = update
+            .deviation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let now = Utc::now();
 
         match effective_outcome {
@@ -1213,8 +1221,9 @@ impl FrontierMatrix {
                         recorded_at: now,
                         differential_signal: update.differential_signal,
                         untested_gap,
+                        deviation: deviation_clean.clone(),
                     });
-                } else if let Some(gap) = untested_gap {
+                } else if untested_gap.is_some() || deviation_clean.is_some() {
                     let fallback_scope =
                         format!("probe_attempt_{}", prev_attempts.saturating_add(1));
                     scopes.insert(fallback_scope.clone());
@@ -1223,7 +1232,8 @@ impl FrontierMatrix {
                         evidence_event_id: update.evidence_event_id.clone(),
                         recorded_at: now,
                         differential_signal: update.differential_signal,
-                        untested_gap: Some(gap),
+                        untested_gap,
+                        deviation: deviation_clean.clone(),
                     });
                 }
                 let block_first_attempt_freeze = enforce_anti_false_disproof
@@ -1264,6 +1274,14 @@ impl FrontierMatrix {
             }
         }
 
+        if let Some(dev) = deviation_clean
+            && let Some(map) = cell
+                .meta
+                .get_or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+        {
+            map.insert("last_deviation".to_owned(), Value::String(dev));
+        }
         for fact_key in &update.linked_new_facts {
             let trimmed = fact_key.trim();
             if !trimmed.is_empty() {

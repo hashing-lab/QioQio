@@ -166,6 +166,9 @@ pub struct FrontierWaveOptions {
     pub is_resumed_session: bool,
     /// Shared registry enabling event-driven mid-run `<steering_delta>` delivery to active slots.
     pub steering_registry: Option<Arc<FocusSteeringRegistry>>,
+    /// Summaries (e.g. `"(surface_key, aspect)"`) of sibling slots currently in flight so
+    /// concurrent workers avoid duplicating parallel work.
+    pub active_sibling_slots: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -654,6 +657,7 @@ impl FrontierPump {
                 max_steps: effective_max_steps,
                 work_dir: Some(&worker_cwd),
                 artifacts_dir: artifacts_dir.as_deref(),
+                active_sibling_slots: wave_opts.active_sibling_slots.clone(),
                 config: build_slice_projection_config(
                     &self.pump_config,
                     &self.options,

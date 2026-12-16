@@ -1284,6 +1284,7 @@ fn test_9_expired_asset_lease_renders_refresh_label_and_is_excluded_from_scoring
         max_steps: 6,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     assert!(
@@ -1392,6 +1393,7 @@ async fn test_reusable_handle_sink_and_slice_handoff_projection() {
         max_steps: 8,
         work_dir: None,
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     assert!(slice.contains("handoff (synthesizer pre-flight guidance"));

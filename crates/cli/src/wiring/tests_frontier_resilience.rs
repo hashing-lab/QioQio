@@ -529,6 +529,7 @@ async fn static_skill_baking_injects_worker_prefix_isolates_synthesizer_and_enfo
         max_steps: 12,
         work_dir: Some(ws.path()),
         artifacts_dir: None,
+        active_sibling_slots: Vec::new(),
         config: SliceProjectionConfig::default(),
     });
     assert!(rendered.contains("NEVER cross into parallel independent services/hosts"));

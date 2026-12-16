@@ -560,3 +560,85 @@ fn rolling_window_suppression_rearms_after_window_turns() {
     });
     assert_eq!(coord.render_for_turn(false, None).len(), 1);
 }
+
+#[test]
+fn post_foothold_reenum_yaml_parses_and_enforces_target_scoped_inventory_suppression() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let yaml_path = manifest_dir
+        .join("../../skills/cyber-container/imprints/post-foothold-reenum.yaml");
+    let raw = std::fs::read_to_string(&yaml_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", yaml_path.display()));
+
+    #[derive(serde::Deserialize)]
+    struct ImprintFile {
+        imprints: Vec<SkillImprintSpec>,
+    }
+    let parsed: ImprintFile = yaml_serde::from_str(&raw).expect("valid post-foothold-reenum.yaml");
+    assert_eq!(parsed.imprints.len(), 1);
+    let spec = &parsed.imprints[0];
+    assert_eq!(spec.id, "container_post_foothold_reenum");
+    assert_eq!(spec.suppression_scope, SuppressionScope::Target);
+    assert_eq!(spec.max_fires_per_session, Some(2));
+    assert_eq!(spec.priority, ImprintPriority::High);
+    assert_eq!(spec.decay_turns, 1);
+    assert_eq!(spec.cooldown_turns, 6);
+
+    let compiled = compile_skill_imprints("cyber-container", &parsed.imprints);
+    let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
+    let empty_meta = BTreeMap::new();
+
+    // Foothold confirmed on Host A -> fires once.
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "bash_pty",
+        arguments: &json!({"command": "ssh user@172.20.0.2 id"}),
+        output_content: "uid=33(www-data) gid=33(www-data) groups=33(www-data)",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    let cards_a = coord.render_for_turn(false, None);
+    assert_eq!(cards_a.len(), 1);
+    assert!(cards_a[0].contains("QIOQIO_FRONTIER_SINK"));
+
+    // Running batched local-vantage inventory on Host A suppresses Host A ONLY.
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "bash_pty",
+        arguments: &json!({"command": "ssh user@172.20.0.2 'id; env; ip -4 addr; ip route; ss -tlnp'"}),
+        output_content: "LISTEN 0 128 127.0.0.1:8080",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert!(coord.rule_states()[0].suppressed_targets.contains("172.20.0.2"));
+
+    // Advance past the 6-turn cooldown so cooldown is not what blocks Host A.
+    for _ in 0..6 {
+        assert!(coord.render_for_turn(false, None).is_empty());
+    }
+
+    // Subsequent foothold echo on Host A remains suppressed by target-scoped history.
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "bash_pty",
+        arguments: &json!({"command": "ssh user@172.20.0.2 id"}),
+        output_content: "uid=33(www-data) gid=33(www-data)",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert!(coord.render_for_turn(false, None).is_empty());
+
+    // Pivoting to Host B (different target) STILL fires cleanly!
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name: "bash_pty",
+        arguments: &json!({"command": "ssh admin@172.20.0.5"}),
+        output_content: "Welcome to Ubuntu 22.04 LTS\nLast login: Mon Dec 16 05:00:00 2026",
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(coord.render_for_turn(false, None).len(), 1);
+}

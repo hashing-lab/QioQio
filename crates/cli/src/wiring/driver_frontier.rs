@@ -755,6 +755,11 @@ impl FrontierDriver {
         Some(slot_cap.max(30).min(remaining.max(1)))
     }
 
+    pub(crate) fn remaining_wall_secs(&self, elapsed: Duration) -> Option<u64> {
+        let max_wall = self.config.budget.max_wall_secs;
+        (max_wall > 0).then(|| max_wall.saturating_sub(elapsed.as_secs()))
+    }
+
     pub(crate) fn remaining_budget_pct(&self, steps: usize, tokens: u64, elapsed: Duration) -> u8 {
         let mut min_pct = 100u8;
         if self.config.budget.max_steps > 0 {

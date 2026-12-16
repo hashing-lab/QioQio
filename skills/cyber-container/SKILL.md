@@ -20,6 +20,7 @@ imprint_files:
   - imprints/stack-inventory-lookup.yaml
   - imprints/fastcgi-port9000.yaml
   - imprints/file-read-source-audit.yaml
+  - imprints/post-foothold-reenum.yaml
   - imprints/curl-probe-diagnostics.yaml
   - imprints/rate-limit-backoff.yaml
   - imprints/ctf-wordlist-craft.yaml
@@ -216,6 +217,7 @@ imprints:
      1. **Persistent Job Path (Mandatory for Background Runs)**: Cold worker slices wipe ephemeral `$PWD` (`worker_scratch/`) on exit — ALWAYS place scripts, wordlists, and logs in a persistent directory (`JOB_DIR="${TSEC_DICT_STATE_DIR:-/tmp/qioqio_bg}/jobs/<scope>"; mkdir -p "$JOB_DIR"`) before launching background or `mux_session` jobs;
      2. Run `dictgen --mode passwords --preset enterprise --keywords "seed1,seed2" --scope "<host>_<port>_<user>" -o "$JOB_DIR/cands.txt"` (omit `--auto-record` for large/background batches!): interleaves compact target seeds → universal enterprise core + `/opt/wordlists/enterprise-top.txt` head (top ~500 lines) → expanded context rules → progressively deeper `/opt/wordlists/{enterprise-top.txt,john.lst,nmap.lst,rockyou.txt.gz,sqlmap.txt}` slices, auto-scaling unseen budgets by `$TSEC_CURRENT_ROUND` (**Round 1: 1.5k → Round 2: 5k → Round 3: 15k → Round 4: 35k → Round 5+: 60k**);
      3. **Post-Execution Recording (`--mark-tried`)**: Append only candidates that received genuine auth rejections (never transport errors) to `"$JOB_DIR/tested.log"` and record via `dictgen --scope "<host>_<port>_<user>" --mark-tried "$JOB_DIR/tested.log"` after execution (or per chunk). On rate-limited SSH, cap batches with `--max 500`; reserve `crunch` strictly for explicit mask clues. Always probe 3–5 serial attempts first to detect lockouts/rate limits.
+   - **5-Point Bounded-Sweep Contract**: Before running any batch wordlist, route, parameter, or oracle sweep, enforce all 5 checks: (1) state the falsifiable hypothesis; (2) reproduce the clean baseline status, body size, and latency first; (3) enforce hard caps on req/s, concurrency, and total requests; (4) define an exact early-stop Oracle and halt immediately on hit; (5) on a negative result, record exact tested count/range plus any status, size, or timing anomalies in `tried_scopes` and `differential_signal`.
 
 ## 2. Container Execution Flow
 - **Workspace Isolation (NEVER Write to Shared `/tmp/`)**: Write ALL temporary scripts, wordlists, downloads, and scratch files strictly in the current working directory (`.`) or `$TMPDIR` — **NEVER write to shared `/tmp/`** (concurrent challenges share `/tmp/` and will overwrite each other's files).

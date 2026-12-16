@@ -184,6 +184,7 @@ async fn lease_derives_edge_prefers_higher_fidelity_and_invalidates_without_ghos
             max_steps: 12,
             work_dir: None,
             artifacts_dir: None,
+            active_sibling_slots: Vec::new(),
             config: SliceProjectionConfig::default(),
         },
         &[],

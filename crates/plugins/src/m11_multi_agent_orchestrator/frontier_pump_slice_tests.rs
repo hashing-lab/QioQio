@@ -585,3 +585,58 @@ async fn cold_worker_context_gate_and_prior_invocation_history_suppression() {
     assert!(!tail1.contains("id=\"card_a\""), "card_a already decayed");
     assert!(!tail1.contains("id=\"card_b\""), "card_b remains permanently suppressed");
 }
+
+#[tokio::test]
+async fn probe_verdict_deviation_roundtrips_and_persists_on_tried_scope_record() {
+    use qioqio_core::InMemoryBlackboardStore;
+    use crate::m14_frontier_ledger::{FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind};
+
+    let raw = r#"{
+        "outcome": "scoped_tried",
+        "scope": "header_probe_v1",
+        "untested_gap": "POST JSON body path",
+        "deviation": "Handoff expected stateless JWT auth, but live service returned server-side opaque session cookie",
+        "summary": "observed session mismatch"
+    }"#;
+    let parsed = parse_probe_verdict(raw);
+    assert_eq!(parsed.outcome, FrontierUpdateKind::ScopedTried);
+    assert_eq!(
+        parsed.deviation.as_deref(),
+        Some("Handoff expected stateless JWT auth, but live service returned server-side opaque session cookie")
+    );
+    let reserialized = serde_json::to_string(&parsed).expect("serialize ProbeVerdict");
+    let roundtrip: ProbeVerdict = serde_json::from_str(&reserialized).expect("deserialize");
+    assert_eq!(roundtrip.deviation, parsed.deviation);
+    assert!(probe_verdict_schema_compact().contains("\"deviation\":"));
+
+    // Persist into FrontierMatrix via FrontierCellUpdate and verify TriedScopeRecord + meta retain it.
+    let store = InMemoryBlackboardStore::new();
+    let author = AgentId::from_string("probe-dev-test");
+    let update = FrontierCellUpdate::new(
+        "http://198.51.100.10:8080/session",
+        "state_and_identity",
+        FrontierUpdateKind::ScopedTried,
+        "ev-dev-1",
+        author,
+    )
+    .with_scope("header_probe_v1")
+    .with_untested_gap("POST JSON body path")
+    .with_deviation(parsed.deviation.clone().unwrap());
+
+    let res = FrontierMatrix::record_cell_result(&store, None, update, 3)
+        .await
+        .expect("record cell result");
+    assert_eq!(res.cell.tried_scopes.len(), 1);
+    assert_eq!(
+        res.cell.tried_scopes[0].deviation.as_deref(),
+        parsed.deviation.as_deref()
+    );
+    assert_eq!(
+        res.cell
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("last_deviation"))
+            .and_then(serde_json::Value::as_str),
+        parsed.deviation.as_deref()
+    );
+}
