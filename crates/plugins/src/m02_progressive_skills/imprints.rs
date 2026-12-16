@@ -804,3 +804,7 @@ mod tests;
 #[cfg(test)]
 #[path = "imprints_context_tests.rs"]
 mod context_tests;
+
+#[cfg(test)]
+#[path = "imprints_deep_lateral_tests.rs"]
+mod deep_lateral_tests;

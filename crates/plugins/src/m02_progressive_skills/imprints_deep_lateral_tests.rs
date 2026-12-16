@@ -1,0 +1,421 @@
+//! Deep-lateral / privilege-escalation imprint cards shipped under
+//! `skills/cyber-container/imprints/`: post-foothold re-enumeration (relaxed triggers,
+//! batched inventory suppression) and the privesc/escape triage card.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use super::*;
+
+const REENUM: &str = "post-foothold-reenum.yaml";
+const TRIAGE: &str = "privesc-and-escape-triage.yaml";
+
+#[derive(serde::Deserialize)]
+struct ImprintFile {
+    imprints: Vec<SkillImprintSpec>,
+}
+
+fn load_single(rel: &str) -> SkillImprintSpec {
+    let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/cyber-container/imprints")
+        .join(rel);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    let parsed: ImprintFile =
+        yaml_serde::from_str(&raw).unwrap_or_else(|e| panic!("valid {rel}: {e}"));
+    assert_eq!(parsed.imprints.len(), 1, "{rel} must hold exactly one card");
+    parsed.imprints.into_iter().next().unwrap()
+}
+
+fn coord_for(rel: &str) -> RecencyImprintCoordinator {
+    let spec = load_single(rel);
+    RecencyImprintCoordinator::new(
+        compile_skill_imprints("cyber-container", std::slice::from_ref(&spec)),
+        ImprintCoordinatorConfig::default(),
+    )
+}
+
+/// Runs one `bash_pty` command and reports whether a card rendered on the next turn.
+fn fires(coord: &mut RecencyImprintCoordinator, command: &str, output: &str) -> bool {
+    exec(coord, "bash_pty", &json!({"command": command}), output);
+    !coord.render_for_turn(false, None).is_empty()
+}
+
+fn exec(
+    coord: &mut RecencyImprintCoordinator,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    output: &str,
+) {
+    let empty_meta = BTreeMap::new();
+    coord.on_tool_executed(ImprintToolOutcome {
+        tool_name,
+        arguments,
+        output_content: output,
+        output_metadata: &empty_meta,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+}
+
+#[test]
+fn post_foothold_reenum_relaxed_triggers_fire_on_bannerless_identity_and_partial_flags() {
+    let spec = load_single(REENUM);
+    // Relaxed trigger stays target-scoped and per-host capped (unchanged contract).
+    assert_eq!(spec.suppression_scope, SuppressionScope::Target);
+    assert_eq!(spec.max_fires_per_session, Some(2));
+
+    // Banner-less SSH: only the first-contact trust line reveals a new remote host.
+    let mut coord = coord_for(REENUM);
+    assert!(fires(
+        &mut coord,
+        "ssh ops@10.0.0.11 'hostname'",
+        "Warning: Permanently added '10.0.0.11' (ED25519) to the list of known hosts.\nweb-01\n"
+    ));
+
+    // Webshell / RCE identity in either order (service user <-> hostname).
+    let mut coord = coord_for(REENUM);
+    assert!(fires(
+        &mut coord,
+        "curl -s http://10.0.0.12/c.php -d 'c=whoami; hostname'",
+        "www-data\n7f1c9e2b3a4d\n"
+    ));
+    let mut coord = coord_for(REENUM);
+    assert!(fires(
+        &mut coord,
+        "curl -s http://10.0.0.13/c.php -d 'c=cat /etc/hostname; id -un'",
+        "a91be3c2-d7f0\nroot\r\n"
+    ));
+
+    // Short hostnames with trailing digits/hyphens (`web1`, `dc01`, `srv-1`) also match.
+    for (host, user) in [("web1", "www-data"), ("dc01", "root"), ("srv-1", "nginx")] {
+        let mut coord = coord_for(REENUM);
+        assert!(
+            fires(
+                &mut coord,
+                "curl -s http://10.0.0.15/c.php -d 'c=whoami; hostname'",
+                &format!("{user}\n{host}\n")
+            ),
+            "must fire for short hostname `{host}`"
+        );
+    }
+
+    // `/etc/passwd`-format line (file read or command output).
+    let mut coord = coord_for(REENUM);
+    assert!(fires(
+        &mut coord,
+        "curl -s 'http://10.0.0.14/read?file=/etc/passwd'",
+        "root:x:0:0:root:/root:/bin/bash\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n"
+    ));
+
+    // Multiline pretty-printed partial flag receipt also triggers stage-2 inventory nudge.
+    let mut coord = coord_for(REENUM);
+    assert!(fires(
+        &mut coord,
+        "tsec-submit 'flag{stage_1_pretty}'",
+        "{\n  \"ok\": true,\n  \"correct\": true,\n  \"all_solved\": false\n}\n"
+    ));
+
+    // Partial flag confirmation = stage-2 progression signal; card must push batched inventory.
+    let mut coord = coord_for(REENUM);
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "tsec-submit 'flag{stage_1}'"}),
+        r#"{"ok": true, "correct": true, "newly_confirmed": true, "awarded": 100, "correct_flag_count": 2, "total_flag_count": 6, "cumulative_score": 200.0, "all_solved": false}"#,
+    );
+    let cards = coord.render_for_turn(false, None);
+    assert_eq!(cards.len(), 1);
+    for needle in [
+        "sudo -l",
+        "/etc/resolv.conf",
+        "/opt/tool/pspy64",
+        "/opt/tool/lse.sh",
+        "/opt/tool/deepce.sh",
+        "QIOQIO_FRONTIER_SINK",
+    ] {
+        assert!(cards[0].contains(needle), "card must mention {needle}");
+    }
+}
+
+#[test]
+fn post_foothold_reenum_stays_silent_on_local_listings_and_completed_flags() {
+    // `ls /` on the local runner: `proc\nroot\nrun` must not read as "identity + hostname".
+    let mut coord = coord_for(REENUM);
+    assert!(!fires(
+        &mut coord,
+        "ls /",
+        "bin\nboot\ndev\netc\nhome\nlib\nmedia\nmnt\nopt\nproc\nroot\nrun\nsbin\nsrv\ntmp\nusr\nvar\n"
+    ));
+
+    // A bare username with no adjacent hostname line is not a foothold signal.
+    let mut coord = coord_for(REENUM);
+    assert!(!fires(&mut coord, "whoami", "www-data\n"));
+
+    // Wrong flag / fully solved receipt: no stage-2 nudge.
+    let mut coord = coord_for(REENUM);
+    assert!(!fires(
+        &mut coord,
+        "tsec-submit 'flag{nope}'",
+        r#"{"ok": true, "correct": false, "newly_confirmed": false, "awarded": 0, "correct_flag_count": 2, "total_flag_count": 6, "cumulative_score": 200.0, "all_solved": false}"#
+    ));
+    let mut coord = coord_for(REENUM);
+    assert!(!fires(
+        &mut coord,
+        "tsec-submit 'flag{last}'",
+        r#"{"ok": true, "correct": true, "newly_confirmed": true, "awarded": 100, "correct_flag_count": 6, "total_flag_count": 6, "cumulative_score": 600.0, "all_solved": true}"#
+    ));
+}
+
+#[test]
+fn post_foothold_reenum_inventory_batches_suppress_their_target_only() {
+    // Batch-1 style command that lands the foothold AND inventories in one go: never
+    // double-nudges, and marks that host as inventoried.
+    let mut coord = coord_for(REENUM);
+    assert!(!fires(
+        &mut coord,
+        "ssh user@172.20.0.9 'hostname; id; cat /etc/hosts /etc/resolv.conf; ip -4 addr; ip route; ss -tlnp'",
+        "web-01\nuid=33(www-data) gid=33(www-data) groups=33(www-data)\nLISTEN 0 128 127.0.0.1:8080\n"
+    ));
+    assert!(
+        coord.rule_states()[0]
+            .suppressed_targets
+            .contains("172.20.0.9")
+    );
+
+    // Batch-2 style privesc screen with foothold-shaped output: same behaviour.
+    let mut coord = coord_for(REENUM);
+    assert!(!fires(
+        &mut coord,
+        "ssh user@172.20.0.10 'sudo -l; find / -perm -4000 -type f; grep CapEff /proc/self/status'",
+        "uid=33(www-data) gid=33(www-data)\n/usr/bin/sudo\nCapEff:\t00000000a80425fb\n"
+    ));
+    assert!(
+        coord.rule_states()[0]
+            .suppressed_targets
+            .contains("172.20.0.10")
+    );
+
+    // Delivered enumerators (lse/pspy/deepce/linpeas) count as handled inventory too.
+    let mut coord = coord_for(REENUM);
+    assert!(!fires(
+        &mut coord,
+        "ssh user@172.20.0.11 /opt/tool/lse.sh -l 1",
+        "uid=33(www-data) gid=33(www-data)\n"
+    ));
+    assert!(
+        coord.rule_states()[0]
+            .suppressed_targets
+            .contains("172.20.0.11")
+    );
+}
+
+#[test]
+fn privesc_escape_triage_fires_only_on_explicit_leads() {
+    let spec = load_single(TRIAGE);
+    assert_eq!(spec.id, "container_privesc_escape_triage");
+
+    // Passwordless sudo.
+    let mut coord = coord_for(TRIAGE);
+    assert!(fires(
+        &mut coord,
+        "ssh user@10.0.0.21 'sudo -l'",
+        "User www-data may run the following commands on web:\n    (root) NOPASSWD: /usr/bin/tar\n"
+    ));
+
+    // Live container runtime socket (positive listing), privileged capability mask, projected
+    // service-account volume, abusable SUID binary, and a custom-root cron job.
+    for (command, output) in [
+        (
+            "ls -la /var/run/docker.sock",
+            "srwxrwxrwx 1 root root 0 Dec 16 10:00 /var/run/docker.sock\n",
+        ),
+        (
+            "grep CapEff /proc/self/status",
+            "CapEff:\t000001ffffffffff\n",
+        ),
+        (
+            "grep CapPrm /proc/self/status",
+            "CapPrm:\t000001ffffffffff\n",
+        ),
+        (
+            "find /var/run/secrets -maxdepth 3",
+            "/var/run/secrets/kubernetes.io/serviceaccount/token\n",
+        ),
+        (
+            "ls -la /var/run/secrets/kubernetes.io/serviceaccount",
+            "lrwxrwxrwx 1 root root   20 token -> ..data/token\nlrwxrwxrwx 1 root root   25 namespace -> ..data/namespace\n",
+        ),
+        (
+            "find / -perm -4000 -type f -exec ls -ld {} +",
+            "-rwsr-xr-x 1 root root 12345 Jan  1 00:00 /usr/bin/find\n-rwsr-xr-x 1 root root 45678 Jan  1 00:00 /usr/bin/sudo\n",
+        ),
+        (
+            "cat /etc/crontab",
+            "17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n*/2 * * * * root /opt/scripts/backup.sh\n",
+        ),
+        (
+            "cat /etc/cron.d/nightly",
+            "0 2 * * 1-5 root bash /opt/backup.sh\n",
+        ),
+        (
+            "cat /etc/hosts",
+            "127.0.0.1 localhost\n172.20.0.5 api internal-api\n",
+        ),
+        (
+            "cat /etc/hosts",
+            "10.0.0.5 db.internal db\n",
+        ),
+    ] {
+        let mut coord = coord_for(TRIAGE);
+        assert!(
+            fires(&mut coord, command, output),
+            "must fire for `{command}` output"
+        );
+    }
+
+    // Miss messages, stock capability masks, stock cron entries, and plain listings stay silent.
+    for (command, output) in [
+        (
+            "ls -la /var/run/docker.sock",
+            "ls: cannot access '/var/run/docker.sock': No such file or directory\n",
+        ),
+        (
+            "ls -la /run/containerd/containerd.sock",
+            "ls: cannot access '/run/containerd/containerd.sock': No such file or directory\n",
+        ),
+        (
+            "grep CapEff /proc/self/status",
+            "CapEff:\t00000000a80425fb\n",
+        ),
+        (
+            "cat /etc/crontab",
+            "17 *\t* * *\troot\tcd / && run-parts --report /etc/cron.hourly\n25 6\t* * *\troot\ttest -x /usr/sbin/anacron || ( cd / && run-parts --report /etc/cron.daily )\n",
+        ),
+        (
+            "ls /",
+            "bin\nboot\ndev\netc\nhome\nlib\nopt\nproc\nroot\nrun\nusr\nvar\n",
+        ),
+        (
+            "grep Cap /proc/self/status",
+            "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\n",
+        ),
+        (
+            "which python3 nmap gdb find",
+            "/usr/bin/python3\n/usr/bin/nmap\n/usr/bin/gdb\n/usr/bin/find\n",
+        ),
+        (
+            "ip route",
+            "default via 172.17.0.1 dev eth0\n172.17.0.0/16 dev eth0 proto kernel scope link src 172.17.0.2\n",
+        ),
+        (
+            "ip neigh",
+            "172.17.0.1 dev eth0 lladdr 02:42:ac:11:00:01 REACHABLE\n",
+        ),
+        (
+            "which curl wget nc",
+            "/usr/bin/curl\n/usr/bin/wget\n/usr/bin/nc\n",
+        ),
+    ] {
+        let mut coord = coord_for(TRIAGE);
+        assert!(
+            !fires(&mut coord, command, output),
+            "must stay silent for `{command}` output"
+        );
+    }
+
+    // Card content: on-demand appendix, offline GTFOBins/LOLBAS lookup, and deliverable enumerators.
+    let mut coord = coord_for(TRIAGE);
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "id"}),
+        "uid=1000(dev) gid=1000(dev) groups=1000(dev),988(docker)\n",
+    );
+    let cards = coord.render_for_turn(false, None);
+    assert_eq!(cards.len(), 1);
+    for needle in [
+        "deep-lateral-privesc",
+        "kb-search gtfobins",
+        "kb-search lolbas",
+        "/opt/tool/pspy64",
+        "/opt/tool/lse.sh",
+        "/opt/tool/deepce.sh",
+        "/opt/tool/les.sh",
+    ] {
+        assert!(cards[0].contains(needle), "card must mention {needle}");
+    }
+}
+
+#[test]
+fn privesc_escape_triage_cancels_once_handled_and_rearms_after_quiet_window() {
+    let spec = load_single(TRIAGE);
+    assert_eq!(spec.id, "container_privesc_escape_triage");
+    // "Handled" commands carry no target id: a rolling quiet window, not per-target suppression.
+    assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
+    assert_eq!(spec.suppress_window_turns, Some(12));
+    assert_eq!(spec.max_fires_per_session, Some(4));
+
+    let mut coord = coord_for(TRIAGE);
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "ssh user@10.0.0.31 'sudo -l'"}),
+        "    (root) NOPASSWD: ALL\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 1);
+
+    // Looking up the exact abuse command (no target id in it) cancels the still-active card
+    // and opens the quiet window at turn 0.
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "kb-search gtfobins sudo find"}),
+        "/opt/cheatsheet/GTFOBins/_gtfobins/find\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 0);
+    assert_eq!(coord.rule_states()[0].last_suppressed_turn, Some(0));
+    assert!(coord.render_for_turn(false, None).is_empty()); // -> turn 1
+
+    // Inside the window even a brand-new lead on another host stays silent.
+    assert!(!fires(
+        &mut coord,
+        "ssh user@10.0.0.33 'cat /etc/sudoers'",
+        "root\tALL=(ALL) NOPASSWD: ALL\n"
+    )); // -> turn 2
+
+    // Turn 12: `12 - 0 >= 12`, the card is armed again (no cooldown was ever set)...
+    for _ in 0..10 {
+        assert!(coord.render_for_turn(false, None).is_empty());
+    }
+    assert_eq!(coord.rule_states()[0].cooldown_left, 0);
+
+    // ...so only the handled-args path keeps a dedicated enumerator's rich output from firing.
+    assert!(!fires(
+        &mut coord,
+        "ssh user@10.0.0.31 '/tmp/lse.sh -l 1'",
+        "sudo perms: (root) NOPASSWD: /usr/bin/find\nsrwxrwxrwx /var/run/docker.sock\n"
+    )); // window re-opened at turn 12 -> turn 13
+
+    // Loading the appendix is a non-shell tool: its serialized arguments must cancel as well.
+    exec(
+        &mut coord,
+        "skill_load",
+        &json!({"name": "cyber-container", "section": "appendix", "appendix_name": "deep-lateral-privesc"}),
+        "## 1. Linux\nsudo -l -> NOPASSWD | /var/run/docker.sock | CapEff: 000001ffffffffff\n",
+    );
+    assert!(coord.render_for_turn(false, None).is_empty()); // window re-opened at turn 13 -> turn 14
+
+    // Once the window lapses (turn >= 25) a fresh lead fires again (2nd of 4 session fires).
+    for _ in 0..11 {
+        assert!(coord.render_for_turn(false, None).is_empty());
+    }
+    assert!(fires(
+        &mut coord,
+        "ssh user@10.0.0.32 'ls -la /var/run/docker.sock'",
+        "srwxrwxrwx 1 root root 0 Jan  1 00:00 /var/run/docker.sock\n"
+    ));
+}
