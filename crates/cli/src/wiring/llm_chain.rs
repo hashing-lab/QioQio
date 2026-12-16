@@ -5,6 +5,7 @@
 //! wire protocol (`anthropic` or `openai`), model ID, and API key, with configurable
 //! per-tier handshake timeout, stream idle timeout, and consecutive-failure circuit breaker.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use anyhow::Result;
 use qioqio_core::LlmProvider;
 use qioqio_llm::{
     AnthropicEffortRelayMode, ContentPolicyFilterProvider, EndpointOverride, FailoverConfig,
-    FailoverProviderPool, FailoverTarget, GenaiLlmProvider, GenaiProviderConfig,
-    PrefixStabilityGuard, RateLimitTracker,
+    FailoverProviderPool, FailoverTarget, GenaiLlmProvider, GenaiProviderConfig, KeyCooldownStore,
+    PrefixStabilityGuard, RateLimitTracker, key_cooldown_fingerprint,
 };
 use qioqio_profiles::ProfileConfig;
 
@@ -66,6 +67,7 @@ pub struct EnvLlmChainSpec {
     pub stream_idle_ms: u64,
     pub breaker_threshold: u32,
     pub breaker_cooldown_ms: u64,
+    pub key_cooldown_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +266,7 @@ pub fn resolve_env_llm_chain_with(
             "QIOQIO_LLM_BREAKER_COOLDOWN_MS",
             DEFAULT_BREAKER_COOLDOWN_MS,
         ),
+        key_cooldown_file: non_empty(&get_env, "QIOQIO_KEY_COOLDOWN_FILE").map(PathBuf::from),
     })
 }
 
@@ -354,6 +357,7 @@ pub fn resolve_reflect_env_llm_chain_with(
                 DEFAULT_BREAKER_COOLDOWN_MS,
             ),
         ),
+        key_cooldown_file: non_empty(&get_env, "QIOQIO_KEY_COOLDOWN_FILE").map(PathBuf::from),
     })
 }
 
@@ -524,6 +528,9 @@ fn resolve_override_env_llm_chain_with(
             &format!("{prefix}_BREAKER_COOLDOWN_MS"),
             default_cooldown,
         ),
+        key_cooldown_file: non_empty(get_env, "QIOQIO_KEY_COOLDOWN_FILE")
+            .map(PathBuf::from)
+            .or_else(|| base_chain.and_then(|b| b.key_cooldown_file.clone())),
     })
 }
 
@@ -678,6 +685,7 @@ pub fn resolve_council_env_llm_chains_with(
                     stream_idle_ms: base_chain.stream_idle_ms,
                     breaker_threshold: base_chain.breaker_threshold,
                     breaker_cooldown_ms: base_chain.breaker_cooldown_ms,
+                    key_cooldown_file: base_chain.key_cooldown_file.clone(),
                 },
             });
         }
@@ -753,8 +761,11 @@ fn build_fresh_env_pool(
     let mut targets = Vec::with_capacity(spec.tiers.len());
     for (idx, tier) in spec.tiers.iter().enumerate() {
         let adapter = tier.protocol.adapter_kind();
+        let normalized_url = normalize_v1_base_url(&tier.url);
+        let cooldown_fp =
+            key_cooldown_fingerprint(&normalized_url, &tier.model, tier.api_key.as_deref());
         let mut ep = EndpointOverride::new()
-            .with_base_url(normalize_v1_base_url(&tier.url))
+            .with_base_url(normalized_url)
             .with_adapter_kind(adapter)
             .with_model_override(tier.model.clone());
         if let Some(key) = &tier.api_key {
@@ -778,7 +789,11 @@ fn build_fresh_env_pool(
         let provider: Arc<dyn LlmProvider> =
             Arc::new(ContentPolicyFilterProvider::new(Arc::new(GenaiLlmProvider::new(cfg)?)));
         let qualified = format!("{adapter}::{}", tier.model);
-        targets.push(FailoverTarget::new(provider).with_model_override(qualified));
+        targets.push(
+            FailoverTarget::new(provider)
+                .with_model_override(qualified)
+                .with_cooldown_key(cooldown_fp),
+        );
     }
 
     let rl_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
@@ -806,6 +821,9 @@ fn build_fresh_env_pool(
     );
     if let Some(tracker) = rate_limit_tracker {
         pool = pool.with_rate_limit_tracker(tracker);
+    }
+    if let Some(cooldown_file) = &spec.key_cooldown_file {
+        pool = pool.with_key_cooldown_store(Arc::new(KeyCooldownStore::new(cooldown_file)));
     }
     Ok(Arc::new(pool))
 }
@@ -1218,5 +1236,93 @@ mod tests {
         assert_eq!(single.tiers.len(), 1);
         assert_eq!(single.tiers[0].label, "primary");
         assert_eq!(single.tiers[0].api_key.as_deref(), Some("sk-single-key-9999"));
+        assert!(
+            single.key_cooldown_file.is_none(),
+            "key cooldown persistence must be OFF by default when QIOQIO_KEY_COOLDOWN_FILE is unset"
+        );
+    }
+
+    #[tokio::test]
+    async fn opt_in_key_cooldown_file_persists_across_pools_without_leaking_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio-llm-chain-cd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cooldown_path = dir.join("key_cooldown.json");
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}/anthropic", primary_listener.local_addr().unwrap());
+        let backup_url = format!("http://{}", backup_listener.local_addr().unwrap());
+
+        let secret_primary = "sk-primary-secret-never-on-disk";
+        let secret_backup = "sk-backup-secret-never-on-disk";
+        let cooldown_str = cooldown_path.display().to_string();
+        let spec = resolve_env_llm_chain_with(env_lookup(&[
+            ("QIOQIO_LLM_URL", &primary_url),
+            ("QIOQIO_LLM_MODEL", "primary-m"),
+            ("QIOQIO_LLM_KEY", secret_primary),
+            ("QIOQIO_LLM_PROTOCOL", "anthropic"),
+            ("QIOQIO_LLM_FALLBACK_URL", &backup_url),
+            ("QIOQIO_LLM_FALLBACK_MODEL", "backup-m"),
+            ("QIOQIO_LLM_FALLBACK_KEY", secret_backup),
+            ("QIOQIO_LLM_FALLBACK_PROTOCOL", "openai"),
+            ("QIOQIO_LLM_BREAKER_THRESHOLD", "1"),
+            ("QIOQIO_KEY_COOLDOWN_FILE", &cooldown_str),
+        ]))
+        .unwrap();
+        assert_eq!(spec.key_cooldown_file.as_deref(), Some(cooldown_path.as_path()));
+
+        let p_task = tokio::spawn(serve_once(
+            primary_listener,
+            "402 Payment Required",
+            "application/json",
+            r#"{"error":{"type":"billing_error","message":"insufficient balance"}}"#,
+        ));
+        let b_task = tokio::spawn(async move {
+            serve_once(
+                backup_listener,
+                "200 OK",
+                "application/json",
+                r#"{"id":"1","model":"backup-m","choices":[{"index":0,"message":{"role":"assistant","content":"ok-1"},"finish_reason":"stop"}]}"#,
+            )
+            .await
+        });
+
+        let profile = ProfileConfig::default();
+        let (provider1, _) = build_env_llm_pool(&profile, &spec, None).unwrap();
+        let r1 = provider1
+            .complete(LlmRequest {
+                model: "primary-m".to_owned(),
+                static_system_prefix: String::new(),
+                messages: vec![ChatMessage::user("ping")],
+                tools: Vec::new(),
+                visible_tool_mask: None,
+                reasoning_effort: None,
+                cache_hint: None,
+                temperature: None,
+                max_tokens: Some(32),
+                timeout_ms: Some(5_000),
+            })
+            .await
+            .unwrap();
+        assert_eq!(r1.content, "ok-1");
+        let _ = p_task.await.unwrap();
+        let _ = b_task.await.unwrap();
+
+        let disk = std::fs::read_to_string(&cooldown_path).expect("cooldown file created");
+        assert!(!disk.contains(secret_primary));
+        assert!(!disk.contains(secret_backup));
+        let expected_fp = key_cooldown_fingerprint(
+            &normalize_v1_base_url(&primary_url),
+            "primary-m",
+            Some(secret_primary),
+        );
+        assert!(disk.contains(&expected_fp), "expected fingerprint in {disk}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,17 +1,312 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use qioqio_core::{CoreError, CoreResult, LlmProvider, LlmRequest, LlmResponse, LlmStream};
+
+/// Default TTL for persisted cross-process key cooldown entries (5 minutes).
+pub const DEFAULT_KEY_COOLDOWN_TTL: Duration = Duration::from_secs(300);
+
+/// Hard upper bound for persisted cross-process key cooldown TTL (10 minutes) so no key is
+/// ever locked out across restarts for an hour.
+pub const MAX_KEY_COOLDOWN_TTL: Duration = Duration::from_secs(600);
+
+const COOLDOWN_FILE_VERSION: u32 = 1;
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Minimal pure-Rust FIPS 180-4 SHA-256 returning lowercase 64-char hex.
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((input.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+/// Computes a stable, non-secret SHA-256 hex prefix identifying a `(base_url, model, api_key)`
+/// tier target so cross-process cooldown files never store raw API keys on disk.
+pub fn key_cooldown_fingerprint(base_url: &str, model: &str, api_key: Option<&str>) -> String {
+    let norm_url = base_url.trim().trim_end_matches('/');
+    let norm_model = model.trim();
+    let norm_key = api_key.map(str::trim).unwrap_or("");
+    let material = format!("{norm_url}\0{norm_model}\0{norm_key}");
+    let full = sha256_hex(material.as_bytes());
+    full[..24].to_owned()
+}
+
+/// One persisted cooldown entry keyed by non-secret fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCooldownEntry {
+    pub expires_at_ms: u64,
+    pub recorded_at_ms: u64,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedCooldownFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, KeyCooldownEntry>,
+}
+
+/// Opt-in atomic cross-process key cooldown store.
+///
+/// Only stores non-secret SHA-256 fingerprints + bounded expiration timestamps (`<= 10 min`).
+/// Missing or corrupt files are handled tolerantly without aborting LLM calls.
+#[derive(Debug)]
+pub struct KeyCooldownStore {
+    path: PathBuf,
+    ttl: Duration,
+    io_lock: Mutex<()>,
+}
+
+impl KeyCooldownStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            ttl: DEFAULT_KEY_COOLDOWN_TTL,
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    /// Overrides the persisted cooldown TTL, clamped to [`MAX_KEY_COOLDOWN_TTL`] (10 minutes).
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl.min(MAX_KEY_COOLDOWN_TTL);
+        self
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    fn read_tolerant(&self, now_ms: u64) -> BTreeMap<String, KeyCooldownEntry> {
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "key_cooldown_store: failed to read cooldown file; ignoring"
+                );
+                return BTreeMap::new();
+            }
+        };
+        let parsed: PersistedCooldownFile = match serde_json::from_str(&raw) {
+            Ok(doc) => doc,
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "key_cooldown_store: corrupt cooldown file; starting clean"
+                );
+                return BTreeMap::new();
+            }
+        };
+        let max_ttl_ms = u64::try_from(MAX_KEY_COOLDOWN_TTL.as_millis()).unwrap_or(600_000);
+        let max_allowed_expiry = now_ms.saturating_add(max_ttl_ms);
+        parsed
+            .entries
+            .into_iter()
+            .filter_map(|(k, mut entry)| {
+                if k.trim().is_empty() || entry.expires_at_ms <= now_ms {
+                    return None;
+                }
+                if entry.expires_at_ms > max_allowed_expiry {
+                    entry.expires_at_ms = max_allowed_expiry;
+                }
+                Some((k, entry))
+            })
+            .collect()
+    }
+
+    fn write_atomic(&self, entries: &BTreeMap<String, KeyCooldownEntry>) {
+        let Some(parent) = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| Some(Path::new(".")))
+        else {
+            return;
+        };
+        if let Err(err) = fs::create_dir_all(parent) {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %err,
+                "key_cooldown_store: failed to create parent directory"
+            );
+            return;
+        }
+        let doc = PersistedCooldownFile {
+            version: COOLDOWN_FILE_VERSION,
+            entries: entries.clone(),
+        };
+        let Ok(payload) = serde_json::to_vec_pretty(&doc) else {
+            return;
+        };
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("key_cooldown.json");
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &self.path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %err,
+                "key_cooldown_store: atomic write failed"
+            );
+        }
+    }
+
+    /// Loads all currently active (non-expired) cooldown entries.
+    pub fn load_active(&self) -> BTreeMap<String, KeyCooldownEntry> {
+        let _guard = self.io_lock.lock().ok();
+        self.read_tolerant(current_epoch_ms())
+    }
+
+    /// Atomically persists a bounded cooldown for `fingerprint`.
+    pub fn record_cooldown(&self, fingerprint: &str, duration: Duration, reason: &str) {
+        let effective = duration.min(self.ttl).min(MAX_KEY_COOLDOWN_TTL);
+        if fingerprint.trim().is_empty() || effective.is_zero() {
+            return;
+        }
+        let _guard = self.io_lock.lock().ok();
+        let now_ms = current_epoch_ms();
+        let mut entries = self.read_tolerant(now_ms);
+        let dur_ms = u64::try_from(effective.as_millis()).unwrap_or(u64::MAX).max(1);
+        entries.insert(
+            fingerprint.to_owned(),
+            KeyCooldownEntry {
+                expires_at_ms: now_ms.saturating_add(dur_ms),
+                recorded_at_ms: now_ms,
+                reason: reason.to_owned(),
+            },
+        );
+        self.write_atomic(&entries);
+    }
+
+    /// Clears a persisted cooldown entry when a probe against `fingerprint` succeeds.
+    pub fn clear_cooldown(&self, fingerprint: &str) {
+        if fingerprint.trim().is_empty() || !self.path.exists() {
+            return;
+        }
+        let _guard = self.io_lock.lock().ok();
+        let now_ms = current_epoch_ms();
+        let mut entries = self.read_tolerant(now_ms);
+        if entries.remove(fingerprint).is_some() {
+            self.write_atomic(&entries);
+        }
+    }
+}
 
 /// One candidate entry in [`FailoverProviderPool`].
 #[derive(Clone)]
 pub struct FailoverTarget {
     pub provider: Arc<dyn LlmProvider>,
     pub model_override: Option<String>,
+    pub cooldown_key: Option<String>,
 }
 
 impl FailoverTarget {
@@ -19,11 +314,19 @@ impl FailoverTarget {
         Self {
             provider,
             model_override: None,
+            cooldown_key: None,
         }
     }
 
     pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
         self.model_override = Some(model.into());
+        self
+    }
+
+    /// Attaches a stable non-secret fingerprint key used when persisting cross-process
+    /// cooldowns via [`KeyCooldownStore`].
+    pub fn with_cooldown_key(mut self, key: impl Into<String>) -> Self {
+        self.cooldown_key = Some(key.into());
         self
     }
 }
@@ -55,15 +358,24 @@ pub fn is_transient_error(err: &CoreError) -> bool {
         | CoreError::InvalidState(_) => false,
         CoreError::Io(_) => true,
         CoreError::Model(msg) => {
-            if msg.contains("[permanent:") {
+            if msg.contains("[permanent:")
+                || msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX)
+                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
+            {
                 return false;
             }
             if msg.contains("[transient:") {
                 return true;
             }
+            if crate::error::looks_like_explicit_rate_limit(msg) {
+                return true;
+            }
+            if crate::error::looks_like_billing_exhaustion(msg) {
+                return false;
+            }
             let lower = msg.to_ascii_lowercase();
             lower.contains("429")
-                || lower.contains("rate limit")
                 || lower.contains("too many requests")
                 || lower.contains("timeout")
                 || lower.contains("timed out")
@@ -103,7 +415,20 @@ pub fn is_output_ceiling_error(err: &CoreError) -> bool {
 /// rejection (`[tier:...]`), eligible for failover when tier-rejection failover is enabled.
 pub fn is_tier_rejection_error(err: &CoreError) -> bool {
     match err {
-        CoreError::Model(msg) => msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX),
+        CoreError::Model(msg) => {
+            if msg.contains("[permanent:")
+                || msg.contains("[transient:")
+                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
+            {
+                return false;
+            }
+            if msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX) {
+                return true;
+            }
+            !crate::error::looks_like_explicit_rate_limit(msg)
+                && crate::error::looks_like_billing_exhaustion(msg)
+        }
         _ => false,
     }
 }
@@ -113,9 +438,22 @@ pub fn is_tier_rejection_error(err: &CoreError) -> bool {
 pub fn is_hard_auth_or_quota_tier_error(err: &CoreError) -> bool {
     match err {
         CoreError::Model(msg) => {
-            msg.contains("[tier:401]")
+            if msg.contains("[permanent:")
+                || msg.contains("[transient:")
+                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
+            {
+                return false;
+            }
+            if msg.contains("[tier:401]")
                 || msg.contains("[tier:402]")
                 || msg.contains("[tier:403]")
+            {
+                return true;
+            }
+            !msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX)
+                && !crate::error::looks_like_explicit_rate_limit(msg)
+                && crate::error::looks_like_billing_exhaustion(msg)
         }
         _ => false,
     }
@@ -138,16 +476,24 @@ pub fn is_content_policy_error(err: &CoreError) -> bool {
 pub fn is_rate_limit_error(err: &CoreError) -> bool {
     match err {
         CoreError::Model(msg) => {
-            if msg.contains("[permanent:") {
+            if msg.contains("[permanent:")
+                || msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX)
+                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
+            {
                 return false;
             }
             if msg.contains("[transient:429]") {
                 return true;
             }
+            if crate::error::looks_like_explicit_rate_limit(msg) {
+                return true;
+            }
+            if crate::error::looks_like_billing_exhaustion(msg) {
+                return false;
+            }
             let lower = msg.to_ascii_lowercase();
-            lower.contains("429")
-                || lower.contains("rate limit")
-                || lower.contains("too many requests")
+            lower.contains("429") || lower.contains("too many requests")
         }
         _ => false,
     }
@@ -292,22 +638,26 @@ impl RateLimitTracker {
 #[derive(Clone, Copy, Debug, Default)]
 struct TierHealthState {
     cooldown_until: Option<Instant>,
+    last_failure_at: Option<Instant>,
     consecutive_failures: u32,
 }
 
 /// Priority-ordered multi-provider failover pool with per-provider cooldown tracking,
-/// configurable consecutive-failure breaker threshold, and automatic half-open recovery.
+/// configurable consecutive-failure breaker threshold, automatic half-open recovery, and
+/// opt-in cross-process fail-open key cooldown persistence.
 pub struct FailoverProviderPool {
     pool_id: String,
     targets: Vec<FailoverTarget>,
     config: FailoverConfig,
     breaker_threshold: u32,
     fail_over_on_tier_rejection: bool,
+    fail_open_on_all_cooldown: bool,
     rate_limit_max_retries: u32,
     rate_limit_initial_backoff: Duration,
     rate_limit_max_backoff: Duration,
     tier_states: Mutex<Vec<TierHealthState>>,
     rate_limit_tracker: Arc<RateLimitTracker>,
+    cooldown_store: Option<Arc<KeyCooldownStore>>,
 }
 
 impl FailoverProviderPool {
@@ -328,11 +678,13 @@ impl FailoverProviderPool {
             config,
             breaker_threshold: 1,
             fail_over_on_tier_rejection: false,
+            fail_open_on_all_cooldown: false,
             rate_limit_max_retries: 0,
             rate_limit_initial_backoff: Duration::from_millis(1_500),
             rate_limit_max_backoff: Duration::from_secs(12),
             tier_states: Mutex::new(vec![TierHealthState::default(); len]),
             rate_limit_tracker: Arc::new(RateLimitTracker::new()),
+            cooldown_store: None,
         })
     }
 
@@ -356,6 +708,21 @@ impl FailoverProviderPool {
     /// e.g. HTTP 401/402/403 or thinking-parameter 400).
     pub fn with_fail_over_on_tier_rejection(mut self, enabled: bool) -> Self {
         self.fail_over_on_tier_rejection = enabled;
+        self
+    }
+
+    /// Attaches an opt-in cross-process [`KeyCooldownStore`] and enables the fail-open
+    /// invariant so when every candidate target is cooled down (in-memory or via persisted file),
+    /// the pool probes the earliest-expiring / least-recently-failed target instead of deadlocking.
+    pub fn with_key_cooldown_store(mut self, store: Arc<KeyCooldownStore>) -> Self {
+        self.cooldown_store = Some(store);
+        self.fail_open_on_all_cooldown = true;
+        self
+    }
+
+    /// Explicitly configures fail-open probing when all targets in the pool are cooled down.
+    pub fn with_fail_open_on_all_cooldown(mut self, enabled: bool) -> Self {
+        self.fail_open_on_all_cooldown = enabled;
         self
     }
 
@@ -413,18 +780,44 @@ impl FailoverProviderPool {
         &self.targets
     }
 
+    fn cooldown_key_for(&self, index: usize) -> Option<String> {
+        let target = self.targets.get(index)?;
+        Some(target.cooldown_key.clone().unwrap_or_else(|| {
+            key_cooldown_fingerprint(
+                &self.pool_id,
+                target.model_override.as_deref().unwrap_or(""),
+                Some(target.provider.provider_id()),
+            )
+        }))
+    }
+
     pub fn is_in_cooldown(&self, index: usize) -> bool {
         self.cooldown_remaining(index).is_some()
     }
 
     pub fn cooldown_remaining(&self, index: usize) -> Option<Duration> {
         let now = Instant::now();
-        self.tier_states
+        let in_mem = self
+            .tier_states
             .lock()
             .ok()
             .and_then(|guard| guard.get(index).and_then(|s| s.cooldown_until))
             .and_then(|until| until.checked_duration_since(now))
-            .filter(|d| !d.is_zero())
+            .filter(|d| !d.is_zero());
+
+        let persisted = self.cooldown_store.as_ref().and_then(|store| {
+            let key = self.cooldown_key_for(index)?;
+            let now_ms = current_epoch_ms();
+            let active = store.load_active();
+            let entry = active.get(&key)?;
+            let rem_ms = entry.expires_at_ms.saturating_sub(now_ms);
+            (rem_ms > 0).then(|| Duration::from_millis(rem_ms))
+        });
+
+        match (in_mem, persisted) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn consecutive_failures(&self, index: usize) -> u32 {
@@ -436,22 +829,72 @@ impl FailoverProviderPool {
     }
 
     fn candidate_indices(&self) -> CoreResult<Vec<usize>> {
+        let persisted = self
+            .cooldown_store
+            .as_ref()
+            .map(|store| store.load_active())
+            .unwrap_or_default();
         let now = Instant::now();
+        let now_ms = current_epoch_ms();
         let mut guard = self.tier_states.lock().map_err(|_| {
             CoreError::InvalidState("failover tier_states mutex poisoned".to_owned())
         })?;
         let mut candidates = Vec::with_capacity(self.targets.len());
+        // Track (remaining_cooldown, last_failed_order_ms, idx) for fail-open selection.
+        let mut cooled: Vec<(Duration, u64, usize)> = Vec::new();
         for (idx, slot) in guard.iter_mut().enumerate() {
-            match slot.cooldown_until {
-                Some(until) if now < until => {}
+            let in_mem_rem = match slot.cooldown_until {
+                Some(until) if now < until => Some(until.saturating_duration_since(now)),
                 Some(_) => {
                     slot.cooldown_until = None;
                     // Half-open probe: one failure re-opens cooldown; success resets to 0.
                     slot.consecutive_failures = self.breaker_threshold.saturating_sub(1);
-                    candidates.push(idx);
+                    None
                 }
-                None => candidates.push(idx),
+                None => None,
+            };
+            let persisted_entry = self
+                .cooldown_store
+                .as_ref()
+                .and_then(|_| self.cooldown_key_for(idx))
+                .and_then(|k| persisted.get(&k));
+            let persisted_rem = persisted_entry.and_then(|entry| {
+                let rem_ms = entry.expires_at_ms.saturating_sub(now_ms);
+                (rem_ms > 0).then(|| Duration::from_millis(rem_ms))
+            });
+
+            let effective_rem = match (in_mem_rem, persisted_rem) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(rem) = effective_rem {
+                let last_failed_ms = persisted_entry
+                    .map(|e| e.recorded_at_ms)
+                    .or_else(|| {
+                        slot.last_failure_at.map(|inst| {
+                            let age_ms = u64::try_from(
+                                now.saturating_duration_since(inst).as_millis(),
+                            )
+                            .unwrap_or(0);
+                            now_ms.saturating_sub(age_ms)
+                        })
+                    })
+                    .unwrap_or(u64::MAX);
+                cooled.push((rem, last_failed_ms, idx));
+            } else {
+                candidates.push(idx);
             }
+        }
+        if candidates.is_empty() && self.fail_open_on_all_cooldown && !cooled.is_empty() {
+            cooled.sort_by_key(|&(rem, last_failed_ms, idx)| (rem, last_failed_ms, idx));
+            let (rem, _, best_idx) = cooled[0];
+            tracing::warn!(
+                pool = %self.pool_id,
+                target_idx = best_idx,
+                remaining_ms = rem.as_millis() as u64,
+                "failover_pool: all targets cooled down; failing open to probe earliest-expiring target"
+            );
+            candidates.push(best_idx);
         }
         Ok(candidates)
     }
@@ -462,6 +905,11 @@ impl FailoverProviderPool {
         {
             slot.consecutive_failures = 0;
             slot.cooldown_until = None;
+        }
+        if let Some(store) = &self.cooldown_store
+            && let Some(key) = self.cooldown_key_for(idx)
+        {
+            store.clear_cooldown(&key);
         }
     }
 
@@ -481,14 +929,29 @@ impl FailoverProviderPool {
     }
 
     fn record_failure(&self, idx: usize, hard_tier_rejection: bool) {
+        let mut tripped_cooldown: Option<Duration> = None;
         if let Ok(mut guard) = self.tier_states.lock()
             && let Some(slot) = guard.get_mut(idx)
         {
+            let now = Instant::now();
             slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+            slot.last_failure_at = Some(now);
             let cooldown = self.effective_failure_cooldown(hard_tier_rejection);
             if slot.consecutive_failures >= self.breaker_threshold && !cooldown.is_zero() {
-                slot.cooldown_until = Some(Instant::now() + cooldown);
+                slot.cooldown_until = Some(now + cooldown);
+                tripped_cooldown = Some(cooldown);
             }
+        }
+        if let Some(cooldown) = tripped_cooldown
+            && let Some(store) = &self.cooldown_store
+            && let Some(key) = self.cooldown_key_for(idx)
+        {
+            let reason = if hard_tier_rejection {
+                "hard_tier_rejection"
+            } else {
+                "transient_failure"
+            };
+            store.record_cooldown(&key, cooldown, reason);
         }
     }
 
@@ -718,5 +1181,26 @@ impl LlmProvider for FailoverProviderPool {
             self.pool_id,
             last_failures.join("; ")
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sha256_hex;
+
+    #[test]
+    fn sha256_matches_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 }

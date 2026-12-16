@@ -404,7 +404,16 @@ pub async fn build_blackboard_snapshot(store: &dyn BlackboardStore) -> CoreResul
                 evidence_event_id: deliv.evidence_event_id.clone(),
                 command_snapshot: deliv.verification_detail.clone(),
                 exit_code: None,
-                summary: truncate_inline(&deliv.value, 180),
+                summary: {
+                    let deliv_key = format!("{DELIVERABLE_KEY_PREFIX}{}", deliv.id);
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&deliv.value)
+                        && super::extract_entry_summary_and_detail(&parsed).is_some()
+                    {
+                        super::project_value_for_prompt(&deliv_key, &parsed, 180)
+                    } else {
+                        truncate_inline(&super::sanitize_prompt_inline(&deliv.value), 180)
+                    }
+                },
             });
             deliverables.push(deliv);
             continue;
@@ -416,10 +425,7 @@ pub async fn build_blackboard_snapshot(store: &dyn BlackboardStore) -> CoreResul
             .get("target")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let summary = truncate_inline(
-            &serde_json::to_string(&entry.value).unwrap_or_else(|_| "null".to_owned()),
-            180,
-        );
+        let summary = super::project_value_for_prompt(&entry.key, &entry.value, 180);
         known_node_ids.insert(entry.key.clone());
         nodes.push(BlackboardDagNode {
             id: entry.key.clone(),

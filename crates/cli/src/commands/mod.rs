@@ -38,7 +38,7 @@ pub enum Commands {
     Compact(Box<CompactArgs>),
     /// List active executors, sandbox config, and plugins for a profile
     Agents(AgentsArgs),
-    /// Interact with the shared blackboard (read, write, claim, release, list)
+    /// Interact with the shared blackboard (read, write, claim, release, list, validate)
     Bb(BbArgs),
     /// Serve the shared blackboard over MCP stdio (NDJSON-RPC 2.0)
     #[command(name = "bb-mcp")]
@@ -508,6 +508,8 @@ pub enum BbSubcommand {
     Release(BbReleaseArgs),
     /// List blackboard entries with optional filters
     List(BbListArgs),
+    /// Validate blackboard store integrity (read-only)
+    Validate(BbValidateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -588,6 +590,16 @@ pub struct BbListArgs {
     pub prefix: Option<String>,
     #[arg(long, default_value_t = 32)]
     pub top_k: usize,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BbValidateArgs {
+    #[arg(long)]
+    pub store: PathBuf,
+    #[arg(long, default_value = "jsonl")]
+    pub backend: String,
     #[arg(long)]
     pub json: bool,
 }

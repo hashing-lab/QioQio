@@ -55,8 +55,12 @@ pub use slots::{
     SlotWriteRequest, archive_superseded_entry, is_entry_inactive, list_active_slots,
     list_critical_open_conflicts, render_m04_digest_anchor, slot_storage_key, write_slot_entry,
 };
-pub use store_jsonl::{JsonlGitConfig, JsonlGitStore};
+pub use store_jsonl::{
+    BlackboardValidationIssue, BlackboardValidationReport, JsonlGitConfig, JsonlGitStore,
+    validate_jsonl_store,
+};
 pub use store_sqlite::SqliteWalStore;
+pub use tools::rank_entries_for_query;
 pub use tools_plan::{TASK_PLAN_BLACKBOARD_KEY, UpdatePlanTool};
 pub use tools_schedule::ScheduleTool;
 pub use tools_todo::{
@@ -341,8 +345,160 @@ impl DigestAnchorProvider for StateBlackboardPlugin {
     }
 
     async fn render_digest_anchor(&self, ctx: &PluginContext) -> CoreResult<Option<String>> {
-        render_m04_digest_anchor(ctx.blackboard.as_ref()).await
+        Ok(render_m04_digest_anchor(ctx.blackboard.as_ref())
+            .await?
+            .map(|anchor| sanitize_prompt_multiline(&anchor)))
     }
+}
+
+fn is_prompt_delimiter_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "authoritative_state"
+            | "blackboard"
+            | "shared_blackboard"
+            | "blackboard_projection"
+            | "digest_anchor"
+            | "system"
+            | "system_prompt"
+            | "instructions"
+            | "tool_result"
+            | "tool_output"
+            | "context"
+            | "frontier"
+    ) || tag_lower.starts_with("frontier_")
+}
+
+/// Render-time neutralization of prompt closing-delimiter tags (e.g. `</authoritative_state>`,
+/// `</blackboard>`, `</frontier_...>`). Stored entries are never mutated; only projected text
+/// is sanitized.
+pub fn neutralize_prompt_closing_tags(input: &str) -> String {
+    if !input.contains("</") {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 2 <= bytes.len() && bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
+                j += 1;
+            }
+            let name_end = j;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if name_end > name_start && j < bytes.len() && bytes[j] == b'>' {
+                let tag_lower = input[name_start..name_end].to_ascii_lowercase();
+                if is_prompt_delimiter_tag(&tag_lower) {
+                    out.push_str("<\\/");
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Render-time single-line sanitization for prompt projections: neutralizes closing delimiter
+/// tags, flattens `\r`/`\n`/`\t` to spaces, and strips remaining ASCII control characters.
+pub fn sanitize_prompt_inline(input: &str) -> String {
+    let neutralized = neutralize_prompt_closing_tags(input);
+    let mut out = String::with_capacity(neutralized.len());
+    let mut prev_space = false;
+    for ch in neutralized.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_ascii_control() {
+            continue;
+        } else {
+            out.push(ch);
+            prev_space = ch == ' ';
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Render-time multiline sanitization for prompt blocks: neutralizes closing delimiter tags
+/// and strips ASCII control characters other than `\n` and `\t`.
+pub fn sanitize_prompt_multiline(input: &str) -> String {
+    let neutralized = neutralize_prompt_closing_tags(input);
+    neutralized
+        .chars()
+        .filter(|&ch| !ch.is_ascii_control() || ch == '\n' || ch == '\t')
+        .collect()
+}
+
+/// Detects the backward-compatible `{"summary": "...", "doc": ...}` convention on a
+/// `BlackboardEntry.value`, returning `(summary, has_detail)`.
+pub fn extract_entry_summary_and_detail(value: &Value) -> Option<(&str, bool)> {
+    let map = value.as_object()?;
+    let summary = map
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let has_doc = map.get("doc").is_some_and(|v| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    });
+    let has_other_detail = map.iter().any(|(k, v)| {
+        !matches!(k.as_str(), "summary" | "doc" | "status" | "from_facts" | "target")
+            && match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(arr) => !arr.is_empty(),
+                Value::Object(obj) => !obj.is_empty(),
+                _ => true,
+            }
+    });
+    Some((summary, has_doc || has_other_detail))
+}
+
+fn truncate_inline_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+/// Projects a blackboard entry value for prompt/snapshot rendering:
+/// - When `value` is a JSON object with non-empty `"summary"`, renders the sanitized summary
+///   and appends `[detail: bb_read("<key>")]` whenever `"doc"` or extra detail fields exist.
+/// - Otherwise renders the sanitized compact JSON representation as before.
+pub fn project_value_for_prompt(key: &str, value: &Value, max_chars: usize) -> String {
+    if let Some((raw_summary, has_detail)) = extract_entry_summary_and_detail(value) {
+        let clean_summary = sanitize_prompt_inline(raw_summary);
+        if has_detail {
+            let escaped_key = sanitize_prompt_inline(key).replace('"', "\\\"");
+            let pointer = format!(" [detail: bb_read(\"{escaped_key}\")]");
+            let summary_budget = max_chars.saturating_sub(pointer.chars().count()).max(32);
+            let clipped = truncate_inline_chars(&clean_summary, summary_budget);
+            return format!("{clipped}{pointer}");
+        }
+        return truncate_inline_chars(&clean_summary, max_chars);
+    }
+    let val_str = serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned());
+    let clean = sanitize_prompt_inline(&val_str);
+    truncate_chars_safe(&clean, max_chars)
 }
 
 fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
@@ -356,14 +512,15 @@ fn truncate_chars_safe(s: &str, max_chars: usize) -> String {
 }
 
 fn format_entry_line(entry: &BlackboardEntry) -> String {
-    let val_str = serde_json::to_string(&entry.value).unwrap_or_else(|_| "null".to_owned());
-    let summary = truncate_chars_safe(&val_str, 240);
+    let key = sanitize_prompt_inline(&entry.key);
+    let author = sanitize_prompt_inline(entry.author.as_str());
+    let summary = project_value_for_prompt(&entry.key, &entry.value, 240);
     format!(
         "- {} ({}, v{}, by {}): {}",
-        entry.key,
+        key,
         kind_to_str(entry.kind),
         entry.version,
-        entry.author.as_str(),
+        author,
         summary
     )
 }
@@ -548,15 +705,14 @@ impl HarnessPlugin for StateBlackboardPlugin {
             let mut lines = vec!["[Active Semantic Slots]".to_owned()];
             for rec in &active_slots {
                 let crit = if rec.critical { " [CRITICAL]" } else { "" };
-                let val_str =
-                    serde_json::to_string(&rec.value).unwrap_or_else(|_| "null".to_owned());
+                let rendered_val = project_value_for_prompt(&rec.storage_key, &rec.value, 220);
                 lines.push(format!(
                     "- [{}]{} {} (by {}): {}",
                     rec.slot.as_str(),
                     crit,
-                    rec.key,
-                    rec.author.as_str(),
-                    truncate_chars_safe(&val_str, 220)
+                    sanitize_prompt_inline(&rec.key),
+                    sanitize_prompt_inline(rec.author.as_str()),
+                    rendered_val
                 ));
             }
             blocks.push(lines.join("\n"));
@@ -579,11 +735,11 @@ impl HarnessPlugin for StateBlackboardPlugin {
         if !intents.is_empty() {
             let mut lines = vec!["[Active Intent Locks]".to_owned()];
             for claim in &intents {
-                let note = claim.note.as_deref().unwrap_or("");
+                let note = sanitize_prompt_inline(claim.note.as_deref().unwrap_or(""));
                 lines.push(format!(
                     "- {} locked by {} (lease={}s) {}",
-                    claim.key,
-                    claim.owner.as_str(),
+                    sanitize_prompt_inline(&claim.key),
+                    sanitize_prompt_inline(claim.owner.as_str()),
                     claim.lease_secs,
                     note
                 ));
@@ -591,8 +747,9 @@ impl HarnessPlugin for StateBlackboardPlugin {
             blocks.push(lines.join("\n"));
         }
 
+        let sanitized_body = sanitize_prompt_multiline(&blocks.join("\n\n"));
         let mut rendered =
-            truncate_chars_safe(&blocks.join("\n\n"), self.config.max_projection_chars);
+            truncate_chars_safe(&sanitized_body, self.config.max_projection_chars);
         if pending_facts > 0 {
             let footer = self.synthesis_footer(pending_facts);
             if !rendered.contains(&footer) {

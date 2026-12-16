@@ -457,3 +457,100 @@ async fn m04_sqlite_wal_multi_handle_concurrent_open_and_claim() {
     versions.sort();
     assert_eq!(versions, (1..=16).collect::<Vec<u64>>());
 }
+
+#[tokio::test]
+async fn m04_jsonl_tolerant_read_skips_corrupt_lines_and_validate_reports_exact_lines() {
+    use super::store_jsonl::validate_jsonl_store;
+
+    let dir = TempDir::new().unwrap();
+    let jsonl_path = dir.path().join("tolerant.jsonl");
+    let missing_path = dir.path().join("does_not_exist.jsonl");
+
+    // 1. Read-only validation on missing file never creates the file.
+    let missing_report = validate_jsonl_store(&missing_path).unwrap();
+    assert!(!missing_report.valid);
+    assert!(!missing_report.exists);
+    assert!(!missing_path.exists());
+    assert!(!lockfile_path_for(&missing_path).exists());
+
+    // 2. Write two valid entries, then splice malformed JSON + invalid UTF-8 in the middle.
+    let store = JsonlGitStore::open(JsonlGitConfig::new(&jsonl_path)).unwrap();
+    let agent = AgentId::from_string("a1");
+    store
+        .write(BlackboardEntry::new(
+            "k1",
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            json!("first"),
+            agent.clone(),
+        ))
+        .await
+        .unwrap();
+    let clean_report = validate_jsonl_store(&jsonl_path).unwrap();
+    assert!(clean_report.valid);
+    assert_eq!(clean_report.valid_records, 1);
+    assert_eq!(clean_report.corrupt_lines, 0);
+    assert_eq!(clean_report.active_entries, 1);
+
+    let line1 = std::fs::read(&jsonl_path).unwrap();
+    let second_tmp = dir.path().join("second.jsonl");
+    let tmp_store = JsonlGitStore::open(JsonlGitConfig::new(&second_tmp)).unwrap();
+    tmp_store
+        .write(BlackboardEntry::new(
+            "k2",
+            BlackboardLayer::Working,
+            BlackboardEntryKind::Finding,
+            json!("second"),
+            agent.clone(),
+        ))
+        .await
+        .unwrap();
+    let line_valid_2 = std::fs::read(&second_tmp).unwrap();
+
+    let mut mixed = Vec::new();
+    mixed.extend_from_slice(&line1); // line 1: valid k1
+    mixed.extend_from_slice(b"{not-valid-json\n"); // line 2: corrupt JSON
+    mixed.extend_from_slice(&line_valid_2); // line 3: valid k2
+    mixed.extend_from_slice(&[0xff, 0xfe, b'\n']); // line 4: non-UTF8
+    std::fs::write(&jsonl_path, &mixed).unwrap();
+
+    // 3. validate_jsonl_store is strictly read-only and reports exact line numbers (2 and 4).
+    let before_bytes = std::fs::read(&jsonl_path).unwrap();
+    let report = validate_jsonl_store(&jsonl_path).unwrap();
+    assert_eq!(std::fs::read(&jsonl_path).unwrap(), before_bytes);
+    assert!(!report.valid);
+    assert!(report.exists);
+    assert_eq!(report.total_lines, 4);
+    assert_eq!(report.valid_records, 2);
+    assert_eq!(report.corrupt_lines, 2);
+    assert_eq!(report.active_entries, 2);
+    assert_eq!(report.issues.len(), 2);
+    assert_eq!(report.issues[0].line, 2);
+    assert_eq!(report.issues[1].line, 4);
+
+    // 4. Normal open() skips corrupt lines and recovers both k1 and k2 cleanly.
+    let reopened = JsonlGitStore::open(JsonlGitConfig::new(&jsonl_path)).unwrap();
+    assert_eq!(reopened.read("k1").await.unwrap().unwrap().value, json!("first"));
+    assert_eq!(reopened.read("k2").await.unwrap().unwrap().value, json!("second"));
+
+    // 5. Incremental delta sync also skips corrupt appended lines without aborting reads.
+    let third_tmp = dir.path().join("third.jsonl");
+    let tmp_store3 = JsonlGitStore::open(JsonlGitConfig::new(&third_tmp)).unwrap();
+    tmp_store3
+        .write(BlackboardEntry::new(
+            "k3",
+            BlackboardLayer::Working,
+            BlackboardEntryKind::Fact,
+            json!("third"),
+            agent,
+        ))
+        .await
+        .unwrap();
+    let line_valid_3 = std::fs::read(&third_tmp).unwrap();
+    {
+        let mut f = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
+        f.write_all(b"{\"op\":\"unknown_op\"}\n").unwrap();
+        f.write_all(&line_valid_3).unwrap();
+    }
+    assert_eq!(reopened.read("k3").await.unwrap().unwrap().value, json!("third"));
+}

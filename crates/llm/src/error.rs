@@ -71,29 +71,152 @@ fn looks_like_policy_rejection(status: u16, body: &str) -> bool {
         || lower.contains("code=1301")
 }
 
+/// Matches an ASCII alphabetic token (`rpm`, `tpm`, `qps`) when neither adjacent byte is
+/// an ASCII letter, avoiding false positives inside longer words while still matching forms
+/// such as `100rpm`, `rpm_limit`, `RPM:`, or `(tpm)`.
+fn contains_ascii_alpha_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tlen = token.len();
+    if tlen == 0 || bytes.len() < tlen {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + tlen;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphabetic();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Matches a numeric vendor error code (e.g. `"1302"`, `"1305"`, `"1311"`) at non-digit
+/// boundaries when quoted (`"1302"`) or closely preceded by `code`/`err`/`status`/`errno`.
+fn contains_vendor_error_code(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let clen = code.len();
+    if clen == 0 || bytes.len() < clen {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(code) {
+        let idx = start + rel;
+        let end = idx + clen;
+        let left_non_digit = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let right_non_digit = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if left_non_digit && right_non_digit {
+            let quoted = idx > 0
+                && end < bytes.len()
+                && ((bytes[idx - 1] == b'"' && bytes[end] == b'"')
+                    || (bytes[idx - 1] == b'\'' && bytes[end] == b'\''));
+            if quoted {
+                return true;
+            }
+            let mut prefix_start = idx.saturating_sub(24);
+            while prefix_start < idx && !lower.is_char_boundary(prefix_start) {
+                prefix_start += 1;
+            }
+            let prefix = &lower[prefix_start..idx];
+            if prefix.contains("code")
+                || prefix.contains("err")
+                || prefix.contains("status")
+                || prefix.contains("errno")
+            {
+                return true;
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Returns `true` when an error body contains explicit minute-level, QPS/RPM/TPM, or vendor
+/// rate-limit signals (`rate limit`, `rpm`, `tpm`, `qps`, `per minute`, `速率限制`, `每分钟`,
+/// `分钟级`, vendor codes `1302` / `1305` / `1311`). These always classify as `[transient:429]`
+/// even if the HTTP status is 400/403 or the body also mentions `"quota"`.
+pub(crate) fn looks_like_explicit_rate_limit(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || contains_ascii_alpha_token(&lower, "rpm")
+        || contains_ascii_alpha_token(&lower, "tpm")
+        || contains_ascii_alpha_token(&lower, "qps")
+        || lower.contains("per minute")
+        || lower.contains("per-minute")
+        || lower.contains("per_minute")
+        || body.contains("速率限制")
+        || body.contains("每分钟")
+        || body.contains("分钟级")
+        || contains_vendor_error_code(&lower, "1302")
+        || contains_vendor_error_code(&lower, "1305")
+        || contains_vendor_error_code(&lower, "1311")
+}
+
+/// Returns `true` when an error body indicates hard billing/balance exhaustion rather than
+/// a transient minute-level/QPS rate limit.
+pub(crate) fn looks_like_billing_exhaustion(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("insufficient_quota")
+        || lower.contains("insufficient balance")
+        || lower.contains("insufficient_balance")
+        || lower.contains("credit balance is too low")
+        || lower.contains("billing_error")
+        || lower.contains("billing error")
+        || lower.contains("arrearage")
+        || body.contains("欠费")
+        || body.contains("余额")
+}
+
+/// Classifies an HTTP status code + error body into a tagged [`CoreError::Model`] following
+/// strict precedence: content policy -> explicit rate-limit -> billing/balance exhaustion
+/// (`[tier:402]`) -> status-code defaults.
+pub fn classify_http_error(code: u16, err_text: &str) -> CoreError {
+    if looks_like_policy_rejection(code, err_text) {
+        return CoreError::Model(format!(
+            "{POLICY_ERROR_TAG} content rejected ({code}): {err_text}"
+        ));
+    }
+    let lower = err_text.to_ascii_lowercase();
+    if looks_like_explicit_rate_limit(err_text)
+        || (code != 429 && lower.contains("too many requests"))
+    {
+        return CoreError::Model(format!("[transient:429] rate limited: {err_text}"));
+    }
+    if matches!(code, 400 | 402 | 403 | 429) && looks_like_billing_exhaustion(err_text) {
+        return CoreError::Model(format!(
+            "[tier:402] tier balance/quota exhausted: {err_text}"
+        ));
+    }
+    match code {
+        429 => CoreError::Model(format!("[transient:429] rate limited: {err_text}")),
+        408 => CoreError::Model(format!(
+            "[transient:timeout] request timeout (408): {err_text}"
+        )),
+        401..=403 => CoreError::Model(format!(
+            "[tier:{code}] tier auth/quota rejected: {err_text}"
+        )),
+        400 if looks_like_thinking_param_rejection(err_text) => CoreError::Model(format!(
+            "[tier:thinking_400] thinking parameter incompatible: {err_text}"
+        )),
+        500..=599 => CoreError::Model(format!(
+            "[transient:{code}] upstream server error: {err_text}"
+        )),
+        400..=499 => CoreError::Model(format!("[permanent:{code}] client error: {err_text}")),
+        _ => CoreError::Model(format!("http status {code}: {err_text}")),
+    }
+}
+
 /// Classifies and converts a `genai::Error` into `CoreError::Model` without leaking
 /// any `genai` types across the `qioqio-llm` crate boundary.
 pub(crate) fn map_genai_error(err: genai::Error) -> CoreError {
     if let Some(code) = extract_http_status_code(&err) {
         let err_text = err.to_string();
-        if looks_like_policy_rejection(code, &err_text) {
-            return CoreError::Model(format!("{POLICY_ERROR_TAG} content rejected ({code}): {err}"));
-        }
-        return match code {
-            429 => CoreError::Model(format!("[transient:429] rate limited: {err}")),
-            408 => CoreError::Model(format!("[transient:timeout] request timeout (408): {err}")),
-            401..=403 => {
-                CoreError::Model(format!("[tier:{code}] tier auth/quota rejected: {err}"))
-            }
-            400 if looks_like_thinking_param_rejection(&err_text) => {
-                CoreError::Model(format!(
-                    "[tier:thinking_400] thinking parameter incompatible: {err}"
-                ))
-            }
-            500..=599 => CoreError::Model(format!("[transient:{code}] upstream server error: {err}")),
-            400..=499 => CoreError::Model(format!("[permanent:{code}] client error: {err}")),
-            _ => CoreError::Model(format!("http status {code}: {err}")),
-        };
+        return classify_http_error(code, &err_text);
     }
 
     match &err {

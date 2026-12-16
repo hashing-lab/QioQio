@@ -92,12 +92,126 @@ fn decode_record(line: &str) -> Result<JsonlRecord, serde_json::Error> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlackboardValidationIssue {
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlackboardValidationReport {
+    pub valid: bool,
+    pub backend: String,
+    pub path: String,
+    pub exists: bool,
+    pub total_lines: usize,
+    pub valid_records: usize,
+    pub blank_lines: usize,
+    pub active_entries: usize,
+    pub active_intents: usize,
+    pub corrupt_lines: usize,
+    pub issues: Vec<BlackboardValidationIssue>,
+}
+
+/// Strictly read-only validator for a JSONL blackboard store.
+///
+/// Inspects every line without creating, locking, or mutating the file on disk, returning
+/// structured counts and exact 1-based corrupt line numbers and parse diagnostics.
+pub fn validate_jsonl_store(path: &Path) -> PluginResult<BlackboardValidationReport> {
+    if !path.exists() {
+        return Ok(BlackboardValidationReport {
+            valid: false,
+            backend: "jsonl".to_owned(),
+            path: path.display().to_string(),
+            exists: false,
+            total_lines: 0,
+            valid_records: 0,
+            blank_lines: 0,
+            active_entries: 0,
+            active_intents: 0,
+            corrupt_lines: 0,
+            issues: vec![BlackboardValidationIssue {
+                line: 0,
+                message: "blackboard store file does not exist".to_owned(),
+            }],
+        });
+    }
+
+    let bytes = std::fs::read(path)?;
+    let mut state = JsonlState::default();
+    let mut pos = 0usize;
+    let mut total_lines = 0usize;
+    let mut valid_records = 0usize;
+    let mut blank_lines = 0usize;
+    let mut corrupt_lines = 0usize;
+    let mut issues = Vec::new();
+
+    while pos < bytes.len() {
+        total_lines += 1;
+        let line_no = total_lines;
+        let rel_nl = bytes[pos..].iter().position(|&b| b == b'\n');
+        let (line_end, next_pos) = match rel_nl {
+            Some(offset) => (pos + offset, pos + offset + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let line_slice = &bytes[pos..line_end];
+        match std::str::from_utf8(line_slice) {
+            Ok(line_str) => {
+                let trimmed = line_str.trim();
+                if trimmed.is_empty() {
+                    blank_lines += 1;
+                } else {
+                    match decode_record(trimmed) {
+                        Ok(rec) => {
+                            state.apply_record(rec);
+                            valid_records += 1;
+                        }
+                        Err(err) => {
+                            corrupt_lines += 1;
+                            issues.push(BlackboardValidationIssue {
+                                line: line_no,
+                                message: format!("malformed record: {err}"),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                corrupt_lines += 1;
+                issues.push(BlackboardValidationIssue {
+                    line: line_no,
+                    message: format!("non-utf8 line: {err}"),
+                });
+            }
+        }
+        pos = next_pos;
+    }
+
+    let now = Utc::now();
+    state.intents.retain(|_, claim| !claim.is_expired_at(now));
+
+    Ok(BlackboardValidationReport {
+        valid: issues.is_empty(),
+        backend: "jsonl".to_owned(),
+        path: path.display().to_string(),
+        exists: true,
+        total_lines,
+        valid_records,
+        blank_lines,
+        active_entries: state.entries.len(),
+        active_intents: state.intents.len(),
+        corrupt_lines,
+        issues,
+    })
+}
+
 #[derive(Default)]
 struct JsonlState {
     entries: BTreeMap<String, BlackboardEntry>,
     intents: BTreeMap<String, IntentClaim>,
     last_byte_len: u64,
     ends_with_newline: bool,
+    line_count: usize,
 }
 
 impl JsonlState {
@@ -201,15 +315,33 @@ fn sync_jsonl_state(path: &Path, state: &mut JsonlState) -> CoreResult<()> {
         };
         let line_end = pos + offset;
         let next_pos = line_end + 1;
-        let line_str = std::str::from_utf8(&delta[pos..line_end]).map_err(|e| {
-            CoreError::Blackboard(format!("non-utf8 delta in blackboard jsonl: {e}"))
-        })?;
-        let trimmed = line_str.trim();
-        if !trimmed.is_empty() {
-            let rec = decode_record(trimmed).map_err(|e| {
-                CoreError::Blackboard(format!("corrupt delta record in blackboard jsonl: {e}"))
-            })?;
-            state.apply_record(rec);
+        state.line_count = state.line_count.saturating_add(1);
+        let line_no = state.line_count;
+        match std::str::from_utf8(&delta[pos..line_end]) {
+            Ok(line_str) => {
+                let trimmed = line_str.trim();
+                if !trimmed.is_empty() {
+                    match decode_record(trimmed) {
+                        Ok(rec) => state.apply_record(rec),
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                line = line_no,
+                                error = %err,
+                                "skipping corrupt delta record in blackboard jsonl"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    line = line_no,
+                    error = %err,
+                    "skipping non-utf8 delta line in blackboard jsonl"
+                );
+            }
         }
         consumed = next_pos;
         pos = next_pos;
@@ -236,6 +368,7 @@ fn append_jsonl_record(path: &Path, state: &mut JsonlState, rec: &JsonlRecord) -
     file.sync_data()?;
 
     state.ends_with_newline = true;
+    state.line_count = state.line_count.saturating_add(1);
     state.last_byte_len = std::fs::metadata(path)
         .map(|m| m.len())
         .unwrap_or_else(|_| state.last_byte_len.saturating_add(line.len() as u64));
@@ -332,15 +465,18 @@ impl JsonlGitStore {
             intents: BTreeMap::new(),
             last_byte_len: 0,
             ends_with_newline: true,
+            line_count: 0,
         };
 
         if config.path.exists() {
             let bytes = std::fs::read(&config.path)?;
             let mut pos = 0usize;
+            let mut line_no = 0usize;
             let mut last_valid_end = 0usize;
             let mut truncate_to: Option<usize> = None;
 
             while pos < bytes.len() {
+                line_no += 1;
                 let rel_nl = bytes[pos..].iter().position(|&b| b == b'\n');
                 let (line_end, has_nl, next_pos) = match rel_nl {
                     Some(offset) => (pos + offset, true, pos + offset + 1),
@@ -355,16 +491,23 @@ impl JsonlGitStore {
                         if is_last_line && !has_nl {
                             tracing::warn!(
                                 path = %config.path.display(),
+                                line = line_no,
                                 error = %err,
                                 "recovering truncated non-utf8 trailing line in blackboard jsonl"
                             );
                             truncate_to = Some(last_valid_end);
+                            line_no = line_no.saturating_sub(1);
                             break;
                         }
-                        return Err(crate::error::PluginError::Blackboard(format!(
-                            "non-utf8 blackboard line in {}: {err}",
-                            config.path.display()
-                        )));
+                        tracing::warn!(
+                            path = %config.path.display(),
+                            line = line_no,
+                            error = %err,
+                            "skipping non-utf8 line in blackboard jsonl"
+                        );
+                        last_valid_end = next_pos;
+                        pos = next_pos;
+                        continue;
                     }
                 };
 
@@ -384,16 +527,21 @@ impl JsonlGitStore {
                         if is_last_line && !has_nl {
                             tracing::warn!(
                                 path = %config.path.display(),
+                                line = line_no,
                                 error = %err,
                                 "recovering truncated trailing line in blackboard jsonl"
                             );
                             truncate_to = Some(last_valid_end);
+                            line_no = line_no.saturating_sub(1);
                             break;
                         }
-                        return Err(crate::error::PluginError::Blackboard(format!(
-                            "corrupt blackboard record in {}: {err}",
-                            config.path.display()
-                        )));
+                        tracing::warn!(
+                            path = %config.path.display(),
+                            line = line_no,
+                            error = %err,
+                            "skipping corrupt record in blackboard jsonl"
+                        );
+                        last_valid_end = next_pos;
                     }
                 }
                 pos = next_pos;
@@ -411,6 +559,7 @@ impl JsonlGitStore {
             let remaining = &bytes[..effective_len];
             state.last_byte_len = u64::try_from(effective_len).unwrap_or(0);
             state.ends_with_newline = remaining.is_empty() || remaining.ends_with(b"\n");
+            state.line_count = line_no;
         }
 
         Ok(Self {

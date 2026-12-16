@@ -274,15 +274,22 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
         Some(Commands::Bb(args)) => {
+            let is_validate = matches!(&args.op, commands::BbSubcommand::Validate(_));
             let _as_json = match &args.op {
                 commands::BbSubcommand::Read(a) => a.json,
                 commands::BbSubcommand::Write(a) => a.json,
                 commands::BbSubcommand::Claim(a) => a.json,
                 commands::BbSubcommand::Release(a) => a.json,
                 commands::BbSubcommand::List(a) => a.json,
+                commands::BbSubcommand::Validate(a) => a.json,
             };
             let val = wiring::exec_bb(args).await?;
             println!("{}", serde_json::to_string_pretty(&val)?);
+            if is_validate
+                && val.get("valid").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                return Ok(false);
+            }
         }
         Some(Commands::BbMcp(args)) => {
             wiring::exec_bb_mcp(args).await?;
