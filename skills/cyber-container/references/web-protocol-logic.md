@@ -23,6 +23,7 @@ Use this Stage-3 reference when auditing web applications, APIs, auth/session la
 - **HTTP framing & header hygiene**: Compare edge proxy and upstream handling of `Content-Length`, `Transfer-Encoding`, duplicate headers, malformed whitespace, and strict RFC framing.
 - **Path normalization differentials**: Compare how proxy and backend normalize `..`, `//`, `;` path parameters, and percent-encoding (`%2e`, `%2f`, double-encoding).
 - **Trusted forwarding headers**: Verify `X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, and `X-Original-URL` are strictly overwritten at the trusted edge and never accepted raw from client input.
+- **Reverse-proxy cache-key completeness**: Verify caching layers key entries on full `(scheme, Host/authority, method, normalized path, relevant Vary/auth headers)` rather than `method + path` alone, ensuring shared or unkeyed caches cannot serve mismatched upstream metadata (such as JWKS, OIDC discovery, or tenant responses) across different hosts.
 
 ## 5. GraphQL & WebSocket Contracts
 - **GraphQL**: Check introspection exposure, query depth / alias count / complexity limits, batching behavior, and per-resolver object-level authorization (not just top-level query gating).
@@ -47,6 +48,7 @@ Use this Stage-3 reference when auditing web applications, APIs, auth/session la
 ## 8. Template & Expression-Evaluation Boundaries
 - **Data-vs-template separation**: Verify untrusted user input is supplied strictly as bound template variables rather than concatenated into template source strings, dynamic report/notification templates, or expression-language evaluators (Jinja2/Twig/Freemarker/Velocity/SpEL/OGNL/EL/JEXL).
 - **Strict sandbox & context minimization**: Where user-editable templates or formulas are required, confirm a logic-less engine or hardened sandbox is enforced, dangerous globals/reflection/class-loader helpers are removed from context, and execution/recursion quotas are bounded.
+- **Constrained evaluator & deserializer boundary verification**: When auditing restricted expression evaluators, custom serializers, or character-filtered interpreters, systematically inventory permitted character classes, reachable object-graph attributes, and state-mutation hooks in a minimal local reproduction harness before verifying end-to-end isolation guarantees.
 
 ## 9. File Upload, Archive Extraction & Write-Path Boundaries
 - **Canonical path & symlink validation**: Verify file-read, upload, and write handlers canonicalize the resolved destination (`realpath`) inside an allowlisted root AFTER normalization, rejecting `..` traversal, null bytes, alternate path separators, and symlinks pointing outside the allowed directory.

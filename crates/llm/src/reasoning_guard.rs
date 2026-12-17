@@ -916,9 +916,15 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                 trigger = Some(SalvageTrigger::SecsExceeded);
                                 break;
                             }
+                            let high_spin_bonus = supervisor_checks_done
+                                == supervisor_cfg.max_checks
+                                && spin_detector.observation().spin_score >= 0.60
+                                && next_supervisor_check_chars > 0
+                                && acc.total_chars() >= next_supervisor_check_chars;
                             if supervisor_active
                                 && pending_supervisor.is_none()
-                                && supervisor_checks_done < supervisor_cfg.max_checks
+                                && (supervisor_checks_done < supervisor_cfg.max_checks
+                                    || high_spin_bonus)
                             {
                                 let spin_escalate = !early_spin_checked
                                     && supervisor_cfg.early_spin_check_chars > 0

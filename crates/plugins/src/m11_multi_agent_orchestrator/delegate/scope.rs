@@ -15,6 +15,7 @@ pub(crate) fn static_search_allowed_tools() -> BTreeSet<String> {
         "read",
         "audited_rg",
         "ast_grep_wrapper",
+        "skill_load",
         "bb_read",
         "bb_list",
         "tool_search",
@@ -220,5 +221,11 @@ mod tests {
             .await
             .expect_err("valid forbidden tool must still fail closed");
         assert!(err.to_string().contains("forbids tool 'bash_pty'"));
+    }
+
+    #[test]
+    fn skill_load_is_allowed_in_both_static_search_and_compile_exec_scopes() {
+        assert!(static_search_allowed_tools().contains("skill_load"));
+        assert!(compile_exec_allowed_tools().contains("skill_load"));
     }
 }

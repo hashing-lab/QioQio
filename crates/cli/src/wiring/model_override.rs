@@ -689,6 +689,8 @@ mod tests {
         assert_eq!(glm_guard.supervisor.synthesizer_check_chars, 24_000);
         assert_eq!(glm_guard.supervisor.wrapup_check_chars, 8_000);
         assert_eq!(glm_guard.supervisor.early_spin_check_chars, 6_000);
+        assert_eq!(glm_guard.supervisor.max_checks, 6);
+        assert_eq!(glm_guard.supervisor.timeout_secs, 25);
         assert_eq!(glm_guard.spin.mode, SpinDetectorMode::Shadow);
         assert_eq!(
             glm_guard.spin.symbolic_density_mode,

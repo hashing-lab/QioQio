@@ -205,10 +205,10 @@ synthesizer_check_chars = 24000 # Synthesizer 档首次送审检查点（字符�
 wrapup_check_chars = 8000       # WrapUp 档首次送审检查点（字符）
 recheck_interval_chars = 16000  # 判定 continue 后每隔 16000 字符复检一次
 early_spin_check_chars = 6000   # 确定性空转信号（S1/S2/S4）命中且 >=6000 字符时提前提交 AI 复核
-max_checks = 4                  # 单轮最多复核 4 次（超时或异常自动 fail-open 放行）
+max_checks = 6                  # 单轮最多复核 6 次（高 spin_score 另含 1 次追加复核；超时自动 fail-open）
 snapshot_head_chars = 1500      # 送审快照头部字符数
 snapshot_tail_chars = 4500      # 送审快照尾部字符数
-timeout_secs = 15               # 监督者单次复核超时（秒，超时自动放行）
+timeout_secs = 25               # 监督者单次复核超时（秒，兼顾忙时网关抖动；超时自动放行）
 max_tokens = 1024               # 兼容强制思考模型的充足输出预算
 
 [model.model_overrides.reasoning_guard.soft_pacing]

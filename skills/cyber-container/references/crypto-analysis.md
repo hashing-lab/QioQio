@@ -52,3 +52,10 @@ Use this Stage-3 reference when tackling cryptographic math, custom ciphers, PRN
 3. **Cross-algebraic local isomorphism & custom arithmetic**:
    - Addition with carry ($\mathbb{Z}/2^w\mathbb{Z}$) and carryless XOR ($\mathbb{F}_2^w$) coincide on the LSB — prune bit-by-bit bottom-up (LSB -> MSB).
    - Audit custom bignum/math code for float mantissa precision truncation.
+
+## 8. `GF(2)` Linear Systems, Polynomial/CRC Congruences & Small-Scale Model Validation
+1. **Binary field (`GF(2)`) & CRC linearity**:
+   - Polynomial remainders (CRC over irreducible polynomials), affine bit-mixing, and XOR-only transformations are linear over $\mathbb{F}_2$: collect independent equations, check matrix rank via Gaussian elimination over $\mathbb{F}_2$ (bitmask row-reduction in Python), and use Chinese Remainder Theorem over $\mathbb{F}_2[x]$ when combining coprime generator polynomials.
+   - When an oracle mixes genuine remainders with random noise (list-decoding / noisy CRT), isolate consistent subsets via repeated queries, pairwise compatibility checks, or low-degree interpolation rather than brute-forcing the full secret space.
+2. **Toy-instance calibration before full solver runs**:
+   - Before launching a large `z3`, SAT, or lattice job on custom SPN/Feistel or multi-round algebraic systems, construct a reduced-width or known-key toy instance locally, verify that the constraint system is uniquely satisfiable in < 2 seconds, and confirm rank/variable counts before scaling up.
