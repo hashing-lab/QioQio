@@ -1070,6 +1070,9 @@ async fn spawn_background_synthesizer(
             base_ctx.workspace_root.join(".qioqio/worker_scratch"),
         ];
         if let Some(shared_ws) = resolve_shared_workspace_dir(&base_ctx.env, None) {
+            if !script_roots.contains(&shared_ws) {
+                script_roots.push(shared_ws.clone());
+            }
             let shared_scratch = shared_ws.join(".qioqio/worker_scratch");
             if !script_roots.contains(&shared_scratch) {
                 script_roots.push(shared_scratch);

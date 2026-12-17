@@ -6,7 +6,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:domain\s+admins|kerberos|\bspn\b|ad\s*cs|sysvol|\bgpo\b|delegation|rbcd|protected\s+users|laps|defaultNamingContext|sAMAccountName|\b(?:389|445|88|5985)/tcp\s+open|\bwinrm\b|Non-Resource\s+URLs|serviceaccount|capabilities\.drop|imdsv2|169\.254\.169\.254|from\s+all\s+lookup|portproxy|authorized_keys|ld\.so\.preload|autoruns|eventfilter)'
+    require_context_regex: '(?i)(?:domain\s+admins|kerberos|\bspn\b|\bad\s*cs\b|sysvol|\bgpo\b|delegation|\brbcd\b|protected\s+users|\blaps\b|defaultNamingContext|sAMAccountName|\b(?:389|445|88|5985)/tcp\s+open|\bwinrm\b|Non-Resource\s+URLs|serviceaccount|capabilities\.drop|imdsv2|169\.254\.169\.254|from\s+all\s+lookup|portproxy|authorized_keys|ld\.so\.preload|autoruns|eventfilter)'
     cancel_on_args_regex: '(?i)network-identity-host-audit'
     suppress_on_history_regex: 'network-identity-host-audit'
     body: |

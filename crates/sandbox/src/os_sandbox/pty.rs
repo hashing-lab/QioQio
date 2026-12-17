@@ -72,7 +72,10 @@ fn collect_pty_session(
 
 fn should_strip_unsandboxed_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
-    u.starts_with("QIOQIO_LLM_") && u.ends_with("_KEY")
+    let is_runner_llm_secret = (u.starts_with("QIOQIO_") || u.starts_with("TSEC_"))
+        && (u.contains("_LLM_") || u.contains("_COUNCIL_"))
+        && (u.ends_with("_KEY") || u.ends_with("_KEYS"));
+    is_runner_llm_secret
         || matches!(
             u.as_str(),
             "ANTHROPIC_API_KEY"

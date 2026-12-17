@@ -24,7 +24,7 @@ use serde_json::Value;
 
 pub use matching::{
     CompactionObserver, append_ephemeral_tail, effective_visible_tool_names,
-    extract_user_context_text,
+    extract_user_context_text, strip_harness_injected_blocks,
 };
 pub use spec::{
     CompiledImprintRule, DEFAULT_COOLDOWN_TURNS, DEFAULT_DECAY_TURNS,

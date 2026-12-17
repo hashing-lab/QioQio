@@ -711,7 +711,10 @@ pub(crate) fn build_m11_runtime_options(
             "subagent-worker",
             llm_trace,
         );
-        let mut runtime = NativeSubagentRuntime::new(traced_worker, shared_reg);
+        let mut runtime = NativeSubagentRuntime::new(traced_worker, shared_reg)
+            .with_engine_config(crate::policy::telemetry::effective_engine_config_for_profile(
+                profile, None,
+            ));
         if let Ok((probe_llm, probe_guard)) = super::llm::build_llm_for_role_with_guard_and_tracker(
             profile,
             "worker",
@@ -724,11 +727,11 @@ pub(crate) fn build_m11_runtime_options(
                 .unwrap_or_else(|| Arc::clone(&probe_llm));
             let raw_sup = super::llm_chain::build_supervisor_llm_provider(
                 profile,
-                fallback_sup,
+                Arc::clone(&fallback_sup),
                 mock_script.is_some(),
                 Some(rate_limit_tracker),
             )
-            .unwrap_or_else(|_| Arc::clone(&probe_llm));
+            .unwrap_or(fallback_sup);
             let traced_sup = crate::policy::TracingLlmProvider::wrap_optional(
                 raw_sup,
                 "reasoning-supervisor",

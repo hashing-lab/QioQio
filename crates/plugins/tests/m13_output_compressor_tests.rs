@@ -668,3 +668,80 @@ async fn m13_before_model_pushes_background_jobs_at_tail_without_mutating_prefix
     );
     mux.cleanup_all().await.unwrap();
 }
+
+#[tokio::test]
+async fn m13_spills_under_workspace_root_survive_ephemeral_worker_scratch_cleanup() {
+    let ws = TempDir::new().unwrap();
+    let scratch = ws.path().join(".qioqio/worker_scratch/lane-slot-1");
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    let (mut pctx, mut tctx) = make_ctx(ws.path());
+    pctx.work_dir = scratch.clone();
+    tctx.work_dir = scratch.clone();
+
+    // 1. Dehydration spill mode
+    let dehydrated_plugin = OutputCompressorPlugin::new(
+        OutputCompressorConfig::default()
+            .with_min_compress_bytes(64)
+            .with_min_spill_bytes(128),
+    );
+    let raw_dehydrated = format!(
+        "{}test result: ok. 7 passed; 0 failed\n",
+        "   Compiling dep v0.1.0\n".repeat(25)
+    );
+    let out1 = dehydrated_plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("worker-spill-dehyd"),
+                "bash_pty",
+                json!({"command": "cargo test"}),
+            ),
+            ToolCallNext::new(move |_| {
+                let raw = raw_dehydrated.clone();
+                Box::pin(async move {
+                    Ok(ToolOutput::ok(raw).with_metadata("exit_code", json!(0)))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 2. Lossless valve spill mode
+    let valve_plugin = OutputCompressorPlugin::new(
+        OutputCompressorConfig::default()
+            .with_lossless_valve_mode(true)
+            .with_min_spill_bytes(128),
+    );
+    let raw_valve = "line payload for valve persistence check\n".repeat(30);
+    let out2 = valve_plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("worker-spill-valve"),
+                "bash_pty",
+                json!({"command": "cat dump.txt"}),
+            ),
+            ToolCallNext::new(move |_| {
+                let raw = raw_valve.clone();
+                Box::pin(async move {
+                    Ok(ToolOutput::ok(raw).with_metadata("exit_code", json!(0)))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Simulate worker completion cleanup removing the ephemeral scratch directory.
+    std::fs::remove_dir_all(&scratch).unwrap();
+    assert!(!scratch.exists());
+
+    let p1 = out1.offloaded_path.expect("dehydrated offloaded_path");
+    let p2 = out2.offloaded_path.expect("valve offloaded_path");
+    assert!(p1.starts_with(ws.path().join(".qioqio/spills")), "p1={p1:?}");
+    assert!(p2.starts_with(ws.path().join(".qioqio/spills")), "p2={p2:?}");
+    assert!(p1.is_file(), "dehydrated spill must survive scratch cleanup: {p1:?}");
+    assert!(p2.is_file(), "valve spill must survive scratch cleanup: {p2:?}");
+}

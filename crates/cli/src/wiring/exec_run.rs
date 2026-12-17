@@ -384,6 +384,9 @@ pub(super) async fn exec_run_inner(
     if let Some(m10) = &assembled.safety_guard {
         frontier_seed_plugins.push(Arc::clone(m10) as Arc<dyn qioqio_core::HarnessPlugin>);
     }
+    if let Some(m05) = &assembled.context_hygiene {
+        frontier_seed_plugins.push(Arc::clone(m05) as Arc<dyn qioqio_core::HarnessPlugin>);
+    }
     if let Some(m13) = &assembled.output_compressor {
         frontier_seed_plugins.push(Arc::new(m13.clone_without_slot_clock()) as Arc<dyn qioqio_core::HarnessPlugin>);
     }
@@ -535,6 +538,14 @@ pub(super) async fn exec_run_inner(
             qioqio_plugins::m14_frontier_ledger::ARTIFACTS_DIR_ENV_VAR.to_owned(),
             artifacts_path.display().to_string(),
         );
+        if let Ok(raw_shared) = std::env::var("QIOQIO_SHARED_WORKSPACE")
+            && !raw_shared.trim().is_empty()
+        {
+            base_env.insert(
+                "QIOQIO_SHARED_WORKSPACE".to_owned(),
+                raw_shared.trim().to_owned(),
+            );
+        }
     }
 
     let mut base_ctx = ExecutionContext {
@@ -766,6 +777,10 @@ pub(super) async fn exec_run_inner(
         }
         if !council_consultants.is_empty() {
             driver = driver.with_council_consultants(council_consultants);
+        }
+        if let Some(m02) = &assembled.progressive_skills {
+            m02.refresh_index(&base_ctx.workspace_root, &base_ctx.work_dir)
+                .await;
         }
         driver.run(&args.prompt, &base_ctx).await?
     } else {

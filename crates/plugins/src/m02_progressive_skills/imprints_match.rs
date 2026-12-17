@@ -74,25 +74,34 @@ fn re_harness_injected_blocks() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?is)<(?:forced_skill|forced_skill_reminder|skill_imprint)\b[^>]*>.*?</(?:forced_skill|forced_skill_reminder|skill_imprint)>",
+            r"(?is)<(?:forced_skill|forced_skill_reminder|skill_imprint|runtime_guidance|frontier_seed_probe)\b[^>]*>.*?</(?:forced_skill|forced_skill_reminder|skill_imprint|runtime_guidance|frontier_seed_probe)>",
         )
         .expect("harness injected blocks re")
     })
 }
 
+/// Strips harness-injected framing/guidance XML blocks (`<forced_skill>`,
+/// `<forced_skill_reminder>`, `<skill_imprint>`, `<runtime_guidance>`, `<frontier_seed_probe>`)
+/// so static harness prose and tool-inventory reminders never self-trigger domain imprints.
+pub fn strip_harness_injected_blocks(text: &str) -> String {
+    re_harness_injected_blocks()
+        .replace_all(text, " ")
+        .trim()
+        .to_owned()
+}
+
 /// Extracts genuine `Role::User` text from `messages` for context-gate matching, excluding
-/// `Role::System` / `Role::Assistant` / `Role::Tool` frames and stripping injected `<forced_skill>`,
-/// `<forced_skill_reminder>`, and `<skill_imprint>` blocks so skill prose never self-triggers.
+/// `Role::System` / `Role::Assistant` / `Role::Tool` frames and stripping harness-injected blocks
+/// so skill prose and runtime boilerplate never self-trigger.
 pub fn extract_user_context_text(messages: &[ChatMessage]) -> String {
     let mut parts = Vec::new();
     for msg in messages {
         if msg.role != Role::User {
             continue;
         }
-        let cleaned = re_harness_injected_blocks().replace_all(&msg.content, " ");
-        let trimmed = cleaned.trim();
+        let trimmed = strip_harness_injected_blocks(&msg.content);
         if !trimmed.is_empty() {
-            parts.push(trimmed.to_owned());
+            parts.push(trimmed);
         }
     }
     parts.join("\n")

@@ -6,7 +6,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:\.sol\b|pragma\s+solidity|\bevm\b|solidity|foundry|eip-?1967|slither|echidna|firmware|squashfs|ubifs|jffs2|DECIMAL\s+HEXADECIMAL\s+DESCRIPTION|binwalk|nvram|uClibc|busybox)'
+    require_context_regex: '(?i)(?:\.sol\b|pragma\s+solidity|\bevm\b|\bsolidity\b|\bfoundry\b|eip-?1967|\bslither\b|\bechidna\b|\bfirmware\b|\bsquashfs\b|\bubifs\b|\bjffs2\b|DECIMAL\s+HEXADECIMAL\s+DESCRIPTION|\bbinwalk\b|\bnvram\b|\buClibc\b|\bbusybox\b)'
     cancel_on_args_regex: '(?i)smart-contract-firmware'
     suppress_on_history_regex: 'smart-contract-firmware'
     body: |

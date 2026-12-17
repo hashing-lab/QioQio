@@ -326,7 +326,12 @@ impl HarnessPlugin for OutputCompressorPlugin {
                 return Ok(out);
             }
             let spill_rel_dir = PathBuf::from(&self.config.spill_dir_rel);
-            let spill_abs_dir = tool_ctx.work_dir.join(&spill_rel_dir);
+            let spill_base = if ctx.workspace_root.as_os_str().is_empty() {
+                &tool_ctx.work_dir
+            } else {
+                &ctx.workspace_root
+            };
+            let spill_abs_dir = spill_base.join(&spill_rel_dir);
             tokio::fs::create_dir_all(&spill_abs_dir).await?;
             let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
             let spill_abs_path = spill_abs_dir.join(&filename);
@@ -485,7 +490,12 @@ impl HarnessPlugin for OutputCompressorPlugin {
         let mut spill_note = None;
         if raw_len >= self.config.min_spill_bytes && body.len().saturating_mul(2) < raw_len {
             let spill_rel_dir = PathBuf::from(&self.config.spill_dir_rel);
-            let spill_abs_dir = tool_ctx.work_dir.join(&spill_rel_dir);
+            let spill_base = if ctx.workspace_root.as_os_str().is_empty() {
+                &tool_ctx.work_dir
+            } else {
+                &ctx.workspace_root
+            };
+            let spill_abs_dir = spill_base.join(&spill_rel_dir);
             tokio::fs::create_dir_all(&spill_abs_dir).await?;
             let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
             let spill_abs_path = spill_abs_dir.join(&filename);

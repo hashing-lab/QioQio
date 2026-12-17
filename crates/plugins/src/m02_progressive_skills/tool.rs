@@ -145,33 +145,59 @@ impl Tool for SkillLoadTool {
                     )));
                 }
 
-                let candidate = entry.skill_dir.join(&rel_path);
-                let canon_skill_dir = std::fs::canonicalize(&entry.skill_dir).map_err(|e| {
-                    CoreError::SafetyViolation(format!(
-                        "cannot canonicalize skill dir '{}': {e}",
-                        entry.skill_dir.display()
-                    ))
-                })?;
-                let canon_appendix = std::fs::canonicalize(&candidate).map_err(|e| {
-                    if candidate.exists() {
-                        CoreError::SafetyViolation(format!(
-                            "cannot canonicalize appendix '{}': {e}",
-                            candidate.display()
-                        ))
-                    } else {
-                        CoreError::tool(
-                            "skill_load",
-                            format!("appendix '{}' not found: {e}", appendix_key),
-                        )
+                // Search highest-precedence overlay skill dirs first, then fall back to the
+                // base `entry.skill_dir`, enforcing canonical containment under each root.
+                let mut resolved_appendix: Option<PathBuf> = None;
+                let mut last_not_found: Option<std::io::Error> = None;
+                for root_dir in entry
+                    .overlay_dirs
+                    .iter()
+                    .chain(std::iter::once(&entry.skill_dir))
+                {
+                    let candidate = root_dir.join(&rel_path);
+                    let canon_root = match std::fs::canonicalize(root_dir) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if root_dir == &entry.skill_dir {
+                                return Err(CoreError::SafetyViolation(format!(
+                                    "cannot canonicalize skill dir '{}': {e}",
+                                    root_dir.display()
+                                )));
+                            }
+                            continue;
+                        }
+                    };
+                    match std::fs::canonicalize(&candidate) {
+                        Ok(canon_appendix) => {
+                            if !canon_appendix.starts_with(&canon_root) {
+                                return Err(CoreError::SafetyViolation(format!(
+                                    "appendix '{}' resolves outside skill directory",
+                                    appendix_key
+                                )));
+                            }
+                            resolved_appendix = Some(canon_appendix);
+                            break;
+                        }
+                        Err(e) => {
+                            if candidate.exists() {
+                                return Err(CoreError::SafetyViolation(format!(
+                                    "cannot canonicalize appendix '{}': {e}",
+                                    candidate.display()
+                                )));
+                            }
+                            last_not_found = Some(e);
+                        }
                     }
-                })?;
-
-                if !canon_appendix.starts_with(&canon_skill_dir) {
-                    return Err(CoreError::SafetyViolation(format!(
-                        "appendix '{}' resolves outside skill directory",
-                        appendix_key
-                    )));
                 }
+                let canon_appendix = resolved_appendix.ok_or_else(|| {
+                    let detail = last_not_found
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "file not found".to_owned());
+                    CoreError::tool(
+                        "skill_load",
+                        format!("appendix '{}' not found: {detail}", appendix_key),
+                    )
+                })?;
 
                 let content = std::fs::read_to_string(&canon_appendix)?;
                 self.record_activation(ctx, &entry);

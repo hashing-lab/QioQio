@@ -6,7 +6,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:\.pcap(?:ng)?\b|\.(?:zip|jpe?g|wav|flac|mp3|ogg|png|bmp|docx|xlsx|pdf|img|vmdk)\b|\bforensics?\b|usb\.capdata|usbhid|sslkeylogfile|ihdr|idat|iend|%%eof|general\s+purpose\s+bit\s+flag|spectrogram|steganography|stego|\bext4\b|deleted\s+file|unreachable\s+(?:commit|blob|tree)|lost-found|\.wh\.)'
+    require_context_regex: '(?i)(?:\.pcap(?:ng)?\b|\.(?:zip|jpe?g|wav|flac|mp3|ogg|png|bmp|docx|xlsx|pdf|img|vmdk)\b|\bforensics?\b|usb\.capdata|usbhid|sslkeylogfile|\b(?:ihdr|idat|iend)\b|%%eof|general\s+purpose\s+bit\s+flag|spectrogram|steganography|\bstego\b|\bext4\b|deleted\s+file|unreachable\s+(?:commit|blob|tree)|lost-found|\.wh\.)'
     cancel_on_args_regex: '(?i)forensics-recovery-pcap'
     suppress_on_history_regex: 'forensics-recovery-pcap'
     body: |

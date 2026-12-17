@@ -147,7 +147,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf(?:64|32)|Disassembly\s+of\s+section|ELF\s+Header|Class:\s+ELF(?:64|32)|\bRELRO\b|mach-o|pe32\+?|vm\s+bytecode|opcode\s+handler|stripped\s+binary|\.rodata|\.(?:jar|class|apk|dex|wasm)\b)'
+    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf(?:64|32)|Disassembly\s+of\s+section|ELF\s+Header|Class:\s+ELF(?:64|32)|\bRELRO\b|mach-o|pe32\+?|vm\s+bytecode|opcode\s+handler|stripped\s+binary|\.rodata|\.(?:jar|apk|dex|wasm)\b|(?:(?-i:[A-Z][A-Za-z0-9_$]*)|/[^\s''"`]+)\.class\b)'
     suppress_on_history_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
     cancel_on_args_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
     body: |
@@ -162,7 +162,7 @@ imprints:
     max_fires_per_session: 2
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|jump[_-]?host|bastion|pivot\s+to\s+\d)'
+    require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|jump[_-]?host|\bbastion\b|pivot\s+to\s+\d|multi[- ]?hop|second[- ]?hop|internal\s+(?:subnet|network|segment)|\.(?:internal|corp|lan|svc\.cluster\.local)\b)'
     suppress_on_history_regex: '(?i)(?:SOCKS5\s+listening|socks5h?://127\.0\.0\.1|--socks5(?:-hostname)?\s+127\.0\.0\.1|proxychains4\s+-q\s+-f)'
     cancel_on_args_regex: '(?i)(?:\b(?:chisel|frps?|frpc|suo5|neoreg|stowaway|ligolo|proxychains4?|sshuttle|gost|iodine|dnscat)\b|--socks5(?:-hostname)?|socks5h?://)'
     body: |

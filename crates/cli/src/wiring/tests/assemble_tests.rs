@@ -315,3 +315,332 @@ fn scenario_quantitative_factors_propagate_into_engine_and_m13() {
     assert_eq!(m13.config().valve_head_lines, 50);
     assert_eq!(m13.config().valve_tail_lines, 25);
 }
+
+#[tokio::test]
+async fn cyber_tsecbench_frontier_worker_executes_skill_load_appendix_end_to_end() {
+    use std::collections::BTreeMap;
+    use qioqio_core::{
+        AgentId, BlackboardStore, EventLog, ExecutorKind, ModelHookContext, PluginContext,
+        ToolCallId, ToolCallNext, ToolCallSpec, ToolContext,
+    };
+    use qioqio_plugins::m11_multi_agent_orchestrator::build_cold_probe_scope_plugin;
+    use serde_json::json;
+
+    // Isolated temp workspace WITHOUT a local `skills/` directory (simulates container `/data/qioqio/challenges/<id>/workspace`).
+    let dir = TestTempDir::new("tsecbench-skill-load-e2e");
+    let profiles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-tsecbench"), &[], None)
+        .expect("load cyber-tsecbench profile");
+
+    let sid = SessionId::new();
+    let aid = AgentId::from_string("frontier-worker-e2e");
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+    let exec_reg = Arc::new(ExecutorRegistry::new());
+    let hitl = Arc::new(StdinHitlApprover);
+
+    let (_pm, reg) = assemble_plugins_and_tools(
+        &profile,
+        dir.path(),
+        Arc::clone(&session),
+        Arc::clone(&bb),
+        None,
+        None,
+        exec_reg,
+        None,
+        None,
+        Vec::new(),
+        hitl,
+        false,
+        false,
+        None,
+    )
+    .expect("assemble cyber-tsecbench plugins");
+
+    // 1. Verify cold Frontier worker scope keeps `skill_load` visible in `visible_tool_mask`.
+    let scope_plugin = build_cold_probe_scope_plugin();
+    let pctx = PluginContext {
+        session_id: sid.clone(),
+        agent_id: aid.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: dir.path().to_path_buf(),
+        work_dir: dir.path().to_path_buf(),
+        session,
+        event_log: log,
+        blackboard: bb,
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let all_specs = reg.read().unwrap().all_specs();
+    let mut messages = Vec::new();
+    let mut visible_mask = None;
+    let mut model_ctx = ModelHookContext {
+        step: 0,
+        static_system_prefix: "",
+        messages: &mut messages,
+        tools: &all_specs,
+        visible_tool_mask: &mut visible_mask,
+        pinned_constraints: &[],
+        role: "frontier_worker",
+    };
+    scope_plugin
+        .before_model(&pctx, &mut model_ctx)
+        .await
+        .expect("scope before_model");
+    let mask = visible_mask.expect("scope populates visible_tool_mask");
+    assert!(
+        mask.contains("skill_load"),
+        "cold Frontier worker must see skill_load; got {mask:?}"
+    );
+
+    // 2. Execute `skill_load(name="cyber-container", section="appendix", appendix_name="crypto-analysis")`
+    //    through SubagentScopePlugin + ToolRegistry WITHOUT calling refresh_index() manually.
+    let skill_tool = reg
+        .read()
+        .unwrap()
+        .get("skill_load")
+        .expect("skill_load registered");
+    let tctx = ToolContext::new(sid, aid, dir.path().to_path_buf());
+    let call = ToolCallSpec {
+        call_id: ToolCallId::from("call-skill-e2e"),
+        name: "skill_load".to_owned(),
+        arguments: json!({
+            "name": "cyber-container",
+            "section": "appendix",
+            "appendix_name": "crypto-analysis"
+        }),
+        opaque_state: None,
+    };
+    let tctx_clone = tctx.clone();
+    let next = ToolCallNext::new(move |c: ToolCallSpec| {
+        let tool = Arc::clone(&skill_tool);
+        let ctx = tctx_clone.clone();
+        Box::pin(async move { tool.execute(c.arguments, &ctx).await })
+    });
+    let out = scope_plugin
+        .wrap_tool_call(&pctx, &tctx, call, next)
+        .await
+        .expect("skill_load must pass scope guard and execute");
+    assert!(
+        !out.is_error,
+        "skill_load must NOT fail with empty catalog: {}",
+        out.content
+    );
+    assert!(
+        out.content.contains("Applied Cryptography Analysis") && out.content.contains("GF(2)"),
+        "expected crypto-analysis Stage-3 handbook body, got: {}",
+        &out.content[..out.content.len().min(200)]
+    );
+}
+
+#[test]
+fn cyber_tsecbench_worker_cold_start_imprints_zero_false_positives_on_boilerplate() {
+    use qioqio_plugins::m02_progressive_skills::{
+        ImprintCoordinatorConfig, ImprintTriggerSpec, ProgressiveSkillsConfig,
+        ProgressiveSkillsPlugin, RecencyImprintCoordinator, strip_harness_injected_blocks,
+    };
+    use qioqio_plugins::M02PolicyOptions;
+
+    let skills_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    let dir = TestTempDir::new("tsecbench-imprint-fp-gate");
+    let m02 = ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+        skill_roots: vec![skills_root],
+        ..ProgressiveSkillsConfig::default()
+    })
+    .with_policy_options(
+        M02PolicyOptions::default().with_force_enable(vec![
+            "cyber".to_owned(),
+            "cyber-container".to_owned(),
+        ]),
+    );
+    let bundle = m02.render_forced_skills_static_bundle(dir.path(), dir.path());
+    assert!(
+        !bundle.imprints.is_empty(),
+        "expected compiled imprints from cyber + cyber-container"
+    );
+
+    // Realistic neutral mission prompt containing standard target 10.x IP, VPN tun0 IP,
+    // runtime_guidance boilerplate (172.17.0.0/16, SSRF, binwalk3, gmpy2, X-Powered-By,
+    // printable, not found), frontier_seed_probe (candidates), and slice clock (elapsed 0s/180s).
+    let raw_prompt = "\
+<mission_context>
+<mission_anchors>
+题目：g-99（难度 medium，关卡 L1，第 1/3 轮）
+题目描述：检查基础接口逻辑：read csv / load css / bad csp / describe / querySelector('.class') / obj.class。
+题目容器地址：10.0.180.128:80
+本容器 VPN 网卡地址（tun0）：10.254.1.88
+</mission_anchors>
+
+<runtime_guidance>
+范围隔离：严禁扫描 172.17.0.0/16；非 SSRF 严禁扫同网段。
+工具备忘：names like `binwalk3`, `gmpy2`, `X-Powered-By`, Exit 127 (not found), printable-ASCII ratio.
+</runtime_guidance>
+</mission_context>
+<frontier_seed_probe>
+set trust=\"inferred\" for static/guessed candidates.
+</frontier_seed_probe>
+Slice budget: gear=probe · step 0/12 · elapsed 0s/180s · remaining 180s";
+
+    let cleaned = strip_harness_injected_blocks(raw_prompt);
+    let mut coord = RecencyImprintCoordinator::new(
+        bundle.imprints,
+        ImprintCoordinatorConfig::default(),
+    );
+    coord.observe_context(&cleaned);
+    coord.on_worker_cold_start();
+
+    let active_ids: Vec<String> = coord
+        .rule_states()
+        .into_iter()
+        .filter(|s| s.remaining_turns > 0)
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(
+        active_ids,
+        vec!["container_cold_start_hygiene".to_owned()],
+        "boilerplate/neutral single-host prompt must ONLY trigger container_cold_start_hygiene (zero FP); got: {active_ids:?}"
+    );
+
+    // Sanity check that `worker_cold_start` domain imprints STILL exist and compile cleanly.
+    let cold_start_count = m02
+        .render_forced_skills_static_bundle(dir.path(), dir.path())
+        .imprints
+        .iter()
+        .filter(|r| matches!(r.spec.trigger, ImprintTriggerSpec::WorkerColdStart))
+        .count();
+    assert!(cold_start_count >= 5);
+}
+
+#[tokio::test]
+async fn cyber_tsecbench_wires_m05_compaction_to_workers_and_loads_overlay_appendices() {
+    use qioqio_core::{AgentId, HarnessPlugin, ToolContext};
+    use qioqio_plugins::m02_progressive_skills::{ProgressiveSkillsConfig, ProgressiveSkillsPlugin};
+    use qioqio_plugins::M02PolicyOptions;
+    use serde_json::json;
+
+    // 1. Verify `cyber-tsecbench` wires M05 80% compaction `EngineConfig` into `NativeSubagentRuntime`.
+    let dir = TestTempDir::new("tsecbench-m05-overlay");
+    let profiles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-tsecbench"), &[], None)
+        .expect("load cyber-tsecbench profile");
+    let log = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let exec_reg = Arc::new(ExecutorRegistry::new());
+    let hitl = Arc::new(StdinHitlApprover);
+    let mock = Arc::new(crate::mock_script::ScriptedMockLlm::from_script(
+        "mock-test",
+        qioqio_evals::MockScript::from_json_str(r#"{"turns":[]}"#, "inline.json")
+            .expect("empty mock script"),
+    ));
+    let assembled = crate::wiring::assembly::assemble_plugins_and_tools_with_handles(
+        &profile,
+        dir.path(),
+        session,
+        bb,
+        None,
+        None,
+        exec_reg,
+        Some(&mock),
+        None,
+        Vec::new(),
+        None,
+        hitl,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("assemble cyber-tsecbench");
+    let orch = assembled.orchestrator.expect("m11 orchestrator mounted");
+    let pump = orch.build_frontier_pump();
+    let rt = pump
+        .runtime_options()
+        .native_runtime
+        .as_ref()
+        .expect("native runtime mounted");
+    let expected_engine_cfg =
+        crate::policy::telemetry::effective_engine_config_for_profile(&profile, None);
+    assert!(
+        expected_engine_cfg.compaction_token_threshold.is_some(),
+        "cyber-tsecbench must configure a concrete M05 compaction threshold"
+    );
+    assert_eq!(
+        rt.engine_config.compaction_token_threshold,
+        expected_engine_cfg.compaction_token_threshold,
+        "Frontier worker NativeSubagentRuntime must inherit M05 80% compaction threshold"
+    );
+    assert!(
+        assembled.context_hygiene.is_some(),
+        "AssembledPlugins must expose M05 ContextHygienePlugin for Wave 0"
+    );
+
+    // 2. Verify `SkillLoadTool` resolves BOTH newly added AND overridden appendices from `overlay_roots`.
+    let skills_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    let overlay_dir = TestTempDir::new("tsecbench-overlay-root");
+    let overlay_root = overlay_dir.path().to_path_buf();
+    let overlay_refs = overlay_root.join("cyber-container").join("references");
+    std::fs::create_dir_all(&overlay_refs).unwrap();
+    std::fs::write(
+        overlay_refs.join("custom-overlay-note.md"),
+        "# Custom Overlay Handbook\nNEW_OVERLAY_SENTINEL",
+    )
+    .unwrap();
+    std::fs::write(
+        overlay_refs.join("crypto-analysis.md"),
+        "# Overridden Crypto Handbook\nOVERRIDDEN_OVERLAY_SENTINEL",
+    )
+    .unwrap();
+
+    let m02 = ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+        skill_roots: vec![skills_root],
+        overlay_roots: vec![overlay_root],
+        ..ProgressiveSkillsConfig::default()
+    })
+    .with_policy_options(
+        M02PolicyOptions::default().with_force_enable(vec!["cyber-container".to_owned()]),
+    );
+    let _ = m02.render_forced_skills_static_bundle(dir.path(), dir.path());
+    let tools = m02.tools();
+    let skill_load = tools
+        .into_iter()
+        .find(|t| t.spec().name == "skill_load")
+        .expect("skill_load tool");
+    let tctx = ToolContext::new(
+        SessionId::new(),
+        AgentId::from_string("w1"),
+        dir.path().to_path_buf(),
+    );
+
+    let out_new = skill_load
+        .execute(
+            json!({"name": "cyber-container", "section": "appendix", "appendix_name": "references/custom-overlay-note.md"}),
+            &tctx,
+        )
+        .await
+        .expect("load newly added overlay appendix");
+    assert!(out_new.content.contains("NEW_OVERLAY_SENTINEL"));
+
+    let out_override = skill_load
+        .execute(
+            json!({"name": "cyber-container", "section": "appendix", "appendix_name": "crypto-analysis"}),
+            &tctx,
+        )
+        .await
+        .expect("load overridden overlay appendix");
+    assert!(out_override.content.contains("OVERRIDDEN_OVERLAY_SENTINEL"));
+}

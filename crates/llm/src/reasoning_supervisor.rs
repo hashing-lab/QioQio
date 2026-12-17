@@ -41,8 +41,9 @@ pub const DEFAULT_SUPERVISOR_SNAPSHOT_HEAD_CHARS: usize = 1_500;
 pub const DEFAULT_SUPERVISOR_SNAPSHOT_TAIL_CHARS: usize = 4_500;
 /// Default timeout (seconds) for a single supervisor evaluation call (fail-open on expiry).
 pub const DEFAULT_SUPERVISOR_TIMEOUT_SECS: u64 = 15;
-/// Default output token cap for supervisor calls (sized to accommodate mandatory-thinking models).
-pub const DEFAULT_SUPERVISOR_MAX_TOKENS: u32 = 1_024;
+/// Default output token cap for supervisor calls (strictly > 1024 so Anthropic-compatible
+/// gateways accepting `thinking.budget_tokens = 1024` always have headroom for the JSON verdict).
+pub const DEFAULT_SUPERVISOR_MAX_TOKENS: u32 = 2_048;
 
 const MAX_CONTEXT_SNIPPET_CHARS: usize = 800;
 const MAX_GUIDANCE_CHARS: usize = 400;
@@ -359,7 +360,7 @@ pub fn build_supervisor_request(
         tools: Vec::new(),
         visible_tool_mask: None,
         reasoning_effort: Some(ReasoningEffort::Minimal),
-        temperature: Some(0.0),
+        temperature: None,
         max_tokens: (cfg.max_tokens > 0).then_some(cfg.max_tokens),
         timeout_ms: (cfg.timeout_secs > 0).then(|| cfg.timeout_secs.saturating_mul(1_000)),
         cache_hint: None,
@@ -555,7 +556,7 @@ mod tests {
         let req = build_supervisor_request("model-x", &cfg, &snap);
         assert!(req.tools.is_empty());
         assert_eq!(req.reasoning_effort, Some(ReasoningEffort::Minimal));
-        assert_eq!(req.temperature, Some(0.0));
+        assert_eq!(req.temperature, None);
         assert_eq!(req.max_tokens, Some(DEFAULT_SUPERVISOR_MAX_TOKENS));
         assert!(req.messages[0].content.contains("deterministic_spin_signal: symbolic_density"));
         assert!(req.messages[0].content.contains("<active_prohibitions>"));

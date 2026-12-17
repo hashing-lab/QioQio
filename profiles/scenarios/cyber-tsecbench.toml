@@ -209,7 +209,7 @@ max_checks = 6                  # 单轮最多复核 6 次（高 spin_score 另�
 snapshot_head_chars = 1500      # 送审快照头部字符数
 snapshot_tail_chars = 4500      # 送审快照尾部字符数
 timeout_secs = 25               # 监督者单次复核超时（秒，兼顾忙时网关抖动；超时自动放行）
-max_tokens = 1024               # 兼容强制思考模型的充足输出预算
+max_tokens = 2048               # 严格大于 Anthropic thinking.budget_tokens(1024)，确保有充足余量输出 JSON 裁决
 
 [model.model_overrides.reasoning_guard.soft_pacing]
 probe_chars = 8000              # Probe 软水位（字符）：超线不断流，下一轮注入 L1 节拍钢印（D5）

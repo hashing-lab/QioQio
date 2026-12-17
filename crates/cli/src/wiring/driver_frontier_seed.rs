@@ -69,15 +69,38 @@ pub(super) async fn run_cold_seed_probe(
 ) -> Result<(usize, TokenUsage, bool, String)> {
     let seed_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
     let seed_sid = SessionId::new();
-    let parent_reads =
+    let mut seed_reads =
         qioqio_tools::explicit_read_grants::list_session_read_grants(&base_ctx.session_id);
-    let parent_writes =
+    let mut seed_writes =
         qioqio_tools::approved_write_scope::list_session_writable_roots(&base_ctx.session_id);
-    if !parent_reads.is_empty() {
-        qioqio_tools::explicit_read_grants::grant_session_read_paths(&seed_sid, parent_reads);
+    if let Some(art_dir) = base_ctx
+        .env
+        .get(ARTIFACTS_DIR_ENV_VAR)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let art_path = std::path::PathBuf::from(art_dir);
+        if !seed_reads.contains(&art_path) {
+            seed_reads.push(art_path);
+        }
     }
-    if !parent_writes.is_empty() {
-        qioqio_tools::approved_write_scope::grant_session_writable_roots(&seed_sid, parent_writes);
+    if let Some(shared_ws) = base_ctx
+        .env
+        .get("QIOQIO_SHARED_WORKSPACE")
+        .filter(|s| !s.trim().is_empty())
+    {
+        let shared_path = std::path::PathBuf::from(shared_ws);
+        if !seed_reads.contains(&shared_path) {
+            seed_reads.push(shared_path.clone());
+        }
+        if !seed_writes.contains(&shared_path) {
+            seed_writes.push(shared_path);
+        }
+    }
+    if !seed_reads.is_empty() {
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(&seed_sid, seed_reads);
+    }
+    if !seed_writes.is_empty() {
+        qioqio_tools::approved_write_scope::grant_session_writable_roots(&seed_sid, seed_writes);
     }
     struct SeedGrantCleanup(SessionId);
     impl Drop for SeedGrantCleanup {
@@ -134,6 +157,12 @@ pub(super) async fn run_cold_seed_probe(
     let seed_agent = AgentId::from_string("frontier-seed-wave0");
     let pm = Arc::new(PluginManager::new(1));
     let shared_static_skill_guard = driver.pump().static_skill_guard();
+    // Mount `StaticSkillCommandGuardPlugin` BEFORE `m13_output_compressor` (matching Wave 1..N)
+    // so post-tool unwinding runs M13 spill creation before imprint rules inspect `m13_spill_path`.
+    if let Some(sg) = &shared_static_skill_guard {
+        let mut tmp = ToolRegistry::new();
+        let _ = pm.mount(Arc::clone(sg) as Arc<dyn qioqio_core::HarnessPlugin>, &mut tmp);
+    }
     for base in driver.seed_plugins() {
         let pid = base.metadata().id.as_str();
         // Exclude M02/M04/M11/M14 so Wave 0 shares the exact frozen static_system_prefix
@@ -149,10 +178,6 @@ pub(super) async fn run_cold_seed_probe(
             let mut tmp = ToolRegistry::new();
             let _ = pm.mount(Arc::clone(base), &mut tmp);
         }
-    }
-    if let Some(sg) = &shared_static_skill_guard {
-        let mut tmp = ToolRegistry::new();
-        let _ = pm.mount(Arc::clone(sg) as Arc<dyn qioqio_core::HarnessPlugin>, &mut tmp);
     }
     let aspect_choices = AnalysisAspect::ALL
         .iter()
@@ -181,7 +206,9 @@ pub(super) async fn run_cold_seed_probe(
             SlotGear::Probe,
         );
         if shared_static_skill_guard.is_some() {
-            seed_guard = seed_guard.with_initial_imprint_context(goal_prompt);
+            let cleaned_goal =
+                qioqio_plugins::m02_progressive_skills::strip_harness_injected_blocks(goal_prompt);
+            seed_guard = seed_guard.with_initial_imprint_context(cleaned_goal);
         }
         pm.mount(Arc::new(seed_guard), &mut tmp)?;
     }
@@ -224,11 +251,19 @@ pub(super) async fn run_cold_seed_probe(
         .pump()
         .probe_llm()
         .unwrap_or_else(|| Arc::clone(driver.synthesizer_llm()));
+    let seed_engine_cfg = driver
+        .pump()
+        .runtime_options()
+        .native_runtime
+        .as_ref()
+        .map(|rt| rt.engine_config.clone())
+        .unwrap_or_default();
     let engine = HarnessEngine::with_default_dispatcher(
         seed_llm,
         pm,
         Arc::clone(driver.tool_registry()),
-    );
+    )
+    .with_config(seed_engine_cfg);
     let outcome = match engine.run(task, &exec_ctx).await {
         Ok(out) => out,
         Err(err) => {

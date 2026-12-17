@@ -18,7 +18,7 @@ use qioqio_profiles::{
     WatermarkUnit as ProfileWatermarkUnit, resolve_merged_model_override,
 };
 
-use super::llm_chain::resolve_env_llm_chain;
+use super::llm_chain::{resolve_env_llm_chain, resolve_supervisor_env_llm_chain};
 use super::timeout_scale::{effective_reasoning_phase_guard_config, scale_u64, timeout_scale};
 
 fn map_gateway_mode(mode: GatewayThinkingMode) -> AnthropicEffortRelayMode {
@@ -348,6 +348,9 @@ pub(crate) fn effective_reasoning_phase_guard_config_for_profile_with_prohibitio
 ) -> ReasoningPhaseGuardConfig {
     let mut cfg = effective_reasoning_phase_guard_config();
     cfg.prohibitions = prohibitions.to_vec();
+    if let Some(sup_chain) = resolve_supervisor_env_llm_chain() {
+        cfg.supervisor.model = Some(sup_chain.primary().model.clone());
+    }
     let scale = timeout_scale();
     cfg.model_overrides = profile
         .model
@@ -691,6 +694,7 @@ mod tests {
         assert_eq!(glm_guard.supervisor.early_spin_check_chars, 6_000);
         assert_eq!(glm_guard.supervisor.max_checks, 6);
         assert_eq!(glm_guard.supervisor.timeout_secs, 25);
+        assert_eq!(glm_guard.supervisor.max_tokens, 2_048);
         assert_eq!(glm_guard.spin.mode, SpinDetectorMode::Shadow);
         assert_eq!(
             glm_guard.spin.symbolic_density_mode,

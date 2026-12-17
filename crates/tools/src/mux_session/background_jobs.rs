@@ -141,7 +141,10 @@ pub enum BashRunOrDetach {
 
 pub(super) fn should_strip_secret_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
-    (u.starts_with("QIOQIO_LLM_") && u.ends_with("_KEY"))
+    let is_runner_llm_secret = (u.starts_with("QIOQIO_") || u.starts_with("TSEC_"))
+        && (u.contains("_LLM_") || u.contains("_COUNCIL_"))
+        && (u.ends_with("_KEY") || u.ends_with("_KEYS"));
+    is_runner_llm_secret
         || matches!(
             u.as_str(),
             "ANTHROPIC_API_KEY"
@@ -426,6 +429,49 @@ impl MuxSessionManager {
             None
         } else {
             Some(format!("[Background Jobs]\n{}", lines.join("\n")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod secret_env_tests {
+    use super::should_strip_secret_env_key;
+
+    #[test]
+    fn strips_multi_key_pools_and_role_specific_llm_secrets_but_keeps_runtime_paths() {
+        for secret in [
+            "QIOQIO_LLM_KEY",
+            "QIOQIO_LLM_KEYS",
+            "QIOQIO_LLM_FALLBACK_KEYS",
+            "QIOQIO_LLM_LAST_RESORT_KEYS",
+            "QIOQIO_SYNTH_LLM_KEY",
+            "QIOQIO_SYNTH_LLM_KEYS",
+            "QIOQIO_SUPERVISOR_LLM_KEY",
+            "QIOQIO_SUPERVISOR_LLM_KEYS",
+            "QIOQIO_DEEP_REPLAN_LLM_KEY",
+            "QIOQIO_COUNCIL_1_LLM_KEY",
+            "QIOQIO_COUNCIL_2_LLM_KEYS",
+            "TSEC_SUPERVISOR_LLM_KEYS",
+            "TSEC_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ] {
+            assert!(
+                should_strip_secret_env_key(secret),
+                "expected secret env key '{secret}' to be stripped"
+            );
+        }
+        for safe in [
+            "QIOQIO_SHARED_WORKSPACE",
+            "QIOQIO_ARTIFACTS_DIR",
+            "QIOQIO_FRONTIER_SINK",
+            "QIOQIO_LLM_MODEL",
+            "TMPDIR",
+            "PATH",
+        ] {
+            assert!(
+                !should_strip_secret_env_key(safe),
+                "expected non-secret env var '{safe}' to stay visible"
+            );
         }
     }
 }

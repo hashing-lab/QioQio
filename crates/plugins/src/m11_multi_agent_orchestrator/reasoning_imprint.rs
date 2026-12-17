@@ -22,6 +22,7 @@ use serde_json::Value;
 use crate::m02_progressive_skills::{
     CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
     RecencyImprintCoordinator, StaticSkillCommandGuardPlugin, extract_user_context_text,
+    strip_harness_injected_blocks,
 };
 use crate::m14_frontier_ledger::artifacts::ArtifactRecord;
 use crate::m14_frontier_ledger::curation::{LedgerCurationRecord, format_curation_summary};
@@ -448,8 +449,12 @@ pub(crate) struct SliceImprintSeedInput<'a> {
 /// - `history_text`: ONLY executed `prior_invocations` (tool name, output excerpt, and bounded archived payload).
 pub(crate) fn build_slice_imprint_seeds(input: SliceImprintSeedInput<'_>) -> (String, String) {
     let mut ctx_parts = Vec::new();
-    if let Some(mc) = input.mission_context.map(str::trim).filter(|s| !s.is_empty()) {
-        ctx_parts.push(mc.to_owned());
+    if let Some(mc) = input
+        .mission_context
+        .map(strip_harness_injected_blocks)
+        .filter(|s| !s.is_empty())
+    {
+        ctx_parts.push(mc);
     }
     for c in std::iter::once(input.cell).chain(input.bundled_cells.iter()) {
         ctx_parts.push(format!("{} {}", c.surface_key, c.dimension));

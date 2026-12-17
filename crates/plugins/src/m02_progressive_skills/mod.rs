@@ -43,7 +43,7 @@ pub use imprints::{
     ImprintCoordinatorConfig, ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome,
     ImprintTriggerSpec, RecencyImprintCoordinator, SkillImprintMode, SkillImprintSpec,
     SuppressionScope, append_ephemeral_tail, compile_skill_imprints, effective_visible_tool_names,
-    extract_user_context_text, filter_imprints_by_mode,
+    extract_user_context_text, filter_imprints_by_mode, strip_harness_injected_blocks,
 };
 
 pub use overlay::{
@@ -488,6 +488,14 @@ impl ProgressiveSkillsPlugin {
             quarantine,
             &builtin_roots,
         );
+        // Populate `self.catalog` eagerly so `SkillLoadTool` works immediately inside
+        // Frontier workers even when `m02_progressive_skills` is excluded from worker
+        // `PluginManager`s to preserve `PrefixStabilityGuard` epoch 0.
+        if let Ok(mut guard) = self.catalog.try_write()
+            && guard.skills.is_empty()
+        {
+            *guard = catalog.clone();
+        }
         let mut blocks = Vec::new();
         let mut iron_rules = Vec::new();
         let mut seen_rules = BTreeSet::new();

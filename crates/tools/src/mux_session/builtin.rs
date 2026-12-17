@@ -324,15 +324,15 @@ pub(super) fn spawn_builtin_shell_session(
     pty_cmd.arg(shell_flag).arg(command);
     pty_cmd.current_dir(cwd);
     pty_cmd.size(PtySize::new(config.default_rows, config.default_cols));
-    if use_bash {
-        for (k, _) in std::env::vars() {
-            if super::background_jobs::should_strip_secret_env_key(&k) {
-                pty_cmd.env_remove(&k);
-            }
+    for (k, _) in std::env::vars() {
+        if super::background_jobs::should_strip_secret_env_key(&k) {
+            pty_cmd.env_remove(&k);
         }
     }
     for (k, v) in env {
-        pty_cmd.env(k, v);
+        if !super::background_jobs::should_strip_secret_env_key(k) {
+            pty_cmd.env(k, v);
+        }
     }
 
     let (writer, process, reader_tasks, is_pty) = match pty_cmd.spawn() {
@@ -375,15 +375,17 @@ pub(super) fn spawn_builtin_shell_session(
             cmd.arg(shell_flag)
                 .arg(command)
                 .current_dir(cwd);
-            if use_bash {
-                for (k, _) in std::env::vars() {
-                    if super::background_jobs::should_strip_secret_env_key(&k) {
-                        cmd.env_remove(&k);
-                    }
+            for (k, _) in std::env::vars() {
+                if super::background_jobs::should_strip_secret_env_key(&k) {
+                    cmd.env_remove(&k);
                 }
             }
-            cmd.envs(env)
-                .stdin(Stdio::piped())
+            for (k, v) in env {
+                if !super::background_jobs::should_strip_secret_env_key(k) {
+                    cmd.env(k, v);
+                }
+            }
+            cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
