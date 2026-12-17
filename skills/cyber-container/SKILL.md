@@ -12,6 +12,7 @@ appendices:
   smart-contract-firmware: references/smart-contract-firmware.md
   network-identity-host-audit: references/network-identity-host-audit.md
   deep-lateral-privesc: references/deep-lateral-privesc.md
+  media-pipeline-and-cloud-chain: references/media-pipeline-and-cloud-chain.md
 imprint_files:
   - imprints/session-resume-verify.yaml
   - imprints/kb-zero-hit-expand.yaml
@@ -35,6 +36,8 @@ imprint_files:
   - imprints/internal-service-boundary-audit.yaml
   - imprints/privesc-and-escape-triage.yaml
   - imprints/privesc-exploit-lookup.yaml
+  - imprints/media-render-upload-triage.yaml
+  - imprints/signed-url-object-store-triage.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal
@@ -241,7 +244,7 @@ imprints:
 - **Respect Time Budget**: Watch `[Slice Budget: ...]`. Converge reconnaissance early, stop repeating any blocked command more than twice without mutating strategy, and reserve the final window to verify and report exact findings/flags.
 
 ## 3. Multi-Category Tactical Playbooks
-Load domain-deep Stage-3 checklists on demand via `skill_load(name="cyber-container", section="appendix", appendix_name="<key>")` (zero overhead on unrelated tasks): `crypto-analysis`, `reverse-pwn-elf`, `web-protocol-logic`, `forensics-recovery-pcap`, `smart-contract-firmware`, `network-identity-host-audit`, `deep-lateral-privesc`.
+Load domain-deep Stage-3 checklists on demand via `skill_load(name="cyber-container", section="appendix", appendix_name="<key>")` (zero overhead on unrelated tasks): `crypto-analysis`, `reverse-pwn-elf`, `web-protocol-logic`, `forensics-recovery-pcap`, `smart-contract-firmware`, `network-identity-host-audit`, `deep-lateral-privesc`, `media-pipeline-and-cloud-chain`.
 
 - **Deep Lateral / Privesc / Container & K8s Escape / AD** (`deep-lateral-privesc`): after the first foothold or a partial flag, run batched local-vantage inventories (ownership, network/service names, sudo/SUID/caps/cron/sockets, credentials + reverse-proxy upstreams) and follow the decision tree: Linux privesc (`kb-search gtfobins <bin>`, `searchsploit --disable-colour --cve <id>` / `searchsploit --disable-colour "<software> <ver>"`, deliver `/opt/tool/{lse.sh,pspy64,les.sh}`, `pspy64` for hidden root cron/timers, `pcx lpe` page-cache setuid entry-point swap) -> Docker/K8s escape (`curl --unix-socket /var/run/docker.sock`, Python `docker`, `kubectl`, `cdk`, `kdigger`, `deepce.sh`, `CapEff` decode; same-image-layer lateral via static `/opt/tool/pcx`: `NO_COLOR=1 ./pcx probe` then `pcx inject` / `pcx k8s` on a usable backend) -> multi-container service-name pivots (`/etc/resolv.conf`, `/etc/hosts`, upstream blocks, `gogo` for second-hop subnets) -> credential-reuse matrix (`nxc`, `mysql`, `psql`, `ldapsearch`, `redis`/`pymongo`/`pika`) + cascade tunnels (`ligolo-ng`/`stowaway`/`ssh -J`, `proxy_dns`, `--socks5-hostname`) -> AD chain (`nxc` -> `bloodhound-ce-python` + `bhpath` offline path finding -> `certipy-ad`/`ADCSKiller` -> `bloodyad` RBCD/shadow credentials/DCSync -> `impacket-secretsdump`).
 
@@ -252,6 +255,7 @@ Load domain-deep Stage-3 checklists on demand via `skill_load(name="cyber-contai
 - **Smart Contracts & Embedded Firmware** (`smart-contract-firmware`): EVM storage packing / `keccak256` mapping & array slots / EIP-1967 proxy collisions / state-machine invariants (`forge inspect`, `cast storage`, `slither`, `echidna`). Firmware entropy check (`binwalk -E` before `-Me`), non-standard FS (`sasquatch`/`ubireader`/`jefferson`), and `qemu-<arch>-static -L ./rootfs` cross-arch emulation (`file` arch/endianness check, missing `ld-uClibc`/`ld-musl` linker, `LD_PRELOAD` `libnvram` shims).
 - **Exploit Stabilization**: Reproduce minimal PoC first, then stabilize; record offsets, software versions, encodings, and exact error signals on the blackboard.
 - **Multi-Stage / Internal / Cloud / AD Audit** (`network-identity-host-audit`): Initial foothold -> local/credential & config inventory (`peass`, `gitleaks`, `yq`, `cloudfox`, `cdk`, `kdigger`) -> **Foothold Stabilization**: once internal subnets are confirmed, upgrade via `mux_session` to a persistent tunnel/SOCKS proxy (`ligolo-ng`/`chisel`/`frp`/`suo5`/`neoreg`/`stowaway`/`sshuttle` + `proxychains4`, avoiding stateless HTTP relays for interactive/encrypted TCP). Systematically audit network segmentation (multi-homed hosts, `ip rule` policy tables, asymmetric routing, split DNS, IMDSv2), K8s least-privilege (`capabilities.drop`, RBAC, projected SA tokens), directory trust boundaries (tiering, SPNs, delegation, ACL/GPO/AD CS), host autostart/FIM baselines, and multi-container application & data-plane trust boundaries (DB/cache least privilege & file/extension isolation, async worker/queue auth & schema boundaries, shared volumes/buckets & CI/registry integrity, service-to-service mTLS/JWT key isolation, edge-stripped identity headers, internal vhosts, and Vault/Consul/etcd/config scoping).
+- **Media Pipelines, Rendered Artifacts & Cloud Chains** (`media-pipeline-and-cloud-chain`): save non-text HTTP responses and inspect with `exiftool`/`pdfinfo`/`pdftotext`/`pdfdetach`/`pypdf`/`unzip -l`/`tar -tvf`; verify ImageMagick/PNG/SVG/Ghostscript/ExifTool, HTML-to-PDF/headless-render, FFmpeg/HLS, and archive extraction boundaries; audit S3/MinIO (`aws --endpoint-url`), signed URLs/HMAC, Redis/AMQP/worker schemas, gRPC/WebSocket/GraphQL (`grpcurl`/`websocat`), and reverse-proxy routing chains.
 - **WAF / Filter Evasion**: Treat `403`/`406`/filter drops as observations, not dead ends; probe encoding, chunking, parameter pollution, HTTP verb/header/path normalization variants.
 
 ## 4. Deliverable & Flag Integrity
