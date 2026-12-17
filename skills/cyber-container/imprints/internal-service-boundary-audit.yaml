@@ -1,0 +1,25 @@
+imprints:
+  - id: container_internal_service_boundary_audit
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    suppression_scope: rolling_window
+    suppress_window_turns: 10
+    max_fires_per_session: 3
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      # Internal service topology & data-plane artifacts: reverse-proxy upstream/pass directives,
+      # internal virtual-host routing, explicit DB/cache/broker connection URIs, and internal
+      # secrets/config/service-discovery environment variables. Plain `localhost`, bare `127.0.0.1`,
+      # `http://example.com/`, and directory listings stay silent.
+      regex: '(?im)(?:\b(?:proxy_pass|fastcgi_pass|uwsgi_pass|grpc_pass|reverse_proxy)\s+(?:https?|fastcgi|grpc|h2c|ws|wss|scgi|unix):(?://)?[A-Za-z0-9_.:/-]+|\b(?:fastcgi_pass|uwsgi_pass|reverse_proxy)\s+[A-Za-z0-9_.-]+:\d+|\bProxyPass\s+\S+\s+https?://\S+|\bupstream\s+[A-Za-z0-9_.-]+\s*\{|\buse_backend\s+[A-Za-z0-9_.-]+\b|\b(?:server_name|ServerName|ServerAlias)\s+[^;\n]*\.(?:internal|local|lan|corp|svc|cluster\.local|intranet)\b|\b(?:postgres(?:ql)?|mysql2?|mariadb|rediss?|amqps?|mongodb(?:\+srv)?|mssql|sqlserver|clickhouse|nats|kafka|memcached)://[^\s''"<>]+|\bjdbc:(?:postgresql|mysql|mariadb|sqlserver|oracle):[^\s''"<>]+|\b(?:VAULT_ADDR|VAULT_TOKEN|CONSUL_HTTP_ADDR|CONSUL_HTTP_TOKEN|ETCDCTL_ENDPOINTS|ETCD_ENDPOINTS|NACOS_SERVER_ADDR|EUREKA_CLIENT_SERVICEURL|SPRING_CLOUD_CONFIG_URI|CELERY_BROKER_URL|RABBITMQ_URL|AMQP_URL|KAFKA_BROKERS|KAFKA_BOOTSTRAP_SERVERS|MINIO_ENDPOINT|S3_ENDPOINT|AWS_ENDPOINT_URL|DATABASE_URL|REDIS_URL|MONGO_URI|MONGODB_URI)\s*[:=]\s*[''"]?[A-Za-z0-9_/:.-]{3,})'
+    suppress_on_history_regex: '(?i)(?:network-identity-host-audit|deep-lateral-privesc|\bkb-search\s+[^\n]*(?:postgres|psql|mysql|mariadb|redis|amqp|rabbitmq|mongo|vault|consul|etcd|nacos|eureka|nginx|caddy|haproxy|envoy|traefik|proxy_pass|upstream|vhost|mtls|minio|s3|kafka|celery|memcached|actuator|internal))'
+    cancel_on_args_regex: '(?i)(?:network-identity-host-audit|deep-lateral-privesc|\bkb-search\b|(?:/opt/cheatsheet|/opt/pocs|/root/nuclei-templates))'
+    body: |
+      Internal service topology or data-plane configuration detected — audit cross-service trust boundaries systematically before blind scanning:
+      1. **Load Stage-3 boundary checklists on demand**: `skill_load(name="cyber-container", section="appendix", appendix_name="network-identity-host-audit")` (multi-container data-plane, service auth, proxy & storage trust boundaries) or `skill_load(name="cyber-container", section="appendix", appendix_name="deep-lateral-privesc")` (internal name resolution, tunnel routing, and lateral verification).
+      2. **Inspect service-to-service trust boundaries**: check authentication and signing-key isolation (shared JWT/HMAC secrets, mTLS client-cert scoping), edge-stripped identity headers (`X-Forwarded-User`, `X-Auth-Request-*`, `X-Forwarded-Host`), internal virtual-host routing, DB/cache/message-queue role and isolation permissions, and shared volumes, registries, or object-store bucket policies.
+      3. **Query local offline reference docs first**: run `kb-search <service_or_protocol> --limit 8` (e.g. `kb-search redis postgres nginx --limit 8`) to inspect documented protocol boundaries, configuration pitfalls, and verification checklists before ad-hoc probing.
+      4. **Record verified topology & credentials**: stream every confirmed internal service endpoint, vhost, and credential/key finding into `$QIOQIO_FRONTIER_SINK` (`record_kind: "evidence"`, `"reopen_scope": "cross_surface"`) and seed newly reachable internal surfaces.

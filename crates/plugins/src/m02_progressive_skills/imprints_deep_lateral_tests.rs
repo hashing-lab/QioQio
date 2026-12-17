@@ -12,6 +12,7 @@ use super::*;
 const REENUM: &str = "post-foothold-reenum.yaml";
 const TRIAGE: &str = "privesc-and-escape-triage.yaml";
 const EXPLOIT_LOOKUP: &str = "privesc-exploit-lookup.yaml";
+const INTERNAL_BOUNDARY: &str = "internal-service-boundary-audit.yaml";
 
 #[derive(serde::Deserialize)]
 struct ImprintFile {
@@ -136,6 +137,10 @@ fn post_foothold_reenum_relaxed_triggers_fire_on_bannerless_identity_and_partial
         "/opt/tool/pspy64",
         "/opt/tool/lse.sh",
         "/opt/tool/deepce.sh",
+        "skill_load",
+        "deep-lateral-privesc",
+        "network-identity-host-audit",
+        "web-protocol-logic",
         "QIOQIO_FRONTIER_SINK",
     ] {
         assert!(cards[0].contains(needle), "card must mention {needle}");
@@ -528,5 +533,186 @@ fn privesc_escape_triage_cancels_once_handled_and_rearms_after_quiet_window() {
         &mut coord,
         "ssh user@10.0.0.32 'ls -la /var/run/docker.sock'",
         "srwxrwxrwx 1 root root 0 Jan  1 00:00 /var/run/docker.sock\n"
+    ));
+}
+
+#[test]
+fn internal_service_boundary_audit_fires_on_topology_and_dataplane_artifacts_only() {
+    let spec = load_single(INTERNAL_BOUNDARY);
+    assert_eq!(spec.id, "container_internal_service_boundary_audit");
+    assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
+    assert_eq!(spec.suppress_window_turns, Some(10));
+    assert_eq!(spec.max_fires_per_session, Some(3));
+
+    // Positive triggers: reverse-proxy upstreams/directives, internal vhosts, DB/cache/broker
+    // connection URIs, and internal secrets/config service endpoints.
+    for (command, output) in [
+        (
+            "cat /etc/nginx/conf.d/default.conf",
+            "location /api/ {\n    proxy_pass http://api:8080;\n}\n",
+        ),
+        (
+            "cat /etc/nginx/nginx.conf",
+            "upstream backend_pool {\n    server api-svc:8080;\n}\n",
+        ),
+        (
+            "cat /etc/nginx/sites-enabled/internal",
+            "server {\n    listen 8080;\n    server_name admin.internal;\n}\n",
+        ),
+        (
+            "env",
+            "DATABASE_URL=postgres://app:secret@pg:5432/prod\n",
+        ),
+        (
+            "env",
+            "REDIS_URL=redis://:cachepass@redis:6379/0\n",
+        ),
+        (
+            "cat /app/.env",
+            "MYSQL_URI=mysql://app:pw@mysql-db:3306/app\n",
+        ),
+        (
+            "cat /app/.env",
+            "BROKER_URL=amqp://worker:pw@rabbitmq:5672/%2f\n",
+        ),
+        (
+            "cat /app/.env",
+            "MONGO_URI=mongodb://mongo-primary:27017/app\n",
+        ),
+        (
+            "env",
+            "VAULT_ADDR=http://vault:8200\n",
+        ),
+        (
+            "env",
+            "CONSUL_HTTP_ADDR=http://consul:8500\n",
+        ),
+        (
+            "env",
+            "ETCDCTL_ENDPOINTS=http://etcd:2379\n",
+        ),
+    ] {
+        let mut coord = coord_for(INTERNAL_BOUNDARY);
+        exec(&mut coord, "bash_pty", &json!({"command": command}), output);
+        let cards = coord.render_for_turn(false, None);
+        assert_eq!(cards.len(), 1, "must fire for `{command}` output: {output}");
+        for needle in [
+            "skill_load",
+            "network-identity-host-audit",
+            "deep-lateral-privesc",
+            "kb-search",
+            "QIOQIO_FRONTIER_SINK",
+        ] {
+            assert!(cards[0].contains(needle), "card must mention {needle}");
+        }
+    }
+
+    // Negative cases: generic directory listings, plain external URLs, bare loopback addresses,
+    // and stock shell environments must stay silent.
+    for (command, output) in [
+        (
+            "ls /",
+            "bin\nboot\ndev\netc\nhome\nlib\nopt\nproc\nroot\nrun\nusr\nvar\n",
+        ),
+        (
+            "curl -s http://example.com/",
+            "<html><title>Example Domain</title><a href=\"http://example.com/\">more</a></html>\n",
+        ),
+        (
+            "echo 127.0.0.1",
+            "127.0.0.1\n",
+        ),
+        (
+            "curl -i http://localhost:8080/",
+            "HTTP/1.1 200 OK\nServer: nginx/1.24.0\n\nlocalhost ok\n",
+        ),
+        (
+            "env",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/bin\nHOME=/root\nPWD=/app\n",
+        ),
+    ] {
+        let mut coord = coord_for(INTERNAL_BOUNDARY);
+        assert!(
+            !fires(&mut coord, command, output),
+            "must stay silent for `{command}` output: {output}"
+        );
+    }
+}
+
+#[test]
+fn internal_service_boundary_audit_cancels_on_appendix_or_kb_search_and_rearms_after_window() {
+    let mut coord = coord_for(INTERNAL_BOUNDARY);
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "cat /etc/nginx/conf.d/default.conf"}),
+        "proxy_pass http://api:8080;\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 1);
+
+    // Loading the Stage-3 boundary appendix cancels the active card and opens the rolling quiet window.
+    exec(
+        &mut coord,
+        "skill_load",
+        &json!({
+            "name": "cyber-container",
+            "section": "appendix",
+            "appendix_name": "network-identity-host-audit"
+        }),
+        "## 4. Multi-Container Application & Data-Plane Trust Boundaries\nproxy_pass http://api:8080\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 0);
+    assert_eq!(coord.rule_states()[0].last_suppressed_turn, Some(0));
+    assert!(coord.render_for_turn(false, None).is_empty()); // -> turn 1
+
+    // Inside the 10-turn rolling window, a new lead stays silent.
+    assert!(!fires(
+        &mut coord,
+        "env",
+        "VAULT_ADDR=http://vault:8200\n"
+    )); // -> turn 2
+
+    // Turn 10 (`10 - 0 >= 10`): window elapsed, fresh lead fires (2nd of 3 session fires).
+    for _ in 0..8 {
+        assert!(coord.render_for_turn(false, None).is_empty());
+    }
+    assert!(fires(
+        &mut coord,
+        "env",
+        "DATABASE_URL=postgres://app:pw@pg:5432/prod\n"
+    ));
+
+    // Topic-relevant `kb-search` cancels an active card and never self-triggers on its own output.
+    let mut coord_kb = coord_for(INTERNAL_BOUNDARY);
+    exec(
+        &mut coord_kb,
+        "bash_pty",
+        &json!({"command": "env"}),
+        "REDIS_URL=redis://:pw@redis:6379/0\n",
+    );
+    assert_eq!(coord_kb.rule_states()[0].remaining_turns, 1);
+    exec(
+        &mut coord_kb,
+        "bash_pty",
+        &json!({"command": "kb-search redis --limit 8"}),
+        "/opt/cheatsheet/redis.md: redis://:pass@redis:6379/0\n",
+    );
+    assert_eq!(coord_kb.rule_states()[0].remaining_turns, 0);
+    assert_eq!(coord_kb.rule_states()[0].last_suppressed_turn, Some(0));
+    assert!(coord_kb.render_for_turn(false, None).is_empty());
+
+    // Unrelated early `kb-search` must NOT suppress a later internal data-plane lead.
+    let mut coord_unrelated = coord_for(INTERNAL_BOUNDARY);
+    exec(
+        &mut coord_unrelated,
+        "bash_pty",
+        &json!({"command": "kb-search xss --limit 8"}),
+        "/opt/cheatsheet/xss.md\n",
+    );
+    assert!(coord_unrelated.render_for_turn(false, None).is_empty());
+    assert!(fires(
+        &mut coord_unrelated,
+        "env",
+        "VAULT_ADDR=http://vault:8200\n"
     ));
 }

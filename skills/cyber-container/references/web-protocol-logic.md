@@ -38,3 +38,26 @@ Use this Stage-3 reference when auditing web applications, APIs, auth/session la
   3. Timing (`sleep`) or boolean status/branch side-channel.
   4. `Content-Length` / response-size differential encoding.
   5. Append to or inspect a readable application, access, or static log file.
+
+## 7. Document, Diagram & Media Rendering Parser Boundaries
+- **XML, SVG & Office parser hardening**: Verify XML, SVG, RSS/Atom, SAML, and Office-document parsers disable DTD processing, external entity resolution (XXE), and external XInclude/XSLT fetches by default.
+- **HTML-to-PDF, Markdown & diagram renderers**: Audit headless-browser, PDF-converter, LaTeX, diagram (Mermaid/Graphviz/PlantUML), and Markdown rendering pipelines for outbound network egress controls, `file://` / local-include restrictions, script sandboxing, and sanitization order.
+- **Media-processing & CLI wrapper pipelines**: Check ImageMagick/Ghostscript/FFmpeg/ExifTool security policies (coder/protocol allowlists and delegate restrictions) and verify wrapper code passes filenames via explicit argv arrays (`--` end-of-options separator) rather than shell interpolation or option-flag injection.
+
+## 8. Template & Expression-Evaluation Boundaries
+- **Data-vs-template separation**: Verify untrusted user input is supplied strictly as bound template variables rather than concatenated into template source strings, dynamic report/notification templates, or expression-language evaluators (Jinja2/Twig/Freemarker/Velocity/SpEL/OGNL/EL/JEXL).
+- **Strict sandbox & context minimization**: Where user-editable templates or formulas are required, confirm a logic-less engine or hardened sandbox is enforced, dangerous globals/reflection/class-loader helpers are removed from context, and execution/recursion quotas are bounded.
+
+## 9. File Upload, Archive Extraction & Write-Path Boundaries
+- **Canonical path & symlink validation**: Verify file-read, upload, and write handlers canonicalize the resolved destination (`realpath`) inside an allowlisted root AFTER normalization, rejecting `..` traversal, null bytes, alternate path separators, and symlinks pointing outside the allowed directory.
+- **Archive extraction validation**: Confirm ZIP/TAR/GZIP extractors validate every entry's resolved destination path against the staging root, reject absolute paths, parent-directory traversal, and external symlinks/hardlinks, and enforce file-count and decompressed-size limits.
+- **Writable storage vs executable/template/config isolation**: Verify writable upload, temp, and cache directories stay strictly separated from executable webroots, template search paths, plugin loaders, and config files, and serve untrusted uploads with safe headers (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, isolated origin/CSP).
+
+## 10. OAuth2, OIDC & JWT Key-Resolution Flow Boundaries
+- **Key-resolution header allowlists**: Verify JWT verifiers never pass `kid` into unvalidated file paths, SQL queries, or remote lookups, and reject or strictly allowlist `jku`, `x5u`, `jwk`, and `x5c` headers against trusted issuer key sets.
+- **Exact `redirect_uri`, `state` & PKCE enforcement**: Confirm authorization servers perform exact character-for-character `redirect_uri` matching (blocking wildcards, path-traversal normalization, and subdomain mismatches), bind single-use `state`/OIDC `nonce` values to the session, and enforce PKCE (`S256`) on public/SPA clients.
+- **Token scope, audience & identity-binding checks**: Verify resource servers enforce `aud`, `iss`, client ID (`azp`), `scope`, and token type (`access_token` vs `id_token` vs `refresh_token`) per endpoint, and confirm SSO/account-linking callbacks verify ownership before binding external identities.
+
+## 11. Multi-Step Chained Boundary Auditing
+- **Correlate read-only leaks with control-plane boundaries**: When config files, source dumps, error traces, or debug responses surface application internals, systematically map them onto auth signing keys, reverse-proxy/vhost routing, template/parser/write-path handlers, and backend data-plane services (`skill_load(name="cyber-container", section="appendix", appendix_name="network-identity-host-audit")`) instead of auditing each endpoint in isolation.
+- **Targeted offline reference lookup**: Whenever concrete frameworks, parser libraries, identity providers, or protocol components appear in headers, configs, or source, query `kb-search <component> <version_or_protocol> --limit 8` to pull documented boundary checks, version quirks, and checklists before broad probing.
