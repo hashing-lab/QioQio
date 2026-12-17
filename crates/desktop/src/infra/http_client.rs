@@ -21,9 +21,9 @@ mod subscriptions;
 mod telemetry;
 
 pub use gateway_types::{
-    CreateGatewayProviderRequest, ExtensionPairSession, GatewayApprovalsSnapshot,
-    GatewayCapabilitiesSummary, GatewayCapabilityApproval, GatewayMcpSummary,
-    GatewayProviderSummary, GatewaySkillSummary, UpdateGatewayProviderRequest,
+    CreateGatewayProviderRequest, ExtensionPairSession, ExtensionResearchStatusSummary,
+    GatewayApprovalsSnapshot, GatewayCapabilitiesSummary, GatewayCapabilityApproval,
+    GatewayMcpSummary, GatewayProviderSummary, GatewaySkillSummary, UpdateGatewayProviderRequest,
 };
 pub use ping_protocol::{
     PingRequestSpec, ProviderPingResult, build_ping_request_spec, parse_ping_response,

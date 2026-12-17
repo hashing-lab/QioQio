@@ -118,6 +118,20 @@ impl LiveTurnHandle {
         let _ = self.input.send(LocalSessionInput::Cancel);
     }
 
+    /// Sends a non-destructive mid-run steering prompt to the active leader turn without
+    /// cancelling running tool waves or subagents.
+    pub fn send_steer(&self, prompt: &str) -> bool {
+        let trimmed = prompt.trim();
+        !trimmed.is_empty()
+            && self.is_turn
+            && self
+                .input
+                .send(LocalSessionInput::Steer {
+                    prompt: trimmed.to_owned(),
+                })
+                .is_ok()
+    }
+
     pub fn resolve(&self, request_id: &str, choice: Option<usize>) -> bool {
         self.input.send(LocalSessionInput::Resolve {
             request_id: request_id.to_owned(),

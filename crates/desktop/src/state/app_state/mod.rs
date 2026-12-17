@@ -31,8 +31,8 @@ use crate::infra::git::{
 };
 use crate::infra::http_client::{
     AgentHttpClient, CreateGatewayProviderRequest, ExtensionPairSession,
-    GatewayCapabilitiesSummary, GatewayCapabilityApproval, GatewayProviderSummary, MockHttpMode,
-    ProbeResponse, UpdateGatewayProviderRequest,
+    ExtensionResearchStatusSummary, GatewayCapabilitiesSummary, GatewayCapabilityApproval,
+    GatewayProviderSummary, MockHttpMode, ProbeResponse, UpdateGatewayProviderRequest,
 };
 use crate::infra::logging::TracingRingBuffer;
 use crate::infra::service::{
@@ -591,6 +591,9 @@ pub struct DesktopStore {
     pub blackboard_expanded: bool,
     pub(crate) child_review_expanded: bool,
     pub blackboard_ui: BlackboardUiState,
+    pub research_expanded: bool,
+    pub research_ui: ResearchUiState,
+    pub draft_research_tier: ResearchTier,
     pub focused_event_id: Option<String>,
     pub dev_panel_tab: DevPanelTab,
     pub terminal_open: bool,
@@ -770,6 +773,7 @@ pub struct DesktopStore {
     pub live_agents: Vec<qioqio_contract::api::Agent>,
     pub live_capabilities: Option<GatewayCapabilitiesSummary>,
     pub live_extension_pairs: Vec<ExtensionPairSession>,
+    pub live_research_extension_status: Option<ExtensionResearchStatusSummary>,
     pub live_endpoints: Vec<qioqio_contract::api::EndpointConfig>,
     pub live_bypass: Option<qioqio_contract::api::BypassSnapshot>,
     pub live_integrations_error: Option<String>,
@@ -840,6 +844,7 @@ mod next_suggestion;
 mod oauth_and_env;
 mod presets;
 mod remote_ssh_and_hub;
+mod research;
 mod summary_and_schedule;
 mod threads;
 mod turn_projection;
@@ -851,6 +856,7 @@ pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
+pub use research::{ResearchChannelReadiness, ResearchUiState};
 mod schedule_review;
 mod schedule_notices;
 use schedule_notices::ScheduleNoticeState;

@@ -29,13 +29,17 @@ pub struct LocalSessionStart {
     pub action: LocalSessionAction,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LocalSessionInput {
     MessageChild {
         session_id: String,
         request_id: String,
         message: String,
+    },
+    #[serde(rename = "steer")]
+    Steer {
+        prompt: String,
     },
     Resolve {
         request_id: String,
@@ -135,4 +139,24 @@ pub enum ChildDelivery {
     Unavailable,
     ReadOnly,
     Rejected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steer_input_roundtrips_compact_wire_json() {
+        let input = LocalSessionInput::Steer {
+            prompt: "Focus on primary RFC specs and skip blog recaps".to_owned(),
+        };
+        let encoded = serde_json::to_string(&input).expect("serialize steer");
+        assert!(encoded.contains(r#""action":"steer""#), "encoded={encoded}");
+        assert!(
+            encoded.contains(r#""prompt":"Focus on primary RFC specs and skip blog recaps""#),
+            "encoded={encoded}"
+        );
+        let decoded: LocalSessionInput = serde_json::from_str(&encoded).expect("deserialize steer");
+        assert_eq!(decoded, input);
+    }
 }

@@ -221,14 +221,12 @@ impl ChildThreads {
         request: &str,
         delivery: ChildDelivery,
     ) -> Option<ChildKey> {
-        let Some((key, child)) = self.threads.iter_mut().find(|(k, c)| {
+        let (key, child) = self.threads.iter_mut().find(|(k, c)| {
             k.parent == parent
                 && k.turn == turn
                 && c.session_id.as_deref() == Some(session)
                 && c.pending.as_deref() == Some(request)
-        }) else {
-            return None;
-        };
+        })?;
         if child.status.closed() {
             return None;
         }
@@ -363,6 +361,7 @@ impl DesktopStore {
         self.child_review_expanded = false;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+        self.research_expanded = false;
         true
     }
 

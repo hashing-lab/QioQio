@@ -149,7 +149,9 @@ fn activate(app: &Entity<AppState>, item: &DockItem, cx: &mut App) {
         s.store.activate_dock_item(item.clone());
         match item {
             DockItem::Tool(RightDockTab::Files | RightDockTab::Diff) => s.refresh_live_git_diff(cx),
-            DockItem::Tool(RightDockTab::Blackboard | RightDockTab::SessionTree) => {
+            DockItem::Tool(
+                RightDockTab::Blackboard | RightDockTab::Research | RightDockTab::SessionTree,
+            ) => {
                 s.refresh_local_blackboard(cx)
             }
             _ => {}
@@ -166,6 +168,7 @@ fn build_menu(app: &Entity<AppState>, show_dev: bool, cx: &App) -> ContextMenuBu
         RightDockTab::Files,
         RightDockTab::Diff,
         RightDockTab::Blackboard,
+        RightDockTab::Research,
         RightDockTab::SessionTree,
         RightDockTab::DevPanel,
     ] {
@@ -265,6 +268,7 @@ fn item_label(
                 RightDockTab::Files => (tr(locale, "Files", "文件"), IconName::FolderOpen),
                 RightDockTab::Diff => (tr(locale, "Git changes", "Git 变更"), IconName::Diff),
                 RightDockTab::Blackboard => (tr(locale, "Blackboard", "黑板"), IconName::Database),
+                RightDockTab::Research => (tr(locale, "Research", "研究"), IconName::BookOpen),
                 RightDockTab::SessionTree => {
                     (tr(locale, "Event tree", "事件树"), IconName::GitBranch)
                 }

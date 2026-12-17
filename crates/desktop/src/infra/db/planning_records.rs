@@ -370,6 +370,31 @@ impl DesktopDb {
         Ok(())
     }
 
+    pub(crate) fn save_schedule_review_link(
+        &self, run_id: &str, link: &crate::state::app_state::ScheduleReviewLink,
+    ) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schedule_review_links(run_id,payload_json,created_at_ms)
+             SELECT ?1,?2,?3 WHERE EXISTS (SELECT 1 FROM local_schedule_runs WHERE run_id=?1)",
+            params![run_id, serde_json::to_string(link)?, chrono::Utc::now().timestamp_millis()],
+        )?;
+        conn.execute("DELETE FROM schedule_review_links WHERE run_id NOT IN (SELECT run_id FROM local_schedule_runs)", [])?;
+        Ok(())
+    }
+
+    pub(crate) fn load_schedule_review_links(&self)
+        -> Result<std::collections::HashMap<String, crate::state::app_state::ScheduleReviewLink>>
+    {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT links.run_id,links.payload_json FROM schedule_review_links links
+            INNER JOIN local_schedule_runs runs ON runs.run_id=links.run_id LIMIT 100")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (id, payload) = row?;
+            Ok((id, serde_json::from_str(&payload)?))
+        }).collect()
+    }
 }
 
 #[cfg(test)]
@@ -486,33 +511,5 @@ mod schedule_durability_tests {
         assert_eq!(pending[0].2.status, ScheduleRunStatus::Succeeded);
         b.remove_schedule_receipt(endpoint, "s", "run-1").unwrap();
         assert!(b.load_schedule_receipts(endpoint).unwrap().is_empty());
-    }
-}
-
-impl DesktopDb {
-    pub(crate) fn save_schedule_review_link(
-        &self, run_id: &str, link: &crate::state::app_state::ScheduleReviewLink,
-    ) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schedule_review_links(run_id,payload_json,created_at_ms)
-             SELECT ?1,?2,?3 WHERE EXISTS (SELECT 1 FROM local_schedule_runs WHERE run_id=?1)",
-            params![run_id, serde_json::to_string(link)?, chrono::Utc::now().timestamp_millis()],
-        )?;
-        conn.execute("DELETE FROM schedule_review_links WHERE run_id NOT IN (SELECT run_id FROM local_schedule_runs)", [])?;
-        Ok(())
-    }
-
-    pub(crate) fn load_schedule_review_links(&self)
-        -> Result<std::collections::HashMap<String, crate::state::app_state::ScheduleReviewLink>>
-    {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("SELECT links.run_id,links.payload_json FROM schedule_review_links links
-            INNER JOIN local_schedule_runs runs ON runs.run_id=links.run_id LIMIT 100")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        rows.map(|row| {
-            let (id, payload) = row?;
-            Ok((id, serde_json::from_str(&payload)?))
-        }).collect()
     }
 }

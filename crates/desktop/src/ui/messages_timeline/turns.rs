@@ -729,6 +729,7 @@ fn render_markdown_chunk_group(
     app_state: &Entity<AppState>,
     id_prefix: &str,
     markdown: &str,
+    research_source_count: usize,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -742,10 +743,11 @@ fn render_markdown_chunk_group(
             MarkdownSegment::Prose(chunk) => div()
                 .w_full()
                 .min_w_0()
-                .child(render_selectable_markdown_chunk(
+                .child(render_selectable_markdown_chunk_with_citations(
                     &st_tbl,
                     &format!("asst-md-{id_prefix}-{idx}"),
                     chunk,
+                    research_source_count,
                     palette.fonts.body,
                     palette.text_primary,
                     gpui_kit::relative(1.65),
@@ -785,6 +787,8 @@ pub(super) fn render_assistant_turn(
     tokens_out: u64,
     cached_tokens: u64,
     cost_usd: f64,
+    research_source_count: usize,
+    show_report_cta: bool,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -985,6 +989,7 @@ pub(super) fn render_assistant_turn(
                                     app_state,
                                     &format!("{id}-{seg_id}"),
                                     &text,
+                                    research_source_count,
                                     highlighter,
                                     palette,
                                     locale,
@@ -1027,6 +1032,7 @@ pub(super) fn render_assistant_turn(
                             app_state,
                             id,
                             markdown,
+                            research_source_count,
                             highlighter,
                             palette,
                             locale,
@@ -1041,6 +1047,58 @@ pub(super) fn render_assistant_turn(
                 0.2,
                 900,
             ))
+        })
+        .when(!is_streaming && show_report_cta, |this| {
+            let st_open_rep = app_state.clone();
+            let st_open_src = app_state.clone();
+            this.child(
+                h_flex()
+                    .id(ElementId::Name(format!("turn-research-cta-{id}").into()))
+                    .pt_1()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        action_button(
+                            ElementId::Name(format!("turn-open-report-{id}").into()),
+                            tr(locale, "Open Research Report", "打开研究报告"),
+                            ControlTone::Secondary,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::FileText))
+                        .on_click(move |_, _, cx| {
+                            st_open_rep.update(cx, |s, cx| {
+                                s.store
+                                    .open_research_panel(Some(crate::state::ResearchSubTab::Report));
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .when(research_source_count > 0, |row| {
+                        row.child(
+                            action_button(
+                                ElementId::Name(format!("turn-open-sources-{id}").into()),
+                                match locale {
+                                    Locale::ZhCn => format!("查看来源 ({research_source_count})"),
+                                    Locale::EnUs => format!("Sources ({research_source_count})"),
+                                },
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::Globe))
+                            .on_click(move |_, _, cx| {
+                                st_open_src.update(cx, |s, cx| {
+                                    s.store.open_research_panel(Some(
+                                        crate::state::ResearchSubTab::Sources,
+                                    ));
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    })
+                    .test_support(),
+            )
         })
         // Minimalist Completed Assistant Footer (hidden during streaming)
         .when(!is_streaming, |this| {

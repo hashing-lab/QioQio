@@ -6,6 +6,16 @@ pub fn render_integrations_view(
     palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
+    render_integrations_view_with_inputs(app_state, None, palette, cx)
+}
+
+/// Primary `Integrations` surface with optional form inputs for Web Research endpoints.
+pub fn render_integrations_view_with_inputs(
+    app_state: &Entity<AppState>,
+    inputs: Option<&WorkspaceViewInputs<'_>>,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let active_tab = store.integrations_tab;
     let caps = store.live_capabilities.clone();
@@ -602,6 +612,13 @@ pub fn render_integrations_view(
                                                 )
                                         })),
                                 )
+                                .child(render_web_research_settings_section(
+                                    app_state,
+                                    inputs,
+                                    palette,
+                                    int_locale,
+                                    cx,
+                                ))
                                 .into_any_element()
                             }
                             IntegrationsTab::Endpoints => v_flex()

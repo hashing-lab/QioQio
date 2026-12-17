@@ -171,3 +171,23 @@ pub struct GatewayApprovalsSnapshot {
     #[serde(default)]
     pub recent: Vec<GatewayCapabilityApproval>,
 }
+
+/// Live browser extension research readiness from `GET /api/v1/research/extension-status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionResearchStatusSummary {
+    #[serde(default)]
+    pub paired: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub research_enabled: bool,
+    #[serde(default)]
+    pub last_heartbeat_ms: Option<u64>,
+    #[serde(default)]
+    pub active_web_ai_sites: Vec<String>,
+    #[serde(default)]
+    pub pending_tasks: usize,
+    #[serde(default)]
+    pub in_flight_tasks: usize,
+}

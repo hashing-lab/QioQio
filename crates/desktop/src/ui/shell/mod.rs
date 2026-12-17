@@ -33,7 +33,7 @@ use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::window_drag::use_unified_top_titlebar;
 use crate::ui::workspace_views::{
-    WorkspaceViewInputs, render_integrations_view, render_resources_view, render_settings_view,
+    WorkspaceViewInputs, render_resources_view, render_settings_view,
 };
 
 mod bindings;
@@ -123,6 +123,11 @@ pub struct DesktopShell {
     blackboard_note_input: Entity<InputState>,
     blackboard_value_input: Entity<InputState>,
     blackboard_search_input: Entity<InputState>,
+    research_search_input: Entity<InputState>,
+    research_deepseek_url_input: Entity<InputState>,
+    research_searxng_url_input: Entity<InputState>,
+    research_custom_url_input: Entity<InputState>,
+    research_blocked_domains_input: Entity<InputState>,
     model_search_input: Entity<InputState>,
     project_search_input: Entity<InputState>,
     branch_search_input: Entity<InputState>,
@@ -287,6 +292,11 @@ impl Render for DesktopShell {
             && right_dock_tab == RightDockTab::Blackboard
             && !store.approvals_drawer_open
             && store.blackboard_expanded;
+        let research_expanded = primary_mode == PrimaryMode::Workspace
+            && right_dock_open
+            && right_dock_tab == RightDockTab::Research
+            && !store.approvals_drawer_open
+            && store.research_expanded;
         let child_review_expanded = primary_mode == PrimaryMode::Workspace
             && right_dock_open
             && right_dock_tab == RightDockTab::ChildConversation
@@ -298,7 +308,7 @@ impl Render for DesktopShell {
             && !store.approvals_drawer_open
             && file_preview == Some(true);
         let dock_review_expanded =
-            file_expanded || diff_review_expanded || blackboard_expanded || child_review_expanded;
+            file_expanded || diff_review_expanded || blackboard_expanded || child_review_expanded || research_expanded;
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
         let is_empty_thread = store.active_timeline().is_empty();
@@ -335,6 +345,7 @@ impl Render for DesktopShell {
                 diff_review_expanded,
                 blackboard_expanded,
                 child_review_expanded,
+                research_expanded,
                 locale,
             },
             &palette,
@@ -407,7 +418,12 @@ impl Render for DesktopShell {
                     window,
                     cx,
                 ))
-                .child(render_empty_quick_actions(&self.app_state, &palette, cx))
+                .child(render_empty_quick_actions(
+                    &self.app_state,
+                    &self.composer_input,
+                    &palette,
+                    cx,
+                ))
         } else {
             v_flex()
                 .id("ws-chat-drop-zone")
@@ -559,6 +575,10 @@ impl Render for DesktopShell {
                     code_font_stepper_focus: None,
                     ui_font_search: None,
                     modules_search: None,
+                    research_deepseek_url: None,
+                    research_searxng_url: None,
+                    research_custom_url: None,
+                    research_blocked_domains: None,
                     resolved_ui_typography: None,
                 },
                 &palette,
@@ -567,7 +587,33 @@ impl Render for DesktopShell {
             )
             .into_any_element(),
             PrimaryMode::Integrations => {
-                render_integrations_view(&self.app_state, &palette, cx).into_any_element()
+                crate::ui::workspace_views::render_integrations_view_with_inputs(
+                    &self.app_state,
+                    Some(&WorkspaceViewInputs {
+                        provider_name: &self.provider_name_input,
+                        provider_url: &self.provider_url_input,
+                        add_provider_key: &self.add_provider_key_input,
+                        provider_test_model: &self.provider_test_model_input,
+                        provider_key: &self.provider_key_input,
+                        provider_search: &self.provider_search_input,
+                        oauth_code: &self.oauth_code_input,
+                        dry_run_model: &self.dry_run_model_input,
+                        remote_ws_url: &self.remote_ws_url_input,
+                        remote_ws_token: &self.remote_ws_token_input,
+                        font_stepper_focus: None,
+                        code_font_stepper_focus: None,
+                        ui_font_search: None,
+                        modules_search: None,
+                        research_deepseek_url: Some(&self.research_deepseek_url_input),
+                        research_searxng_url: Some(&self.research_searxng_url_input),
+                        research_custom_url: Some(&self.research_custom_url_input),
+                        research_blocked_domains: Some(&self.research_blocked_domains_input),
+                        resolved_ui_typography: None,
+                    }),
+                    &palette,
+                    cx,
+                )
+                .into_any_element()
             }
             PrimaryMode::Settings => render_settings_view(
                 &self.app_state,
@@ -586,6 +632,10 @@ impl Render for DesktopShell {
                     code_font_stepper_focus: Some(&self.code_font_stepper_focus),
                     ui_font_search: Some(&self.ui_font_search_input),
                     modules_search: Some(&self.modules_search_input),
+                    research_deepseek_url: Some(&self.research_deepseek_url_input),
+                    research_searxng_url: Some(&self.research_searxng_url_input),
+                    research_custom_url: Some(&self.research_custom_url_input),
+                    research_blocked_domains: Some(&self.research_blocked_domains_input),
                     resolved_ui_typography: Some(&resolved_ui_typography),
                 },
                 &palette,

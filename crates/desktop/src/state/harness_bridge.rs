@@ -90,6 +90,13 @@ pub enum HarnessUiDelta {
         layer: BlackboardLayer,
         author: String,
     },
+    SteeringInjected {
+        thread_id: String,
+        turn_id: String,
+        content: String,
+        source: String,
+        is_historical: bool,
+    },
     TurnComplete {
         thread_id: String,
         turn_id: String,
@@ -291,6 +298,19 @@ impl HarnessSessionBridge {
             .send(ClientFrame::FollowUp {
                 prompt: prompt.into(),
                 attachments,
+            })
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
+    pub fn send_steer(
+        &self,
+        target_agent: Option<String>,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::Steer {
+                target_agent,
+                message: message.into(),
             })
             .map_err(|_| anyhow!("harness bridge channel closed"))
     }
@@ -505,6 +525,15 @@ pub fn translate_server_frame_with_baseline(
                     layer,
                     author: author.as_str().to_owned(),
                 }],
+                EventPayload::SteeringInject { content, source } => {
+                    vec![HarnessUiDelta::SteeringInjected {
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        content,
+                        source,
+                        is_historical,
+                    }]
+                }
                 EventPayload::ToolCall {
                     call_id,
                     tool_name,

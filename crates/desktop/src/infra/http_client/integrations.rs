@@ -6,7 +6,8 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use super::{
-    AgentHttpClient, ExtensionPairSession, GatewayApprovalsSnapshot, GatewayCapabilitiesSummary,
+    AgentHttpClient, ExtensionPairSession, ExtensionResearchStatusSummary,
+    GatewayApprovalsSnapshot, GatewayCapabilitiesSummary,
 };
 
 impl AgentHttpClient {
@@ -217,5 +218,37 @@ impl AgentHttpClient {
             return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
         }
         Ok(())
+    }
+
+    /// Queries live browser extension research readiness (`GET /api/v1/research/extension-status`).
+    pub async fn fetch_research_extension_status(&self) -> Result<ExtensionResearchStatusSummary> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/v1/research/extension-status";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.get(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        let elapsed = started.elapsed().as_millis() as u64;
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            self.push_trace("GET", endpoint, status, elapsed, "failed");
+            return Err(anyhow!("GET {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let snap: ExtensionResearchStatusSummary = resp
+            .json()
+            .await
+            .context("decode ExtensionResearchStatusSummary")?;
+        self.push_trace(
+            "GET",
+            endpoint,
+            status,
+            elapsed,
+            if snap.online { "online" } else { "offline" },
+        );
+        Ok(snap)
     }
 }

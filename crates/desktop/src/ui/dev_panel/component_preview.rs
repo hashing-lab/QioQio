@@ -202,7 +202,7 @@ impl RenderOnce for ComponentPreview {
                                 move |choice, _, cx| update(&segment, cx, |s| s.segment = choice),
                             ))
                             .child(numeric_stepper(
-                                "preview-stepper", &format!("{} px", v.count), v.count > 14, v.count < 20, p,
+                                "preview-stepper", format!("{} px", v.count), v.count > 14, v.count < 20, p,
                                 move |_, cx| update(&dec, cx, |s| s.count = s.count.saturating_sub(1).max(14)),
                                 move |_, cx| update(&inc, cx, |s| s.count = s.count.saturating_add(1).min(20)),
                             )),

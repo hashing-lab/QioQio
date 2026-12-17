@@ -1241,6 +1241,7 @@ impl AppState {
     pub fn refresh_env_self_check(&mut self, cx: &mut Context<Self>) {
         if !self.store.config.use_in_memory_db {
             self.check_runtime_consistency(cx);
+            self.refresh_research_extension_status(cx);
         }
         self.store.env_check_running = true;
         cx.notify();

@@ -45,8 +45,8 @@ impl DesktopStore {
         }) else { return };
         let TimelineItem::AssistantTurn { work_log, .. } = &timeline[position] else { return };
         let checkpoint = timeline[..position].iter().rev()
-            .skip_while(|item| matches!(item, TimelineItem::UserMessage { .. }))
-            .next().and_then(|item| {
+            .find(|item| !matches!(item, TimelineItem::UserMessage { .. }))
+            .and_then(|item| {
                 let TimelineItem::CheckpointMarker { id, turn_index, .. } = item else { return None };
                 self.diffs.get(thread_id)?.iter().any(|file| file.checkpoint_turn == Some(*turn_index))
                     .then(|| (id.clone(), *turn_index))

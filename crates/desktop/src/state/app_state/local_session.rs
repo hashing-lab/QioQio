@@ -46,6 +46,7 @@ impl DesktopStore {
                 );
                 if self.active_thread_id.as_deref() == Some(thread_id) {
                     self.blackboard_ui.invalidate();
+                    self.research_ui.invalidate();
                 }
             }
             LocalSessionOutput::LocalApproval { approval } => {

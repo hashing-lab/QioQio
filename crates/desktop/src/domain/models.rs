@@ -1211,6 +1211,7 @@ pub enum RightDockTab {
     #[default]
     Diff,
     Blackboard,
+    Research,
     SessionTree,
     DevPanel,
 }

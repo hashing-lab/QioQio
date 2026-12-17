@@ -113,6 +113,25 @@ impl DesktopStore {
                     let bb_key = (!entry.target.trim().is_empty()).then(|| entry.target.clone());
                     self.record_blackboard_mutation(&thread_id, bb_key);
                 }
+                if entry.status != ToolStatus::Running {
+                    self.record_research_challenge_if_any(
+                        &thread_id,
+                        &entry.title,
+                        &entry.detail_output,
+                    );
+                    let low_title = entry.title.to_ascii_lowercase();
+                    if low_title.contains("web_")
+                        || low_title.contains("browser_research")
+                        || low_title.contains("frontier")
+                        || entry.target.contains(".qioqio/research")
+                        || entry.target.ends_with("report.md")
+                    {
+                        self.research_ui.invalidate();
+                        if entry.target.contains("report.md") || low_title.contains("frontier") {
+                            self.maybe_auto_open_deep_research_report(&thread_id);
+                        }
+                    }
+                }
                 if entry.title == "switch_scenario"
                     && entry.status == ToolStatus::Success
                     && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)
@@ -294,6 +313,8 @@ impl DesktopStore {
                 if projection.is_some() {
                     self.reconcile_thread_projection_from_runtime(&thread_id);
                 }
+                self.research_ui.invalidate();
+                self.maybe_auto_open_deep_research_report(&thread_id);
                 self.refresh_db_stats();
             }
             LiveTurnEvent::TurnError {

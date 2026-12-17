@@ -84,6 +84,8 @@ pub(super) struct SummaryOverview {
     files: bool,
     terminal: bool,
     modules: usize,
+    research_report: bool,
+    research_sources: usize,
     pub(super) subagents: Vec<OverviewRecord>,
     pub(super) artifacts: Vec<OverviewRecord>,
 }
@@ -110,6 +112,11 @@ impl SummaryOverview {
                     .collect()
             })
             .unwrap_or_default();
+        let research_snap = if store.active_research_tier().is_active() {
+            Some(store.active_research_snapshot())
+        } else {
+            None
+        };
         let mut overview = Self {
             owner: Some(thread.id.clone()),
             files: !indexed.is_empty()
@@ -136,6 +143,10 @@ impl SummaryOverview {
             } else {
                 0
             },
+            research_report: research_snap
+                .as_ref()
+                .is_some_and(crate::state::research::ResearchPanelSnapshot::has_report),
+            research_sources: research_snap.as_ref().map_or(0, |s| s.sources.len()),
             ..Self::default()
         };
 
@@ -342,7 +353,48 @@ pub(super) fn render_entries(
             }),
         );
     }
-    (overview.files || overview.terminal || overview.modules > 0)
+    if overview.research_report || overview.research_sources > 0 {
+        let app = app.clone();
+        let owner = owner.clone();
+        let open_report = overview.research_report;
+        let label = if open_report {
+            tr(locale, "Research Report", "研究报告").to_owned()
+        } else {
+            match locale {
+                Locale::ZhCn => format!("研究来源 · {}", overview.research_sources),
+                Locale::EnUs => format!("Research · {}", overview.research_sources),
+            }
+        };
+        column = column.child(
+            action_button(
+                "summary-overview-research",
+                label,
+                ControlTone::Ghost,
+                ControlSize::Compact,
+                palette,
+            )
+            .icon(Icon::new(IconName::BookOpen))
+            .on_click(move |_, _, cx| {
+                app.update(cx, |state, cx| {
+                    if state.store.active_thread_id.as_deref() == Some(owner.as_str()) {
+                        state.store.summary_expand.narrow_overlay_expanded = false;
+                        let target_sub = if open_report {
+                            crate::state::ResearchSubTab::Report
+                        } else {
+                            crate::state::ResearchSubTab::Sources
+                        };
+                        state.store.open_research_panel(Some(target_sub));
+                        cx.notify();
+                    }
+                });
+            }),
+        );
+    }
+    (overview.files
+        || overview.terminal
+        || overview.modules > 0
+        || overview.research_report
+        || overview.research_sources > 0)
         .then(|| column.test_support().into_any_element())
 }
 
@@ -352,6 +404,7 @@ fn show_files(state: &mut AppState) {
     state.store.right_dock_tab = RightDockTab::Files;
     state.store.diff_review_expanded = false;
     state.store.blackboard_expanded = false;
+    state.store.research_expanded = false;
 }
 
 fn activate_record(
@@ -392,6 +445,18 @@ fn activate_record(
         Destination::File { path, workspace } => {
             app.update(cx, |state, cx| {
                 if state.store.active_workdir().as_deref() != Some(workspace.as_path()) {
+                    return;
+                }
+                let lower = path.to_ascii_lowercase();
+                if lower.ends_with(".md")
+                    && (lower.contains(".qioqio/research/") || lower.ends_with("report.md"))
+                    && state.store.active_research_snapshot().has_report()
+                {
+                    state.store.summary_expand.narrow_overlay_expanded = false;
+                    state
+                        .store
+                        .open_research_panel(Some(crate::state::ResearchSubTab::Report));
+                    cx.notify();
                     return;
                 }
                 let scoped = workspace

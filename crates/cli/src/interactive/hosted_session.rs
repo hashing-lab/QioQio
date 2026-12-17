@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardOp, BlackboardQuery,
-    EventEnvelope, EventPayload, ExecutorKind, ExecutorKindTag, SessionId,
+    EventEnvelope, EventPayload, ExecutorKind, ExecutorKindTag, SessionId, SteeringMessage,
 };
 use qioqio_daemon::local_session::{
     LocalApproval, LocalBlackboardEntry, LocalSessionAction, LocalSessionInput, LocalSessionOutput,
@@ -222,6 +222,15 @@ impl LocalHost {
                     if let Some(LocalSessionInput::MessageChild { session_id, request_id, message }) = control {
                         let delivery = children.send(&session_id, &request_id, &self.redactor.redact_str(&message)).await;
                         write_line(&LocalSessionOutput::LocalChildReceipt { session_id, request_id, delivery })?;
+                    } else if let Some(LocalSessionInput::Steer { prompt }) = control {
+                        let trimmed = prompt.trim();
+                        if !trimmed.is_empty() {
+                            let redacted = self.redactor.redact_str(trimmed);
+                            self.controller
+                                .session()
+                                .push_steering(SteeringMessage::new(redacted, "user"))
+                                .await?;
+                        }
                     } else if resolve_control(control, &mut approvals) {
                         cancelled = true;
                         self.controller.cancel_turn().await?;
@@ -476,7 +485,7 @@ fn resolve_control(
             }
             false
         }
-        Some(LocalSessionInput::MessageChild { .. }) => false,
+        Some(LocalSessionInput::MessageChild { .. } | LocalSessionInput::Steer { .. }) => false,
         Some(LocalSessionInput::Cancel) | None => {
             true
         }

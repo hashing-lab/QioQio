@@ -492,10 +492,16 @@ fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
     };
     ui.click(cx, "set-lang-btn");
     ui.click(cx, other);
-    assert_ne!(ui.store_read(cx, |s| s.active_locale()), before_loc);
+    assert_ne!(
+        ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale),
+        before_loc
+    );
     ui.click(cx, "set-lang-btn");
     ui.click(cx, original);
-    assert_eq!(ui.store_read(cx, |s| s.active_locale()), before_loc);
+    assert_eq!(
+        ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale),
+        before_loc
+    );
 
     for (control, theme) in [
         ("set-theme-variant-midnight", ThemePreference::QioQioMidnight),
@@ -6953,7 +6959,7 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
     let clipboard = |cx: &mut gpui_kit::TestAppContext| {
         cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default()
     };
-    ui.store_update(cx, |s| s.clear_toasts());
+    ui.store_update(cx, qioqio_desktop::state::DesktopStore::clear_toasts);
     let original = ui.bounds(cx, copy);
     ui.click(cx, copy);
     assert_eq!(clipboard(cx), "I will read thread_row.rs next.");

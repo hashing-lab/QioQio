@@ -246,7 +246,9 @@ pub fn render_composer(
     let st_down = app_state.clone();
     let st_stop = app_state.clone();
     let st_send = app_state.clone();
+    let st_steer = app_state.clone();
     let input_for_send = composer_input.clone();
+    let input_for_steer = composer_input.clone();
     let inp_up = composer_input.clone();
     let inp_down = composer_input.clone();
     let inp_paste = composer_input.clone();
@@ -263,6 +265,10 @@ pub fn render_composer(
     let inp_ghost_accept = composer_input.clone();
     // Slash commands can execute immediately; don't advertise them as queued messages.
     let can_queue = can_send && !draft.trim_start().starts_with('/');
+    let can_steer = is_working
+        && !compacting_active_thread
+        && !draft.trim().is_empty()
+        && !draft.trim_start().starts_with('/');
     let queue_followup = can_queue && (is_working || compacting_active_thread);
     let send_label = if queue_followup {
         tr(locale, "Queue follow-up", "排队发送")
@@ -329,6 +335,15 @@ pub fn render_composer(
         *palette,
         locale,
         cx,
+    );
+    let research_tier = store.active_research_tier();
+    let research_popover = build_research_popover(
+        app_state,
+        research_tier,
+        timeline_scroll_y,
+        picker_trigger_max_w,
+        *palette,
+        locale,
     );
     let ctx_ring_popover = build_context_ring_popover(
         app_state,
@@ -755,7 +770,8 @@ pub fn render_composer(
                                                 }),
                                         )
                                         .child(backend_popover)
-                                        .child(mode_popover),
+                                        .child(mode_popover)
+                                        .child(research_popover),
                                 )
                                 .child(
                                     h_flex()
@@ -786,6 +802,46 @@ pub fn render_composer(
                                                 }),
                                             )
                                         })
+                                        .when(can_steer, |row| {
+                                            let steer_tip = tr(
+                                                locale,
+                                                "Steer running turn without cancelling active subagents",
+                                                "无损纠偏运行中回合，不中断在途子任务",
+                                            );
+                                            row.child(
+                                                action_button(
+                                                    "cmp-steer-btn",
+                                                    tr(locale, "Steer", "纠偏"),
+                                                    ControlTone::Primary,
+                                                    ControlSize::Default,
+                                                    palette,
+                                                )
+                                                .disabled(storage_blocked)
+                                                .accessibility_label(steer_tip)
+                                                .tooltip(steer_tip)
+                                                .on_click(move |_, window, cx| {
+                                                    if st_steer.read(cx).store.workspace_storage_error.is_some() {
+                                                        return;
+                                                    }
+                                                    let raw = expanded_paste_text(&input_for_steer.read(cx).content());
+                                                    if raw.trim().is_empty() {
+                                                        return;
+                                                    }
+                                                    let sent = st_steer.update(cx, |s, cx| {
+                                                        s.store.dismiss_composer_popup();
+                                                        s.steer_active_turn(raw, cx)
+                                                    });
+                                                    if sent {
+                                                        input_for_steer.update(cx, |inp, cx| {
+                                                            inp.set_value("", window, cx);
+                                                        });
+                                                        st_steer.update(cx, |s, _| {
+                                                            s.store.clear_active_composer_draft_text();
+                                                        });
+                                                    }
+                                                }),
+                                            )
+                                        })
                                         .when(!is_working || queue_followup, |row| {
                                             let id = if is_working {
                                                 "cmp-queue-btn"
@@ -797,7 +853,11 @@ pub fn render_composer(
                                                 action_button(
                                                     id,
                                                     tr(locale, "Queue", "排队"),
-                                                    ControlTone::Primary,
+                                                    if can_steer {
+                                                        ControlTone::Secondary
+                                                    } else {
+                                                        ControlTone::Primary
+                                                    },
                                                     ControlSize::Default,
                                                     palette,
                                                 )

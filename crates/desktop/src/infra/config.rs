@@ -81,6 +81,141 @@ impl RemoteDaemonProfile {
     }
 }
 
+/// Supported primary search provider slugs persisted in `WebResearchDesktopSettings`.
+pub const WEB_RESEARCH_PROVIDER_OPTIONS: &[&str] = &[
+    "auto",
+    "deepseek",
+    "tavily",
+    "brave",
+    "exa",
+    "searxng",
+    "custom_json",
+    "browser_extension",
+    "public_academic",
+];
+
+/// Supported Web AI site identifiers for browser-assisted research (Antigravity strictly excluded).
+pub const ALLOWED_DESKTOP_WEB_AI_SITES: &[&str] = &[
+    "deepseek",
+    "perplexity",
+    "kimi",
+    "chatgpt",
+    "claude",
+    "gemini",
+    "qwen",
+    "doubao",
+    "yuanbao",
+    "grok",
+];
+
+/// Returns `true` for Antigravity identifiers that violate the anti-abuse redline.
+#[must_use]
+pub fn is_forbidden_web_ai_site(site: &str) -> bool {
+    let norm = site.trim().to_ascii_lowercase();
+    norm == "agy" || norm == "antigravity" || norm.contains("antigravity")
+}
+
+/// Sanitizes an arbitrary Web AI site allowlist: lowercases, deduplicates, filters to supported
+/// compliant sites, and strictly drops any Antigravity entry.
+#[must_use]
+pub fn sanitize_allowed_web_ai_sites(sites: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in sites {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() || is_forbidden_web_ai_site(&norm) {
+            continue;
+        }
+        if ALLOWED_DESKTOP_WEB_AI_SITES.contains(&norm.as_str()) && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn default_web_research_provider() -> String {
+    "auto".to_owned()
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_allowed_web_ai_sites() -> Vec<String> {
+    ALLOWED_DESKTOP_WEB_AI_SITES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Backward-compatible Desktop settings for dual-tier Deep Research channels.
+/// Never stores plaintext API keys in `desktop.toml` (keys stay in Keychain/env).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebResearchDesktopSettings {
+    #[serde(default = "default_web_research_provider")]
+    pub primary_search_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_search_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searxng_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_search_url: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub browser_research_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub browser_web_ai_enabled: bool,
+    #[serde(default = "default_allowed_web_ai_sites")]
+    pub allowed_web_ai_sites: Vec<String>,
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+}
+
+impl Default for WebResearchDesktopSettings {
+    fn default() -> Self {
+        Self {
+            primary_search_provider: default_web_research_provider(),
+            deepseek_search_base_url: None,
+            searxng_url: None,
+            custom_search_url: None,
+            browser_research_enabled: true,
+            browser_web_ai_enabled: true,
+            allowed_web_ai_sites: default_allowed_web_ai_sites(),
+            blocked_domains: Vec::new(),
+        }
+    }
+}
+
+impl WebResearchDesktopSettings {
+    /// Normalizes provider slug, trims optional URLs, and enforces the Antigravity exclusion redline.
+    pub fn sanitize(&mut self) {
+        let prov = self.primary_search_provider.trim().to_ascii_lowercase();
+        self.primary_search_provider = if WEB_RESEARCH_PROVIDER_OPTIONS.contains(&prov.as_str()) {
+            prov
+        } else {
+            default_web_research_provider()
+        };
+        let clean_opt = |opt: &mut Option<String>| {
+            *opt = opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        };
+        clean_opt(&mut self.deepseek_search_base_url);
+        clean_opt(&mut self.searxng_url);
+        clean_opt(&mut self.custom_search_url);
+        self.allowed_web_ai_sites = sanitize_allowed_web_ai_sites(&self.allowed_web_ai_sites);
+        let mut clean_domains = Vec::new();
+        for raw in &self.blocked_domains {
+            let d = raw.trim().to_ascii_lowercase();
+            if !d.is_empty() && !clean_domains.contains(&d) {
+                clean_domains.push(d);
+            }
+        }
+        self.blocked_domains = clean_domains;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -158,6 +293,9 @@ pub struct DesktopConfig {
     /// Per-section visibility toggles inside the Thread Summary Panel.
     #[serde(default)]
     pub summary_sections: SummarySectionVisibility,
+    /// Web search API and browser-extension research assist settings.
+    #[serde(default)]
+    pub web_research: WebResearchDesktopSettings,
 }
 
 impl Default for DesktopConfig {
@@ -207,6 +345,7 @@ impl Default for DesktopConfig {
             remote_daemons: Vec::new(),
             summary_panel_mode: SummaryPanelMode::Expanded,
             summary_sections: SummarySectionVisibility::default(),
+            web_research: WebResearchDesktopSettings::default(),
         }
     }
 }
@@ -453,7 +592,9 @@ impl DesktopConfig {
     }
 
     pub fn from_toml_str(raw: &str) -> Result<Self> {
-        toml::from_str(raw).context("failed parsing DesktopConfig TOML")
+        let mut cfg: Self = toml::from_str(raw).context("failed parsing DesktopConfig TOML")?;
+        cfg.web_research.sanitize();
+        Ok(cfg)
     }
 }
 
@@ -700,5 +841,52 @@ mod tests {
         assert_eq!(migrated.config_schema_version, CURRENT_DESKTOP_CONFIG_VERSION);
         assert_eq!(migrated.worktree_root_dir, None);
         assert!(migrated.resolve_worktree_root_dir().ends_with("worktrees"));
+    }
+
+    #[test]
+    fn web_research_settings_backward_compat_and_antigravity_exclusion() {
+        // Legacy desktop.toml without [web_research] loads defaults cleanly.
+        let legacy = DesktopConfig::from_toml_str("theme_mode = \"light\"\n").expect("legacy");
+        assert_eq!(legacy.web_research.primary_search_provider, "auto");
+        assert!(legacy.web_research.browser_research_enabled);
+        assert!(legacy.web_research.browser_web_ai_enabled);
+        assert!(
+            !legacy
+                .web_research
+                .allowed_web_ai_sites
+                .iter()
+                .any(|s| is_forbidden_web_ai_site(s)),
+            "default allowed_web_ai_sites must never include Antigravity"
+        );
+
+        // Adversarial/corrupt TOML attempting to add Antigravity is stripped on load.
+        let hostile = r#"
+[web_research]
+primary_search_provider = "deepseek"
+deepseek_search_base_url = "https://api.deepseek.com/v1"
+searxng_url = "http://127.0.0.1:8888"
+browser_research_enabled = true
+browser_web_ai_enabled = true
+allowed_web_ai_sites = ["perplexity", "antigravity", "agy", "deepseek", "ANTIGRAVITY-pro"]
+blocked_domains = ["internal.corp", "  mail.example.com "]
+"#;
+        let parsed = DesktopConfig::from_toml_str(hostile).expect("parse web_research");
+        assert_eq!(parsed.web_research.primary_search_provider, "deepseek");
+        assert_eq!(
+            parsed.web_research.deepseek_search_base_url.as_deref(),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            parsed.web_research.searxng_url.as_deref(),
+            Some("http://127.0.0.1:8888")
+        );
+        assert_eq!(
+            parsed.web_research.allowed_web_ai_sites,
+            vec!["perplexity".to_owned(), "deepseek".to_owned()]
+        );
+        assert_eq!(
+            parsed.web_research.blocked_domains,
+            vec!["internal.corp".to_owned(), "mail.example.com".to_owned()]
+        );
     }
 }

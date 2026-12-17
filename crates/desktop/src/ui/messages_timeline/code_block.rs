@@ -125,9 +125,36 @@ pub(crate) fn render_selectable_markdown_chunk(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
+    render_selectable_markdown_chunk_with_citations(
+        app_state,
+        id,
+        chunk,
+        0,
+        font_size,
+        text_color,
+        line_height,
+        palette,
+        locale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_selectable_markdown_chunk_with_citations(
+    app_state: &Entity<AppState>,
+    id: &str,
+    chunk: String,
+    known_source_count: usize,
+    font_size: gpui_kit::Pixels,
+    text_color: Hsla,
+    line_height: gpui_kit::DefiniteLength,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> impl IntoElement {
+    let rendered = crate::state::rewrite_research_citations(&chunk, known_source_count);
     let st_tbl = app_state.clone();
+    let st_link = app_state.clone();
     let pal = *palette;
-    BaseTextView::markdown(ElementId::Name(id.to_owned().into()), chunk)
+    BaseTextView::markdown(ElementId::Name(id.to_owned().into()), rendered)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
         .inline_code_style(markdown_inline_code_refinement(palette))
@@ -135,6 +162,16 @@ pub(crate) fn render_selectable_markdown_chunk(
         .line_height(line_height)
         .text_size(font_size)
         .text_color(text_color)
+        .on_link_click(move |url, _, _, cx| {
+            if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
+                st_link.update(cx, |s, cx| {
+                    s.store.open_research_source(source_idx);
+                    cx.notify();
+                });
+            } else {
+                cx.open_url(url.as_ref());
+            }
+        })
         .table_actions(move |table: &TableData, _, _| {
             let md = table.markdown.clone();
             let st_cp = st_tbl.clone();

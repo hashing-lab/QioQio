@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, EventEnvelope, EventId, EventLog, EventPayload, ExecutorKind, InMemoryEventLog,
-    JsonlTreeEventLog, SessionId, SessionStatus,
+    AgentId, BlackboardLayer, BlackboardOp, EventEnvelope, EventId, EventLog, EventPayload,
+    ExecutorKind, InMemoryEventLog, JsonlTreeEventLog, SessionId, SessionStatus,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -243,6 +243,29 @@ impl MockSessionBackend {
             EventPayload::UserInput {
                 content: content.into(),
                 metadata: Default::default(),
+            },
+        );
+        self.emit_event(event).await
+    }
+
+    /// Convenience helper that emits a `BlackboardMutation` event symmetrically with `desktop-stdio`.
+    pub async fn emit_blackboard_mutation(
+        &self,
+        agent: &str,
+        op: BlackboardOp,
+        key: impl Into<String>,
+        layer: BlackboardLayer,
+    ) -> DaemonResult<EventId> {
+        let author = AgentId::from_string(agent);
+        let event = EventEnvelope::new(
+            None,
+            author.clone(),
+            ExecutorKind::Native,
+            EventPayload::BlackboardMutation {
+                op,
+                key: key.into(),
+                layer,
+                author,
             },
         );
         self.emit_event(event).await

@@ -409,13 +409,14 @@ impl AppState {
             let agents = client.list_discovered_agents().await;
             let caps = client.fetch_capabilities_snapshot().await;
             let pairs = client.list_extension_pair_pending().await;
+            let research_ext = client.fetch_research_extension_status().await;
             let endpoints = client.list_endpoints().await;
             let bypass = client.fetch_bypass().await;
-            let _ = tx.send((agents, caps, pairs, endpoints, bypass));
+            let _ = tx.send((agents, caps, pairs, research_ext, endpoints, bypass));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok((agents_res, caps_res, pairs_res, endpoints_res, bypass_res)) = rx.await {
+            if let Ok((agents_res, caps_res, pairs_res, research_ext_res, endpoints_res, bypass_res)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     let mut first_err: Option<String> = None;
                     match agents_res {
@@ -429,6 +430,9 @@ impl AppState {
                     }
                     if let Ok(v) = pairs_res {
                         this.store.live_extension_pairs = v;
+                    }
+                    if let Ok(v) = research_ext_res {
+                        this.store.live_research_extension_status = Some(v);
                     }
                     if let Ok(v) = endpoints_res {
                         this.store.live_endpoints = v;

@@ -67,7 +67,7 @@ impl ChildPage {
             .store
             .children
             .get(&page.key)
-            .is_some_and(|c| c.accepts_input())
+            .is_some_and(crate::state::app_state::child_threads::ChildThread::accepts_input)
         {
             page.input.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -375,7 +375,7 @@ impl ChildPage {
                             } else {
                                 p.text_secondary
                             })
-                            .when_some(feedback, |label, notice| label.child(notice)),
+                            .when_some(feedback, gpui_kit::ParentElement::child),
                     )
                     .when(child.status == ChildStatus::Live, |row| {
                         row.child(

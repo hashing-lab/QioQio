@@ -4,6 +4,7 @@ pub mod harness_bridge;
 pub mod live_turn;
 pub mod mock_engine;
 pub mod remote_workspace;
+pub mod research;
 pub(crate) mod sidebar_selection;
 
 pub use app_state::{
@@ -11,10 +12,11 @@ pub use app_state::{
     ComposerNextSuggestion, ComposerPopupKind, DeleteConfirmTarget, DesktopStore,
     FileTreeSearchMode, IntegrationsTab, ModulesPopover, ModulesPopupTarget, NavSnapshot,
     NewProjectModalState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, ProviderModalTab,
-    ReasoningEffortSupport, ResourcesTab, RevertedPrompt, ScheduleDraftState, ScheduleScope,
-    ScheduleTriggerKind, SessionCompactionCapability, SettingsTab, SummaryPanelExpandState,
-    SummaryQuickAddTarget, SummarySectionKind, ThreadCopyTargets, TraceInspectorState,
-    UndoChangedFile, local_tz_offset_secs, sanitize_thinking_text, supported_reasoning_efforts,
+    ReasoningEffortSupport, ResearchChannelReadiness, ResearchUiState, ResourcesTab,
+    RevertedPrompt, ScheduleDraftState, ScheduleScope, ScheduleTriggerKind,
+    SessionCompactionCapability, SettingsTab, SummaryPanelExpandState, SummaryQuickAddTarget,
+    SummarySectionKind, ThreadCopyTargets, TraceInspectorState, UndoChangedFile,
+    local_tz_offset_secs, sanitize_thinking_text, supported_reasoning_efforts,
 };
 pub use blackboard::{
     BlackboardBackendKind, BlackboardKindFilter, BlackboardLayerFilter, BlackboardSnapshot,
@@ -31,3 +33,9 @@ pub use live_turn::{
     run_harness_compact_blocking, run_harness_doctor_blocking,
 };
 pub use mock_engine::MockStreamDelta;
+pub use research::{
+    CitationVerificationStatus, RESEARCH_CITE_SCHEME, ResearchChallengeNotice,
+    ResearchFrontierMetrics, ResearchPanelSnapshot, ResearchSourceCard, ResearchSubTab,
+    detect_human_action_required, format_channel_label, parse_citation_href,
+    project_research_snapshot, rewrite_research_citations,
+};

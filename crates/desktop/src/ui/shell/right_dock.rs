@@ -18,6 +18,7 @@ use crate::ui::dev_panel::render_dev_panel;
 use crate::ui::diff_panel::render_diff_panel;
 use crate::ui::file_tree_panel::render_file_tree_panel;
 use crate::ui::motion;
+use crate::ui::research_panel::render_research_panel;
 
 use super::DesktopShell;
 use super::session_tree::render_session_tree_panel;
@@ -29,6 +30,7 @@ pub(super) struct RightDockFrame {
     pub(super) diff_review_expanded: bool,
     pub(super) blackboard_expanded: bool,
     pub(super) child_review_expanded: bool,
+    pub(super) research_expanded: bool,
     pub(super) locale: Locale,
 }
 
@@ -47,6 +49,7 @@ impl DesktopShell {
             diff_review_expanded,
             blackboard_expanded,
             child_review_expanded,
+            research_expanded,
             locale,
         } = frame;
         let expansion = match right_dock_tab {
@@ -75,6 +78,11 @@ impl DesktopShell {
                 "dock-child-view-toggle",
                 child_review_expanded,
                 tr(locale, "Expand child conversation", "展开子会话"),
+            )),
+            RightDockTab::Research => Some((
+                "dock-research-expand-toggle",
+                research_expanded,
+                tr(locale, "Expand Research reader", "全宽阅读研究面板"),
             )),
             _ => None,
         };
@@ -158,6 +166,9 @@ impl DesktopShell {
                                                 RightDockTab::ChildConversation => {
                                                     s.store.child_review_expanded = !expanded
                                                 }
+                                                RightDockTab::Research => {
+                                                    s.store.research_expanded = !expanded
+                                                }
                                                 _ => return,
                                             }
                                             cx.notify();
@@ -221,6 +232,15 @@ impl DesktopShell {
                                     search_input: &self.blackboard_search_input,
                                 },
                                 blackboard_expanded,
+                                palette,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
+                            RightDockTab::Research => render_research_panel(
+                                &self.app_state,
+                                &self.research_search_input,
+                                research_expanded,
                                 palette,
                                 window,
                                 cx,

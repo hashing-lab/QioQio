@@ -49,7 +49,8 @@ pub fn render_settings_view(
             return render_resources_view(app_state, inputs, palette, window, cx).into_any_element();
         }
         SettingsTab::Extensions => {
-            return render_integrations_view(app_state, palette, cx).into_any_element();
+            return render_integrations_view_with_inputs(app_state, Some(&inputs), palette, cx)
+                .into_any_element();
         }
         SettingsTab::Modules => {
             return render_settings_modules_tab(app_state, inputs.modules_search, palette, cx);

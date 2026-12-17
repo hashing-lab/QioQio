@@ -620,7 +620,16 @@ pub fn load_blackboard_snapshot(
 
     match open_real_store(backend, &path) {
         Ok(store) => match rt.block_on(build_blackboard_snapshot(store.as_ref())) {
-            Ok(board) => build_snapshot_from_blackboard(backend, Some(path), board),
+            Ok(board) => {
+                if backend == BlackboardBackendKind::JsonlGit
+                    && board.entries.is_empty()
+                    && board.intents.is_empty()
+                    && let Some(legacy) = try_load_legacy_jsonl_snapshot(rt, &path)
+                {
+                    return legacy;
+                }
+                build_snapshot_from_blackboard(backend, Some(path), board)
+            }
             Err(err) => BlackboardSnapshot {
                 backend,
                 store_path: Some(path),
@@ -629,39 +638,15 @@ pub fn load_blackboard_snapshot(
             },
         },
         Err(open_err) if backend == BlackboardBackendKind::JsonlGit => {
-            // Legacy flat desktop JSONL file: load read-only via fallback parser so users never lose notes.
-            match parse_legacy_mixed_jsonl(&path) {
-                Ok((entries, intents)) => {
-                    let mem = InMemoryBlackboardStore::new();
-                    let board_res = rt.block_on(async {
-                        for entry in entries {
-                            let _ = mem.write(entry).await;
-                        }
-                        for claim in intents {
-                            let _ = mem.claim_intent(claim).await;
-                        }
-                        build_blackboard_snapshot(&mem).await
-                    });
-                    match board_res {
-                        Ok(board) => build_snapshot_from_blackboard(
-                            BlackboardBackendKind::LegacyJsonl,
-                            Some(path),
-                            board,
-                        ),
-                        Err(err) => BlackboardSnapshot {
-                            backend: BlackboardBackendKind::LegacyJsonl,
-                            store_path: Some(path),
-                            load_error: Some(err.to_string()),
-                            ..BlackboardSnapshot::default()
-                        },
-                    }
-                }
-                Err(_) => BlackboardSnapshot {
+            if let Some(legacy) = try_load_legacy_jsonl_snapshot(rt, &path) {
+                legacy
+            } else {
+                BlackboardSnapshot {
                     backend,
                     store_path: Some(path),
                     load_error: Some(open_err),
                     ..BlackboardSnapshot::default()
-                },
+                }
             }
         }
         Err(open_err) => BlackboardSnapshot {
@@ -671,6 +656,36 @@ pub fn load_blackboard_snapshot(
             ..BlackboardSnapshot::default()
         },
     }
+}
+
+fn try_load_legacy_jsonl_snapshot(rt: &Runtime, path: &Path) -> Option<BlackboardSnapshot> {
+    let (entries, intents) = parse_legacy_mixed_jsonl(path).ok()?;
+    if entries.is_empty() && intents.is_empty() {
+        return None;
+    }
+    let mem = InMemoryBlackboardStore::new();
+    let board_res = rt.block_on(async {
+        for entry in entries {
+            let _ = mem.write(entry).await;
+        }
+        for claim in intents {
+            let _ = mem.claim_intent(claim).await;
+        }
+        build_blackboard_snapshot(&mem).await
+    });
+    Some(match board_res {
+        Ok(board) => build_snapshot_from_blackboard(
+            BlackboardBackendKind::LegacyJsonl,
+            Some(path.to_path_buf()),
+            board,
+        ),
+        Err(err) => BlackboardSnapshot {
+            backend: BlackboardBackendKind::LegacyJsonl,
+            store_path: Some(path.to_path_buf()),
+            load_error: Some(err.to_string()),
+            ..BlackboardSnapshot::default()
+        },
+    })
 }
 
 /// Parses a user-supplied value string as JSON when it looks like structured JSON
@@ -712,7 +727,21 @@ pub fn write_blackboard_entry(
     }
     let (backend, path) = resolve_writable_blackboard_store(workdir, session_dir)?;
     let store = match open_real_store(backend, &path) {
-        Ok(s) => s,
+        Ok(s) => {
+            let needs_legacy_migration = backend == BlackboardBackendKind::JsonlGit
+                && path.is_file()
+                && rt
+                    .block_on(build_blackboard_snapshot(s.as_ref()))
+                    .is_ok_and(|b| b.entries.is_empty() && b.intents.is_empty())
+                && parse_legacy_mixed_jsonl(&path)
+                    .is_ok_and(|(entries, intents)| !entries.is_empty() || !intents.is_empty());
+            if needs_legacy_migration {
+                drop(s);
+                migrate_legacy_jsonl_to_real_store(rt, &path)?
+            } else {
+                s
+            }
+        }
         Err(_) if backend == BlackboardBackendKind::JsonlGit && path.is_file() => {
             migrate_legacy_jsonl_to_real_store(rt, &path)?
         }
@@ -768,7 +797,21 @@ pub fn delete_blackboard_entry(
         return Ok(false);
     };
     let store = match open_real_store(backend, &path) {
-        Ok(s) => s,
+        Ok(s) => {
+            let needs_legacy_migration = backend == BlackboardBackendKind::JsonlGit
+                && path.is_file()
+                && rt
+                    .block_on(build_blackboard_snapshot(s.as_ref()))
+                    .is_ok_and(|b| b.entries.is_empty() && b.intents.is_empty())
+                && parse_legacy_mixed_jsonl(&path)
+                    .is_ok_and(|(entries, intents)| !entries.is_empty() || !intents.is_empty());
+            if needs_legacy_migration {
+                drop(s);
+                migrate_legacy_jsonl_to_real_store(rt, &path)?
+            } else {
+                s
+            }
+        }
         Err(_) if backend == BlackboardBackendKind::JsonlGit && path.is_file() => {
             migrate_legacy_jsonl_to_real_store(rt, &path)?
         }
@@ -792,7 +835,21 @@ pub fn move_blackboard_entry_layer(
         return Err("No active blackboard store found".to_owned());
     };
     let store = match open_real_store(backend, &path) {
-        Ok(s) => s,
+        Ok(s) => {
+            let needs_legacy_migration = backend == BlackboardBackendKind::JsonlGit
+                && path.is_file()
+                && rt
+                    .block_on(build_blackboard_snapshot(s.as_ref()))
+                    .is_ok_and(|b| b.entries.is_empty() && b.intents.is_empty())
+                && parse_legacy_mixed_jsonl(&path)
+                    .is_ok_and(|(entries, intents)| !entries.is_empty() || !intents.is_empty());
+            if needs_legacy_migration {
+                drop(s);
+                migrate_legacy_jsonl_to_real_store(rt, &path)?
+            } else {
+                s
+            }
+        }
         Err(_) if backend == BlackboardBackendKind::JsonlGit && path.is_file() => {
             migrate_legacy_jsonl_to_real_store(rt, &path)?
         }

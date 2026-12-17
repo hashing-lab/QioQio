@@ -16,14 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::input::InputState;
 use gpui_kit::component::v_flex;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity,
     HeadlessAppContext, IntoElement, ParentElement as _, Point, Render, Size, Styled as _,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    Window, WindowBounds, WindowOptions, px, size,
 };
 use tempfile::TempDir;
 

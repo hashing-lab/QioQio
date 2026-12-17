@@ -19,6 +19,7 @@ impl DockItem {
                 RightDockTab::Files => "files",
                 RightDockTab::Diff => "diff",
                 RightDockTab::Blackboard => "blackboard",
+                RightDockTab::Research => "research",
                 RightDockTab::SessionTree => "tree",
                 RightDockTab::DevPanel => "dev",
                 _ => "picker",
@@ -162,6 +163,8 @@ impl DesktopStore {
                 if tab == RightDockTab::Blackboard {
                     self.blackboard_ui.clear_unread();
                     self.blackboard_ui.invalidate();
+                } else if tab == RightDockTab::Research {
+                    self.research_ui.invalidate();
                 }
             }
         }
@@ -170,6 +173,7 @@ impl DesktopStore {
         self.right_dock_open = true;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+        self.research_expanded = false;
     }
 
     /// Purge developer-only tabs from each thread when the last developer gate is disabled.
@@ -212,6 +216,7 @@ impl DesktopStore {
             self.right_tabs.1 = None;
             self.diff_review_expanded = false;
             self.blackboard_expanded = false;
+            self.research_expanded = false;
         }
     }
 

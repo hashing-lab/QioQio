@@ -509,11 +509,13 @@ impl AppState {
                         .to_owned(),
                     ));
                     if let Some(gw) = self.store.http_client.gateway_config() {
+                        extra_env.push(("QIOQIO_GATEWAY_CONTROL_URL".to_owned(), gw.base_url.clone()));
                         extra_env.push(("QIOQIO_GATEWAY_BASE_URL".to_owned(), gw.base_url));
                         if let Some(tok) = gw.bearer_token {
                             extra_env.push(("QIOQIO_GATEWAY_TOKEN".to_owned(), tok));
                         }
                     }
+                    extra_env.extend(self.store.collect_web_research_env_vars());
                     let executor = effective_backend.executor_flag().map(str::to_string);
                     if self.store.config.auto_checkpoint
                         && detect_git_branch(&workdir).is_some()
@@ -551,11 +553,16 @@ impl AppState {
                         .iter()
                         .find(|t| t.id == thread_id)
                         .and_then(|t| t.scenario_id.clone());
-                    let profile_overlays: Vec<PathBuf> = self
+                    let mut profile_overlays: Vec<PathBuf> = self
                         .store
                         .materialize_thread_module_overlay(&thread_id)
                         .into_iter()
                         .collect();
+                    if let Some(research_overlay) =
+                        self.store.materialize_thread_web_research_overlay(&thread_id)
+                    {
+                        profile_overlays.push(research_overlay);
+                    }
                     let completed_tid = thread_id.clone();
                     let completed_turn_id = turn_id.clone();
                     let (handle, mut rx) = crate::state::live_turn::spawn_live_harness_turn_in_mode(

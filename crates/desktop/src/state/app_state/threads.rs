@@ -9,7 +9,9 @@ impl DesktopStore {
         self.children.selected = None;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+        self.research_expanded = false;
         self.blackboard_ui.reset_thread_transient();
+        self.research_ui.reset_thread_transient();
         self.focused_event_id = None;
         let prev = std::mem::replace(&mut self.active_thread_id, next.clone());
         self.restore_thread_dock();
@@ -545,7 +547,7 @@ impl DesktopStore {
             unread: false,
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
-            scenario_id: None,
+            scenario_id: self.draft_research_tier.scenario_id().map(str::to_owned),
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {

@@ -25,6 +25,8 @@ pub(super) fn scenario_icon(scenario_id: &str) -> LucideIcon {
         "code-audit" => LucideIcon::Shield,
         "cyber" => LucideIcon::ShieldAlert,
         "general-collab-proposal" => LucideIcon::MessageCircle,
+        "research-fast" => LucideIcon::Search,
+        "deep-research" => LucideIcon::BookOpen,
         _ => LucideIcon::Blocks,
     }
 }

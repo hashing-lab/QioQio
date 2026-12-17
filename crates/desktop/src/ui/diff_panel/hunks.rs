@@ -20,6 +20,7 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 use crate::ui::preview_scroll::code_viewport;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_diff_file_hunks(
     app_state: &Entity<AppState>,
     file: &DiffFile,

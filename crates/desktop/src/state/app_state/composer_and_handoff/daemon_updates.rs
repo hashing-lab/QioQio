@@ -304,6 +304,25 @@ impl DesktopStore {
                 turn_id,
                 entry,
             } => {
+                if entry.status != ToolStatus::Running {
+                    self.record_research_challenge_if_any(
+                        &thread_id,
+                        &entry.title,
+                        &entry.detail_output,
+                    );
+                    let low_title = entry.title.to_ascii_lowercase();
+                    if low_title.contains("web_")
+                        || low_title.contains("browser_research")
+                        || low_title.contains("frontier")
+                        || entry.target.contains(".qioqio/research")
+                        || entry.target.ends_with("report.md")
+                    {
+                        self.research_ui.invalidate();
+                        if entry.target.contains("report.md") || low_title.contains("frontier") {
+                            self.maybe_auto_open_deep_research_report(&thread_id);
+                        }
+                    }
+                }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = if entry.status == ToolStatus::Running {
                         SessionStatus::RunningTools
@@ -390,6 +409,26 @@ impl DesktopStore {
             } => {
                 self.record_blackboard_mutation(&thread_id, Some(key));
             }
+            HarnessUiDelta::SteeringInjected {
+                thread_id,
+                content,
+                is_historical,
+                ..
+            } => {
+                if !is_historical {
+                    let already_recorded = self.timelines.get(&thread_id).is_some_and(|items| {
+                        items.iter().rev().take(2).any(|item| match item {
+                            TimelineItem::AssistantTurn { work_log, .. } => work_log.iter().any(
+                                |w| w.id.starts_with("steer-") && w.detail_output.trim() == content.trim(),
+                            ),
+                            _ => false,
+                        })
+                    });
+                    if !already_recorded {
+                        let _ = self.record_mid_run_steer_note(&thread_id, &content);
+                    }
+                }
+            }
             HarnessUiDelta::TurnComplete {
                 thread_id,
                 turn_id,
@@ -469,6 +508,10 @@ impl DesktopStore {
                     && let Some(items) = self.timelines.get(&thread_id)
                 {
                     let _ = self.db.replace_thread_timeline(&thread_id, items);
+                }
+                if !is_historical {
+                    self.research_ui.invalidate();
+                    self.maybe_auto_open_deep_research_report(&thread_id);
                 }
             }
             HarnessUiDelta::CompactionRecorded {

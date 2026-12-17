@@ -81,6 +81,10 @@ pub struct WorkspaceViewInputs<'a> {
     pub code_font_stepper_focus: Option<&'a FocusHandle>,
     pub ui_font_search: Option<&'a Entity<InputState>>,
     pub modules_search: Option<&'a Entity<InputState>>,
+    pub research_deepseek_url: Option<&'a Entity<InputState>>,
+    pub research_searxng_url: Option<&'a Entity<InputState>>,
+    pub research_custom_url: Option<&'a Entity<InputState>>,
+    pub research_blocked_domains: Option<&'a Entity<InputState>>,
     pub resolved_ui_typography: Option<&'a ResolvedUiTypography>,
 }
 
@@ -187,16 +191,18 @@ fn flat_section_heading(title: &str, subtitle: Option<&str>, palette: &DesktopPa
 mod details;
 mod integrations;
 mod integrations_agents;
+mod integrations_research;
 mod provider_inspector;
 mod resources;
 mod resources_providers;
 mod settings;
 
 use integrations_agents::render_integrations_agents_tab;
+use integrations_research::render_web_research_settings_section;
 use provider_inspector::render_provider_inspector;
 use resources_providers::render_providers_tab;
 
-pub use integrations::render_integrations_view;
+pub use integrations::{render_integrations_view, render_integrations_view_with_inputs};
 pub use resources::render_resources_view;
 pub use settings::render_settings_view;
 pub(crate) use settings::modules_row::render_module_row;

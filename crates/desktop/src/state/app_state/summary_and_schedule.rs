@@ -796,9 +796,7 @@ impl DesktopStore {
             }
         }
         if dirty {
-            if !self.persist_local_schedule_changes(before, None) {
-                return;
-            }
+            let _ = self.persist_local_schedule_changes(before, None);
         }
     }
 
@@ -1865,10 +1863,10 @@ impl AppState {
                 for (id, run) in acknowledged {
                     let _ = this.store.db.remove_schedule_receipt(&endpoint, &id, &run);
                 }
-                if this.store.http_client.gateway_config().is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint) {
-                    if let Ok(pending) = this.store.db.load_schedule_receipts(&endpoint) {
-                        this.store.schedule_receipts_waiting = pending.len();
-                    }
+                if this.store.http_client.gateway_config().is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint)
+                    && let Ok(pending) = this.store.db.load_schedule_receipts(&endpoint)
+                {
+                    this.store.schedule_receipts_waiting = pending.len();
                 }
                 cx.notify();
             });

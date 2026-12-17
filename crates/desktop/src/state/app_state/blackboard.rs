@@ -135,6 +135,10 @@ impl DesktopStore {
             return;
         }
         self.blackboard_ui.invalidate();
+        self.research_ui.invalidate();
+        let is_research_report_key = key.as_deref().is_some_and(|k| {
+            k == "research/meta" || k == "research/verification" || k.starts_with("frontier/")
+        });
         if let Some(k) = key.filter(|s| !s.trim().is_empty()) {
             self.blackboard_ui.highlighted_key = Some(k);
         }
@@ -144,11 +148,15 @@ impl DesktopStore {
             self.blackboard_ui.unread_mutations =
                 self.blackboard_ui.unread_mutations.saturating_add(1);
         }
+        if is_research_report_key {
+            self.maybe_auto_open_deep_research_report(thread_id);
+        }
     }
 
     /// Opens the Blackboard right-dock tab (clearing unread count & refreshing snapshot).
     pub fn open_blackboard_panel(&mut self) {
         self.diff_review_expanded = false;
+        self.research_expanded = false;
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::Blackboard;
         self.blackboard_ui.clear_unread();
@@ -187,6 +195,7 @@ impl DesktopStore {
         }
         self.blackboard_expanded = false;
         self.diff_review_expanded = false;
+        self.research_expanded = false;
         self.focused_event_id = Some(trimmed.to_owned());
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::SessionTree;

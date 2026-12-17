@@ -24,6 +24,7 @@ mod preview_scroll;
 pub mod provider_modal;
 pub mod rail;
 pub mod remote_ssh_modal;
+pub mod research_panel;
 pub mod schedules_page;
 pub mod settings_modal;
 pub mod shell;

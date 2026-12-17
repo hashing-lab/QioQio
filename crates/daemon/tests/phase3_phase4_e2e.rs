@@ -430,3 +430,83 @@ async fn browser_remote_hub_pairing_ticket_cswsh_rbac_redaction_and_kill_switch_
     state.trigger_shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
 }
+
+#[tokio::test]
+async fn daemon_attach_delivers_blackboard_mutation_and_non_destructive_steer() {
+    use qioqio_core::{BlackboardLayer, BlackboardOp, EventPayload, SessionId};
+    use qioqio_daemon::{DaemonClient, DaemonHostConfig, DaemonSessionHost, MockSessionBackend, ServerFrame, serve_connection};
+
+    let (backend, notifications) = MockSessionBackend::new(SessionId::from_string("sess-research-sym"));
+    let host = DaemonSessionHost::start(
+        backend.clone(),
+        notifications,
+        DaemonHostConfig::default(),
+    );
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (server_r, server_w) = tokio::io::split(server_io);
+    let (client_r, client_w) = tokio::io::split(client_io);
+
+    let serve_task = tokio::spawn(serve_connection(host.clone(), server_r, server_w));
+    let mut client = DaemonClient::from_stream(client_r, client_w);
+    let welcome = client
+        .handshake(None, "linux".to_owned(), 0)
+        .await
+        .expect("handshake");
+    assert_eq!(welcome.session_id.as_str(), "sess-research-sym");
+
+    // 1. Emit BlackboardMutation on the backend and verify remote client receives it cleanly.
+    backend
+        .emit_blackboard_mutation(
+            "worker",
+            BlackboardOp::Write,
+            "research/meta",
+            BlackboardLayer::Core,
+        )
+        .await
+        .expect("emit blackboard mutation");
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .expect("timeout")
+        .expect("recv")
+        .expect("some frame");
+    match frame {
+        ServerFrame::EventDelta { seq, event } => {
+            assert_eq!(seq, 1);
+            match event.payload {
+                EventPayload::BlackboardMutation { op, key, layer, .. } => {
+                    assert_eq!(op, BlackboardOp::Write);
+                    assert_eq!(key, "research/meta");
+                    assert_eq!(layer, BlackboardLayer::Core);
+                }
+                other => panic!("expected BlackboardMutation payload, got {other:?}"),
+            }
+        }
+        other => panic!("expected EventDelta, got {other:?}"),
+    }
+
+    // 2. Send ClientFrame::Steer and verify backend records steer without cancelling turn.
+    client
+        .send(&ClientFrame::Steer {
+            target_agent: None,
+            message: "Compare official benchmark numbers".to_owned(),
+        })
+        .await
+        .expect("send steer");
+    client.send(&ClientFrame::Ping { ts_ms: 42 }).await.expect("ping");
+    let pong = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .expect("pong timeout")
+        .expect("pong recv");
+    assert!(matches!(pong, Some(ServerFrame::Pong { ts_ms: 42 })));
+
+    let steers = backend.recorded_steers().await;
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0].message, "Compare official benchmark numbers");
+    assert!(backend.recorded_cancels().await.is_empty(), "steer must be non-destructive");
+
+    let _ = client.close_gracefully().await;
+    host.trigger_shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve_task).await;
+}

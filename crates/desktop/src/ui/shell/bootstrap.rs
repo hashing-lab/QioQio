@@ -136,6 +136,44 @@ impl DesktopShell {
                 "搜索键名、内容或写入者…",
             ))
         });
+        let initial_wr = app_state.read(cx).store.config.web_research.clone();
+        let research_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Filter sources by title, host, or [n]...",
+                "按标题、域名或 [n] 筛选来源…",
+            ))
+        });
+        let research_deepseek_url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("https://api.deepseek.com/v1");
+            if let Some(ref val) = initial_wr.deepseek_search_base_url {
+                input.set_value(val.clone(), window, cx);
+            }
+            input
+        });
+        let research_searxng_url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("http://127.0.0.1:8888");
+            if let Some(ref val) = initial_wr.searxng_url {
+                input.set_value(val.clone(), window, cx);
+            }
+            input
+        });
+        let research_custom_url_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("https://search.internal/api/query");
+            if let Some(ref val) = initial_wr.custom_search_url {
+                input.set_value(val.clone(), window, cx);
+            }
+            input
+        });
+        let research_blocked_domains_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("mail.example.com, internal.corp");
+            if !initial_wr.blocked_domains.is_empty() {
+                input.set_value(initial_wr.blocked_domains.join(", "), window, cx);
+            }
+            input
+        });
         let model_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -423,6 +461,20 @@ impl DesktopShell {
         ));
 
         let st_trace_search = app_state.clone();
+        let st_research_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &research_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_research_search.update(cx, |s, cx| {
+                        s.store.research_ui.search_query = q;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
         subs.push(cx.subscribe_in(
             &trace_search_input,
             window,
@@ -551,6 +603,11 @@ impl DesktopShell {
             blackboard_note_input,
             blackboard_value_input,
             blackboard_search_input,
+            research_search_input,
+            research_deepseek_url_input,
+            research_searxng_url_input,
+            research_custom_url_input,
+            research_blocked_domains_input,
             model_search_input,
             project_search_input,
             branch_search_input,

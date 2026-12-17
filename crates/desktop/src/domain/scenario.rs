@@ -20,6 +20,85 @@ pub fn normalize_desktop_scenario_id(raw: &str) -> String {
     qioqio_profiles::canonical_scenario_alias(&trimmed).map_or(trimmed.clone(), str::to_owned)
 }
 
+/// Explicit two-tier Deep Research selector (orthogonal to `WorkMode` permission mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchTier {
+    #[default]
+    Off,
+    Fast,
+    Deep,
+}
+
+impl ResearchTier {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Fast, Self::Deep];
+
+    #[must_use]
+    pub fn from_scenario_id(scenario_id: Option<&str>) -> Self {
+        let Some(raw) = scenario_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Off;
+        };
+        match normalize_desktop_scenario_id(raw).as_str() {
+            "research-fast" => Self::Fast,
+            "deep-research" => Self::Deep,
+            _ => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn scenario_id(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Fast => Some("research-fast"),
+            Self::Deep => Some("deep-research"),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Off => tr(locale, "Standard Chat", "关闭"),
+            Self::Fast => tr(locale, "Fast Research", "快速研究"),
+            Self::Deep => tr(locale, "Deep Research", "深度研究"),
+        }
+    }
+
+    #[must_use]
+    pub const fn trigger_label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Off => tr(locale, "Research", "研究"),
+            Self::Fast => tr(locale, "Fast Research", "快速研究"),
+            Self::Deep => tr(locale, "Deep Research", "深度研究"),
+        }
+    }
+
+    #[must_use]
+    pub const fn description_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Off => tr(
+                locale,
+                "Default conversation mode without dedicated web research orchestration",
+                "常规会话模式，不启用专用深度研究编排",
+            ),
+            Self::Fast => tr(
+                locale,
+                "1–3 min concurrent multi-source search · full cited answer inline",
+                "1–3 分钟并发多源检索 · 对话流直接输出带引用的结构化解答",
+            ),
+            Self::Deep => tr(
+                locale,
+                "5–20 min multi-wave frontier sweep + M08 citation audit · auto-opened report",
+                "5–20 分钟多波次冷上下文穷举与确定性引用核验 · 自动展开可修订报告",
+            ),
+        }
+    }
+}
+
 /// Concise single-concept display label for the Summary Card & scenario switcher menu.
 #[must_use]
 pub fn scenario_display_label(id: &str, locale: Locale) -> String {
@@ -31,6 +110,8 @@ pub fn scenario_display_label(id: &str, locale: Locale) -> String {
         "cyber" => tr(locale, "Cyber", "安全研究").to_owned(),
         "general-collab-proposal" => tr(locale, "Collab", "协同设计").to_owned(),
         "infinity" => tr(locale, "Infinity", "全量").to_owned(),
+        "research-fast" => tr(locale, "Fast Research", "快速研究").to_owned(),
+        "deep-research" => tr(locale, "Deep Research", "深度研究").to_owned(),
         _ => normalized,
     }
 }
@@ -46,6 +127,8 @@ pub fn scenario_short_badge(id: &str, locale: Locale) -> String {
         "cyber" => tr(locale, "cyber", "安全").to_owned(),
         "general-collab-proposal" => tr(locale, "collab", "协作").to_owned(),
         "infinity" => "∞".to_owned(),
+        "research-fast" => tr(locale, "fast", "快研").to_owned(),
+        "deep-research" => tr(locale, "deep", "深研").to_owned(),
         _ => normalized,
     }
 }
@@ -80,6 +163,16 @@ pub fn scenario_description(id: &str, locale: Locale) -> &'static str {
             "协同设计场景 · 方案评审与架构推演",
         ),
         "infinity" => tr(locale, "All development and design modules", "全部研发与设计模块"),
+        "research-fast" => tr(
+            locale,
+            "Fast Research · concurrent multi-source search with direct cited answer (1–3 min)",
+            "快速研究 · 并发多源检索，对话流直接输出带引用的结构化解答（1–3 分钟）",
+        ),
+        "deep-research" => tr(
+            locale,
+            "Deep Research · multi-wave frontier sweep, conflict tracking & M08 citation audit (5–20 min)",
+            "深度研究 · 多波次穷举、冲突证据溯源与确定性引用核验，生成长篇报告（5–20 分钟）",
+        ),
         _ => tr(locale, "Custom Harness scenario profile", "自定义 Harness 场景配置"),
     }
 }
@@ -260,5 +353,16 @@ mod tests {
         assert_eq!(scenario_display_label("code-audit", Locale::EnUs), "Code Audit");
         assert_eq!(scenario_short_badge("cyber", Locale::EnUs), "cyber");
         assert_eq!(scenario_short_badge("general-collab-proposal", Locale::ZhCn), "协作");
+        assert_eq!(scenario_display_label("research-fast", Locale::ZhCn), "快速研究");
+        assert_eq!(scenario_display_label("research-fast", Locale::EnUs), "Fast Research");
+        assert_eq!(scenario_display_label("deep-research", Locale::ZhCn), "深度研究");
+        assert_eq!(scenario_display_label("deep-research", Locale::EnUs), "Deep Research");
+        assert!(CANONICAL_DESKTOP_SCENARIOS.contains(&"research-fast"));
+        assert!(CANONICAL_DESKTOP_SCENARIOS.contains(&"deep-research"));
+        assert_eq!(ResearchTier::from_scenario_id(Some("research-fast")), ResearchTier::Fast);
+        assert_eq!(ResearchTier::from_scenario_id(Some("fast-research")), ResearchTier::Fast);
+        assert_eq!(ResearchTier::from_scenario_id(Some("deep-research")), ResearchTier::Deep);
+        assert_eq!(ResearchTier::from_scenario_id(Some("minimal")), ResearchTier::Off);
+        assert_eq!(ResearchTier::from_scenario_id(None), ResearchTier::Off);
     }
 }

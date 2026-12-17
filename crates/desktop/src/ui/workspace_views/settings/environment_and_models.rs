@@ -235,6 +235,7 @@ pub(super) fn render_settings_environment_tab(
             crate::ui::shell::consistency_banner::render_consistency_settings_card(app_state, palette, cx),
             palette,
         ))
+        .child(render_research_channels_env_card(app_state, palette, locale, cx))
         // Categorized live check items
         .when_some(report, |col, rep| {
             col.children(EnvCheckCategory::ALL.into_iter().map(|cat| {
@@ -385,6 +386,130 @@ pub(super) fn render_settings_environment_tab(
         })
         .into_any_element()
 
+}
+
+fn render_research_channels_env_card(
+    app_state: &Entity<AppState>,
+    palette: &DesktopPalette,
+    locale: Locale,
+    cx: &App,
+) -> AnyElement {
+    let store = &app_state.read(cx).store;
+    let readiness = store.research_channel_readiness(locale);
+    let st_probe = app_state.clone();
+    let st_open = app_state.clone();
+    let (dot_col, badge_bg, badge_fg, badge_lbl) = if readiness.api_ready || readiness.extension_online {
+        (
+            palette.success,
+            palette.success_soft,
+            palette.success,
+            tr(locale, "Ready", "就绪"),
+        )
+    } else {
+        (
+            palette.warning,
+            palette.warning_soft,
+            palette.warning,
+            tr(locale, "Attention", "待配置"),
+        )
+    };
+
+    h_flex()
+        .id("env-research-channels-card")
+        .w_full()
+        .min_w_0()
+        .p_3p5()
+        .gap_3()
+        .items_center()
+        .justify_between()
+        .rounded_xl()
+        .bg(palette.bg_surface)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().size(px(7.0)).rounded_full().bg(dot_col))
+                        .child(
+                            div()
+                                .text_size(palette.fonts.sm)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Research Search Channels", "深度研究检索通道")),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(badge_bg)
+                                .text_size(palette.fonts.micro)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .child(badge_lbl),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.text_secondary)
+                        .child(readiness.summary_line),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .child(readiness.detail_line),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap_2()
+                .child(
+                    action_button(
+                        "env-research-probe-btn",
+                        tr(locale, "Probe", "检测"),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_probe.update(cx, |s, cx| {
+                            s.refresh_research_extension_status(cx);
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        "env-research-configure-btn",
+                        tr(locale, "Configure", "配置"),
+                        ControlTone::Secondary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_open.update(cx, |s, cx| {
+                            s.store.integrations_tab = IntegrationsTab::Browser;
+                            s.store
+                                .navigate_to_settings_tab(SettingsTab::Extensions, 0.0, false);
+                            if s.store.http_client.gateway_config().is_some() {
+                                s.refresh_gateway_integrations(cx);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                ),
+        )
+        .test_support()
+        .into_any_element()
 }
 
 pub(super) fn render_settings_gateway_tab(

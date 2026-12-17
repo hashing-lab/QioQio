@@ -299,6 +299,7 @@ pub(super) fn with_shell_actions(
                         s.store.set_file_preview_expanded(false);
                         s.store.diff_review_expanded = false;
                         s.store.blackboard_expanded = false;
+                        s.store.research_expanded = false;
                         cx.notify();
                     });
                     return;
