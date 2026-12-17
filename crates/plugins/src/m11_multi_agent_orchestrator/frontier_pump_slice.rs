@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -468,6 +468,7 @@ pub struct ProbeRuntimeGuardPlugin {
     reasoning_imprint: ReasoningImprintTracker,
     imprint_bridge: ProbeImprintBridge,
     is_resumed_session: bool,
+    external_wrapup_logged: AtomicBool,
 }
 
 impl ProbeRuntimeGuardPlugin {
@@ -503,6 +504,7 @@ impl ProbeRuntimeGuardPlugin {
             reasoning_imprint: ReasoningImprintTracker::default(),
             imprint_bridge: ProbeImprintBridge::default(),
             is_resumed_session: false,
+            external_wrapup_logged: AtomicBool::new(false),
         }
     }
 
@@ -689,6 +691,31 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             ctrl.set_active_carriers(carriers.max(1));
         }
         let wrapping = self.should_wrap_up(model_ctx.step);
+        if wrapping
+            && self
+                .gear_controller
+                .as_ref()
+                .is_some_and(|c| c.external_wrapup_requested())
+            && !self.external_wrapup_logged.swap(true, Ordering::SeqCst)
+            && let Some(parent) = &self.parent_session
+        {
+            let obs_s = self
+                .gear_controller
+                .as_ref()
+                .and_then(|c| c.observed_step_secs())
+                .unwrap_or(0.0);
+            emit_m14_ledger_log(
+                parent.as_ref(),
+                &ctx.agent_id,
+                "m14_graceful_wrapup",
+                format!(
+                    "external graceful wrap-up signal acknowledged at step {} (step_p80={obs_s:.1}s); committing final JSON handoff",
+                    model_ctx.step
+                ),
+                Vec::new(),
+            )
+            .await;
+        }
         let mut injected_parts: Vec<String> = Vec::new();
         let mut active_gear = None;
         let mut loop_stall_steps = 0usize;
@@ -759,15 +786,20 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
             .gear_controller
             .as_ref()
             .map_or(InferenceRole::Probe, |c| c.active_role());
+        let llm_started = Instant::now();
         if let Some(ec) = &self.effort_controller {
             let distinct = self
                 .gear_controller
                 .as_ref()
                 .map_or(0, |c| c.activity_snapshot().distinct_since_delta);
             let hook = self.reasoning_imprint.hook();
-            return ec
+            let res = ec
                 .wrap_model_call_next(req, role, distinct, Some(&hook), next)
                 .await;
+            if let Some(ctrl) = &self.gear_controller {
+                ctrl.record_llm_call_duration(llm_started.elapsed());
+            }
+            return res;
         }
         if let Some(profiles) = &self.inference_profiles {
             let prof = profiles.for_role(role);
@@ -785,11 +817,15 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 req.temperature = Some(temp);
             }
         }
-        qioqio_llm::scope_reasoning_guard_tier(
+        let res = qioqio_llm::scope_reasoning_guard_tier(
             role_to_guard_tier(role),
             qioqio_llm::scope_reasoning_call_hook(self.reasoning_imprint.hook(), next.call(req)),
         )
-        .await
+        .await;
+        if let Some(ctrl) = &self.gear_controller {
+            ctrl.record_llm_call_duration(llm_started.elapsed());
+        }
+        res
     }
 
     async fn wrap_tool_call<'a>(
@@ -905,6 +941,20 @@ impl HarnessPlugin for ProbeRuntimeGuardPlugin {
                 let breakthroughs = rep.breakthrough_signals();
                 if breakthroughs > 0 {
                     hook.progress.record_breakthrough(breakthroughs);
+                }
+                if !rep.recorded_evidence_logs.is_empty()
+                    && let Some(parent) = &self.parent_session
+                {
+                    for ev_line in &rep.recorded_evidence_logs {
+                        emit_m14_ledger_log(
+                            parent.as_ref(),
+                            &ctx.agent_id,
+                            "m14_evidence",
+                            ev_line.clone(),
+                            Vec::new(),
+                        )
+                        .await;
+                    }
                 }
                 if gains > 0 {
                     step_ledger_delta = true;

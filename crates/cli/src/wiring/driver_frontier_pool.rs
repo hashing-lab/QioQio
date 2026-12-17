@@ -579,6 +579,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 active_sibling_slots,
                 shared_workspace,
                 lane_tag: Some(format!("slot-{slot_seq}")),
+                external_wrapup_epoch: driver.external_wrapup_epoch(),
             };
             let phase = slot.phase;
             let is_mutating = slot.is_mutating;

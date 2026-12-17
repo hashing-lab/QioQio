@@ -742,3 +742,128 @@ async fn anti_false_disproof_guards_hard_close_retire_and_bounded_reopen() {
         FrontierCellState::HardClosed { .. }
     ));
 }
+
+#[test]
+fn slot_gear_adaptive_headroom_scales_with_model_latency_and_sigusr1_epoch_is_scoped() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use qioqio_plugins::m11_multi_agent_orchestrator::{
+        FocusEscalationConfig, ProbeProgressTracker, SlotGear, SlotGearController,
+        StepBudgetDecision,
+    };
+
+    let epoch = Arc::new(AtomicU64::new(0));
+    let ctrl_fast = SlotGearController::new(
+        SlotGear::Focus,
+        48,
+        900,
+        0,
+        0,
+        0,
+        FocusEscalationConfig::default(),
+        Arc::new(ProbeProgressTracker::new()),
+        None,
+    )
+    .with_external_wrapup_epoch(Some(Arc::clone(&epoch)));
+
+    // Before any LLM calls are recorded, synthetic headroom stays 0.
+    assert_eq!(ctrl_fast.adaptive_wrap_headroom_secs(), 0);
+    assert_eq!(ctrl_fast.evaluate_step_boundary(1), StepBudgetDecision::Continue);
+
+    // Fast model (~10s/step) clamps to MIN_ADAPTIVE_WRAP_HEADROOM_SECS (45s).
+    for _ in 0..4 {
+        ctrl_fast.record_llm_call_duration(Duration::from_secs(10));
+    }
+    assert_eq!(ctrl_fast.adaptive_wrap_headroom_secs(), 45);
+
+    // Slow reasoning model (~70s/step) reserves ~175s headroom (capped at min(240, wall/3)).
+    let ctrl_slow = SlotGearController::new(
+        SlotGear::Focus,
+        48,
+        900,
+        0,
+        0,
+        0,
+        FocusEscalationConfig::default(),
+        Arc::new(ProbeProgressTracker::new()),
+        None,
+    )
+    .with_external_wrapup_epoch(Some(Arc::clone(&epoch)));
+    for d in [40, 60, 70, 72, 68] {
+        ctrl_slow.record_llm_call_duration(Duration::from_secs(d));
+    }
+    let slow_headroom = ctrl_slow.adaptive_wrap_headroom_secs();
+    assert!(
+        (165..=190).contains(&slow_headroom),
+        "slow model headroom should track ~2.5x P80 (~175s), got {slow_headroom}"
+    );
+
+    // External SIGUSR1 bumps epoch 0 -> 1: existing slots enter WrapUp immediately.
+    epoch.fetch_add(1, Ordering::SeqCst);
+    assert!(ctrl_fast.external_wrapup_requested());
+    assert_eq!(ctrl_fast.evaluate_step_boundary(2), StepBudgetDecision::EnterWrapUp);
+    assert!(ctrl_fast.in_wrapup());
+
+    // Subsequent slot dispatched after breakthrough extension snapshots epoch=1 and runs freely.
+    let ctrl_next = SlotGearController::new(
+        SlotGear::Focus,
+        48,
+        900,
+        0,
+        0,
+        0,
+        FocusEscalationConfig::default(),
+        Arc::new(ProbeProgressTracker::new()),
+        None,
+    )
+    .with_external_wrapup_epoch(Some(Arc::clone(&epoch)));
+    assert!(!ctrl_next.external_wrapup_requested());
+    assert_eq!(ctrl_next.evaluate_step_boundary(1), StepBudgetDecision::Continue);
+    epoch.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(ctrl_next.evaluate_step_boundary(2), StepBudgetDecision::EnterWrapUp);
+}
+
+#[tokio::test]
+async fn frontier_sink_live_evidence_populates_recorded_evidence_logs() {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use qioqio_plugins::m14_frontier_ledger::sink::{
+        SinkIngestContext, ingest_frontier_sink_delta_extended,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let sink_path = tmp.path().join("frontier_sink.jsonl");
+    std::fs::write(
+        &sink_path,
+        concat!(
+            "{\"record_kind\":\"evidence\",\"key\":\"timing/side_channel\",\"kind\":\"interesting_primitive\",\"target\":\"tcp://127.0.0.1:1337\",\"value\":{\"delay_s\":7.37}}\n",
+            "{\"record_kind\":\"evidence\",\"key\":\"probe/charset\",\"kind\":\"verified_fact\",\"target\":\"tcp://127.0.0.1:1337\",\"value\":{\"allowed\":18}}\n"
+        ),
+    )
+    .unwrap();
+
+    let store = InMemoryBlackboardStore::new();
+    let cursors = StdMutex::new(HashMap::new());
+    let rep = ingest_frontier_sink_delta_extended(
+        &store,
+        &sink_path,
+        &cursors,
+        &["dataflow_and_input"],
+        Some("call-live-1"),
+        &AgentId::from_string("worker-1"),
+        SinkIngestContext::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(rep.evidence_recorded, 2);
+    assert_eq!(rep.primitives_recorded, 1);
+    assert_eq!(rep.recorded_evidence_logs.len(), 2);
+    assert!(
+        rep.recorded_evidence_logs
+            .iter()
+            .any(|l| l.contains("+interesting_primitive [timing/side_channel]")),
+        "missing live interesting_primitive log line: {:?}",
+        rep.recorded_evidence_logs
+    );
+}

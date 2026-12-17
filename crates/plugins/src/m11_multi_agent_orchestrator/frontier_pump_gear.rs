@@ -13,6 +13,7 @@
 //!   objective `M14` ledger gains escalate in-place to long-horizon continuous execution,
 //!   terminating on stagnation (`stagnation_step_limit`) instead of a short fixed timer.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -39,6 +40,12 @@ pub const DEFAULT_OUTER_CAP_DEADLOCK_GRACE_SECS: u64 = 180;
 pub const DEFAULT_TOOL_EXEC_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_DEADLINE_POLL_INTERVAL_MS: u64 = 150;
 pub const DEFAULT_WRAPUP_TEMPERATURE_MILLIS: u32 = 100;
+/// Sliding window size of recent LLM call durations used to derive model-agnostic wrap-up headroom.
+pub const ADAPTIVE_STEP_WINDOW_SIZE: usize = 6;
+/// Multiplier applied to observed upper-quartile LLM step latency to reserve wrap-up headroom.
+pub const ADAPTIVE_WRAP_HEADROOM_MULTIPLIER: f64 = 2.5;
+pub const MIN_ADAPTIVE_WRAP_HEADROOM_SECS: u64 = 45;
+pub const MAX_ADAPTIVE_WRAP_HEADROOM_SECS: u64 = 240;
 
 /// Active execution gear for a frontier worker slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -352,6 +359,9 @@ pub struct SlotGearController {
     stagnant_steps: AtomicUsize,
     last_evaluated_step: AtomicUsize,
     activity: std::sync::Mutex<StepActivityMonitor>,
+    llm_step_durations_secs: std::sync::Mutex<VecDeque<f64>>,
+    external_wrapup_epoch: Option<Arc<AtomicU64>>,
+    initial_wrapup_epoch: u64,
     escalation: FocusEscalationConfig,
     progress: Arc<ProbeProgressTracker>,
     focus_limiter: Option<Arc<Semaphore>>,
@@ -427,11 +437,85 @@ impl SlotGearController {
             stagnant_steps: AtomicUsize::new(0),
             last_evaluated_step: AtomicUsize::new(usize::MAX),
             activity: std::sync::Mutex::new(StepActivityMonitor::new(window_size)),
+            llm_step_durations_secs: std::sync::Mutex::new(VecDeque::with_capacity(
+                ADAPTIVE_STEP_WINDOW_SIZE,
+            )),
+            external_wrapup_epoch: None,
+            initial_wrapup_epoch: 0,
             escalation,
             progress,
             focus_limiter,
             focus_permit: std::sync::Mutex::new(held_permit),
         }
+    }
+
+    /// Attaches a shared epoch counter incremented by an external graceful wrap-up signal
+    /// (e.g. `SIGUSR1` before an outer round deadline). Only slots alive before the signal
+    /// (`current_epoch > initial_wrapup_epoch`) enter `WrapUp`; any subsequent slot dispatched
+    /// after a breakthrough extension snapshots the newer epoch and runs unimpeded.
+    pub fn with_external_wrapup_epoch(mut self, epoch: Option<Arc<AtomicU64>>) -> Self {
+        self.initial_wrapup_epoch = epoch
+            .as_ref()
+            .map_or(0, |counter| counter.load(Ordering::SeqCst));
+        self.external_wrapup_epoch = epoch;
+        self
+    }
+
+    pub fn external_wrapup_requested(&self) -> bool {
+        self.external_wrapup_epoch
+            .as_ref()
+            .is_some_and(|counter| counter.load(Ordering::SeqCst) > self.initial_wrapup_epoch)
+    }
+
+    /// Records the observed wall-clock duration of one LLM call for model-agnostic wrap-up
+    /// headroom adaptation (fast models keep tight headroom; slow reasoning models reserve
+    /// proportionally larger headroom before `wall_budget_secs`).
+    pub fn record_llm_call_duration(&self, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64().clamp(0.5, 600.0);
+        let mut guard = self
+            .llm_step_durations_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= ADAPTIVE_STEP_WINDOW_SIZE {
+            guard.pop_front();
+        }
+        guard.push_back(secs);
+    }
+
+    /// Returns the upper-quartile (P80-style) observed LLM step duration in seconds across the
+    /// sliding window, or `None` when no LLM calls have been observed yet.
+    pub fn observed_step_secs(&self) -> Option<f64> {
+        let guard = self
+            .llm_step_durations_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f64> = guard.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let idx = ((sorted.len() * 4).saturating_sub(1) / 5).min(sorted.len() - 1);
+        Some(sorted[idx])
+    }
+
+    /// Computes model-agnostic wrap-up headroom (seconds) reserved before `wall_budget_secs`.
+    /// Returns `0` until at least one LLM duration is observed so synthetic non-LLM unit tests
+    /// retain exact `elapsed >= wall` semantics; once calls are observed, scales smoothly from
+    /// `45s` (fast models) up to `240s` (slow reasoning models), capped at `wall / 3`.
+    pub fn adaptive_wrap_headroom_secs(&self) -> u64 {
+        let Some(obs) = self.observed_step_secs() else {
+            return 0;
+        };
+        let wall = self.current_wall_budget_secs();
+        if wall < 3 {
+            return 0;
+        }
+        let raw = (obs * ADAPTIVE_WRAP_HEADROOM_MULTIPLIER).ceil() as u64;
+        let clamped = raw.clamp(
+            MIN_ADAPTIVE_WRAP_HEADROOM_SECS,
+            MAX_ADAPTIVE_WRAP_HEADROOM_SECS,
+        );
+        clamped.min(wall / 3)
     }
 
     /// Clamps this slot's effective wall-clock target (across Probe, Focus, extensions, and
@@ -857,6 +941,10 @@ impl SlotGearController {
         if self.in_wrapup() {
             return StepBudgetDecision::EnterWrapUp;
         }
+        if self.external_wrapup_requested() {
+            self.in_wrapup.store(true, Ordering::SeqCst);
+            return StepBudgetDecision::EnterWrapUp;
+        }
         self.refresh_effective_focus_budgets();
         if let Some(bt) = self.apply_breakthrough_if_observed(step) {
             return if bt.previous_gear == SlotGear::Probe {
@@ -884,7 +972,10 @@ impl SlotGearController {
         let wall = self.wall_budget_secs.load(Ordering::SeqCst);
         let elapsed = self.elapsed_secs();
         let step_hit = cap > 0 && step >= cap;
-        let time_hit = wall > 0 && elapsed >= wall;
+        let soft_wall = wall
+            .saturating_sub(self.adaptive_wrap_headroom_secs())
+            .max(1);
+        let time_hit = wall > 0 && elapsed >= soft_wall;
 
         let focus_steps_elapsed =
             step.saturating_sub(self.focus_entered_step.load(Ordering::SeqCst));

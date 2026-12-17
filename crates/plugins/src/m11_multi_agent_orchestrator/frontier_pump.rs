@@ -176,6 +176,9 @@ pub struct FrontierWaveOptions {
     /// Optional lane identifier prefix (e.g. `"slot-1"`) used to create non-clobbering
     /// `lane-<safe_tag>/` scratch directories under `<base>/.qioqio/worker_scratch/`.
     pub lane_tag: Option<String>,
+    /// Optional shared epoch counter incremented on external graceful wrap-up signals (`SIGUSR1`),
+    /// forcing in-flight slots to commit their final JSON handoff cleanly without killing live streams.
+    pub external_wrapup_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -673,7 +676,8 @@ impl FrontierPump {
                 Arc::clone(&progress_tracker),
                 wave_opts.focus_slot_limiter.clone(),
             )
-            .with_outer_wall_cap_secs(wave_opts.max_wall_secs_cap),
+            .with_outer_wall_cap_secs(wave_opts.max_wall_secs_cap)
+            .with_external_wrapup_epoch(wave_opts.external_wrapup_epoch.clone()),
         );
         gear_controller.set_active_carriers(active_carriers);
         let effective_max_steps = gear_controller.current_step_budget();

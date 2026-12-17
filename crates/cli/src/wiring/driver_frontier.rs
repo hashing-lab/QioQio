@@ -324,6 +324,7 @@ pub struct FrontierDriver {
     seed_plugins: Vec<Arc<dyn qioqio_core::HarnessPlugin>>,
     progress: Option<Arc<ProgressReporter>>,
     rate_limit_tracker: Option<Arc<qioqio_llm::RateLimitTracker>>,
+    external_wrapup_epoch: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl FrontierDriver {
@@ -350,6 +351,7 @@ impl FrontierDriver {
             seed_plugins: Vec::new(),
             progress: None,
             rate_limit_tracker: None,
+            external_wrapup_epoch: None,
         }
     }
 
@@ -412,6 +414,18 @@ impl FrontierDriver {
 
     pub(crate) fn progress(&self) -> Option<&Arc<ProgressReporter>> {
         self.progress.as_ref()
+    }
+
+    pub fn with_external_wrapup_epoch(
+        mut self,
+        epoch: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.external_wrapup_epoch = Some(epoch);
+        self
+    }
+
+    pub(crate) fn external_wrapup_epoch(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.external_wrapup_epoch.clone()
     }
 
     pub(crate) fn frontier_ledger(&self) -> Option<&Arc<FrontierLedgerPlugin>> {

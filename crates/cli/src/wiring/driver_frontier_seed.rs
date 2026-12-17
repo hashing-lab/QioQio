@@ -120,17 +120,20 @@ pub(super) async fn run_cold_seed_probe(
         enabled: false,
         ..FocusEscalationConfig::default()
     };
-    let seed_gear = Arc::new(SlotGearController::new(
-        SlotGear::Probe,
-        seed_tool_steps,
-        seed_wall_secs,
-        0,
-        0,
-        0,
-        seed_escalation,
-        Arc::new(ProbeProgressTracker::new()),
-        None,
-    ));
+    let seed_gear = Arc::new(
+        SlotGearController::new(
+            SlotGear::Probe,
+            seed_tool_steps,
+            seed_wall_secs,
+            0,
+            0,
+            0,
+            seed_escalation,
+            Arc::new(ProbeProgressTracker::new()),
+            None,
+        )
+        .with_external_wrapup_epoch(driver.external_wrapup_epoch()),
+    );
     let seed_budget = BudgetLimits {
         max_steps: if seed_tool_steps == 0 {
             0

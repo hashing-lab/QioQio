@@ -778,11 +778,39 @@ pub(super) async fn exec_run_inner(
         if !council_consultants.is_empty() {
             driver = driver.with_council_consultants(council_consultants);
         }
+        let wrapup_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(unix)]
+        let sigusr1_guard = {
+            let epoch = Arc::clone(&wrapup_epoch);
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()) {
+                Ok(mut sig) => Some(tokio::spawn(async move {
+                    while sig.recv().await.is_some() {
+                        let next = epoch
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            .saturating_add(1);
+                        tracing::info!(
+                            wrapup_epoch = next,
+                            "received SIGUSR1: signaling active frontier slots for graceful wrap-up"
+                        );
+                    }
+                })),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to install SIGUSR1 graceful wrap-up listener");
+                    None
+                }
+            }
+        };
+        driver = driver.with_external_wrapup_epoch(wrapup_epoch);
         if let Some(m02) = &assembled.progressive_skills {
             m02.refresh_index(&base_ctx.workspace_root, &base_ctx.work_dir)
                 .await;
         }
-        driver.run(&args.prompt, &base_ctx).await?
+        let run_res = driver.run(&args.prompt, &base_ctx).await;
+        #[cfg(unix)]
+        if let Some(handle) = sigusr1_guard {
+            handle.abort();
+        }
+        run_res?
     } else {
         SessionDriver::run(SessionDriverInput {
             profile: &profile,

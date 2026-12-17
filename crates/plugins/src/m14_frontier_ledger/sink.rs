@@ -43,7 +43,7 @@ use super::governance::{
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
 use super::ledger::{
     EvidenceKind, EvidenceProgressState, EvidenceProvenance, EvidenceWriteInput, ReopenScope,
-    record_evidence_with_provenance,
+    format_evidence_log_line, record_evidence_with_provenance,
 };
 use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, HANDOFF_META_KEY,
@@ -280,6 +280,10 @@ pub struct FrontierSinkReport {
     pub fences_released: usize,
     #[serde(default)]
     pub overlays_registered: usize,
+    /// Formatted `m14_evidence` log summaries for evidence records ingested during this delta,
+    /// allowing live parent-session streaming without waiting for worker slot exit.
+    #[serde(default)]
+    pub recorded_evidence_logs: Vec<String>,
 }
 
 impl FrontierSinkReport {
@@ -632,6 +636,9 @@ pub async fn ingest_frontier_sink_delta_extended(
                         }
                         report.records_ingested += 1;
                         report.evidence_recorded += 1;
+                        report
+                            .recorded_evidence_logs
+                            .push(format_evidence_log_line(&out.record));
                         match out.record.kind {
                             EvidenceKind::InterestingPrimitive => {
                                 report.primitives_recorded += 1;
