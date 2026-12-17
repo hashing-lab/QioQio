@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Selectable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,6 +11,9 @@ use gpui_kit::{
 };
 
 use crate::theme::{CodeThemePalette, DesktopPalette};
+
+mod scroll_fade;
+pub(crate) use scroll_fade::scroll_bottom_fade;
 
 /// Unified sizing tiers for QioQio desktop controls, scaled gently with `palette.controls`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +158,24 @@ pub fn icon_button(
         .p_0()
         .size(side)
         .icon(Icon::new(icon).size(icon_size))
+}
+
+/// An icon over a tinted row needs its own translucent hover fill. GPUI Kit's
+/// normal Ghost uses the row color itself; leave its global theme unchanged.
+#[must_use]
+pub fn row_icon_button(
+    id: impl Into<ElementId>,
+    icon: LucideIcon,
+    size: ControlSize,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> Button {
+    icon_button(id, icon, size, palette).custom(
+        ButtonCustomVariant::new(cx)
+            .foreground(palette.text_primary)
+            .hover(palette.action_hover())
+            .active(palette.text_primary.opacity(0.22)),
+    )
 }
 
 /// Native desktop form/settings Select trigger (`default_h`, subtle border, trailing chevron).
@@ -324,7 +345,7 @@ pub fn bubble_menu_row(
         } else {
             gpui_kit::transparent_black()
         })
-        .hover(move |s| s.bg(pal.bg_row_hover))
+        .hover(move |s| s.bg(pal.action_hover()))
         .active(move |s| s.bg(pal.bg_row_active))
         .when_some(tooltip, |row, tip| {
             row.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -540,7 +561,7 @@ pub fn numeric_stepper_with_reset(
                 .border_color(pal.border_subtle)
                 .when(can_dec, |d| {
                     d.cursor_pointer()
-                        .hover(move |s| s.bg(pal.bg_row_hover))
+                        .hover(move |s| s.bg(pal.action_hover()))
                         .active(move |s| s.bg(pal.bg_row_active))
                         .on_click(move |_, window, cx| dec_click(window, cx))
                 })
@@ -582,7 +603,7 @@ pub fn numeric_stepper_with_reset(
                 .border_color(pal.border_subtle)
                 .when(can_inc, |d| {
                     d.cursor_pointer()
-                        .hover(move |s| s.bg(pal.bg_row_hover))
+                        .hover(move |s| s.bg(pal.action_hover()))
                         .active(move |s| s.bg(pal.bg_row_active))
                         .on_click(move |_, window, cx| inc_click(window, cx))
                 })
@@ -774,9 +795,10 @@ pub fn style_surface_card<E: gpui_kit::Styled>(element: E, palette: &DesktopPale
 /// Larger floating inspector/search surface, distinct from a compact popup.
 #[must_use]
 pub fn style_floating_panel<E: gpui_kit::Styled>(element: E, palette: &DesktopPalette) -> E {
-    const PANEL_RADIUS: f32 = 14.0;
-    style_floating_bubble(element, palette).rounded(px(PANEL_RADIUS))
+    style_floating_bubble(element, palette).rounded(px(FLOATING_PANEL_RADIUS))
 }
+
+pub(crate) const FLOATING_PANEL_RADIUS: f32 = 14.0;
 
 /// Shared menu-item silhouette. Search and completion retain their row heights
 /// because they contain richer result metadata than context menu choices.

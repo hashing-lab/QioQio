@@ -404,6 +404,7 @@ pub enum UiText {
     FileTreeModeName,
     FileTreeModeContent,
     FileTreeSearchPlaceholder,
+    FileTreeNoFiles,
     FileTreeEmptyHint,
     FileTreeMentionBtn,
     FileTreePreviewEmpty,

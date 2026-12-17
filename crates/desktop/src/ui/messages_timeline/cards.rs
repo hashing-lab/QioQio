@@ -19,10 +19,19 @@ pub(super) fn render_checkpoint_marker(
     let st_diff = app_state.clone();
     let st_restore = app_state.clone();
     let git_ref_owned = git_ref.to_string();
-    // A shared text rhythm keeps the CJK label, Latin summary, and counts
-    // on equal footing. Use color, not bold, to distinguish the checkpoint.
     let metadata_size = palette.fonts.xs;
-    let metadata_line_height = gpui_kit::relative(1.4);
+    let summary = summary.trim();
+    let summary = (!summary.is_empty() && !summary.starts_with("Auto-checkpoint before turn"))
+        .then(|| SharedString::from(summary.to_owned()));
+    let heading = match locale {
+        Locale::EnUs => format!("Checkpoint #{turn_index}"),
+        Locale::ZhCn => format!("检查点 #{turn_index}"),
+    };
+    let file_count = match locale {
+        Locale::EnUs if files_changed == 1 => "1 file".to_owned(),
+        Locale::EnUs => format!("{files_changed} files"),
+        Locale::ZhCn => format!("{files_changed} 个文件"),
+    };
 
     h_flex()
         .w_full()
@@ -30,115 +39,111 @@ pub(super) fn render_checkpoint_marker(
         .justify_center()
         .py_1()
         .child(
-            h_flex()
+            v_flex()
+                .w_full()
                 .min_w_0()
-                .max_w(gpui_kit::relative(1.0))
-                .flex_wrap()
-                .items_center()
-                .gap_x_2()
-                .gap_y_0p5()
-                .px_2()
-                .py_1()
+                .max_w(px(560.0))
+                .gap_1()
+                .px_3()
+                .py_2()
                 .rounded(palette.controls.radius_md)
+                .border_1()
+                .border_color(palette.border_subtle)
                 .bg(palette.bg_surface)
                 .child(
-                    inline_label(
-                        match locale {
-                            Locale::EnUs => format!("Checkpoint #{turn_index}"),
-                            Locale::ZhCn => format!("检查点 #{turn_index}"),
-                        },
-                        metadata_size,
-                        palette,
-                    )
-                    .font_weight(gpui_kit::FontWeight::NORMAL)
-                    .line_height(metadata_line_height)
-                    .text_color(palette.text_secondary),
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_x_2()
+                        .gap_y_1()
+                        .flex_wrap()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(LucideIcon::FileDiff)
+                                        .size(palette.icon(13.0))
+                                        .text_color(palette.text_secondary),
+                                )
+                                .child(
+                                    inline_label(heading, metadata_size, palette)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary),
+                                ),
+                        )
+                        .child(inline_label(file_count, metadata_size, palette)
+                            .text_color(palette.text_secondary))
+                        .child(div().flex_1())
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .child(inline_label(format!("+{added}"), metadata_size, palette)
+                                    .text_color(palette.diff_add_fg))
+                                .child(inline_label(format!("-{removed}"), metadata_size, palette)
+                                    .text_color(palette.diff_del_fg)),
+                        ),
                 )
                 .child(
                     h_flex()
                         .min_w_0()
-                        .max_w(gpui_kit::relative(1.0))
                         .items_center()
-                        .gap_1()
+                        .gap_2()
                         .child(
-                            Icon::new(LucideIcon::FileDiff)
-                                .size(palette.icon(12.0))
-                                .text_color(palette.text_muted),
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .id(ElementId::Name(format!("cp-summary-{id}").into()))
+                                .when_some(summary, |row, summary| {
+                                    let tooltip = summary.clone();
+                                    row.tooltip(move |window, cx| {
+                                            Tooltip::new(tooltip.clone()).build(window, cx)
+                                        })
+                                        .child(inline_label(summary, metadata_size, palette)
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(palette.text_secondary))
+                                }),
                         )
                         .child(
-                            inline_label(
-                                {
-                                    let clean_sum = summary.trim();
-                                    let files_lbl = match locale {
-                                        Locale::EnUs => format!("{files_changed} files"),
-                                        Locale::ZhCn => format!("{files_changed} 个文件"),
-                                    };
-                                    if clean_sum.is_empty()
-                                        || clean_sum.starts_with("Auto-checkpoint before turn")
-                                    {
-                                        files_lbl
-                                    } else {
-                                        format!("{files_lbl} · {clean_sum}")
-                                    }
-                                },
-                                metadata_size,
-                                palette,
-                            )
-                            .font_weight(gpui_kit::FontWeight::NORMAL)
-                            .line_height(metadata_line_height)
-                            .min_w_0()
-                            .truncate()
-                            .text_color(palette.text_muted),
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(
+                                    action_button(
+                                        ElementId::Name(format!("cp-diff-{id}").into()),
+                                        tr(locale, "View changes", "查看变更"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_diff.update(cx, |s, cx| {
+                                            s.store.diff_scope = DiffScope::Checkpoint(turn_index);
+                                            s.store.right_dock_open = true;
+                                            s.store.right_dock_tab = RightDockTab::Diff;
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    action_button(
+                                        ElementId::Name(format!("cp-restore-{id}").into()),
+                                        tr(locale, "Restore", "还原"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let gref = git_ref_owned.clone();
+                                        st_restore.update(cx, |s, cx| {
+                                            s.restore_checkpoint_live(turn_index, gref, cx);
+                                        });
+                                    }),
+                                ),
                         ),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .text_size(metadata_size)
-                        .font_weight(gpui_kit::FontWeight::NORMAL)
-                        .line_height(metadata_line_height)
-                        .child(
-                            div()
-                                .text_color(palette.diff_add_fg)
-                                .child(format!("+{added}")),
-                        )
-                        .child(
-                            div()
-                                .text_color(palette.diff_del_fg)
-                                .child(format!("-{removed}")),
-                        ),
-                )
-                .child(
-                    action_button(
-                        ElementId::Name(format!("cp-diff-{id}").into()),
-                        t(locale, UiText::HeaderDiff),
-                        ControlTone::Ghost,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .on_click(move |_, _, cx| {
-                        st_diff.update(cx, |s, cx| {
-                            s.store.diff_scope = DiffScope::Checkpoint(turn_index);
-                            s.store.right_dock_open = true;
-                            s.store.right_dock_tab = RightDockTab::Diff;
-                            cx.notify();
-                        });
-                    }),
-                )
-                .child(
-                    action_button(
-                        ElementId::Name(format!("cp-restore-{id}").into()),
-                        tr(locale, "Restore", "还原"),
-                        ControlTone::Ghost,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let gref = git_ref_owned.clone();
-                        st_restore.update(cx, |s, cx| {
-                            s.restore_checkpoint_live(turn_index, gref, cx);
-                        });
-                    }),
                 ),
         )
 }

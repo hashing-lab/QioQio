@@ -35,7 +35,7 @@ pub(super) fn render_ui_typography_section(
                 .justify_between()
                 .gap_3()
                 .child(flat_section_heading(
-                    tr(locale, "Typography", "字体 Typography"),
+                    tr(locale, "Typography", "字体"),
                     Some(tr(
                         locale,
                         "Independent Latin & Chinese font pairing and UI font size.",

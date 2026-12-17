@@ -155,7 +155,6 @@ pub(super) fn render_settings_sidebar(
 
     let st_back = app_state.clone();
     let st_collapse = app_state.clone();
-    let search_in_back = settings_search_input.clone();
     let settings_mode_title = t(locale, UiText::ModeSettings);
 
     struct MatchedGroup {
@@ -196,13 +195,11 @@ pub(super) fn render_settings_sidebar(
     .min_w(px(84.0))
     .icon(Icon::new(LucideIcon::ArrowLeft).size(palette.controls.icon_md))
     .tooltip(back_tip)
-    .on_click(move |_, window, cx| {
-        search_in_back.update(cx, |i, cx| i.set_value("", window, cx));
+    .on_click(move |_, _, cx| {
         st_back.update(cx, |s, cx| {
             let leaving_models = s.store.primary_mode == PrimaryMode::Resources
                 || (s.store.primary_mode == PrimaryMode::Settings
                     && s.store.settings_tab == SettingsTab::ModelProviders);
-            s.store.settings_search_query.clear();
             if s.store.navigate_page_back().is_none() {
                 s.store.primary_mode = PrimaryMode::Workspace;
             }
@@ -219,6 +216,7 @@ pub(super) fn render_settings_sidebar(
         ControlSize::Default,
         palette,
     )
+    .accessibility_label(collapse_tooltip)
     .tooltip(collapse_tooltip)
     .on_click(move |_, _, cx| {
         st_collapse.update(cx, |s, cx| {
@@ -279,7 +277,7 @@ pub(super) fn render_settings_sidebar(
                         .id("settings-nav-search")
                         .w_full()
                         .child(crate::ui::context_menu::with_input_edit_context_menu(
-                            Input::new(settings_search_input).small(),
+                            Input::new(settings_search_input).small().cleanable(true),
                             settings_search_input,
                             app_state,
                         ))

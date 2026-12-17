@@ -200,6 +200,7 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::FileTreeModeName => "Name",
             UiText::FileTreeModeContent => "Content",
             UiText::FileTreeSearchPlaceholder => "Filter workspace files…",
+            UiText::FileTreeNoFiles => "No workspace files to show.",
             UiText::FileTreeEmptyHint => "No workspace files match the current filter.",
             UiText::FileTreeMentionBtn => "@ Mention",
             UiText::FileTreePreviewEmpty => "Select a file above to inspect a syntax-highlighted preview.",

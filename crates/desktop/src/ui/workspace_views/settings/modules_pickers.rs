@@ -351,7 +351,7 @@ pub(super) fn build_modules_preset_picker(
                                 .py_2()
                                 .gap_0p5()
                                 .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                                .hover(move |s| s.bg(pal.bg_row_hover))
+                                .hover(move |s| s.bg(pal.action_hover()))
                                 .active(move |s| s.bg(pal.bg_row_active))
                                 .on_click(move |_, window, cx| {
                                     let p_ref = pid.clone();

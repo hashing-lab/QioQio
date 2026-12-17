@@ -177,6 +177,7 @@ const ALL_KEYS: &[UiText] = &[
     UiText::FileTreeModeName,
     UiText::FileTreeModeContent,
     UiText::FileTreeSearchPlaceholder,
+    UiText::FileTreeNoFiles,
     UiText::FileTreeEmptyHint,
     UiText::FileTreeMentionBtn,
     UiText::FileTreePreviewEmpty,

@@ -1,7 +1,7 @@
 //! Composer and picker subscriptions kept in the order the shell registers them.
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::{Context, Entity, ScrollHandle, Subscription, Window};
+use gpui_kit::{Context, Entity, EntityInputHandler as _, ScrollHandle, Subscription, Window};
 
 use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
 use crate::theme::{UiFontRole, build_font_picker_sections, cached_font_inventory};
@@ -133,6 +133,9 @@ pub(super) fn subscribe_composer(
                 });
             }
             InputEvent::PressEnter { shift: false, .. } => {
+                if input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
+                    return;
+                }
                 // Fallback guard: if autocomplete popup is open with candidates, accept the
                 // highlighted item instead of submitting an incomplete `@`/`/`/`$`/`#` token.
                 let popup_choice = {
@@ -293,7 +296,7 @@ pub(super) fn subscribe_pickers(
     subs.push(cx.subscribe_in(
         inputs.font_search,
         window,
-        move |_, input, event: &InputEvent, _, cx| match event {
+        move |_, input, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 let q = input.read(cx).value().to_string();
                 st_font_search.update(cx, |s, cx| {
@@ -303,6 +306,9 @@ pub(super) fn subscribe_pickers(
                 });
             }
             InputEvent::PressEnter { .. } => {
+                if input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
+                    return;
+                }
                 let inventory = cached_font_inventory(cx);
                 st_font_search.update(cx, |s, cx| {
                     let Some(role) = s.store.ui_font_picker_target else {

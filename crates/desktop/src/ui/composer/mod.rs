@@ -760,7 +760,9 @@ pub fn render_composer(
                                 .child(
                                     h_flex()
                                         .ml_auto()
-                                        .flex_shrink_0()
+                                        .max_w_full()
+                                        .flex_wrap()
+                                        .justify_end()
                                         .items_center()
                                         .gap_1()
                                         .child(model_popover)

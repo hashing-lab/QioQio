@@ -5,6 +5,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
+    AnimationExt as _, AnyElement, RenderOnce,
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
@@ -79,17 +80,50 @@ pub fn render_dev_panel(
                 .gap_3()
                 .overflow_y_scrollbar()
                 .id("dev-panel-body-scroll")
-                .child(match active_tab {
-                    DevPanelTab::Presets => render_presets_tab(app_state, palette, cx).into_any_element(),
-                    DevPanelTab::State => render_state_tab(app_state, palette, cx).into_any_element(),
-                    DevPanelTab::Inject => render_inject_tab(app_state, palette, cx).into_any_element(),
-                    DevPanelTab::Layout => render_layout_tab(app_state, palette, cx).into_any_element(),
-                    DevPanelTab::Components => ComponentPreview { palette: *palette, locale }.into_any_element(),
-                    DevPanelTab::Inspectors => {
-                        render_inspectors_tab(app_state, palette, cx).into_any_element()
-                    }
+                .child(DevTabBody {
+                    tab: active_tab,
+                    content: match active_tab {
+                        DevPanelTab::Presets => render_presets_tab(app_state, palette, cx).into_any_element(),
+                        DevPanelTab::State => render_state_tab(app_state, palette, cx).into_any_element(),
+                        DevPanelTab::Inject => render_inject_tab(app_state, palette, cx).into_any_element(),
+                        DevPanelTab::Layout => render_layout_tab(app_state, palette, cx).into_any_element(),
+                        DevPanelTab::Components => ComponentPreview { palette: *palette, locale }.into_any_element(),
+                        DevPanelTab::Inspectors => {
+                            render_inspectors_tab(app_state, palette, cx).into_any_element()
+                        }
+                    },
                 }),
         )
+}
+
+/// Keep the scroll owner and the sub-navigation outside the animated subtree.
+#[derive(IntoElement)]
+struct DevTabBody {
+    tab: DevPanelTab,
+    content: AnyElement,
+}
+
+impl RenderOnce for DevTabBody {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tab = self.tab;
+        // This state only lives while the panel is mounted. On first mount
+        // the dock owns the entrance. Retain the local fade across redraws.
+        let state = window.use_keyed_state("dev-tab-motion", cx, |_, _| {
+            std::cell::Cell::new((tab, false))
+        });
+        let previous = state.read(cx).get();
+        let local = !cx.reduce_motion() && (previous.1 || previous.0 != tab);
+        state.read(cx).set((tab, local));
+        let body = v_flex().w_full().min_w_0().flex_shrink_0().child(self.content);
+        if !local {
+            return body.into_any_element();
+        }
+        body.with_animation(
+            ElementId::Name(format!("dev-tab-fade-{tab:?}").into()),
+            crate::ui::motion::navigation_fade(false),
+            |body, delta| body.opacity(crate::ui::motion::incoming_opacity(delta)),
+        ).into_any_element()
+    }
 }
 
 fn section_title(text: &str, palette: &DesktopPalette) -> gpui_kit::Div {

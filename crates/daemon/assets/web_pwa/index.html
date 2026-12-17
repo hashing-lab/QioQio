@@ -82,6 +82,15 @@
     :where(button,input):focus-visible { outline:2px solid var(--qio-focus); outline-offset:2px; }
     button:disabled { opacity:.55; cursor:default; }
     .hidden { display:none !important; }
+    @media (prefers-reduced-motion: no-preference) {
+      @keyframes view-enter {
+        from { opacity: .55; }
+        to { opacity: 1; }
+      }
+      :is(#pair-view, #sessions-view, #chat-view):not(.hidden) {
+        animation: view-enter 260ms cubic-bezier(.333, 1, .667, 1);
+      }
+    }
   </style>
 </head>
 <body>

@@ -15,6 +15,41 @@ use gpui_kit::{
 };
 
 use crate::domain::SessionStatus;
+use crate::state::app_state::SchedulePage;
+use crate::state::{DesktopStore, IntegrationsTab, PrimaryMode, ResourcesTab, SettingsTab};
+
+/// Only navigation enters the animation key. Never include a timer, filter,
+/// selected provider, edited string, record ID or other changing content.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Root,
+    Settings(SettingsTab),
+    Resources(ResourcesTab),
+    Integrations(IntegrationsTab),
+    Plans,
+    History,
+    Create,
+    Edit,
+}
+
+impl Section {
+    fn schedules(page: SchedulePage, editing: bool) -> Self {
+        match page {
+            SchedulePage::List => Self::Plans,
+            SchedulePage::History => Self::History,
+            SchedulePage::Editor if editing => Self::Edit,
+            SchedulePage::Editor => Self::Create,
+        }
+    }
+
+    fn settings(tab: SettingsTab) -> Self {
+        Self::Settings(match tab {
+            SettingsTab::Appearance => SettingsTab::General,
+            other => other,
+        })
+    }
+}
 
 /// Unit circle SVG with anti-aliasing padding (`r=10.5` in `24x24`, `0.875` fill):
 /// `8px` box -> `7.0px` core dot; `20px`/`18px` boxes -> crisp breathing halos with zero clipping.
@@ -22,7 +57,29 @@ const STATUS_DOT_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
 
 pub const DURATION_FAST_MS: u64 = 140;
 pub const DURATION_NORMAL_MS: u64 = 200;
-pub const DURATION_DRAWER_MS: u64 = 220;
+// Structural changes should still be perceptible 100 ms after navigation.
+pub(crate) const NAVIGATION_MS: u64 = 260;
+const NAVIGATION_START: f32 = 0.55;
+
+fn navigation_progress(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+pub(crate) fn navigation_alpha(t: f32) -> f32 {
+    incoming_opacity(navigation_progress(t))
+}
+
+pub(crate) fn navigation_fade(reduced: bool) -> Animation {
+    if reduced {
+        return Animation::new(Duration::from_millis(1)).with_easing(|_| 1.0);
+    }
+    Animation::new(Duration::from_millis(NAVIGATION_MS)).with_easing(navigation_progress)
+}
+
+pub(crate) fn incoming_opacity(delta: f32) -> f32 {
+    NAVIGATION_START + (1.0 - NAVIGATION_START) * delta
+}
+
 pub const DURATION_PULSE_MS: u64 = 1500;
 
 /// Smooth dim backdrop fade-in for centered modals (`160ms` quintic ease-out).
@@ -103,10 +160,11 @@ pub fn animate_context_menu(
     )
 }
 
-/// Right-edge engineering drawer slide-in (`220ms` quintic ease-out).
+/// Right-edge engineering drawer slide-in (navigation timing).
 pub fn animate_drawer_right(
     el: impl IntoElement,
     anim_id: impl Into<ElementId>,
+    reduced: bool,
 ) -> impl IntoElement {
     let inner: AnyElement = el.into_any_element();
     div()
@@ -118,16 +176,61 @@ pub fn animate_drawer_right(
         .child(inner)
         .with_animation(
             anim_id,
-            Animation::new(Duration::from_millis(DURATION_DRAWER_MS)).with_easing(ease_out_quint()),
-            |this, delta| this.opacity(0.3 + 0.7 * delta).ml(px(16.0 * (1.0 - delta))),
+            navigation_fade(reduced),
+            |this, delta| this.opacity(incoming_opacity(delta)).ml(px(16.0 * (1.0 - delta))),
         )
 }
 
-/// Subtle primary surface / sub-page cross-slide entrance (`170ms` quintic ease-out).
-pub fn animate_page_enter(
+/// Keep one entrance per surface. Retain the key across redraws so typing,
+/// scrolling, and preference updates never restart a transition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageMotion {
+    mode: Option<PrimaryMode>,
+    section: Section,
+    local: bool,
+}
+
+impl PageMotion {
+    pub(crate) fn update(&mut self, store: &DesktopStore) {
+        let section = match store.primary_mode {
+            PrimaryMode::Settings => Section::settings(store.settings_tab),
+            PrimaryMode::Schedules => Section::schedules(
+                store.schedule_page,
+                store.schedule_draft.editing_id.is_some(),
+            ),
+            PrimaryMode::Resources => Section::Resources(store.resources_tab),
+            PrimaryMode::Integrations => Section::Integrations(store.integrations_tab),
+            PrimaryMode::Workspace | PrimaryMode::CallTrace => Section::Root,
+        };
+        self.enter(store.primary_mode, section);
+    }
+
+    fn enter(&mut self, mode: PrimaryMode, section: Section) {
+        if self.mode != Some(mode) || self.section != section {
+            self.local = self.mode == Some(mode);
+            self.mode = Some(mode);
+            self.section = section;
+        }
+    }
+
+    fn style(self, reduced: bool) -> (u64, f32, f32) {
+        if reduced {
+            (0, 1.0, 0.0)
+        } else if self.local {
+            (NAVIGATION_MS, NAVIGATION_START, 0.0)
+        } else {
+            (NAVIGATION_MS, NAVIGATION_START, 5.0)
+        }
+    }
+}
+
+pub(crate) fn animate_page_enter(
     el: impl IntoElement,
-    anim_id: impl Into<ElementId>,
+    page: PageMotion,
+    reduced: bool,
 ) -> impl IntoElement {
+    let anim_id = ElementId::Name(format!("anim-page-{:?}-{:?}", page.mode, page.section).into());
+    let (duration, opacity, offset) = page.style(reduced);
     let inner: AnyElement = el.into_any_element();
     div()
         .flex_1()
@@ -139,8 +242,11 @@ pub fn animate_page_enter(
         .child(inner)
         .with_animation(
             anim_id,
-            Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
-            |this, delta| this.opacity(0.35 + 0.65 * delta).mt(px(5.0 * (1.0 - delta))),
+            Animation::new(Duration::from_millis(duration.max(1))).with_easing(navigation_progress),
+            move |this, delta| {
+                let this = this.opacity(opacity + (1.0 - opacity) * delta);
+                if offset == 0.0 { this } else { this.mt(px(offset * (1.0 - delta))) }
+            },
         )
 }
 
@@ -559,11 +665,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_motion_tracks_real_surface_changes() {
+        let mut page = PageMotion::default();
+        page.enter(PrimaryMode::Settings, Section::settings(SettingsTab::General));
+        let initial = page;
+        assert!(!initial.local);
+        page.enter(PrimaryMode::Settings, Section::settings(SettingsTab::Appearance));
+        assert_eq!(page, initial);
+        for tab in SettingsTab::ALL.into_iter().skip(1) {
+            let previous = page;
+            page.enter(PrimaryMode::Settings, Section::settings(tab));
+            assert_ne!(page, previous);
+            assert_eq!(page.style(false), (NAVIGATION_MS, NAVIGATION_START, 0.0));
+            assert_eq!(page.style(true), (0, 1.0, 0.0));
+            let stable = page;
+            page.enter(PrimaryMode::Settings, Section::settings(tab));
+            assert_eq!(page, stable);
+        }
+        page.enter(PrimaryMode::Workspace, Section::Root);
+        let workspace = page;
+        page.enter(PrimaryMode::Workspace, Section::Root);
+        assert_eq!(workspace, page);
+        page.enter(PrimaryMode::Settings, Section::settings(SettingsTab::Models));
+        assert!(!page.local);
+    }
+
+    #[test]
+    fn subpage_motion_only_tracks_navigation() {
+        use PrimaryMode::{Integrations, Resources, Schedules};
+        use SchedulePage::{Editor, History, List};
+        let mut page = PageMotion::default();
+        for (mode, section) in [
+            (Schedules, Section::schedules(List, false)),
+            (Schedules, Section::schedules(History, false)),
+            (Schedules, Section::schedules(Editor, false)),
+            (Schedules, Section::schedules(Editor, true)),
+            (Schedules, Section::schedules(List, true)),
+        ].into_iter()
+            .chain(ResourcesTab::ALL.map(|tab| (Resources, Section::Resources(tab))))
+            .chain(IntegrationsTab::ALL.map(|tab| (Integrations, Section::Integrations(tab))))
+        {
+            let previous = page;
+            page.enter(mode, section);
+            assert_ne!(page, previous);
+            assert_eq!(page.local, previous.mode == Some(mode));
+            assert_eq!(page.style(true), (0, 1.0, 0.0));
+            let stable = page;
+            page.enter(mode, section);
+            assert_eq!(page, stable);
+        }
+        assert_eq!(Section::schedules(History, true), Section::schedules(History, false));
+    }
+
+    #[test]
+    fn navigation_remains_visible_after_100ms() {
+        let alpha = navigation_alpha(100.0 / NAVIGATION_MS as f32);
+        assert!((0.85..=0.92).contains(&alpha));
+        assert_eq!(navigation_alpha(0.0), NAVIGATION_START);
+        assert_eq!(navigation_alpha(1.0), 1.0);
+    }
+
+    #[test]
     fn animation_durations_are_responsive() {
         const {
             assert!(DURATION_FAST_MS < DURATION_NORMAL_MS);
-            assert!(DURATION_NORMAL_MS <= DURATION_DRAWER_MS);
-            assert!(DURATION_DRAWER_MS < 350);
+            assert!(DURATION_NORMAL_MS <= NAVIGATION_MS);
+            assert!(NAVIGATION_MS < 350);
             assert!(DURATION_PULSE_MS >= 800);
         }
     }

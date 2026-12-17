@@ -1,11 +1,11 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{FocusTrapElement as _, TestSupportExt as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, App, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
@@ -845,6 +845,7 @@ pub fn activate_selected_quick_search_item(app_state: &Entity<AppState>, cx: &mu
 pub fn render_command_palette(
     app_state: &Entity<AppState>,
     palette_input: &Entity<InputState>,
+    focus_scope: &FocusHandle,
     scroll: &ScrollHandle,
     palette: &DesktopPalette,
     window: &mut Window,
@@ -911,7 +912,8 @@ pub fn render_command_palette(
         .child(motion::animate_modal_card(
             crate::ui::controls::style_floating_panel(
                 v_flex()
-                    .id("cmd-palette-card")
+                    .track_focus(focus_scope)
+                    .focus_trap("cmd-palette-card", focus_scope)
                     .w(width)
                     .max_h(max_height)
                     .overflow_hidden()
@@ -947,6 +949,7 @@ pub fn render_command_palette(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .accessibility_label(tr(locale, "Close quick search", "关闭快捷搜索"))
                                 .tooltip(tr(locale, "Close", "关闭"))
                                 .on_click(move |_, _, cx| {
                                     st_close_btn.update(cx, |s, cx| {
@@ -986,6 +989,11 @@ pub fn render_command_palette(
                                     .children(results)
                                     .test_support(),
                             )
+                            .child(crate::ui::controls::scroll_bottom_fade(
+                                scroll,
+                                palette.bg_surface_elevated,
+                                px(crate::ui::controls::FLOATING_PANEL_RADIUS - 1.0),
+                            ))
                             .vertical_scrollbar(scroll),
                     )
                     .test_support(),
@@ -1075,7 +1083,9 @@ fn render_quick_search_row(
         } else {
             gpui_kit::transparent_black()
         })
-        .hover(|s| s.bg(palette.bg_row_hover))
+        // Hover moves the selection, so use the same background in both
+        // frames. The generic hover token can equal this panel's surface.
+        .hover(|s| s.bg(palette.bg_row_active))
         .on_hover(move |hovered, _, cx| {
             if *hovered && st_hover.read(cx).store.command_palette_selected != idx {
                 st_hover.update(cx, |s, cx| {

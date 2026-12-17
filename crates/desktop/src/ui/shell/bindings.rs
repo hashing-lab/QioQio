@@ -1,10 +1,12 @@
 //! Workspace keyboard shortcuts and shell-wide action dispatch.
 
 use gpui_kit::{
-    App, Context, Div, Focusable as _, InteractiveElement as _, KeyBinding, KeyDownEvent,
+    App, Context, Div, EntityInputHandler as _, Focusable as _, InteractiveElement as _, KeyBinding,
+    KeyDownEvent,
 };
 
 use crate::domain::RightDockTab;
+use crate::infra::config::{UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
 use crate::state::{AppState, PrimaryMode};
 use crate::ui::command_palette::{
     activate_selected_quick_search_item, move_quick_search_selection, prompt_open_local_folder,
@@ -13,7 +15,8 @@ use crate::ui::command_palette::{
 use super::consistency_banner::is_runtime_consistency_modal_open;
 use super::modals::set_textarea_and_focus_end;
 use super::{
-    CloseOverlays, CloseWindow, CycleWorkModeAction, DesktopShell, FindInView, MinimizeWindow,
+    CloseOverlays, CloseWindow, CycleWorkModeAction, DecreaseInterfaceScale, DesktopShell,
+    FindInView, IncreaseInterfaceScale, MinimizeWindow, ResetInterfaceScale,
     NavigatePageBack, NewThread, OpenFolderAction, OpenSettings, QuitApp, ToggleCommandPalette,
     ToggleDevPanel, ToggleDiffPanel, ToggleSidebar, ToggleSummaryPanel, ToggleTerminalDrawer,
     ZoomWindow,
@@ -47,6 +50,13 @@ pub fn global_key_bindings() -> Vec<KeyBinding> {
         "ctrl-n",
     );
 
+    #[cfg(target_os = "macos")]
+    let (plus, equals, shifted_equals, shifted_plus, minus, zero) =
+        ("cmd-+", "cmd-=", "cmd-shift-=", "cmd-shift-+", "cmd--", "cmd-0");
+    #[cfg(not(target_os = "macos"))]
+    let (plus, equals, shifted_equals, shifted_plus, minus, zero) =
+        ("ctrl-+", "ctrl-=", "ctrl-shift-=", "ctrl-shift-+", "ctrl--", "ctrl-0");
+
     let mut bindings = vec![
         KeyBinding::new(b, ToggleSidebar, None),
         KeyBinding::new(d, ToggleDiffPanel, None),
@@ -60,6 +70,12 @@ pub fn global_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-tab", CycleWorkModeAction, None),
         KeyBinding::new("escape", CloseOverlays, Some("DesktopShell")),
         KeyBinding::new("alt-left", NavigatePageBack, None),
+        KeyBinding::new(plus, IncreaseInterfaceScale, None),
+        KeyBinding::new(equals, IncreaseInterfaceScale, None),
+        KeyBinding::new(shifted_equals, IncreaseInterfaceScale, None),
+        KeyBinding::new(shifted_plus, IncreaseInterfaceScale, None),
+        KeyBinding::new(minus, DecreaseInterfaceScale, None),
+        KeyBinding::new(zero, ResetInterfaceScale, None),
     ];
 
     #[cfg(target_os = "macos")]
@@ -86,12 +102,34 @@ pub fn bind_global_keys(cx: &mut App) {
     cx.bind_keys(global_key_bindings());
 }
 
+fn change_interface_scale(this: &DesktopShell, step: Option<f32>, cx: &mut Context<DesktopShell>) {
+    this.app_state.update(cx, |s, cx| {
+        let current = s.store.config.clamped_ui_font_size();
+        let next = step
+            .map(|step| (current + step).clamp(UI_FONT_SIZE_MIN, UI_FONT_SIZE_MAX))
+            .unwrap_or(UI_FONT_SIZE_DEFAULT);
+        if current != next {
+            s.store.set_ui_font_size(next);
+            cx.notify();
+        }
+    });
+}
+
 pub(super) fn with_shell_actions(
     shell: Div,
     dock_review_expanded: bool,
     cx: &mut Context<DesktopShell>,
 ) -> Div {
     shell
+        .on_action(cx.listener(|this, _: &IncreaseInterfaceScale, _, cx| {
+            change_interface_scale(this, Some(1.0), cx);
+        }))
+        .on_action(cx.listener(|this, _: &DecreaseInterfaceScale, _, cx| {
+            change_interface_scale(this, Some(-1.0), cx);
+        }))
+        .on_action(cx.listener(|this, _: &ResetInterfaceScale, _, cx| {
+            change_interface_scale(this, None, cx);
+        }))
         .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
             this.app_state.update(cx, |s, cx| {
                 s.store.sidebar_open = !s.store.sidebar_open;
@@ -177,6 +215,11 @@ pub(super) fn with_shell_actions(
             });
         }))
         .on_action(cx.listener(|this, _: &CycleWorkModeAction, _, cx| {
+            if this.app_state.read(cx).store.command_palette_open {
+                // Let GPUI Kit's modal scope handle reverse Tab instead.
+                cx.propagate();
+                return;
+            }
             this.app_state.update(cx, |s, cx| {
                 s.store.cycle_work_mode();
                 cx.notify();
@@ -232,7 +275,11 @@ pub(super) fn with_shell_actions(
             if !had_overlay {
                 if this.app_state.read(cx).store.active_child().is_some() {
                     this.app_state.update(cx, |s, cx| {
-                        s.store.right_dock_open = false;
+                        if s.store.child_review_expanded {
+                            s.store.child_review_expanded = false;
+                        } else {
+                            s.store.right_dock_open = false;
+                        }
                         cx.notify();
                     });
                     return;
@@ -249,6 +296,7 @@ pub(super) fn with_shell_actions(
                 }
                 if dock_review_expanded {
                     this.app_state.update(cx, |s, cx| {
+                        s.store.set_file_preview_expanded(false);
                         s.store.diff_review_expanded = false;
                         s.store.blackboard_expanded = false;
                         cx.notify();
@@ -333,7 +381,7 @@ pub(super) fn with_shell_actions(
                 this.focus_handle.focus(window, cx);
             }
         }))
-        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             if this.app_state.read(cx).store.active_context_menu.is_some() {
                 let mods = event.keystroke.modifiers;
                 let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
@@ -392,6 +440,7 @@ pub(super) fn with_shell_actions(
             if this.app_state.read(cx).store.command_palette_open {
                 let mods = event.keystroke.modifiers;
                 let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+                let query_focused = this.palette_input.read(cx).focus_handle(cx).is_focused(window);
                 match event.keystroke.key.as_str() {
                     "escape" => {
                         this.app_state.update(cx, |s, cx| {
@@ -411,7 +460,15 @@ pub(super) fn with_shell_actions(
                         cx.stop_propagation();
                         return;
                     }
-                    "enter" if unmodified => {
+                    "enter" if unmodified && query_focused => {
+                        // The confirmed query still shows the previous results during
+                        // IME preedit. Leave Enter to the active composition.
+                        let composing = this.palette_input.update(cx, |input, cx| {
+                            input.marked_text_range(window, cx).is_some()
+                        });
+                        if composing {
+                            return;
+                        }
                         if activate_selected_quick_search_item(&this.app_state, cx) {
                             cx.stop_propagation();
                         }
@@ -447,7 +504,7 @@ pub(super) fn with_shell_actions(
             // Codex-style Next-Turn Ghost Suggestion: Tab accepts into empty Composer, Esc dismisses.
             let mods = event.keystroke.modifiers;
             let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
-            if unmodified && matches!(event.keystroke.key.as_str(), "tab" | "escape") {
+            if !dock_review_expanded && unmodified && matches!(event.keystroke.key.as_str(), "tab" | "escape") {
                 let composer_focused = this
                     .composer_input
                     .read(cx)

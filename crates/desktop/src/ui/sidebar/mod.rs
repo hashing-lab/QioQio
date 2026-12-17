@@ -19,10 +19,10 @@ use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
-    bubble_divider, icon_button, inline_label, optical_text_align, select_menu_row,
+    bubble_divider, icon_button, inline_label, optical_text_align, row_icon_button, select_menu_row,
     style_floating_bubble, toolbar_select_trigger,
 };
-use crate::ui::motion::{self, SessionDotKind};
+use crate::ui::motion;
 use crate::ui::brand_icons::render_brand_wordmark;
 use crate::ui::popover::FloatingPopover;
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
@@ -226,11 +226,12 @@ pub fn render_sidebar(
                             .items_center()
                             .gap_0p5()
                             .child(
-                                icon_button(
+                                row_icon_button(
                                     "sb-search-toggle",
                                     LucideIcon::Search,
                                     ControlSize::Compact,
                                     palette,
+                                    cx,
                                 )
                                 .tooltip(search_tooltip)
                                 .when(quick_search_open, |b| b.bg(palette.bg_row_active))
@@ -548,6 +549,7 @@ pub fn render_sidebar(
                                         render_orca_thread_row(
                                             app_state,
                                             store.active_context_menu.is_none(),
+                                            cx.reduce_motion(),
                                             &rows,
                                             thread,
                                             store.thread_agent_backend(&thread.id),
@@ -560,6 +562,7 @@ pub fn render_sidebar(
                                             density,
                                             locale,
                                             palette,
+                                            cx,
                                         )
                                     }),
                                 ))
@@ -626,6 +629,7 @@ pub fn render_sidebar(
                                         render_orca_thread_row(
                                             app_state,
                                             store.active_context_menu.is_none(),
+                                            cx.reduce_motion(),
                                             &rows,
                                             thread,
                                             store.thread_agent_backend(&thread.id),
@@ -638,6 +642,7 @@ pub fn render_sidebar(
                                             density,
                                             locale,
                                             palette,
+                                            cx,
                                         )
                                     }),
                                 ))
@@ -763,7 +768,7 @@ fn render_collapsible_group_header(
         .rounded_md()
         .items_center()
         .justify_between()
-        .hover(|s| s.bg(palette.bg_row_hover.opacity(0.6)))
+        .hover(|s| s.bg(palette.bg_row_hover))
         .on_click(move |_, _, cx| on_toggle(cx))
         .child(
             inline_label(label.to_owned(), palette.fonts.micro, palette)

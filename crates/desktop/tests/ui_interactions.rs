@@ -706,6 +706,8 @@ fn ui_shortcut_hints_follow_modifier_press_release_and_focus(cx: &mut TestAppCon
     })
     .expect("paint inactive window");
     ui.assert_absent(cx, "sb-shortcut-new-thread");
+    ui.assert_absent(cx, "sb-shortcut-settings");
+    ui.assert_absent(cx, "composer-shortcut-hints");
 }
 
 #[gpui_kit::test]
@@ -1421,6 +1423,42 @@ fn ui_orca_file_tree_drawer_filter_and_mention(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn ui_checkpoint_long_summary_keeps_actions_reachable(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+    for locale in [LanguagePreference::EnUs, LanguagePreference::ZhCn] {
+        ui.store_update(cx, |s| {
+            s.set_language(locale);
+            s.set_ui_font_size(20.0);
+            s.right_dock_open = true;
+            s.right_dock_tab = RightDockTab::Files;
+            let tid = s.active_thread_id.clone().expect("fixture thread");
+            s.timelines.insert(tid, vec![TimelineItem::CheckpointMarker {
+                id: "cp-long-summary".into(),
+                turn_index: 2,
+                git_ref: "fixture".into(),
+                files_changed: 3,
+                added: 44,
+                removed: 9,
+                summary: "Desktop layout verification 检查点变更说明 ".repeat(16),
+            }]);
+        });
+        ui.assert_visible(cx, "cp-diff-cp-long-summary");
+        ui.assert_visible(cx, "cp-restore-cp-long-summary");
+        let diff = ui.bounds(cx, "cp-diff-cp-long-summary");
+        let restore = ui.bounds(cx, "cp-restore-cp-long-summary");
+        let dock = ui.bounds(cx, "dock-tab-files");
+        assert!((diff.top() - restore.top()).abs() <= px(1.0));
+        assert!(diff.right() <= restore.left());
+        assert!(restore.right() <= dock.left());
+        ui.click(cx, "cp-diff-cp-long-summary");
+        assert_eq!(
+            ui.store_read(cx, |s| s.diff_scope.clone()),
+            qioqio_desktop::domain::DiffScope::Checkpoint(2),
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn ui_checkpoint_diff_does_not_show_unrelated_files(cx: &mut TestAppContext) {
     use qioqio_desktop::domain::{DiffFile, DiffScope, FileChangeStatus};
 
@@ -1892,14 +1930,16 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
     });
     ui.render(cx);
 
-    // 1. Running, waiting, error rows in Project-grouped list show right-side Agent icon
-    //    (with orbital + breathing GPU animation when running) AND `wb-status-recent-*` (NOT `wb-age-*`)
+    // Active states decorate the logo without displacing the age or changing row geometry.
     for tid in ["th-daemon-ws", "th-hitl-guard", "th-ctrl-term", "th-acme-stripe"] {
         ui.assert_visible(cx, ElementId::Name(format!("wb-card-recent-{tid}").into()));
         ui.assert_visible(cx, ElementId::Name(format!("wb-agent-recent-{tid}").into()));
         ui.assert_visible(cx, ElementId::Name(format!("wb-status-recent-{tid}").into()));
-        ui.assert_absent(cx, ElementId::Name(format!("wb-age-recent-{tid}").into()));
+        ui.assert_visible(cx, ElementId::Name(format!("wb-age-recent-{tid}").into()));
     }
+
+    ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-sweep");
+    ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-still");
 
     // 2. Pinned history rows (`th-merge-queue`, `th-desktop-ui`) show right-side Agent icon + `wb-age-pinned-*` (NOT `wb-status-*`)
     ui.assert_visible(cx, "wb-card-pinned-th-merge-queue");
@@ -1920,7 +1960,7 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
     // 4. Verify single-line row height, right-side Agent icon vertical alignment & status/age containment
     let run_row = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
     let run_agent = ui.bounds(cx, "wb-agent-recent-th-daemon-ws");
-    let run_status = ui.bounds(cx, "wb-status-recent-th-daemon-ws");
+    let run_age = ui.bounds(cx, "wb-age-recent-th-daemon-ws");
     let idle_row = ui.bounds(cx, "wb-card-pinned-th-merge-queue");
     let idle_agent = ui.bounds(cx, "wb-agent-pinned-th-merge-queue");
     let idle_age = ui.bounds(cx, "wb-age-pinned-th-merge-queue");
@@ -1931,8 +1971,8 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
         run_row.size.height
     );
     assert!(
-        f32::from(run_agent.right()) <= f32::from(run_status.left()) + 2.0,
-        "agent icon must sit cleanly to the left of status dot: agent={run_agent:?}, status={run_status:?}"
+        f32::from(run_agent.right()) <= f32::from(run_age.left()) + 2.0,
+        "agent icon must sit cleanly to the left of the age: agent={run_agent:?}, age={run_age:?}"
     );
     assert!(
         f32::from(idle_agent.right()) <= f32::from(idle_age.left()) + 2.0,
@@ -1942,7 +1982,7 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
         (f32::from(run_agent.left()) - f32::from(idle_agent.left())).abs() <= 2.0,
         "right-side agent icons must align vertically across grouped and pinned rows: run={run_agent:?}, idle={idle_agent:?}"
     );
-    assert!(f32::from(run_status.right()) <= f32::from(run_row.right()) + 1.0);
+    assert!(f32::from(run_age.right()) <= f32::from(run_row.right()) + 1.0);
     assert!(f32::from(idle_age.right()) <= f32::from(idle_row.right()) + 1.0);
 
     // 5. Clicking a Codex-bound thread with historical `claude-sonnet-4-5` turn keeps Agent Runtime as Codex
@@ -2030,8 +2070,134 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
             "compact single-line grouped row height expected ~26-32px, got {:?}",
             compact_row.size.height
         );
-        ui.assert_visible(cx, "wb-status-recent-th-daemon-ws");
+        ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-still");
+        ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-sweep");
     }
+    cx.update(|cx| cx.set_reduce_motion(false));
+}
+
+#[gpui_kit::test]
+fn ui_agent_status_badges_follow_all_wait_reasons_and_clear_on_completion(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::SessionStatus;
+    let ui = UiDriver::launch_empty_thread(cx);
+    let tid = "th-daemon-ws";
+    let icon = "wb-agent-recent-th-daemon-ws";
+    let initial = ui.bounds(cx, icon);
+    for (status, badge) in [
+        (SessionStatus::PendingApproval, Some("wb-status-recent-th-daemon-ws-waiting")),
+        (SessionStatus::WaitingUserInput, Some("wb-status-recent-th-daemon-ws-waiting")),
+        (SessionStatus::PlanReview, Some("wb-status-recent-th-daemon-ws-waiting")),
+        (SessionStatus::Error, Some("wb-status-recent-th-daemon-ws-error")),
+        (SessionStatus::Completed, None),
+        (SessionStatus::Idle, None),
+    ] {
+        ui.store_update(cx, |s| {
+            s.threads.iter_mut().find(|t| t.id == tid).unwrap().status = status;
+        });
+        assert_eq!(ui.bounds(cx, icon), initial);
+        ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-sweep");
+        for id in ["wb-status-recent-th-daemon-ws-waiting", "wb-status-recent-th-daemon-ws-error"] {
+            if Some(id) == badge {
+                let b = ui.bounds(cx, id);
+                assert_eq!(b.size, size(px(12.0), px(12.0)));
+                assert!(b.center().x > initial.center().x && b.center().y > initial.center().y);
+                assert!(b.right() <= initial.right() + px(1.0) && b.bottom() <= initial.bottom() + px(1.0));
+            } else {
+                ui.assert_absent(cx, id);
+            }
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn ui_thread_status_accessible_without_hover(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::SessionStatus;
+    let ui = UiDriver::launch_empty_thread(cx);
+    let row = "wb-card-recent-th-daemon-ws";
+    for (language, cases) in [
+        (LanguagePreference::EnUs, [
+            (SessionStatus::PendingApproval, "Waiting for your approval"),
+            (SessionStatus::WaitingUserInput, "Waiting for your input"),
+            (SessionStatus::PlanReview, "Waiting for you to confirm the plan"),
+            (SessionStatus::Error, "Error"),
+            (SessionStatus::Completed, "Completed"),
+        ]),
+        (LanguagePreference::ZhCn, [
+            (SessionStatus::PendingApproval, "正在等你审批"),
+            (SessionStatus::WaitingUserInput, "正在等你输入"),
+            (SessionStatus::PlanReview, "正在等你确认计划"),
+            (SessionStatus::Error, "执行失败"),
+            (SessionStatus::Completed, "已完成"),
+        ]),
+    ] {
+        for (status, reason) in cases {
+            ui.store_update(cx, |s| {
+                s.set_language(language);
+                let thread = s.threads.iter_mut().find(|t| t.id == "th-daemon-ws").unwrap();
+                thread.title = "Regression conversation".to_owned();
+                thread.status = status;
+            });
+            let accessible = ui.find(cx, row);
+            assert_eq!(accessible.label(), Some("Regression conversation"));
+            assert!(accessible.description().is_some_and(|d| d.ends_with(reason)),
+                "expected {reason:?}, got {:?}", accessible.description());
+            ui.assert_absent(cx, "sidebar-thread-hover-details");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn ui_agent_attention_badges_animate_without_hiding_on_hover(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::SessionStatus;
+    use std::time::Duration;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let row = "wb-card-recent-th-daemon-ws";
+    let waiting = "wb-status-recent-th-daemon-ws-waiting";
+    let ripple = "wb-status-recent-th-daemon-ws-waiting-ripple";
+    let error = "wb-status-recent-th-daemon-ws-error";
+    let mark = "wb-status-recent-th-daemon-ws-error-mark";
+    let set = |cx: &mut TestAppContext, status| {
+        ui.store_update(cx, |s| {
+            s.threads.iter_mut().find(|t| t.id == "th-daemon-ws").unwrap().status = status;
+        });
+    };
+    let tick = |cx: &mut TestAppContext, ms| {
+        cx.background_executor.advance_clock(Duration::from_millis(ms));
+        ui.render(cx);
+    };
+    cx.update(|cx| cx.set_reduce_motion(false));
+
+    set(cx, SessionStatus::PendingApproval);
+    ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-waiting-question");
+    let badge_start = ui.bounds(cx, waiting);
+    let ripple_start = ui.bounds(cx, ripple);
+    tick(cx, 400);
+    assert!(ui.bounds(cx, ripple).size.width > ripple_start.size.width, "waiting ripple must expand");
+    assert_eq!(ui.bounds(cx, waiting), badge_start, "waiting dot itself stays still");
+    ui.hover(cx, row);
+    assert_eq!(ui.bounds(cx, waiting), badge_start);
+    assert!(badge_start.right() < ui.bounds(cx, "wb-archive-recent-th-daemon-ws").left());
+
+    set(cx, SessionStatus::Error);
+    ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-waiting-question");
+    let error_start = ui.bounds(cx, error);
+    let mark_start = ui.bounds(cx, mark);
+    tick(cx, 310);
+    assert!(ui.bounds(cx, mark).top() < mark_start.top(), "error mark must lift inside its badge");
+    assert_eq!(ui.bounds(cx, error), error_start);
+    tick(cx, 750);
+    assert_eq!(ui.bounds(cx, mark), mark_start, "error mark must settle between nudges");
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    ui.render(cx);
+    let static_mark = ui.bounds(cx, mark);
+    tick(cx, 310);
+    assert_eq!(ui.bounds(cx, mark), static_mark);
+    set(cx, SessionStatus::PlanReview);
+    ui.assert_visible(cx, waiting);
+    ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-waiting-question");
+    ui.assert_absent(cx, ripple);
     cx.update(|cx| cx.set_reduce_motion(false));
 }
 
@@ -2592,7 +2758,7 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
 
     // 3. Exhaustive dynamic resize matrix: startup 1024 -> widen 1280/1440/1600/1920/2560/3440 ->
     //    maximize -> restore across all 4 PrimaryModes, fractional scale factors, and sidebar toggle,
-    //    verifying sidebar stays fixed at ~264px and all 3 controls never clip or stretch.
+    //    verifying the title bar aligns with the intended column and controls never clip or stretch.
     #[cfg(target_os = "linux")]
     for mode in [
         PrimaryMode::Workspace,
@@ -2655,7 +2821,12 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
                 let bar_left = f32::from(bar.origin.x);
                 let bar_w = f32::from(bar.size.width);
                 let bar_right = bar_left + bar_w;
-                let sidebar_w = bar_left - sb_left;
+                let titlebar_left_inset = bar_left - sb_left;
+                let expected_inset = if qioqio_desktop::ui::window_drag::use_unified_top_titlebar() {
+                    0.0
+                } else {
+                    264.0
+                };
                 let min_left = f32::from(min_btn.origin.x);
                 let max_left = f32::from(max_btn.origin.x);
                 let close_left = f32::from(close_btn.origin.x);
@@ -2670,8 +2841,8 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
                     "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: workspace right ({sb_right}) != expected ({expected_edge})"
                 );
                 assert!(
-                    (sidebar_w - 264.0).abs() <= 2.0,
-                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: sidebar width ({sidebar_w}) drifted from fixed 264px"
+                    (titlebar_left_inset - expected_inset).abs() <= 2.0,
+                    "{mode:?} {vw}x{vh} tiled={tiled} scale={scale} {pass}: title-bar inset ({titlebar_left_inset}) != expected ({expected_inset})"
                 );
                 assert!(
                     bar_right <= expected_edge + 1.0,
@@ -2713,12 +2884,52 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
     }
 }
 
+#[gpui_kit::test]
+fn ui_page_zoom_shortcuts_resize_controls_without_losing_draft(cx: &mut TestAppContext) {
+    use qioqio_desktop::infra::config::{UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let (plus, equals, shifted, minus, reset) = if cfg!(target_os = "macos") {
+        ("cmd-+", "cmd-=", "cmd-shift-=", "cmd--", "cmd-0")
+    } else {
+        ("ctrl-+", "ctrl-=", "ctrl-shift-=", "ctrl--", "ctrl-0")
+    };
+    let zoom = |cx: &mut TestAppContext| ui.store_read(cx, |s| s.config.clamped_ui_font_size());
+    ui.store_update(cx, |s| s.set_ui_font_size(UI_FONT_SIZE_DEFAULT));
+    ui.click(cx, "cmp-card");
+    ui.set_composer_text(cx, "保留这一行 draft");
+    let before = ui.bounds(cx, "cmp-send-circle").size;
+    ui.press(cx, plus);
+    assert_eq!(zoom(cx), UI_FONT_SIZE_DEFAULT + 1.);
+    assert!(ui.bounds(cx, "cmp-send-circle").size.height > before.height);
+    ui.press(cx, equals);
+    ui.press(cx, shifted);
+    assert_eq!(zoom(cx), UI_FONT_SIZE_DEFAULT + 3.);
+    for _ in 0..4 {
+        ui.press(cx, plus);
+    }
+    assert_eq!(zoom(cx), UI_FONT_SIZE_MAX);
+    for _ in 0..8 {
+        ui.press(cx, minus);
+    }
+    assert_eq!(zoom(cx), UI_FONT_SIZE_MIN);
+    assert_eq!(ui.composer_text(cx), "保留这一行 draft");
+    ui.navigate_rail(cx, qioqio_desktop::state::PrimaryMode::Settings);
+    ui.press(cx, plus);
+    assert_eq!(zoom(cx), UI_FONT_SIZE_MIN + 1.);
+    ui.press(cx, reset);
+    assert_eq!(zoom(cx), UI_FONT_SIZE_DEFAULT);
+    ui.navigate_rail(cx, qioqio_desktop::state::PrimaryMode::Workspace);
+    assert_eq!(ui.composer_text(cx), "保留这一行 draft");
+}
+
 /// Verifies that the right sidebar is closed by default on startup (with `Files` as default tab)
 /// and that both the right-sidebar (`PanelRight`) and left-sidebar (`PanelLeft`) toggles work cleanly.
 #[gpui_kit::test]
 fn ui_right_sidebar_closed_by_default_and_panel_toggles_work(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
 
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
     assert_eq!(
         ui.store_read(cx, |s| (s.right_dock_open, s.right_dock_tab, s.sidebar_open)),
         (false, RightDockTab::Files, true)
@@ -2734,13 +2945,16 @@ fn ui_right_sidebar_closed_by_default_and_panel_toggles_work(cx: &mut TestAppCon
     );
     ui.assert_visible(cx, "dock-tab-files");
 
+    ui.assert_absent(cx, "dock-close");
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").label(), Some("Hide Right Sidebar"));
+
     // Toggle right sidebar closed via PanelRight button
     ui.click(cx, "hdr-toggle-right-dock");
     assert!(!ui.store_read(cx, |s| s.right_dock_open));
     ui.assert_absent(cx, "dock-tab-files");
 
-    // Toggle left sidebar closed & open via PanelLeft buttons
-    if cfg!(target_os = "macos") {
+    // The unified title bar owns the left toggle on either platform.
+    if qioqio_desktop::ui::window_drag::use_unified_top_titlebar() {
         ui.assert_visible(cx, "hdr-toggle-sb");
         ui.click(cx, "hdr-toggle-sb");
         assert!(!ui.store_read(cx, |s| s.sidebar_open));
@@ -3073,6 +3287,88 @@ fn ui_mixed_latin_cjk_shaping_uses_independent_fonts_in_gpui_text_system() {
         "cjk optical offset out of bounds: {:?}",
         optical
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ui_font_picker_arrow_reveals_last_font_before_enter() {
+    use gpui_kit::test::TestWindowExt as _;
+    use qioqio_desktop::theme::{
+        UiFontRole, build_font_picker_sections, font_resolver::cached_font_inventory,
+    };
+
+    let (mut cx, handle, _, state, _tmp) = launch_real_font_shell(size(px(1440.0), px(1080.0)));
+    let (last_index, expected_font) = cx.update(|cx| {
+        let fonts = build_font_picker_sections(UiFontRole::Latin, "", &cached_font_inventory(cx));
+        let last = fonts.installed.len().min(80).checked_sub(1).expect("installed fonts");
+        assert!(last > 12, "the font list must overflow its viewport");
+        (last, fonts.installed[last].clone())
+    });
+    let last_id = ElementId::Name(format!("set-font-picker-inst-{last_index}").into());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("rail-mode-Settings", cx);
+        window.render_frame(cx);
+        window.click("set-ui-latin-font-btn", cx);
+        window.render_frame(cx);
+        window.click("set-font-picker-search", cx);
+        window.render_frame(cx);
+
+        let panel = window.find("set-font-picker-panel").bounds();
+        assert!(window.find(last_id.clone()).bounds().bottom() > panel.bottom());
+        window.press("up", cx);
+        window.render_frame(cx);
+        let last = window.find(last_id.clone()).bounds();
+        assert!(last.top() >= panel.top() && last.bottom() <= panel.bottom(),
+            "the highlighted font is still below the list viewport: {last:?} vs {panel:?}");
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("set-font-picker-panel").is_none());
+    }).expect("navigate long font list");
+    cx.update(|cx| {
+        assert_eq!(state.read(cx).store.config.ui_typography.latin_font_family.as_deref(),
+            Some(expected_font.as_str()));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ui_font_picker_leaves_composition_keys_to_the_input_method() {
+    use gpui_kit::{EntityInputHandler as _, test::TestWindowExt as _};
+
+    let (mut cx, handle, shell, state, _tmp) =
+        launch_real_font_shell(size(px(1440.0), px(1080.0)));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("rail-mode-Settings", cx);
+        window.render_frame(cx);
+        window.click("set-ui-cjk-font-btn", cx);
+        window.render_frame(cx);
+        window.click("set-font-picker-search", cx);
+        window.render_frame(cx);
+        let input = shell.read(cx).font_picker_search_input();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(Some(0..0), "中文", Some(2..2), window, cx);
+            assert_eq!(input.marked_text_range(window, cx), Some(0..2));
+        });
+        window.render_frame(cx);
+        window.press("down", cx);
+        assert_eq!(state.read(cx).store.ui_font_picker_focus_index, None);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("set-font-picker-panel").is_some());
+        assert!(state.read(cx).store.config.ui_typography.cjk_font_family.is_none());
+
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..2), "", window, cx);
+            assert!(input.marked_text_range(window, cx).is_none());
+        });
+        window.render_frame(cx);
+        window.press("down", cx);
+        assert_eq!(state.read(cx).store.ui_font_picker_focus_index, Some(0));
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("set-font-picker-panel").is_none());
+        assert!(state.read(cx).store.config.ui_typography.cjk_font_family.is_some());
+    }).expect("keep font picker open until composition ends");
 }
 
 /// Verifies Settings -> Appearance Typography section, strategy switching, searchable Font Picker
@@ -3424,6 +3720,68 @@ fn ui_settings_sidebar_search_results_can_be_opened_with_keyboard(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn ui_settings_sidebar_search_can_be_cleared_without_leaving_settings(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    ui.click(cx, "rail-mode-Settings");
+    ui.store_update(cx, |s| s.settings_tab = SettingsTab::About);
+    ui.assert_visible(cx, "set-about-version");
+    ui.assert_absent(cx, "clean");
+    ui.click(cx, "settings-nav-search");
+    ui.input(cx, "nothing-matches-this-query");
+    ui.assert_absent(cx, "subnav-Settings-General");
+    ui.assert_visible(cx, "clean");
+    ui.click(cx, "clean");
+    assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), "");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::About);
+    ui.assert_visible(cx, "subnav-Settings-General");
+    ui.assert_absent(cx, "clean");
+
+    // The native clear control leaves focus in the field.
+    ui.input(cx, "version");
+    assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), "version");
+    ui.assert_visible(cx, "subnav-Settings-About");
+}
+
+#[gpui_kit::test]
+fn ui_settings_sidebar_search_does_not_leak_across_return_routes(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    let back = if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" };
+    for route in ["keyboard", "titlebar", "sidebar"] {
+        ui.click(cx, "rail-mode-Settings");
+        assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+        ui.assert_visible(cx, "subnav-Settings-General");
+        ui.assert_absent(cx, "clean");
+        ui.click(cx, "settings-nav-search");
+        ui.input(cx, "version");
+        ui.assert_absent(cx, "subnav-Settings-General");
+        ui.click(cx, "subnav-Settings-About");
+        assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), "version");
+
+        match route {
+            "keyboard" => ui.press(cx, back),
+            "titlebar" => {
+                ui.click(cx, "sb-collapse");
+                ui.click(cx, "hdr-open-sb");
+                assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), "version");
+                ui.click(cx, "sb-collapse");
+                ui.click(cx, "hdr-page-back");
+                ui.store_update(cx, |s| s.sidebar_open = true);
+            }
+            _ => ui.click(cx, "rail-mode-Workspace"),
+        }
+        assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+        assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), "", "{route}");
+    }
+
+    ui.click(cx, "rail-mode-Settings");
+    ui.assert_visible(cx, "subnav-Settings-General");
+    ui.assert_absent(cx, "clean");
+}
+
+#[gpui_kit::test]
 fn ui_settings_about_tab_displays_version_and_sidebar_omits_it(cx: &mut TestAppContext) {
     use qioqio_desktop::i18n::LanguagePreference;
 
@@ -3455,11 +3813,16 @@ fn ui_settings_about_tab_displays_version_and_sidebar_omits_it(cx: &mut TestAppC
     ui.click(cx, zh_about);
     ui.assert_visible(cx, "set-about-version");
 
-    // `← Back` returns cleanly from Settings sidebar to Workspace
+    // Collapsing Settings keeps distinct controls for reopening the sidebar
+    // or leaving Settings. The unified titlebar must not lose either one.
     ui.assert_absent(cx, "hdr-page-back");
+    ui.assert_absent(cx, "hdr-open-sb");
     ui.click(cx, "sb-collapse");
     ui.assert_visible(cx, "hdr-page-back");
+    ui.assert_visible(cx, "hdr-open-sb");
     ui.click(cx, "hdr-open-sb");
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::About);
+    ui.assert_absent(cx, "hdr-open-sb");
     ui.click(cx, "rail-mode-Workspace");
     assert_eq!(
         ui.store_read(cx, |s| s.primary_mode),
@@ -4611,6 +4974,540 @@ fn ui_sidebar_thread_details_wait_and_yield_to_context_menu(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn ui_sidebar_thread_details_yield_to_keyboard_search(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let row = "wb-card-recent-th-daemon-ws";
+    let tip = "sidebar-thread-hover-details";
+    let search = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.background_executor.advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        ui.render(cx);
+    };
+
+    ui.hover(cx, row);
+    wait(cx, 1_100);
+    ui.assert_visible(cx, tip);
+    ui.press(cx, search);
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.assert_absent(cx, tip);
+    wait(cx, 1_100);
+    ui.assert_absent(cx, tip);
+
+    ui.press(cx, "escape");
+    ui.hover(cx, "sb-new-thread");
+    ui.hover(cx, row);
+    wait(cx, 1_100);
+    ui.assert_visible(cx, tip);
+
+    ui.hover(cx, "sb-new-thread");
+    ui.hover(cx, row);
+    wait(cx, 650);
+    ui.assert_absent(cx, tip);
+    ui.press(cx, search);
+    wait(cx, 1_100);
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.assert_absent(cx, tip);
+}
+
+#[gpui_kit::test]
+fn ui_right_dock_add_button_follows_tabs_without_moving_header_toggle(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1360.0), px(900.0)));
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.dev_mock_mode = true;
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+    });
+    let gap = |cx: &mut TestAppContext, last: &'static str| {
+        let trailing = ui.bounds(cx, "dock-add-tab").left() - ui.bounds(cx, last).right();
+        assert!(trailing >= px(0.) && trailing <= px(12.), "{last}: plus gap {trailing:?}");
+    };
+    let add_x = ui.bounds(cx, "dock-add-tab").origin.x;
+    let toggle_x = ui.bounds(cx, "hdr-toggle-right-dock").origin.x;
+    gap(cx, "dock-tab-files");
+
+    ui.open_dock_tab(cx, "dev");
+    ui.click(cx, "dock-tab-files");
+    gap(cx, "dock-tab-dev");
+    assert!(ui.bounds(cx, "dock-add-tab").origin.x > add_x);
+    assert_eq!(ui.bounds(cx, "hdr-toggle-right-dock").origin.x, toggle_x);
+    ui.press(cx, "right");
+    ui.press(cx, "enter");
+    assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::DevPanel);
+}
+
+#[gpui_kit::test]
+fn ui_right_dock_add_menu_escape_restores_keyboard_access(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1360.0), px(900.0)));
+    ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+    });
+
+    ui.click(cx, "dock-add-tab");
+    ui.assert_visible(cx, "qioqio-context-menu");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "qioqio-context-menu");
+    assert_eq!(ui.find(cx, "dock-tab-files").selected(), Some(true));
+    assert_eq!(ui.find(cx, "dock-add-tab").focused(), Some(true));
+
+    ui.press(cx, "enter");
+    ui.assert_visible(cx, "qioqio-context-menu");
+    ui.assert_visible(cx, "ctx-item-dock-add-diff");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "qioqio-context-menu");
+    assert_eq!(ui.find(cx, "dock-tab-files").selected(), Some(true));
+}
+
+#[gpui_kit::test]
+fn ui_right_dock_overflow_keeps_tab_actions_reachable(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+    });
+    let toggle_x = ui.bounds(cx, "hdr-toggle-right-dock").origin.x;
+    ui.store_update(cx, |s| {
+        for i in 0..7 {
+            s.open_file_tree_preview(&format!("a-long-preview-name-{i}.md"));
+        }
+    });
+    cx.run_until_parked();
+    ui.render(cx);
+    ui.assert_visible(cx, "dock-tab-close-file-a-long-preview-name-6.md");
+    assert!(ui.bounds(cx, "dock-add-tab").right() <= ui.bounds(cx, "ws-right-dock").right());
+    assert_eq!(ui.bounds(cx, "hdr-toggle-right-dock").origin.x, toggle_x);
+    ui.click(cx, "dock-tab-close-file-a-long-preview-name-6.md");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()).as_deref(),
+        Some("a-long-preview-name-5.md"),
+    );
+    ui.assert_visible(cx, "dock-tab-close-file-a-long-preview-name-5.md");
+
+    // The add menu must remain usable even after the strip reflows over many tabs.
+    ui.click(cx, "dock-add-tab");
+    ui.assert_visible(cx, "ctx-item-dock-add-diff");
+    ui.click(cx, "ctx-item-dock-add-diff");
+    assert_eq!(ui.find(cx, "dock-tab-diff").selected(), Some(true));
+    assert_eq!(ui.bounds(cx, "hdr-toggle-right-dock").origin.x, toggle_x);
+    assert!(ui.bounds(cx, "dock-add-tab").right() <= ui.bounds(cx, "ws-right-dock").right());
+}
+
+#[gpui_kit::test]
+fn ui_right_dock_hide_and_close_have_distinct_effects(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().expect("isolated preview workspace");
+    std::fs::write(root.path().join("notes.md"), "Sample notes").unwrap();
+    std::fs::write(root.path().join("outline.md"), "Sample outline").unwrap();
+
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.store_update(cx, |s| {
+        s.open_file_tree_preview("notes.md");
+        s.open_file_tree_preview("outline.md");
+    });
+    ui.assert_visible(cx, "dock-tab-file-notes.md");
+    ui.assert_visible(cx, "dock-tab-file-outline.md");
+    ui.assert_visible(cx, "ft-preview-card");
+
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_absent(cx, "ws-right-dock");
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_visible(cx, "dock-tab-file-notes.md");
+    ui.assert_visible(cx, "dock-tab-file-outline.md");
+    ui.assert_visible(cx, "ft-preview-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_content.clone()).as_deref(),
+        Some("Sample outline")
+    );
+
+    ui.click(cx, "dock-tab-close-file-outline.md");
+    ui.assert_visible(cx, "ws-right-dock");
+    ui.assert_absent(cx, "dock-tab-file-outline.md");
+    ui.assert_visible(cx, "dock-tab-file-notes.md");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_content.clone()).as_deref(),
+        Some("Sample notes")
+    );
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_absent(cx, "dock-tab-file-outline.md");
+    ui.assert_visible(cx, "dock-tab-file-notes.md");
+
+    ui.click(cx, "dock-tab-close-file-notes.md");
+    ui.assert_visible(cx, "ws-right-dock");
+    ui.assert_visible(cx, "dock-tab-files");
+    ui.click(cx, "dock-tab-close-files");
+    ui.assert_absent(cx, "ws-right-dock");
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").focused(), Some(true));
+
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_visible(cx, "dock-empty");
+    ui.assert_visible(cx, "dock-add-tab");
+    ui.assert_absent(cx, "dock-tab-file-notes.md");
+    ui.open_dock_tab(cx, "files");
+    ui.assert_visible(cx, "dock-tab-files");
+}
+
+#[gpui_kit::test]
+fn ui_right_dock_keyboard_hide_returns_focus_to_header_toggle(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+
+    let root = tempfile::tempdir().expect("isolated preview workspace");
+    std::fs::write(root.path().join("notes.md"), "Sample notes").unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.store_update(cx, |s| { s.open_file_tree_preview("notes.md"); });
+
+    let activate_focused = |cx: &mut TestAppContext| {
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+            let keystroke = Keystroke::parse("enter").unwrap();
+            window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }), cx);
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        }).expect("activate focused button");
+        ui.render(cx);
+    };
+    for _ in 0..150 {
+        if ui.find(cx, "hdr-toggle-right-dock").focused() == Some(true) {
+            break;
+        }
+        cx.update_window(ui.handle.into(), |_, window, cx| window.focus_next(cx))
+            .expect("advance to next tab stop");
+        ui.render(cx);
+    }
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").focused(), Some(true), "collapse control is keyboard reachable");
+    activate_focused(cx);
+    ui.assert_absent(cx, "ws-right-dock");
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").focused(), Some(true),
+        "after collapse, focus returns to the only control that can reopen the dock");
+    activate_focused(cx);
+    ui.assert_visible(cx, "dock-tab-file-notes.md");
+    ui.assert_visible(cx, "ft-preview-card");
+}
+
+#[gpui_kit::test]
+fn ui_file_dock_distinguishes_empty_workspace_from_unmatched_search(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+        s.workspace_files.clear();
+    });
+    ui.assert_visible(cx, "ft-empty-workspace");
+    ui.assert_absent(cx, "ft-no-matches");
+    ui.store_update(cx, |s| s.workspace_files = vec!["guide.md".to_owned()]);
+    ui.assert_absent(cx, "ft-empty-workspace");
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "not-present");
+    ui.assert_visible(cx, "ft-no-matches");
+    ui.assert_absent(cx, "ft-empty-workspace");
+}
+
+#[gpui_kit::test]
+fn ui_file_dock_clear_search_restores_list_and_keeps_focus(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().expect("isolated file list");
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+        s.workspace_files = vec!["guide.md".to_owned(), "notes.md".to_owned()];
+    });
+    ui.assert_visible(cx, "ft-file-1");
+    ui.assert_absent(cx, "clean");
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "no-match");
+    ui.assert_visible(cx, "ft-no-matches");
+
+    ui.assert_visible(cx, "clean");
+    ui.click(cx, "clean");
+    assert!(ui.store_read(cx, |s| s.file_tree_search.is_empty()));
+    ui.assert_absent(cx, "ft-no-matches");
+    ui.assert_absent(cx, "clean");
+    ui.assert_visible(cx, "ft-file-1");
+
+    ui.input(cx, "guide");
+    assert_eq!(ui.store_read(cx, |s| s.file_tree_search.clone()), "guide");
+    ui.assert_visible(cx, "ft-file-0");
+    ui.assert_absent(cx, "ft-file-1");
+}
+
+#[gpui_kit::test]
+fn ui_file_dock_search_matches_case_in_accented_names_and_contents(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().expect("isolated file search");
+    std::fs::write(root.path().join("ÉTÉ.md"), "CAFÉ menu").unwrap();
+    std::fs::write(root.path().join("other.md"), "No match").unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+        s.workspace_files = vec!["ÉTÉ.md".into(), "other.md".into()];
+    });
+
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "été");
+    ui.assert_absent(cx, "ft-no-matches");
+    ui.assert_visible(cx, "ft-file-0");
+    ui.assert_absent(cx, "ft-file-1");
+    ui.click(cx, "clean");
+
+    ui.click(cx, "ft-mode-content");
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "café");
+    ui.assert_absent(cx, "ft-no-matches");
+    ui.assert_visible(cx, "ft-file-0");
+    ui.assert_absent(cx, "ft-file-1");
+    ui.click(cx, "ft-file-0");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_content.clone()).as_deref(),
+        Some("CAFÉ menu")
+    );
+}
+
+#[gpui_kit::test]
+fn ui_file_dock_search_does_not_filter_another_thread(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().expect("isolated file list");
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    let first = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    let mut second = String::new();
+    ui.store_update(cx, |s| {
+        second = s.create_thread(None, Some("Other document".to_owned()));
+        s.select_thread(&first);
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+        s.workspace_files = vec!["guide.md".to_owned(), "notes.md".to_owned()];
+    });
+
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "guide");
+    ui.assert_visible(cx, "clean");
+    ui.assert_absent(cx, "ft-file-1");
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_visible(cx, "clean");
+    assert_eq!(ui.store_read(cx, |s| s.file_tree_search.clone()), "guide");
+
+    ui.store_update(cx, |s| {
+        s.select_thread(&second);
+        s.workspace_files = vec!["index.md".to_owned(), "outline.md".to_owned()];
+    });
+    assert!(ui.store_read(cx, |s| s.file_tree_search.is_empty()));
+    ui.assert_absent(cx, "clean");
+    ui.assert_absent(cx, "ft-no-matches");
+    ui.assert_visible(cx, "ft-file-1");
+
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "outline");
+    assert_eq!(ui.store_read(cx, |s| s.file_tree_search.clone()), "outline");
+    assert!(ui.store_read(cx, |s| s.file_tree_search_mode
+        == qioqio_desktop::state::FileTreeSearchMode::Name));
+
+    ui.store_update(cx, |s| s.select_thread(&first));
+    assert!(ui.store_read(cx, |s| s.file_tree_search.is_empty()));
+    ui.assert_absent(cx, "clean");
+}
+
+#[gpui_kit::test]
+fn ui_file_dock_opening_the_same_search_result_reuses_its_tab(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().expect("isolated preview workspace");
+    std::fs::write(root.path().join("guide.md"), "Guide preview").unwrap();
+    std::fs::write(root.path().join("notes.md"), "Notes preview").unwrap();
+
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+        s.workspace_files = vec!["guide.md".into(), "notes.md".into()];
+    });
+
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "guide");
+    ui.assert_absent(cx, "ft-file-1");
+
+    for _ in 0..2 {
+        ui.click(cx, "ft-file-0");
+        assert_eq!(ui.find(cx, "dock-tab-file-guide.md").selected(), Some(true));
+        assert_eq!(
+            ui.store_read(cx, |s| s.file_tree_preview_content.clone()).as_deref(),
+            Some("Guide preview")
+        );
+
+        ui.click(cx, "dock-tab-files");
+        assert_eq!(ui.find(cx, "dock-tab-files").selected(), Some(true));
+        assert_eq!(ui.store_read(cx, |s| s.file_tree_search.clone()), "guide");
+        ui.assert_absent(cx, "ft-file-1");
+    }
+
+    ui.click(cx, "dock-tab-close-file-guide.md");
+    ui.assert_absent(cx, "dock-tab-file-guide.md");
+    assert_eq!(ui.find(cx, "dock-tab-files").selected(), Some(true));
+    ui.assert_visible(cx, "ft-file-0");
+}
+
+#[gpui_kit::test]
+fn ui_right_dock_restores_each_conversations_own_file_preview(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().expect("isolated preview workspace");
+    std::fs::write(root.path().join("notes.md"), "First conversation").unwrap();
+    std::fs::write(root.path().join("outline.md"), "Second conversation").unwrap();
+
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    let first = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    let mut second = String::new();
+    ui.store_update(cx, |s| {
+        second = s.create_thread(None, Some("Other preview".into()));
+        s.select_thread(&first);
+        s.open_file_tree_preview("notes.md");
+    });
+    assert_eq!(ui.find(cx, "dock-tab-file-notes.md").selected(), Some(true));
+
+    ui.store_update(cx, |s| s.select_thread(&second));
+    ui.assert_absent(cx, "dock-tab-file-notes.md");
+    ui.assert_absent(cx, "ft-preview-card");
+    ui.store_update(cx, |s| s.open_file_tree_preview("outline.md"));
+    assert_eq!(ui.find(cx, "dock-tab-file-outline.md").selected(), Some(true));
+
+    for (thread, current, other, content) in [
+        (&first, "notes.md", "outline.md", "First conversation"),
+        (&second, "outline.md", "notes.md", "Second conversation"),
+    ] {
+        ui.store_update(cx, |s| s.select_thread(thread));
+        let tab = |path| ElementId::Name(format!("dock-tab-file-{path}").into());
+        assert_eq!(ui.find(cx, tab(current)).selected(), Some(true));
+        ui.assert_absent(cx, tab(other));
+        assert_eq!(
+            ui.store_read(cx, |s| s.file_tree_preview_content.clone()).as_deref(),
+            Some(content)
+        );
+    }
+
+    ui.click(cx, "dock-tab-close-file-outline.md");
+    ui.store_update(cx, |s| s.select_thread(&first));
+    assert_eq!(ui.find(cx, "dock-tab-file-notes.md").selected(), Some(true));
+    ui.assert_visible(cx, "ft-preview-card");
+
+    ui.store_update(cx, |s| s.select_thread(&second));
+    ui.click(cx, "dock-tab-close-files");
+    ui.assert_absent(cx, "ws-right-dock");
+    ui.store_update(cx, |s| s.select_thread(&first));
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_visible(cx, "dock-tab-file-notes.md");
+
+    ui.store_update(cx, |s| s.select_thread(&second));
+    assert!(!ui.exists(cx, "ws-right-dock"),
+        "an open dock from another conversation must not reopen a cleared deck");
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_visible(cx, "dock-add-tab");
+    ui.assert_visible(cx, "dock-empty");
+    ui.assert_absent(cx, "dock-tab-file-notes.md");
+    ui.store_update(cx, |s| s.select_thread(&first));
+    ui.assert_visible(cx, "dock-tab-file-notes.md");
+    ui.assert_visible(cx, "ft-preview-card");
+}
+
+#[gpui_kit::test]
+fn ui_right_dock_distinguishes_file_previews_with_the_same_name(cx: &mut TestAppContext) {
+    use qioqio_desktop::ui::context_menu::ContextMenuEntry;
+
+    let root = tempfile::tempdir().expect("isolated preview workspace");
+    for (path, content) in [
+        ("guides/shared/intro.md", "Guide"),
+        ("reference/shared/intro.md", "Reference"),
+        ("guides/checklist.txt", "Checklist"),
+    ] {
+        let file = root.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::EnUs);
+        s.open_file_tree_preview("guides/shared/intro.md");
+        s.open_file_tree_preview("reference/shared/intro.md");
+        s.open_file_tree_preview("guides/checklist.txt");
+    });
+    // The visible title can be shortened, but the spoken name and the close
+    // action must identify which of the two same-named files they belong to.
+    let guides = "dock-tab-file-guides/shared/intro.md";
+    let reference = "dock-tab-file-reference/shared/intro.md";
+    for (id, path, selected) in [
+        (guides, "guides/shared/intro.md", false),
+        (reference, "reference/shared/intro.md", false),
+        ("dock-tab-file-guides/checklist.txt", "guides/checklist.txt", true),
+    ] {
+        let tab = ui.find(cx, id);
+        assert_eq!(tab.role(), Some(gpui_kit::Role::Tab));
+        assert_eq!(tab.label(), Some(path));
+        assert_eq!(tab.selected(), Some(selected));
+    }
+    for path in ["guides/shared/intro.md", "reference/shared/intro.md"] {
+        let close = ui.find(cx, gpui_kit::ElementId::Name(format!("dock-tab-close-file-{path}").into()));
+        assert_eq!(close.label(), Some(format!("Close {path}").as_str()));
+    }
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").label(), Some("Hide Right Sidebar"));
+
+    ui.click(cx, "dock-add-tab");
+    ui.assert_visible(cx, "qioqio-context-menu");
+    let labels = ui.store_read(cx, |store| {
+        store.active_context_menu.as_ref().unwrap().entries.iter()
+            .filter_map(|entry| match entry {
+                ContextMenuEntry::Item { id, label, .. } if id.starts_with("dock-add-file-") => {
+                    Some((id.to_string(), label.to_string()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(labels, [
+        ("dock-add-file-guides/shared/intro.md".into(), "guides/shared/intro.md".into()),
+        ("dock-add-file-reference/shared/intro.md".into(), "reference/shared/intro.md".into()),
+        ("dock-add-file-guides/checklist.txt".into(), "checklist.txt".into()),
+    ]);
+    ui.click(cx, "ctx-item-dock-add-file-guides/shared/intro.md");
+    assert_eq!(ui.find(cx, guides).selected(), Some(true));
+    assert_eq!(ui.find(cx, reference).selected(), Some(false));
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_content.clone()).as_deref(),
+        Some("Guide"),
+    );
+}
+
+#[gpui_kit::test]
+fn ui_sidebar_thread_details_hide_when_window_loses_focus(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+    use std::time::Duration;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    cx.update_window(ui.handle.into(), |_, window, _| window.activate_window())
+        .expect("activate workspace");
+    cx.run_until_parked();
+
+    ui.hover(cx, "wb-card-recent-th-daemon-ws");
+    cx.background_executor.advance_clock(Duration::from_millis(1_100));
+    cx.run_until_parked();
+    ui.render(cx);
+    ui.assert_visible(cx, "sidebar-thread-hover-details");
+
+    let other = UiDriver::launch_empty_thread(cx);
+    cx.update_window(other.handle.into(), |_, window, _| window.activate_window())
+        .expect("switch away from workspace");
+    cx.run_until_parked();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        assert!(!window.is_window_active());
+        window.draw(cx).clear(cx);
+    })
+    .expect("paint inactive window");
+    ui.assert_absent(cx, "sidebar-thread-hover-details");
+}
+
+#[gpui_kit::test]
 fn ui_unified_context_menu_actions_and_esc(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{
         AppContext as _, ElementId, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
@@ -4880,6 +5777,165 @@ fn ui_quick_search_modal_keyboard_and_filtering(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn ui_quick_search_hover_tracks_the_pointer_and_hands_off_to_keyboard(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    ui.click(cx, "sb-search-toggle");
+    ui.hover(cx, "cp-th-th-daemon-ws");
+    let chat_index = ui.store_read(cx, |s| s.command_palette_selected);
+    assert!(chat_index >= 2, "hover selects the chat, not a quick action");
+    ui.render(cx);
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), chat_index);
+
+    ui.hover(cx, "src-local");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 1);
+    ui.press(cx, "down");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 2);
+    ui.hover(cx, "cp-th-th-daemon-ws");
+    ui.click(cx, "cp-th-th-daemon-ws");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
+        Some("th-daemon-ws"),
+    );
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_enter_with_no_results_does_not_navigate(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let original_thread = ui.store_read(cx, |s| s.active_thread_id.clone());
+    let select_all = if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" };
+    ui.click(cx, "sb-search-toggle");
+    ui.input(cx, "acme");
+    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+    ui.press(cx, "down");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 1);
+
+    ui.press(cx, select_all);
+    ui.input(cx, "no-such-result-38194");
+    ui.assert_absent(cx, "cp-th-th-acme-stripe");
+    ui.assert_absent(cx, "cp-proj-proj-acme");
+    ui.press(cx, "down");
+    ui.press(cx, "enter");
+    ui.assert_visible(cx, "cmd-palette-card");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), original_thread);
+
+    ui.press(cx, select_all);
+    ui.press(cx, "backspace");
+    ui.assert_visible(cx, "act-new-thread");
+    ui.input(cx, "acme");
+    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
+        Some("th-acme-stripe"),
+    );
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_escape_resumes_composer_draft(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.set_composer_text(cx, "Draft");
+    ui.focus_composer(cx);
+    ui.set_composer_cursor(cx, 0, 5);
+    let open_search = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    ui.press(cx, open_search);
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.input(cx, "project");
+    assert_eq!(ui.composer_text(cx), "Draft");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmd-palette-card");
+    ui.input(cx, " continued");
+    assert_eq!(ui.composer_text(cx), "Draft continued");
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_close_has_localized_accessible_name(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    for (language, expected) in [
+        (LanguagePreference::EnUs, "Close quick search"),
+        (LanguagePreference::ZhCn, "关闭快捷搜索"),
+    ] {
+        ui.store_update(cx, |s| s.set_language(language));
+        ui.click(cx, "sb-search-toggle");
+        let close = ui.find(cx, "cmd-pal-back");
+        assert_eq!(close.label(), Some(expected));
+        ui.press(cx, "escape");
+        ui.assert_absent(cx, "cmd-palette-card");
+    }
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_tab_stays_in_modal_and_activates_close(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let original = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.click(cx, "sb-search-toggle");
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.input(cx, "acme");
+
+    // Tab reaches Close, then wraps back to the search input.
+    ui.press(cx, "tab");
+    ui.press(cx, "tab");
+    ui.input(cx, "x");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_query.clone()), "acmex");
+
+    // Reverse Tab reaches Close too. Even with a selected result, Enter
+    // activates the focused Close button rather than navigating to that item.
+    ui.press(cx, "backspace");
+    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+    ui.press(cx, "shift-tab");
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), original);
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_ime_enter_does_not_open_a_stale_result(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, EntityInputHandler as _, test::TestWindowExt as _};
+
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let original = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.click(cx, "sb-search-toggle");
+    ui.input(cx, "acme");
+    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let input = ui.shell.read(cx).quick_search_input();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(Some(0..4), "项目", Some(2..2), window, cx);
+            assert_eq!(input.marked_text_range(window, cx), Some(0..2));
+        });
+        window.render_frame(cx);
+    })
+    .expect("start simulated IME composition");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_query.clone()), "acme");
+
+    ui.press(cx, "enter");
+    ui.assert_visible(cx, "cmd-palette-card");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), original);
+
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let input = ui.shell.read(cx).quick_search_input();
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..2), "acme", window, cx);
+            assert_eq!(input.marked_text_range(window, cx), None);
+        });
+        window.render_frame(cx);
+    })
+    .expect("commit simulated IME composition");
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
+        Some("th-acme-stripe")
+    );
+}
+
+#[gpui_kit::test]
 fn ui_quick_search_reveals_keyboard_selection_in_compact_window(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_with_size(cx, size(px(480.0), px(440.0)));
     ui.store_update(cx, |s| {
@@ -4924,6 +5980,24 @@ fn ui_quick_search_reveals_keyboard_selection_in_compact_window(cx: &mut TestApp
         ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(),
         Some("th-acme-stripe")
     );
+}
+
+#[gpui_kit::test]
+fn ui_settings_sidebar_toggles_have_localized_accessible_names(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.click(cx, "rail-mode-Settings");
+    for (language, hide, show) in [
+        (LanguagePreference::EnUs, "Hide Sidebar", "Show Sidebar"),
+        (LanguagePreference::ZhCn, "隐藏侧边栏", "显示侧边栏"),
+    ] {
+        ui.store_update(cx, |s| s.set_language(language));
+        assert_eq!(ui.find(cx, "sb-collapse").label(), Some(hide));
+        ui.click(cx, "sb-collapse");
+        assert_eq!(ui.find(cx, "hdr-open-sb").label(), Some(show));
+        ui.click(cx, "hdr-open-sb");
+        ui.assert_visible(cx, "sb-collapse");
+        assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    }
 }
 
 #[gpui_kit::test]
@@ -5172,6 +6246,22 @@ fn ui_thread_batch_archive_and_delete_from_sidebar_shift_selection(cx: &mut Test
     ui.assert_absent(cx, "thread-action-target-th-desktop-ui");
     assert_eq!(is_archived(cx, primary), Some(false));
     assert_eq!(is_archived(cx, secondary), Some(false));
+
+    // Cancel the batch without losing the selected range or changing the active thread.
+    let active_before = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.click(cx, "thread-action-cancel");
+    ui.assert_absent(cx, "thread-action-dialog");
+    ui.assert_visible(cx, "wb-multi-selected-recent-th-daemon-ws");
+    ui.assert_visible(cx, "wb-multi-selected-recent-th-hitl-guard");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), active_before);
+    assert!(ui.store_read(cx, |s| s.toasts.is_empty()));
+    assert_eq!(is_archived(cx, primary), Some(false));
+    assert_eq!(is_archived(cx, secondary), Some(false));
+
+    mouse(cx, last, MouseButton::Right, false);
+    ui.click(cx, bulk_archive);
+    ui.assert_visible(cx, "thread-action-target-th-daemon-ws");
+    ui.assert_visible(cx, "thread-action-target-th-hitl-guard");
     ui.click(cx, confirm);
     assert_eq!(is_archived(cx, primary), Some(true));
     assert_eq!(is_archived(cx, secondary), Some(true));
@@ -5193,6 +6283,28 @@ fn ui_thread_batch_archive_and_delete_from_sidebar_shift_selection(cx: &mut Test
     ui.assert_absent(cx, "thread-action-dialog");
     assert_eq!(is_archived(cx, secondary), Some(true));
 
+    mouse(cx, archived_last, MouseButton::Right, false);
+    ui.click(cx, bulk_delete);
+    ui.assert_visible(cx, "thread-action-target-th-daemon-ws");
+    ui.assert_visible(cx, "thread-action-target-th-hitl-guard");
+    // Work may resume after the confirmation opens. The whole delete must
+    // be rejected, not merely skip the item that is now running.
+    ui.store_update(cx, |s| {
+        s.threads.iter_mut().find(|t| t.id == secondary).unwrap().status =
+            SessionStatus::RunningTools;
+    });
+    ui.click(cx, confirm);
+    ui.assert_visible(cx, "thread-action-dialog");
+    assert_eq!(is_archived(cx, primary), Some(true));
+    assert_eq!(is_archived(cx, secondary), Some(true));
+    assert_eq!(is_archived(cx, untouched), Some(false));
+
+    ui.click(cx, "thread-action-cancel");
+    ui.assert_absent(cx, "thread-action-dialog");
+    ui.store_update(cx, |s| {
+        s.threads.iter_mut().find(|t| t.id == secondary).unwrap().status =
+            SessionStatus::Idle;
+    });
     mouse(cx, archived_last, MouseButton::Right, false);
     ui.click(cx, bulk_delete);
     ui.assert_visible(cx, "thread-action-target-th-daemon-ws");
@@ -5820,6 +6932,14 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
     // Expand System Prefix in Request tab
     ui.click(cx, "trace-sys-prefix-toggle");
     ui.assert_visible(cx, "trace-sys-prefix-body");
+    ui.store_update(cx, |s| s.clear_toasts());
+    ui.click(cx, "trace-copy-sys-prefix");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+        Some("You are QioQio desktop harness assistant.")
+    );
+    ui.assert_visible(cx, "trace-sys-prefix-body");
+    assert!(ui.store_read(cx, |s| s.toasts.is_empty()), "copy feedback belongs on the button");
 
     // Switch through Response, Tools, Raw JSON tabs
     ui.click(cx, "trace-detail-tab-1");
@@ -5842,6 +6962,11 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
         .expect("read copy focus").expect("native copy button has focus");
     cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("B".into())));
     assert_eq!(clipboard(cx), "B");
+    // A quiet recopy must neither stack a success notification nor clear a real warning.
+    ui.store_update(cx, |s| {
+        s.push_toast(ToastLevel::Warning, "Sample warning remains visible", None);
+    });
+    let warnings_before_copy = ui.store_read(cx, |s| format!("{:?}", s.toasts));
     assert_eq!(ui.find(cx, copy).focused(), Some(true));
     cx.update_window(ui.handle.into(), |_, window, cx| {
         use gpui_kit::{KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
@@ -5857,7 +6982,7 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
     assert_eq!(clipboard(cx), "I will read thread_row.rs next.");
     assert!(cx.update_window(ui.handle.into(), |_, window, _| focus.is_focused(window))
         .expect("copy focus remains after feedback"));
-    assert!(ui.store_read(cx, |s| s.toasts.is_empty()));
+    assert_eq!(ui.store_read(cx, |s| format!("{:?}", s.toasts)), warnings_before_copy);
 
     ui.click(cx, "trace-detail-tab-2");
     assert_eq!(
@@ -5928,6 +7053,106 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
 
     let _ = std::fs::remove_dir_all(&targets.session_path);
+}
+
+#[gpui_kit::test]
+fn ui_composer_file_suggestions_scroll_to_a_clickable_last_row(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.workspace_files = (0..24).map(|n| format!("notes-{n:02}.md")).collect();
+    });
+    let before = ui.store_read(cx, |s| s.active_timeline().len());
+    ui.focus_composer(cx);
+    ui.input(cx, "Review @notes");
+    let popup = "composer-autocomplete-popup";
+    let first = "mf-notes-00.md";
+    let last = "mf-notes-23.md";
+    ui.assert_visible(cx, first);
+    assert!(ui.bounds(cx, last).top() >= ui.bounds(cx, popup).bottom());
+
+    ui.scroll(cx, popup, -1800.0);
+    ui.assert_visible(cx, last);
+    assert!(ui.bounds(cx, last).bottom() <= ui.bounds(cx, popup).bottom());
+    ui.click(cx, last);
+
+    ui.assert_absent(cx, popup);
+    assert_eq!(ui.composer_text(cx), "Review ");
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), before);
+    assert!(ui.store_read(cx, |s| s.composer_chips.iter().any(|c| c.detail == "notes-23.md")));
+}
+
+#[gpui_kit::test]
+fn ui_composer_file_suggestions_reveal_keyboard_selection_before_accepting(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.workspace_files = (0..24).map(|n| format!("notes-{n:02}.md")).collect();
+    });
+    let before = ui.store_read(cx, |s| s.active_timeline().len());
+    ui.focus_composer(cx);
+    ui.input(cx, "Review @notes");
+    let popup = "composer-autocomplete-popup";
+    let first = "mf-notes-00.md";
+    let last = "mf-notes-23.md";
+    assert!(ui.bounds(cx, last).top() >= ui.bounds(cx, popup).bottom());
+
+    ui.press(cx, "up");
+    assert_eq!(ui.store_read(cx, |s| s.composer_popup_selected), 23);
+    assert!(ui.bounds(cx, last).bottom() <= ui.bounds(cx, popup).bottom());
+    assert!(ui.bounds(cx, last).top() >= ui.bounds(cx, popup).top());
+
+    ui.press(cx, "down");
+    assert_eq!(ui.store_read(cx, |s| s.composer_popup_selected), 0);
+    assert!(ui.bounds(cx, first).top() >= ui.bounds(cx, popup).top());
+
+    ui.press(cx, "up");
+    ui.press(cx, "tab");
+    ui.assert_absent(cx, popup);
+    assert_eq!(ui.composer_text(cx), "Review ");
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), before);
+    assert!(ui.store_read(cx, |s| s.composer_chips.iter().any(|c| c.detail == "notes-23.md")));
+}
+
+#[gpui_kit::test]
+fn ui_composer_file_suggestions_do_not_accept_during_ime_composition(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, EntityInputHandler as _, test::TestWindowExt as _};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.workspace_files = vec!["notes.md".into(), "other.md".into()];
+    });
+    let before = ui.store_read(cx, |s| s.active_timeline().len());
+    ui.focus_composer(cx);
+    ui.input(cx, "Review @notes");
+    ui.assert_visible(cx, "mf-notes.md");
+
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let input = ui.shell.read(cx).composer_input();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(Some(13..13), "中", Some(1..1), window, cx);
+            assert_eq!(input.marked_text_range(window, cx), Some(13..14));
+        });
+        window.render_frame(cx);
+    }).expect("start simulated IME composition");
+
+    ui.press(cx, "enter");
+    ui.assert_visible(cx, "composer-autocomplete-popup");
+    assert!(ui.store_read(cx, |s| s.composer_chips.is_empty()));
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), before);
+
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let input = ui.shell.read(cx).composer_input();
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(13..14), "", window, cx);
+            assert!(input.marked_text_range(window, cx).is_none());
+        });
+        window.render_frame(cx);
+    }).expect("finish simulated IME composition");
+
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "composer-autocomplete-popup");
+    assert_eq!(ui.composer_text(cx), "Review ");
+    assert!(ui.store_read(cx, |s| s.composer_chips.iter().any(|c| c.detail == "notes.md")));
+    assert_eq!(ui.store_read(cx, |s| s.active_timeline().len()), before);
 }
 
 /// Verifies the redesigned Codex-style Composer `@` / `/` / `$` / `#` autocomplete popups:

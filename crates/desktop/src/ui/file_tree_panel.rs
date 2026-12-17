@@ -17,9 +17,8 @@ use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, FileTreeSearchMode};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
+    ControlSize, SegmentedOption, icon_button, segmented_control,
 };
-use crate::ui::messages_timeline::render_selectable_code_body;
 
 #[derive(Clone, Debug)]
 enum TreeEntry {
@@ -141,7 +140,7 @@ fn search_file_contents(
 ) -> Vec<TreeEntry> {
     let mut out = Vec::new();
     let Some(root) = workdir else {
-        for p in paths.iter().filter(|p| p.to_ascii_lowercase().contains(query_lower)).take(80) {
+        for p in paths.iter().filter(|p| p.to_lowercase().contains(query_lower)).take(80) {
             let name = Path::new(p)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -176,7 +175,7 @@ fn search_file_contents(
         }
         let text = String::from_utf8_lossy(&raw);
         for (line_idx, line) in text.lines().enumerate() {
-            if line.to_ascii_lowercase().contains(query_lower) {
+            if line.to_lowercase().contains(query_lower) {
                 let name = Path::new(rel)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -211,10 +210,12 @@ pub fn render_file_tree_panel(
     let locale = store.active_locale();
     let mode = store.file_tree_search_mode;
     let query = store.file_tree_search.trim().to_owned();
-    let query_lower = query.to_ascii_lowercase();
+    let query_lower = query.to_lowercase();
     let expanded = store.file_tree_expanded_dirs.clone();
     let preview_path = store.file_tree_preview_path.clone();
-    let preview_content = store.file_tree_preview_content.clone();
+    if let Some(path) = preview_path.clone() {
+        return render_file_document(app_state, composer_input, path, palette, cx).into_any_element();
+    }
     let all_paths = collect_workspace_paths(app_ref);
     let workdir = store.active_workdir();
 
@@ -225,7 +226,7 @@ pub fn render_file_tree_panel(
     } else {
         all_paths
             .iter()
-            .filter(|p| p.to_ascii_lowercase().contains(&query_lower))
+            .filter(|p| p.to_lowercase().contains(&query_lower))
             .take(150)
             .map(|p| {
                 let name = Path::new(p)
@@ -243,6 +244,11 @@ pub fn render_file_tree_panel(
             .collect()
     };
 
+    let (empty_id, empty_hint) = if all_paths.is_empty() {
+        ("ft-empty-workspace", UiText::FileTreeNoFiles)
+    } else {
+        ("ft-no-matches", UiText::FileTreeEmptyHint)
+    };
     let st_mode_seg = app_state.clone();
     let st_refresh = app_state.clone();
 
@@ -329,7 +335,7 @@ pub fn render_file_tree_panel(
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .child(crate::ui::context_menu::with_input_edit_context_menu(
-                    Input::new(search_input).small(),
+                    Input::new(search_input).small().cleanable(true),
                     search_input,
                     app_state,
                 ))
@@ -359,7 +365,9 @@ pub fn render_file_tree_panel(
                                     .text_center()
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_muted)
-                                    .child(t(locale, UiText::FileTreeEmptyHint)),
+                                    .id(empty_id)
+                                    .child(t(locale, empty_hint))
+                                    .test_support(),
                             )
                         })
                         .children(entries.into_iter().map(|entry| match entry {
@@ -505,147 +513,241 @@ pub fn render_file_tree_panel(
                 )
                 .test_support(),
         )
-        // Read-only Syntax Preview + @ Mention CTA
-        .when_some(preview_path, |panel, path| {
-            let ext = Path::new(&path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_owned();
-            let code_str = preview_content.unwrap_or_default();
-            let preview_snippet: String = code_str.lines().take(200).collect::<Vec<_>>().join("\n");
-            let copy_file_code = code_str;
-            let st_copy_file = app_state.clone();
-                let st_mention = app_state.clone();
-            let cmp_mention = composer_input.clone();
-            let mention_path = path.clone();
+        .test_support()
+        .into_any_element()
+}
 
-            panel.child(
-                v_flex()
-                    .id("ft-preview-card")
-                    .h(px(230.0))
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .bg(palette.bg_surface)
-                    .border_t_1()
-                    .border_color(palette.border_subtle)
-                    .child(
-                        h_flex()
-                            .px_3()
-                            .py_1p5()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .bg(palette.bg_surface_elevated)
-                            .border_b_1()
-                            .border_color(palette.border_subtle)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(palette.fonts.micro)
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(path),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .flex_shrink_0()
-                                    .child(
-                                        action_button(
-                                            "ft-mention-file",
-                                            t(locale, UiText::FileTreeMentionBtn),
-                                            ControlTone::Primary,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            let existing = cmp_mention.read(cx).value().to_string();
-                                            let next = if existing.trim().is_empty() {
-                                                format!("@{} ", mention_path)
-                                            } else if existing.ends_with(char::is_whitespace) {
-                                                format!("{existing}@{} ", mention_path)
-                                            } else {
-                                                format!("{existing} @{} ", mention_path)
-                                            };
-                                            cmp_mention.update(cx, |i, cx| {
-                                                i.set_value(next, window, cx);
-                                            });
-                                            let basename = Path::new(&mention_path)
-                                                .file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or(&mention_path)
-                                                .to_owned();
-                                            let detail = mention_path.clone();
-                                            st_mention.update(cx, |s, cx| {
-                                                s.store.add_composer_chip(
-                                                    ContextChipKind::File,
-                                                    &basename,
-                                                    &detail,
-                                                );
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    t(s.store.active_locale(), UiText::FileTreeMentionBtn),
-                                                    Some(detail),
-                                                );
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                    .child(
-                                        action_button(
-                                            "ft-preview-copy",
-                                            t(locale, UiText::ActionCopy),
-                                            ControlTone::Ghost,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .icon(Icon::new(LucideIcon::Copy))
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_file_code.clone(),
-                                            ));
-                                            st_copy_file.update(cx, |s, cx| {
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    tr(locale, "Copied file content", "已复制文件内容"),
-                                                    None,
-                                                );
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
+fn render_file_document(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    path: String,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> impl IntoElement {
+    use crate::ui::composer::attachments::AttachmentPreviewData;
+    use crate::ui::document_preview::{DocumentPreview, preview_toolbar};
+    use gpui_kit::{ObjectFit, StyledImage as _, img};
 
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .id("ft-preview-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .px_2p5()
-                            .py_2()
-                            .bg(palette.code_theme.bg)
-                            .overflow_y_scrollbar()
-                            .child(
-                                div()
-                                    .id("ft-preview-x-scroll")
-                                    .w_full()
-                                    .min_w_0()
-                                    .child(render_selectable_code_body(
-                                        "ft-preview",
-                                        &ext,
-                                        &preview_snippet,
-                                        palette,
-                                    )),
-                            ),
-                    )
-                    .test_support(),
+    let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
+    let st_copy_file = app_state.clone();
+    let st_mention = app_state.clone();
+    let cmp_mention = composer_input.clone();
+    let expanded = store.file_preview_expansion() == Some(true);
+    let mention_path = path.clone();
+    let copy_file_code = store.file_tree_preview_content.clone();
+    let mention_label = t(locale, UiText::FileTreeMentionBtn);
+    let copy_label = tr(locale, "Copy preview content", "复制预览内容");
+    let actions = h_flex()
+        .gap_1()
+        .flex_shrink_0()
+        .child(
+            icon_button(
+                "ft-mention-file",
+                LucideIcon::AtSign,
+                ControlSize::Compact,
+                palette,
+            )
+            .accessibility_label(mention_label)
+            .tooltip(mention_label)
+            .on_click(move |_, window, cx| {
+                let return_to_chat = st_mention.read(cx).store.file_preview_expansion()
+                    == Some(true);
+                cmp_mention.update(cx, |input, cx| {
+                    let existing = input.value();
+                    if return_to_chat {
+                        // Append instead of replacing the draft, preserving inline tokens and undo.
+                        let end = existing.len();
+                        let gap = if end == 0 || existing.ends_with(char::is_whitespace) {
+                            ""
+                        } else {
+                            " "
+                        };
+                        input.set_selected_range(end..end, cx);
+                        input.insert(format!("{gap}@{mention_path} "), window, cx);
+                        input.focus(window, cx);
+                    } else {
+                        let next = if existing.trim().is_empty() {
+                            format!("@{mention_path} ")
+                        } else if existing.ends_with(char::is_whitespace) {
+                            format!("{existing}@{mention_path} ")
+                        } else {
+                            format!("{existing} @{mention_path} ")
+                        };
+                        input.set_value(next, window, cx);
+                    }
+                });
+                let basename = Path::new(&mention_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&mention_path)
+                    .to_owned();
+                let detail = mention_path.clone();
+                st_mention.update(cx, |s, cx| {
+                    if return_to_chat {
+                        s.store.set_file_preview_expanded(false);
+                    }
+                    s.store
+                        .add_composer_chip(ContextChipKind::File, &basename, &detail);
+                    s.store.push_toast(
+                        ToastLevel::Info,
+                        t(s.store.active_locale(), UiText::FileTreeMentionBtn),
+                        Some(detail),
+                    );
+                    cx.notify();
+                });
+            }),
+        )
+        .when_some(copy_file_code, |row, copy_file_code| {
+            row.child(
+                icon_button(
+                    "ft-preview-copy",
+                    LucideIcon::Copy,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .accessibility_label(copy_label)
+                .tooltip(copy_label)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_file_code.clone()));
+                    st_copy_file.update(cx, |s, cx| {
+                        s.store.push_toast(
+                            ToastLevel::Info,
+                            tr(locale, "Copied preview content", "已复制预览内容"),
+                            None,
+                        );
+                        cx.notify();
+                    });
+                }),
             )
         })
+        .into_any_element();
+    let path_for_motion = path;
+    let data = store.file_preview_data();
+    let body = match data {
+        Some(AttachmentPreviewData::Text {
+            path,
+            ext,
+            content,
+            truncated,
+            ..
+        }) => DocumentPreview {
+            dock: Some((path_for_motion, expanded)),
+            surface: "ft",
+            actions: Some(actions),
+            path: path.display().to_string(),
+            ext: ext.clone(),
+            content: content.clone(),
+            truncated: *truncated,
+            locale,
+            palette: *palette,
+        }
+        .into_any_element(),
+        other => {
+            let detail = match other {
+                Some(AttachmentPreviewData::Image {
+                    ext,
+                    dimensions: Some((width, height)),
+                    ..
+                }) => format!("{} · {width} × {height}", ext.to_ascii_uppercase()),
+                Some(AttachmentPreviewData::Binary {
+                    ext, size_bytes, ..
+                }) => format!(
+                    "{} · {}",
+                    ext.to_ascii_uppercase(),
+                    crate::ui::composer::attachments::format_file_size(*size_bytes)
+                ),
+                _ => String::new(),
+            };
+            let view = match other {
+                Some(AttachmentPreviewData::Image { path, .. }) => {
+                    let fg = palette.text_muted;
+                    let failure = tr(locale, "Unable to decode image", "图片无法解码");
+                    v_flex()
+                        .id("ft-preview-image")
+                        .w_full()
+                        .min_w_0()
+                        .flex_1()
+                        .min_h_0()
+                        .p_3()
+                        .overflow_hidden()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(path.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Contain)
+                                .with_fallback(move || {
+                                    div().text_color(fg).child(failure).into_any_element()
+                                }),
+                        )
+                        .test_support()
+                        .into_any_element()
+                }
+                data => {
+                    let (id, title) = if matches!(data, Some(AttachmentPreviewData::Binary { .. }))
+                    {
+                        (
+                            "ft-preview-binary",
+                            tr(
+                                locale,
+                                "Inline preview unavailable for this file",
+                                "暂不支持预览此文件",
+                            ),
+                        )
+                    } else {
+                        (
+                            "ft-preview-missing",
+                            tr(
+                                locale,
+                                "File unavailable in this workspace",
+                                "无法读取此工作区中的文件",
+                            ),
+                        )
+                    };
+                    v_flex()
+                        .id(id)
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .text_color(palette.text_muted)
+                        .text_size(palette.fonts.sm)
+                        .child(Icon::new(LucideIcon::File).size(palette.icon(20.)))
+                        .child(title)
+                        .test_support()
+                        .into_any_element()
+                }
+            };
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(preview_toolbar(
+                    "ft-preview-toolbar",
+                    None,
+                    detail,
+                    Some(actions),
+                    palette,
+                ))
+                .child(super::document_preview::content_fade::Content::File {
+                    path: path_for_motion,
+                    rendered: false,
+                    expanded,
+                }.fade(view))
+                .into_any_element()
+        }
+    };
+    v_flex()
+        .id("ft-preview-card")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .bg(palette.bg_canvas)
+        .overflow_hidden()
+        .child(body)
         .test_support()
 }

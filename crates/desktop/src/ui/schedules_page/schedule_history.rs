@@ -240,7 +240,7 @@ pub(super) fn render_schedule_history(
                     .into(),
                 ))
                 .w_full()
-                .flex_1()
+                .when(count > 0, |surface| surface.flex_1())
                 .min_h_0()
                 .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                 .overflow_y_scroll()

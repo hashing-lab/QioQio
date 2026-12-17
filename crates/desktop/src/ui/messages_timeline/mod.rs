@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::ButtonRounded;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::text::{TableData, TextView as BaseTextView};
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -25,7 +26,7 @@ use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
 pub use crate::ui::code_view::{render_selectable_code_body, render_treesitter_code_card};
-use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
 use crate::ui::motion;
 use crate::ui::summary_panel::{
     SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX, SummaryLayoutDecision,
@@ -45,6 +46,12 @@ use work_log::*;
 /// Unified desktop chat & composer content max width (`800px`), giving generous editorial
 /// side margins on wide displays while remaining fluid on narrower or docked layouts.
 pub(crate) const CHAT_MAX_WIDTH: f32 = 800.0;
+
+// Reserve only the extra horizontal space beyond the existing compact gutter.
+// The 24px button sits left of the native scrollbar's hit area.
+const TIMELINE_JUMP_SIZE_PX: f32 = 24.0;
+const TIMELINE_JUMP_RIGHT_PX: f32 = 16.0;
+const TIMELINE_JUMP_GUTTER_PX: f32 = TIMELINE_JUMP_SIZE_PX + TIMELINE_JUMP_RIGHT_PX + 2.0;
 
 /// Shared horizontal gutter geometry consumed by both `render_messages_timeline` and
 /// `render_composer` so message content and the input card remain pixel-aligned vertically
@@ -132,14 +139,16 @@ pub(crate) fn compute_chat_column_gutters(
         SUMMARY_GUTTER_EXPANDED_PX
     } else {
         SUMMARY_GUTTER_COMPACT_PX
-    };
+    }
+    .max(TIMELINE_JUMP_GUTTER_PX);
     let prev_pr = if store.summary_anim_generation == 0 {
         target_pr
     } else if prev_summary_layout.reserve_right_gutter {
         SUMMARY_GUTTER_EXPANDED_PX
     } else {
         SUMMARY_GUTTER_COMPACT_PX
-    };
+    }
+    .max(TIMELINE_JUMP_GUTTER_PX);
     ChatColumnGutters {
         timeline_scroll_pl,
         composer_pl,
@@ -335,6 +344,7 @@ pub fn render_messages_timeline(
     composer_input: &Entity<TextareaState>,
     summary_quick_add_input: &Entity<InputState>,
     scroll_handle: &ScrollHandle,
+    timeline_alpha: f32,
     palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
@@ -508,6 +518,7 @@ pub fn render_messages_timeline(
         .items_stretch()
         .overflow_hidden()
         .bg(palette.bg_canvas)
+        .opacity(timeline_alpha)
         // Subtle edge dot rail (tucked compactly along the left margin)
         .when(total_dots >= 2, |this| {
             this.child(
@@ -738,30 +749,26 @@ pub fn render_messages_timeline(
                         )),
                 )
                 .vertical_scrollbar(scroll_handle)
-                // Floating compact Scroll-to-Bottom button docked right so it never obscures centered text
+                // The fixed gutter keeps the overlay clear of every message action,
+                // without changing the scroll layout when the control appears.
                 .when(show_scroll_bottom, |wrap| {
+                    let label = t(locale, UiText::ScrollToBottom);
                     wrap.child(
                         div()
                             .absolute()
                             .bottom_3()
-                            .right_5()
-                            .child(motion::animate_popover(
-                                h_flex()
-                                    .id("tl-scroll-bottom")
-                                    .cursor_pointer()
-                                    .h(px(30.0))
-                                    .px_3()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .rounded_full()
-                                    .bg(palette.bg_surface_elevated)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .shadow_md()
-                                    .hover(|s| {
-                                        s.bg(palette.bg_row_hover)
-                                            .border_color(palette.border_focus.opacity(0.6))
-                                    })
+                            .right(px(TIMELINE_JUMP_RIGHT_PX))
+                            .child(
+                                icon_button(
+                                    "tl-scroll-bottom",
+                                    LucideIcon::ArrowDown,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                    .size(px(TIMELINE_JUMP_SIZE_PX))
+                                    .rounded(ButtonRounded::Size(px(TIMELINE_JUMP_SIZE_PX / 2.0)))
+                                    .accessibility_label(label)
+                                    .tooltip(label)
                                     .on_click(move |_, _, cx| {
                                         jump_handle.scroll_to_bottom();
                                         st_jump.update(cx, |s, cx| {
@@ -772,24 +779,8 @@ pub fn render_messages_timeline(
                                             cx.notify();
                                         });
                                         cx.refresh_windows();
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::ArrowDown)
-                                            .size(palette.icon(13.0))
-                                            .text_color(palette.text_primary),
-                                    )
-                                    .child(
-                                        inline_label(
-                                            t(locale, UiText::ScrollToBottom),
-                                            palette.fonts.micro,
-                                            palette,
-                                        )
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_secondary),
-                                    )
-                                    .test_support(),
-                                "anim-tl-scroll-bottom",
-                            )),
+                                    }),
+                            ),
                     )
                 }),
         )

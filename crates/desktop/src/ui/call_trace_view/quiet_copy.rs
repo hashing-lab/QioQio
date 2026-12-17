@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    App, ClipboardItem, ElementId, FocusHandle, IntoElement, RenderOnce, Styled as _, Window,
+    App, ClipboardItem, ElementId, FocusHandle, IntoElement, RenderOnce, SharedString, Styled as _, Window,
 };
 
 use crate::i18n::{Locale, tr};
@@ -20,17 +20,36 @@ struct CopyFeedback {
 
 #[derive(IntoElement)]
 pub(super) struct QuietCopy {
-    pub(super) id: &'static str,
-    pub(super) state_id: ElementId,
-    pub(super) value: String,
-    pub(super) locale: Locale,
-    pub(super) palette: DesktopPalette,
+    id: SharedString,
+    state_id: ElementId,
+    value: String,
+    locale: Locale,
+    palette: DesktopPalette,
+}
+
+impl QuietCopy {
+    pub(super) fn new(
+        id: impl Into<SharedString>,
+        call_id: &str,
+        value: String,
+        locale: Locale,
+        palette: &DesktopPalette,
+    ) -> Self {
+        let id = id.into();
+        Self {
+            state_id: ElementId::Name(format!("trace-quiet-copy/{call_id}/{id}").into()),
+            id,
+            value,
+            locale,
+            palette: *palette,
+        }
+    }
 }
 
 impl RenderOnce for QuietCopy {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let feedback = window.use_keyed_state(self.state_id, cx, |_, cx| CopyFeedback {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             generation: 0,
             copied: false,
         });

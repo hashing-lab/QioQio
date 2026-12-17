@@ -589,6 +589,7 @@ pub struct DesktopStore {
     pub(crate) right_tabs: right_tabs::RightTabs,
     pub diff_review_expanded: bool,
     pub blackboard_expanded: bool,
+    pub(crate) child_review_expanded: bool,
     pub blackboard_ui: BlackboardUiState,
     pub focused_event_id: Option<String>,
     pub dev_panel_tab: DevPanelTab,

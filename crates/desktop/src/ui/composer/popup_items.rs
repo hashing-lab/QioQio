@@ -4,7 +4,7 @@ use std::path::Path;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Position;
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::{App, Entity, Focusable as _, Keystroke, ScrollHandle, Window};
+use gpui_kit::{App, Entity, EntityInputHandler as _, Focusable as _, Keystroke, ScrollHandle, Window};
 
 use crate::domain::{ContextChipKind, mention_files_for, sample_prs, slash_commands_for};
 use crate::i18n::{Locale, tr};
@@ -596,6 +596,10 @@ pub(crate) fn handle_composer_popup_keystroke(
     let Some(kind) = app_state.read(cx).store.composer_popup else {
         return false;
     };
+    // The OS input method owns candidate navigation and acceptance during preedit.
+    if composer_input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
+        return false;
+    }
     let key = keystroke.key.as_str();
     let mods = &keystroke.modifiers;
     let ctrl_only = mods.control && !mods.platform && !mods.alt && !mods.shift;

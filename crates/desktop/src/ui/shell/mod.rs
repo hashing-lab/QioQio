@@ -41,6 +41,7 @@ mod child_page;
 mod bootstrap;
 pub(crate) mod consistency_banner;
 mod frame_state;
+mod panel_motion;
 mod input_handlers;
 mod modals;
 mod overlays;
@@ -77,6 +78,9 @@ actions!(
         CloseWindow,
         MinimizeWindow,
         ZoomWindow,
+        IncreaseInterfaceScale,
+        DecreaseInterfaceScale,
+        ResetInterfaceScale,
     ]
 );
 
@@ -84,12 +88,17 @@ pub struct DesktopShell {
     child_page: Option<child_page::ChildPage>,
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
+    right_dock_toggle_focus: FocusHandle,
+    right_dock_add_focus: FocusHandle,
     terminal_focus: FocusHandle,
     font_stepper_focus: FocusHandle,
     code_font_stepper_focus: FocusHandle,
     timeline_scroll: ScrollHandle,
     right_tabs_scroll: ScrollHandle,
+    page_motion: motion::PageMotion,
     last_dock_selection: Option<crate::state::app_state::right_tabs::DockItem>,
+    terminal_tabs_scroll: ScrollHandle,
+    last_terminal_tab: Option<(usize, usize)>,
     terminal_scroll: ScrollHandle,
     trace_stream_scroll: ScrollHandle,
     composer_popup_scroll: ScrollHandle,
@@ -98,6 +107,7 @@ pub struct DesktopShell {
     composer_input: Entity<TextareaState>,
     composer_thread_id: Option<String>,
     palette_input: Entity<InputState>,
+    palette_focus_scope: FocusHandle,
     palette_scroll: ScrollHandle,
     commit_input: Entity<InputState>,
     provider_name_input: Entity<InputState>,
@@ -135,12 +145,14 @@ pub struct DesktopShell {
     cached_optical_text_metrics: crate::theme::OpticalTextMetrics,
     last_applied_locale: Option<Locale>,
     last_command_palette_open: bool,
+    quick_search_composer_origin: Option<String>,
     last_model_picker_open: bool,
     last_project_switcher_open: bool,
     last_branch_switcher_open: bool,
     last_branch_create_mode: bool,
     last_composer_ghost_active: bool,
     last_terminal_open: bool,
+    panel_motion: [panel_motion::Reveal; 3],
     last_terminal_output_seq: u64,
     last_terminal_scroll_y: f32,
     last_terminal_max_y: f32,
@@ -154,8 +166,25 @@ pub struct DesktopShell {
 
 impl DesktopShell {
     #[doc(hidden)]
+    pub fn right_tab_viewport_bounds(&self) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        self.right_tabs_scroll.bounds()
+    }
+
+    #[doc(hidden)]
     pub fn review_note_input(&self) -> Entity<InputState> {
         self.diff_review_note_input.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn quick_search_input(&self) -> Entity<InputState> {
+        self.palette_input.clone()
+    }
+
+    /// Returns the font picker search input for simulating native text entry in tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn font_picker_search_input(&self) -> Entity<InputState> {
+        self.ui_font_search_input.clone()
     }
 
     /// Returns the current text inside the workspace composer input (useful for UI automation tests).
@@ -238,6 +267,7 @@ impl Render for DesktopShell {
         let store = &self.app_state.read(cx).store;
         let locale = store.active_locale();
         let primary_mode = store.primary_mode;
+        self.page_motion.update(store);
         let sidebar_open = store.sidebar_open;
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
@@ -257,7 +287,18 @@ impl Render for DesktopShell {
             && right_dock_tab == RightDockTab::Blackboard
             && !store.approvals_drawer_open
             && store.blackboard_expanded;
-        let dock_review_expanded = diff_review_expanded || blackboard_expanded;
+        let child_review_expanded = primary_mode == PrimaryMode::Workspace
+            && right_dock_open
+            && right_dock_tab == RightDockTab::ChildConversation
+            && !store.approvals_drawer_open
+            && store.child_review_expanded;
+        let file_preview = store.file_preview_expansion();
+        let file_expanded = primary_mode == PrimaryMode::Workspace
+            && right_dock_open
+            && !store.approvals_drawer_open
+            && file_preview == Some(true);
+        let dock_review_expanded =
+            file_expanded || diff_review_expanded || blackboard_expanded || child_review_expanded;
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
         let is_empty_thread = store.active_timeline().is_empty();
@@ -290,8 +331,10 @@ impl Render for DesktopShell {
             RightDockFrame {
                 right_dock_tab,
                 show_dev_tools,
+                file_preview,
                 diff_review_expanded,
                 blackboard_expanded,
+                child_review_expanded,
                 locale,
             },
             &palette,
@@ -299,6 +342,20 @@ impl Render for DesktopShell {
             cx,
         );
 
+        let workspace_visible = primary_mode == PrimaryMode::Workspace && !dock_review_expanded;
+        let now = std::time::Instant::now();
+        let reduced = cx.reduce_motion();
+        let [sidebar, terminal, timeline] = &mut self.panel_motion;
+        let sidebar_alpha = sidebar.sample(sidebar_open.then_some("sidebar"), now, reduced);
+        let terminal_alpha = terminal.sample((workspace_visible && terminal_open).then_some("terminal"), now, reduced);
+        let timeline_alpha = timeline.sample(
+            store.active_thread_id.as_deref().filter(|_| workspace_visible && !is_empty_thread),
+            now,
+            reduced,
+        );
+        if sidebar_alpha.min(terminal_alpha).min(timeline_alpha) < 1.0 {
+            window.request_animation_frame();
+        }
         let st_chat_drop = self.app_state.clone();
         let chat_drop_accent = palette.accent;
         let chat_pane = if is_empty_thread {
@@ -390,6 +447,7 @@ impl Render for DesktopShell {
                     &self.composer_input,
                     &self.summary_quick_add_input,
                     &self.timeline_scroll,
+                    timeline_alpha,
                     &palette,
                     window,
                     cx,
@@ -417,11 +475,12 @@ impl Render for DesktopShell {
                         .size(px(230.0))
                         .size_range(px(140.0)..px(460.0))
                         .fixed()
-                        .child(v_flex().size_full().min_h_0().overflow_hidden().child(
+                        .child(v_flex().size_full().min_h_0().overflow_hidden().opacity(terminal_alpha).child(
                             render_terminal_drawer(
                                 &self.app_state,
                                 &self.terminal_focus,
                                 &self.terminal_scroll,
+                                &self.terminal_tabs_scroll,
                                 &palette,
                                 window,
                                 cx,
@@ -434,11 +493,26 @@ impl Render for DesktopShell {
         };
 
         let primary_surface: gpui_kit::AnyElement = match primary_mode {
-            PrimaryMode::Workspace if dock_review_expanded => right_dock.into_any_element(),
             PrimaryMode::Workspace if right_dock_open && !approvals_drawer_open => {
+                // Keep the dock in the very same GPUI element path: moving it
+                // out of the split would reset keyed source/preview and scroll state.
+                let dock = if dock_review_expanded {
+                    resizable_panel()
+                } else {
+                    resizable_panel()
+                        .size(px(410.0))
+                        .size_range(px(300.0)..px(680.0))
+                        .fixed()
+                };
+                // Keep the split's preferred width separate: resizing a maximized
+                // workspace must not overwrite the user's dock width on return.
+                let split = window.use_keyed_state("ws-chat-dock-width", cx, |_, _| {
+                    gpui_kit::component::resizable::ResizableState::default()
+                });
                 h_resizable("ws-chat-dock-split")
+                    .when(!dock_review_expanded, |group| group.with_state(&split))
                     .child(
-                        resizable_panel().child(
+                        resizable_panel().visible(!dock_review_expanded).child(
                             v_flex()
                                 .size_full()
                                 .min_w_0()
@@ -447,13 +521,7 @@ impl Render for DesktopShell {
                                 .child(workspace_center),
                         ),
                     )
-                    .child(
-                        resizable_panel()
-                            .size(px(410.0))
-                            .size_range(px(300.0)..px(680.0))
-                            .fixed()
-                            .child(right_dock),
-                    )
+                    .child(dock.child(right_dock))
                     .into_any_element()
             }
             PrimaryMode::Workspace => v_flex()
@@ -565,7 +633,13 @@ impl Render for DesktopShell {
                         .min_w_0()
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .child(render_chat_header(&self.app_state, &palette, window, cx)),
+                        .child(render_chat_header(
+                            &self.app_state,
+                            &self.right_dock_toggle_focus,
+                            &palette,
+                            window,
+                            cx,
+                        )),
                 )
             })
             .child(
@@ -577,13 +651,15 @@ impl Render for DesktopShell {
                     .overflow_hidden()
                     .child(motion::animate_page_enter(
                         primary_surface,
-                        ElementId::Name(format!("anim-page-{primary_mode:?}").into()),
+                        self.page_motion,
+                        cx.reduce_motion(),
                     ))
                     // Global Non-Blocking Approvals Drawer (available from any primary surface)
                     .when(approvals_drawer_open, |row| {
                         row.child(motion::animate_drawer_right(
                             render_approvals_drawer(&self.app_state, &palette, window, cx),
                             "anim-approvals-drawer",
+                            cx.reduce_motion(),
                         ))
                     }),
             );
@@ -595,7 +671,7 @@ impl Render for DesktopShell {
                         .size(px(264.0))
                         .size_range(px(210.0)..px(380.0))
                         .fixed()
-                        .child(v_flex().size_full().min_h_0().overflow_hidden().child(
+                        .child(v_flex().size_full().min_h_0().overflow_hidden().opacity(sidebar_alpha).child(
                             render_sidebar(
                                 &self.app_state,
                                 &self.sidebar_search_input,
@@ -686,7 +762,13 @@ impl Render for DesktopShell {
                         .min_w_0()
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .child(render_chat_header(&self.app_state, &palette, window, cx)),
+                        .child(render_chat_header(
+                            &self.app_state,
+                            &self.right_dock_toggle_focus,
+                            &palette,
+                            window,
+                            cx,
+                        )),
                 )
             })
             .child(workspace_row);

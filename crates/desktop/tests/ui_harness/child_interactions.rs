@@ -20,6 +20,165 @@ fn dock_id(prefix: &str, name: &str) -> gpui_kit::ElementId {
 }
 
 #[gpui_kit::test]
+fn ui_developer_child_demo_opens_read_only_result(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = true;
+        s.sidebar_open = false;
+        s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Expanded;
+        s.toggle_right_dock(RightDockTab::Files);
+    });
+    ui.open_dock_tab(cx, "dev");
+    ui.click(cx, "dev-tab-Inject");
+    ui.click(cx, "inj-tk-SubAgent");
+    ui.click(cx, "inj-ts-Success");
+    ui.click(cx, "inj-tool-go");
+
+    let (open, status, summary) = ui.store_read(cx, |s| {
+        s.active_timeline().iter().find_map(|item| match item {
+            TimelineItem::AssistantTurn { id, work_log, .. } => work_log.iter()
+                .find(|entry| entry.id.starts_with("inj-tool-"))
+                .map(|entry| (
+                    gpui_kit::ElementId::Name(format!("child-open-{id}-{}", entry.id).into()),
+                    gpui_kit::ElementId::Name(format!("child-open-status-{id}-{}", entry.id).into()),
+                    gpui_kit::ElementId::Name(format!("summary-subagents-{id}-{}", entry.id).into()),
+                )),
+            _ => None,
+        }).unwrap()
+    });
+    let row = ui.bounds(cx, open.clone());
+    let status_bounds = ui.bounds(cx, status.clone());
+    assert!(status_bounds.right() < row.right());
+    ui.click(cx, status);
+    ui.assert_visible(cx, "child-demo-prompt");
+    ui.assert_visible(cx, "child-demo-reply");
+    ui.assert_visible(cx, "child-delegation-result");
+    ui.assert_visible(cx, "child-status-completed");
+    ui.assert_absent(cx, "child-send");
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_absent(cx, "ws-right-dock");
+
+    use gpui_kit::{AppContext as _, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+    for _ in 0..150 {
+        if ui.find(cx, open.clone()).focused() == Some(true) {
+            break;
+        }
+        cx.update_window(ui.handle.into(), |_, window, cx| window.focus_next(cx))
+            .expect("advance to the next keyboard stop");
+        ui.render(cx);
+    }
+    assert_eq!(ui.find(cx, open).focused(), Some(true), "delegation row is keyboard reachable");
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        }), cx);
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    }).expect("activate the keyboard-focused delegation");
+    ui.render(cx);
+    ui.assert_visible(cx, "child-demo-reply");
+    ui.assert_absent(cx, "child-send");
+
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.assert_absent(cx, "ws-right-dock");
+    ui.click(cx, summary);
+    ui.assert_visible(cx, "child-delegation-result");
+    ui.assert_absent(cx, "child-send");
+
+    ui.set_composer_text(cx, "Unsent parent note");
+    let parent_status = ui.store_read(cx, |s| s.active_thread().unwrap().status);
+    ui.click(cx, "dock-tab-dev");
+    ui.click(cx, "inj-ts-Running");
+    ui.click(cx, "inj-tool-go");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread().unwrap().status), parent_status);
+    let (done, running, running_status) = ui.store_read(cx, |s| {
+        let lookup = |status| {
+            s.active_timeline().iter().rev().find_map(|item| match item {
+                TimelineItem::AssistantTurn { id, work_log, .. } => work_log.iter()
+                    .find(|e| e.id.starts_with("inj-tool-child-demo-") && e.status == status)
+                    .map(|e| format!("{id}-{}", e.id)),
+                _ => None,
+            }).unwrap()
+        };
+        let done = lookup(qioqio_desktop::domain::ToolStatus::Success);
+        let running = lookup(qioqio_desktop::domain::ToolStatus::Running);
+        (
+            format!("child-{done}"),
+            format!("child-{running}"),
+            gpui_kit::ElementId::Name(format!("child-open-status-{running}").into()),
+        )
+    });
+    ui.click(cx, running_status);
+    ui.assert_visible(cx, "child-demo-prompt");
+    ui.assert_absent(cx, "child-demo-reply");
+    ui.assert_absent(cx, "child-delegation-result");
+    ui.assert_absent(cx, "child-send");
+    ui.click(cx, dock_id("dock-tab", &done));
+    ui.assert_visible(cx, "child-demo-reply");
+    ui.assert_visible(cx, "child-delegation-result");
+    ui.click(cx, dock_id("dock-tab-close", &running));
+    ui.assert_visible(cx, "child-delegation-result");
+    assert_eq!(ui.composer_text(cx), "Unsent parent note");
+}
+
+#[gpui_kit::test]
+fn ui_child_dock_scroll_stays_in_its_own_timeline(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{ToolKind, ToolStatus};
+
+    let ui = UiDriver::launch_with_size(cx, size(px(1040.), px(640.)));
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = true;
+        s.sidebar_open = false;
+        s.set_ui_font_size(20.);
+        s.clear_toasts();
+    });
+    let mut last_user = String::new();
+    for turn in 0..12 {
+        (last_user, _) = ui.seed_completed_turn(
+            cx,
+            &format!("Document note {turn}"),
+            "Review the sample headings and check the order of the examples.",
+        );
+    }
+    let parent_marker = ElementId::Name(format!("usr-bubble-{last_user}").into());
+    let parent_id = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    ui.store_update(cx, |s| {
+        s.inject_tool_call(ToolKind::SubAgent, ToolStatus::Success);
+        let TimelineItem::AssistantTurn { work_log, .. } =
+            s.timelines.get_mut(&parent_id).unwrap().last_mut().unwrap()
+        else { panic!("sample turn should be an assistant turn") };
+        let item = work_log.last_mut().unwrap();
+        item.detail_output = "Example detail that keeps the result longer than the viewport.\n\n".repeat(36);
+    });
+    let open = ui.store_read(cx, |s| {
+        let TimelineItem::AssistantTurn { id, work_log, .. } = s.active_timeline().last().unwrap()
+        else { panic!("sample turn should be an assistant turn") };
+        ElementId::Name(format!("child-open-{id}-{}", work_log.last().unwrap().id).into())
+    });
+    if ui.exists(cx, "tl-scroll-bottom") {
+        ui.click(cx, "tl-scroll-bottom");
+    }
+    ui.click(cx, open);
+    ui.assert_visible(cx, "child-demo-prompt");
+    let parent_y = ui.bounds(cx, parent_marker.clone()).top();
+    let prompt_y = ui.bounds(cx, "child-demo-prompt").top();
+
+    ui.scroll(cx, "child-timeline", -180.0);
+    assert!(ui.bounds(cx, "child-demo-prompt").top() < prompt_y,
+        "the wheel should reveal more of the long right-side result");
+    assert_eq!(ui.bounds(cx, parent_marker.clone()).top(), parent_y);
+
+    ui.scroll(cx, "child-timeline", 9_000.0);
+    assert_eq!(ui.bounds(cx, "child-demo-prompt").top(), prompt_y);
+    ui.scroll(cx, "child-timeline", 180.0);
+    assert_eq!(ui.bounds(cx, parent_marker).top(), parent_y,
+        "scrolling beyond the top of the child must not scroll the parent");
+}
+
+#[gpui_kit::test]
 fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let ui = UiDriver::launch_live_workdir(cx, root.path());
@@ -62,9 +221,20 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     ui.click(cx, dock_id("dock-tab-close", &readonly_tab));
     ui.click(cx, legacy);
     ui.assert_visible(cx, "child-timeline");
+    ui.assert_visible(cx, "child-delegation-result");
+    ui.assert_visible(cx, "child-status-completed");
     ui.assert_absent(cx, "child-send");
+    ui.assert_visible(cx, "cmp-card");
+    ui.click(cx, "dock-child-view-toggle");
+    ui.assert_visible(cx, "child-delegation-result");
+    ui.assert_absent(cx, "cmp-card");
+    ui.assert_absent(cx, "child-send");
+    ui.press(cx, "escape");
+    ui.assert_visible(cx, "child-timeline");
+    ui.assert_visible(cx, "cmp-card");
+    assert_eq!(ui.composer_text(cx), "parent draft");
     ui.click(cx, dock_id("dock-tab-close", &legacy_tab));
-    ui.assert_visible(cx, "dock-empty");
+    ui.assert_absent(cx, "ws-right-dock");
     ui.click(cx, index.clone());
     ui.assert_visible(cx, "child-composer");
     ui.assert_visible(cx, "ws-right-dock");
@@ -116,7 +286,7 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     assert!(ui.wait_until(cx,Duration::from_secs(6),|s|s.active_timeline().iter().any(|it|matches!(
         it,TimelineItem::AssistantTurn { work_log, .. } if work_log.iter().any(|e|e.id=="index" && e.summary.ends_with('2'))))));
     ui.assert_visible(cx, "child-received");
-    ui.click(cx, "dock-close");
+    ui.click(cx, "hdr-toggle-right-dock");
     assert_eq!(ui.composer_text(cx), "parent draft");
     let history = ui.store_read(cx, |s| format!("{:?}", s.active_timeline()));
     assert!(!history.contains("Index first"));
@@ -129,7 +299,7 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
         !s.is_local_session_busy(s.active_thread_id.as_deref().unwrap())
     }));
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "dock-close");
+    ui.click(cx, "hdr-toggle-right-dock");
     ui.click(cx, index);
     ui.assert_visible(cx, "child-received");
     ui.assert_absent(cx, "child-send");
@@ -145,15 +315,22 @@ fn ui_delegated_conversations_use_the_original_child_channels(cx: &mut TestAppCo
     assert_eq!(frames[1]["message"], "Keep names");
     assert_ne!(frames[0]["request_id"], frames[1]["request_id"]);
 
+    ui.click(cx, "dock-child-view-toggle");
+    ui.assert_absent(cx, "cmp-card");
+    ui.assert_visible(cx, "child-received");
+
     let parent = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
     ui.store_update(cx, |s| {
         s.create_thread(None, Some("Another conversation".into()));
     });
     ui.assert_absent(cx, dock_id("dock-tab", &index_tab));
     ui.assert_absent(cx, "child-received");
+    ui.assert_visible(cx, "cmp-card");
     ui.store_update(cx, |s| s.select_thread(&parent));
     ui.assert_visible(cx, dock_id("dock-tab", &index_tab));
     ui.assert_visible(cx, "child-received");
+    ui.assert_visible(cx, "cmp-card");
+    assert_eq!(ui.composer_text(cx), "parent draft");
 }
 
 /// Requires a matching local binary, never a provider or a running daemon.
@@ -197,7 +374,7 @@ fn ui_delegated_child_real_native_session(cx: &mut TestAppContext) {
         ui.store_read(cx, |s| s.active_timeline().to_vec())
     );
     ui.assert_absent(cx, "child-send");
-    ui.click(cx, "dock-close");
+    ui.click(cx, "hdr-toggle-right-dock");
     assert_eq!(ui.composer_text(cx), "Unsent parent draft");
     let history = ui.store_read(cx, |s| format!("{:?}", s.active_timeline()));
     assert!(!history.contains("21874"));

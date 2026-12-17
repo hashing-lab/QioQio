@@ -1,12 +1,13 @@
+use std::path::Path;
+
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::ButtonRounded;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::base::{InteractiveElementExt as _, Tabs};
+use gpui_kit::component::scroll::ScrollableMask;
+use crate::ui::panel_tabs::{close_button, panel_tab, tab_edge_fades};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, App, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
     ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
@@ -23,6 +24,8 @@ pub(super) fn render_tab_strip(
     app: &Entity<AppState>,
     palette: &DesktopPalette,
     scroll: &ScrollHandle,
+    add_focus: &FocusHandle,
+    toggle_focus: &FocusHandle,
     show_dev: bool,
     cx: &App,
 ) -> AnyElement {
@@ -31,114 +34,113 @@ pub(super) fn render_tab_strip(
     let items = store.dock_items().iter().filter(|item| {
         show_dev || **item != DockItem::Tool(RightDockTab::DevPanel)
     }).cloned().collect::<Vec<_>>();
-    let selected = store
-        .selected_dock_item()
-        .and_then(|active| items.iter().position(|x| x == active));
+    let selected = store.selected_dock_item();
     let menu_state = app.clone();
+    let add_focus = add_focus.clone();
     let add_label = tr(locale, "Open a tab", "打开标签页");
-    // Match GPUI Kit’s small segmented tab fill: tray radius minus its 2 px inset.
-    let inner_radius = (cx.theme().radius - px(2.)).max(px(0.));
     let add = icon_button(
         "dock-add-tab",
         IconName::Plus,
         ControlSize::Compact,
         palette,
     )
-    .rounded(ButtonRounded::Size(inner_radius))
+    .track_focus(&add_focus)
     .accessibility_label(add_label)
     .tooltip(add_label)
     .on_click(move |ev, window, cx| {
+        // The menu restores focus to the control that opened it.
+        add_focus.focus(window, cx);
         let menu = build_menu(&menu_state, menu_state.read(cx).store.is_dev_mode(), cx);
         open_context_menu(&menu_state, ev.position(), menu, window, cx);
     });
-    // An empty dock intentionally keeps the add button available.
+    // A manually reopened empty dock still needs an entry point for new tabs.
     if items.is_empty() {
-        return div().flex_1().min_w_0().child(add).into_any_element();
+        return div().min_w_0().child(add).into_any_element();
     }
 
     let tabs = items
         .iter()
-        .map(|item| {
-            let (label, _) = item_label(item, store, locale);
+        .enumerate()
+        .map(|(index, item)| {
+            let (label, icon) = item_label(item, store, locale);
+            let is_selected = selected == Some(item);
+            let select_state = app.clone();
+            let select_item = item.clone();
             let close_state = app.clone();
             let close_item = item.clone();
-            let close_label = match locale {
-                Locale::ZhCn => format!("关闭「{label}」"),
-                Locale::EnUs => format!("Close {label}"),
+            let toggle_focus = toggle_focus.clone();
+            let full_title = match item {
+                DockItem::File(path) => path.clone(),
+                _ => label.clone(),
             };
-            let close = icon_button(
-                ElementId::Name(format!("dock-tab-close-{}", item.id()).into()),
-                IconName::X,
-                ControlSize::Compact,
-                palette,
-            )
-            .rounded(ButtonRounded::Size(inner_radius))
-            .w(px(18.))
-            .h(px(22.))
-            .flex_shrink_0()
-            .icon(Icon::new(IconName::X).size(palette.icon(11.)))
-            .accessibility_label(close_label.clone())
-            .tooltip(close_label)
-            .on_click(move |_, _, cx| {
+            let close_label = match locale {
+                Locale::ZhCn => format!("关闭「{full_title}」"),
+                Locale::EnUs => format!("Close {full_title}"),
+            };
+            let dismiss = move |window: &mut gpui_kit::Window, cx: &mut App| {
                 cx.stop_propagation();
-                close_state.update(cx, |s, cx| {
+                let collapsed = close_state.update(cx, |s, cx| {
+                    let was_open = s.store.right_dock_open;
                     s.store.close_dock_item(&close_item);
                     cx.notify();
+                    was_open && !s.store.right_dock_open
                 });
+                if collapsed {
+                    toggle_focus.focus(window, cx);
+                }
+            };
+            let dismiss_middle = dismiss.clone();
+            let close = close_button(
+                ElementId::Name(format!("dock-tab-close-{}", item.id()).into()),
+                close_label, palette, cx,
+            )
+            .on_click(move |_, window, cx| {
+                dismiss(window, cx);
             });
-            let full_title = label.clone();
-            Tab::new()
-                .aria_label(label.clone())
-                .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
-                // GPUI's suffix is a separate slot after the padded label.
-                // Keep text and close in one intrinsic-width row instead.
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .id(ElementId::Name(format!("dock-tab-{}", item.id()).into()))
-                                .min_w_0()
-                                .max_w(px(88.))
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(label)
-                                .test_support(),
-                        )
-                        .child(close),
-                )
+            let tab = panel_tab(ElementId::Name(format!("dock-tab-{}", item.id()).into()), is_selected, palette, cx)
+                .accessibility_label(full_title.clone())
+                .set_position(index + 1, items.len())
+                .max_w(px(if matches!(item, DockItem::Child(_)) { 138. } else { 252. }))
+                .on_mouse_down(gpui_kit::MouseButton::Middle, move |_, window, cx| {
+                    dismiss_middle(window, cx);
+                })
+                .on_click(move |_, _, cx| activate(&select_state, &select_item, cx))
+                .child(Icon::new(icon).size(palette.controls.icon_sm).flex_shrink_0())
+                .child(div().min_w_0().truncate().child(label))
+                .child(close);
+            if matches!(item, DockItem::File(_) | DockItem::Child(_)) {
+                tab.tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
+            } else {
+                tab
+            }
         })
         .collect::<Vec<_>>();
 
-    let selected_state = app.clone();
-    let tab_limit = px(128.);
-    let group_limit = tab_limit * items.len().min(4) as f32 + px(8.);
-    let mut bar = TabBar::new("dock-tab-strip")
-        .small()
-        .segmented()
-        .min_w_0()
-        .flex_1()
-        .max_w(group_limit)
-        .max_width(tab_limit)
-        .track_scroll(scroll)
-        .children(tabs)
-        .on_click(move |index, _, cx| {
-            if let Some(item) = items.get(*index) {
-                activate(&selected_state, item, cx);
-            }
-        });
-    if let Some(index) = selected {
-        bar = bar.selected_index(index);
-    }
     h_flex()
-        .flex_1()
         .min_w_0()
         .items_center()
-        .justify_between()
-        .child(bar)
-        .child(div().flex_shrink_0().pl_1().child(add))
+        .gap_1()
+        .child(
+            Tabs::new("dock-tab-strip")
+                .relative()
+                .min_w_0()
+                .max_w(px(640.))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .id("dock-tabs-scroll")
+                        .min_w_0()
+                        .gap_1()
+                        .overflow_x_scroll()
+                        .lock_scroll_axis()
+                        .track_scroll(scroll)
+                        .children(tabs),
+                )
+                // A normal mouse wheel scrolls wide tab lists horizontally.
+                .child(tab_edge_fades(scroll, palette.bg_sidebar))
+                .child(ScrollableMask::vertical_wheel(scroll)),
+        )
+        .child(div().flex_shrink_0().child(add))
         .into_any_element()
 }
 
@@ -249,14 +251,7 @@ fn item_label(
     locale: Locale,
 ) -> (String, IconName) {
     match item {
-        DockItem::File(path) => (
-            std::path::Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(path)
-                .to_owned(),
-            IconName::FileText,
-        ),
+        DockItem::File(path) => (file_preview_label(path, store.dock_items()), IconName::FileText),
         DockItem::Child(key) => (
             key.entry(store)
                 .map(|entry| entry.target.trim())
@@ -281,4 +276,21 @@ fn item_label(
             (label.into(), icon)
         }
     }
+}
+
+/// Keep most titles at the basename, but add just enough directory context
+/// to distinguish files of the same name in the current conversation's dock.
+fn file_preview_label(relative_path: &str, open: &[DockItem]) -> String {
+    let path = Path::new(relative_path);
+    let other_files = open.iter().filter_map(|item| match item {
+        DockItem::File(other) if other != relative_path => Some(Path::new(other)),
+        _ => None,
+    });
+    path.ancestors()
+        .skip(1)
+        .filter_map(|prefix| path.strip_prefix(prefix).ok())
+        .find(|suffix| !other_files.clone().any(|other| other.ends_with(suffix)))
+        .and_then(Path::to_str)
+        .unwrap_or(relative_path)
+        .to_owned()
 }

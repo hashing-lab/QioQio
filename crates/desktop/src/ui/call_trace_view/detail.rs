@@ -6,11 +6,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use crate::domain::{
-    CallTraceDetailTab, ExternalTraceEntry, JsonViewMode, LlmCallTraceEntry, ToastLevel,
+    CallTraceDetailTab, ExternalTraceEntry, JsonViewMode, LlmCallTraceEntry,
     ToolTraceEntry, TraceSearchHit, TraceSearchIndex, extract_dialogue_blocks_from_json,
     format_duration_compact, format_local_datetime, format_role_label, format_trace_tokens,
 };
@@ -373,11 +373,10 @@ fn render_response_tab(
                                         .child(tr(locale, "Model Call Error", "模型调用错误")),
                                 ),
                         )
-                        .child(copy_chip_button(
+                        .child(super::quiet_copy::QuietCopy::new(
                             "trace-copy-resp-err",
-                            app_state,
+                            &call.id,
                             err_copy,
-                            tr(locale, "Copied error", "已复制错误信息"),
                             locale,
                             pal,
                         )),
@@ -441,11 +440,10 @@ fn render_response_tab(
                                 .text_color(pal.accent)
                                 .child(tr(locale, "Reasoning / Thinking", "思考过程 (Reasoning)")),
                         )
-                        .child(copy_chip_button(
+                        .child(super::quiet_copy::QuietCopy::new(
                             "trace-copy-resp-reasoning",
-                            app_state,
+                            &call.id,
                             reasoning.clone(),
-                            tr(locale, "Copied reasoning", "已复制思考过程"),
                             locale,
                             pal,
                         )),
@@ -503,13 +501,13 @@ fn render_response_tab(
                             .text_color(pal.text_primary)
                             .child(tr(locale, "Assistant Content", "模型回复正文")),
                     )
-                    .child(super::quiet_copy::QuietCopy {
-                        id: "trace-copy-resp-content",
-                        state_id: ElementId::Name(format!("trace-copy-reply-state-{}", call.id).into()),
-                        value: content_text.clone(),
+                    .child(super::quiet_copy::QuietCopy::new(
+                        "trace-copy-resp-content",
+                        &call.id,
+                        content_text.clone(),
                         locale,
-                        palette: *pal,
-                    }),
+                        pal,
+                    )),
             )
             .child(div().w_full().min_w_0().p_3().child(
                 render_markdown_or_highlighted(
@@ -865,47 +863,6 @@ pub(super) fn render_external_detail(
             locale,
             pal,
         ))
-        .into_any_element()
-}
-
-pub(super) fn copy_chip_button(
-    id: impl Into<ElementId>,
-    app_state: &Entity<AppState>,
-    value: String,
-    toast_title: &'static str,
-    locale: Locale,
-    pal: &DesktopPalette,
-) -> AnyElement {
-    let st = app_state.clone();
-    h_flex()
-        .id(id)
-        .cursor_pointer()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py(px(2.5))
-        .rounded_md()
-        .hover(|s| s.bg(pal.bg_row_hover))
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-            st.update(cx, |s, cx| {
-                s.store.push_toast(ToastLevel::Info, toast_title, None);
-                cx.notify();
-            });
-        })
-        .child(
-            Icon::new(LucideIcon::Copy)
-                .size(pal.icon(11.5))
-                .text_color(pal.text_muted),
-        )
-        .child(
-            div()
-                .text_size(pal.fonts.micro)
-                .text_color(pal.text_secondary)
-                .child(tr(locale, "Copy", "复制")),
-        )
-        .test_support()
         .into_any_element()
 }
 

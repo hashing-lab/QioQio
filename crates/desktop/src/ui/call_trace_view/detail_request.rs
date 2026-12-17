@@ -20,7 +20,8 @@ use crate::ui::code_view::{
 };
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
-use super::detail::{copy_chip_button, kv_inline, meta_chip};
+use super::detail::{kv_inline, meta_chip};
+use super::quiet_copy::QuietCopy;
 
 const MESSAGE_PREVIEW_CHARS: usize = 420;
 
@@ -115,11 +116,10 @@ pub(super) fn render_request_tab(
                                         .child(format!("{char_count} chars")),
                                 ),
                         )
-                        .child(copy_chip_button(
+                        .child(QuietCopy::new(
                             "trace-copy-sys-prefix",
-                            app_state,
+                            &call.id,
                             prefix_copy,
-                            tr(locale, "Copied system prefix", "已复制 System Prefix"),
                             locale,
                             pal,
                         ))
@@ -291,11 +291,10 @@ fn render_message_card(
                                 .child(format!("{char_count} chars")),
                         ),
                 )
-                .child(copy_chip_button(
-                    ElementId::Name(format!("trace-copy-msg-{idx}").into()),
-                    app_state,
+                .child(QuietCopy::new(
+                    format!("trace-copy-msg-{idx}"),
+                    call_id,
                     copy_payload,
-                    tr(locale, "Copied message", "已复制消息"),
                     locale,
                     pal,
                 )),
@@ -400,13 +399,10 @@ fn render_message_card(
                                                 pal,
                                             )),
                                     )
-                                    .child(copy_chip_button(
-                                        ElementId::Name(
-                                            format!("trace-copy-req-tc-{idx}-{tc_ix}").into(),
-                                        ),
-                                        app_state,
+                                    .child(QuietCopy::new(
+                                        format!("trace-copy-req-tc-{idx}-{tc_ix}"),
+                                        call_id,
                                         copy_args,
-                                        tr(locale, "Copied arguments", "已复制参数"),
                                         locale,
                                         pal,
                                     )),

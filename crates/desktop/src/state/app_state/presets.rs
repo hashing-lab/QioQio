@@ -45,24 +45,53 @@ impl DesktopStore {
 
     pub fn inject_tool_call(&mut self, kind: ToolKind, status: ToolStatus) {
         let tid = self.ensure_active_thread();
+        let child_demo = kind == ToolKind::SubAgent;
+        let locale = self.active_locale();
+        let id_prefix = if child_demo { "inj-tool-child-demo" } else { "inj-tool" };
         let entry = WorkLogEntry {
-            id: format!("inj-tool-{}", &Uuid::new_v4().to_string()[..6]),
+            id: format!("{id_prefix}-{}", &Uuid::new_v4().to_string()[..6]),
             kind,
-            title: format!("Injected {} step", kind.label()),
+            title: if child_demo {
+                // Use the same display marker as real delegations, without a session ID.
+                "spawn_subagent".to_owned()
+            } else {
+                format!("Injected {} step", kind.label())
+            },
             target: match kind {
                 ToolKind::Read => "crates/desktop/src/ui/shell.rs:1-80".into(),
                 ToolKind::Search => "rg \"DesktopStore\" crates/desktop".into(),
                 ToolKind::Edit => "crates/desktop/src/ui/dev_panel.rs".into(),
                 ToolKind::Write => "crates/desktop/src/new_widget.rs".into(),
                 ToolKind::Bash => "cargo test -p qioqio-desktop".into(),
-                ToolKind::SubAgent => "spawn_subagent(role=\"UI Verifier\")".into(),
+                ToolKind::SubAgent => crate::i18n::tr(
+                    locale,
+                    "Demo: Review a document outline",
+                    "演示：审阅文档提纲",
+                )
+                .into(),
                 ToolKind::Blackboard => "auth/strategy".into(),
                 ToolKind::Mcp => "mcp://blackboard/write { key: \"status\" }".into(),
             },
             status,
             duration_ms: 340,
-            summary: format!("{} · injected from Dev Panel", status.label()),
-            detail_output: "Synthetic tool output payload for UI state inspection.".into(),
+            summary: if child_demo {
+                crate::i18n::tr(locale, "Read-only demo", "只读演示").into()
+            } else {
+                format!("{} · injected from Dev Panel", status.label())
+            },
+            detail_output: if child_demo {
+                match status {
+                    ToolStatus::Success => crate::i18n::tr(
+                        locale,
+                        "Reviewed the sample outline. Put the goal before the examples, and give each section a descriptive heading.",
+                        "样例提纲审阅完成：把目标放在示例前，每一节加一个能说明内容的小标题。",
+                    )
+                    .into(),
+                    _ => String::new(),
+                }
+            } else {
+                "Synthetic tool output payload for UI state inspection.".into()
+            },
             expanded: true,
             diff_stats: matches!(kind, ToolKind::Edit | ToolKind::Write).then_some((16, 4)),
             delegated_agent: (kind == ToolKind::SubAgent).then_some(AgentBackend::AcpClaudeCode),
@@ -93,7 +122,7 @@ impl DesktopStore {
                 work_log_collapsed: false,
                 markdown: "Injected work-log turn from Developer Panel.".into(),
                 segments: Vec::new(),
-                is_streaming: status == ToolStatus::Running,
+                is_streaming: status == ToolStatus::Running && !child_demo,
                 duration_ms: 340,
                 tokens_in: 1_200,
                 tokens_out: 180,
@@ -102,7 +131,7 @@ impl DesktopStore {
             });
         }
 
-        if status == ToolStatus::Running {
+        if status == ToolStatus::Running && !child_demo {
             self.set_active_status(SessionStatus::RunningTools);
         }
     }
@@ -295,19 +324,28 @@ impl DesktopStore {
         let shell = default_shell_name();
         self.terminals.push(EmbeddedTerminal::new(
             format!("term-{idx}"),
-            format!("{shell} #{idx}"),
+            if self.terminals.is_empty() {
+                shell
+            } else {
+                format!("{shell} #{idx}")
+            },
             cwd,
         ));
         self.active_terminal_idx = self.terminals.len() - 1;
     }
 
     pub fn close_terminal_tab(&mut self, idx: usize) {
-        if self.terminals.len() <= 1 || idx >= self.terminals.len() {
+        if idx >= self.terminals.len() {
             return;
         }
         self.terminals.remove(idx);
-        if self.active_terminal_idx >= self.terminals.len() {
-            self.active_terminal_idx = self.terminals.len() - 1;
+        if self.terminals.is_empty() {
+            self.terminal_open = false;
+            // Keep the initial idle slot for the next open. A fresh ID prevents
+            // buffered output from the closed PTY reaching its replacement.
+            self.add_terminal_tab();
+        } else if idx < self.active_terminal_idx || self.active_terminal_idx >= self.terminals.len() {
+            self.active_terminal_idx -= 1;
         }
     }
 

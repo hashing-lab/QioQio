@@ -381,6 +381,98 @@ fn capture_headless_showcase_screenshots() {
     });
 
     let std_size = size(px(1440.0), px(900.0));
+    if should_run(&filter, "astra_documents") {
+        use qioqio_desktop::domain::{ContextChip, ContextChipKind};
+        let mut h = HeadlessHarness::launch(
+            size(px(1240.), px(770.)), ThemePreference::Light, PresetId::EmptyFirstRun,
+        );
+        let dir = h._tmp.path().join("sample-documents");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("preview.html");
+        let html = r#"<article>
+<h1>每周更新</h1>
+<p>第 12 期 · 桌面端预览</p>
+<h2>工作区</h2>
+<p>无需离开当前会话，就能并排阅读文档与代码。</p>
+<ul>
+<li>源码支持行号、语法高亮与横向滚动。</li>
+<li>在右栏打开 <strong>HTML</strong> 或 <strong>Markdown</strong>。</li>
+</ul>
+<blockquote>本页为离线演示，不会加载外部资源。</blockquote>
+<script>throw new Error("not rendered");</script>
+</article>"#;
+        std::fs::write(&path, html).unwrap();
+        h.update_store(|s| {
+            s.set_language(LanguagePreference::ZhCn);
+            s.add_project_from_path(&dir);
+            s.create_thread(None, Some("文档预览".to_owned()));
+            s.right_dock_open = true;
+            s.right_dock_tab = RightDockTab::Files;
+            s.open_file_tree_preview("preview.html");
+            s.clear_toasts();
+        });
+        h.capture_png(&out_dir.join("astra_html.png"));
+        h.click("dock-file-preview-toggle");
+        h.capture_png(&out_dir.join("astra_main_html.png"));
+        h.click("ft-preview-source");
+        h.capture_png(&out_dir.join("astra_main_source.png"));
+        h.click("dock-file-preview-toggle");
+        h.capture_png(&out_dir.join("astra_source.png"));
+        h.update_store(|s| s.open_attachment_preview(ContextChip {
+            id: "document".into(), label: "preview.html".into(),
+            detail: path.display().to_string(), kind: ContextChipKind::File,
+        }, None));
+        h.capture_png(&out_dir.join("astra_attachment.png"));
+        h.click("att-preview-source");
+        h.capture_png(&out_dir.join("astra_attachment_source.png"));
+    }
+
+    {
+        use qioqio_desktop::domain::{
+            DiffFile, DiffHunk, DiffLine, DiffLineKind, DiffScope, DiffViewMode, FileChangeStatus,
+        };
+        for (name, theme, width) in [
+            ("white", ThemePreference::Light, 1360.),
+            ("dark", ThemePreference::Dark, 1360.),
+            ("compact", ThemePreference::Light, 1024.),
+        ] {
+            if !should_run(&filter, &format!("astra_preview_{name}")) { continue; }
+            let mut h = HeadlessHarness::launch(size(px(width), px(760.)), theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.git_branches = vec!["main".into()];
+                let thread = s.active_thread_id.clone().unwrap();
+                let rows = [
+                    (DiffLineKind::Context, Some(17), Some(17), "fn viewport(width: usize) -> usize {"),
+                    (DiffLineKind::Removed, Some(18), None, "    let gutter = 80;"),
+                    (DiffLineKind::Added, None, Some(18), "    let gutter = 40;"),
+                    (DiffLineKind::Added, None, Some(19), "    // Preserve the last column when previewing long lines in a narrow sidebar."),
+                    (DiffLineKind::Context, Some(19), Some(20), "    width.saturating_sub(gutter)"),
+                    (DiffLineKind::Context, Some(20), Some(21), "}"),
+                ];
+                s.diffs.insert(thread, vec![DiffFile {
+                    id: "wide".into(), path: "src/preview/layout.rs".into(), staged: false,
+                    language: "rust".into(), added: 2, removed: 1, checkpoint_turn: None,
+                    status: FileChangeStatus::Modified,
+                    hunks: vec![DiffHunk {
+                        id: "start".into(), staged: false, header: "@@ -17,4 +17,5 @@".into(),
+                        lines: rows.into_iter().map(|(kind, old_line, new_line, text)| DiffLine {
+                            kind, old_line, new_line, content: text.into(),
+                        }).collect(),
+                    }],
+                }]);
+                s.diff_scope = DiffScope::Uncommitted;
+                s.diff_view_mode = DiffViewMode::Unified;
+                s.right_dock_open = true;
+                s.right_dock_tab = RightDockTab::Diff;
+                s.selected_diff_file_id = Some("wide".into());
+            });
+            h.capture_png(&out_dir.join(format!("astra_diff_{name}.png")));
+            h.click("diff-mode-split");
+            h.capture_png(&out_dir.join(format!("astra_split_{name}.png")));
+        }
+    }
 
     if should_run(&filter, "child_native")
         && let Some(binary) = std::env::var_os("QIOQIO_HARNESS_BIN")
@@ -442,6 +534,62 @@ fn capture_headless_showcase_screenshots() {
                 .unwrap()
         );
         h.capture_png(&out_dir.join("05-native-completed.png"));
+    }
+
+    if should_run(&filter, "right_dock_single_toggle") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1024.), px(680.)), ThemePreference::QioQioCream, PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.set_language(LanguagePreference::ZhCn);
+            s.dev_mock_mode = true;
+            s.toggle_right_dock(RightDockTab::DevPanel);
+        });
+        h.cx.update_window(h.handle, |_, window, _| {
+            assert!(window.try_find("hdr-toggle-right-dock").is_some());
+            assert!(window.try_find("dock-tab-close-dev").is_some());
+            assert!(window.try_find("dock-close").is_none());
+        }).unwrap();
+        h.capture_png(&out_dir.join("right-dock-single-toggle.png"));
+    }
+
+    if should_run(&filter, "child_demo_transcript") {
+        for (theme, name, width, height, language) in [
+            (ThemePreference::QioQioCream, "cream", 1440., 900., LanguagePreference::ZhCn),
+            (ThemePreference::QioQioMidnight, "midnight", 1440., 900., LanguagePreference::ZhCn),
+            (ThemePreference::QioQioCream, "narrow-cream", 1024., 680., LanguagePreference::ZhCn),
+            (ThemePreference::QioQioMidnight, "narrow-midnight", 1024., 680., LanguagePreference::EnUs),
+        ] {
+            let mut h =
+                HeadlessHarness::launch(size(px(width), px(height)), theme, PresetId::IdleWorkspace);
+            let status_row = h.update_store(|s| {
+                s.set_language(language);
+                if width < 1200. {
+                    s.set_ui_font_size(20.);
+                    s.create_thread(None, Some("Documentation Demo".to_owned()));
+                }
+                s.dev_mock_mode = true;
+                s.inject_tool_call(ToolKind::SubAgent, ToolStatus::Success);
+                s.active_timeline().iter().find_map(|item| match item {
+                    TimelineItem::AssistantTurn { id, work_log, .. } => work_log.iter()
+                        .find(|entry| entry.id.starts_with("inj-tool-child-demo-"))
+                        .map(|entry| ElementId::Name(format!("child-open-status-{id}-{}", entry.id).into())),
+                    _ => None,
+                }).unwrap()
+            });
+            h.settle_frames();
+            if width < 1200. {
+                h.capture_png(&out_dir.join(format!("child-demo-trigger-{name}.png")));
+            }
+            h.click(status_row);
+            h.settle_frames();
+            h.capture_png(&out_dir.join(format!("child-demo-transcript-{name}.png")));
+            if width < 1200. {
+                h.click("dock-child-view-toggle");
+                h.settle_frames();
+                h.capture_png(&out_dir.join(format!("child-demo-expanded-{name}.png")));
+            }
+        }
     }
 
     if should_run(&filter, "child_conversations") {
@@ -512,9 +660,11 @@ fn capture_headless_showcase_screenshots() {
                 h.settle_frames();
             }
             h.capture_png(&out_dir.join(format!("02-child-{name}.png")));
-            h.click("dock-close");
+            h.click("hdr-toggle-right-dock");
             h.click(legacy);
             h.capture_png(&out_dir.join(format!("03-log-{name}.png")));
+            h.click("dock-child-view-toggle");
+            h.capture_png(&out_dir.join(format!("04-child-expanded-{name}.png")));
         }
     }
 
@@ -1428,6 +1578,61 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("settings_code_theme.png"));
     }
 
+    if should_run(&filter, "right_dock_white_contrast") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1120.0), px(720.0)),
+            ThemePreference::Light,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.dev_mock_mode = true;
+            s.right_dock_open = true;
+            s.right_dock_tab = RightDockTab::Files;
+            s.workspace_files.clear();
+        });
+        h.click("dock-add-tab");
+        h.click("ctx-item-dock-add-dev");
+        h.click("dock-tab-files");
+        h.capture_png(&out_dir.join("white_tabs_rest.png"));
+        h.cx.update_window(h.handle, |_, window, cx| {
+            window.hover("dock-tab-close-files", cx);
+            window.render_frame(cx);
+        }).unwrap();
+        h.capture_png(&out_dir.join("white_tabs_hover.png"));
+    }
+
+    if should_run(&filter, "right_dock_label_fit") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1120.0), px(720.0)),
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.dev_mock_mode = true;
+            s.right_dock_open = true;
+            s.right_dock_tab = RightDockTab::Files;
+            s.workspace_files.clear();
+        });
+        h.capture_png(&out_dir.join("right_dock_single_tab_fit.png"));
+        h.click("dock-add-tab");
+        h.click("ctx-item-dock-add-dev");
+        h.click("dock-tab-files");
+        h.capture_png(&out_dir.join("right_dock_two_tabs_fit.png"));
+        h.click("dock-tab-close-dev");
+        h.click("dock-tab-close-files");
+        h.update_store(|s| {
+            s.set_theme_mode(ThemePreference::QioQioMidnight);
+            s.open_file_tree_preview("QioQio-全仓UI组件审计.md");
+        });
+        h.capture_png(&out_dir.join("right_dock_tabs_dark_file.png"));
+    }
+
     if should_run(&filter, "quick_search_compact") {
         let mut h = HeadlessHarness::launch(
             size(px(480.0), px(440.0)),
@@ -1439,11 +1644,90 @@ fn capture_headless_showcase_screenshots() {
             s.set_language(LanguagePreference::ZhCn);
         });
         h.click("sb-search-toggle");
+        // Compare settled surfaces rather than capturing the translucent entrance.
+        h.cx.advance_clock(Duration::from_millis(180));
         h.capture_png(&out_dir.join("quick_search_compact_cream.png"));
         h.update_store(|s| s.set_theme_mode(ThemePreference::QioQioMidnight));
+        h.cx.advance_clock(Duration::from_millis(180));
+        h.capture_png(&out_dir.join("quick_search_compact_midnight.png"));
         h.cx.update_window(h.handle, |_, window, cx| window.press("up", cx))
             .expect("select the last search result");
         h.capture_png(&out_dir.join("quick_search_compact_midnight_last.png"));
+    }
+
+    if should_run(&filter, "sidebar_action_hover") {
+        let viewport = size(px(1120.), px(760.));
+        for (name, theme) in [
+            ("light", ThemePreference::Light),
+            ("dark", ThemePreference::Dark),
+            ("cream", ThemePreference::QioQioCream),
+            ("midnight", ThemePreference::QioQioMidnight),
+        ] {
+            let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+            let archive = "wb-archive-recent-th-daemon-ws";
+            let more = "wb-more-recent-th-daemon-ws";
+            let sample = |h: &mut HeadlessHarness, id: &'static str| {
+                h.cx.update_window(h.handle, |_, window, cx| window.hover(id, cx))
+                    .expect("hover without invoking the action");
+                h.settle_frames();
+                h.cx.advance_clock(Duration::from_millis(600));
+                h.settle_frames();
+                let img = h.cx.capture_screenshot(h.handle).expect("capture actions");
+                [archive, more].map(|button| {
+                    let b = h.cx.update_window(h.handle, |_, window, _| window.find(button).bounds())
+                        .expect("locate sidebar action");
+                    // Sample inside the fill, clear of both the glyph and rounded corners.
+                    let x = (f32::from(b.center().x) * img.width() as f32 / f32::from(viewport.width)) as u32;
+                    let y = ((f32::from(b.top()) + 3.) * img.height() as f32 / f32::from(viewport.height)) as u32;
+                    img.get_pixel(x, y).0
+                })
+            };
+            let resting = sample(&mut h, "wb-card-recent-th-daemon-ws");
+            let on_archive = sample(&mut h, archive);
+            h.capture_png(&out_dir.join(format!("sidebar_action_hover_{name}.png")));
+            let on_more = sample(&mut h, more);
+            for (index, hovered) in [(0, on_archive), (1, on_more)] {
+                let delta = resting[index][..3].iter().zip(hovered[index])
+                    .map(|(a, b)| a.abs_diff(b)).max().unwrap();
+                assert!(delta >= 16, "{name}: action {index} hover too faint: {resting:?} -> {hovered:?}");
+                assert_eq!(resting[1 - index], hovered[1 - index], "{name}: adjacent action changed");
+            }
+        }
+    }
+    if should_run(&filter, "quick_search_hover") {
+        let viewport = size(px(960.0), px(720.0));
+        for (name, theme) in [
+            ("dark", ThemePreference::Dark),
+            ("cream", ThemePreference::QioQioCream),
+        ] {
+            let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+            h.click("sb-search-toggle");
+            h.cx.advance_clock(Duration::from_millis(240));
+            h.settle_frames();
+            let row = "cp-th-th-daemon-ws";
+            let bounds = h.cx.update_window(h.handle, |_, window, _| {
+                window.find(row).bounds()
+            }).expect("locate chat search row");
+            let sample = |h: &mut HeadlessHarness| {
+                let img = h.cx.capture_screenshot(h.handle).expect("capture row state");
+                let x = u32::try_from(((f32::from(bounds.origin.x) + 50.0)
+                    * img.width() as f32 / f32::from(viewport.width)) as i32).unwrap();
+                let y = u32::try_from(((f32::from(bounds.origin.y) + 2.0)
+                    * img.height() as f32 / f32::from(viewport.height)) as i32).unwrap();
+                *img.get_pixel(x, y)
+            };
+            let normal = sample(&mut h);
+            h.cx.update_window(h.handle, |_, window, cx| window.hover(row, cx))
+                .expect("hover over chat search row");
+            h.settle_frames();
+            let hovered = sample(&mut h);
+            h.cx.advance_clock(Duration::from_millis(600));
+            h.settle_frames();
+            let stationary = sample(&mut h);
+            assert_ne!(hovered, normal, "{name}: hovered row must contrast with its resting surface");
+            assert_eq!(stationary, hovered, "{name}: hover must persist across frames without pointer movement");
+            h.capture_png(&out_dir.join(format!("quick_search_hover_{name}.png")));
+        }
     }
 
     if should_run(&filter, "narrow_920") {
@@ -1691,7 +1975,7 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("typography_compare_custom.png"));
     }
 
-    if should_run(&filter, "model_picker_compact") {
+    if should_run(&filter, "model_picker_compact") || should_run(&filter, "model_picker_hover") {
         let mut h = HeadlessHarness::launch(
             std_size,
             ThemePreference::Light,
@@ -1781,6 +2065,32 @@ fn capture_headless_showcase_screenshots() {
             s.model_picker_open = true;
             s.model_picker_provider = None;
         });
+        if filter.as_ref().is_some_and(|names| names.contains("model_picker_hover")) {
+            h.update_store(|s| s.set_theme_mode(ThemePreference::Dark));
+            h.cx.advance_clock(Duration::from_millis(240));
+            h.settle_frames();
+            let row = "pop-cat-mdl-0";
+            let bounds = h.cx.update_window(h.handle, |_, window, _| window.find(row).bounds())
+                .expect("locate model row");
+            let sample = |h: &mut HeadlessHarness| {
+                let img = h.cx.capture_screenshot(h.handle).expect("capture model picker");
+                let x = ((f32::from(bounds.origin.x) + 45.0) * img.width() as f32
+                    / f32::from(std_size.width)) as u32;
+                let y = ((f32::from(bounds.origin.y) + 2.0) * img.height() as f32
+                    / f32::from(std_size.height)) as u32;
+                *img.get_pixel(x, y)
+            };
+            let resting = sample(&mut h);
+            h.cx.update_window(h.handle, |_, window, cx| window.hover(row, cx))
+                .expect("hover first model");
+            h.settle_frames();
+            let hovered = sample(&mut h);
+            h.cx.advance_clock(Duration::from_millis(600));
+            h.settle_frames();
+            assert_ne!(resting, hovered, "dark model row must visibly react to hover");
+            assert_eq!(hovered, sample(&mut h), "model hover must persist");
+            h.capture_png(&out_dir.join("model_picker_hover_dark.png"));
+        }
         h.capture_png(&out_dir.join("model_picker_all.png"));
 
         h.update_store(|s| {
@@ -2061,6 +2371,41 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("tool_disclosure_light.png"));
     }
 
+    if should_run(&filter, "checkpoint_card_polish") {
+        for (theme, file) in [
+            (ThemePreference::QioQioCream, "checkpoint_cream.png"),
+            (ThemePreference::QioQioMidnight, "checkpoint_midnight.png"),
+        ] {
+            let mut h = HeadlessHarness::launch(
+                size(px(1024.0), px(680.0)), theme, PresetId::IdleWorkspace,
+            );
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.right_dock_open = false;
+                s.terminal_open = false;
+                let thread = s.active_thread_id.clone().expect("fixture thread");
+                s.timelines.insert(thread, vec![
+                    qioqio_desktop::domain::TimelineItem::CheckpointMarker {
+                        id: "cp-polish-fixture".into(),
+                        turn_index: 2,
+                        git_ref: "fixture".into(),
+                        files_changed: 3,
+                        added: 44,
+                        removed: 9,
+                        summary: "Pre-turn durable checkpoint & DiffPanel scope wiring".into(),
+                    },
+                ]);
+            });
+            h.capture_png(&out_dir.join(file));
+            h.click("cp-diff-cp-polish-fixture");
+            h.update_store(|s| {
+                assert_eq!(s.diff_scope, qioqio_desktop::domain::DiffScope::Checkpoint(2));
+            });
+            h.capture_png(&out_dir.join(file.replace(".png", "_dock.png")));
+        }
+    }
+
     if should_run(&filter, "timeline_craft_polish") {
         let mut h = HeadlessHarness::launch(
             std_size,
@@ -2307,6 +2652,34 @@ fn capture_headless_showcase_screenshots() {
         open_thread_menu(&mut h);
         h.capture_png(&out_dir.join("context_menu_thread_midnight.png"));
 
+        h.update_store(|s| s.set_theme_mode(ThemePreference::Dark));
+        open_thread_menu(&mut h);
+        h.cx.advance_clock(Duration::from_millis(240));
+        h.settle_frames();
+        let row = "ctx-item-open";
+        let bounds = h.cx.update_window(h.handle, |_, window, _| window.find(row).bounds())
+            .expect("locate menu row");
+        let sample = |h: &mut HeadlessHarness| {
+            let img = h.cx.capture_screenshot(h.handle).expect("capture menu state");
+            let x = ((f32::from(bounds.right()) - 15.0) * img.width() as f32
+                / f32::from(std_size.width)) as u32;
+            let y = ((f32::from(bounds.origin.y) + 3.0) * img.height() as f32
+                / f32::from(std_size.height)) as u32;
+            *img.get_pixel(x, y)
+        };
+        let resting = sample(&mut h);
+        h.cx.update_window(h.handle, |_, window, cx| window.press("up", cx))
+            .expect("keyboard select the first menu row");
+        h.settle_frames();
+        let keyboard = sample(&mut h);
+        h.cx.update_window(h.handle, |_, window, cx| window.hover(row, cx))
+            .expect("hover the first menu row");
+        h.cx.advance_clock(Duration::from_millis(600));
+        h.settle_frames();
+        assert_ne!(resting, keyboard, "keyboard highlight must contrast with dark menu");
+        assert_eq!(keyboard, sample(&mut h), "hover keeps the same visible highlight");
+        h.capture_png(&out_dir.join("context_menu_thread_dark_hover.png"));
+
         // 2. Composer Edit Context Menu (zh-CN localized, zero shortcut clutter)
         h.update_store(|s| {
             s.set_theme_mode(ThemePreference::QioQioCream);
@@ -2484,6 +2857,35 @@ fn capture_headless_showcase_screenshots() {
         // 4. Midnight: Centered Quick Search modal (direct comparison to Figure 1)
         h_mid.click("sb-search-toggle");
         h_mid.capture_png(&out_dir.join("quick_search_modal_midnight.png"));
+    }
+
+    if should_run(&filter, "agent_status_polish") {
+        for (theme, name) in [
+            (ThemePreference::QioQioCream, "cream"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+        ] {
+            use qioqio_desktop::domain::SessionStatus;
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+                for (id, title, status) in [
+                    ("th-daemon-ws", "运行中", SessionStatus::RunningTools),
+                    ("th-hitl-guard", "等待审批", SessionStatus::PendingApproval),
+                    ("th-ctrl-term", "执行失败", SessionStatus::Error),
+                    ("th-acme-stripe", "已完成", SessionStatus::Completed),
+                ] {
+                    let thread = s.threads.iter_mut().find(|thread| thread.id == id).unwrap();
+                    thread.title = title.into();
+                    thread.status = status;
+                }
+            });
+            // The GPU sweep is static offscreen, but the badge animations use the GPUI test clock.
+            h.capture_png(&out_dir.join(format!("agent_status_{name}.png")));
+            h.cx.advance_clock(Duration::from_millis(280));
+            h.capture_png(&out_dir.join(format!("agent_status_{name}_motion.png")));
+            h.cx.update(|cx| cx.set_reduce_motion(true));
+            h.capture_png(&out_dir.join(format!("agent_status_{name}_reduced.png")));
+        }
     }
 
     if should_run(&filter, "archive_and_agent_animation") {

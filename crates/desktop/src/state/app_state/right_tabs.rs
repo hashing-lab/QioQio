@@ -32,6 +32,7 @@ impl DockItem {
 struct TabDeck {
     items: Vec<DockItem>,
     active: Option<DockItem>,
+    file_expanded: bool,
 }
 
 impl TabDeck {
@@ -40,6 +41,7 @@ impl TabDeck {
             self.items.push(item.clone());
         }
         self.active = Some(item);
+        self.file_expanded = false;
     }
 
     fn close(&mut self, item: &DockItem) -> bool {
@@ -50,13 +52,19 @@ impl TabDeck {
         if self.active.as_ref() != Some(item) {
             return false;
         }
+        self.file_expanded = false;
         self.active = self.items.get(index).or_else(|| self.items.last()).cloned();
         true
     }
 }
 
 #[derive(Default)]
-pub(crate) struct RightTabs(HashMap<Option<ThreadId>, TabDeck>);
+pub(crate) struct RightTabs(
+    HashMap<Option<ThreadId>, TabDeck>,
+    // Only the visible file is cached. Switching back through a tab reloads
+    // the current workspace file and never resurrects another thread's bytes.
+    pub(super) Option<crate::ui::composer::attachments::AttachmentPreviewData>,
+);
 
 impl DesktopStore {
     pub(crate) fn dock_items(&self) -> &[DockItem] {
@@ -72,6 +80,27 @@ impl DesktopStore {
             .get(&self.active_thread_id)?
             .active
             .as_ref()
+    }
+
+    // Only an actual document or image can replace the conversation. The
+    // file browser and missing/unsupported-file notices stay in the sidebar.
+    pub(crate) fn file_preview_expansion(&self) -> Option<bool> {
+        use crate::ui::composer::attachments::AttachmentPreviewData::{Image, Text};
+        let deck = self.right_tabs.0.get(&self.active_thread_id)?;
+        if self.right_dock_tab == RightDockTab::Files
+            && matches!(deck.active, Some(DockItem::File(_)))
+            && matches!(self.file_preview_data(), Some(Text { .. } | Image { .. }))
+        {
+            Some(deck.file_expanded)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_file_preview_expanded(&mut self, expanded: bool) {
+        if let Some(deck) = self.right_tabs.0.get_mut(&self.active_thread_id) {
+            deck.file_expanded = expanded;
+        }
     }
 
     fn current_dock_item(&self) -> Option<DockItem> {
@@ -129,6 +158,7 @@ impl DesktopStore {
                 self.right_dock_tab = tab;
                 self.file_tree_preview_path = None;
                 self.file_tree_preview_content = None;
+                self.right_tabs.1 = None;
                 if tab == RightDockTab::Blackboard {
                     self.blackboard_ui.clear_unread();
                     self.blackboard_ui.invalidate();
@@ -136,6 +166,7 @@ impl DesktopStore {
             }
         }
         self.remember_dock_item(item);
+        self.child_review_expanded = false;
         self.right_dock_open = true;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
@@ -153,7 +184,7 @@ impl DesktopStore {
         if self.right_dock_tab == RightDockTab::DevPanel {
             let open = self.right_dock_open;
             self.restore_dock_item();
-            self.right_dock_open = open;
+            self.right_dock_open = open && self.selected_dock_item().is_some();
         }
     }
 
@@ -165,21 +196,27 @@ impl DesktopStore {
             return;
         }
         self.restore_dock_item();
+        if self.dock_items().is_empty() {
+            self.right_dock_open = false;
+        }
     }
 
     fn restore_dock_item(&mut self) {
+        self.child_review_expanded = false;
         if let Some(item) = self.selected_dock_item().cloned() {
             self.activate_dock_item(item);
         } else {
             self.right_dock_tab = RightDockTab::SurfacePicker;
             self.file_tree_preview_path = None;
             self.file_tree_preview_content = None;
+            self.right_tabs.1 = None;
             self.diff_review_expanded = false;
             self.blackboard_expanded = false;
         }
     }
 
     pub(super) fn restore_thread_dock(&mut self) {
+        self.child_review_expanded = false;
         let visible = self.right_dock_open;
         if self.right_tabs.0.contains_key(&self.active_thread_id) {
             self.restore_dock_item();
@@ -187,8 +224,11 @@ impl DesktopStore {
             self.right_dock_tab = RightDockTab::Files;
             self.file_tree_preview_path = None;
             self.file_tree_preview_content = None;
+            self.right_tabs.1 = None;
         }
-        self.right_dock_open = visible;
+        // An explicitly cleared tab deck stays folded when revisiting its thread.
+        // The header can still reopen the picker deliberately.
+        self.right_dock_open = visible && self.right_dock_tab != RightDockTab::SurfacePicker;
     }
 
     pub(super) fn forget_thread_dock(&mut self, id: &str) {

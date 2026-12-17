@@ -32,6 +32,16 @@ fn entries_have_icon_column(entries: &[ContextMenuEntry]) -> bool {
     })
 }
 
+fn menu_highlight(palette: &DesktopPalette) -> gpui_kit::Hsla {
+    // Menus sit on the elevated surface; in some themes the ordinary row-hover
+    // token is that exact same color and would hide both input states.
+    if palette.bg_row_hover == palette.bg_surface_elevated {
+        palette.bg_row_active
+    } else {
+        palette.bg_row_hover
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_leaf_item_row(
     app_state: &Entity<AppState>,
@@ -66,7 +76,7 @@ fn render_leaf_item_row(
                     pal.text_secondary
                 },
                 pal.text_muted,
-                pal.bg_row_hover,
+                menu_highlight(&pal),
                 pal.bg_row_active,
             ),
             ContextMenuTone::Accent => (
@@ -417,13 +427,13 @@ pub fn render_active_context_menu_overlay(
                                 .items_center()
                                 .map(crate::ui::controls::style_menu_row)
                                 .bg(if is_selected {
-                                    pal.bg_row_hover
+                                    menu_highlight(&pal)
                                 } else {
                                     gpui_kit::transparent_black()
                                 })
                                 .when(!is_disabled, |el| {
                                     el.cursor_pointer()
-                                        .hover(move |s| s.bg(pal.bg_row_hover))
+                                        .hover(move |s| s.bg(menu_highlight(&pal)))
                                         .active(move |s| s.bg(pal.bg_row_active))
                                         .on_hover(move |hovered, _, cx| {
                                             if *hovered {

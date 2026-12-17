@@ -4,7 +4,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Selectable as _, Icon, TitleBar, h_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    App, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
@@ -22,6 +22,7 @@ use crate::ui::window_drag::use_unified_top_titlebar;
 /// Workspace location on the left; explicit actions and panel toggles on the right.
 pub fn render_chat_header(
     app_state: &Entity<AppState>,
+    right_dock_toggle_focus: &FocusHandle,
     palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
@@ -270,6 +271,7 @@ pub fn render_chat_header(
                                 .child(
                                     h_flex()
                                         .id("hdr-nav-fwd")
+                                        .test_support()
                                         .cursor_pointer()
                                         .size(px(24.0))
                                         .rounded_md()
@@ -305,7 +307,8 @@ pub fn render_chat_header(
                             )
                         })
                         .when(
-                            !unified_top && !sidebar_open,
+                            !sidebar_open
+                                && (!unified_top || primary_mode != PrimaryMode::Workspace),
                             |this| {
                                 let st_sb_open = app_state.clone();
                                 this.child(
@@ -315,6 +318,7 @@ pub fn render_chat_header(
                                         ControlSize::Compact,
                                         palette,
                                     )
+                                    .accessibility_label(sb_toggle_tip)
                                     .tooltip(sb_toggle_tip)
                                     .on_click(move |_, _, cx| {
                                         st_sb_open.update(cx, |s, cx| {
@@ -564,16 +568,19 @@ pub fn render_chat_header(
                             )
                             .child(
                                 icon_button("hdr-toggle-right-dock", LucideIcon::PanelRight, ControlSize::Compact, palette)
+                                    .track_focus(right_dock_toggle_focus)
                                     .selected(right_dock_open)
                                     .toggled(right_dock_open)
                                     .aria_expanded(right_dock_open)
-                                    .accessibility_label(tr(locale, "Toggle right sidebar", "切换右侧栏"))
+                                    .accessibility_label(right_dock_tip)
                                     .tooltip(right_dock_tip)
                                     .on_click(move |_, _, cx| {
                                         st_right_dock.update(cx, |s, cx| {
                                             s.store.right_dock_open = !s.store.right_dock_open;
+                                            s.store.set_file_preview_expanded(false);
                                             s.store.diff_review_expanded = false;
                                             s.store.blackboard_expanded = false;
+                                            s.store.child_review_expanded = false;
                                             if s.store.right_dock_open {
                                                 if s.store.right_dock_tab == RightDockTab::DevPanel
                                                     && !s.store.is_dev_mode()

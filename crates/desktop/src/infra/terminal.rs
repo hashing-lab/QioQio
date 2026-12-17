@@ -586,6 +586,8 @@ impl EmbeddedTerminal {
 
         rt.spawn(async move {
             let mut cmd = PtyCommand::new(&shell_for_spawn);
+            #[cfg(target_os = "macos")]
+            isolate_apple_terminal_session(&mut cmd, std::env::var_os("TERM_PROGRAM").as_deref());
             cmd.current_dir(&dir)
                 .env("TERM", "xterm-256color")
                 .env("COLORTERM", "truecolor")
@@ -857,7 +859,9 @@ impl EmbeddedTerminal {
     }
 
     pub fn clear(&mut self) {
-        self.feed_bytes(b"\x1b[3J\x1b[2J\x1b[H");
+        // Alacritty can move the cleared viewport into scrollback for ED 2.
+        // Clear the viewport first so resizing cannot restore a blank top row.
+        self.feed_bytes(b"\x1b[2J\x1b[3J\x1b[H");
     }
 
     pub fn cursor_position(&self) -> (usize, usize) {
@@ -1166,9 +1170,75 @@ fn map_color(color: AnsiColor, is_fg: bool) -> TerminalColor {
     }
 }
 
+// A .command launcher can pass Terminal.app's identity to a new, unrelated PTY.
+// macOS /etc/zshrc would then restore and save the launcher's shell session.
+#[cfg(any(target_os = "macos", test))]
+fn isolate_apple_terminal_session(cmd: &mut PtyCommand, parent: Option<&std::ffi::OsStr>) {
+    if parent == Some(std::ffi::OsStr::new("Apple_Terminal")) {
+        cmd.env("TERM_PROGRAM", "QioQio")
+            .env_remove("TERM_PROGRAM_VERSION")
+            .env_remove("TERM_SESSION_ID");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_pty_isolates_only_apple_terminal_sessions() {
+        use std::ffi::OsStr;
+
+        for parent in [Some("Apple_Terminal"), Some("iTerm.app"), None] {
+            let mut cmd = PtyCommand::new("unused");
+            isolate_apple_terminal_session(&mut cmd, parent.map(OsStr::new));
+            let env: std::collections::BTreeMap<_, _> =
+                cmd.owned_mut().command_mut().get_envs().collect();
+            if parent == Some("Apple_Terminal") {
+                assert_eq!(env.len(), 3);
+                assert_eq!(env[OsStr::new("TERM_PROGRAM")], Some(OsStr::new("QioQio")));
+                assert_eq!(env[OsStr::new("TERM_PROGRAM_VERSION")], None);
+                assert_eq!(env[OsStr::new("TERM_SESSION_ID")], None);
+            } else {
+                assert!(env.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_terminal_clear_does_not_restore_a_blank_row_on_resize() {
+        for sizes in [&[(108, 19)][..], &[(50, 10), (50, 11)]] {
+            let mut terminal = EmbeddedTerminal::new("fixture", "zsh", "~");
+            for _ in 0..40 {
+                terminal.feed_bytes(b"before clear\r\n");
+            }
+            assert!(terminal.term.grid().history_size() > 0);
+            terminal.clear();
+            for &(cols, rows) in sizes {
+                terminal.resize(cols, rows);
+            }
+            terminal.feed_bytes(b"$ ");
+            assert_eq!(terminal.cursor_position(), (0, 2));
+            assert_eq!(terminal.term.grid().history_size(), 0);
+        }
+    }
+
+    #[test]
+    fn embedded_pty_preserves_explicit_blank_lines() {
+        let mut term = EmbeddedTerminal::new("fixture", "zsh", "~");
+        term.clear();
+        term.feed_bytes(b"$ ");
+        assert_eq!(term.cursor_position(), (0, 2));
+        term.clear();
+        term.feed_bytes(b"\r\nRestored session: fixture\r\n$ ");
+        assert_eq!(term.cursor_position(), (2, 2));
+        assert!(
+            term.snapshot_lines()[1]
+                .spans
+                .iter()
+                .any(|span| span.text.contains("Restored session: fixture"))
+        );
+    }
 
     #[test]
     fn alacritty_terminal_parses_ansi_colors_and_commands() {

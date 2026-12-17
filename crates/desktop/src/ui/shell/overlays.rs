@@ -91,6 +91,7 @@ impl DesktopShell {
                 this.child(render_command_palette(
                     &self.app_state,
                     &self.palette_input,
+                    &self.palette_focus_scope,
                     &self.palette_scroll,
                     palette,
                     window,

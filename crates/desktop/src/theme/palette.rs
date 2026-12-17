@@ -690,6 +690,12 @@ impl DesktopPalette {
         Self::qioqio_cream()
     }
 
+    /// Neutral overlay: nested actions may sit on a hovered row, a selected
+    /// row or an elevated surface. A fixed fill can equal any of those.
+    pub fn action_hover(&self) -> Hsla {
+        self.text_primary.opacity(if self.is_dark { 0.11 } else { 0.14 })
+    }
+
     pub fn status_color(&self, status: SessionStatus) -> Hsla {
         match status {
             SessionStatus::Idle => self.text_muted,
@@ -704,6 +710,12 @@ impl DesktopPalette {
 
     /// Sidebar session list dot color for active/attention/error sessions.
     /// Ordinary history sessions (`Idle`, `Completed`) show only relative timestamps (no dot).
+    /// Dedicated amber-orange for "waiting for you"; other warnings keep their existing color.
+    #[must_use]
+    pub fn session_waiting_accent(&self) -> Hsla {
+        rgb(if self.is_dark { 0xF5AA54 } else { 0xA84B13 }).into()
+    }
+
     #[must_use]
     pub fn session_dot_color(&self, status: SessionStatus) -> Option<Hsla> {
         match status {
