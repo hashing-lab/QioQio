@@ -148,6 +148,7 @@ pub enum SalvageTrigger {
     SecsExceeded,
     RepetitiveSimulation,
     SpinDetected,
+    SupervisorAborted,
 }
 
 impl SalvageTrigger {
@@ -157,6 +158,7 @@ impl SalvageTrigger {
             Self::SecsExceeded => "reasoning_secs_exceeded",
             Self::RepetitiveSimulation => "reasoning_repetitive_simulation",
             Self::SpinDetected => "reasoning_spin_detected",
+            Self::SupervisorAborted => "reasoning_supervisor_aborted",
         }
     }
 
@@ -166,6 +168,7 @@ impl SalvageTrigger {
             Self::SecsExceeded => 2,
             Self::RepetitiveSimulation => 3,
             Self::SpinDetected => 4,
+            Self::SupervisorAborted => 5,
         }
     }
 
@@ -175,6 +178,7 @@ impl SalvageTrigger {
             2 => Some(Self::SecsExceeded),
             3 => Some(Self::RepetitiveSimulation),
             4 => Some(Self::SpinDetected),
+            5 => Some(Self::SupervisorAborted),
             _ => None,
         }
     }

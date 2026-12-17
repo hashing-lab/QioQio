@@ -6,7 +6,7 @@ use qioqio_core::ReasoningEffort;
 use qioqio_llm::{
     AnthropicEffortRelayMode, MinEffortFloorScope as LlmMinEffortFloorScope, ModelWireOverride,
     ReasoningGuardModelOverride, ReasoningPhaseGuardConfig, ReasoningPhaseLimits,
-    RoleBudgetTokens, SpinDetectorMode, SpinDetectorOverride,
+    ReasoningSupervisorOverride, RoleBudgetTokens, SpinDetectorMode, SpinDetectorOverride,
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     EffortPolicyConfig, FrontierInferenceProfiles, ReasoningPacingConfig, RoleEffortPolicy,
@@ -14,7 +14,7 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use qioqio_profiles::{
     GatewayThinkingMode, MinEffortFloorScope as ProfileMinEffortFloorScope, ProfileConfig,
-    RoleBudgetTokensOverride, SpinDetectorOverrideSpec, SpinMode,
+    ReasoningSupervisorOverrideSpec, RoleBudgetTokensOverride, SpinDetectorOverrideSpec, SpinMode,
     WatermarkUnit as ProfileWatermarkUnit, resolve_merged_model_override,
 };
 
@@ -68,6 +68,24 @@ fn map_spin_override(spec: &SpinDetectorOverrideSpec) -> SpinDetectorOverride {
         cap_shrink_factor: None,
         symbolic_density_mode: spec.symbolic_density_mode.map(map_spin_mode),
         symbolic_density_max_cap_chars: spec.symbolic_density_max_cap_chars,
+    }
+}
+
+fn map_supervisor_override(spec: &ReasoningSupervisorOverrideSpec) -> ReasoningSupervisorOverride {
+    ReasoningSupervisorOverride {
+        enabled: spec.enabled,
+        probe_check_chars: spec.probe_check_chars,
+        focus_check_chars: spec.focus_check_chars,
+        synthesizer_check_chars: spec.synthesizer_check_chars,
+        wrapup_check_chars: spec.wrapup_check_chars,
+        recheck_interval_chars: spec.recheck_interval_chars,
+        max_checks: spec.max_checks,
+        early_spin_check_chars: spec.early_spin_check_chars,
+        snapshot_head_chars: spec.snapshot_head_chars,
+        snapshot_tail_chars: spec.snapshot_tail_chars,
+        timeout_secs: spec.timeout_secs,
+        max_tokens: spec.max_tokens,
+        model: spec.model.clone(),
     }
 }
 
@@ -369,6 +387,7 @@ pub(crate) fn effective_reasoning_phase_guard_config_for_profile_with_prohibitio
                 salvage_tail_chars: guard.salvage_tail_chars,
                 repetition_warmup_chars: guard.repetition_warmup_chars,
                 spin: guard.spin.as_ref().map(map_spin_override),
+                supervisor: guard.supervisor.as_ref().map(map_supervisor_override),
             })
         })
         .collect();
@@ -623,21 +642,26 @@ mod tests {
             synth_gears
                 .incremental
                 .guard_limits
-                .map(|l| l.max_reasoning_chars),
-            Some(0)
+                .map(|l| (l.max_reasoning_chars, l.max_reasoning_secs)),
+            Some((100_000, 0))
         );
         assert_eq!(synth_gears.deep.effort, Some(ReasoningEffort::High));
         assert_eq!(synth_gears.deep.budget_tokens, Some(5120));
         assert_eq!(
-            synth_gears.deep.guard_limits.map(|l| l.max_reasoning_chars),
-            Some(0)
+            synth_gears
+                .deep
+                .guard_limits
+                .map(|l| (l.max_reasoning_chars, l.max_reasoning_secs)),
+            Some((120_000, 0))
         );
 
         let pacing = resolve_reasoning_pacing_config(&profile, "anthropic::glm-5.3");
         assert!(pacing.enabled);
         assert!(pacing.cold_start_anchor);
-        assert_eq!(pacing.probe_soft_chars, 3_500);
-        assert_eq!(pacing.focus_soft_chars, 5_000);
+        assert_eq!(pacing.probe_soft_chars, 8_000);
+        assert_eq!(pacing.probe_soft_secs, 0);
+        assert_eq!(pacing.focus_soft_chars, 12_000);
+        assert_eq!(pacing.focus_soft_secs, 0);
         assert_eq!(pacing.soft_imprint_ttl_turns, 2);
         assert_eq!(pacing.hysteresis_clear_pct, 60);
         assert_eq!(pacing.hysteresis_clear_turns, 2);
@@ -646,14 +670,25 @@ mod tests {
         let glm_guard = guard_cfg.effective_for_model("anthropic::glm-5.3");
         assert_eq!(
             glm_guard.limits_for(ReasoningGuardTier::WrapUp).max_reasoning_chars,
-            4_000
+            24_000
+        );
+        assert_eq!(
+            glm_guard.limits_for(ReasoningGuardTier::WrapUp).max_reasoning_secs,
+            0
         );
         assert_eq!(
             glm_guard
                 .limits_for(ReasoningGuardTier::Synthesizer)
                 .max_reasoning_chars,
-            0
+            100_000
         );
+        assert_eq!(glm_guard.salvage_tail_chars, 3_600);
+        assert!(glm_guard.supervisor.enabled);
+        assert_eq!(glm_guard.supervisor.probe_check_chars, 16_000);
+        assert_eq!(glm_guard.supervisor.focus_check_chars, 24_000);
+        assert_eq!(glm_guard.supervisor.synthesizer_check_chars, 24_000);
+        assert_eq!(glm_guard.supervisor.wrapup_check_chars, 8_000);
+        assert_eq!(glm_guard.supervisor.early_spin_check_chars, 6_000);
         assert_eq!(glm_guard.spin.mode, SpinDetectorMode::Shadow);
         assert_eq!(
             glm_guard.spin.symbolic_density_mode,
@@ -680,6 +715,8 @@ mod tests {
             assert!(other_pacing.cold_start_anchor);
 
             let other_guard = guard_cfg.effective_for_model(model);
+            assert!(other_guard.supervisor.enabled);
+            assert_eq!(other_guard.supervisor.probe_check_chars, 16_000);
             assert_eq!(other_guard.spin.mode, SpinDetectorMode::Shadow);
             assert_eq!(other_guard.spin.symbolic_density_mode, None);
         }

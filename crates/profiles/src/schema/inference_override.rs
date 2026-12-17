@@ -251,6 +251,69 @@ impl ReasoningGuardTierOverride {
     }
 }
 
+/// Optional asynchronous AI reasoning supervisor overrides scoped to a matched model family.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReasoningSupervisorOverrideSpec {
+    pub enabled: Option<bool>,
+    pub probe_check_chars: Option<usize>,
+    pub focus_check_chars: Option<usize>,
+    pub synthesizer_check_chars: Option<usize>,
+    pub wrapup_check_chars: Option<usize>,
+    pub recheck_interval_chars: Option<usize>,
+    pub max_checks: Option<usize>,
+    pub early_spin_check_chars: Option<usize>,
+    pub snapshot_head_chars: Option<usize>,
+    pub snapshot_tail_chars: Option<usize>,
+    pub timeout_secs: Option<u64>,
+    pub max_tokens: Option<u32>,
+    pub model: Option<String>,
+}
+
+impl ReasoningSupervisorOverrideSpec {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.enabled.is_some() {
+            self.enabled = higher.enabled;
+        }
+        if higher.probe_check_chars.is_some() {
+            self.probe_check_chars = higher.probe_check_chars;
+        }
+        if higher.focus_check_chars.is_some() {
+            self.focus_check_chars = higher.focus_check_chars;
+        }
+        if higher.synthesizer_check_chars.is_some() {
+            self.synthesizer_check_chars = higher.synthesizer_check_chars;
+        }
+        if higher.wrapup_check_chars.is_some() {
+            self.wrapup_check_chars = higher.wrapup_check_chars;
+        }
+        if higher.recheck_interval_chars.is_some() {
+            self.recheck_interval_chars = higher.recheck_interval_chars;
+        }
+        if higher.max_checks.is_some() {
+            self.max_checks = higher.max_checks;
+        }
+        if higher.early_spin_check_chars.is_some() {
+            self.early_spin_check_chars = higher.early_spin_check_chars;
+        }
+        if higher.snapshot_head_chars.is_some() {
+            self.snapshot_head_chars = higher.snapshot_head_chars;
+        }
+        if higher.snapshot_tail_chars.is_some() {
+            self.snapshot_tail_chars = higher.snapshot_tail_chars;
+        }
+        if higher.timeout_secs.is_some() {
+            self.timeout_secs = higher.timeout_secs;
+        }
+        if higher.max_tokens.is_some() {
+            self.max_tokens = higher.max_tokens;
+        }
+        if higher.model.is_some() {
+            self.model = higher.model.clone();
+        }
+    }
+}
+
 /// Optional `ReasoningPhaseGuard` threshold overrides scoped to a matched model family.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -266,6 +329,7 @@ pub struct ReasoningGuardOverride {
     pub repetition_warmup_chars: Option<usize>,
     pub soft_pacing: Option<SoftPacingOverrideSpec>,
     pub spin: Option<SpinDetectorOverrideSpec>,
+    pub supervisor: Option<ReasoningSupervisorOverrideSpec>,
 }
 
 impl ReasoningGuardOverride {
@@ -306,6 +370,12 @@ impl ReasoningGuardOverride {
             match &mut self.spin {
                 Some(base) => base.merge_from(higher_spin),
                 None => self.spin = Some(higher_spin.clone()),
+            }
+        }
+        if let Some(higher_sup) = &higher.supervisor {
+            match &mut self.supervisor {
+                Some(base) => base.merge_from(higher_sup),
+                None => self.supervisor = Some(higher_sup.clone()),
             }
         }
     }

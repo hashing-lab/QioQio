@@ -712,20 +712,38 @@ pub(crate) fn build_m11_runtime_options(
             llm_trace,
         );
         let mut runtime = NativeSubagentRuntime::new(traced_worker, shared_reg);
-        if let Ok((probe_llm, _)) = super::llm::build_llm_for_role_with_guard_and_tracker(
+        if let Ok((probe_llm, probe_guard)) = super::llm::build_llm_for_role_with_guard_and_tracker(
             profile,
             "worker",
             mock_script,
-            Some(rate_limit_tracker),
+            Some(Arc::clone(&rate_limit_tracker)),
         ) {
-            let guarded_probe: Arc<dyn qioqio_core::LlmProvider> =
-                Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
+            let fallback_sup = probe_guard
+                .as_ref()
+                .map(|g| Arc::clone(g.inner()))
+                .unwrap_or_else(|| Arc::clone(&probe_llm));
+            let raw_sup = super::llm_chain::build_supervisor_llm_provider(
+                profile,
+                fallback_sup,
+                mock_script.is_some(),
+                Some(rate_limit_tracker),
+            )
+            .unwrap_or_else(|_| Arc::clone(&probe_llm));
+            let traced_sup = crate::policy::TracingLlmProvider::wrap_optional(
+                raw_sup,
+                "reasoning-supervisor",
+                llm_trace,
+            );
+            let guarded_probe: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
+                qioqio_llm::ReasoningPhaseGuardProvider::new(
                     probe_llm,
                     super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
                         profile,
                         reasoning_prohibitions,
                     ),
-                ));
+                )
+                .with_supervisor_provider(traced_sup),
+            );
             let traced_probe = crate::policy::TracingLlmProvider::wrap_optional(
                 guarded_probe,
                 "frontier-probe",

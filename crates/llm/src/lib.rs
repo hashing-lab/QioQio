@@ -15,6 +15,7 @@ pub mod reasoning;
 pub mod reasoning_guard;
 pub mod reasoning_repetition;
 pub mod reasoning_spin;
+pub mod reasoning_supervisor;
 
 pub use qioqio_core::LlmProvider;
 
@@ -66,4 +67,14 @@ pub use reasoning_spin::{
     DEFAULT_SPIN_NOVELTY_RATIO_MIN, DEFAULT_SPIN_SYMBOLIC_DENSITY_MIN, DEFAULT_SPIN_WARMUP_CHARS,
     DEFAULT_SPIN_WINDOW_CHARS, ReasoningSpinDetector, SpinDetectorConfig, SpinDetectorMode,
     SpinDetectorOverride, SpinSignalKind,
+};
+pub use reasoning_supervisor::{
+    DEFAULT_SUPERVISOR_EARLY_SPIN_CHECK_CHARS, DEFAULT_SUPERVISOR_FOCUS_CHECK_CHARS,
+    DEFAULT_SUPERVISOR_MAX_CHECKS, DEFAULT_SUPERVISOR_MAX_TOKENS,
+    DEFAULT_SUPERVISOR_PROBE_CHECK_CHARS, DEFAULT_SUPERVISOR_RECHECK_INTERVAL_CHARS,
+    DEFAULT_SUPERVISOR_SNAPSHOT_HEAD_CHARS, DEFAULT_SUPERVISOR_SNAPSHOT_TAIL_CHARS,
+    DEFAULT_SUPERVISOR_SYNTHESIZER_CHECK_CHARS, DEFAULT_SUPERVISOR_TIMEOUT_SECS,
+    DEFAULT_SUPERVISOR_WRAPUP_CHECK_CHARS, ReasoningSupervisorConfig, ReasoningSupervisorOverride,
+    SupervisorOutcome, SupervisorPathology, SupervisorSnapshot, SupervisorVerdict,
+    build_supervisor_request, evaluate_reasoning_snapshot, parse_supervisor_verdict,
 };

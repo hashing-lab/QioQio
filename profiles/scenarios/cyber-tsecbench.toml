@@ -175,32 +175,47 @@ malformed_tool_sticky_turns = 2                             # 自愈后后续 2 
 
 [model.model_overrides.reasoning_guard]
 repetition_warmup_chars = 6000  # 思考流超过 6000 字符后启用重复心算早停检测
+salvage_tail_chars = 3600       # 熔断续接时保留更完整尾部结论/脚本草稿（字符）
 
 [model.model_overrides.reasoning_guard.probe]
-max_reasoning_chars = 12000     # Probe 档纯思考硬上限（字符），超限触发流熔断 + 禁令续接
-max_reasoning_secs = 75         # Probe 档纯思考耗时兜底上限（秒）
+max_reasoning_chars = 100000    # Probe 档极端安全兜底上限（日常由 AI 监督者判断，不误杀正常深度思考）
+max_reasoning_secs = 0          # 0=取消基于时间的硬墙（慢速 API 不中断，仅传输层空闲超时兜底）
 
 [model.model_overrides.reasoning_guard.focus]
-max_reasoning_chars = 20000     # Focus 档纯思考硬上限（字符）
-max_reasoning_secs = 120        # Focus 档纯思考耗时兜底上限（秒）
+max_reasoning_chars = 120000    # Focus 档极端安全兜底上限（字符）
+max_reasoning_secs = 0          # 0=取消基于时间的硬墙
 
 [model.model_overrides.reasoning_guard.wrapup]
-max_reasoning_chars = 4000      # WrapUp 结案纯思考硬上限（字符，无工具轮次防超长复盘）
-max_reasoning_secs = 30         # WrapUp 结案纯思考耗时兜底上限（秒）
+max_reasoning_chars = 24000     # WrapUp 结案极端安全兜底上限（字符）
+max_reasoning_secs = 0          # 0=取消基于时间的硬墙
 
 [model.model_overrides.reasoning_guard.synthesizer]
-max_reasoning_chars = 0         # 0=取消思考字符截断，仅保留墙钟超时兜底
-max_reasoning_secs = 45         # Synthesizer 常规增量调度耗时兜底上限（秒）
+max_reasoning_chars = 100000    # Synthesizer 常规增量调度极端兜底上限（日常由 AI 监督者判断）
+max_reasoning_secs = 0          # 0=取消基于时间的硬墙
 
 [model.model_overrides.reasoning_guard.synthesizer_deep]
-max_reasoning_chars = 0         # 0=取消深度规划/会诊思考字符截断，仅保留墙钟超时兜底
-max_reasoning_secs = 90         # Synthesizer 停滞深度重规划耗时兜底上限（秒）
+max_reasoning_chars = 120000    # Synthesizer 停滞深度重规划极端兜底上限
+max_reasoning_secs = 0          # 0=取消基于时间的硬墙
+
+[model.model_overrides.reasoning_guard.supervisor]
+enabled = true                  # 异步 AI 思考监督者：不阻塞主流，按字符检查点语义判断是否陷入无效循环
+probe_check_chars = 16000       # Probe 档首次送审检查点（字符）
+focus_check_chars = 24000       # Focus 档首次送审检查点（字符）
+synthesizer_check_chars = 24000 # Synthesizer 档首次送审检查点（字符）
+wrapup_check_chars = 8000       # WrapUp 档首次送审检查点（字符）
+recheck_interval_chars = 16000  # 判定 continue 后每隔 16000 字符复检一次
+early_spin_check_chars = 6000   # 确定性空转信号（S1/S2/S4）命中且 >=6000 字符时提前提交 AI 复核
+max_checks = 4                  # 单轮最多复核 4 次（超时或异常自动 fail-open 放行）
+snapshot_head_chars = 1500      # 送审快照头部字符数
+snapshot_tail_chars = 4500      # 送审快照尾部字符数
+timeout_secs = 15               # 监督者单次复核超时（秒，超时自动放行）
+max_tokens = 1024               # 兼容强制思考模型的充足输出预算
 
 [model.model_overrides.reasoning_guard.soft_pacing]
-probe_chars = 3500              # Probe 软水位（字符）：超线不断流，下一轮注入 L1 节拍钢印（D5）
-probe_secs = 20                 # Probe 软水位（秒）
-focus_chars = 5000              # Focus 软水位（字符）
-focus_secs = 30                 # Focus 软水位（秒）
+probe_chars = 8000              # Probe 软水位（字符）：超线不断流，下一轮注入 L1 节拍钢印（D5）
+probe_secs = 0                  # 0=仅按思考字符触发软水位，不因慢速 API 误触发
+focus_chars = 12000             # Focus 软水位（字符）
+focus_secs = 0                  # 0=仅按思考字符触发软水位
 watermark_unit = "chars"        # 软水位度量口径：chars | est_tokens（D10）
 ema_alpha_pct = 30              # 战役级跨 Worker EMA 平滑系数（30% = 0.3）
 soft_imprint_ttl_turns = 2      # L1 软钢印持续轮数

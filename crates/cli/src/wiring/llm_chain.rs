@@ -592,6 +592,34 @@ pub fn resolve_deep_replan_env_llm_chain() -> Option<EnvLlmChainSpec> {
     resolve_deep_replan_env_llm_chain_with(|k| std::env::var(k).ok())
 }
 
+/// Resolves an optional dedicated Reasoning Supervisor LLM chain from `QIOQIO_SUPERVISOR_LLM_*`.
+///
+/// Supports shorthand same-provider overrides (`QIOQIO_SUPERVISOR_LLM_MODEL=...` inheriting
+/// `URL`/`KEY`/`PROTOCOL` from `QIOQIO_LLM_*`) as well as full cross-provider overrides,
+/// cascading cleanly into the primary failover chain.
+/// Returns `None` when no `QIOQIO_SUPERVISOR_LLM_*` tier is configured.
+pub fn resolve_supervisor_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let base = resolve_env_llm_chain_with(&get_env);
+    resolve_override_env_llm_chain_with(
+        &get_env,
+        "QIOQIO_SUPERVISOR_LLM",
+        "supervisor-primary",
+        "supervisor-fallback",
+        "supervisor-last-resort",
+        base.as_ref(),
+        true,
+    )
+}
+
+pub fn resolve_supervisor_env_llm_chain() -> Option<EnvLlmChainSpec> {
+    if cfg!(test) {
+        return None;
+    }
+    resolve_supervisor_env_llm_chain_with(|k| std::env::var(k).ok())
+}
+
 /// Resolves optional parallel consultation LLM chains for `SynthesizerGear::DeepReplan`.
 ///
 /// Supports two ergonomic configuration forms (combinable, capped at [`MAX_COUNCIL_MEMBERS`]):
@@ -722,6 +750,7 @@ pub fn collect_env_llm_chain_secrets() -> Vec<String> {
         resolve_env_llm_chain(),
         resolve_synth_env_llm_chain(),
         resolve_deep_replan_env_llm_chain(),
+        resolve_supervisor_env_llm_chain(),
         resolve_reflect_env_llm_chain(),
     ]
     .into_iter()
@@ -852,6 +881,28 @@ pub(crate) fn build_env_llm_pool(
 
     let guard = Arc::new(PrefixStabilityGuard::new(pool));
     Ok((guard.clone(), Some(guard)))
+}
+
+/// Resolves an unguarded `LlmProvider` for asynchronous reasoning supervision: uses a dedicated
+/// `QIOQIO_SUPERVISOR_LLM_*` failover pool when configured (unwrapped from `PrefixStabilityGuard`),
+/// otherwise returns `fallback_unguarded` so supervisor evaluations never collide with a worker's
+/// `PrefixStabilityGuard` baseline.
+pub(crate) fn build_supervisor_llm_provider(
+    profile: &ProfileConfig,
+    fallback_unguarded: Arc<dyn LlmProvider>,
+    mock_script_present: bool,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+) -> Result<Arc<dyn LlmProvider>> {
+    if !mock_script_present
+        && let Some(sup_chain) = resolve_supervisor_env_llm_chain()
+    {
+        let (provider, guard) = build_env_llm_pool(profile, &sup_chain, rate_limit_tracker)?;
+        return Ok(guard
+            .as_ref()
+            .map(|g| Arc::clone(g.inner()))
+            .unwrap_or(provider));
+    }
+    Ok(fallback_unguarded)
 }
 
 #[cfg(test)]
@@ -1324,5 +1375,24 @@ mod tests {
         );
         assert!(disk.contains(&expected_fp), "expected fingerprint in {disk}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_supervisor_env_llm_chain_with_shorthand_and_failover_cascade() {
+        assert!(resolve_supervisor_env_llm_chain_with(env_lookup(&[])).is_none());
+
+        let spec = resolve_supervisor_env_llm_chain_with(env_lookup(&[
+            ("QIOQIO_LLM_URL", "http://primary.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-primary-123456"),
+            ("QIOQIO_LLM_PROTOCOL", "anthropic"),
+            ("QIOQIO_SUPERVISOR_LLM_MODEL", "glm-4-flash"),
+        ]))
+        .expect("shorthand supervisor chain resolves");
+        assert_eq!(spec.tiers.len(), 2);
+        assert_eq!(spec.tiers[0].model, "glm-4-flash");
+        assert_eq!(spec.tiers[0].url, "http://primary.local/anthropic");
+        assert_eq!(spec.tiers[0].api_key.as_deref(), Some("sk-primary-123456"));
+        assert_eq!(spec.tiers[1].model, "glm-5.3");
     }
 }

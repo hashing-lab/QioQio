@@ -44,6 +44,11 @@ use crate::reasoning_repetition::{ReasoningRepetitionDetector, RepetitionDetecto
 use crate::reasoning_spin::{
     ReasoningSpinDetector, SpinDetectorConfig, SpinDetectorOverride, SpinSignalKind,
 };
+use crate::reasoning_supervisor::{
+    ReasoningSupervisorConfig, ReasoningSupervisorOverride, SupervisorOutcome, SupervisorPathology,
+    SupervisorSnapshot, SupervisorVerdict, evaluate_reasoning_snapshot,
+    extract_latest_context_snippet,
+};
 
 pub const DEFAULT_PROBE_MAX_REASONING_CHARS: usize = 16_000;
 pub const DEFAULT_PROBE_MAX_REASONING_SECS: u64 = 90;
@@ -111,6 +116,8 @@ pub struct ReasoningGuardModelOverride {
     pub repetition_warmup_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spin: Option<SpinDetectorOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<ReasoningSupervisorOverride>,
 }
 
 /// Typed configuration for [`ReasoningPhaseGuardProvider`].
@@ -134,6 +141,8 @@ pub struct ReasoningPhaseGuardConfig {
     pub repetition: RepetitionDetectorConfig,
     #[serde(default)]
     pub spin: SpinDetectorConfig,
+    #[serde(default)]
+    pub supervisor: ReasoningSupervisorConfig,
     /// Optional domain prohibitions sourced from active `SKILL.md` frontmatter
     /// (`prohibitions.on_reasoning_guard`); falls back to [`DEFAULT_REASONING_PROHIBITION`].
     #[serde(default)]
@@ -164,6 +173,7 @@ impl Default for ReasoningPhaseGuardConfig {
             salvage_settle_delay_ms: default_salvage_settle_delay_ms(),
             repetition: RepetitionDetectorConfig::default(),
             spin: SpinDetectorConfig::default(),
+            supervisor: ReasoningSupervisorConfig::default(),
             prohibitions: Vec::new(),
             model_overrides: Vec::new(),
         }
@@ -259,6 +269,9 @@ impl ReasoningPhaseGuardConfig {
             if let Some(spin_override) = rule.spin {
                 spin_override.apply_to(&mut eff.spin);
             }
+            if let Some(ref supervisor_override) = rule.supervisor {
+                supervisor_override.apply_to(&mut eff.supervisor);
+            }
         }
         eff
     }
@@ -285,6 +298,10 @@ pub struct ReasoningPhaseGuardMetrics {
     reasoning_phase_salvaged: AtomicU64,
     repetitive_simulation_salvaged: AtomicU64,
     spin_salvaged: AtomicU64,
+    supervisor_checks: AtomicU64,
+    supervisor_continues: AtomicU64,
+    supervisor_aborts: AtomicU64,
+    supervisor_errors: AtomicU64,
 }
 
 impl ReasoningPhaseGuardMetrics {
@@ -300,6 +317,38 @@ impl ReasoningPhaseGuardMetrics {
         self.spin_salvaged.load(Ordering::Relaxed)
     }
 
+    pub fn supervisor_checks_count(&self) -> u64 {
+        self.supervisor_checks.load(Ordering::Relaxed)
+    }
+
+    pub fn supervisor_continues_count(&self) -> u64 {
+        self.supervisor_continues.load(Ordering::Relaxed)
+    }
+
+    pub fn supervisor_aborts_count(&self) -> u64 {
+        self.supervisor_aborts.load(Ordering::Relaxed)
+    }
+
+    pub fn supervisor_errors_count(&self) -> u64 {
+        self.supervisor_errors.load(Ordering::Relaxed)
+    }
+
+    fn record_supervisor_check(&self) {
+        self.supervisor_checks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_supervisor_continue(&self) {
+        self.supervisor_continues.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_supervisor_abort(&self) {
+        self.supervisor_aborts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_supervisor_error(&self) {
+        self.supervisor_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn record_salvage(&self, trigger: SalvageTrigger) {
         self.reasoning_phase_salvaged
             .fetch_add(1, Ordering::Relaxed);
@@ -311,7 +360,9 @@ impl ReasoningPhaseGuardMetrics {
             SalvageTrigger::SpinDetected => {
                 self.spin_salvaged.fetch_add(1, Ordering::Relaxed);
             }
-            SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded => {}
+            SalvageTrigger::CharsExceeded
+            | SalvageTrigger::SecsExceeded
+            | SalvageTrigger::SupervisorAborted => {}
         }
     }
 }
@@ -358,13 +409,44 @@ impl HeadTailAccumulator {
         self.total_chars
     }
 
-    fn render_excerpt(&self) -> String {
-        let head = self.head.trim();
-        let tail: String = self.tail.iter().collect();
-        let tail = tail.trim();
+    fn last_n_chars(&self, count: usize) -> String {
+        if count == 0 {
+            return String::new();
+        }
+        if self.tail.len() >= count {
+            let skip = self.tail.len() - count;
+            self.tail.iter().skip(skip).collect()
+        } else {
+            let need_from_head = count - self.tail.len();
+            let skip_head = self.head_chars.saturating_sub(need_from_head);
+            self.head
+                .chars()
+                .skip(skip_head)
+                .chain(self.tail.iter().copied())
+                .collect()
+        }
+    }
+
+    fn snapshot_head_tail(&self, head_limit: usize, tail_limit: usize) -> (String, String) {
+        let head_take = head_limit.min(self.head_chars);
+        let head_raw: String = self.head.chars().take(head_take).collect();
+        let remaining = self.total_chars.saturating_sub(head_take);
+        let tail_take = tail_limit.min(remaining);
+        let tail_raw = self.last_n_chars(tail_take);
+        (head_raw.trim().to_owned(), tail_raw.trim().to_owned())
+    }
+
+    fn render_excerpt_limited(&self, head_limit: usize, tail_limit: usize) -> String {
+        let head_take = head_limit.min(self.head_chars);
+        let head_raw: String = self.head.chars().take(head_take).collect();
+        let remaining = self.total_chars.saturating_sub(head_take);
+        let tail_take = tail_limit.min(remaining);
+        let tail_raw = self.last_n_chars(tail_take);
+        let head = head_raw.trim();
+        let tail = tail_raw.trim();
         let omitted = self
             .total_chars
-            .saturating_sub(self.head_chars.saturating_add(self.tail.len()));
+            .saturating_sub(head_take.saturating_add(tail_take));
         match (head.is_empty(), tail.is_empty()) {
             (true, true) => String::new(),
             (false, true) => head.to_owned(),
@@ -380,12 +462,14 @@ impl HeadTailAccumulator {
 
     /// Renders only the opening decomposition anchor, explicitly discarding the trailing
     /// repetitive numeric simulation tail so salvage retries never re-prime mental arithmetic.
-    fn render_head_only(&self) -> String {
-        let head = self.head.trim();
+    fn render_head_only_limited(&self, head_limit: usize) -> String {
+        let head_take = head_limit.min(self.head_chars);
+        let head_raw: String = self.head.chars().take(head_take).collect();
+        let head = head_raw.trim();
         if head.is_empty() {
             return String::new();
         }
-        let omitted = self.total_chars.saturating_sub(self.head_chars);
+        let omitted = self.total_chars.saturating_sub(head_take);
         if omitted > 0 {
             format!(
                 "{head}\n\n[... {omitted} chars of repetitive numeric/simulation tail discarded ...]"
@@ -397,21 +481,11 @@ impl HeadTailAccumulator {
 
     /// Renders only the trailing reasoning excerpt (used when symbolic-density spin trips,
     /// preserving any script or tool draft formed near the end of deliberation).
-    fn render_tail_only(&self) -> String {
-        if self.tail_limit == 0 {
+    fn render_tail_only_limited(&self, tail_limit: usize) -> String {
+        if tail_limit == 0 {
             return String::new();
         }
-        let tail_str: String = if self.tail.len() >= self.tail_limit || self.head.is_empty() {
-            self.tail.iter().collect()
-        } else {
-            let need = self.tail_limit - self.tail.len();
-            let skip = self.head_chars.saturating_sub(need);
-            self.head
-                .chars()
-                .skip(skip)
-                .chain(self.tail.iter().copied())
-                .collect()
-        };
+        let tail_str = self.last_n_chars(tail_limit.min(self.total_chars));
         let tail = tail_str.trim();
         if tail.is_empty() {
             return String::new();
@@ -453,6 +527,7 @@ fn build_salvage_request(
     reason: SalvageTrigger,
     excerpt: &str,
     prohibitions: &[String],
+    supervisor_guidance: Option<&str>,
 ) -> LlmRequest {
     let mut req = original.clone();
     req.reasoning_effort = Some(ReasoningEffort::Minimal);
@@ -469,10 +544,18 @@ fn build_salvage_request(
         SalvageTrigger::SpinDetected => {
             "Your prior internal reasoning stalled without forward progress and was aborted early."
         }
+        SalvageTrigger::SupervisorAborted => {
+            "A reasoning supervisor detected that your prior internal deliberation became unproductive and aborted it early."
+        }
         SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded => {
             "Your prior internal deliberation exceeded the single-turn reasoning cap and was cut short."
         }
     };
+    let guidance_block = supervisor_guidance
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|g| format!("\nSupervisor guidance: {g}"))
+        .unwrap_or_default();
     let prohibition_block = if is_wrapup {
         String::new()
     } else {
@@ -480,10 +563,12 @@ fn build_salvage_request(
         format!("\n{}", lines.join("\n"))
     };
     let nudge = if excerpt.is_empty() {
-        format!("[REASONING BUDGET GUARD] {reason_summary}{prohibition_block}\n{action_directive}")
+        format!(
+            "[REASONING BUDGET GUARD] {reason_summary}{guidance_block}{prohibition_block}\n{action_directive}"
+        )
     } else {
         format!(
-            "[REASONING BUDGET GUARD] {reason_summary}{prohibition_block}\nKey opening context preserved below:\n<reasoning_anchors>\n{excerpt}\n</reasoning_anchors>\n{action_directive}"
+            "[REASONING BUDGET GUARD] {reason_summary}{guidance_block}{prohibition_block}\nKey opening context preserved below:\n<reasoning_anchors>\n{excerpt}\n</reasoning_anchors>\n{action_directive}"
         )
     };
     req.messages.push(ChatMessage::user(nudge));
@@ -493,6 +578,7 @@ fn build_salvage_request(
 /// Dual-phase streaming watchdog wrapping any [`LlmProvider`].
 pub struct ReasoningPhaseGuardProvider {
     inner: Arc<dyn LlmProvider>,
+    supervisor_provider: Option<Arc<dyn LlmProvider>>,
     config: ReasoningPhaseGuardConfig,
     metrics: Arc<ReasoningPhaseGuardMetrics>,
 }
@@ -501,6 +587,13 @@ impl std::fmt::Debug for ReasoningPhaseGuardProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReasoningPhaseGuardProvider")
             .field("inner", &self.inner.provider_id())
+            .field(
+                "supervisor_provider",
+                &self
+                    .supervisor_provider
+                    .as_ref()
+                    .map(|p| p.provider_id()),
+            )
             .field("enabled", &self.config.enabled)
             .field("salvaged", &self.metrics.salvaged_count())
             .finish()
@@ -511,9 +604,17 @@ impl ReasoningPhaseGuardProvider {
     pub fn new(inner: Arc<dyn LlmProvider>, config: ReasoningPhaseGuardConfig) -> Self {
         Self {
             inner,
+            supervisor_provider: None,
             config,
             metrics: Arc::new(ReasoningPhaseGuardMetrics::default()),
         }
+    }
+
+    /// Attaches a dedicated (or unwrapped) [`LlmProvider`] for asynchronous reasoning
+    /// supervision so supervisor calls never collide with a worker's `PrefixStabilityGuard`.
+    pub fn with_supervisor_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
+        self.supervisor_provider = Some(provider);
+        self
     }
 
     pub fn config(&self) -> &ReasoningPhaseGuardConfig {
@@ -548,9 +649,11 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         let limits =
             current_reasoning_phase_limits().unwrap_or_else(|| eff_cfg.limits_for(tier));
         let call_hook = current_call_hook();
+        let supervisor_active = eff_cfg.supervisor.is_active(tier);
         if limits.is_unbounded()
             && !eff_cfg.repetition.is_enabled()
             && !eff_cfg.spin.is_active()
+            && !supervisor_active
             && call_hook.is_none()
         {
             return self.inner.stream(request).await;
@@ -580,41 +683,183 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         };
         let wire_effort = resolve_wire_effort(&wire_effort_slot, request.reasoning_effort);
         let inner = Arc::clone(&self.inner);
+        let supervisor_provider = self
+            .supervisor_provider
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&self.inner));
         let metrics = Arc::clone(&self.metrics);
         let head_limit = eff_cfg.salvage_head_chars;
         let tail_limit = eff_cfg.salvage_tail_chars;
         let settle_delay_ms = eff_cfg.salvage_settle_delay_ms;
         let repetition_cfg = eff_cfg.repetition;
+        let supervisor_cfg = eff_cfg.supervisor;
         let mut spin_detector = ReasoningSpinDetector::new(eff_cfg.spin, &request.messages);
         let prohibitions = eff_cfg.prohibitions;
+        let context_snippet = if supervisor_active {
+            extract_latest_context_snippet(&request.messages)
+        } else {
+            String::new()
+        };
+        let has_tools = !request.effective_tools().is_empty();
+        let supervisor_model = supervisor_cfg
+            .model
+            .clone()
+            .unwrap_or_else(|| request.model.clone());
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
 
         tokio::spawn(async move {
+            enum LoopEvent {
+                Chunk(Option<CoreResult<LlmStreamChunk>>),
+                SecsTimeout,
+                SupervisorDone(
+                    Result<SupervisorOutcome, tokio::sync::oneshot::error::RecvError>,
+                ),
+            }
+
+            let acc_head_limit = if supervisor_active {
+                head_limit.max(supervisor_cfg.snapshot_head_chars)
+            } else {
+                head_limit
+            };
+            let acc_tail_limit = if supervisor_active {
+                tail_limit.max(supervisor_cfg.snapshot_tail_chars)
+            } else {
+                tail_limit
+            };
             let mut phase = StreamOutputPhase::PureReasoning;
-            let mut acc = HeadTailAccumulator::new(head_limit, tail_limit);
+            let mut acc = HeadTailAccumulator::new(acc_head_limit, acc_tail_limit);
             let mut counter = ReasoningDeltaCounter::default();
             let mut rep_detector = ReasoningRepetitionDetector::new(repetition_cfg);
             let mut reasoning_started_at: Option<Instant> = None;
             let mut trigger: Option<SalvageTrigger> = None;
             let mut frozen_obs: Option<ReasoningObservation> = None;
+            let mut next_supervisor_check_chars = supervisor_cfg.first_check_chars(tier);
+            let mut supervisor_checks_done: usize = 0;
+            let mut early_spin_checked = false;
+            let mut pending_supervisor: Option<
+                tokio::sync::oneshot::Receiver<SupervisorOutcome>,
+            > = None;
+            let mut pending_supervisor_handle: Option<tokio::task::JoinHandle<()>> = None;
+            let mut supervisor_pathology: Option<SupervisorPathology> = None;
+            let mut supervisor_guidance: Option<String> = None;
 
             loop {
-                let next_chunk = if phase == StreamOutputPhase::PureReasoning
-                    && limits.max_reasoning_secs > 0
-                    && let Some(started) = reasoning_started_at
-                {
-                    let deadline = tokio::time::Instant::from_std(
-                        started + Duration::from_secs(limits.max_reasoning_secs),
-                    );
-                    match tokio::time::timeout_at(deadline, primary_stream.recv()).await {
-                        Ok(item) => item,
-                        Err(_) => {
-                            trigger = Some(SalvageTrigger::SecsExceeded);
-                            break;
+                let event = if phase == StreamOutputPhase::PureReasoning {
+                    let deadline_sleep = async {
+                        if limits.max_reasoning_secs > 0
+                            && let Some(started) = reasoning_started_at
+                        {
+                            let deadline = tokio::time::Instant::from_std(
+                                started + Duration::from_secs(limits.max_reasoning_secs),
+                            );
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
                         }
+                    };
+                    let sup_fut = async {
+                        if let Some(sup_rx) = pending_supervisor.as_mut() {
+                            sup_rx.await
+                        } else {
+                            std::future::pending().await
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        res = sup_fut => LoopEvent::SupervisorDone(res),
+                        chunk = primary_stream.recv() => LoopEvent::Chunk(chunk),
+                        () = deadline_sleep => LoopEvent::SecsTimeout,
                     }
                 } else {
-                    primary_stream.recv().await
+                    LoopEvent::Chunk(primary_stream.recv().await)
+                };
+
+                let next_chunk = match event {
+                    LoopEvent::SecsTimeout => {
+                        trigger = Some(SalvageTrigger::SecsExceeded);
+                        break;
+                    }
+                    LoopEvent::SupervisorDone(res) => {
+                        pending_supervisor = None;
+                        pending_supervisor_handle = None;
+                        match res {
+                            Ok(SupervisorOutcome::Verdict(SupervisorVerdict::Abort {
+                                pathology,
+                                guidance,
+                            })) => {
+                                metrics.record_supervisor_abort();
+                                tracing::warn!(
+                                    target: "reasoning_supervisor",
+                                    tier = tier.as_str(),
+                                    verdict = "abort",
+                                    pathology = pathology.as_str(),
+                                    check_index = supervisor_checks_done,
+                                    reasoning_chars = acc.total_chars(),
+                                    guidance = %guidance,
+                                    "reasoning_supervisor_verdict"
+                                );
+                                supervisor_pathology = Some(pathology);
+                                supervisor_guidance = (!guidance.is_empty()).then_some(guidance);
+                                trigger = Some(SalvageTrigger::SupervisorAborted);
+                                break;
+                            }
+                            Ok(SupervisorOutcome::Verdict(SupervisorVerdict::Continue {
+                                reason,
+                            })) => {
+                                metrics.record_supervisor_continue();
+                                tracing::info!(
+                                    target: "reasoning_supervisor",
+                                    tier = tier.as_str(),
+                                    verdict = "continue",
+                                    check_index = supervisor_checks_done,
+                                    reasoning_chars = acc.total_chars(),
+                                    reason = %reason,
+                                    "reasoning_supervisor_verdict"
+                                );
+                                next_supervisor_check_chars =
+                                    if supervisor_cfg.recheck_interval_chars > 0 {
+                                        acc.total_chars()
+                                            .saturating_add(supervisor_cfg.recheck_interval_chars)
+                                    } else {
+                                        0
+                                    };
+                                continue;
+                            }
+                            Ok(SupervisorOutcome::Failed(err)) => {
+                                metrics.record_supervisor_error();
+                                tracing::warn!(
+                                    target: "reasoning_supervisor",
+                                    tier = tier.as_str(),
+                                    verdict = "error_fail_open",
+                                    check_index = supervisor_checks_done,
+                                    reasoning_chars = acc.total_chars(),
+                                    error = %err,
+                                    "reasoning_supervisor_verdict"
+                                );
+                                next_supervisor_check_chars =
+                                    if supervisor_cfg.recheck_interval_chars > 0 {
+                                        acc.total_chars()
+                                            .saturating_add(supervisor_cfg.recheck_interval_chars)
+                                    } else {
+                                        0
+                                    };
+                                continue;
+                            }
+                            Err(_) => {
+                                metrics.record_supervisor_error();
+                                next_supervisor_check_chars =
+                                    if supervisor_cfg.recheck_interval_chars > 0 {
+                                        acc.total_chars()
+                                            .saturating_add(supervisor_cfg.recheck_interval_chars)
+                                    } else {
+                                        0
+                                    };
+                                continue;
+                            }
+                        }
+                    }
+                    LoopEvent::Chunk(chunk) => chunk,
                 };
 
                 let Some(item) = next_chunk else {
@@ -630,6 +875,9 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                             let repetitive = rep_detector.push(&delta, acc.total_chars());
                             let _ = spin_detector.push(&delta);
                             if tx.send(Ok(LlmStreamChunk::ReasoningDelta(delta))).await.is_err() {
+                                if let Some(handle) = pending_supervisor_handle.take() {
+                                    handle.abort();
+                                }
                                 let obs = counter.finish(
                                     tier,
                                     reasoning_started_at,
@@ -645,11 +893,13 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                 trigger = Some(SalvageTrigger::RepetitiveSimulation);
                                 break;
                             }
-                            if matches!(
-                                tier,
-                                ReasoningGuardTier::Probe | ReasoningGuardTier::Focus
-                            ) && spin_detector
-                                .enforce_exceeded(limits.max_reasoning_chars, acc.total_chars())
+                            if !supervisor_active
+                                && matches!(
+                                    tier,
+                                    ReasoningGuardTier::Probe | ReasoningGuardTier::Focus
+                                )
+                                && spin_detector
+                                    .enforce_exceeded(limits.max_reasoning_chars, acc.total_chars())
                             {
                                 trigger = Some(SalvageTrigger::SpinDetected);
                                 break;
@@ -666,7 +916,61 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                 trigger = Some(SalvageTrigger::SecsExceeded);
                                 break;
                             }
+                            if supervisor_active
+                                && pending_supervisor.is_none()
+                                && supervisor_checks_done < supervisor_cfg.max_checks
+                            {
+                                let spin_escalate = !early_spin_checked
+                                    && supervisor_cfg.early_spin_check_chars > 0
+                                    && acc.total_chars() >= supervisor_cfg.early_spin_check_chars
+                                    && spin_detector.tripped().is_some();
+                                let periodic_due = next_supervisor_check_chars > 0
+                                    && acc.total_chars() >= next_supervisor_check_chars;
+                                if spin_escalate || periodic_due {
+                                    if spin_escalate {
+                                        early_spin_checked = true;
+                                    }
+                                    supervisor_checks_done += 1;
+                                    metrics.record_supervisor_check();
+                                    let (reasoning_head, reasoning_tail) = acc.snapshot_head_tail(
+                                        supervisor_cfg.snapshot_head_chars,
+                                        supervisor_cfg.snapshot_tail_chars,
+                                    );
+                                    let snapshot = SupervisorSnapshot {
+                                        tier,
+                                        total_chars: acc.total_chars(),
+                                        elapsed_secs: started.elapsed().as_secs_f32(),
+                                        check_index: supervisor_checks_done,
+                                        has_tools,
+                                        spin_signal: spin_detector.tripped(),
+                                        spin_score: spin_detector.observation().spin_score,
+                                        context_snippet: context_snippet.clone(),
+                                        reasoning_head,
+                                        reasoning_tail,
+                                        prohibitions: prohibitions.clone(),
+                                    };
+                                    let (sup_tx, sup_rx) = tokio::sync::oneshot::channel();
+                                    let sup_provider = Arc::clone(&supervisor_provider);
+                                    let sup_cfg = supervisor_cfg.clone();
+                                    let sup_model = supervisor_model.clone();
+                                    let handle = tokio::spawn(async move {
+                                        let outcome = evaluate_reasoning_snapshot(
+                                            sup_provider,
+                                            &sup_model,
+                                            &sup_cfg,
+                                            &snapshot,
+                                        )
+                                        .await;
+                                        let _ = sup_tx.send(outcome);
+                                    });
+                                    pending_supervisor = Some(sup_rx);
+                                    pending_supervisor_handle = Some(handle);
+                                }
+                            }
                         } else if tx.send(Ok(LlmStreamChunk::ReasoningDelta(delta))).await.is_err() {
+                            if let Some(handle) = pending_supervisor_handle.take() {
+                                handle.abort();
+                            }
                             let obs = frozen_obs.take().unwrap_or_else(|| {
                                 counter.finish(
                                     tier,
@@ -684,6 +988,10 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                     Ok(LlmStreamChunk::TextDelta(text)) => {
                         if !text.is_empty() && phase == StreamOutputPhase::PureReasoning {
                             phase = StreamOutputPhase::SubstantiveEmission;
+                            if let Some(handle) = pending_supervisor_handle.take() {
+                                handle.abort();
+                            }
+                            pending_supervisor = None;
                             frozen_obs = Some(counter.finish(
                                 tier,
                                 reasoning_started_at,
@@ -694,6 +1002,9 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                             ));
                         }
                         if tx.send(Ok(LlmStreamChunk::TextDelta(text))).await.is_err() {
+                            if let Some(handle) = pending_supervisor_handle.take() {
+                                handle.abort();
+                            }
                             let obs = frozen_obs.take().unwrap_or_else(|| {
                                 counter.finish(
                                     tier,
@@ -711,6 +1022,10 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                     Ok(chunk @ LlmStreamChunk::ToolCallDelta { .. }) => {
                         if phase == StreamOutputPhase::PureReasoning {
                             phase = StreamOutputPhase::SubstantiveEmission;
+                            if let Some(handle) = pending_supervisor_handle.take() {
+                                handle.abort();
+                            }
+                            pending_supervisor = None;
                             frozen_obs = Some(counter.finish(
                                 tier,
                                 reasoning_started_at,
@@ -721,6 +1036,9 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                             ));
                         }
                         if tx.send(Ok(chunk)).await.is_err() {
+                            if let Some(handle) = pending_supervisor_handle.take() {
+                                handle.abort();
+                            }
                             let obs = frozen_obs.take().unwrap_or_else(|| {
                                 counter.finish(
                                     tier,
@@ -736,6 +1054,9 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                         }
                     }
                     Ok(LlmStreamChunk::Done(resp)) => {
+                        if let Some(handle) = pending_supervisor_handle.take() {
+                            handle.abort();
+                        }
                         let cache_read = Some(resp.usage.cached_tokens);
                         let obs = match frozen_obs.take() {
                             Some(mut obs) => {
@@ -756,6 +1077,9 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                         return;
                     }
                     Err(err) => {
+                        if let Some(handle) = pending_supervisor_handle.take() {
+                            handle.abort();
+                        }
                         let obs = frozen_obs.take().unwrap_or_else(|| {
                             counter.finish(
                                 tier,
@@ -771,6 +1095,10 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                         return;
                     }
                 }
+            }
+
+            if let Some(handle) = pending_supervisor_handle.take() {
+                handle.abort();
             }
 
             let Some(reason) = trigger else {
@@ -823,23 +1151,37 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                 trigger = reason.as_str(),
                 spin_signal = spin_signal.map(SpinSignalKind::as_str).unwrap_or("none"),
                 spin_score = spin_obs.spin_score,
+                supervisor_pathology = supervisor_pathology.map(SupervisorPathology::as_str).unwrap_or("none"),
                 reasoning_chars = acc.total_chars(),
                 "reasoning_phase_salvaged: aborting runaway PureReasoning stream and issuing low-effort salvage retry"
             );
 
-            let excerpt = match (reason, spin_signal) {
-                (SalvageTrigger::RepetitiveSimulation, _) => acc.render_head_only(),
-                (SalvageTrigger::SpinDetected, Some(SpinSignalKind::ContextEcho)) => String::new(),
-                (SalvageTrigger::SpinDetected, Some(SpinSignalKind::SymbolicDensity)) => {
-                    acc.render_tail_only()
+            let excerpt = match (reason, supervisor_pathology, spin_signal) {
+                (SalvageTrigger::SupervisorAborted, Some(SupervisorPathology::ManualSimulation), _)
+                | (SalvageTrigger::RepetitiveSimulation, _, _) => {
+                    acc.render_head_only_limited(head_limit)
                 }
-                (SalvageTrigger::SpinDetected, Some(SpinSignalKind::NoveltySaturation) | None)
-                | (SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded, _) => {
-                    acc.render_excerpt()
+                (SalvageTrigger::SupervisorAborted, Some(SupervisorPathology::ContextEcho), _)
+                | (SalvageTrigger::SpinDetected, _, Some(SpinSignalKind::ContextEcho)) => {
+                    String::new()
+                }
+                (SalvageTrigger::SpinDetected, _, Some(SpinSignalKind::SymbolicDensity)) => {
+                    acc.render_tail_only_limited(tail_limit)
+                }
+                (SalvageTrigger::SupervisorAborted, _, _)
+                | (SalvageTrigger::SpinDetected, _, Some(SpinSignalKind::NoveltySaturation) | None)
+                | (SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded, _, _) => {
+                    acc.render_excerpt_limited(head_limit, tail_limit)
                 }
             };
-            let salvage_req =
-                build_salvage_request(&request, tier, reason, &excerpt, &prohibitions);
+            let salvage_req = build_salvage_request(
+                &request,
+                tier,
+                reason,
+                &excerpt,
+                &prohibitions,
+                supervisor_guidance.as_deref(),
+            );
             match inner.stream(salvage_req).await {
                 Ok(mut salvage_stream) => {
                     while let Some(chunk) = salvage_stream.recv().await {

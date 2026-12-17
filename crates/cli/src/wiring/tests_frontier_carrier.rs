@@ -991,9 +991,13 @@ fn cyber_tsecbench_profile_resolves_glm5_reasoning_guard_and_prohibitions() {
         &custom_prohib,
     );
     let eff = cfg.effective_for_model("glm-5.3");
-    assert_eq!(eff.focus.max_reasoning_chars, 20_000);
-    assert_eq!(eff.focus.max_reasoning_secs, 120);
-    assert_eq!(eff.probe.max_reasoning_chars, 12_000);
+    assert_eq!(eff.focus.max_reasoning_chars, 120_000);
+    assert_eq!(eff.focus.max_reasoning_secs, 0);
+    assert_eq!(eff.probe.max_reasoning_chars, 100_000);
+    assert_eq!(eff.probe.max_reasoning_secs, 0);
+    assert!(eff.supervisor.enabled);
+    assert_eq!(eff.supervisor.probe_check_chars, 16_000);
+    assert_eq!(eff.supervisor.focus_check_chars, 24_000);
     assert_eq!(eff.repetition.warmup_chars, 6_000);
     assert_eq!(eff.prohibitions, custom_prohib);
 }

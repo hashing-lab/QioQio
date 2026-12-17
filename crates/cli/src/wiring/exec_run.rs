@@ -606,29 +606,42 @@ pub(super) async fn exec_run_inner(
                 &profile,
                 &forced_skill_reasoning_prohibitions,
             );
-        let (raw_synth_llm, synth_trace_label) = if mock_script.is_none()
+        let (raw_synth_llm, synth_guard, synth_trace_label) = if mock_script.is_none()
             && let Some(synth_chain) = super::llm_chain::resolve_synth_env_llm_chain()
         {
-            let (pool, _) = super::llm_chain::build_env_llm_pool(
+            let (pool, guard) = super::llm_chain::build_env_llm_pool(
                 &profile,
                 &synth_chain,
                 Some(Arc::clone(&shared_rl_tracker)),
             )?;
-            (pool, "frontier-synth-env".to_owned())
+            (pool, guard, "frontier-synth-env".to_owned())
         } else {
-            let (llm, _) = super::llm::build_llm_for_role_with_guard_and_tracker(
+            let (llm, guard) = super::llm::build_llm_for_role_with_guard_and_tracker(
                 &profile,
                 synth_role,
                 mock_script.as_ref(),
                 Some(Arc::clone(&shared_rl_tracker)),
             )?;
-            (llm, format!("frontier-synth-{synth_role}"))
+            (llm, guard, format!("frontier-synth-{synth_role}"))
         };
-        let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> =
-            Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
-                raw_synth_llm,
-                synth_guard_cfg.clone(),
-            ));
+        let synth_sup_fallback = synth_guard
+            .as_ref()
+            .map(|g| Arc::clone(g.inner()))
+            .unwrap_or_else(|| Arc::clone(&raw_synth_llm));
+        let synth_sup_llm = TracingLlmProvider::wrap(
+            super::llm_chain::build_supervisor_llm_provider(
+                &profile,
+                synth_sup_fallback,
+                mock_script.is_some(),
+                Some(Arc::clone(&shared_rl_tracker)),
+            )?,
+            "reasoning-supervisor",
+            Arc::clone(&llm_trace),
+        );
+        let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
+            qioqio_llm::ReasoningPhaseGuardProvider::new(raw_synth_llm, synth_guard_cfg.clone())
+                .with_supervisor_provider(Arc::clone(&synth_sup_llm)),
+        );
         let synth_llm = TracingLlmProvider::wrap(
             guarded_synth_llm,
             synth_trace_label,
@@ -637,13 +650,28 @@ pub(super) async fn exec_run_inner(
         let deep_replan_llm = if mock_script.is_none()
             && let Some(deep_chain) = super::llm_chain::resolve_deep_replan_env_llm_chain()
         {
-            let (pool, _) = super::llm_chain::build_env_llm_pool(
+            let (pool, deep_guard) = super::llm_chain::build_env_llm_pool(
                 &profile,
                 &deep_chain,
                 Some(Arc::clone(&shared_rl_tracker)),
             )?;
+            let deep_sup_fallback = deep_guard
+                .as_ref()
+                .map(|g| Arc::clone(g.inner()))
+                .unwrap_or_else(|| Arc::clone(&pool));
+            let deep_sup_llm = TracingLlmProvider::wrap(
+                super::llm_chain::build_supervisor_llm_provider(
+                    &profile,
+                    deep_sup_fallback,
+                    false,
+                    Some(Arc::clone(&shared_rl_tracker)),
+                )?,
+                "reasoning-supervisor",
+                Arc::clone(&llm_trace),
+            );
             let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
-                qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone()),
+                qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone())
+                    .with_supervisor_provider(deep_sup_llm),
             );
             Some(TracingLlmProvider::wrap(
                 guarded,
@@ -668,13 +696,28 @@ pub(super) async fn exec_run_inner(
                             .to_ascii_lowercase()
                             .as_str(),
                     );
-                let (pool, _) = super::llm_chain::build_env_llm_pool(
+                let (pool, member_guard) = super::llm_chain::build_env_llm_pool(
                     &profile,
                     &member.chain,
                     same_host.then(|| Arc::clone(&shared_rl_tracker)),
                 )?;
+                let member_sup_fallback = member_guard
+                    .as_ref()
+                    .map(|g| Arc::clone(g.inner()))
+                    .unwrap_or_else(|| Arc::clone(&pool));
+                let member_sup_llm = TracingLlmProvider::wrap(
+                    super::llm_chain::build_supervisor_llm_provider(
+                        &profile,
+                        member_sup_fallback,
+                        false,
+                        same_host.then(|| Arc::clone(&shared_rl_tracker)),
+                    )?,
+                    "reasoning-supervisor",
+                    Arc::clone(&llm_trace),
+                );
                 let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
-                    qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone()),
+                    qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone())
+                        .with_supervisor_provider(member_sup_llm),
                 );
                 let traced = TracingLlmProvider::wrap(
                     guarded,
