@@ -219,12 +219,17 @@ fn qa_nav_page_back_returns_through_modes(cx: &mut gpui_kit::TestAppContext) {
 
     // Forward is THREAD-history forward (Workspace-scoped) per `navigate_forward` —
     // it must not panic and must not leave a secondary mode active.
-    ui.click(cx, "sb-nav-fwd");
+    let forward = if ui.exists(cx, "hdr-nav-fwd") {
+        "hdr-nav-fwd"
+    } else {
+        "sb-nav-fwd"
+    };
+    ui.click(cx, forward);
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
     qa_harness::record(
         "qa_nav_forward_semantics",
         "NOTE",
-        "sb-nav-fwd is thread-history forward only; page-mode snapshots have no forward restore",
+        "Forward is thread-history only; page-mode snapshots have no forward restore",
         0,
     );
     qa.pass();
@@ -345,7 +350,7 @@ fn qa_nav_right_dock_tabs_cycle_and_close(cx: &mut gpui_kit::TestAppContext) {
     ui.click(cx, "dock-tab-close-dev");
     assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::SessionTree);
 
-    ui.click(cx, "dock-close");
+    ui.click(cx, "hdr-toggle-right-dock");
     assert!(!ui.store_read(cx, |s| s.right_dock_open));
     qa.pass();
 }
@@ -356,13 +361,18 @@ fn qa_nav_sidebar_collapse_and_reopen(cx: &mut gpui_kit::TestAppContext) {
     let ui = launch_en(cx);
     ui.assert_visible(cx, "sb-new-thread");
 
-    ui.click(cx, "sb-collapse");
+    let (collapse, reopen) = if qioqio_desktop::ui::window_drag::use_unified_top_titlebar() {
+        ("hdr-toggle-sb", "hdr-toggle-sb")
+    } else {
+        ("sb-collapse", "hdr-open-sb")
+    };
+    ui.click(cx, collapse);
     ui.render(cx);
     assert!(!ui.store_read(cx, |s| s.sidebar_open));
     ui.assert_absent(cx, "sb-new-thread");
-    ui.assert_visible(cx, "hdr-open-sb");
+    ui.assert_visible(cx, reopen);
 
-    ui.click(cx, "hdr-open-sb");
+    ui.click(cx, reopen);
     ui.render(cx);
     assert!(ui.store_read(cx, |s| s.sidebar_open));
     ui.assert_visible(cx, "sb-new-thread");
@@ -393,42 +403,18 @@ fn qa_nav_escape_closes_all_overlays(cx: &mut gpui_kit::TestAppContext) {
     ui.click(cx, "sb-project-filter");
     ui.click(cx, "sb-proj-opt-add");
     ui.assert_visible(cx, "cmd-palette-card");
-    ui.open_model_picker(cx);
-    ui.open_agent_picker(cx);
-
-    // Layered close: one Escape dismisses the focused overlay (palette) first. Repeated
-    // Escapes must eventually close every popover — DEFECT EVIDENCE (QIOQIO-QA-0002):
-    // the agent runtime picker never closes via Escape (keyboard trap); dismiss via
-    // click-outside afterwards and record the failure evidence.
-    let mut escapes = 0;
-    for _ in 0..4 {
-        if !ui.exists(cx, "cmd-palette-card")
-            && !ui.exists(cx, "cmp-model-panel")
-            && !ui.exists(cx, "pop-backend-Native")
-        {
-            break;
-        }
-        ui.press(cx, "escape");
-        escapes += 1;
-    }
+    // Quick Search is modal; dismiss it before opening a composer picker.
+    ui.press(cx, "escape");
     ui.assert_absent(cx, "cmd-palette-card");
-    ui.assert_absent(cx, "cmp-model-panel");
     assert!(!ui.store_read(cx, |s| s.command_palette_open));
+
+    ui.open_model_picker(cx);
+    ui.close_model_picker(cx);
     assert!(!ui.store_read(cx, |s| s.model_picker_open));
 
-    if ui.exists(cx, "pop-backend-Native") {
-        qa_harness::record(
-            "qa_def_0002_agent_picker_escape_keyboard_trap",
-            "FAIL",
-            &format!(
-                "agent picker popover stayed open after {escapes}+3 Escape presses (palette and \
-                 model picker closed); only click-outside dismisses it"
-            ),
-            0,
-        );
-        ui.click(cx, "cmp-card");
-    }
-    ui.assert_absent(cx, "pop-backend-Native");
+    ui.open_agent_picker(cx);
+    ui.press(cx, "escape");
+    assert!(!ui.exists(cx, "pop-backend-Native"), "Esc must dismiss the Agent picker");
     qa.pass();
 }
 
@@ -544,6 +530,6 @@ fn qa_nav_component_preview_dev_only_and_interactive(cx: &mut gpui_kit::TestAppC
     ui.click(cx, "dock-add-tab");
     ui.assert_absent(cx, "ctx-item-dock-add-dev");
     ui.press(cx, "escape");
-    ui.click(cx, "dock-close");
+    ui.click(cx, "hdr-toggle-right-dock");
     ui.assert_visible(cx, "cmp-card");
 }

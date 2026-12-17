@@ -1,6 +1,7 @@
 //! A delegated conversation owns a separate composer, focus and scroll position.
 //! It never calls the main composer's submit, slash or attachment paths.
 use super::*;
+use crate::domain::ToolStatus;
 use crate::state::app_state::child_threads::{ChildEvent, ChildKey, ChildStatus};
 use gpui_kit::AppContext as _;
 use gpui_kit::component::input::{InputEvent, Textarea};
@@ -109,7 +110,16 @@ impl ChildPage {
         let child = store.children.get(&self.key).expect("selected delegation");
         let log = self.key.entry(store).expect("active work log");
         let locale = store.active_locale();
-        let status = match child.status {
+        // Older records can have a verified completion but no usable child
+        // connection. Project that state for display; never enable sending.
+        let display_status = match (child.status, log.status) {
+            (ChildStatus::Log | ChildStatus::ReadOnly, ToolStatus::Success) => ChildStatus::Completed,
+            (ChildStatus::Log | ChildStatus::ReadOnly, ToolStatus::Failed | ToolStatus::Cancelled) => {
+                ChildStatus::Failed
+            }
+            (status, _) => status,
+        };
+        let status = match display_status {
             ChildStatus::Log => tr(locale, "Delegation record", "委派记录"),
             ChildStatus::ReadOnly => tr(locale, "Read-only", "只读"),
             ChildStatus::Live if child.is_sending() => tr(locale, "Sending…", "正在发送…"),
@@ -121,16 +131,24 @@ impl ChildPage {
             ChildStatus::Failed => tr(locale, "Stopped · Read-only", "已停止，只读"),
             ChildStatus::Disconnected => tr(locale, "Disconnected · Read-only", "连接已断开，只读"),
         };
+        // The Developer Tools sample has no session or transport. Its
+        // illustrative messages are never mixed with a live transcript.
+        let demo = store.is_dev_mode() && log.id.starts_with("inj-tool-child-demo-");
         let active = child.status == ChildStatus::Live;
+        let status = if demo && log.status == ToolStatus::Running {
+            tr(locale, "Running · Demo", "运行中（演示）")
+        } else {
+            status
+        };
         let step = child.events.iter().rev().find_map(|event| match event {
             ChildEvent::Step(n) => Some(*n),
             _ => None,
         });
-        let status_dot = match child.status {
-            ChildStatus::Live => p.status_running,
-            ChildStatus::Completed => p.success,
-            ChildStatus::Failed => p.danger,
-            _ => p.text_muted,
+        let (status_id, status_dot) = match display_status {
+            ChildStatus::Live => ("child-status-live", p.status_running),
+            ChildStatus::Completed => ("child-status-completed", p.success),
+            ChildStatus::Failed => ("child-status-stopped", p.danger),
+            _ => ("child-status-record", p.text_muted),
         };
         let heading = v_flex()
             .w_full()
@@ -158,7 +176,11 @@ impl ChildPage {
                     .gap_2()
                     .text_size(p.fonts.xs)
                     .text_color(p.text_secondary)
-                    .child(crate::ui::controls::status_label(status, p.text_secondary, status_dot, p))
+                    .child(
+                        crate::ui::controls::status_label(status, p.text_secondary, status_dot, p)
+                            .id(status_id)
+                            .test_support(),
+                    )
                     .when_some(step.filter(|_| active), |row, step| {
                         row.child(match locale {
                             Locale::ZhCn => format!("· 第 {step} 步"),
@@ -166,7 +188,10 @@ impl ChildPage {
                         })
                     }),
             );
-        let mut timeline = v_flex().w_full().min_w_0().gap_3().py_4().flex_shrink_0();
+        let mut timeline = v_flex().w_full().max_w(px(820.)).min_w_0().gap_3().py_4().flex_shrink_0();
+        if demo {
+            timeline = timeline.child(render_demo_transcript(locale, log.status, p));
+        }
         let last_message = child
             .events
             .iter()
@@ -246,11 +271,17 @@ impl ChildPage {
                 }
             };
         }
-        if !log.detail_output.is_empty() {
-            let output = serde_json::from_str::<serde_json::Value>(&log.detail_output)
+        let result = if !log.detail_output.is_empty() {
+            Some(serde_json::from_str::<serde_json::Value>(&log.detail_output)
                 .ok()
                 .and_then(|value| value.get("summary")?.as_str().map(str::to_owned))
-                .unwrap_or_else(|| log.detail_output.clone());
+                .unwrap_or_else(|| log.detail_output.clone()))
+        } else if !demo && !active && !log.summary.is_empty() {
+            Some(log.summary.clone())
+        } else {
+            None
+        };
+        if let Some(output) = result {
             timeline = timeline.child(
                 v_flex()
                     .gap_1()
@@ -262,9 +293,21 @@ impl ChildPage {
                             .text_color(p.text_secondary)
                             .child(tr(locale, "Delegation result", "委派结果")),
                     )
-                    .child(output),
+                    .id("child-delegation-result")
+                    .min_w_0()
+                    .test_support()
+                    .child(crate::ui::messages_timeline::code_block::render_selectable_markdown_chunk(
+                        app,
+                        &format!("child-result-{}", log.id),
+                        output,
+                        p.fonts.body,
+                        p.text_primary,
+                        gpui_kit::relative(1.6),
+                        p,
+                        locale,
+                    )),
             );
-        } else if child.events.is_empty() && !log.summary.is_empty() {
+        } else if !demo && child.events.is_empty() && !log.summary.is_empty() {
             timeline = timeline.child(log.summary.clone());
         }
         let send = app.clone();
@@ -371,7 +414,10 @@ impl ChildPage {
                             .w_full()
                             .items_center()
                             .px_4()
-                            .child(timeline)
+                            .child(crate::ui::document_preview::content_fade::Content::Child {
+                                key: self.key.clone(),
+                                expanded: store.child_review_expanded,
+                            }.fade(timeline))
                             .test_support(),
                     )
                     .vertical_scrollbar(&self.scroll),
@@ -399,4 +445,47 @@ fn submit(app: &Entity<AppState>, key: &ChildKey, cx: &mut App) {
         s.store.submit_child(key);
         cx.notify();
     });
+}
+
+/// Fixed, benign examples for Developer Tools. These do not create events,
+/// establish receipts, or give the sample a composer.
+fn render_demo_transcript(locale: Locale, status: ToolStatus, p: &DesktopPalette) -> impl IntoElement {
+    let message = tr(
+        locale,
+        "Can you review this outline and suggest a clearer order?",
+        "帮我看下这份提纲，章节顺序怎么排更清楚？",
+    );
+    let reply = tr(
+        locale,
+        "The examples come before readers know what the document is for. I'd start with the goal, then explain the steps and end with one example.",
+        "现在示例出现得有点早，读者还不知道这份文档要解决什么问题。建议先讲目标，再讲步骤，最后放一个完整示例。",
+    );
+    v_flex()
+        .w_full()
+        .gap_3()
+        .child(
+            v_flex()
+                .id("child-demo-prompt")
+                .test_support()
+                .w_full()
+                .items_end()
+                .gap_1()
+                .child(div().text_size(p.fonts.xs).text_color(p.text_secondary).child(tr(
+                    locale, "Main conversation · demo", "主会话 · 演示",
+                )))
+                .child(div().bg(p.bg_message_user).rounded_lg().px_3().py_2().text_size(p.fonts.body).child(message)),
+        )
+        .when(status == ToolStatus::Success, |column| {
+            column.child(
+                v_flex()
+                    .id("child-demo-reply")
+                    .test_support()
+                    .w_full()
+                    .gap_1()
+                    .child(div().text_size(p.fonts.xs).text_color(p.text_secondary).child(tr(
+                        locale, "Subagent · demo", "子智能体 · 演示",
+                    )))
+                    .child(div().text_size(p.fonts.body).child(reply)),
+            )
+        })
 }

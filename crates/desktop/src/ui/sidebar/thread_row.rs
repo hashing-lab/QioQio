@@ -90,11 +90,12 @@ pub(super) fn format_tooltip_age(last_activity_ms: i64, raw: &str, locale: Local
 }
 
 /// Borderless thread row without heavy borders:
-/// `[title (+ optional muted project subtitle)] [15px Agent icon + 4px gap + 28px dot/time / hover ···]`
+/// `[title (+ optional muted project subtitle)] [15px Agent icon + 4px gap + 28px time / hover ···]`
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_orca_thread_row(
     app_state: &Entity<AppState>,
     show_hover_details: bool,
+    reduce_motion: bool,
     rows: &SidebarRows,
     thread: &Thread,
     agent_backend: AgentBackend,
@@ -107,6 +108,7 @@ pub(super) fn render_orca_thread_row(
     density: UiDensity,
     locale: Locale,
     palette: &DesktopPalette,
+    cx: &App,
 ) -> impl IntoElement {
     let is_multi_selected = rows.register(&thread.id);
     let rows_for_click = rows.clone();
@@ -133,7 +135,12 @@ pub(super) fn render_orca_thread_row(
     let st_more = app_state.clone();
 
     let agent_name = agent_backend.display_name();
-    let status_label = thread.status.label_for(locale);
+    let status_label = match thread.status {
+        crate::domain::SessionStatus::PendingApproval => tr(locale, "Waiting for your approval", "正在等你审批"),
+        crate::domain::SessionStatus::WaitingUserInput => tr(locale, "Waiting for your input", "正在等你输入"),
+        crate::domain::SessionStatus::PlanReview => tr(locale, "Waiting for you to confirm the plan", "正在等你确认计划"),
+        status => status.label_for(locale),
+    };
     let age_display = format_sidebar_age(thread.last_activity_ms, &thread.updated_at, locale);
     let age_tooltip = format_tooltip_age(thread.last_activity_ms, &thread.updated_at, locale);
     let proj_name = project
@@ -149,8 +156,6 @@ pub(super) fn render_orca_thread_row(
         "{title_copy}\n{agent_name} · {status_label} · {age_tooltip}\n{proj_name} · {strategy}{diff_hint}"
     );
 
-    let dot_kind = SessionDotKind::from_status(thread.status);
-    let dot_color = palette.session_dot_color(thread.status);
     let row_group: SharedString = format!("wb-card-grp-{prefix}-{}", thread.id).into();
     let pal_more = *palette;
     let prefix_owned = prefix.to_string();
@@ -163,7 +168,8 @@ pub(super) fn render_orca_thread_row(
     };
     let row_scale = 1.0 + (palette.ui_scale - (16.0 / 14.0)).max(0.0) * 0.95;
     let row_h = (base_row_h * row_scale).round();
-    let age_slot_w = (30.0 * palette.ui_scale).round().max(30.0);
+    // The 22px archive and menu buttons share the age slot, not the Agent logo's slot.
+    let age_slot_w = (30.0 * palette.ui_scale).round().max(46.0);
     let right_slot_w = (22.0 + 4.0 + age_slot_w).max(54.0);
 
     let more_popover = FloatingPopover::new(ElementId::Name(
@@ -173,21 +179,15 @@ pub(super) fn render_orca_thread_row(
     .align(Align::End)
     .offset(px(4.0))
     .trigger(
-        icon_button(
+        row_icon_button(
             ElementId::Name(format!("wb-more-{prefix}-{}", thread.id).into()),
             LucideIcon::Ellipsis,
             ControlSize::Compact,
             palette,
+            cx,
         )
         .w(px(22.0))
-        .h(px(22.0))
-        .bg(if is_multi_selected {
-            palette.accent_soft
-        } else if is_active {
-            palette.bg_row_active
-        } else {
-            palette.bg_row_hover
-        }),
+        .h(px(22.0)),
     )
     .content(move |_, _, cx| {
         let pop = cx.entity();
@@ -230,7 +230,7 @@ pub(super) fn render_orca_thread_row(
                                 .gap(px(9.0))
                                 .items_center()
                                 .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                                .hover(|s| s.bg(pal_more.bg_row_hover))
+                                .hover(|s| s.bg(pal_more.action_hover()))
                                 .active(|s| s.bg(pal_more.bg_row_active))
                                 .on_click(move |_, window, cx| {
                                     let id = id_p.clone();
@@ -269,7 +269,7 @@ pub(super) fn render_orca_thread_row(
                                 .gap(px(9.0))
                                 .items_center()
                                 .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                                .hover(|s| s.bg(pal_more.bg_row_hover))
+                                .hover(|s| s.bg(pal_more.action_hover()))
                                 .active(|s| s.bg(pal_more.bg_row_active))
                                 .on_click(move |_, window, cx| {
                                     let id = id_s.clone();
@@ -302,7 +302,7 @@ pub(super) fn render_orca_thread_row(
                             .gap(px(9.0))
                             .items_center()
                             .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .hover(|s| s.bg(pal_more.action_hover()))
                             .active(|s| s.bg(pal_more.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 let id = id_m.clone();
@@ -340,7 +340,7 @@ pub(super) fn render_orca_thread_row(
                             .gap(px(9.0))
                             .items_center()
                             .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .hover(|s| s.bg(pal_more.action_hover()))
                             .active(|s| s.bg(pal_more.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 let id = id_t.clone();
@@ -375,7 +375,7 @@ pub(super) fn render_orca_thread_row(
                             .gap(px(9.0))
                             .items_center()
                             .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .hover(|s| s.bg(pal_more.action_hover()))
                             .active(|s| s.bg(pal_more.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 let pos = window.mouse_position();
@@ -406,7 +406,7 @@ pub(super) fn render_orca_thread_row(
                             .gap(px(9.0))
                             .items_center()
                             .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                            .hover(|s| s.bg(pal_more.bg_row_hover))
+                            .hover(|s| s.bg(pal_more.action_hover()))
                             .active(|s| s.bg(pal_more.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 let id = id_a.clone();
@@ -481,6 +481,8 @@ pub(super) fn render_orca_thread_row(
     h_flex()
         .id(ElementId::Name(format!("wb-card-{prefix}-{}", thread.id).into()))
         .role(gpui_kit::Role::ListItem)
+        .aria_label(title_copy.clone())
+        .aria_description(format!("{agent_name} · {status_label}"))
         .aria_selected(is_multi_selected || is_active)
         .group(row_group.clone())
         .cursor_pointer()
@@ -503,7 +505,7 @@ pub(super) fn render_orca_thread_row(
             if is_active || is_multi_selected {
                 s
             } else {
-                s.bg(palette.bg_row_hover.opacity(0.75))
+                s.bg(palette.bg_row_hover)
             }
         })
         // Dropping the builder also clears an already visible or pending GPUI tooltip.
@@ -601,7 +603,7 @@ pub(super) fn render_orca_thread_row(
                     .test_support(),
             )
         })
-        // Right scaled slot: rest shows [Agent Icon (with orbital+breathing animation when running)] + [Status/Age],
+        // Right scaled slot: rest shows [Agent icon with status] + [Age],
         // hover swaps cleanly in-place to [Quick Archive/Restore] + [···] with zero title layout jitter or `...` age clipping.
         .when(!is_multi_selected, |row| row.child(
             div()
@@ -618,8 +620,6 @@ pub(super) fn render_orca_thread_row(
                         .items_center()
                         .justify_end()
                         .gap(px(4.0))
-                        .opacity(1.0)
-                        .group_hover(row_group.clone(), |s| s.opacity(0.0))
                         .child(
                             div()
                                 .id(ElementId::Name(
@@ -631,7 +631,7 @@ pub(super) fn render_orca_thread_row(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .opacity(if is_active || is_working {
+                                .opacity(if is_active || is_working || thread.status.needs_attention() {
                                     1.0
                                 } else if is_archived {
                                     0.62
@@ -642,11 +642,9 @@ pub(super) fn render_orca_thread_row(
                                     agent_backend,
                                     thread.status,
                                     px(14.5),
-                                    if is_active {
-                                        palette.bg_row_active
-                                    } else {
-                                        palette.bg_sidebar
-                                    },
+                                    format!("wb-status-{prefix}-{}", thread.id).into(),
+                                    reduce_motion,
+                                    if is_active { palette.bg_row_active } else { palette.bg_sidebar },
                                     palette,
                                 ))
                                 .test_support(),
@@ -654,34 +652,13 @@ pub(super) fn render_orca_thread_row(
                         .child(
                             div()
                                 .w(px(age_slot_w))
+                                .group_hover(row_group.clone(), |s| s.opacity(0.0))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .child(match (dot_kind, dot_color) {
-                                    (Some(SessionDotKind::Running | SessionDotKind::Waiting), Some(color)) => div()
-                                        .id(ElementId::Name(
-                                            format!("wb-status-{prefix}-{}", thread.id).into(),
-                                        ))
-                                        .pr(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(div().size(px(6.5)).rounded_full().bg(color))
-                                        .test_support()
-                                        .into_any_element(),
-                                    (Some(SessionDotKind::Error), Some(color)) => div()
-                                        .id(ElementId::Name(
-                                            format!("wb-status-{prefix}-{}", thread.id).into(),
-                                        ))
-                                        .pr(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(div().size(px(7.0)).rounded_full().bg(color))
-                                        .test_support()
-                                        .into_any_element(),
-                                    _ => div()
+                                .child(
+                                    div()
                                         .id(ElementId::Name(
                                             format!("wb-age-{prefix}-{}", thread.id).into(),
                                         ))
@@ -690,9 +667,8 @@ pub(super) fn render_orca_thread_row(
                                         .text_size(palette.fs(11.0))
                                         .text_color(palette.text_muted)
                                         .child(age_display)
-                                        .test_support()
-                                        .into_any_element(),
-                                }),
+                                        .test_support(),
+                                ),
                         ),
                 )
                 .child(
@@ -710,7 +686,7 @@ pub(super) fn render_orca_thread_row(
                                     cx.stop_propagation();
                                 })
                                 .child(
-                                    icon_button(
+                                    row_icon_button(
                                         ElementId::Name(
                                             format!("wb-archive-{prefix}-{}", thread.id).into(),
                                         ),
@@ -721,14 +697,10 @@ pub(super) fn render_orca_thread_row(
                                         },
                                         ControlSize::Compact,
                                         palette,
+                                        cx,
                                     )
                                     .w(px(22.0))
                                     .h(px(22.0))
-                                    .bg(if is_active {
-                                        palette.bg_row_active
-                                    } else {
-                                        palette.bg_row_hover
-                                    })
                                     .tooltip(if is_archived {
                                         tr(locale, "Unarchive", "取消归档")
                                     } else {

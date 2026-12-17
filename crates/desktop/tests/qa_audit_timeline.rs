@@ -550,6 +550,65 @@ fn qa_timeline_scroll_up_and_new_message_pill(cx: &mut gpui_kit::TestAppContext)
 }
 
 #[gpui_kit::test]
+fn qa_timeline_jump_keeps_checkpoint_actions_clear_in_narrow_chinese_view(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{px, size};
+    use qioqio_desktop::domain::{DiffScope, RightDockTab};
+    use qioqio_desktop::state::PrimaryMode;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+    ui.store_update(cx, |s| {
+        s.primary_mode = PrimaryMode::Workspace;
+        s.create_thread(None, Some("离线时间线夹具".into()));
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_ui_font_size(20.0);
+        s.sidebar_open = true;
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Diff;
+        // The restore click must hit the guarded no-workspace branch, never Git.
+        assert!(s.active_workdir().is_none());
+        let thread = s.active_thread_id.clone().unwrap();
+        s.timelines.entry(thread).or_default().push(TimelineItem::CheckpointMarker {
+            id: "jump-spacing".into(),
+            turn_index: 7,
+            git_ref: "synthetic-checkpoint".into(),
+            files_changed: 8,
+            added: 42,
+            removed: 17,
+            summary: "验证狭窄会话下检查点操作不被遮挡".into(),
+        });
+        s.timeline_scrolled_up = false;
+    });
+    let restore = "cp-restore-jump-spacing";
+    let changes = "cp-diff-jump-spacing";
+    ui.assert_absent(cx, "tl-scroll-bottom");
+    let before = [ui.bounds(cx, changes), ui.bounds(cx, restore)];
+    ui.store_update(cx, |s| s.timeline_scrolled_up = true);
+    let jump = ui.find(cx, "tl-scroll-bottom");
+    assert_eq!(jump.label(), Some("回到底部"));
+    for (id, original) in [changes, restore].into_iter().zip(before) {
+        ui.assert_visible(cx, id);
+        let action = ui.bounds(cx, id);
+        assert_eq!(action, original, "{id} moved when the button appeared");
+        assert!(action.right() <= jump.bounds().left(), "{id} overlaps jump: {action:?} vs {:?}", jump.bounds());
+    }
+
+    ui.set_composer_text(cx, "未发送的草稿");
+    ui.click(cx, changes);
+    assert!(matches!(ui.store_read(cx, |s| s.diff_scope.clone()), DiffScope::Checkpoint(7)));
+    ui.click(cx, restore);
+    assert!(ui.store_read(cx, |s| s.toasts.iter().any(|t| {
+        t.detail.as_deref().is_some_and(|d| d.contains("synthetic-checkpoint"))
+    })));
+    ui.click(cx, "tl-scroll-bottom");
+    ui.render(cx);
+    ui.assert_absent(cx, "tl-scroll-bottom");
+    assert_eq!(ui.composer_text(cx), "未发送的草稿");
+}
+
+#[gpui_kit::test]
 fn qa_timeline_60_turns_render_performance(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_timeline_60_turns_render_performance");
     let ui = launch_en_empty(cx);

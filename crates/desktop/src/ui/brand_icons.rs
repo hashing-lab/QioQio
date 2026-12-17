@@ -7,9 +7,11 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    AnyElement, AssetSource, Easing, Hsla, IntoElement as _, ParentElement as _, Pixels, Result,
+    Animation, AnimationExt as _, AnyElement, AssetSource, Easing, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, Pixels, Result,
     SharedString, Styled as _, TimedTransformation, Transformation, div, point, px, rgb, svg,
 };
 
@@ -262,125 +264,163 @@ pub fn render_agent_runtime_icon(
     render_brand_icon(BrandIcon::for_agent_backend(backend), size_px, palette)
 }
 
-/// Wide 5:1 horizontal feathered fade veil SVG (`120×24`) for actively running sessions.
-/// Outer 20% wings stay at `stop-opacity="0"` so translating across `[-2w, +2w]` guarantees
-/// 100% overlap with the clipped icon box at frame 0 (never culled, strictly ordered above the
-/// base icon, and 100% crisp under `App::reduce_motion()`) while sweeping a smooth left-to-right
-/// fade-out and left-to-right fade-in across the Agent icon.
+/// Original left-to-right feathered fade, tinted with the conversation row background.
 const AGENT_SWEEP_FADE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 24"><defs><linearGradient id="f" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="black" stop-opacity="0"/><stop offset="20%" stop-color="black" stop-opacity="0"/><stop offset="42%" stop-color="black" stop-opacity="0.86"/><stop offset="50%" stop-color="black" stop-opacity="0.90"/><stop offset="58%" stop-color="black" stop-opacity="0.86"/><stop offset="80%" stop-color="black" stop-opacity="0"/><stop offset="100%" stop-color="black" stop-opacity="0"/></linearGradient></defs><rect x="0" y="0" width="120" height="24" fill="url(#f)"/></svg>"#;
 
-/// Calm 24x24 ring SVG for sessions waiting on user approval or input.
-const AGENT_WAITING_HALO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="10.2" stroke="currentColor" stroke-width="1.6"/></svg>"#;
+const PI_SWEEP_TERMINAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>"#;
 
-/// Fallback `>_` terminal vector SVG for `AgentBackend::AcpPi` so it participates in
-/// `Svg::with_timed_transformation` identically to every other brand SVG.
-const PI_TERMINAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>"#;
+/// A bare question glyph, without the outer circle of the standard help icon.
+const AGENT_WAITING_QUESTION_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 3.8C3.6 2.4 4.6 1.7 6 1.7c1.5 0 2.6.9 2.6 2.2C8.6 6 6 6 6 7.7"/><circle cx="6" cy="10" r=".9" fill="currentColor" stroke="none"/></svg>"#;
 
-fn brand_svg_element(brand: BrandIcon, size_px: Pixels, palette: &DesktopPalette) -> gpui_kit::Svg {
-    let base = if let Some(path) = brand.svg_path() {
-        svg().path(path)
-    } else {
-        svg().data(PI_TERMINAL_SVG)
-    };
-    base.size(size_px)
-        .flex_shrink_0()
-        .text_color(brand.tint(palette))
-}
-
-/// Renders an Agent Runtime icon with zero-re-render, GPU-composited activity motion:
-/// - **Running** (`Thinking | Streaming | RunningTools`): smooth directional left-to-right
-///   fade-out → fade-in sweep across the upright brand icon (`1700ms`, 30 FPS cap), tinted with
-///   `surface_bg` so the fade dissolves cleanly into the row background in every theme.
-/// - **Waiting** (`PendingApproval | WaitingUserInput | PlanReview`): calm amber breathing ring
-///   around the static brand icon (distinct from active execution).
-/// - **Idle / Completed / Error**: clean static brand icon at zero animation cost.
+/// Corner badges stay legible; only the waiting ripple or the error glyph moves.
 pub fn render_agent_runtime_icon_with_activity(
     backend: AgentBackend,
     status: SessionStatus,
     size_px: Pixels,
+    status_id: SharedString,
+    reduce_motion: bool,
     surface_bg: Hsla,
     palette: &DesktopPalette,
 ) -> AnyElement {
-    let brand = BrandIcon::for_agent_backend(backend);
-    match status {
-        SessionStatus::Thinking | SessionStatus::Streaming | SessionStatus::RunningTools => {
-            let box_w = f32::from(size_px) + 2.0;
-            let travel = box_w * 2.0;
-            let sweep_anim = TimedTransformation::new(Duration::from_millis(1700))
-                .from(Transformation::translate(point(px(-travel), px(0.0))))
-                .to(Transformation::translate(point(px(travel), px(0.0))))
-                .with_translation_easing(Easing::Linear)
-                .with_max_fps(30.0);
-
-            div()
-                .size(px(box_w))
-                .relative()
-                .overflow_hidden()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(brand_svg_element(brand, size_px, palette))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .data(AGENT_SWEEP_FADE_SVG)
-                                .w(px(box_w * 5.0))
-                                .h(px(box_w))
-                                .flex_shrink_0()
-                                .text_color(surface_bg)
-                                .with_timed_transformation(sweep_anim),
-                        ),
-                )
-                .into_any_element()
-        }
-        SessionStatus::PendingApproval
-        | SessionStatus::WaitingUserInput
-        | SessionStatus::PlanReview => {
-            let halo_anim = TimedTransformation::new(Duration::from_millis(2200))
-                .from(Transformation::alpha(0.24))
-                .to(Transformation::alpha(0.68))
-                .with_easing(Easing::EaseInOut)
-                .alternate()
-                .with_max_fps(30.0);
-            let inner_sz = px((f32::from(size_px) - 2.0).max(11.5));
-            let ring_sz = px((f32::from(size_px) + 5.5).max(20.0));
-
-            div()
-                .size(ring_sz)
-                .relative()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .data(AGENT_WAITING_HALO_SVG)
-                                .size(ring_sz)
-                                .text_color(palette.warning)
-                                .with_timed_transformation(halo_anim),
-                        ),
-                )
-                .child(brand_svg_element(brand, inner_sz, palette))
-                .into_any_element()
-        }
-        SessionStatus::Idle | SessionStatus::Completed | SessionStatus::Error => {
-            render_brand_icon(brand, size_px, palette)
-        }
+    let animate_sweep = status.is_active_work() && !reduce_motion;
+    let logo = if animate_sweep && backend == AgentBackend::AcpPi {
+        svg().data(PI_SWEEP_TERMINAL_SVG).size(size_px).flex_shrink_0()
+            .text_color(BrandIcon::Pi.tint(palette)).into_any_element()
+    } else {
+        render_agent_runtime_icon(backend, size_px, palette)
+    };
+    if matches!(status, SessionStatus::Idle | SessionStatus::Completed) {
+        return logo;
     }
+
+    let badge = |kind: &str| {
+        div()
+            .id(ElementId::Name(format!("{status_id}-{kind}").into()))
+            .absolute()
+            .right(px(0.0))
+            .bottom(px(0.0))
+    };
+    let effect = if animate_sweep {
+        let box_w = size_px + px(2.0);
+        let travel = box_w * 2.0;
+        let sweep = TimedTransformation::new(Duration::from_millis(1700))
+            .from(Transformation::translate(point(-travel, px(0.0))))
+            .to(Transformation::translate(point(travel, px(0.0))))
+            .with_translation_easing(Easing::Linear)
+            .with_max_fps(30.0);
+        div()
+            .id(ElementId::Name(format!("{status_id}-sweep").into()))
+            .absolute()
+            .left(px(1.75))
+            .top(px(1.75))
+            .size(box_w)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .data(AGENT_SWEEP_FADE_SVG)
+                    .w(box_w * 5.0)
+                    .h(box_w)
+                    .flex_shrink_0()
+                    .text_color(surface_bg)
+                    .with_timed_transformation(sweep),
+            )
+            .test_support()
+            .into_any_element()
+    } else if status.is_active_work() {
+        badge("still").w(px(6.0)).h(px(2.5)).rounded_full().bg(palette.status_running).test_support().into_any_element()
+    } else if status == SessionStatus::Error {
+        let mark = div()
+            .id(ElementId::Name(format!("{status_id}-error-mark").into()))
+            .relative()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(0.9))
+            .child(div().w(px(1.8)).h(px(4.1)).rounded_full().bg(surface_bg))
+            .child(div().size(px(1.8)).rounded_full().bg(surface_bg))
+            .test_support();
+        let mark = if reduce_motion {
+            mark.into_any_element()
+        } else {
+            mark.with_animation(
+                ElementId::Name(format!("{status_id}-error-nudge").into()),
+                Animation::new(Duration::from_millis(2100)).repeat().with_max_fps(24.0),
+                |this, phase| {
+                    let nudge = (phase / 0.32).min(1.0);
+                    this.top(px(-1.8 * (std::f32::consts::PI * nudge).sin().max(0.0)))
+                },
+            ).into_any_element()
+        };
+        badge("error")
+            .right(px(-1.0))
+            .bottom(px(-1.0))
+            .size(px(12.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(palette.danger)
+            .child(mark)
+            .test_support()
+            .into_any_element()
+    } else {
+        let waiting = palette.session_waiting_accent();
+        let badge_size = px(12.0);
+        let ripple = || {
+            div()
+                .id(ElementId::Name(format!("{status_id}-waiting-ripple").into()))
+                .absolute()
+                .rounded_full()
+                .border_1()
+                .test_support()
+                .with_animation(
+                    ElementId::Name(format!("{status_id}-waiting-motion").into()),
+                    Animation::new(Duration::from_millis(1700)).repeat().with_max_fps(24.0),
+                    move |this, phase| {
+                        let spread = px(2.5 * phase);
+                        this.size(badge_size + spread * 2.0)
+                            .right(-spread)
+                            .bottom(-spread)
+                            .border_color(waiting.opacity(0.38 * (1.0 - phase)))
+                    },
+                )
+        };
+        badge("waiting")
+            .right(px(-1.0))
+            .bottom(px(-1.0))
+            .size(badge_size)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(waiting)
+            .children((!reduce_motion).then(ripple))
+            .child(
+                div()
+                    .id(ElementId::Name(format!("{status_id}-waiting-question").into()))
+                    .size(px(9.0))
+                    .child(svg().data(AGENT_WAITING_QUESTION_SVG).size(px(9.0)).text_color(surface_bg))
+                    .test_support(),
+            )
+            .test_support()
+            .into_any_element()
+    };
+
+    div()
+        .id(ElementId::Name(status_id))
+        .size(size_px + px(5.5))
+        .relative()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(logo)
+        .child(effect)
+        .test_support()
+        .into_any_element()
 }
 
 #[cfg(test)]

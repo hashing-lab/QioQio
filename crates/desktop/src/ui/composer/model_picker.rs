@@ -409,7 +409,15 @@ pub(super) fn build_model_popover(
                         } else {
                             gpui_kit::transparent_black()
                         })
-                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .hover(|s| {
+                            // Never paint the floating surface's own color over the model row.
+                            let hover_bg = if selected || palette.bg_row_hover == palette.bg_surface_elevated {
+                                palette.bg_row_active
+                            } else {
+                                palette.bg_row_hover
+                            };
+                            s.bg(hover_bg)
+                        })
                     })
                     .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
                     .on_click(move |_, window, cx| {
@@ -514,7 +522,7 @@ pub(super) fn build_model_popover(
                                     .rounded_md()
                                     .items_center()
                                     .justify_center()
-                                    .hover(|s| s.bg(palette.bg_surface_elevated))
+                                    .hover(|s| s.bg(palette.action_hover()))
                                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -710,7 +718,7 @@ pub(super) fn build_model_popover(
                                                     } else {
                                                         gpui_kit::transparent_black()
                                                     })
-                                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                                    .hover(|s| s.bg(palette.action_hover()))
                                                     .tooltip(move |window, cx| {
                                                         Tooltip::new(tr(
                                                             locale,
@@ -751,7 +759,7 @@ pub(super) fn build_model_popover(
                                                     } else {
                                                         gpui_kit::transparent_black()
                                                     })
-                                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                                    .hover(|s| s.bg(palette.action_hover()))
                                                     .tooltip(move |window, cx| {
                                                         Tooltip::new(t(
                                                             locale,
@@ -861,7 +869,7 @@ pub(super) fn build_model_popover(
                                                                         )
                                                                     })
                                                                     .hover(|s| {
-                                                                        s.bg(palette.bg_row_hover)
+                                                                        s.bg(palette.action_hover())
                                                                     })
                                                                     .tooltip(move |window, cx| {
                                                                         Tooltip::new(
@@ -943,7 +951,7 @@ pub(super) fn build_model_popover(
                                                                         )
                                                                     })
                                                                     .hover(|s| {
-                                                                        s.bg(palette.bg_row_hover)
+                                                                        s.bg(palette.action_hover())
                                                                     })
                                                                     .tooltip(move |window, cx| {
                                                                         Tooltip::new(
@@ -1052,7 +1060,7 @@ pub(super) fn build_model_popover(
                                                                 gpui_kit::transparent_black()
                                                             })
                                                             .hover(|s| {
-                                                                s.bg(palette.bg_row_hover)
+                                                                s.bg(palette.action_hover())
                                                                     .opacity(0.95)
                                                             })
                                                             .tooltip(move |window, cx| {
@@ -1157,12 +1165,13 @@ pub(super) fn build_model_popover(
                                                 bar.child(
                                                     h_flex()
                                                         .id("mdl-search-clear")
+                                                        .test_support()
                                                         .cursor_pointer()
                                                         .size(px(20.0))
                                                         .rounded_md()
                                                         .items_center()
                                                         .justify_center()
-                                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                                        .hover(|s| s.bg(palette.action_hover()))
                                                         .on_click(move |_, window, cx| {
                                                             search_clear.update(cx, |i, cx| {
                                                                 i.set_value("", window, cx);
@@ -1191,7 +1200,7 @@ pub(super) fn build_model_popover(
                                                         .rounded_md()
                                                         .items_center()
                                                         .justify_center()
-                                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                                        .hover(|s| s.bg(palette.action_hover()))
                                                         .tooltip(move |window, cx| {
                                                             Tooltip::new(acp_refresh_tip.clone())
                                                                 .build(window, cx)
@@ -1649,7 +1658,7 @@ pub(super) fn build_model_popover(
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_md()
-                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                    .hover(|s| s.bg(palette.action_hover()))
                                     .on_click(move |_, window, cx| {
                                         st_settings.update(cx, |s, cx| {
                                             s.store.resources_tab = ResourcesTab::Providers;

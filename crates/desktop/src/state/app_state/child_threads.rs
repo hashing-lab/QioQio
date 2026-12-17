@@ -360,6 +360,7 @@ impl DesktopStore {
         self.children.selected = Some(key);
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::ChildConversation;
+        self.child_review_expanded = false;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
         true

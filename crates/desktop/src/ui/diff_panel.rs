@@ -99,16 +99,15 @@ pub fn render_diff_panel(
         .min_h_0()
         .w_full()
         .overflow_hidden()
+        .bg(palette.bg_canvas)
         // Diff Toolbar (two compact rows so narrow dock widths never overlap diffstat/actions)
         .child(
             v_flex()
                 .w_full()
                 .min_w_0()
                 .px_3()
-                .py_2()
-                .gap_1p5()
-                .border_b_1()
-                .border_color(palette.border_subtle)
+                .pt_1p5()
+                .gap_1()
                 .child(
                     h_flex()
                         .w_full()
@@ -124,8 +123,7 @@ pub fn render_diff_panel(
                                 .gap_1p5()
                                 .overflow_hidden()
                                 .child(
-                                    div()
-                                        .flex_1()
+                                    h_flex()
                                         .min_w_0()
                                         .overflow_hidden()
                                         .child(
@@ -152,7 +150,7 @@ pub fn render_diff_panel(
                                     action_button(
                                         "diff-scope-cycle",
                                         scope.label_for(locale),
-                                        ControlTone::Secondary,
+                                        ControlTone::Ghost,
                                         ControlSize::Compact,
                                         palette,
                                     )
@@ -203,13 +201,13 @@ pub fn render_diff_panel(
                             vec![
                                 SegmentedOption {
                                     id: ElementId::Name("diff-mode-unified".into()),
-                                    label: t(locale, UiText::DiffUnified).into(),
+                                    label: tr(locale, "Unified", "单栏").into(),
                                     icon: None,
                                 },
                                 SegmentedOption {
                                     id: ElementId::Name("diff-mode-split".into()),
-                                    label: t(locale, UiText::DiffSplit).into(),
-                                    icon: Some(LucideIcon::Columns2),
+                                    label: tr(locale, "Split", "双栏").into(),
+                                    icon: None,
                                 },
                             ],
                             usize::from(mode == DiffViewMode::Split),
@@ -250,7 +248,7 @@ pub fn render_diff_panel(
                                     action_button(
                                         "diff-commit-btn",
                                         t(locale, UiText::DiffCommitBtn),
-                                        ControlTone::Primary,
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )
@@ -283,10 +281,13 @@ pub fn render_diff_panel(
         .when(!visible_files.is_empty(), |col| {
             col.child(
                 v_flex()
-                    .p_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(palette.border_subtle)
+                    .px_2()
+                    .py_1()
+                    .gap_0p5()
+                    .h(palette.fs(30.) * visible_files.len().min(4) as f32 + px(8.))
+                    .flex_shrink_0()
+                    .overflow_y_scrollbar()
+                    .id("diff-changed-files")
                     .children(visible_files.iter().map(|file| {
                     let is_sel = active_file.as_ref().is_some_and(|af| af.id == file.id);
                     let fid_sel = file.id.clone();
@@ -313,7 +314,9 @@ pub fn render_diff_panel(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .bg(if is_sel {
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .bg(if is_sel && visible_files.len() > 1 {
                             palette.bg_row_active
                         } else {
                             gpui_kit::transparent_black()
@@ -331,6 +334,7 @@ pub fn render_diff_panel(
                                 .items_center()
                                 .gap_1p5()
                                 .flex_1()
+                                .min_w_0()
                                 .overflow_hidden()
                                 .child(
                                     div()
@@ -351,6 +355,8 @@ pub fn render_diff_panel(
                                         palette,
                                     )
                                     .text_color(palette.text_primary)
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .min_w_0()
                                     .truncate(),
                                 ),
                         )
@@ -377,11 +383,7 @@ pub fn render_diff_panel(
                                         .px_1p5()
                                         .py_0p5()
                                         .rounded_sm()
-                                        .bg(if file.staged {
-                                            palette.success_soft
-                                        } else {
-                                            palette.bg_surface
-                                        })
+                                        .hover(|style| style.bg(palette.bg_row_active))
                                         .text_size(palette.fs(10.0))
                                         .text_color(if file.staged {
                                             palette.success
@@ -468,8 +470,8 @@ pub fn render_diff_panel(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .p_2p5()
-                .gap_3()
+                .min_w_0()
+                .gap_2()
                 .overflow_y_scrollbar()
                 .id("diff-hunks-scroll")
                 .child(render_diff_file_hunks(

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use gpui_kit::AnimationExt as _;
 use crate::domain::{ProjectId, SidebarOrganizeMode, SidebarSortOrder};
 use crate::state::SettingsTab;
 use crate::ui::command_palette::prompt_open_local_folder;
@@ -157,7 +158,7 @@ pub(super) fn render_project_section_bar(
                                 .gap(px(9.0))
                                 .items_center()
                                 .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                                .hover(|s| s.bg(pal_pop.bg_row_hover))
+                                .hover(|s| s.bg(pal_pop.action_hover()))
                                 .active(|s| s.bg(pal_pop.bg_row_active))
                                 .on_click(move |_, window, cx| {
                                     pop_add.update(cx, |p, cx| p.dismiss(window, cx));
@@ -192,7 +193,7 @@ pub(super) fn render_project_section_bar(
                                 .gap(px(9.0))
                                 .items_center()
                                 .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-                                .hover(|s| s.bg(pal_pop.bg_row_hover))
+                                .hover(|s| s.bg(pal_pop.action_hover()))
                                 .active(|s| s.bg(pal_pop.bg_row_active))
                                 .on_click(move |_, window, cx| {
                                     pop_m.update(cx, |p, cx| p.dismiss(window, cx));
@@ -485,7 +486,7 @@ fn add_project_menu_row(
         .gap(px(9.0))
         .items_center()
         .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
-        .hover(move |s| s.bg(pal.bg_row_hover))
+        .hover(move |s| s.bg(pal.action_hover()))
         .active(move |s| s.bg(pal.bg_row_active))
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(
@@ -551,6 +552,7 @@ pub(super) fn render_project_grouped_threads(
                 render_orca_thread_row(
                     app_state,
                     store.active_context_menu.is_none(),
+                    cx.reduce_motion(),
                     rows,
                     thread,
                     store.thread_agent_backend(&thread.id),
@@ -563,6 +565,7 @@ pub(super) fn render_project_grouped_threads(
                     density,
                     locale,
                     palette,
+                    cx,
                 )
             }))
             .test_support()
@@ -675,7 +678,7 @@ pub(super) fn render_project_grouped_threads(
                         .gap_2()
                         .items_center()
                         .rounded(palette.controls.radius_md)
-                        .hover(|s| s.bg(palette.bg_row_hover.opacity(0.65)))
+                        .hover(|s| s.bg(palette.bg_row_hover))
                         .on_click(move |_, _, cx| {
                             let pid = pid_toggle.clone();
                             st_toggle.update(cx, |s, cx| {
@@ -829,11 +832,12 @@ pub(super) fn render_project_grouped_threads(
                                     cx.stop_propagation();
                                 })
                                 .child(
-                                    icon_button(
+                                    row_icon_button(
                                         ElementId::Name(format!("sb-proj-new-{}", proj.id).into()),
                                         LucideIcon::Plus,
                                         ControlSize::Compact,
                                         palette,
+                                        cx,
                                     )
                                     .w(px(22.0))
                                     .h(px(22.0))
@@ -860,6 +864,7 @@ pub(super) fn render_project_grouped_threads(
                         render_orca_thread_row(
                             app_state,
                             store.active_context_menu.is_none(),
+                            cx.reduce_motion(),
                             rows,
                             thread,
                             store.thread_agent_backend(&thread.id),
@@ -872,6 +877,7 @@ pub(super) fn render_project_grouped_threads(
                             density,
                             locale,
                             palette,
+                            cx,
                         )
                     }))
                     .when(show_more_toggle, |g| {
@@ -885,7 +891,7 @@ pub(super) fn render_project_grouped_threads(
                                 .pr(px(8.0))
                                 .items_center()
                                 .rounded(palette.controls.radius_md)
-                                .hover(|s| s.bg(palette.bg_row_hover.opacity(0.6)))
+                                .hover(|s| s.bg(palette.bg_row_hover))
                                 .on_click(move |_, _, cx| {
                                     let pid = pid_more.clone();
                                     st_more.update(cx, |s, cx| {
@@ -917,6 +923,11 @@ pub(super) fn render_project_grouped_threads(
                     })
                 })
                 .test_support()
+                .with_animation(
+                    ElementId::Name(format!("project-reveal-{}-{}-{}", proj.id, proj.collapsed, is_expanded_list).into()),
+                    motion::navigation_fade(cx.reduce_motion()),
+                    |group, delta| group.opacity(motion::incoming_opacity(delta)),
+                )
         }))
         .when(!orphan_threads.is_empty(), |col| {
             col.child(
@@ -937,6 +948,7 @@ pub(super) fn render_project_grouped_threads(
                         render_orca_thread_row(
                             app_state,
                             store.active_context_menu.is_none(),
+                            cx.reduce_motion(),
                             rows,
                             thread,
                             store.thread_agent_backend(&thread.id),
@@ -949,6 +961,7 @@ pub(super) fn render_project_grouped_threads(
                             density,
                             locale,
                             palette,
+                            cx,
                         )
                     })),
             )

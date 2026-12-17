@@ -2,18 +2,18 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window,
-    px,
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    Styled as _, Window, px,
 };
 
 use crate::domain::RightDockTab;
 use crate::i18n::{Locale, tr};
 use crate::theme::DesktopPalette;
 use crate::ui::blackboard::{BlackboardInputs, render_blackboard_panel};
-use crate::ui::controls::{ControlSize, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 use crate::ui::dev_panel::render_dev_panel;
 use crate::ui::diff_panel::render_diff_panel;
 use crate::ui::file_tree_panel::render_file_tree_panel;
@@ -25,8 +25,10 @@ use super::session_tree::render_session_tree_panel;
 pub(super) struct RightDockFrame {
     pub(super) right_dock_tab: RightDockTab,
     pub(super) show_dev_tools: bool,
+    pub(super) file_preview: Option<bool>,
     pub(super) diff_review_expanded: bool,
     pub(super) blackboard_expanded: bool,
+    pub(super) child_review_expanded: bool,
     pub(super) locale: Locale,
 }
 
@@ -41,13 +43,41 @@ impl DesktopShell {
         let RightDockFrame {
             right_dock_tab,
             show_dev_tools,
+            file_preview,
             diff_review_expanded,
             blackboard_expanded,
+            child_review_expanded,
             locale,
         } = frame;
-        let st_dock_close = self.app_state.clone();
-        let st_diff_review = self.app_state.clone();
-        let st_bb_review = self.app_state.clone();
+        let expansion = match right_dock_tab {
+            RightDockTab::Files => file_preview.map(|expanded| {
+                (
+                    "dock-file-preview-toggle",
+                    expanded,
+                    tr(locale, "Open preview in main area", "在主区展开预览"),
+                )
+            }),
+            RightDockTab::Diff => Some((
+                "dock-diff-review-toggle",
+                diff_review_expanded,
+                tr(locale, "Expand diff review", "展开审查"),
+            )),
+            RightDockTab::Blackboard => Some((
+                "dock-bb-expand-toggle",
+                blackboard_expanded,
+                tr(
+                    locale,
+                    "Expand Blackboard workspace",
+                    "宽屏展开黑板（矩阵/因果图）",
+                ),
+            )),
+            RightDockTab::ChildConversation => Some((
+                "dock-child-view-toggle",
+                child_review_expanded,
+                tr(locale, "Expand child conversation", "展开子会话"),
+            )),
+            _ => None,
+        };
 
         v_flex()
             .id("ws-right-dock")
@@ -65,7 +95,7 @@ impl DesktopShell {
             .border_color(palette.border_subtle)
             .child(
                 h_flex()
-                    .h(px(41.0))
+                    .h(palette.controls.default_h + px(12.))
                     .pl_2()
                     .pr_2()
                     .items_center()
@@ -77,101 +107,65 @@ impl DesktopShell {
                         &self.app_state,
                         palette,
                         &self.right_tabs_scroll,
+                        &self.right_dock_add_focus,
+                        &self.right_dock_toggle_focus,
                         show_dev_tools,
                         cx,
                     ))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .when(right_dock_tab == RightDockTab::Diff, |row| {
-                                let label = if diff_review_expanded {
-                                    tr(locale, "Return to split view (Esc)", "返回分栏（Esc）")
-                                } else {
-                                    tr(locale, "Expand diff review", "展开审查")
-                                };
-                                row.child(
-                                    icon_button(
-                                        "dock-diff-review-toggle",
-                                        if diff_review_expanded {
-                                            LucideIcon::Minimize2
-                                        } else {
-                                            LucideIcon::Maximize2
-                                        },
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
+                    .when_some(expansion, |header, (id, expanded, expand_label)| {
+                        let (icon, label) = if expanded {
+                            (
+                                LucideIcon::Minimize2,
+                                tr(locale, "Return to split view (Esc)", "返回分栏（Esc）"),
+                            )
+                        } else {
+                            (LucideIcon::Maximize2, expand_label)
+                        };
+                        let state = self.app_state.clone();
+                        let shell = self.focus_handle.clone();
+                        let toggle = if right_dock_tab == RightDockTab::Files {
+                            let caption = if expanded {
+                                tr(locale, "Split", "返回分栏")
+                            } else {
+                                tr(locale, "Expand", "展开")
+                            };
+                            action_button(id, caption, ControlTone::Ghost, ControlSize::Compact, palette)
+                                .icon(Icon::new(icon).size(palette.controls.icon_sm))
+                                .px_1p5()
+                        } else {
+                            icon_button(id, icon, ControlSize::Compact, palette)
+                        };
+                        header.child(
+                            h_flex().ml_2().flex_shrink_0().child(
+                                toggle
+                                    .aria_expanded(expanded)
                                     .accessibility_label(label)
                                     .tooltip(label)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            st_diff_review.update(cx, |s, cx| {
-                                                s.store.diff_review_expanded =
-                                                    !s.store.diff_review_expanded;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                )
-                            })
-                            .when(right_dock_tab == RightDockTab::Blackboard, |row| {
-                                let label = if blackboard_expanded {
-                                    tr(locale, "Return to split view (Esc)", "返回分栏（Esc）")
-                                } else {
-                                    tr(
-                                        locale,
-                                        "Expand Blackboard workspace",
-                                        "宽屏展开黑板（矩阵/因果图）",
-                                    )
-                                };
-                                row.child(
-                                    icon_button(
-                                        "dock-bb-expand-toggle",
-                                        if blackboard_expanded {
-                                            LucideIcon::Minimize2
-                                        } else {
-                                            LucideIcon::Maximize2
-                                        },
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .accessibility_label(label)
-                                    .tooltip(label)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            st_bb_review.update(cx, |s, cx| {
-                                                s.store.blackboard_expanded =
-                                                    !s.store.blackboard_expanded;
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                )
-                            })
-                            .child(gpui_kit::div().h_4().w(px(1.)).bg(palette.border_subtle))
-                            .child(
-                                icon_button(
-                                    "dock-close",
-                                    LucideIcon::X,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                .accessibility_label(tr(
-                                    locale,
-                                    "Close right sidebar",
-                                    "关闭右侧栏",
-                                ))
-                                .tooltip(tr(locale, "Close right sidebar", "关闭右侧栏"))
-                                .on_click(move |_, _, cx| {
-                                    st_dock_close.update(cx, |s, cx| {
-                                        s.store.right_dock_open = false;
-                                        s.store.diff_review_expanded = false;
-                                        s.store.blackboard_expanded = false;
-                                        cx.notify();
-                                    });
-                                }),
+                                    .on_click(move |_, window, cx| {
+                                        // Never leave focus in the now-hidden composer.
+                                        shell.focus(window, cx);
+                                        state.update(cx, |s, cx| {
+                                            match right_dock_tab {
+                                                RightDockTab::Files => {
+                                                    s.store.set_file_preview_expanded(!expanded)
+                                                }
+                                                RightDockTab::Diff => {
+                                                    s.store.diff_review_expanded = !expanded
+                                                }
+                                                RightDockTab::Blackboard => {
+                                                    s.store.blackboard_expanded = !expanded
+                                                }
+                                                RightDockTab::ChildConversation => {
+                                                    s.store.child_review_expanded = !expanded
+                                                }
+                                                _ => return,
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
                             ),
-                    ),
+                        )
+                    }),
             )
             .child(
                 v_flex()
@@ -242,6 +236,7 @@ impl DesktopShell {
                             }
                         },
                         ElementId::Name(format!("anim-dock-{right_dock_tab:?}").into()),
+                        cx.reduce_motion(),
                     )),
             )
     }

@@ -145,7 +145,7 @@ fn qa_layout_right_dock_open_narrow_window(cx: &mut gpui_kit::TestAppContext) {
     assert_in_viewport(&ui, cx, "dock-tab-files", vp, "dock tab files");
     assert_in_viewport(&ui, cx, "cmp-send-circle", vp, "send with dock open");
     assert_in_viewport(&ui, cx, "cmp-ctx-ring-btn", vp, "ctx ring with dock open");
-    ui.click(cx, "dock-close");
+    ui.click(cx, "hdr-toggle-right-dock");
     ui.render(cx);
     ui.assert_absent(cx, "dock-tab-files");
     qa.pass();

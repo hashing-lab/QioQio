@@ -531,6 +531,11 @@ pub(super) fn render_composer_popup(
                     .gap(px(2.0))
                     .children(rows),
             )
+            .child(crate::ui::controls::scroll_bottom_fade(
+                popup_scroll,
+                palette.bg_surface_elevated,
+                px(if hints.any() { 0.0 } else { crate::ui::controls::FLOATING_BUBBLE_RADIUS - 1.0 }),
+            ))
             .vertical_scrollbar(popup_scroll)
             .into_any_element()
     };

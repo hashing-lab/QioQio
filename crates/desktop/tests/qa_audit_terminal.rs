@@ -210,3 +210,30 @@ fn qa_tree_events_rows_from_active_session(cx: &mut gpui_kit::TestAppContext) {
     );
     qa.pass();
 }
+
+#[gpui_kit::test]
+fn qa_term_header_has_no_directory_label(cx: &mut gpui_kit::TestAppContext) {
+    let ui = UiDriver::launch(cx);
+    ui.store_update(cx, |s| {
+        s.terminal_open = true;
+        s.terminals.truncate(1);
+        s.active_terminal_idx = 0;
+    });
+    for count in [1, 2] {
+        if count == 2 {
+            // Store-only fixture; the live "+" action would start a PTY.
+            ui.store_update(cx, |s| s.add_terminal_tab());
+        }
+        for language in [LanguagePreference::ZhCn, LanguagePreference::EnUs] {
+            ui.store_update(cx, |s| s.set_language(language));
+            ui.render(cx);
+            assert_eq!(ui.store_read(cx, |s| s.terminals.len()), count);
+            for idx in 0..count {
+                ui.assert_visible(cx, format!("term-tab-{idx}"));
+            }
+            ui.assert_visible(cx, "term-add-tab");
+            ui.assert_visible(cx, "term-drawer-hide");
+            assert!(!ui.exists(cx, "term-working-directory"));
+        }
+    }
+}

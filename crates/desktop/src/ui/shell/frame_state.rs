@@ -3,6 +3,7 @@
 use gpui_kit::{Context, Focusable as _, Window, px};
 
 use crate::i18n::{Locale, UiText, t, tr};
+use crate::state::PrimaryMode;
 use crate::theme::{
     DesktopPalette, ResolvedUiTypography, apply_desktop_theme_resolved,
     apply_typography_to_gpui_theme, probe_optical_text_metrics, rem_size_for_ui_font,
@@ -23,6 +24,7 @@ impl DesktopShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PreparedFrame {
+        self.reset_inactive_settings_search(window, cx);
         // Adapt legacy entry points (including deep links and shortcuts) into the
         // same tab model as explicit clicks on the right dock strip.
         self.app_state.update(cx, |state, cx| {
@@ -32,6 +34,13 @@ impl DesktopShell {
         });
         {
             let store = &self.app_state.read(cx).store;
+            let terminal = store.terminal_open.then_some((store.active_terminal_idx, store.terminals.len()));
+            if terminal != self.last_terminal_tab {
+                if let Some((index, count)) = terminal && index < count {
+                    self.terminal_tabs_scroll.scroll_to_item(index);
+                }
+                self.last_terminal_tab = terminal;
+            }
             let selection = store.right_dock_open.then(|| store.selected_dock_item()).flatten();
             if selection != self.last_dock_selection.as_ref() {
                 if let Some(index) = selection.and_then(|item| store.dock_items().iter().position(|tab| tab == item)) {
@@ -155,6 +164,19 @@ impl DesktopShell {
             }
         }
         if command_palette_open && !self.last_command_palette_open {
+            let store = &self.app_state.read(cx).store;
+            self.quick_search_composer_origin = if store.primary_mode
+                == crate::state::PrimaryMode::Workspace
+                && self
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                store.active_thread_id.clone()
+            } else {
+                None
+            };
             self.palette_scroll.set_offset(Default::default());
             if command_palette_query_empty && !self.palette_input.read(cx).value().is_empty() {
                 self.palette_input
@@ -164,16 +186,24 @@ impl DesktopShell {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
-        } else if !command_palette_open
-            && self.last_command_palette_open
-            && (window.focused(cx).is_none()
-                || self
-                    .palette_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window))
-        {
-            self.focus_handle.focus(window, cx);
+        } else if !command_palette_open && self.last_command_palette_open {
+            let origin = self.quick_search_composer_origin.take();
+            let store = &self.app_state.read(cx).store;
+            // A search action can navigate away. Resume typing only if the
+            // composer still belongs to the conversation that opened search.
+            let resume_composer = origin.is_some()
+                && store.primary_mode == crate::state::PrimaryMode::Workspace
+                && origin == store.active_thread_id;
+            if window.focused(cx).is_none()
+                || self.palette_focus_scope.contains_focused(window, cx)
+                || self.palette_input.read(cx).focus_handle(cx).is_focused(window)
+            {
+                if resume_composer {
+                    self.composer_input.read(cx).focus_handle(cx).focus(window, cx);
+                } else {
+                    self.focus_handle.focus(window, cx);
+                }
+            }
         }
         self.last_command_palette_open = command_palette_open;
         if model_open && !self.last_model_picker_open {
@@ -341,7 +371,7 @@ impl DesktopShell {
                 let cell_w = (font_px * 0.605).max(6.0);
                 let row_h = (font_px * 1.42).round().max(15.0);
                 let inner_w = (bw - 28.0).max(80.0);
-                let inner_h = (bh - 16.0).max(32.0);
+                let inner_h = (bh - 2.0 * crate::ui::terminal_drawer::TERM_PAD_TOP).max(32.0);
                 let cols = ((inner_w / cell_w).floor() as usize).clamp(40, 260);
                 let rows = ((inner_h / row_h).floor() as usize).clamp(4, 100);
                 if self.last_terminal_grid_size != Some((cols, rows)) {
@@ -399,6 +429,25 @@ impl DesktopShell {
             system_is_dark,
             resolved_ui_typography,
             palette,
+        }
+    }
+
+    /// The input and filter share the lifetime of the settings sidebar, not
+    /// any particular Back control. Collapsing the sidebar does not leave it.
+    fn reset_inactive_settings_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = &self.app_state.read(cx).store;
+        if matches!(
+            store.primary_mode,
+            PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations
+        ) {
+            return;
+        }
+
+        if !store.settings_search_query.is_empty() {
+            self.app_state.update(cx, |s, _| s.store.settings_search_query.clear());
+        }
+        if !self.settings_search_input.read(cx).value().is_empty() {
+            self.settings_search_input.update(cx, |i, cx| i.set_value("", window, cx));
         }
     }
 

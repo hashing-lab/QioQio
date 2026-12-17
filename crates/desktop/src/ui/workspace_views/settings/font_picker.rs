@@ -1,3 +1,6 @@
+use gpui_kit::EntityInputHandler as _;
+use gpui_kit::base::InteractiveElementExt as _;
+
 use super::super::*;
 use crate::theme::{
     UiFontRole, build_font_picker_sections, cached_font_inventory, refresh_font_inventory,
@@ -48,7 +51,13 @@ pub(super) fn build_font_picker_popover(
             px(228.0),
             palette,
         ))
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
+            let scroll = window
+                .use_keyed_state((ElementId::Name(popover_id.into()), "font-scroll"), cx, |_, _| {
+                    gpui_kit::ScrollHandle::new()
+                })
+                .read(cx)
+                .clone();
             let pop = cx.entity();
             let store = &app.read(cx).store;
             let locale = store.active_locale();
@@ -83,12 +92,15 @@ pub(super) fn build_font_picker_popover(
                 .filter(|&idx| idx < flat_items.len());
 
             let st_keys = app.clone();
+            let scroll_keys = scroll.clone();
+            let recommended_count = sections.recommended.len();
             let pop_keys = pop.clone();
             let flat_for_keys = flat_items.clone();
             let st_refresh = app.clone();
             let st_auto = app.clone();
             let pop_auto = pop.clone();
             let search_el = search_in.clone();
+            let search_keys = search_in.clone();
             let sample_text = match role {
                 UiFontRole::Latin => "Aa Bb",
                 UiFontRole::Cjk => "中文 Aa",
@@ -213,6 +225,15 @@ pub(super) fn build_font_picker_popover(
                         .overflow_hidden()
                     .capture_key_down(move |ev: &gpui_kit::KeyDownEvent, window, cx| {
                         let key = ev.keystroke.key.as_str();
+                        // The list still represents the last committed search
+                        // while the OS input method is choosing a candidate.
+                        if matches!(key, "down" | "up" | "enter" | "escape")
+                            && search_keys.update(cx, |input, cx| {
+                                input.marked_text_range(window, cx).is_some()
+                            })
+                        {
+                            return;
+                        }
                         if key == "down" || key == "up" {
                             let len = flat_for_keys.len();
                             st_keys.update(cx, |s, cx| {
@@ -228,6 +249,11 @@ pub(super) fn build_font_picker_popover(
                                     _ => 0,
                                 };
                                 s.store.ui_font_picker_focus_index = Some(next);
+                                // Skip the Auto row and the section headings, which
+                                // are scroll children but not keyboard options.
+                                let extra_heading =
+                                    usize::from(recommended_count > 0 && next >= recommended_count);
+                                scroll_keys.scroll_to_item(next + 2 + extra_heading);
                                 cx.notify();
                             });
                             cx.stop_propagation();
@@ -309,11 +335,29 @@ pub(super) fn build_font_picker_popover(
                     )
                     .child(
                         div()
-                            .id("set-font-picker-scroll")
+                            .relative()
                             .w_full()
                             .max_h(px(280.0))
-                            .overflow_y_scrollbar()
-                            .child(list_col),
+                            .overflow_hidden()
+                            .child(
+                                gpui_kit::base::ScrollBounce::new(
+                                    (ElementId::Name(popover_id.into()), "font-scroll-bounce"),
+                                    &scroll,
+                                    list_col
+                                        .id("set-font-picker-scroll")
+                                        .w_full()
+                                        .max_h(px(280.0))
+                                        .overflow_y_scroll()
+                                        .lock_scroll_axis()
+                                        .track_scroll(&scroll),
+                                ),
+                            )
+                            .child(crate::ui::controls::scroll_bottom_fade(
+                                &scroll,
+                                pal.bg_surface_elevated,
+                                px(crate::ui::controls::FLOATING_BUBBLE_RADIUS - 1.0),
+                            ))
+                            .vertical_scrollbar(&scroll),
                     )
                     .test_support(),
                     &pal,
@@ -359,7 +403,7 @@ fn render_font_picker_row(
         } else {
             gpui_kit::transparent_black()
         })
-        .hover(move |s| s.bg(pal.bg_row_hover))
+        .hover(move |s| s.bg(pal.action_hover()))
         .on_click(move |_, window, cx| {
             let chosen = fam_click.clone();
             st.update(cx, |s, cx| {

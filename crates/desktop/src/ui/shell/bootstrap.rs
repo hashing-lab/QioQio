@@ -260,6 +260,9 @@ impl DesktopShell {
                 // previous session's draft, even when the current text happens to be blank.
                 this.composer_input
                     .update(cx, |input, cx| input.set_value(draft, window, cx));
+                // The Files search belongs to the same session as the dock's file list.
+                this.file_tree_search_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
             }
             cx.notify();
         }));
@@ -512,12 +515,17 @@ impl DesktopShell {
         Self {
             app_state,
             focus_handle,
+            right_dock_toggle_focus: cx.focus_handle(),
+            right_dock_add_focus: cx.focus_handle(),
             terminal_focus,
             font_stepper_focus,
             code_font_stepper_focus,
             timeline_scroll: ScrollHandle::new(),
             right_tabs_scroll: ScrollHandle::new(),
+            page_motion: Default::default(),
             last_dock_selection: None,
+            terminal_tabs_scroll: ScrollHandle::new(),
+            last_terminal_tab: None,
             terminal_scroll: ScrollHandle::new(),
             trace_stream_scroll: ScrollHandle::new(),
             composer_popup_scroll,
@@ -527,6 +535,7 @@ impl DesktopShell {
             child_page: None,
             composer_thread_id,
             palette_input,
+            palette_focus_scope: cx.focus_handle().tab_stop(false),
             palette_scroll,
             commit_input,
             provider_name_input,
@@ -564,12 +573,14 @@ impl DesktopShell {
             cached_optical_text_metrics: crate::theme::OpticalTextMetrics::default(),
             last_applied_locale: Some(initial_locale),
             last_command_palette_open: false,
+            quick_search_composer_origin: None,
             last_model_picker_open: false,
             last_project_switcher_open: false,
             last_branch_switcher_open: false,
             last_branch_create_mode: false,
             last_composer_ghost_active: false,
             last_terminal_open: false,
+            panel_motion: Default::default(),
             last_terminal_output_seq: 0,
             last_terminal_scroll_y: 0.0,
             last_terminal_max_y: 0.0,

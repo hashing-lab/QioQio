@@ -200,6 +200,7 @@ impl DesktopCatalog for ZhCnCatalog {
             UiText::FileTreeModeName => "名称",
             UiText::FileTreeModeContent => "内容",
             UiText::FileTreeSearchPlaceholder => "查找工作区文件…",
+            UiText::FileTreeNoFiles => "暂无可显示的工作区文件。",
             UiText::FileTreeEmptyHint => "没有匹配当前条件的工作区文件。",
             UiText::FileTreeMentionBtn => "@ 引用文件",
             UiText::FileTreePreviewEmpty => "点击上方任意文件即可查看语法高亮只读预览。",

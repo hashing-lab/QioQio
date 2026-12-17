@@ -376,35 +376,29 @@ impl DesktopStore {
     }
 
     pub(crate) fn load_file_tree_preview(&mut self, rel_path: &str) {
+        use crate::ui::composer::attachments::{AttachmentPreviewData, load_local_preview};
+        use std::path::{Component, Path};
         self.file_tree_preview_path = Some(rel_path.to_owned());
-        if rel_path.contains("..") || std::path::Path::new(rel_path).is_absolute() {
-            self.file_tree_preview_content =
-                Some("// Preview blocked: path must remain inside active workspace.".to_owned());
-            return;
-        }
-        let Some(workdir) = self.active_workdir() else {
-            self.file_tree_preview_content =
-                Some("// No active local workspace folder attached to this project.".to_owned());
-            return;
+        let preview = (|| {
+            if !Path::new(rel_path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+                return None;
+            }
+            let root = self.active_workdir()?.canonicalize().ok()?;
+            let target = root.join(rel_path).canonicalize().ok()?;
+            if !target.starts_with(&root) || !target.is_file() { return None; }
+            Some(load_local_preview(target))
+        })();
+        // Preserve the legacy text accessor; never make a diagnostic or binary
+        // blob look like an editable source file.
+        self.file_tree_preview_content = match &preview {
+            Some(AttachmentPreviewData::Text { content, .. }) => Some(content.clone()),
+            _ => None,
         };
-        let target = workdir.join(rel_path);
-        match std::fs::read(&target) {
-            Ok(bytes) => {
-                let capped = &bytes[..bytes.len().min(32 * 1024)];
-                let text = String::from_utf8_lossy(capped);
-                let lines: Vec<&str> = text.lines().take(180).collect();
-                let mut joined = lines.join("\n");
-                if bytes.len() > 32 * 1024 {
-                    joined.push_str("\n// … truncated at 32 KB");
-                }
-                self.file_tree_preview_content = Some(joined);
-            }
-            Err(_) => {
-                self.file_tree_preview_content = Some(format!(
-                    "// Virtual/uncommitted path: {rel_path}\n// Ready to @mention in composer."
-                ));
-            }
-        }
+        self.right_tabs.1 = preview;
+    }
+
+    pub(crate) fn file_preview_data(&self) -> Option<&crate::ui::composer::attachments::AttachmentPreviewData> {
+        self.right_tabs.1.as_ref()
     }
 
     /// Synchronizes the active thread's `model_id` to an ACP backend's live advertised model

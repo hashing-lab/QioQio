@@ -1,3 +1,6 @@
+use crate::ui::panel_tabs::{close_button, panel_tab, tab_edge_fades};
+use gpui_kit::base::{InteractiveElementExt as _, Tabs};
+use gpui_kit::component::scroll::ScrollableMask;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
@@ -15,7 +18,7 @@ use gpui_kit::{
 use crate::domain::ToastLevel;
 use crate::i18n::tr;
 use crate::infra::terminal::{
-    TerminalGridPos, TerminalSelection, TerminalSpan, display_short_cwd, encode_keystroke_to_pty,
+    TerminalGridPos, TerminalSelection, TerminalSpan, encode_keystroke_to_pty,
     evaluate_terminal_scroll_wheel, extract_selection_text, line_plain_text, word_bounds_at,
 };
 use crate::state::AppState;
@@ -24,7 +27,7 @@ use crate::ui::controls::{ControlSize, icon_button};
 
 const MAX_SCROLLBACK_RENDER_LINES: usize = 500;
 const TERM_PAD_LEFT: f32 = 14.0;
-const TERM_PAD_TOP: f32 = 8.0;
+pub(super) const TERM_PAD_TOP: f32 = 4.0;
 
 /// Minimalist native integrated terminal drawer backed by `alacritty_terminal` + persistent
 /// OS `rightkit-pty` interactive shells (multi-line selection, context menu, copy/paste, sticky scroll).
@@ -33,6 +36,7 @@ pub fn render_terminal_drawer(
     app_state: &Entity<AppState>,
     terminal_focus: &FocusHandle,
     terminal_scroll: &ScrollHandle,
+    tabs_scroll: &ScrollHandle,
     palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
@@ -41,26 +45,6 @@ pub fn render_terminal_drawer(
     let locale = store.active_locale();
     let active_idx = store.active_terminal_idx;
     let active_term = store.terminals.get(active_idx);
-    let directory = active_term.map(|terminal| {
-        let current = terminal.live_shell_cwd();
-        let label = if current.is_some() {
-            tr(locale, "Shell directory", "终端目录")
-        } else {
-            tr(locale, "Start directory", "启动目录")
-        };
-        let raw = current.map_or_else(
-            || terminal.cwd.clone(),
-            |path| path.to_string_lossy().into_owned(),
-        );
-        let full: String = raw
-            .chars()
-            .map(|ch| if ch.is_control() { '�' } else { ch })
-            .collect();
-        (
-            format!("{label} · {}", display_short_cwd(&full)),
-            format!("{label}: {full}"),
-        )
-    });
     let auto_scroll = store.terminal_auto_scroll;
     let selection = store.terminal_selection;
     let grid_focused = terminal_focus.is_focused(window);
@@ -137,10 +121,11 @@ pub fn render_terminal_drawer(
         .bg(palette.bg_terminal)
         .border_t_1()
         .border_color(palette.border)
-        // Theme-native 32px header bar: tab strip + New Terminal (`+`) & Close (`×`) only.
+        // The tab strip scrolls independently of the terminal grid and fixed actions.
         .child(
             h_flex()
-                .h(px(32.0))
+                .h(palette.controls.default_h + px(8.))
+                .flex_shrink_0()
                 .px_3()
                 .items_center()
                 .justify_between()
@@ -149,183 +134,138 @@ pub fn render_terminal_drawer(
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
+                    Tabs::new("term-tab-strip")
+                        .relative()
                         .min_w_0()
                         .overflow_hidden()
-                        .children(tab_titles.into_iter().map(|(idx, title)| {
-                            let is_active = idx == active_idx;
-                            let st_sel = app_state.clone();
-                            let st_mid_close = app_state.clone();
-                            let st_btn_close = app_state.clone();
-                            let st_tab_ctx = app_state.clone();
-                            let focus_tab = terminal_focus.clone();
+                        .child(
                             h_flex()
-                                .id(ElementId::Name(format!("term-tab-{idx}").into()))
-                                .cursor_pointer()
-                                .h(px(22.0))
-                                .items_center()
-                                .gap_1p5()
-                                .px_2p5()
-                                .rounded_md()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(if is_active {
-                                    gpui_kit::FontWeight::MEDIUM
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .bg(if is_active {
-                                    palette.bg_surface
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .border_1()
-                                .border_color(if is_active {
-                                    palette.border_subtle
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .when(is_active && !palette.is_dark, gpui_kit::Styled::shadow_xs)
-                                .text_color(if is_active {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_muted
-                                })
-                                .hover(|s| {
-                                    s.bg(palette.bg_row_hover)
-                                        .text_color(palette.text_primary)
-                                })
-                                .on_click(move |_, window, cx| {
-                                    st_sel.update(cx, |s, cx| {
-                                        s.store.active_terminal_idx = idx;
-                                        s.store.terminal_selection = None;
-                                        s.store.terminal_auto_scroll = true;
-                                        s.store.terminal_output_seq =
-                                            s.store.terminal_output_seq.wrapping_add(1);
-                                        s.ensure_active_terminal_pty(cx);
-                                        cx.notify();
-                                    });
-                                    window.focus(&focus_tab, cx);
-                                })
-                                .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
-                                    st_mid_close.update(cx, |s, cx| {
-                                        s.close_terminal_tab_live(idx, cx);
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Terminal)
-                                        .size(palette.icon(12.0))
-                                        .text_color(if is_active {
-                                            palette.text_secondary
-                                        } else {
-                                            palette.text_muted
-                                        }),
-                                )
-                                .child(crate::ui::controls::inline_label(
-                                    title,
-                                    palette.fonts.micro,
-                                    palette,
-                                ))
-                                .when(tab_count > 1, |tab| {
-                                    tab.child(
-                                        div()
-                                            .id(ElementId::Name(
-                                                format!("term-tab-close-{idx}").into(),
-                                            ))
-                                            .cursor_pointer()
-                                            .rounded_sm()
-                                            .p(px(2.0))
-                                            .opacity(if is_active { 0.8 } else { 0.55 })
-                                            .hover(|s| s.opacity(1.0).bg(palette.bg_row_hover))
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                st_btn_close.update(cx, |s, cx| {
-                                                    s.close_terminal_tab_live(idx, cx);
-                                                });
-                                            })
-                                            .child(
-                                                Icon::new(LucideIcon::X)
-                                                    .size(palette.icon(10.5))
-                                                    .text_color(palette.text_muted),
+                            .id("term-tabs-scroll")
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .lock_scroll_axis()
+                            .track_scroll(tabs_scroll)
+                            .children(tab_titles.into_iter().map(|(idx, title)| {
+                                let is_active = idx == active_idx;
+                                let st_tip = app_state.clone();
+                                let st_sel = app_state.clone();
+                                let st_mid_close = app_state.clone();
+                                let st_btn_close = app_state.clone();
+                                let st_tab_ctx = app_state.clone();
+                                let focus_tab = terminal_focus.clone();
+                                let close_label = format!("{} {title}", tr(locale, "Close", "关闭"));
+                                panel_tab(ElementId::Name(format!("term-tab-{idx}").into()), is_active, palette, cx)
+                                    .accessibility_label(title.clone())
+                                    .set_position(idx + 1, tab_count)
+                                    .max_w(px(252.))
+                                    .tooltip(move |window, cx| {
+                                        let store = &st_tip.read(cx).store;
+                                        let Some(terminal) = store.terminals.get(idx) else {
+                                            return Tooltip::new(tr(locale, "Terminal", "终端")).build(window, cx);
+                                        };
+                                        let (label, path) = match terminal.live_shell_cwd() {
+                                            Some(path) => (
+                                                tr(locale, "Shell directory", "终端目录"),
+                                                path.to_string_lossy().into_owned(),
                                             ),
-                                    )
-                                })
-                                .test_support()
-                                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-                                    cx.stop_propagation();
-                                    let st_new = st_tab_ctx.clone();
-                                    let st_rst = st_tab_ctx.clone();
-                                    let st_clr = st_tab_ctx.clone();
-                                    let st_cls = st_tab_ctx.clone();
-                                    let menu = ContextMenuBuilder::new(format!("term-tab-{idx}"))
-                                        .item(
-                                            "term-tab-new",
-                                            tr(locale, "New tab", "新建标签"),
-                                            Some(LucideIcon::Plus),
-                                            move |_, cx| {
-                                                st_new.update(cx, |s, cx| {
-                                                    s.add_terminal_tab_live(cx);
-                                                });
-                                            },
-                                        )
-                                        .item(
-                                            "term-tab-clear",
-                                            tr(locale, "Clear", "清空"),
-                                            Some(LucideIcon::RefreshCw),
-                                            move |_, cx| {
-                                                st_clr.update(cx, |s, cx| {
-                                                    s.store.active_terminal_idx = idx;
-                                                    s.clear_active_terminal(cx);
-                                                });
-                                            },
-                                        )
-                                        .item(
-                                            "term-tab-restart",
-                                            tr(locale, "Restart", "重启"),
-                                            Some(LucideIcon::RotateCcw),
-                                            move |_, cx| {
-                                                st_rst.update(cx, |s, cx| {
-                                                    s.store.active_terminal_idx = idx;
-                                                    s.restart_active_terminal_pty(cx);
-                                                });
-                                            },
-                                        )
-                                        .separator()
-                                        .item_full(
-                                            "term-tab-close",
-                                            tr(locale, "Close", "关闭"),
-                                            Some(LucideIcon::X),
-                                            None,
-                                            ContextMenuTone::Danger,
-                                            tab_count <= 1,
-                                            false,
-                                            move |_, cx| {
-                                                st_cls.update(cx, |s, cx| {
-                                                    s.close_terminal_tab_live(idx, cx);
-                                                });
-                                            },
-                                        );
-                                    open_context_menu(&st_tab_ctx, ev.position, menu, window, cx);
-                                })
-                        })),
+                                            None => (
+                                                tr(locale, "Start directory", "启动目录"),
+                                                terminal.cwd.clone(),
+                                            ),
+                                        };
+                                        let path = path.replace(char::is_control, "�");
+                                        Tooltip::new(format!("{label}: {path}")).build(window, cx)
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        st_sel.update(cx, |s, cx| {
+                                            s.store.active_terminal_idx = idx;
+                                            s.store.terminal_selection = None;
+                                            s.store.terminal_auto_scroll = true;
+                                            s.store.terminal_output_seq =
+                                                s.store.terminal_output_seq.wrapping_add(1);
+                                            s.ensure_active_terminal_pty(cx);
+                                            cx.notify();
+                                        });
+                                        window.focus(&focus_tab, cx);
+                                    })
+                                    .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                        st_mid_close.update(cx, |s, cx| {
+                                            s.close_terminal_tab_live(idx, cx);
+                                        });
+                                    })
+                                    .child(Icon::new(LucideIcon::Terminal).size(palette.controls.icon_sm).flex_shrink_0())
+                                    .child(div().min_w_0().truncate().child(title))
+                                    .child(close_button(
+                                        ElementId::Name(format!("term-tab-close-{idx}").into()),
+                                        close_label, palette, cx,
+                                    ).on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st_btn_close.update(cx, |s, cx| {
+                                            s.close_terminal_tab_live(idx, cx);
+                                        });
+                                    }))
+                                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                        cx.stop_propagation();
+                                        let st_new = st_tab_ctx.clone();
+                                        let st_rst = st_tab_ctx.clone();
+                                        let st_clr = st_tab_ctx.clone();
+                                        let st_cls = st_tab_ctx.clone();
+                                        let menu = ContextMenuBuilder::new(format!("term-tab-{idx}"))
+                                            .item(
+                                                "term-tab-new",
+                                                tr(locale, "New tab", "新建标签"),
+                                                Some(LucideIcon::Plus),
+                                                move |_, cx| {
+                                                    st_new.update(cx, |s, cx| {
+                                                        s.add_terminal_tab_live(cx);
+                                                    });
+                                                },
+                                            )
+                                            .item(
+                                                "term-tab-clear",
+                                                tr(locale, "Clear", "清空"),
+                                                Some(LucideIcon::RefreshCw),
+                                                move |_, cx| {
+                                                    st_clr.update(cx, |s, cx| {
+                                                        s.store.active_terminal_idx = idx;
+                                                        s.clear_active_terminal(cx);
+                                                    });
+                                                },
+                                            )
+                                            .item(
+                                                "term-tab-restart",
+                                                tr(locale, "Restart", "重启"),
+                                                Some(LucideIcon::RotateCcw),
+                                                move |_, cx| {
+                                                    st_rst.update(cx, |s, cx| {
+                                                        s.store.active_terminal_idx = idx;
+                                                        s.restart_active_terminal_pty(cx);
+                                                    });
+                                                },
+                                            )
+                                            .separator()
+                                            .item_full(
+                                                "term-tab-close",
+                                                tr(locale, "Close", "关闭"),
+                                                Some(LucideIcon::X),
+                                                None,
+                                                ContextMenuTone::Danger,
+                                                false,
+                                                false,
+                                                move |_, cx| {
+                                                    st_cls.update(cx, |s, cx| {
+                                                        s.close_terminal_tab_live(idx, cx);
+                                                    });
+                                                },
+                                            );
+                                        open_context_menu(&st_tab_ctx, ev.position, menu, window, cx);
+                                    })
+                            })))
+                        .child(tab_edge_fades(tabs_scroll, palette.bg_sidebar))
+                        .child(ScrollableMask::vertical_wheel(tabs_scroll)),
                 )
-                .when_some(directory, |row, (label, full)| {
-                    row.child(
-                        div()
-                            .id("term-working-directory")
-                            .flex_1()
-                            .min_w(px(100.0))
-                            .max_w(px(360.0))
-                            .truncate()
-                            .text_right()
-                            .text_color(palette.text_muted)
-                            .text_size(palette.fonts.xs)
-                            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                            .child(label)
-                            .test_support(),
-                    )
-                })
                 .child(
                     h_flex()
                         .items_center()
@@ -348,10 +288,11 @@ pub fn render_terminal_drawer(
                         .child(
                             icon_button(
                                 "term-drawer-hide",
-                                LucideIcon::X,
+                                LucideIcon::ChevronDown,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .accessibility_label(hide_tip)
                             .tooltip(hide_tip)
                             .on_click(move |_, _, cx| {
                                 st_close.update(cx, |s, cx| {

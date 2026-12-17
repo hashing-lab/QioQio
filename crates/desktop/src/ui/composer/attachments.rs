@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
@@ -237,6 +237,12 @@ pub(crate) fn load_attachment_preview_data(
         return AttachmentPreviewData::Missing { display_path };
     };
 
+    load_local_preview(path)
+}
+
+/// Shared bounded reader for both document surfaces. An extension or chip label
+/// alone is not enough to classify arbitrary bytes as a displayable image.
+pub(crate) fn load_local_preview(path: PathBuf) -> AttachmentPreviewData {
     if path.is_dir() {
         let mut entries = Vec::new();
         if let Ok(read_dir) = fs::read_dir(&path) {
@@ -256,34 +262,32 @@ pub(crate) fn load_attachment_preview_data(
         };
     }
 
-    let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let missing = || AttachmentPreviewData::Missing { display_path: path.display().to_string() };
+    let Ok(meta) = fs::metadata(&path) else { return missing(); };
+    if !meta.is_file() { return missing(); }
+    let size_bytes = meta.len();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if chip.is_image() {
-        let dimensions = sniff_image_dimensions(&path);
-        return AttachmentPreviewData::Image {
-            path,
-            ext,
-            size_bytes,
-            dimensions,
-        };
+    let Ok(file) = File::open(&path) else { return missing(); };
+    let mut raw = Vec::with_capacity((MAX_TEXT_PREVIEW_BYTES + 1).min(size_bytes as usize));
+    if file.take((MAX_TEXT_PREVIEW_BYTES + 1) as u64).read_to_end(&mut raw).is_err() {
+        return missing();
     }
-
-    let Ok(mut file) = File::open(&path) else {
-        return AttachmentPreviewData::Missing {
-            display_path: path.display().to_string(),
-        };
-    };
-    let mut raw = vec![0u8; MAX_TEXT_PREVIEW_BYTES + 1];
-    let n = file.read(&mut raw).unwrap_or(0);
-    let truncated_by_bytes = n > MAX_TEXT_PREVIEW_BYTES;
-    raw.truncate(n.min(MAX_TEXT_PREVIEW_BYTES));
-
-    if raw.contains(&0) {
+    let truncated_by_bytes = raw.len() > MAX_TEXT_PREVIEW_BYTES;
+    raw.truncate(MAX_TEXT_PREVIEW_BYTES);
+    if let Some((w, h)) = sniff_image_dimensions_from_bytes(&raw) {
+        if size_bytes <= 32 * 1024 * 1024 && u64::from(w) * u64::from(h) <= 40_000_000 {
+            return AttachmentPreviewData::Image {
+                path, ext, size_bytes, dimensions: Some((w, h)),
+            };
+        }
+        return AttachmentPreviewData::Binary { path, ext, size_bytes };
+    }
+    if raw.iter().any(|&byte| matches!(byte, 0..=8 | 14..=31 | 127)) || raw.starts_with(b"%PDF-") {
         return AttachmentPreviewData::Binary {
             path,
             ext,
@@ -497,7 +501,14 @@ fn render_composer_file_card(
     let chip_for_preview = chip.clone();
     let st_preview = app_state.clone();
     let st_rm = app_state.clone();
-    let icon = attachment_icon_for_path(resolved_path.as_deref(), &chip);
+    let icon = if resolved_path.as_deref().is_some_and(Path::is_dir) {
+        Icon::new(LucideIcon::Folder)
+            .size(palette.controls.icon_sm)
+            .text_color(palette.text_secondary)
+            .into_any_element()
+    } else {
+        crate::ui::file_icons::render_file_type_icon(&chip.label, palette.controls.icon_sm, palette)
+    };
 
     let subtitle = if let Some(ref p) = resolved_path {
         if p.is_dir() {
@@ -523,23 +534,23 @@ fn render_composer_file_card(
     };
 
     let tip_text = match locale {
-        Locale::ZhCn => format!("{} · 点击预览", chip.label),
-        Locale::EnUs => format!("{} · Click to preview", chip.label),
+        Locale::ZhCn => format!("{} · {subtitle} · 点击预览", chip.label),
+        Locale::EnUs => format!("{} · {subtitle} · Click to preview", chip.label),
     };
 
     h_flex()
         .id(ElementId::Name(format!("cmp-att-{cid}").into()))
-        .h(px(42.0))
+        .h(palette.controls.default_h)
         .max_w(px(220.0))
         .pl_2()
-        .pr_1p5()
-        .gap_2()
+        .pr_1()
+        .gap_1()
         .items_center()
-        .rounded_lg()
-        .bg(palette.bg_surface_elevated)
+        .rounded(palette.controls.radius_md)
+        .bg(palette.bg_sidebar)
         .border_1()
-        .border_color(palette.border)
-        .hover(|s| s.border_color(palette.accent))
+        .border_color(palette.border_subtle)
+        .hover(|s| s.bg(palette.bg_row_hover).border_color(palette.border))
         .cursor_pointer()
         .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
         .on_click(move |_, _, cx| {
@@ -550,45 +561,23 @@ fn render_composer_file_card(
                 cx.notify();
             });
         })
+        .child(icon)
         .child(
             div()
-                .size(px(26.0))
-                .flex_shrink_0()
-                .rounded_md()
-                .bg(palette.accent_soft)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(icon).size(palette.icon(13.5)).text_color(palette.accent)),
-        )
-        .child(
-            v_flex()
-                .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .text_size(palette.fonts.micro)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .truncate()
-                        .child(chip.label),
-                )
-                .child(
-                    div()
-                        .text_size(palette.fs(10.0))
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(subtitle),
-                ),
+                .text_size(palette.fonts.xs)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .truncate()
+                .child(chip.label),
         )
         .child(
             div()
                 .id(ElementId::Name(format!("chip-rm-{cid_rm}").into()))
-                .size(px(18.0))
+                .size(px(20.0))
                 .flex_shrink_0()
-                .rounded_full()
-                .hover(|s| s.bg(palette.bg_row_hover))
+                .rounded(palette.controls.radius_sm)
+                .hover(|s| s.bg(palette.border))
                 .flex()
                 .items_center()
                 .justify_center()

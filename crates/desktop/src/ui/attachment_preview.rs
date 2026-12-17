@@ -19,7 +19,7 @@ use crate::ui::composer::attachments::{
     load_attachment_preview_data,
 };
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
-use crate::ui::messages_timeline::render_selectable_code_body;
+use crate::ui::document_preview::DocumentPreview;
 use crate::ui::motion;
 
 /// Computes bounded `(width, height)` in pixels for the image lightbox so images of any aspect
@@ -308,47 +308,15 @@ fn render_file_preview_modal(
     let copy_path_val = display_path.clone();
 
     let body: AnyElement = match data {
-        AttachmentPreviewData::Text {
-            ext,
-            content,
-            truncated,
-            ..
-        } => v_flex()
+        AttachmentPreviewData::Text { path, ext, content, truncated, .. } => v_flex()
             .id("att-preview-code")
             .w_full()
+            .min_w_0()
             .h(px(440.0))
-            .bg(palette.code_theme.bg)
-            .child(
-                v_flex()
-                    .id("att-preview-code-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .p_3()
-                    .overflow_y_scrollbar()
-                    .child(render_selectable_code_body(
-                        "att-preview",
-                        &ext,
-                        &content,
-                        palette,
-                    )),
-            )
-            .when(truncated, |this| {
-                this.child(
-                    div()
-                        .px_3()
-                        .py_1p5()
-                        .border_t_1()
-                        .border_color(palette.border_subtle)
-                        .bg(palette.bg_surface)
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .child(tr(
-                            locale,
-                            "Preview truncated to first 64 KB / 400 lines",
-                            "仅预览前 64 KB / 400 行内容",
-                        )),
-                )
+            .child(DocumentPreview {
+                dock: None,
+                surface: "att", actions: None, path: path.display().to_string(), ext,
+                content, truncated, locale, palette: *palette,
             })
             .test_support()
             .into_any_element(),

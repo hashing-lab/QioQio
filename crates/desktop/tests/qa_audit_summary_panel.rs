@@ -94,7 +94,8 @@ fn ui_summary_overview_uses_scoped_records_and_only_shows_more_when_needed(cx: &
             ("failed", ToolKind::Write, ToolStatus::Failed, "docs/failed.md"),
             ("unknown", ToolKind::Write, ToolStatus::Success, "docs/missing.md"),
         ].into_iter().map(|(id, kind, status, target)| WorkLogEntry {
-            id: id.into(), kind, status, target: target.into(), title: id.into(),
+            id: id.into(), kind, status, target: target.into(),
+            title: if kind == ToolKind::SubAgent { "spawn_subagent" } else { id }.into(),
             duration_ms: 0, summary: String::new(), detail_output: String::new(),
             expanded: false, diff_stats: None, delegated_agent: None,
         }));

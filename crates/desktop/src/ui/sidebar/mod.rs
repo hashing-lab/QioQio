@@ -19,10 +19,10 @@ use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
-    bubble_divider, icon_button, inline_label, optical_text_align, select_menu_row,
+    bubble_divider, icon_button, inline_label, optical_text_align, row_icon_button, select_menu_row,
     style_floating_bubble, toolbar_select_trigger,
 };
-use crate::ui::motion::{self, SessionDotKind};
+use crate::ui::motion;
 use crate::ui::brand_icons::render_brand_wordmark;
 use crate::ui::popover::FloatingPopover;
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
@@ -226,11 +226,12 @@ pub fn render_sidebar(
                             .items_center()
                             .gap_0p5()
                             .child(
-                                icon_button(
+                                row_icon_button(
                                     "sb-search-toggle",
                                     LucideIcon::Search,
                                     ControlSize::Compact,
                                     palette,
+                                    cx,
                                 )
                                 .tooltip(search_tooltip)
                                 .when(quick_search_open, |b| b.bg(palette.bg_row_active))
@@ -314,7 +315,9 @@ pub fn render_sidebar(
                             .cursor_pointer()
                             .w_full()
                             .h(px(32.0))
-                            .px_2p5()
+                            .px_3()
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
                             .rounded_lg()
                             .items_center()
                             .justify_between()
@@ -345,10 +348,7 @@ pub fn render_sidebar(
                             )
                             .when(show_shortcuts, |row| {
                                 row.child(
-                                    inline_label(search_shortcut, palette.fonts.micro, palette)
-                                        .id("sb-shortcut-search")
-                                        .text_color(palette.text_muted)
-                                        .test_support(),
+                                    sidebar_shortcut("sb-shortcut-search", search_shortcut, palette),
                                 )
                             })
                             .test_support(),
@@ -397,17 +397,7 @@ pub fn render_sidebar(
                         )
                         .when(show_shortcuts, |row| {
                             row.child(
-                                div()
-                                    .id("sb-shortcut-new-thread")
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded(palette.controls.radius_sm)
-                                    .bg(palette.bg_sidebar)
-                                    .child(
-                                        inline_label(new_shortcut, palette.fonts.micro, palette)
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .test_support(),
+                                sidebar_shortcut("sb-shortcut-new-thread", new_shortcut, palette),
                             )
                         })
                         .test_support(),
@@ -559,6 +549,7 @@ pub fn render_sidebar(
                                         render_orca_thread_row(
                                             app_state,
                                             store.active_context_menu.is_none(),
+                                            cx.reduce_motion(),
                                             &rows,
                                             thread,
                                             store.thread_agent_backend(&thread.id),
@@ -571,6 +562,7 @@ pub fn render_sidebar(
                                             density,
                                             locale,
                                             palette,
+                                            cx,
                                         )
                                     }),
                                 ))
@@ -637,6 +629,7 @@ pub fn render_sidebar(
                                         render_orca_thread_row(
                                             app_state,
                                             store.active_context_menu.is_none(),
+                                            cx.reduce_motion(),
                                             &rows,
                                             thread,
                                             store.thread_agent_backend(&thread.id),
@@ -649,6 +642,7 @@ pub fn render_sidebar(
                                             density,
                                             locale,
                                             palette,
+                                            cx,
                                         )
                                     }),
                                 ))
@@ -672,7 +666,9 @@ pub fn render_sidebar(
                         .w_full()
                         .min_w_0()
                         .h(px(34.0))
-                        .px_2p5()
+                        .px_3()
+                        .border_1()
+                        .border_color(gpui_kit::transparent_black())
                         .gap_2()
                         .items_center()
                         .justify_between()
@@ -731,16 +727,25 @@ pub fn render_sidebar(
                         )
                         .when(show_shortcuts, |row| {
                             row.child(
-                                inline_label(settings_shortcut, palette.fonts.micro, palette)
-                                    .id("sb-shortcut-settings")
-                                    .text_color(palette.text_muted)
-                                    .test_support(),
+                                sidebar_shortcut("sb-shortcut-settings", settings_shortcut, palette),
                             )
                         })
                         .test_support(),
                 ),
         )
         .into_any_element()
+}
+
+fn sidebar_shortcut(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    palette: &DesktopPalette,
+) -> impl IntoElement {
+    inline_label(label, palette.fonts.micro, palette)
+        .id(id)
+        .flex_shrink_0()
+        .text_color(palette.text_muted)
+        .test_support()
 }
 
 fn find_project<'a>(projects: &'a [Project], id: &str) -> Option<&'a Project> {
@@ -763,7 +768,7 @@ fn render_collapsible_group_header(
         .rounded_md()
         .items_center()
         .justify_between()
-        .hover(|s| s.bg(palette.bg_row_hover.opacity(0.6)))
+        .hover(|s| s.bg(palette.bg_row_hover))
         .on_click(move |_, _, cx| on_toggle(cx))
         .child(
             inline_label(label.to_owned(), palette.fonts.micro, palette)

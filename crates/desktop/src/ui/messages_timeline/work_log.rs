@@ -519,37 +519,52 @@ pub(super) fn render_tool_group(
                 entry.target.clone()
             };
             let open = tr(locale, "Open child conversation", "打开子会话");
-            let label = format!("{open} · {task}");
             let status = entry.status.label_for(locale);
-            h_flex()
-                .min_w_0()
-                .gap_2()
-                .child(
-                    action_button(
-                        ElementId::Name(format!("child-open-{turn}-{call}").into()),
-                        task,
-                        ControlTone::Ghost,
-                        ControlSize::Default,
-                        palette,
-                    )
+            let label = format!("{open} · {task} · {status}");
+            let (status_icon, status_color) = match entry.status {
+                ToolStatus::Running => (LucideIcon::Clock, palette.status_running),
+                ToolStatus::Success => (LucideIcon::CircleCheck, palette.success),
+                ToolStatus::Failed => (LucideIcon::CircleAlert, palette.danger),
+                ToolStatus::Cancelled => (LucideIcon::CircleX, palette.text_secondary),
+                ToolStatus::Unconfirmed => (LucideIcon::Ellipsis, palette.text_secondary),
+            };
+            crate::ui::controls::control_button(
+                ElementId::Name(format!("child-open-{turn}-{call}").into()),
+                ControlTone::Ghost,
+                ControlSize::Default,
+                palette,
+            )
+            .w_full()
+            .min_w_0()
+            .accessibility_label(label)
+            .tooltip(open)
+            .child(
+                h_flex()
+                    .w_full()
                     .min_w_0()
-                    .accessibility_label(label)
-                    .tooltip(open)
-                    .icon(Icon::new(LucideIcon::Workflow))
-                    .child(Icon::new(LucideIcon::ChevronRight).size(palette.controls.chevron_sz))
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| {
-                            if s.store.open_child(&turn, &call) {
-                                cx.notify();
-                            }
-                        });
-                    }),
-                )
-                .child(
-                    inline_label(status, palette.fonts.xs, palette)
-                        .flex_shrink_0()
-                        .text_color(palette.text_secondary),
-                )
+                    .gap_2()
+                    .items_center()
+                    .child(Icon::new(LucideIcon::Workflow).size(palette.controls.icon_sm))
+                    .child(div().min_w_0().flex_1().whitespace_nowrap().text_ellipsis().text_size(palette.fonts.sm).child(task))
+                    .child(
+                        h_flex()
+                            .id(ElementId::Name(format!("child-open-status-{turn}-{call}").into()))
+                            .test_support()
+                            .gap_1()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(Icon::new(status_icon).size(palette.controls.icon_sm).text_color(status_color))
+                            .child(inline_label(status, palette.fonts.xs, palette).text_color(palette.text_secondary)),
+                    )
+                    .child(Icon::new(LucideIcon::ChevronRight).size(palette.controls.chevron_sz)),
+            )
+            .on_click(move |_, _, cx| {
+                state.update(cx, |s, cx| {
+                    if s.store.open_child(&turn, &call) {
+                        cx.notify();
+                    }
+                });
+            })
         }));
     if entries.is_empty() {
         return column;

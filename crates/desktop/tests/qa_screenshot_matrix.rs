@@ -663,7 +663,7 @@ fn qa_review_component_pages() {
             assert_eq!(read(&mut h).6, tab);
             shot(&mut h, &format!("dev-{tab:?}"));
         }
-        h.click("dock-close");
+        h.click("hdr-toggle-right-dock");
         h.update_store(|s| {
             if let Some(id) = s.active_thread_id.clone() {
                 s.open_call_trace_for_thread(id, 0.);

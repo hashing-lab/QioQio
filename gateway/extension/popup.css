@@ -759,3 +759,15 @@ body {
     transform: none;
   }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes view-enter {
+    from { opacity: 0.55; }
+    to { opacity: 1; }
+  }
+
+  :is(#login-view, #main-app, #login-idle-actions, #login-waiting, #settings-drawer):not(.hidden),
+  .panel.active {
+    animation: view-enter 260ms cubic-bezier(.333, 1, .667, 1);
+  }
+}

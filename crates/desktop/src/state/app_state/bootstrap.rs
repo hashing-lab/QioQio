@@ -323,6 +323,7 @@ impl DesktopStore {
             right_tabs: Default::default(),
             diff_review_expanded: false,
             blackboard_expanded: false,
+            child_review_expanded: false,
             blackboard_ui: BlackboardUiState::default(),
             focused_event_id: None,
             dev_panel_tab: DevPanelTab::Presets,
