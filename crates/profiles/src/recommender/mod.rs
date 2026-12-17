@@ -24,10 +24,12 @@ pub const CANONICAL_SCENARIOS: &[&str] = &[
     "cyber",
     "general-collab-proposal",
     "infinity",
+    "research-fast",
+    "deep-research",
 ];
 
-/// Resolves legacy or shorthand scenario aliases (`"pentest-ctf"`, `"ctf"`, `"pentest"`)
-/// onto their canonical scenario identifier (`"cyber"`).
+/// Resolves legacy or shorthand scenario aliases (`"pentest-ctf"`, `"ctf"`, `"pentest"`,
+/// `"fast-research"`, `"research"`) onto their canonical scenario identifiers.
 pub fn canonical_scenario_alias(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" => Some("minimal"),
@@ -36,16 +38,21 @@ pub fn canonical_scenario_alias(raw: &str) -> Option<&'static str> {
         "cyber" | "pentest-ctf" | "ctf" | "pentest" => Some("cyber"),
         "general-collab-proposal" | "collab" => Some("general-collab-proposal"),
         "infinity" => Some("infinity"),
+        "research-fast" | "fast-research" | "research" => Some("research-fast"),
+        "deep-research" => Some("deep-research"),
         _ => None,
     }
 }
 
 /// Normalizes a scenario name, mapping backward-compatible aliases (`pentest-ctf`, `ctf`,
-/// `pentest`) onto `"cyber"` while preserving unknown custom names trimmed.
+/// `pentest`, `fast-research`, `research`) onto their canonical identifiers while preserving
+/// unknown custom names trimmed.
 pub fn normalize_scenario_name(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed.to_ascii_lowercase().as_str() {
         "cyber" | "pentest-ctf" | "ctf" | "pentest" => "cyber".to_owned(),
+        "research-fast" | "fast-research" | "research" => "research-fast".to_owned(),
+        "deep-research" => "deep-research".to_owned(),
         other if CANONICAL_SCENARIOS.contains(&other) => other.to_owned(),
         _ => trimmed.to_owned(),
     }
@@ -597,6 +604,27 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m11_multi_agent_orchestrator",
             "m12_temporary_scaffolds",
             "m13_output_compressor",
+        ],
+        "research-fast" => &[
+            "m01_exact_search",
+            "m02_progressive_skills",
+            "m04_state_blackboard",
+            "m05_context_hygiene",
+            "m09_model_router",
+            "m10_safety_guard",
+            "m11_multi_agent_orchestrator",
+            "m13_output_compressor",
+        ],
+        "deep-research" => &[
+            "m01_exact_search",
+            "m02_progressive_skills",
+            "m05_context_hygiene",
+            "m08_clean_critic",
+            "m09_model_router",
+            "m10_safety_guard",
+            "m11_multi_agent_orchestrator",
+            "m13_output_compressor",
+            "m14_frontier_ledger",
         ],
         _ => &[
             "m01_exact_search",

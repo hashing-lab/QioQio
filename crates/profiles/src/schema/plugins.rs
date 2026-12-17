@@ -61,6 +61,80 @@ impl PluginsConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceCanonicalizationMode {
+    #[default]
+    EndpointStructural,
+    ExactDocumentUri,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalSynthesisMode {
+    #[default]
+    DiagnosticSummary,
+    DeliverableReport,
+}
+
+fn default_web_research_primary_provider() -> String {
+    "auto".to_owned()
+}
+
+fn default_web_research_max_fetch_bytes() -> usize {
+    10_485_760
+}
+
+fn default_web_research_fetch_timeout_secs() -> u64 {
+    20
+}
+
+fn default_web_research_max_redirects() -> usize {
+    5
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebResearchToolsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_web_research_primary_provider")]
+    pub primary_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_base_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_browser_extension: bool,
+    #[serde(default = "default_true")]
+    pub enable_web_ai_assist: bool,
+    #[serde(default = "default_web_research_max_fetch_bytes")]
+    pub max_fetch_bytes: usize,
+    #[serde(default = "default_web_research_fetch_timeout_secs")]
+    pub fetch_timeout_secs: u64,
+    #[serde(default = "default_web_research_max_redirects")]
+    pub max_redirects: usize,
+    #[serde(default)]
+    pub prefer_browser_domains: Vec<String>,
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+}
+
+impl Default for WebResearchToolsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            primary_provider: default_web_research_primary_provider(),
+            deepseek_base_url: None,
+            enable_browser_extension: true,
+            enable_web_ai_assist: true,
+            max_fetch_bytes: default_web_research_max_fetch_bytes(),
+            fetch_timeout_secs: default_web_research_fetch_timeout_secs(),
+            max_redirects: default_web_research_max_redirects(),
+            prefer_browser_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginConfigs {
@@ -80,6 +154,8 @@ pub struct PluginConfigs {
     pub m13_output_compressor: M13OutputCompressorConfig,
     #[serde(default)]
     pub m14_frontier_ledger: M14FrontierLedgerConfig,
+    #[serde(default)]
+    pub web_research: WebResearchToolsConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +435,10 @@ pub struct M08CleanCriticConfig {
     pub preserve_minority_dissent: bool,
     pub verify_citations: bool,
     #[serde(default)]
+    pub verify_external_citations_against_ledger: bool,
+    #[serde(default)]
+    pub min_independent_sources_per_key_claim: usize,
+    #[serde(default)]
     pub rubric_weights: BTreeMap<String, f32>,
     pub min_pass_score: f32,
 }
@@ -369,6 +449,8 @@ impl Default for M08CleanCriticConfig {
             anonymize_author: true,
             preserve_minority_dissent: true,
             verify_citations: true,
+            verify_external_citations_against_ledger: false,
+            min_independent_sources_per_key_claim: 0,
             rubric_weights: BTreeMap::new(),
             min_pass_score: 0.7,
         }
@@ -752,6 +834,14 @@ pub struct M14FrontierLedgerConfig {
     pub enable_service_rebind: bool,
     #[serde(default = "default_true")]
     pub enable_anti_false_disproof: bool,
+    #[serde(default)]
+    pub surface_canonicalization: SurfaceCanonicalizationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_carrier_auto_focus: Option<bool>,
+    #[serde(default)]
+    pub final_synthesis_mode: FinalSynthesisMode,
+    #[serde(default)]
+    pub enable_provenance_schema: bool,
 }
 
 impl Default for M14FrontierLedgerConfig {
@@ -782,6 +872,10 @@ impl Default for M14FrontierLedgerConfig {
             enable_dimension_convergence: true,
             enable_service_rebind: true,
             enable_anti_false_disproof: true,
+            surface_canonicalization: SurfaceCanonicalizationMode::default(),
+            single_carrier_auto_focus: None,
+            final_synthesis_mode: FinalSynthesisMode::default(),
+            enable_provenance_schema: false,
         }
     }
 }

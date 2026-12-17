@@ -34,11 +34,11 @@ use qioqio_plugins::m12_temporary_scaffolds::{
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
 use qioqio_plugins::state_bridge::{DigestAnchorProvider, StopGateProvider};
-use qioqio_profiles::ProfileConfig;
+use qioqio_profiles::{NetworkPolicy, ProfileConfig};
 use qioqio_tools::{
     ApplyPatchTool, AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig,
     DeferredToolMask, HashlineEditTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool,
-    ToolSearchTool, WriteTool,
+    ToolSearchTool, WebEgressPolicy, WebToolsConfig, WriteTool, register_web_research_tools,
 };
 
 use crate::interactive::hosted_state::HostedSessionState;
@@ -62,6 +62,44 @@ use super::plugin_configs::{
 };
 pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
+
+fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
+    let web = &profile.plugins.config.web_research;
+    let egress_policy = if !profile.sandbox.network_allowed
+        || profile.safety.network_mode == NetworkPolicy::Offline
+    {
+        WebEgressPolicy::Offline
+    } else if profile.safety.network_mode == NetworkPolicy::ScopedWhitelist {
+        let allowed_cidrs = profile
+            .safety
+            .allowed_cidrs
+            .iter()
+            .filter_map(|c| c.parse::<ipnet::IpNet>().ok())
+            .collect();
+        WebEgressPolicy::ScopedWhitelist {
+            allowed_domains: profile.safety.allowed_domains.clone(),
+            allowed_cidrs,
+        }
+    } else {
+        WebEgressPolicy::GuardedPublic {
+            blocked_domains: web.blocked_domains.clone(),
+            allow_loopback_hosts: Vec::new(),
+        }
+    };
+
+    WebToolsConfig {
+        primary_provider: web.primary_provider.clone(),
+        deepseek_base_url: web.deepseek_base_url.clone(),
+        enable_browser_extension: web.enable_browser_extension,
+        enable_web_ai_assist: web.enable_web_ai_assist,
+        max_fetch_bytes: web.max_fetch_bytes,
+        fetch_timeout_secs: web.fetch_timeout_secs,
+        max_redirects: web.max_redirects,
+        prefer_browser_domains: web.prefer_browser_domains.clone(),
+        egress_policy,
+        proxy_url: None,
+    }
+}
 
 fn wrap_tool_deferred(registry: &mut ToolRegistry, name: &str) -> Result<()> {
     let Some(existing) = registry.get_registered(name).cloned() else {
@@ -227,6 +265,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(
         qioqio_plugins::m04_state_blackboard::ScheduleTool::new(),
     ))?;
+    // Strictly opt-in (5-Lock TSecBench Contract): mount web research tools ONLY when
+    // `profile.plugins.config.web_research.enabled == true`.
+    if profile.plugins.config.web_research.enabled {
+        register_web_research_tools(&mut reg, build_web_tools_config(profile))?;
+    }
 
     let shared_reg = Arc::new(RwLock::new(ToolRegistry::new()));
     let active_contexts: ActivePluginContexts = Arc::new(RwLock::new(BTreeMap::new()));
@@ -383,18 +426,23 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let m02 = &profile.plugins.config.m02_progressive_skills;
                 let mut skill_roots: Vec<PathBuf> =
                     m02.skills_dirs.iter().map(PathBuf::from).collect();
-                let builtin_skills = resolve_builtin_skills_dir().and_then(|root| {
-                    if is_hosted {
-                        let desktop = root.join("qioqio-desktop-ui");
-                        desktop.is_dir().then_some(desktop)
-                    } else {
-                        Some(root)
+                let builtin_skills: Vec<PathBuf> = resolve_builtin_skills_dir()
+                    .map(|root| {
+                        if is_hosted {
+                            ["qioqio-desktop-ui", "deep-research"]
+                                .into_iter()
+                                .map(|sub| root.join(sub))
+                                .filter(|dir| dir.is_dir())
+                                .collect()
+                        } else {
+                            vec![root]
+                        }
+                    })
+                    .unwrap_or_default();
+                for builtin_dir in &builtin_skills {
+                    if !skill_roots.contains(builtin_dir) {
+                        skill_roots.push(builtin_dir.clone());
                     }
-                });
-                if let Some(ref builtin_dir) = builtin_skills
-                    && !skill_roots.contains(builtin_dir)
-                {
-                    skill_roots.push(builtin_dir.clone());
                 }
                 let overlay_roots = super::profile::resolve_skill_overlay_dirs();
                 let resolved_imprint_mode = std::env::var("QIOQIO_SKILL_IMPRINT_MODE")
@@ -430,8 +478,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     })
                     .with_policy_options(policy_opts),
                 );
-                if let Some(builtin_dir) = builtin_skills {
-                    plugin.set_builtin_skill_roots(vec![builtin_dir]);
+                if !builtin_skills.is_empty() {
+                    plugin.set_builtin_skill_roots(builtin_skills);
                 }
                 progressive_skills_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
@@ -575,29 +623,38 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     cfg.verify_on_stop = true;
                     cfg.verify_citations_on_stop = true;
                 }
-                let panel = match &reviewer_llm {
-                    Some(provider) => vec![CriticPanelMember {
-                        critic_id: "clean-critic-reviewer".to_owned(),
-                        model: profile
-                            .roles
-                            .get("reviewer")
-                            .and_then(|r| r.model.clone())
-                            .unwrap_or_else(|| profile.model.default_model.clone()),
-                        provider: Arc::clone(provider),
-                        reasoning_effort: Some(qioqio_core::ReasoningEffort::High),
-                    }],
-                    None => Vec::new(),
+                let deterministic_ledger_mode = cfg.verify_external_citations_against_ledger;
+                let panel = if deterministic_ledger_mode {
+                    Vec::new()
+                } else {
+                    match &reviewer_llm {
+                        Some(provider) => vec![CriticPanelMember {
+                            critic_id: "clean-critic-reviewer".to_owned(),
+                            model: profile
+                                .roles
+                                .get("reviewer")
+                                .and_then(|r| r.model.clone())
+                                .unwrap_or_else(|| profile.model.default_model.clone()),
+                            provider: Arc::clone(provider),
+                            reasoning_effort: Some(qioqio_core::ReasoningEffort::High),
+                        }],
+                        None => Vec::new(),
+                    }
                 };
                 let verify_citations = cfg.verify_citations_on_stop;
                 let strict_citations = cfg.strict_line_symbol_match;
                 let inner = CleanCriticPlugin::new(cfg, panel);
-                let wrapper: Arc<dyn HarnessPlugin> = Arc::new(ConditionalCleanCriticPlugin::new(
-                    inner,
-                    mock_script.cloned(),
-                    verify_citations,
-                    strict_citations,
-                ));
-                mount_maybe_standby(&pm, &mut reg, wrapper, is_standby)?;
+                let plugin: Arc<dyn HarnessPlugin> = if deterministic_ledger_mode {
+                    Arc::new(inner)
+                } else {
+                    Arc::new(ConditionalCleanCriticPlugin::new(
+                        inner,
+                        mock_script.cloned(),
+                        verify_citations,
+                        strict_citations,
+                    ))
+                };
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m09_model_router" => {
                 let cfg = build_m09_config(profile);
@@ -927,8 +984,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(SwitchScenarioTool::new(Arc::clone(
         &scenario_switch,
     ))))?;
-    if !is_hosted
-        && matches!(profile.scenario.id.as_str(), "minimal" | "infinity")
+    let allow_frontier_sweep = profile.scenario.id == "deep-research"
+        || (!is_hosted && matches!(profile.scenario.id.as_str(), "minimal" | "infinity"));
+    if allow_frontier_sweep
         && let Ok((sweep_llm, _)) = super::llm::build_llm_for_role_with_guard_and_tracker(
             profile,
             "worker",
@@ -950,7 +1008,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             Arc::clone(&session),
             Arc::clone(&shared_reg),
             Arc::clone(&executor_registry),
-        );
+        )
+        .with_parent_blackboard(Arc::clone(&blackboard));
         reg.register_builtin(Arc::new(FrontierSweepTool::new(runner)))?;
     }
     pm.mount(
@@ -1009,4 +1068,290 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         telemetry,
         scenario_switch,
     })
+}
+
+#[cfg(test)]
+mod web_research_mount_tests {
+    use super::*;
+    use qioqio_core::{
+        BudgetLimits, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog, LlmRequest,
+        SessionId,
+    };
+    use qioqio_llm::{MockLlmProvider, PrefixStabilityGuard};
+
+    use crate::policy::StdinHitlApprover;
+    use crate::wiring::profile::{load_effective_profile, resolve_profiles_dir};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "qioqio_web_mount_{label}_{}_{}",
+                std::process::id(),
+                SessionId::new()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn assemble_for_scenario(scenario: &str, ws: &Path) -> AssembledPlugins {
+        let profiles_dir = resolve_profiles_dir(None);
+        let profile = load_effective_profile(&profiles_dir, None, Some(scenario), &[], None)
+            .unwrap_or_else(|e| panic!("load {scenario}: {e}"));
+        let log = Arc::new(InMemoryEventLog::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log,
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let bb = Arc::new(InMemoryBlackboardStore::new());
+        let exec_reg = Arc::new(ExecutorRegistry::new());
+        let hitl = Arc::new(StdinHitlApprover);
+        assemble_plugins_and_tools_with_handles(
+            &profile,
+            ws,
+            session,
+            bb,
+            None,
+            None,
+            exec_reg,
+            None,
+            None,
+            Vec::new(),
+            None,
+            hitl,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("assemble {scenario}: {e}"))
+    }
+
+    #[test]
+    fn cyber_tsecbench_has_zero_web_tools_zero_deep_research_prefix_and_stable_hash() {
+        let tmp = TestTempDir::new("tsec");
+        let assembled_a = assemble_for_scenario("cyber-tsecbench", tmp.path());
+        let assembled_b = assemble_for_scenario("cyber-tsecbench", tmp.path());
+
+        let specs_a = assembled_a.tool_registry.read().unwrap().all_specs();
+        let names_a: BTreeSet<String> = specs_a.iter().map(|s| s.name.clone()).collect();
+        let expected: BTreeSet<String> = [
+            "audited_rg",
+            "bash_pty",
+            "frontier_record_evidence",
+            "frontier_record_result",
+            "frontier_register_invariant",
+            "frontier_upsert",
+            "mux_session",
+            "pump_frontier_wave",
+            "read",
+            "seed_code_surfaces",
+            "skill_load",
+            "spawn_subagent",
+            "wait_subagent",
+            "write",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(names_a, expected);
+        for forbidden in ["web_search", "web_fetch", "browser_research"] {
+            assert!(!names_a.contains(forbidden));
+        }
+        assert!(
+            !assembled_a
+                .frontier_worker_static_prefix
+                .to_ascii_lowercase()
+                .contains("deep-research"),
+            "deep-research skill must never leak into cyber-tsecbench prefix"
+        );
+        assert_eq!(
+            assembled_a.frontier_worker_static_prefix,
+            assembled_b.frontier_worker_static_prefix
+        );
+
+        let guard = PrefixStabilityGuard::from_provider(MockLlmProvider::new("mock"));
+        let req_a = LlmRequest {
+            model: "test-model".to_owned(),
+            static_system_prefix: assembled_a.frontier_worker_static_prefix.clone(),
+            messages: Vec::new(),
+            tools: specs_a,
+            visible_tool_mask: None,
+            reasoning_effort: None,
+            cache_hint: None,
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+        };
+        let req_b = LlmRequest {
+            static_system_prefix: assembled_b.frontier_worker_static_prefix.clone(),
+            tools: assembled_b.tool_registry.read().unwrap().all_specs(),
+            ..req_a.clone()
+        };
+        guard.validate(&req_a).expect("first prefix baseline");
+        let hash_a = guard.baseline_hash().expect("hash recorded");
+        guard
+            .validate(&req_b)
+            .expect("second identical assembly must match epoch-0 hash");
+        assert_eq!(guard.epoch(), 0);
+        assert_eq!(guard.baseline_hash().as_deref(), Some(hash_a.as_str()));
+    }
+
+    #[test]
+    fn research_profiles_mount_read_only_concurrency_safe_web_tools() {
+        let tmp = TestTempDir::new("research");
+        for scenario in ["research-fast", "deep-research"] {
+            let assembled = assemble_for_scenario(scenario, tmp.path());
+            let reg = assembled.tool_registry.read().unwrap();
+            for tool_name in ["web_search", "web_fetch", "browser_research"] {
+                let entry = reg
+                    .get_registered(tool_name)
+                    .unwrap_or_else(|| panic!("{scenario} missing {tool_name}"));
+                assert!(entry.spec.read_only, "{tool_name} must be read_only");
+                assert!(
+                    entry.tool.is_concurrency_safe(),
+                    "{tool_name} must be concurrency-safe"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deep_research_unlocks_frontier_sweep_in_hosted_desktop_while_cyber_forbids_it() {
+        let tmp = TestTempDir::new("hosted_sweep");
+        let profiles_dir = resolve_profiles_dir(None);
+        let mock_script = Arc::new(crate::mock_script::ScriptedMockLlm::from_script(
+            "mock",
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "turns": []
+            }))
+            .unwrap(),
+        ));
+
+        let assemble_with_hosted = |scenario: &str, is_hosted: bool| -> AssembledPlugins {
+            let profile = load_effective_profile(&profiles_dir, None, Some(scenario), &[], None)
+                .unwrap_or_else(|e| panic!("load {scenario}: {e}"));
+            let log = Arc::new(InMemoryEventLog::new());
+            let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+                SessionId::new(),
+                log,
+                BudgetLimits::default(),
+                Vec::new(),
+            ));
+            let bb = Arc::new(InMemoryBlackboardStore::new());
+            let exec_reg = Arc::new(ExecutorRegistry::new());
+            let hitl = Arc::new(StdinHitlApprover);
+            let hosted = is_hosted.then(|| {
+                let state = Arc::new(
+                    HostedSessionState::open(tmp.path(), scenario, false, BTreeMap::new(), false)
+                        .unwrap(),
+                );
+                let plan = Arc::new(PlanModePlugin::new());
+                HostedAssembly {
+                    state,
+                    plan,
+                    catalog: profile.plugins.config.clone(),
+                }
+            });
+            assemble_plugins_and_tools_with_handles(
+                &profile,
+                tmp.path(),
+                session,
+                bb,
+                None,
+                None,
+                exec_reg,
+                Some(&mock_script),
+                None,
+                Vec::new(),
+                None,
+                hitl,
+                false,
+                false,
+                None,
+                None,
+                hosted,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("assemble {scenario} hosted={is_hosted}: {e}"))
+        };
+
+        // 1. Desktop hosted deep-research unlocks frontier_sweep + provenance schema.
+        let deep_hosted = assemble_with_hosted("deep-research", true);
+        {
+            let reg = deep_hosted.tool_registry.read().unwrap();
+            let sweep = reg
+                .get_registered("frontier_sweep")
+                .expect("deep-research MUST mount frontier_sweep even when is_hosted=true");
+            let scenario_enum = sweep
+                .spec
+                .parameters_schema
+                .get("properties")
+                .and_then(|p| p.get("scenario"))
+                .and_then(|s| s.get("enum"))
+                .and_then(serde_json::Value::as_array)
+                .expect("scenario enum");
+            let vals: Vec<&str> = scenario_enum
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            assert_eq!(vals, vec!["cyber", "code-audit", "deep-research"]);
+            assert!(
+                sweep
+                    .spec
+                    .parameters_schema
+                    .get("properties")
+                    .and_then(|p| p.get("max_wall_secs"))
+                    .is_some()
+            );
+            assert!(
+                sweep
+                    .spec
+                    .parameters_schema
+                    .get("properties")
+                    .and_then(|p| p.get("max_tokens"))
+                    .is_some()
+            );
+            let rec_ev = reg
+                .get_registered("frontier_record_evidence")
+                .expect("deep-research mounts frontier_record_evidence");
+            assert!(
+                rec_ev.spec.parameters_schema.contains_key("provenance"),
+                "deep-research must expose provenance schema on frontier_record_evidence"
+            );
+        }
+
+        // 2. cyber-tsecbench NEVER mounts frontier_sweep and NEVER exposes provenance schema.
+        let tsec = assemble_with_hosted("cyber-tsecbench", false);
+        {
+            let reg = tsec.tool_registry.read().unwrap();
+            assert!(
+                reg.get_registered("frontier_sweep").is_none(),
+                "cyber-tsecbench must NEVER mount frontier_sweep"
+            );
+            let rec_ev = reg
+                .get_registered("frontier_record_evidence")
+                .expect("cyber-tsecbench mounts frontier_record_evidence");
+            assert!(
+                !rec_ev.spec.parameters_schema.contains_key("provenance"),
+                "cyber-tsecbench frontier_record_evidence schema must remain bit-for-bit identical without provenance"
+            );
+        }
+    }
 }

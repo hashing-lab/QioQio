@@ -380,11 +380,12 @@ pub(super) async fn run_continuous_frontier_pool(
         // Refill free worker slots immediately up to `effective_capacity` (converging to 1
         // dedicated Focus slot when `active_carriers <= 1` so parallel cold workers never contend
         // on the same single carrier, and restoring full `K` once >= 2 independent carriers exist).
-        let single_carrier_focus_enabled = driver
-            .pump()
-            .pump_config()
-            .focus_escalation
-            .single_carrier_auto_focus;
+        let single_carrier_focus_enabled = driver.config().single_carrier_auto_focus
+            && driver
+                .pump()
+                .pump_config()
+                .focus_escalation
+                .single_carrier_auto_focus;
         let active_carriers_for_cap = if in_flight_phase1 > 0 {
             count_active_carriers(base_ctx.blackboard.as_ref(), FrontierWavePhase::BreadthFirst)
                 .await
@@ -543,6 +544,7 @@ pub(super) async fn run_continuous_frontier_pool(
                 .await
                 .unwrap_or(1);
             let single_carrier_focus = active_carriers <= 1
+                && driver.config().single_carrier_auto_focus
                 && driver
                     .pump()
                     .pump_config()

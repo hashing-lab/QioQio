@@ -1,0 +1,11 @@
+imprints:
+  - id: research_post_compaction_ledger_sync
+    priority: critical
+    decay_turns: 1
+    cooldown_turns: 0
+    trigger:
+      kind: post_compaction
+    body: |
+      Context compaction just occurred. NEVER cite URLs, numbers, or quotes from compacted summary memory alone:
+      - Re-anchor against ground truth by reading persisted session metadata under `.qioqio/research/<session_id>/sources/*.meta.json` or querying the session ledger before drafting or revising conclusions.
+      - Verify every `[n]` citation maps to a real fetched `final_url` and valid 1-based snapshot line range (`Lstart-Lend`).

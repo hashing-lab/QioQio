@@ -1,0 +1,14 @@
+imprints:
+  - id: research_challenge_or_empty_pivot
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 3
+    max_fires_per_session: 4
+    trigger:
+      kind: tool_output_regex
+      tool_names: [web_fetch, browser_research, web_search]
+      regex: '(?i)(?:human_action_required|sensitive_domain_blocked|extension_offline|403 Forbidden|429 Too Many Requests)'
+    body: |
+      A target source returned a verification wall, domain block, rate limit, or offline extension error:
+      - NEVER attempt to solve, retry aggressively, or bypass CAPTCHA/anti-bot/login walls.
+      - Pivot immediately to alternative independent primary sources (official docs, GitHub repos, arXiv/OpenAlex/Crossref, or cached mirrors) and note any remaining coverage gap transparently.

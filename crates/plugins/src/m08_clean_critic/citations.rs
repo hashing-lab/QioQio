@@ -75,6 +75,51 @@ impl CitationVerifier {
         found
     }
 
+    /// Extracts deduplicated external `http://` and `https://` URLs from Markdown links
+    /// (`[label](https://...)`) and bare URLs in order of first appearance.
+    pub fn extract_external_urls(text: &str) -> Vec<String> {
+        let mut urls = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        let re_url = Regex::new(r#"https?://[^\s<>"'`\]\)]+"#).expect("valid url regex");
+        // First capture Markdown inline links `[...](https?://...)` preserving balanced parens
+        // inside URLs (e.g., `https://en.wikipedia.org/wiki/Rust_(programming_language)`).
+        let re_md = Regex::new(r#"\[[^\]]*\]\((?P<url>https?://(?:[^\s()]+|\([^\s()]*\))+)\)"#)
+            .expect("valid markdown url regex");
+
+        let mut push_clean = |raw: &str| {
+            let cleaned = trim_trailing_url_punctuation(raw);
+            if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+                urls.push(cleaned);
+            }
+        };
+
+        // Scan line-by-line preserving appearance order by merging Markdown link spans and bare URLs.
+        let mut spans: Vec<(usize, String)> = Vec::new();
+        let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
+        for cap in re_md.captures_iter(text) {
+            if let Some(m) = cap.name("url") {
+                covered_ranges.push((m.start(), m.end()));
+                spans.push((m.start(), m.as_str().to_owned()));
+            }
+        }
+        for m in re_url.find_iter(text) {
+            let start = m.start();
+            let end = m.end();
+            let overlaps = covered_ranges
+                .iter()
+                .any(|&(cs, ce)| start < ce && end > cs);
+            if !overlaps {
+                spans.push((start, m.as_str().to_owned()));
+            }
+        }
+        spans.sort_by_key(|(pos, _)| *pos);
+        for (_, raw) in spans {
+            push_clean(&raw);
+        }
+        urls
+    }
+
     pub fn verify_in_workspace(
         work_dir: &Path,
         citations: &[CitationRef],
@@ -205,4 +250,25 @@ impl CitationVerifier {
             broken_citations: broken,
         }
     }
+}
+
+fn trim_trailing_url_punctuation(raw: &str) -> String {
+    let mut s = raw.trim().to_owned();
+    while let Some(last) = s.chars().last() {
+        let should_strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '>' | '`' | ']' | '}' => true,
+            ')' => {
+                let opens = s.chars().filter(|&c| c == '(').count();
+                let closes = s.chars().filter(|&c| c == ')').count();
+                closes > opens
+            }
+            _ => false,
+        };
+        if should_strip {
+            s.pop();
+        } else {
+            break;
+        }
+    }
+    s
 }

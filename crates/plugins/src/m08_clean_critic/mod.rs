@@ -1,6 +1,7 @@
 pub mod anonymizer;
 pub mod citations;
 pub mod devils_advocate;
+pub mod ledger_verify;
 mod scoring;
 mod tools;
 pub mod types;
@@ -10,9 +11,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use qioqio_core::{
-    BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery, BlackboardStore,
-    CoreResult, Durability, EventEnvelope, EventPayload, HarnessPlugin, HookDecision,
-    PluginContext, PluginMetadata, SessionId, StopContext, Tool,
+    BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardOp, BlackboardQuery,
+    BlackboardStore, CoreResult, Durability, EventEnvelope, EventPayload, HarnessPlugin,
+    HookDecision, PluginContext, PluginMetadata, SessionId, StopContext, Tool,
 };
 use serde_json::{Value, json};
 
@@ -22,12 +23,17 @@ pub use devils_advocate::{
     DevilsAdvocateVerifier, FalsificationChallenge, FalsificationReport, FalsificationTarget,
     PanelDevilsAdvocateVerifier,
 };
+pub use ledger_verify::{
+    RESEARCH_META_KEY, RESEARCH_VERIFICATION_KEY, canonical_url_match_key,
+    persist_verification_status, resolve_research_paths, verify_research_citations_against_ledger,
+};
 use scoring::score_anonymized_candidate;
 use tools::{CriticReviewTool, VerifyCitationsTool};
 pub use types::{
-    BrokenCitation, CandidateScore, CitationRef, CitationVerificationReport, CleanCriticConfig,
-    CleanCriticOptions, CriticPanelMember, DissentRecord, PLUGIN_ID, PanelReviewReport,
-    ReviewArtifact, ReviewVerdict, Rubric, RubricCriterion,
+    BrokenCitation, BrokenCitationSummary, CandidateScore, CitationRef, CitationVerificationReport,
+    CleanCriticConfig, CleanCriticOptions, CriticPanelMember, DissentRecord, PLUGIN_ID,
+    PanelReviewReport, ResearchVerificationStatus, ReviewArtifact, ReviewVerdict, Rubric,
+    RubricCriterion, VerifiedSourceEntry,
 };
 
 pub struct CleanCriticPlugin {
@@ -273,10 +279,16 @@ impl HarnessPlugin for CleanCriticPlugin {
             .check_test_tamper_flags(ctx.blackboard.as_ref(), Some(&ctx.session_id))
             .await?;
 
-        if !self.config.verify_on_stop && tamper_reasons.is_empty() {
+        if !self.config.verify_on_stop
+            && !self.config.verify_external_citations_against_ledger
+            && tamper_reasons.is_empty()
+        {
             return Ok(HookDecision::Continue);
         }
-        if stop_ctx.last_response.is_none() && tamper_reasons.is_empty() {
+        if stop_ctx.last_response.is_none()
+            && !self.config.verify_external_citations_against_ledger
+            && tamper_reasons.is_empty()
+        {
             return Ok(HookDecision::Continue);
         }
 
@@ -292,10 +304,91 @@ impl HarnessPlugin for CleanCriticPlugin {
             review_payload["test_tamper_flags"] = json!(tamper_reasons);
         }
 
+        if self.config.verify_external_citations_against_ledger {
+            let (research_dir, report_path_opt) = resolve_research_paths(
+                ctx.blackboard.as_ref(),
+                &stop_ctx.work_dir,
+                &ctx.session_id,
+            )
+            .await;
+            let report_file_content = report_path_opt
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .filter(|s| !s.trim().is_empty());
+            let (verify_text_opt, verified_report_path) = match report_file_content {
+                Some(content) => (Some(content), report_path_opt),
+                None => (stop_ctx.last_response.clone(), None),
+            };
+            if let Some(verify_text) = verify_text_opt {
+                let status = verify_research_citations_against_ledger(
+                    &verify_text,
+                    verified_report_path.as_deref(),
+                    &stop_ctx.work_dir,
+                    &ctx.session_id,
+                    ctx.blackboard.as_ref(),
+                    self.config.strict_line_symbol_match,
+                    self.config.min_independent_sources_per_key_claim,
+                )
+                .await?;
+                let verification_file = persist_verification_status(&research_dir, &status)?;
+                let status_val = serde_json::to_value(&status)?;
+                ctx.blackboard
+                    .write(BlackboardEntry::new(
+                        RESEARCH_VERIFICATION_KEY,
+                        BlackboardLayer::Core,
+                        BlackboardEntryKind::Finding,
+                        status_val.clone(),
+                        ctx.agent_id.clone(),
+                    ))
+                    .await?;
+                ctx.session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        ctx.agent_id.clone(),
+                        ctx.executor_kind.clone(),
+                        EventPayload::BlackboardMutation {
+                            op: BlackboardOp::Write,
+                            key: RESEARCH_VERIFICATION_KEY.to_owned(),
+                            layer: BlackboardLayer::Core,
+                            author: ctx.agent_id.clone(),
+                        },
+                    ))
+                    .await?;
+                review_payload["research_verification"] = status_val;
+                review_payload["verification_status_path"] =
+                    json!(verification_file.to_string_lossy());
+                for warning in &status.contradiction_warnings {
+                    diagnostics.push(format!("Contradiction disclosure warning: {warning}"));
+                }
+                for warning in &status.independence_warnings {
+                    diagnostics.push(format!("Source independence note: {warning}"));
+                }
+                if !status.all_valid {
+                    let retries_remaining = stop_ctx.stop_retry_count < stop_ctx.max_stop_retries;
+                    for broken in &status.broken_citations {
+                        diagnostics.push(format!(
+                            "Broken citation '{}': {}",
+                            broken.raw, broken.reason
+                        ));
+                    }
+                    if retries_remaining {
+                        passed = false;
+                    } else {
+                        diagnostics.push(
+                            "Stop retries exhausted; allowing stop with unverified citations recorded in verification_status.json"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+
         if self.config.verify_on_stop
             && let Some(last_resp) = &stop_ctx.last_response
         {
-            if self.config.verify_citations_on_stop {
+            if self.config.verify_citations_on_stop
+                && !self.config.verify_external_citations_against_ledger
+            {
                 let citations = CitationVerifier::extract_citations(last_resp);
                 if !citations.is_empty() {
                     let cit_report = CitationVerifier::verify_in_workspace(

@@ -13,6 +13,7 @@ pub mod scheduler;
 pub mod search;
 pub mod subagent;
 pub mod test_guard;
+pub mod web;
 
 use std::sync::{Arc, RwLock};
 
@@ -45,6 +46,11 @@ pub use test_guard::{
     TestTamperFinding, TestTamperKind, detect_apply_patch_test_tampering,
     detect_test_assertion_tampering, detect_tool_test_tampering, is_assertion_line,
     is_test_file_path, preview_hashline_edit,
+};
+pub use web::{
+    BrowserExtensionClient, BrowserResearchTool, DocumentParseProvider, DocumentParseRequest,
+    ParsedDocumentMarkdown, WebEgressPolicy, WebFetchTool, WebSearchTool, WebToolsConfig,
+    register_web_research_tools,
 };
 
 pub fn register_atomic_tools(registry: &mut ToolRegistry) -> qioqio_core::CoreResult<()> {

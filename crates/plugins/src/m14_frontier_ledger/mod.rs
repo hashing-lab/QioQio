@@ -83,8 +83,9 @@ pub use carrier::{
     ArtifactAliasIndex, BareTokenResolution, CarrierKind, CarrierRoot, CellCarrierBinding,
     LOCAL_LOCATOR_SCHEMES, count_active_carriers_with_provenance, is_ephemeral_or_artifact_dir,
     is_local_locator_scheme, normalize_local_carrier_path, normalize_single_remote_relative_route,
-    resolve_bare_remote_surface_token, resolve_carrier_root, resolve_cell_carrier,
-    same_carrier_surface, sole_known_remote_host_from, strip_local_locator_scheme,
+    resolve_bare_remote_surface_token, resolve_carrier_root, resolve_carrier_root_with_mode,
+    resolve_cell_carrier, same_carrier_surface, sole_known_remote_host_from,
+    strip_local_locator_scheme,
 };
 pub use coalesce::{DEFAULT_MAX_SHORT_TOKEN_LEN, ShortToken, split_carrier_and_sub_anchor};
 pub use council_scoring::{
@@ -110,10 +111,13 @@ pub use curation::{
     upsert_topology_edges_versioned,
 };
 pub use dimensions::{
-    AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, UPSTREAM_AUTH_BOOST_MIN_PRIORITY,
-    WaitCondition, bump_ledger_version, canonicalize_surface_key_structural,
+    AnalysisAspect, ExplorationDimension, LEDGER_VERSION_KEY, SURFACE_CANONICALIZATION_KEY,
+    SurfaceCanonicalizationMode, UPSTREAM_AUTH_BOOST_MIN_PRIORITY, WaitCondition,
+    bump_ledger_version, canonicalize_surface_key_exact_document_uri,
+    canonicalize_surface_key_structural, canonicalize_surface_key_with_mode,
     current_ledger_version, extract_target_host, hosts_match, is_compatible_surface_dimension,
-    is_uuid_segment, normalize_host_key, select_host_fair_top_k,
+    is_compatible_surface_dimension_with_mode, is_uuid_segment, load_surface_canonicalization_mode,
+    normalize_host_key, select_host_fair_top_k, set_surface_canonicalization_mode,
 };
 pub use governance::{
     ASSET_LEASE_KEY_PREFIX, AssetLeaseRecord, AssetStatus, ISOMORPHIC_DAMPING_FACTOR,
@@ -131,14 +135,14 @@ pub use lease_host::{
     DetachedLeaseSpec, LeaseHealth, check_lease_liveness, is_pid_alive, load_live_verified_assets,
 };
 pub use ledger::{
-    EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceProgressState, EvidenceRecord, EvidenceWriteInput,
-    EvidenceWriteOutcome,
-    INVARIANT_KEY_PREFIX, InvariantPriority, InvariantScope, MAX_PROTOCOL_INVARIANT_CHARS,
-    MAX_PROTOCOL_INVARIANTS, ProtocolInvariant, ReopenScope, canonical_deliverable_fingerprint,
-    count_externally_verified_deliverables, count_interesting_primitives,
-    count_verified_deliverables, emit_m14_ledger_log, evidence_storage_key,
-    format_evidence_log_line, format_frontier_cell_line, format_frontier_status_banner,
-    invariant_storage_key, load_active_evidence, load_protocol_invariants, record_evidence,
+    EVIDENCE_KEY_PREFIX, EvidenceKind, EvidenceProgressState, EvidenceProvenance, EvidenceRecord,
+    EvidenceWriteInput, EvidenceWriteOutcome, INVARIANT_KEY_PREFIX, InvariantPriority,
+    InvariantScope, MAX_PROTOCOL_INVARIANT_CHARS, MAX_PROTOCOL_INVARIANTS, ProtocolInvariant,
+    ReopenScope, canonical_deliverable_fingerprint, count_externally_verified_deliverables,
+    count_interesting_primitives, count_verified_deliverables, emit_m14_ledger_log,
+    evidence_storage_key, format_evidence_log_line, format_frontier_cell_line,
+    format_frontier_status_banner, invariant_storage_key, load_active_evidence,
+    load_protocol_invariants, record_evidence, record_evidence_with_provenance,
     register_protocol_invariant, register_protocol_invariant_scoped, render_m14_digest_anchor,
     retire_protocol_invariant,
 };
@@ -147,7 +151,8 @@ pub use matrix::{
     FRONTIER_CELL_PREFIX, FrontierCell, FrontierCellState, FrontierCellUpdate, FrontierMatrix,
     FrontierSummary, FrontierTrust, FrontierUpdateKind, FrontierUpdateResult, HANDOFF_META_KEY,
     INFERRED_PRIORITY, SEALED_DELIVERABLE_META_KEY, SliceHandoff, derive_path_prefix,
-    frontier_cell_key, is_shallow_syntax_or_gateway_error, load_frontier_summary,
+    frontier_cell_key, frontier_cell_key_with_mode, is_shallow_syntax_or_gateway_error,
+    load_frontier_summary,
 };
 pub use policy::{
     BoostReason, ClosureOrigin, ClosureProofKind, DispatchTier, ENV_ERROR_DECAY_BASE,
@@ -213,7 +218,8 @@ pub use tools::{
     FrontierRecordEvidenceTool, FrontierRecordResultTool, FrontierRegisterInvariantTool,
 };
 use tools::{
-    parse_cell_update_args, parse_evidence_args, parse_invariant_priority, parse_invariant_scope,
+    parse_cell_update_args, parse_evidence_args_with_provenance, parse_invariant_priority,
+    parse_invariant_scope,
 };
 
 pub const PLUGIN_ID: &str = "m14_frontier_ledger";
@@ -277,6 +283,10 @@ pub struct FrontierLedgerConfig {
     pub enable_dimension_convergence: bool,
     #[serde(default = "default_true")]
     pub enable_anti_false_disproof: bool,
+    #[serde(default)]
+    pub surface_canonicalization: SurfaceCanonicalizationMode,
+    #[serde(default)]
+    pub enable_provenance_schema: bool,
 }
 
 impl Default for FrontierLedgerConfig {
@@ -293,6 +303,8 @@ impl Default for FrontierLedgerConfig {
             lease_health_check_timeout_ms: default_lease_health_check_timeout_ms(),
             enable_dimension_convergence: true,
             enable_anti_false_disproof: true,
+            surface_canonicalization: SurfaceCanonicalizationMode::default(),
+            enable_provenance_schema: false,
         }
     }
 }
@@ -550,19 +562,38 @@ impl HarnessPlugin for FrontierLedgerPlugin {
         vec![
             Arc::new(FrontierUpsertTool {
                 store: Arc::clone(&s),
+                surface_canonicalization: self.config.surface_canonicalization,
             }),
             Arc::new(FrontierRecordResultTool {
                 store: Arc::clone(&s),
                 strikes: self.config.circuit_breaker_strikes.max(1),
+                surface_canonicalization: self.config.surface_canonicalization,
             }),
             Arc::new(FrontierRecordEvidenceTool {
                 store: Arc::clone(&s),
+                enable_provenance_schema: self.config.enable_provenance_schema,
             }),
             Arc::new(FrontierRegisterInvariantTool {
                 store: s,
                 max_invariants: self.config.max_protocol_invariants.max(1),
             }),
         ]
+    }
+
+    async fn before_agent(
+        &self,
+        ctx: &PluginContext,
+        _start_ctx: &mut qioqio_core::AgentStartContext,
+    ) -> CoreResult<HookDecision> {
+        if self.config.surface_canonicalization != SurfaceCanonicalizationMode::EndpointStructural {
+            set_surface_canonicalization_mode(
+                ctx.blackboard.as_ref(),
+                self.config.surface_canonicalization,
+                &ctx.agent_id,
+            )
+            .await?;
+        }
+        Ok(HookDecision::Continue)
     }
 
     async fn before_model(
@@ -665,6 +696,16 @@ impl HarnessPlugin for FrontierLedgerPlugin {
         match call.name.as_str() {
             "frontier_upsert" => {
                 let records = sink::parse_frontier_upsert_args(&call.arguments)?;
+                if self.config.surface_canonicalization
+                    != SurfaceCanonicalizationMode::EndpointStructural
+                {
+                    set_surface_canonicalization_mode(
+                        ctx.blackboard.as_ref(),
+                        self.config.surface_canonicalization,
+                        &ctx.agent_id,
+                    )
+                    .await?;
+                }
                 let dim_refs: Vec<&str> = self
                     .config
                     .default_sink_dimensions
@@ -687,6 +728,16 @@ impl HarnessPlugin for FrontierLedgerPlugin {
                     ctx.agent_id.clone(),
                     Some(call.call_id.as_str()),
                 )?;
+                if self.config.surface_canonicalization
+                    != SurfaceCanonicalizationMode::EndpointStructural
+                {
+                    set_surface_canonicalization_mode(
+                        ctx.blackboard.as_ref(),
+                        self.config.surface_canonicalization,
+                        &ctx.agent_id,
+                    )
+                    .await?;
+                }
                 let res = self
                     .record_frontier_result(
                         ctx.blackboard.as_ref(),
@@ -699,12 +750,14 @@ impl HarnessPlugin for FrontierLedgerPlugin {
                 Ok(ToolOutput::ok(serde_json::to_string_pretty(&res)?))
             }
             "frontier_record_evidence" => {
-                let input = parse_evidence_args(&call.arguments, ctx.agent_id.clone())?;
-                let outcome = record_evidence(
+                let (input, provenance) =
+                    parse_evidence_args_with_provenance(&call.arguments, ctx.agent_id.clone())?;
+                let outcome = record_evidence_with_provenance(
                     ctx.blackboard.as_ref(),
                     Some(ctx.event_log.as_ref()),
                     self.config.enforce_evidence_events,
                     input,
+                    provenance,
                 )
                 .await?;
                 self.record_evidence_signal(&ctx.session_id, 1);

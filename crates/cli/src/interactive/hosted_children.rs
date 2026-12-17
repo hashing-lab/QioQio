@@ -25,7 +25,14 @@ struct Child {
 }
 
 fn ordinary_scenario(id: &str) -> bool {
-    matches!(id, "infinity" | "software-dev" | "general-collab-proposal")
+    matches!(
+        id,
+        "infinity"
+            | "software-dev"
+            | "general-collab-proposal"
+            | "research-fast"
+            | "deep-research"
+    )
 }
 
 impl Child {

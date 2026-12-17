@@ -112,6 +112,53 @@ pub struct CitationVerificationReport {
     pub all_valid: bool,
 }
 
+/// Concise broken-citation record persisted to `verification_status.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokenCitationSummary {
+    pub raw: String,
+    pub reason: String,
+}
+
+/// Single verified, contradicted, or unverified source entry persisted in `verification_status.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedSourceEntry {
+    pub index: usize,
+    pub source_id: String,
+    pub url: String,
+    pub title: String,
+    pub independence_key: String,
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at_utc: Option<String>,
+    /// One of `"verified"`, `"contradicted"`, or `"unverified"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    #[serde(default)]
+    pub contradicts: Vec<String>,
+}
+
+/// Deterministic zero-LLM ledger citation & contradiction verification artifact persisted to
+/// `<research_dir>/verification_status.json` and mirrored to Blackboard key `research/verification`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResearchVerificationStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    pub all_valid: bool,
+    pub total_citations: usize,
+    pub valid_citations: usize,
+    #[serde(default)]
+    pub sources: Vec<VerifiedSourceEntry>,
+    #[serde(default)]
+    pub broken_citations: Vec<BrokenCitationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contradiction_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independence_warnings: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DissentRecord {
     pub critic_label: String,
@@ -153,6 +200,10 @@ pub struct CleanCriticConfig {
     pub verify_on_stop: bool,
     pub verify_citations_on_stop: bool,
     pub strict_line_symbol_match: bool,
+    #[serde(default)]
+    pub verify_external_citations_against_ledger: bool,
+    #[serde(default)]
+    pub min_independent_sources_per_key_claim: usize,
 }
 
 impl Default for CleanCriticConfig {
@@ -166,6 +217,8 @@ impl Default for CleanCriticConfig {
             verify_on_stop: false,
             verify_citations_on_stop: true,
             strict_line_symbol_match: true,
+            verify_external_citations_against_ledger: false,
+            min_independent_sources_per_key_claim: 0,
         }
     }
 }

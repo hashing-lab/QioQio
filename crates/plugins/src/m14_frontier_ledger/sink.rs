@@ -33,13 +33,17 @@ use super::carrier::{
     ArtifactAliasIndex, BareTokenResolution, is_relative_service_route,
     normalize_single_remote_relative_route, resolve_bare_remote_surface_token,
 };
-use super::dimensions::{WaitCondition, extract_target_host, normalize_host_key};
+use super::dimensions::{
+    SurfaceCanonicalizationMode, WaitCondition, extract_target_host, normalize_host_key,
+    set_surface_canonicalization_mode,
+};
 use super::governance::{
     AssetLeaseRecord, AssetStatus, mark_asset_stale, register_asset_lease_with_origin,
 };
 use super::lease_host::{AssetLeaseKind, DetachedLeaseManager};
 use super::ledger::{
-    EvidenceKind, EvidenceProgressState, EvidenceWriteInput, ReopenScope, record_evidence,
+    EvidenceKind, EvidenceProgressState, EvidenceProvenance, EvidenceWriteInput, ReopenScope,
+    record_evidence_with_provenance,
 };
 use super::matrix::{
     DECOY_FLOOR, DEFAULT_PRIORITY, FrontierMatrix, FrontierTrust, HANDOFF_META_KEY,
@@ -162,6 +166,8 @@ pub struct SinkEvidenceLine {
     pub progress_state: EvidenceProgressState,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<EvidenceProvenance>,
 }
 
 /// Typed real-time shared artifact registration line appended to `$QIOQIO_FRONTIER_SINK`.
@@ -602,7 +608,7 @@ pub async fn ingest_frontier_sink_delta_extended(
                     let effective_kind = ev_line
                         .progress_state
                         .effective_evidence_kind(ev_line.kind);
-                    if let Ok(out) = record_evidence(
+                    if let Ok(out) = record_evidence_with_provenance(
                         store,
                         ingest_ctx.event_log,
                         false,
@@ -617,6 +623,7 @@ pub async fn ingest_frontier_sink_delta_extended(
                             reopen_scope: ev_line.reopen_scope,
                             author: author.clone(),
                         },
+                        ev_line.provenance,
                     )
                     .await
                     {
@@ -1056,6 +1063,7 @@ impl FrontierSinkHandle for M14FrontierSinkHandle {
 /// Atomic structured tool exposed by `M14` for registering frontier surface nodes.
 pub struct FrontierUpsertTool {
     pub(crate) store: Arc<dyn BlackboardStore>,
+    pub(crate) surface_canonicalization: SurfaceCanonicalizationMode,
 }
 
 #[async_trait]
@@ -1109,6 +1117,14 @@ impl Tool for FrontierUpsertTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
         let records = parse_frontier_upsert_args(&args)?;
+        if self.surface_canonicalization != SurfaceCanonicalizationMode::EndpointStructural {
+            set_surface_canonicalization_mode(
+                self.store.as_ref(),
+                self.surface_canonicalization,
+                &ctx.agent_id,
+            )
+            .await?;
+        }
         let report = ingest_frontier_records(
             self.store.as_ref(),
             &records,

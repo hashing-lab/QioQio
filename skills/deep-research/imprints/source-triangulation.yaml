@@ -1,0 +1,15 @@
+imprints:
+  - id: research_source_triangulation
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 4
+    max_fires_per_session: 3
+    trigger:
+      kind: fallback_tool_streak
+      tool_names: [web_search]
+      min_streak: 3
+    cancel_on_tools: [web_fetch]
+    body: |
+      Multiple consecutive `web_search` calls executed without fetching primary documents. Avoid snippet-only conclusions:
+      - Call `web_fetch` on the highest-authority primary URLs across distinct `independence_key` domains so lossless snapshots are persisted for citation verification.
+      - Seek at least one counter-evidence or limitation source before finalizing contested claims.

@@ -143,7 +143,20 @@ impl HostedTools {
             {
                 return false;
             }
+            if matches!(
+                spec.name.as_str(),
+                "web_search" | "web_fetch" | "browser_research"
+            ) && !profile.plugins.config.web_research.enabled
+            {
+                return false;
+            }
             if profile.sandbox.read_only_rootfs {
+                if matches!(
+                    spec.name.as_str(),
+                    "web_search" | "web_fetch" | "browser_research"
+                ) {
+                    return profile.plugins.config.web_research.enabled;
+                }
                 return matches!(
                     spec.name.as_str(),
                     "read"

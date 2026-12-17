@@ -230,7 +230,7 @@ async fn llm_switch_scenario_hot_updates_modules_mask_hud_with_zero_prefix_reset
     assert!(initial_hud.contains("scenario=\"minimal\""), "{initial_hud}");
     assert!(
         initial_hud.contains(
-            "available_scenarios=\"software-dev,code-audit,cyber,general-collab-proposal,infinity\""
+            "available_scenarios=\"software-dev,code-audit,cyber,general-collab-proposal,infinity,research-fast,deep-research\""
         ),
         "{initial_hud}"
     );

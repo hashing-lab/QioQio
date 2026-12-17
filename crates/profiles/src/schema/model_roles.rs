@@ -134,6 +134,8 @@ pub struct ScenarioMetaConfig {
     pub verification_required: bool,
     #[serde(default)]
     pub driver: DriverKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable_artifact_path: Option<String>,
 }
 
 impl Default for ScenarioMetaConfig {
@@ -144,6 +146,7 @@ impl Default for ScenarioMetaConfig {
             default_role: "worker".to_owned(),
             verification_required: true,
             driver: DriverKind::Session,
+            deliverable_artifact_path: None,
         }
     }
 }

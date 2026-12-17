@@ -117,6 +117,69 @@ impl EvidenceProgressState {
     }
 }
 
+/// Optional generic provenance metadata linking an [`EvidenceRecord`] to its original
+/// source locator, lossless local snapshot anchor, independence grouping key, acquisition
+/// channel, verbatim excerpt, and corroborating/contradicting evidence links.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_locator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_locator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independence_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbatim_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corroborates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contradicts: Vec<String>,
+}
+
+impl EvidenceProvenance {
+    fn clean_opt(val: Option<String>) -> Option<String> {
+        val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+
+    fn clean_vec(items: Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in items {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Trims fields, deduplicates relationship lists, and returns `None` if all fields are empty.
+    pub fn sanitized(self) -> Option<Self> {
+        let cleaned = Self {
+            source_locator: Self::clean_opt(self.source_locator),
+            snapshot_locator: Self::clean_opt(self.snapshot_locator),
+            independence_key: Self::clean_opt(self.independence_key),
+            channel: Self::clean_opt(self.channel),
+            verbatim_excerpt: Self::clean_opt(self.verbatim_excerpt),
+            corroborates: Self::clean_vec(self.corroborates),
+            contradicts: Self::clean_vec(self.contradicts),
+        };
+        if cleaned.source_locator.is_none()
+            && cleaned.snapshot_locator.is_none()
+            && cleaned.independence_key.is_none()
+            && cleaned.channel.is_none()
+            && cleaned.verbatim_excerpt.is_none()
+            && cleaned.corroborates.is_empty()
+            && cleaned.contradicts.is_empty()
+        {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
+}
+
 /// Strictly structured objective evidence record bound to an execution event ID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceRecord {
@@ -142,6 +205,8 @@ pub struct EvidenceRecord {
     pub supersedes: Vec<String>,
     #[serde(default)]
     pub verified_by_external: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<EvidenceProvenance>,
     pub author: AgentId,
     pub recorded_at: DateTime<Utc>,
 }
@@ -241,6 +306,17 @@ pub async fn record_evidence(
     enforce_evidence_events: bool,
     input: EvidenceWriteInput,
 ) -> CoreResult<EvidenceWriteOutcome> {
+    record_evidence_with_provenance(store, event_log, enforce_evidence_events, input, None).await
+}
+
+/// Records an objective [`EvidenceRecord`] with optional [`EvidenceProvenance`] metadata.
+pub async fn record_evidence_with_provenance(
+    store: &dyn BlackboardStore,
+    event_log: Option<&dyn EventLog>,
+    enforce_evidence_events: bool,
+    input: EvidenceWriteInput,
+    provenance: Option<EvidenceProvenance>,
+) -> CoreResult<EvidenceWriteOutcome> {
     let key = input.key.trim();
     if key.is_empty() {
         return Err(CoreError::Blackboard(
@@ -311,6 +387,7 @@ pub async fn record_evidence(
         status: default_active_status(),
         supersedes: input.supersedes.clone(),
         verified_by_external: false,
+        provenance: provenance.and_then(EvidenceProvenance::sanitized),
         author: input.author.clone(),
         recorded_at: Utc::now(),
     };
@@ -972,5 +1049,79 @@ mod tests {
         }
         assert_eq!(count_verified_deliverables(&bb).await.unwrap(), 2);
         assert_eq!(count_externally_verified_deliverables(&bb).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn evidence_provenance_roundtrips_and_gates_tool_schema() {
+        use std::sync::Arc;
+        use qioqio_core::{SessionId, Tool, ToolContext};
+        use super::super::tools::FrontierRecordEvidenceTool;
+
+        // Backward compatibility: legacy EvidenceRecord JSON without `provenance` deserializes cleanly.
+        let legacy_json = json!({
+            "id": "legacy-1",
+            "kind": "verified_fact",
+            "key": "legacy_key",
+            "value": {"ok": true},
+            "evidence_event_id": "ev-legacy",
+            "status": "active",
+            "author": "agent-1",
+            "recorded_at": "2026-01-01T00:00:00Z"
+        });
+        let parsed: EvidenceRecord = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.provenance, None);
+
+        // Schema gating: `enable_provenance_schema = false` omits `provenance`; `true` exposes it.
+        let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+        let tool_off = FrontierRecordEvidenceTool {
+            store: Arc::clone(&bb),
+            enable_provenance_schema: false,
+        };
+        let tool_on = FrontierRecordEvidenceTool {
+            store: Arc::clone(&bb),
+            enable_provenance_schema: true,
+        };
+        assert!(!tool_off.spec().parameters_schema.contains_key("provenance"));
+        assert!(tool_on.spec().parameters_schema.contains_key("provenance"));
+
+        // Even when schema is hidden, passing optional `provenance` still deserializes and persists.
+        let ctx = ToolContext::new(
+            SessionId::new(),
+            AgentId::from_string("research-worker"),
+            std::env::temp_dir(),
+        );
+        let out = tool_off
+            .execute(
+                json!({
+                    "kind": "verified_fact",
+                    "key": "bench/tokio_latency",
+                    "target_surface": "https://arxiv.org/abs/2401.12345",
+                    "value": { "p99_us": 42 },
+                    "evidence_event_id": "ev-fetch-1",
+                    "provenance": {
+                        "source_locator": "https://arxiv.org/abs/2401.12345",
+                        "snapshot_locator": ".qioqio/research/s1/sources/abc_arxiv.md:L12-L20",
+                        "independence_key": "arxiv.org",
+                        "channel": "api",
+                        "verbatim_excerpt": "p99 latency measured at 42us",
+                        "corroborates": ["ev-2"],
+                        "contradicts": ["ev-3"]
+                    }
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        let active = load_active_evidence(bb.as_ref()).await.unwrap();
+        assert_eq!(active.len(), 1);
+        let prov = active[0].provenance.as_ref().expect("provenance persisted");
+        assert_eq!(
+            prov.source_locator.as_deref(),
+            Some("https://arxiv.org/abs/2401.12345")
+        );
+        assert_eq!(prov.independence_key.as_deref(), Some("arxiv.org"));
+        assert_eq!(prov.corroborates, vec!["ev-2".to_owned()]);
+        assert_eq!(prov.contradicts, vec!["ev-3".to_owned()]);
     }
 }

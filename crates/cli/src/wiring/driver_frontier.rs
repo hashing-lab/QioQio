@@ -15,7 +15,7 @@
 //!   findings from `M14` + `.spills/` pointers and inject new frontier slices.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -32,16 +32,20 @@ use qioqio_plugins::m14_frontier_ledger::{
     ARTIFACTS_DIR_ENV_VAR, AnalysisAspect, DetachedLeaseManager, EvidenceRecord,
     FrontierLedgerPlugin, FrontierMatrix, FrontierSummary, FrontierWavePhase,
     M14FrontierSinkHandle, MAX_PROTOCOL_INVARIANTS, ObservedServiceEndpoint, ServiceRebindReport,
-    apply_volatile_binding_fence, count_externally_verified_deliverables,
-    count_verified_deliverables, emit_m14_ledger_log, ensure_artifacts_dir, extract_target_host,
-    format_evidence_log_line, ingest_frontier_records, invalidate_ephemeral_leases_on_resume,
-    load_active_evidence, match_and_rebind_rotated_services, normalize_host_key,
-    recover_orphaned_in_progress_cells, resolve_persistent_artifacts_dir,
+    SurfaceCanonicalizationMode, apply_volatile_binding_fence,
+    count_externally_verified_deliverables, count_verified_deliverables, emit_m14_ledger_log,
+    ensure_artifacts_dir, extract_target_host, format_evidence_log_line, ingest_frontier_records,
+    invalidate_ephemeral_leases_on_resume, load_active_evidence, match_and_rebind_rotated_services,
+    normalize_host_key, recover_orphaned_in_progress_cells, resolve_persistent_artifacts_dir,
+    set_surface_canonicalization_mode,
 };
-use qioqio_profiles::ProfileConfig;
+use qioqio_profiles::{FinalSynthesisMode, ProfileConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::progress::ProgressReporter;
+
+#[path = "driver_frontier_report.rs"]
+mod driver_frontier_report;
 
 use super::DEFAULT_STATIC_PREFIX;
 use super::driver_frontier_council::CouncilConsultant;
@@ -101,6 +105,14 @@ pub struct FrontierDriverConfig {
     /// Opt-in capability flag (`QIOQIO_ENV_RESETTABLE=1`) advertising to the Synthesizer that the
     /// outer orchestrator supports resetting a corrupted/locked environment on demand.
     pub environment_resettable: bool,
+    /// When `true` (default), auto-focuses single-carrier frontiers onto 1 dedicated Focus slot;
+    /// when `false`, allows parallel workers across multiple exact-document URIs on the same host.
+    pub single_carrier_auto_focus: bool,
+    /// Final convergence synthesis mode (`DiagnosticSummary` default vs `DeliverableReport`).
+    pub final_synthesis_mode: FinalSynthesisMode,
+    /// Optional explicit output path for `DeliverableReport` mode (defaults to session-isolated
+    /// `<work_dir>/.qioqio/research/<sanitized_session_id>/report.md`).
+    pub deliverable_report_path: Option<PathBuf>,
 }
 
 impl Default for FrontierDriverConfig {
@@ -142,6 +154,9 @@ impl Default for FrontierDriverConfig {
             enable_service_rebind: true,
             environment_epoch: None,
             environment_resettable: false,
+            single_carrier_auto_focus: true,
+            final_synthesis_mode: FinalSynthesisMode::DiagnosticSummary,
+            deliverable_report_path: None,
         }
     }
 }
@@ -253,6 +268,15 @@ impl FrontierDriverConfig {
                 .ok()
                 .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
+            single_carrier_auto_focus: m14.single_carrier_auto_focus.unwrap_or(true),
+            final_synthesis_mode: m14.final_synthesis_mode,
+            deliverable_report_path: profile
+                .scenario
+                .deliverable_artifact_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
         }
     }
 
@@ -464,6 +488,17 @@ impl FrontierDriver {
 
         let iron_rules = base_ctx.session.pinned_constraints().await;
         let tool_ctx = self.build_tool_context(base_ctx);
+        if let Some(m14) = &self.frontier_ledger
+            && m14.config().surface_canonicalization
+                != SurfaceCanonicalizationMode::EndpointStructural
+        {
+            set_surface_canonicalization_mode(
+                base_ctx.blackboard.as_ref(),
+                m14.config().surface_canonicalization,
+                &base_ctx.agent_id,
+            )
+            .await?;
+        }
         // Extract explicit mission endpoints strictly for internal routing/volatile-fence
         // plumbing (never pollute global ProtocolInvariants with raw prompt regex extracts).
         let goal_endpoints = extract_goal_endpoints(goal_prompt);
@@ -558,13 +593,28 @@ impl FrontierDriver {
                 total_usage.accumulate(&seed_usage);
                 let target_satisfied = self.is_target_goal_satisfied(base_ctx).await?;
                 if target_satisfied || (self.config.target_flags == 0 && seed_complete) {
-                    let final_out = self
-                        .render_final_summary(
-                            base_ctx,
-                            &telemetry,
-                            (!seed_summary.is_empty()).then_some(seed_summary.as_str()),
-                        )
-                        .await?;
+                    let final_out = match self.config.final_synthesis_mode {
+                        FinalSynthesisMode::DeliverableReport => {
+                            driver_frontier_report::run_deliverable_report_synthesis(
+                                self,
+                                goal_prompt,
+                                base_ctx,
+                                &mut telemetry,
+                                &mut total_usage,
+                                &mut total_steps,
+                                (!seed_summary.is_empty()).then_some(seed_summary.as_str()),
+                            )
+                            .await?
+                        }
+                        FinalSynthesisMode::DiagnosticSummary => {
+                            self.render_final_summary(
+                                base_ctx,
+                                &telemetry,
+                                (!seed_summary.is_empty()).then_some(seed_summary.as_str()),
+                            )
+                            .await?
+                        }
+                    };
                     return Ok((
                         AgentRunOutcome {
                             task_id: TaskId::new(),
@@ -632,9 +682,24 @@ impl FrontierDriver {
                     && final_summary_post.total > 0
                     && final_summary_post.high_priority_remaining == 0)
         };
-        let final_output = self
-            .render_final_summary(base_ctx, &telemetry, last_synth_summary.as_deref())
-            .await?;
+        let final_output = match self.config.final_synthesis_mode {
+            FinalSynthesisMode::DeliverableReport => {
+                driver_frontier_report::run_deliverable_report_synthesis(
+                    self,
+                    goal_prompt,
+                    base_ctx,
+                    &mut telemetry,
+                    &mut total_usage,
+                    &mut total_steps,
+                    last_synth_summary.as_deref(),
+                )
+                .await?
+            }
+            FinalSynthesisMode::DiagnosticSummary => {
+                self.render_final_summary(base_ctx, &telemetry, last_synth_summary.as_deref())
+                    .await?
+            }
+        };
 
         Ok((
             AgentRunOutcome {

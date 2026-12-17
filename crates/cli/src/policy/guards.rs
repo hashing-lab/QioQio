@@ -122,6 +122,11 @@ pub fn effective_role_visible_tools(
                 _ => {}
             }
         }
+        if profile.plugins.config.web_research.enabled {
+            for tool in ["web_search", "web_fetch", "browser_research"] {
+                set.insert(tool.to_owned());
+            }
+        }
     }
     Some(set)
 }

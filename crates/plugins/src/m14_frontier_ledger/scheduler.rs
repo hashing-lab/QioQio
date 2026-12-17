@@ -10,14 +10,13 @@ use super::alias_overlay::{is_surface_superseded_by_overlay, load_surface_alias_
 use super::artifacts::load_artifacts;
 use super::carrier::{
     ArtifactAliasIndex, CarrierKind, CellCarrierBinding, count_active_carriers_with_provenance,
-    resolve_carrier_root, resolve_cell_carrier, same_carrier_surface, sole_known_remote_host_from,
+    resolve_cell_carrier, same_carrier_surface, sole_known_remote_host_from,
     strip_local_locator_scheme,
 };
 pub use super::carrier::{DEFAULT_ORIGIN_HOST_KEY, is_relative_service_route};
 use super::dimensions::{
     AnalysisAspect, WaitCondition, bump_ledger_version, current_ledger_version,
-    extract_target_host, hosts_match, is_compatible_surface_dimension, normalize_host_key,
-    select_host_fair_top_k,
+    extract_target_host, hosts_match, normalize_host_key, select_host_fair_top_k,
 };
 use super::governance::{
     AssetLeaseRecord, AssetStatus, load_active_assets, load_prefix_damping_map,
@@ -1085,7 +1084,8 @@ impl FrontierMatrix {
         } else {
             ArtifactAliasIndex::default()
         };
-        let root = resolve_carrier_root(surface_key, &aliases);
+        let mode = super::dimensions::load_surface_canonicalization_mode(store).await;
+        let root = super::carrier::resolve_carrier_root_with_mode(surface_key, &aliases, mode);
         let carrier_surface = root.canonical_surface;
         let sub_anchor = root.sub_anchor;
         if let Some(ref host) = root.matched_artifact_host {
@@ -1103,7 +1103,11 @@ impl FrontierMatrix {
             }
         }
         let (canon_dim, intent_tag) = AnalysisAspect::from_raw(raw_dimension);
-        if !is_compatible_surface_dimension(&carrier_surface, canon_dim) {
+        if !super::dimensions::is_compatible_surface_dimension_with_mode(
+            &carrier_surface,
+            canon_dim,
+            mode,
+        ) {
             return Ok(None);
         }
         let (mut cell, created) = Self::upsert_cell_with_tier(
@@ -1352,13 +1356,19 @@ pub async fn boost_deep_replan_surfaces(
     if surface_uris.is_empty() {
         return Ok(0);
     }
+    let mode = super::dimensions::load_surface_canonicalization_mode(store).await;
     let aliases = ArtifactAliasIndex::load(store).await?;
     let mut target_surfaces: HashSet<String> = HashSet::new();
     for u in surface_uris {
-        let resolved = resolve_carrier_root(u, &aliases).canonical_surface;
-        target_surfaces.insert(super::dimensions::canonicalize_surface_key_structural(&resolved));
+        let resolved = super::carrier::resolve_carrier_root_with_mode(u, &aliases, mode)
+            .canonical_surface;
+        target_surfaces.insert(super::dimensions::canonicalize_surface_key_with_mode(
+            &resolved, mode,
+        ));
         target_surfaces.insert(resolved);
-        target_surfaces.insert(super::dimensions::canonicalize_surface_key_structural(u));
+        target_surfaces.insert(super::dimensions::canonicalize_surface_key_with_mode(
+            u, mode,
+        ));
     }
     let mut cells = FrontierMatrix::load_all(store).await?;
     let cur_v = current_ledger_version(store).await?;
@@ -1367,7 +1377,7 @@ pub async fn boost_deep_replan_surfaces(
         if cell.state.is_covered() || cell.zero_gain_streak > 0 {
             continue;
         }
-        let canon = super::dimensions::canonicalize_surface_key_structural(&cell.surface_key);
+        let canon = super::dimensions::canonicalize_surface_key_with_mode(&cell.surface_key, mode);
         if !target_surfaces.contains(&canon) && !target_surfaces.contains(&cell.surface_key) {
             continue;
         }

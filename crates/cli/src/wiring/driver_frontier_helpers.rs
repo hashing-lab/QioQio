@@ -1711,6 +1711,7 @@ mod tests {
             supersedes: Vec::new(),
             status: "active".to_owned(),
             verified_by_external: false,
+            provenance: None,
             author: AgentId::from_string("probe"),
             recorded_at: Utc::now() + Duration::seconds(idx),
         }

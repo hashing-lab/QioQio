@@ -85,6 +85,7 @@ fn make_evidence(
         status: "active".to_owned(),
         supersedes: Vec::new(),
         verified_by_external: false,
+        provenance: None,
         author: AgentId::from_string("probe"),
         recorded_at: Utc::now() + Duration::seconds(offset_secs),
     }

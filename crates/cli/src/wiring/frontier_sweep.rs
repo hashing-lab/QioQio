@@ -14,26 +14,32 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, BlackboardStore, CoreError, CoreResult, EventEnvelope, EventPayload, ExecutionContext,
-    ExecutorKind, ExecutorRegistry, InMemoryBlackboardStore, LlmProvider, SessionState, Tool,
-    ToolContext, ToolOutput, ToolRegistry, ToolSpec,
+    AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardOp, BlackboardStore,
+    CoreError, CoreResult, EventEnvelope, EventPayload, ExecutionContext, ExecutorKind,
+    ExecutorRegistry, InMemoryBlackboardStore, LlmProvider, SessionState, Tool, ToolContext,
+    ToolOutput, ToolRegistry, ToolSpec,
 };
+use qioqio_plugins::m08_clean_critic::RESEARCH_META_KEY;
 use qioqio_plugins::m11_multi_agent_orchestrator::{
-    FrontierPump, FrontierPumpConfig, MultiAgentOrchestratorConfig, NativeSubagentRuntime,
-    OrchestratorRuntimeOptions,
+    FocusEscalationConfig, FrontierPump, FrontierPumpConfig, MultiAgentOrchestratorConfig,
+    NativeSubagentRuntime, OrchestratorRuntimeOptions,
 };
 use qioqio_plugins::m14_frontier_ledger::{
     EvidenceRecord, FRONTIER_SINK_ENV_VAR, FrontierLedgerConfig, FrontierLedgerPlugin,
-    FrontierMatrix, FrontierSinkRecord, FrontierSummary, ingest_frontier_records,
-    load_active_evidence,
+    FrontierMatrix, FrontierSinkRecord, FrontierSummary, SurfaceCanonicalizationMode,
+    evidence_storage_key, ingest_frontier_records, load_active_evidence,
+    set_surface_canonicalization_mode,
 };
+use qioqio_profiles::FinalSynthesisMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::driver_frontier::{FrontierDriver, FrontierDriverConfig, FrontierDriverTelemetry};
 
+const RESEARCH_FRONTIER_SUMMARY_KEY: &str = "research/frontier_summary";
+
 /// Input parameters for a cold [`FrontierSweepRunner`] campaign.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FrontierSweepRequest {
     pub goal: String,
     #[serde(default = "default_sweep_scenario")]
@@ -46,6 +52,10 @@ pub struct FrontierSweepRequest {
     pub max_waves: Option<usize>,
     #[serde(default)]
     pub max_steps_per_probe: Option<usize>,
+    #[serde(default)]
+    pub max_wall_secs: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
 }
 
 fn default_sweep_scenario() -> String {
@@ -61,6 +71,10 @@ pub struct FrontierSweepResult {
     pub verified_evidence: Vec<EvidenceRecord>,
     pub telemetry: FrontierDriverTelemetry,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research_dir: Option<String>,
 }
 
 /// Executes isolated cold `FrontierDriver` sub-campaigns on behalf of a parent session.
@@ -72,6 +86,7 @@ pub struct FrontierSweepRunner {
     worker_model: String,
     synthesizer_model: String,
     parent_session: Arc<dyn SessionState>,
+    parent_blackboard: Option<Arc<dyn BlackboardStore>>,
     parent_tool_registry: Arc<RwLock<ToolRegistry>>,
     executor_registry: Arc<ExecutorRegistry>,
 }
@@ -95,9 +110,18 @@ impl FrontierSweepRunner {
             worker_model,
             synthesizer_model,
             parent_session,
+            parent_blackboard: None,
             parent_tool_registry,
             executor_registry,
         }
+    }
+
+    /// Attaches the parent session's `BlackboardStore` so `deep-research` sweeps can hydrate
+    /// prior verified ledger evidence and mirror verified `EvidenceRecord`s, `FrontierSummary`,
+    /// and `research/meta` back to the parent session (and Desktop live stream).
+    pub fn with_parent_blackboard(mut self, blackboard: Arc<dyn BlackboardStore>) -> Self {
+        self.parent_blackboard = Some(blackboard);
+        self
     }
 
     /// Runs an isolated child `M14` + `FrontierDriver` campaign without touching the parent's
@@ -107,26 +131,84 @@ impl FrontierSweepRunner {
         req: FrontierSweepRequest,
         tool_ctx: &ToolContext,
     ) -> CoreResult<FrontierSweepResult> {
+        let is_deep_research = req.scenario == "deep-research";
         let child_store: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+        let ledger_cfg = if is_deep_research {
+            FrontierLedgerConfig {
+                surface_canonicalization: SurfaceCanonicalizationMode::ExactDocumentUri,
+                enable_provenance_schema: true,
+                default_sink_dimensions: vec![
+                    "primary_evidence".to_owned(),
+                    "counter_evidence".to_owned(),
+                ],
+                ..FrontierLedgerConfig::default()
+            }
+        } else {
+            FrontierLedgerConfig::default()
+        };
+        if ledger_cfg.surface_canonicalization != SurfaceCanonicalizationMode::EndpointStructural {
+            set_surface_canonicalization_mode(
+                child_store.as_ref(),
+                ledger_cfg.surface_canonicalization,
+                &tool_ctx.agent_id,
+            )
+            .await?;
+        }
         let m14 = Arc::new(FrontierLedgerPlugin::new(
-            FrontierLedgerConfig::default(),
+            ledger_cfg.clone(),
             Arc::clone(&child_store),
         ));
 
+        // Hydrate any pre-existing verified EvidenceRecords from parent BlackboardStore into
+        // child_store for `deep-research` so prior compacted turns' ledger records feed into the
+        // final DeliverableReport without loss.
+        if is_deep_research && let Some(parent_bb) = &self.parent_blackboard {
+            let prior_evidence = load_active_evidence(parent_bb.as_ref())
+                .await
+                .unwrap_or_default();
+            for rec in prior_evidence {
+                let storage_key = evidence_storage_key(&rec.key);
+                let entry = BlackboardEntry::new(
+                    storage_key,
+                    BlackboardLayer::Core,
+                    BlackboardEntryKind::Fact,
+                    serde_json::to_value(&rec)?,
+                    rec.author.clone(),
+                );
+                child_store.write(entry).await?;
+            }
+        }
+
         if !req.initial_surfaces.is_empty() {
+            let init_dims: Vec<&str> = if is_deep_research {
+                vec!["primary_evidence", "counter_evidence"]
+            } else {
+                vec!["access", "input"]
+            };
             ingest_frontier_records(
                 child_store.as_ref(),
                 &req.initial_surfaces,
-                &["access", "input"],
+                &init_dims,
                 Some("sweep-init"),
                 &tool_ctx.agent_id,
             )
             .await?;
         }
 
-        let concurrency = req.concurrency.unwrap_or(2).clamp(1, 6);
-        let max_steps_per_probe = req.max_steps_per_probe.unwrap_or(6).clamp(1, 12);
-        let max_waves = req.max_waves.unwrap_or(6).clamp(1, 24);
+        let default_conc = if is_deep_research { 3 } else { 2 };
+        let default_waves = if is_deep_research { 12 } else { 6 };
+        let default_steps = if is_deep_research { 12 } else { 6 };
+        let concurrency = req.concurrency.unwrap_or(default_conc).clamp(1, 6);
+        let max_steps_per_probe = req.max_steps_per_probe.unwrap_or(default_steps).clamp(1, 12);
+        let max_waves = req.max_waves.unwrap_or(default_waves).clamp(1, 24);
+        let max_wall_secs = req
+            .max_wall_secs
+            .unwrap_or(if is_deep_research { 1200 } else { 300 })
+            .max(30);
+        let max_tokens = req
+            .max_tokens
+            .unwrap_or(if is_deep_research { 3_000_000 } else { 500_000 })
+            .max(10_000);
 
         let child_cfg = FrontierDriverConfig {
             scenario_id: req.scenario.clone(),
@@ -138,10 +220,18 @@ impl FrontierSweepRunner {
             max_waves,
             budget: qioqio_core::BudgetLimits {
                 max_steps: max_waves.saturating_mul(max_steps_per_probe).max(8),
-                max_tokens: 500_000,
-                max_wall_secs: 300,
+                max_tokens,
+                max_wall_secs,
             },
+            default_sink_dimensions: ledger_cfg.default_sink_dimensions.clone(),
             auto_seed_code_surfaces: req.scenario == "code-audit",
+            single_carrier_auto_focus: !is_deep_research,
+            final_synthesis_mode: if is_deep_research {
+                FinalSynthesisMode::DeliverableReport
+            } else {
+                FinalSynthesisMode::DiagnosticSummary
+            },
+            deliverable_report_path: None,
             ..FrontierDriverConfig::default()
         };
 
@@ -155,6 +245,10 @@ impl FrontierSweepRunner {
             default_concurrency: concurrency,
             default_max_steps_per_probe: max_steps_per_probe,
             probe_model: Some(self.worker_model.clone()),
+            focus_escalation: FocusEscalationConfig {
+                single_carrier_auto_focus: !is_deep_research,
+                ..FocusEscalationConfig::default()
+            },
             ..FrontierPumpConfig::default()
         };
         let rt_opts = OrchestratorRuntimeOptions::default()
@@ -232,6 +326,95 @@ impl FrontierSweepRunner {
 
         let verified_evidence = load_active_evidence(child_store.as_ref()).await?;
         let frontier_summary = FrontierMatrix::summary(child_store.as_ref()).await?;
+        let research_meta_entry = child_store.read(RESEARCH_META_KEY).await.ok().flatten();
+        let report_path = research_meta_entry
+            .as_ref()
+            .and_then(|e| e.value.get("report_path").and_then(Value::as_str))
+            .map(str::to_owned);
+        let research_dir = research_meta_entry
+            .as_ref()
+            .and_then(|e| e.value.get("research_dir").and_then(Value::as_str))
+            .map(str::to_owned);
+
+        // Mirror verified EvidenceRecords, FrontierSummary counts, and `research/meta` into the
+        // parent BlackboardStore and emit `BlackboardMutation` events so Desktop live streams
+        // progress, sources, and report path automatically.
+        if let Some(parent_bb) = &self.parent_blackboard {
+            for rec in &verified_evidence {
+                let key = evidence_storage_key(&rec.key);
+                let entry = BlackboardEntry::new(
+                    key.clone(),
+                    BlackboardLayer::Core,
+                    BlackboardEntryKind::Fact,
+                    serde_json::to_value(rec)?,
+                    rec.author.clone(),
+                );
+                parent_bb.write(entry).await?;
+                let _ = self
+                    .parent_session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        tool_ctx.agent_id.clone(),
+                        ExecutorKind::Native,
+                        EventPayload::BlackboardMutation {
+                            op: BlackboardOp::Write,
+                            key,
+                            layer: BlackboardLayer::Core,
+                            author: tool_ctx.agent_id.clone(),
+                        },
+                    ))
+                    .await;
+            }
+            parent_bb
+                .write(BlackboardEntry::new(
+                    RESEARCH_FRONTIER_SUMMARY_KEY,
+                    BlackboardLayer::Working,
+                    BlackboardEntryKind::Fact,
+                    serde_json::to_value(&frontier_summary)?,
+                    tool_ctx.agent_id.clone(),
+                ))
+                .await?;
+            let _ = self
+                .parent_session
+                .append_event(EventEnvelope::new(
+                    None,
+                    tool_ctx.agent_id.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::BlackboardMutation {
+                        op: BlackboardOp::Write,
+                        key: RESEARCH_FRONTIER_SUMMARY_KEY.to_owned(),
+                        layer: BlackboardLayer::Working,
+                        author: tool_ctx.agent_id.clone(),
+                    },
+                ))
+                .await;
+            if let Some(meta_entry) = research_meta_entry {
+                parent_bb
+                    .write(BlackboardEntry::new(
+                        RESEARCH_META_KEY,
+                        BlackboardLayer::Core,
+                        BlackboardEntryKind::Fact,
+                        meta_entry.value,
+                        tool_ctx.agent_id.clone(),
+                    ))
+                    .await?;
+                let _ = self
+                    .parent_session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        tool_ctx.agent_id.clone(),
+                        ExecutorKind::Native,
+                        EventPayload::BlackboardMutation {
+                            op: BlackboardOp::Write,
+                            key: RESEARCH_META_KEY.to_owned(),
+                            layer: BlackboardLayer::Core,
+                            author: tool_ctx.agent_id.clone(),
+                        },
+                    ))
+                    .await;
+            }
+        }
+
         let _ = std::fs::remove_file(&sink_path);
         let _ = self
             .parent_session
@@ -261,6 +444,8 @@ impl FrontierSweepRunner {
             verified_evidence,
             telemetry,
             summary: outcome.final_output,
+            report_path,
+            research_dir,
         })
     }
 }
@@ -291,7 +476,7 @@ impl Tool for FrontierSweepTool {
                 },
                 "scenario": {
                     "type": "string",
-                    "enum": ["cyber", "code-audit"],
+                    "enum": ["cyber", "code-audit", "deep-research"],
                     "description": "Exploration profile for the isolated child M14 sweep (default: 'cyber')."
                 },
                 "initial_surfaces": {
@@ -301,7 +486,9 @@ impl Tool for FrontierSweepTool {
                 },
                 "concurrency": { "type": "integer", "minimum": 1, "maximum": 6 },
                 "max_waves": { "type": "integer", "minimum": 1, "maximum": 24 },
-                "max_steps_per_probe": { "type": "integer", "minimum": 1, "maximum": 12 }
+                "max_steps_per_probe": { "type": "integer", "minimum": 1, "maximum": 12 },
+                "max_wall_secs": { "type": "integer", "minimum": 30 },
+                "max_tokens": { "type": "integer", "minimum": 10000 }
             }),
         );
         schema.insert("required".to_owned(), json!(["goal"]));

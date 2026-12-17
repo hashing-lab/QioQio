@@ -435,6 +435,7 @@ async fn cold_worker_context_gate_and_prior_invocation_history_suppression() {
         ledger_version: 1,
         status: "active".to_owned(),
         verified_by_external: false,
+        provenance: None,
         author: AgentId::from_string("seed"),
         recorded_at: Utc::now(),
     };

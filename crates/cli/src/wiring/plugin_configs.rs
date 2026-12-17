@@ -19,8 +19,13 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 use qioqio_plugins::m13_output_compressor::{
     OutputCompressorConfig, OutputCompressorPlugin, SlotClockConfig,
 };
-use qioqio_plugins::m14_frontier_ledger::{FrontierLedgerConfig, FrontierLedgerPlugin};
-use qioqio_profiles::{M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig};
+use qioqio_plugins::m14_frontier_ledger::{
+    FrontierLedgerConfig, FrontierLedgerPlugin,
+    SurfaceCanonicalizationMode as M14SurfaceCanonicalizationMode,
+};
+use qioqio_profiles::{
+    M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, SurfaceCanonicalizationMode,
+};
 use qioqio_sandbox::{
     DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider, LocalSandboxConfig,
     OsNetworkMode, SandboxMode, ScopedNetProxy,
@@ -322,7 +327,8 @@ pub(crate) fn build_m08_config(profile: &ProfileConfig) -> CleanCriticConfig {
     let verify_on_stop = profile.plugins.enabled.iter().any(|p| p == "m08_clean_critic")
         && (profile.scenario.id == "code-audit"
             || profile.scenario.id == "general-collab-proposal"
-            || m08.verify_citations);
+            || m08.verify_citations
+            || m08.verify_external_citations_against_ledger);
 
     CleanCriticConfig {
         rubric: Rubric {
@@ -337,6 +343,8 @@ pub(crate) fn build_m08_config(profile: &ProfileConfig) -> CleanCriticConfig {
         verify_on_stop,
         verify_citations_on_stop: m08.verify_citations,
         strict_line_symbol_match: true,
+        verify_external_citations_against_ledger: m08.verify_external_citations_against_ledger,
+        min_independent_sources_per_key_claim: m08.min_independent_sources_per_key_claim,
     }
 }
 
@@ -540,6 +548,14 @@ pub(crate) fn build_m14_plugin(
             _ => m14.enable_anti_false_disproof,
         })
         .unwrap_or(m14.enable_anti_false_disproof);
+    let surface_canonicalization = match m14.surface_canonicalization {
+        SurfaceCanonicalizationMode::EndpointStructural => {
+            M14SurfaceCanonicalizationMode::EndpointStructural
+        }
+        SurfaceCanonicalizationMode::ExactDocumentUri => {
+            M14SurfaceCanonicalizationMode::ExactDocumentUri
+        }
+    };
     let cfg = FrontierLedgerConfig {
         max_projection_chars: m14.max_projection_chars.max(512),
         circuit_breaker_strikes: m14.circuit_breaker_strikes.max(1),
@@ -556,6 +572,8 @@ pub(crate) fn build_m14_plugin(
         lease_health_check_timeout_ms: m14.lease_health_check_timeout_ms.max(20),
         enable_dimension_convergence: m14.enable_dimension_convergence,
         enable_anti_false_disproof,
+        surface_canonicalization,
+        enable_provenance_schema: m14.enable_provenance_schema,
     };
     Arc::new(FrontierLedgerPlugin::new(cfg, blackboard))
 }
@@ -617,7 +635,7 @@ pub(crate) fn build_m11_runtime_options(
                 scale,
                 30,
             ),
-            single_carrier_auto_focus: true,
+            single_carrier_auto_focus: m14.single_carrier_auto_focus.unwrap_or(true),
             ..FocusEscalationConfig::default()
         };
         let worker_model_for_override =

@@ -10,9 +10,11 @@ use qioqio_core::{
 };
 use serde_json::{Value, json};
 
+use super::dimensions::{SurfaceCanonicalizationMode, set_surface_canonicalization_mode};
 use super::ledger::{
-    EvidenceKind, EvidenceWriteInput, InvariantPriority, InvariantScope, MAX_PROTOCOL_INVARIANTS,
-    ReopenScope, record_evidence, register_protocol_invariant_scoped,
+    EvidenceKind, EvidenceProvenance, EvidenceWriteInput, InvariantPriority, InvariantScope,
+    MAX_PROTOCOL_INVARIANTS, ReopenScope, record_evidence_with_provenance,
+    register_protocol_invariant_scoped,
 };
 use super::matrix::{FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind};
 use super::policy::{ProbeDisposition, ScopeDescriptor};
@@ -21,6 +23,7 @@ use super::policy::{ProbeDisposition, ScopeDescriptor};
 pub struct FrontierRecordResultTool {
     pub(crate) store: Arc<dyn BlackboardStore>,
     pub(crate) strikes: u32,
+    pub(crate) surface_canonicalization: SurfaceCanonicalizationMode,
 }
 
 #[async_trait]
@@ -57,6 +60,14 @@ impl Tool for FrontierRecordResultTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
         let update = parse_cell_update_args(&args, ctx.agent_id.clone(), None)?;
+        if self.surface_canonicalization != SurfaceCanonicalizationMode::EndpointStructural {
+            set_surface_canonicalization_mode(
+                self.store.as_ref(),
+                self.surface_canonicalization,
+                &ctx.agent_id,
+            )
+            .await?;
+        }
         let res = FrontierMatrix::record_cell_result(
             self.store.as_ref(),
             None,
@@ -71,6 +82,7 @@ impl Tool for FrontierRecordResultTool {
 /// Structured tool for recording strong evidence (`VerifiedFact | InterestingPrimitive | Deliverable`).
 pub struct FrontierRecordEvidenceTool {
     pub(crate) store: Arc<dyn BlackboardStore>,
+    pub(crate) enable_provenance_schema: bool,
 }
 
 #[async_trait]
@@ -96,6 +108,24 @@ impl Tool for FrontierRecordEvidenceTool {
             "supersedes".to_owned(),
             json!({"type": "array", "items": {"type": "string"}}),
         );
+        if self.enable_provenance_schema {
+            params.insert(
+                "provenance".to_owned(),
+                json!({
+                    "type": "object",
+                    "description": "Optional structured provenance metadata linking this evidence to its source locator, snapshot anchor, independence key, channel, excerpt, and corroborates/contradicts evidence links",
+                    "properties": {
+                        "source_locator": { "type": "string" },
+                        "snapshot_locator": { "type": "string" },
+                        "independence_key": { "type": "string" },
+                        "channel": { "type": "string" },
+                        "verbatim_excerpt": { "type": "string" },
+                        "corroborates": { "type": "array", "items": { "type": "string" } },
+                        "contradicts": { "type": "array", "items": { "type": "string" } }
+                    }
+                }),
+            );
+        }
         ToolSpec::new(
             "frontier_record_evidence",
             "Record a verified objective evidence item bound to an execution evidence_event_id (auto-reopens matching ScopedTried cells).",
@@ -104,8 +134,10 @@ impl Tool for FrontierRecordEvidenceTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let input = parse_evidence_args(&args, ctx.agent_id.clone())?;
-        let outcome = record_evidence(self.store.as_ref(), None, false, input).await?;
+        let (input, provenance) = parse_evidence_args_with_provenance(&args, ctx.agent_id.clone())?;
+        let outcome =
+            record_evidence_with_provenance(self.store.as_ref(), None, false, input, provenance)
+                .await?;
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&outcome)?))
     }
 }
@@ -280,7 +312,10 @@ pub(crate) fn parse_cell_update_args(
     })
 }
 
-pub(crate) fn parse_evidence_args(args: &Value, author: AgentId) -> CoreResult<EvidenceWriteInput> {
+pub(crate) fn parse_evidence_args_with_provenance(
+    args: &Value,
+    author: AgentId,
+) -> CoreResult<(EvidenceWriteInput, Option<EvidenceProvenance>)> {
     let key = args
         .get("key")
         .and_then(Value::as_str)
@@ -325,18 +360,25 @@ pub(crate) fn parse_evidence_args(args: &Value, author: AgentId) -> CoreResult<E
                 ReopenScope::None
             }
         });
-    Ok(EvidenceWriteInput {
-        kind,
-        key,
-        target_surface,
-        value: args.get("value").cloned().unwrap_or(Value::Null),
-        evidence_event_id,
-        spill_path: args
-            .get("spill_path")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        supersedes,
-        reopen_scope,
-        author,
-    })
+    let provenance = args
+        .get("provenance")
+        .and_then(|v| serde_json::from_value::<EvidenceProvenance>(v.clone()).ok())
+        .and_then(EvidenceProvenance::sanitized);
+    Ok((
+        EvidenceWriteInput {
+            kind,
+            key,
+            target_surface,
+            value: args.get("value").cloned().unwrap_or(Value::Null),
+            evidence_event_id,
+            spill_path: args
+                .get("spill_path")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            supersedes,
+            reopen_scope,
+            author,
+        },
+        provenance,
+    ))
 }

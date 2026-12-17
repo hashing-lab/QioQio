@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use super::artifacts::{ArtifactRecord, artifact_display_name, load_artifacts};
 use super::coalesce::{ShortToken, split_carrier_and_sub_anchor};
 use super::dimensions::{
-    canonicalize_surface_key_structural, extract_target_host, hosts_match, normalize_host_key,
+    SurfaceCanonicalizationMode, canonicalize_surface_key_structural,
+    canonicalize_surface_key_with_mode, extract_target_host, hosts_match, normalize_host_key,
     strip_default_port_for_scheme,
 };
 use super::matrix::{DEFAULT_MAX_ENV_ERROR_RETRIES, FrontierCell, FrontierCellState, FrontierTrust};
@@ -529,8 +530,19 @@ pub fn resolve_bare_remote_surface_token(
     BareTokenResolution::SkipFragment
 }
 
-/// Resolves an arbitrary surface string into its unified [`CarrierRoot`].
+/// Resolves an arbitrary surface string into its unified [`CarrierRoot`] using default
+/// [`SurfaceCanonicalizationMode::EndpointStructural`] normalization.
 pub fn resolve_carrier_root(raw: &str, aliases: &ArtifactAliasIndex) -> CarrierRoot {
+    resolve_carrier_root_with_mode(raw, aliases, SurfaceCanonicalizationMode::EndpointStructural)
+}
+
+/// Resolves an arbitrary surface string into its unified [`CarrierRoot`] using the specified
+/// [`SurfaceCanonicalizationMode`].
+pub fn resolve_carrier_root_with_mode(
+    raw: &str,
+    aliases: &ArtifactAliasIndex,
+    mode: SurfaceCanonicalizationMode,
+) -> CarrierRoot {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return CarrierRoot {
@@ -548,7 +560,7 @@ pub fn resolve_carrier_root(raw: &str, aliases: &ArtifactAliasIndex) -> CarrierR
 
     // 1. Explicit remote authority (`http://...`, `ssh://...`, `10.0.0.1:8080`, etc.).
     if let Some(host) = extract_target_host(&carrier_raw) {
-        let canonical = canonicalize_surface_key_structural(&carrier_raw);
+        let canonical = canonicalize_surface_key_with_mode(&carrier_raw, mode);
         return CarrierRoot {
             kind: CarrierKind::RemoteEndpoint,
             canonical_surface: canonical,
@@ -562,7 +574,7 @@ pub fn resolve_carrier_root(raw: &str, aliases: &ArtifactAliasIndex) -> CarrierR
 
     // 2. Hostless relative service route (`GET /`, `/api/v1`, `/search?q=1`).
     if is_relative_service_route(&carrier_raw) {
-        let canonical = canonicalize_surface_key_structural(&carrier_raw);
+        let canonical = canonicalize_surface_key_with_mode(&carrier_raw, mode);
         return CarrierRoot {
             kind: CarrierKind::RelativeServiceRoute,
             canonical_surface: canonical,

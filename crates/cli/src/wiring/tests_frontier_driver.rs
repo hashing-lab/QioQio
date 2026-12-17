@@ -943,6 +943,7 @@ async fn test4_interactive_frontier_sweep_from_minimal_preserves_parent_prefix_a
         concurrency: Some(1),
         max_waves: Some(4),
         max_steps_per_probe: Some(6),
+        ..Default::default()
     };
     let out = sweep_tool
         .execute(serde_json::to_value(sweep_req).unwrap(), &tctx)

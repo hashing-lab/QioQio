@@ -19,6 +19,9 @@ pub(crate) fn static_search_allowed_tools() -> BTreeSet<String> {
         "bb_list",
         "tool_search",
         "list_available_executors",
+        "web_search",
+        "web_fetch",
+        "browser_research",
     ]
     .into_iter()
     .map(str::to_owned)

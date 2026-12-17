@@ -20,6 +20,56 @@ use super::policy::normalize_surface_identity;
 /// Storage key holding the monotonic ledger mutation counter inside `BlackboardStore`.
 pub const LEDGER_VERSION_KEY: &str = "frontier/meta/ledger_version";
 
+/// Storage key holding the active [`SurfaceCanonicalizationMode`] for this `BlackboardStore`.
+pub const SURFACE_CANONICALIZATION_KEY: &str = "frontier/meta/surface_canonicalization";
+
+/// Surface URI canonicalization strategy for `M14` `FrontierMatrix`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceCanonicalizationMode {
+    /// Default structural normalization (collapses numeric/UUID segments to `{id}`/`{uuid}` and
+    /// retains sorted query key names only). Keeps existing `cyber*` / `code-audit` behavior 100%
+    /// identical.
+    #[default]
+    EndpointStructural,
+    /// Exact document URI normalization (preserves numeric/UUID path segments and canonical sorted
+    /// non-tracking `k=v` query pairs while stripping common tracking params and `#fragment`).
+    ExactDocumentUri,
+}
+
+/// Persists the active [`SurfaceCanonicalizationMode`] onto `store` so all `FrontierMatrix`
+/// operations sharing this store apply consistent canonicalization.
+pub async fn set_surface_canonicalization_mode(
+    store: &dyn BlackboardStore,
+    mode: SurfaceCanonicalizationMode,
+    author: &AgentId,
+) -> CoreResult<()> {
+    let entry = BlackboardEntry::new(
+        SURFACE_CANONICALIZATION_KEY.to_owned(),
+        BlackboardLayer::Working,
+        BlackboardEntryKind::Fact,
+        json!({ "mode": mode, "updated_at": Utc::now().to_rfc3339() }),
+        author.clone(),
+    );
+    store.write(entry).await?;
+    Ok(())
+}
+
+/// Reads the persisted [`SurfaceCanonicalizationMode`] from `store`, defaulting to
+/// [`SurfaceCanonicalizationMode::EndpointStructural`] when unset.
+pub async fn load_surface_canonicalization_mode(
+    store: &dyn BlackboardStore,
+) -> SurfaceCanonicalizationMode {
+    store
+        .read(SURFACE_CANONICALIZATION_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|e| e.value.get("mode").cloned())
+        .and_then(|v| serde_json::from_value::<SurfaceCanonicalizationMode>(v).ok())
+        .unwrap_or_default()
+}
+
 /// Minimum priority boost applied to upstream `AuthSession` / `InputExecution` / `LateralTrust`
 /// cells when a reachable surface transitions to `WaitCondition::AwaitingHigherPrivilege`.
 pub const UPSTREAM_AUTH_BOOST_MIN_PRIORITY: f64 = 1.30;
@@ -533,6 +583,188 @@ pub fn canonicalize_surface_key_structural(surface_key: &str) -> String {
     }
 }
 
+fn is_tracking_query_param(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    low.starts_with("utm_")
+        || matches!(
+            low.as_str(),
+            "fbclid"
+                | "gclid"
+                | "dclid"
+                | "msclkid"
+                | "mc_cid"
+                | "mc_eid"
+                | "spm"
+                | "ref_src"
+                | "ref_url"
+                | "yclid"
+                | "igshid"
+                | "si"
+        )
+}
+
+fn canonicalize_exact_document_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    if path == "/" {
+        return "/".to_owned();
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+    let leading_slash = trimmed.starts_with('/');
+    let parts: Vec<&str> = trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
+    if parts.is_empty() {
+        if leading_slash {
+            "/".to_owned()
+        } else {
+            String::new()
+        }
+    } else if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Exact-document URI canonicalization: preserves numeric/UUID path segments (`/abs/2401.12345`,
+/// `/issues/42`) and canonical sorted non-tracking query `k=v` pairs while normalizing scheme/host
+/// case, stripping default ports (`:80`/`:443`), stripping `#fragment`, and stripping common
+/// tracking query parameters (`utm_*`, `fbclid`, `gclid`, `spm`, `ref_src`, etc.).
+pub fn canonicalize_surface_key_exact_document_uri(surface_key: &str) -> String {
+    let trimmed = surface_key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (verb_prefix, raw_body) = split_verb_and_body(trimmed);
+    let first_token = raw_body.split_whitespace().next().unwrap_or(raw_body);
+    let is_uri_like = first_token.starts_with('/') || first_token.contains("://");
+    if !is_uri_like {
+        if let Some((h, p)) = raw_body.rsplit_once(':')
+            && !h.is_empty()
+            && !h.contains('/')
+            && !h.contains("::")
+            && !h.chars().any(char::is_whitespace)
+            && p.chars().all(|c| c.is_ascii_digit())
+            && p.parse::<u16>().is_ok()
+        {
+            return format!("{}:{p}", h.to_ascii_lowercase());
+        }
+        return raw_body.to_owned();
+    }
+    let body = first_token;
+    let (base_raw, query_opt) = match body.split_once('?') {
+        Some((base, qf)) if !base.chars().any(char::is_whitespace) => (
+            base.split('#').next().unwrap_or(base),
+            Some(qf.split('#').next().unwrap_or("")),
+        ),
+        _ => (body.split('#').next().unwrap_or(body), None),
+    };
+
+    let clean_base = if let Some((scheme, rest)) = base_raw.split_once("://") {
+        let scheme_l = scheme.to_ascii_lowercase();
+        if let Some((authority, path_tail)) = rest.split_once('/') {
+            let auth_lower = authority.to_ascii_lowercase();
+            let auth_l = strip_default_port_for_scheme(&scheme_l, &auth_lower);
+            let canon_path = canonicalize_exact_document_path(&format!("/{path_tail}"));
+            if canon_path == "/" {
+                if base_raw.ends_with('/') && path_tail.is_empty() {
+                    format!("{scheme_l}://{auth_l}")
+                } else {
+                    format!("{scheme_l}://{auth_l}/")
+                }
+            } else {
+                format!("{scheme_l}://{auth_l}{canon_path}")
+            }
+        } else {
+            let auth_lower = rest.to_ascii_lowercase();
+            let auth_l = strip_default_port_for_scheme(&scheme_l, &auth_lower);
+            format!("{scheme_l}://{auth_l}")
+        }
+    } else {
+        canonicalize_exact_document_path(base_raw)
+    };
+
+    let canonical_body = if let Some(query) = query_opt {
+        let mut pairs: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (raw_k, raw_v) = match pair.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(v.trim())),
+                None => (pair.trim(), None),
+            };
+            if raw_k.is_empty()
+                || raw_k.len() > 64
+                || !raw_k
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() && c != '?' && c != '#')
+                || is_tracking_query_param(raw_k)
+            {
+                continue;
+            }
+            let val_clean = raw_v.and_then(|v| {
+                (v.len() <= 512 && v.chars().all(|c| c.is_ascii_graphic() && c != '#'))
+                    .then(|| v.to_owned())
+            });
+            pairs.insert((raw_k.to_owned(), val_clean));
+        }
+        if pairs.is_empty() {
+            clean_base
+        } else {
+            let joined = pairs
+                .into_iter()
+                .map(|(k, v)| match v {
+                    Some(val) => format!("{k}={val}"),
+                    None => k,
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("{clean_base}?{joined}")
+        }
+    } else {
+        clean_base
+    };
+
+    match verb_prefix {
+        Some(verb) => format!("{verb} {canonical_body}"),
+        None => canonical_body,
+    }
+}
+
+/// Canonicalizes `surface_key` according to the active [`SurfaceCanonicalizationMode`].
+pub fn canonicalize_surface_key_with_mode(
+    surface_key: &str,
+    mode: SurfaceCanonicalizationMode,
+) -> String {
+    match mode {
+        SurfaceCanonicalizationMode::EndpointStructural => {
+            canonicalize_surface_key_structural(surface_key)
+        }
+        SurfaceCanonicalizationMode::ExactDocumentUri => {
+            canonicalize_surface_key_exact_document_uri(surface_key)
+        }
+    }
+}
+
+/// Mode-aware compatibility guard for `(surface_key, dim)`. Under [`SurfaceCanonicalizationMode::ExactDocumentUri`],
+/// distinct document URIs with numeric paths or query strings are valid across all aspects.
+pub fn is_compatible_surface_dimension_with_mode(
+    surface_key: &str,
+    dim: AnalysisAspect,
+    mode: SurfaceCanonicalizationMode,
+) -> bool {
+    match mode {
+        SurfaceCanonicalizationMode::EndpointStructural => {
+            is_compatible_surface_dimension(surface_key, dim)
+        }
+        SurfaceCanonicalizationMode::ExactDocumentUri => true,
+    }
+}
+
 /// Pure structural compatibility guard preventing combinatorial explosion of host-wide
 /// aspects (`StructureAndSurface`, `DependencyAndPivot`) on parameterized leaf query/resource endpoints.
 pub fn is_compatible_surface_dimension(surface_key: &str, dim: AnalysisAspect) -> bool {
@@ -774,5 +1006,134 @@ mod tests {
             "ssh://172.18.0.2:22",
             AnalysisAspect::DependencyAndPivot
         ));
+    }
+
+    #[test]
+    fn exact_document_uri_preserves_numeric_paths_and_non_tracking_queries_while_structural_collapses()
+    {
+        let paper_a = "https://arXiv.org:443/abs/2401.12345/?utm_source=twitter&fbclid=xyz#sec2";
+        let paper_b = "https://arxiv.org/abs/2401.99999?utm_medium=email#abstract";
+        assert_eq!(
+            canonicalize_surface_key_with_mode(paper_a, SurfaceCanonicalizationMode::ExactDocumentUri),
+            "https://arxiv.org/abs/2401.12345"
+        );
+        assert_eq!(
+            canonicalize_surface_key_with_mode(paper_b, SurfaceCanonicalizationMode::ExactDocumentUri),
+            "https://arxiv.org/abs/2401.99999"
+        );
+        assert_ne!(
+            canonicalize_surface_key_with_mode(paper_a, SurfaceCanonicalizationMode::ExactDocumentUri),
+            canonicalize_surface_key_with_mode(paper_b, SurfaceCanonicalizationMode::ExactDocumentUri)
+        );
+        // Structural mode remains 100% unchanged for cyber*/code-audit!
+        assert_eq!(
+            canonicalize_surface_key_with_mode(
+                "https://github.com/org/repo/issues/42",
+                SurfaceCanonicalizationMode::EndpointStructural
+            ),
+            "https://github.com/org/repo/issues/{id}"
+        );
+        assert_eq!(
+            canonicalize_surface_key_with_mode(
+                "https://github.com/org/repo/issues/42",
+                SurfaceCanonicalizationMode::ExactDocumentUri
+            ),
+            "https://github.com/org/repo/issues/42"
+        );
+
+        let q_rust = "https://example.com/search?b=2&utm_campaign=launch&q=rust&gclid=123&spm=a1";
+        let q_rust_reordered = "https://example.com/search?q=rust&ref_src=feed&b=2#top";
+        let q_zig = "https://example.com/search?b=2&q=zig";
+        assert_eq!(
+            canonicalize_surface_key_with_mode(q_rust, SurfaceCanonicalizationMode::ExactDocumentUri),
+            "https://example.com/search?b=2&q=rust"
+        );
+        assert_eq!(
+            canonicalize_surface_key_with_mode(
+                q_rust_reordered,
+                SurfaceCanonicalizationMode::ExactDocumentUri
+            ),
+            "https://example.com/search?b=2&q=rust"
+        );
+        assert_eq!(
+            canonicalize_surface_key_with_mode(q_zig, SurfaceCanonicalizationMode::ExactDocumentUri),
+            "https://example.com/search?b=2&q=zig"
+        );
+        assert_ne!(
+            canonicalize_surface_key_with_mode(q_rust, SurfaceCanonicalizationMode::ExactDocumentUri),
+            canonicalize_surface_key_with_mode(q_zig, SurfaceCanonicalizationMode::ExactDocumentUri)
+        );
+        assert_eq!(
+            canonicalize_surface_key_with_mode(q_rust, SurfaceCanonicalizationMode::EndpointStructural),
+            "https://example.com/search?b&gclid&q&spm&utm_campaign"
+        );
+        assert_eq!(
+            canonicalize_surface_key_with_mode(
+                "https://example.com/search?q=rust",
+                SurfaceCanonicalizationMode::EndpointStructural
+            ),
+            canonicalize_surface_key_with_mode(
+                "https://example.com/search?q=zig",
+                SurfaceCanonicalizationMode::EndpointStructural
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn frontier_matrix_exact_document_uri_preserves_distinct_papers_and_queries() {
+        use qioqio_core::InMemoryBlackboardStore;
+        use super::super::matrix::{FrontierMatrix, FrontierTrust};
+        use super::super::sink::{FrontierSinkRecord, ingest_frontier_records};
+
+        let bb = InMemoryBlackboardStore::new();
+        let author = AgentId::from_string("researcher");
+        set_surface_canonicalization_mode(&bb, SurfaceCanonicalizationMode::ExactDocumentUri, &author)
+            .await
+            .unwrap();
+
+        let records = vec![
+            FrontierSinkRecord {
+                uri: "https://arxiv.org/abs/2401.12345?utm_source=x".to_owned(),
+                dims: vec!["primary_evidence".to_owned()],
+                trust: FrontierTrust::Confirmed,
+                ..Default::default()
+            },
+            FrontierSinkRecord {
+                uri: "https://arxiv.org/abs/2401.99999".to_owned(),
+                dims: vec!["primary_evidence".to_owned()],
+                trust: FrontierTrust::Confirmed,
+                ..Default::default()
+            },
+            FrontierSinkRecord {
+                uri: "https://example.com/search?q=rust".to_owned(),
+                dims: vec!["primary_evidence".to_owned()],
+                trust: FrontierTrust::Confirmed,
+                ..Default::default()
+            },
+            FrontierSinkRecord {
+                uri: "https://example.com/search?q=zig".to_owned(),
+                dims: vec!["primary_evidence".to_owned()],
+                trust: FrontierTrust::Confirmed,
+                ..Default::default()
+            },
+        ];
+        let report = ingest_frontier_records(
+            &bb,
+            &records,
+            &["primary_evidence"],
+            Some("ev-seed"),
+            &author,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.cells_created, 4);
+        assert_eq!(report.rejected_incompatible, 0);
+
+        let cells = FrontierMatrix::load_all(&bb).await.unwrap();
+        let surfaces: BTreeSet<String> = cells.into_iter().map(|c| c.surface_key).collect();
+        assert!(surfaces.contains("https://arxiv.org/abs/2401.12345"));
+        assert!(surfaces.contains("https://arxiv.org/abs/2401.99999"));
+        assert!(surfaces.contains("https://example.com/search?q=rust"));
+        assert!(surfaces.contains("https://example.com/search?q=zig"));
     }
 }

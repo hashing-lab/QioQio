@@ -22,11 +22,12 @@ pub use model_roles::{
     RoleBinding, ScenarioMetaConfig,
 };
 pub use plugins::{
-    M01ExactSearchConfig, M02ProgressiveSkillsConfig, M03DeferredToolsConfig,
+    FinalSynthesisMode, M01ExactSearchConfig, M02ProgressiveSkillsConfig, M03DeferredToolsConfig,
     M04StateBlackboardConfig, M05ContextHygieneConfig, M06SandboxIsolationConfig,
     M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
     M13OutputCompressorConfig, M14FrontierLedgerConfig, PluginConfigs, PluginsConfig,
+    SurfaceCanonicalizationMode, WebResearchToolsConfig,
 };
 pub use safety_sandbox::{BudgetProfileConfig, SafetyConfig, SandboxConfig};
 

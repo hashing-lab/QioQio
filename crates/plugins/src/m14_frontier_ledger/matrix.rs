@@ -24,12 +24,13 @@ use crate::m04_state_blackboard::types::LEDGER_QUERY_TOP_K;
 
 use super::carrier::{
     ArtifactAliasIndex, is_relative_service_route, normalize_local_carrier_path,
-    resolve_carrier_root, strip_local_locator_scheme,
+    resolve_carrier_root_with_mode, strip_local_locator_scheme,
 };
 use super::coalesce::{ShortToken, deserialize_short_token_set, split_carrier_and_sub_anchor};
 use super::dimensions::{
-    AnalysisAspect, WaitCondition, bump_ledger_version, current_ledger_version,
-    extract_target_host, select_host_fair_top_k,
+    AnalysisAspect, SurfaceCanonicalizationMode, WaitCondition, bump_ledger_version,
+    canonicalize_surface_key_with_mode, current_ledger_version, extract_target_host,
+    load_surface_canonicalization_mode, select_host_fair_top_k,
 };
 use super::governance::{
     PrefixDampingRecord, load_active_assets, load_prefix_damping_map,
@@ -39,10 +40,10 @@ pub use super::policy::{derive_path_prefix, is_shallow_syntax_or_gateway_error};
 use super::policy::{
     ClosureOrigin, ClosureProofKind, FrontierScoringContext, FrontierWavePhase, PriorityBoostLease,
     PriorityBreakdown, PriorityTier, ProbeDisposition, QUEUE_SNAPSHOT_KEY, QueuePrioritySnapshot,
-    ScopeDescriptor, ScopeDuplicateCheck, TriedScopeRecord, canonicalize_surface_key,
-    check_duplicate_scope, compute_effective_priority, compute_priority_breakdown_with_context,
-    default_expandable_true, fnv1a_64, is_bounded_subset_scope, is_expandable_scoped_cell,
-    is_transport_failure_event, rank_frontier_queue_with_context,
+    ScopeDescriptor, ScopeDuplicateCheck, TriedScopeRecord, check_duplicate_scope,
+    compute_effective_priority, compute_priority_breakdown_with_context, default_expandable_true,
+    fnv1a_64, is_bounded_subset_scope, is_expandable_scoped_cell, is_transport_failure_event,
+    rank_frontier_queue_with_context,
 };
 use super::scheduler::{
     boost_upstream_privilege_cells_for_waiter, claim_cells, pop_fair_wave_batch,
@@ -637,7 +638,19 @@ pub struct FrontierUpdateResult {
 }
 
 pub fn frontier_cell_key(surface_key: &str, dimension: &str) -> String {
-    let norm_surface = canonicalize_surface_key(surface_key);
+    frontier_cell_key_with_mode(
+        surface_key,
+        dimension,
+        SurfaceCanonicalizationMode::EndpointStructural,
+    )
+}
+
+pub fn frontier_cell_key_with_mode(
+    surface_key: &str,
+    dimension: &str,
+    mode: SurfaceCanonicalizationMode,
+) -> String {
+    let norm_surface = canonicalize_surface_key_with_mode(surface_key, mode);
     let norm_dim = dimension.trim();
     let hash = fnv1a_hex(format!("{norm_surface}\0{norm_dim}").as_bytes());
     format!(
@@ -674,13 +687,14 @@ impl FrontierMatrix {
         surface_key: &str,
         dimension: &str,
     ) -> CoreResult<Option<FrontierCell>> {
-        let key = frontier_cell_key(surface_key, dimension);
+        let mode = load_surface_canonicalization_mode(store).await;
+        let key = frontier_cell_key_with_mode(surface_key, dimension, mode);
         if let Some(entry) = store.read(&key).await? {
             return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
         }
         let (canon_dim, _) = AnalysisAspect::from_raw(dimension);
         if !dimension.trim().eq_ignore_ascii_case(canon_dim.as_str()) {
-            let canon_key = frontier_cell_key(surface_key, canon_dim.as_str());
+            let canon_key = frontier_cell_key_with_mode(surface_key, canon_dim.as_str(), mode);
             if let Some(entry) = store.read(&canon_key).await? {
                 return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
             }
@@ -688,7 +702,7 @@ impl FrontierMatrix {
         let (carrier, sub_anchor) = split_carrier_and_sub_anchor(surface_key);
         if sub_anchor.is_some() {
             for dim_candidate in [dimension, canon_dim.as_str()] {
-                let carrier_key = frontier_cell_key(&carrier, dim_candidate);
+                let carrier_key = frontier_cell_key_with_mode(&carrier, dim_candidate, mode);
                 if let Some(entry) = store.read(&carrier_key).await? {
                     return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
                 }
@@ -697,10 +711,11 @@ impl FrontierMatrix {
         // Fallback: resolve local scheme/path/artifact aliases onto the canonical carrier root.
         if extract_target_host(&carrier).is_none() && !is_relative_service_route(&carrier) {
             let aliases = ArtifactAliasIndex::load(store).await?;
-            let root = resolve_carrier_root(surface_key, &aliases);
+            let root = resolve_carrier_root_with_mode(surface_key, &aliases, mode);
             if !root.canonical_surface.is_empty() && root.canonical_surface != surface_key {
                 for dim_candidate in [dimension, canon_dim.as_str()] {
-                    let alias_key = frontier_cell_key(&root.canonical_surface, dim_candidate);
+                    let alias_key =
+                        frontier_cell_key_with_mode(&root.canonical_surface, dim_candidate, mode);
                     if let Some(entry) = store.read(&alias_key).await? {
                         return Ok(Some(serde_json::from_value::<FrontierCell>(entry.value)?));
                     }
@@ -801,7 +816,8 @@ impl FrontierMatrix {
         meta: Option<Value>,
         author: &AgentId,
     ) -> CoreResult<(FrontierCell, bool)> {
-        let mut canonical = canonicalize_surface_key(surface_key);
+        let mode = load_surface_canonicalization_mode(store).await;
+        let mut canonical = canonicalize_surface_key_with_mode(surface_key, mode);
         let (local_body, had_local_scheme) = strip_local_locator_scheme(&canonical);
         if had_local_scheme {
             let norm = normalize_local_carrier_path(local_body);
@@ -828,7 +844,7 @@ impl FrontierMatrix {
 
         let (canon_dim, intent_tag) = AnalysisAspect::from_raw(dimension);
         let is_decoy_candidate = trust == FrontierTrust::IsolatedNoise;
-        let cell_key = frontier_cell_key(surface_key, dimension);
+        let cell_key = frontier_cell_key_with_mode(surface_key, dimension, mode);
         let raw_base = priority_tier
             .map(PriorityTier::base_score)
             .unwrap_or(base_priority);

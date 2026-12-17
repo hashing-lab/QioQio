@@ -65,7 +65,7 @@ pub fn scenario_restriction_rank(scenario: &str) -> u8 {
     match normalize_scenario_name(scenario).as_str() {
         "minimal" => 0,
         "software-dev" | "general-collab-proposal" | "infinity" => 1,
-        "code-audit" => 2,
+        "code-audit" | "research-fast" | "deep-research" => 2,
         "cyber" => 3,
         _ => 1,
     }
@@ -80,6 +80,8 @@ pub fn scenario_short_badge(scenario: &str) -> Option<&'static str> {
         "cyber" => Some("[cyber]"),
         "general-collab-proposal" => Some("[collab]"),
         "infinity" => Some("[∞]"),
+        "research-fast" => Some("[research]"),
+        "deep-research" => Some("[deep-research]"),
         _ => None,
     }
 }
@@ -104,6 +106,12 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
             "Collaborative proposal & architecture design mode active (Plan read-only mode linked, multi-round critique enabled): explore distinct alternatives, surface concrete trade-offs, preserve minority dissent, and synthesize an actionable proposal."
         }
         "infinity" => "All software-development and design modules are available.",
+        "research-fast" => {
+            "Fast research mode active (API-first web search with browser-extension fallback, read-only project access, session snapshots under .qioqio/research/): decompose concise queries, fetch primary sources via web_fetch, and deliver a structured cited answer."
+        }
+        "deep-research" => {
+            "Deep research mode active (exact-document URI frontier coverage, independent-source triangulation, conflict preservation, deterministic citation verification, deliverable report under .qioqio/research/): verify primary sources across independent domains and anchor every citation to persisted session snapshots."
+        }
         _ => "Scenario active.",
     }
 }
