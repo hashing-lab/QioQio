@@ -7,7 +7,7 @@ imprints:
     trigger:
       kind: tool_output_regex
       tool_names: [web_fetch, browser_research, web_search]
-      regex: '(?i)(?:human_action_required|sensitive_domain_blocked|extension_offline|403 Forbidden|429 Too Many Requests)'
+      regex: '(?i)(?:human_action_required|sensitive[_ ]domain[_ ]blocked|extension[_ ]offline|browser extension is offline|HTTP\s+(?:401|403|429)\b|403\s+Forbidden|429\s+Too\s+Many\s+Requests)'
     body: |
       A target source returned a verification wall, domain block, rate limit, or offline extension error:
       - NEVER attempt to solve, retry aggressively, or bypass CAPTCHA/anti-bot/login walls.

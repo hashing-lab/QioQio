@@ -59,13 +59,13 @@ imprints:
       Context compacted — re-verify every reported `path:line` citation via `read`/`audited_rg` before emitting findings, keep unverified single-branch checks as `scoped_tried(expandable=true)`, and register verified build/middleware invariants via `frontier_register_invariant`.
   - id: audit_stall_narrow_hypothesis
     priority: high
-    decay_turns: 2
+    decay_turns: 1
     cooldown_turns: 4
     suppress_on_ledger_delta: true
     trigger:
       kind: stall_warning
       min_stall_steps: 2
-    cancel_on_tools: [audited_rg, ast_grep_wrapper, read]
+    cancel_on_tools: [frontier_record_result, frontier_record_evidence]
     body: |
       Repeated identical check detected. Inspect `prior_invocations` or read the concrete callee definition, or record `outcome="scoped_tried"` (`expandable=true`) with the exact checked scope and advance to the next uncovered entry point.
 ---

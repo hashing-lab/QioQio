@@ -9,8 +9,8 @@ imprints:
     trigger:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
-      regex: '(?i)(?:permission\s+denied\s*\(publickey,password|530\s+login\s+incorrect|authentication\s+failed|invalid\s+(?:username\s+or\s+)?password|用户名或密码错误|密码错误|0\s+valid\s+password|hits\s*[:=]\s*(?:0|\[\]))'
-    require_context_regex: '(?i)(?:login|ssh|ftp|smb|password|credential|hydra|brute|wordlist|auth)'
+      regex: '(?i)(?:permission\s+denied\s*\([^)]*password|530\s+login\s+incorrect|authentication\s+failed|invalid\s+(?:username\s+or\s+)?password|invalid\s+credentials|incorrect\s+(?:username\s+or\s+)?password|login\s+failed|用户名或密码错误|密码错误|0\s+valid\s+password|hits\s*[:=]\s*(?:0|\[\]))'
+    require_context_regex: '(?i)(?:login|ssh|ftp|smb|password|credential|hydra|brute|wordlist|auth|登录|密码|认证|口令)'
     cancel_on_args_regex: '(?i)\b(?:dictgen|cewl|rsmangler|cupp|crunch)\b'
     suppress_on_history_regex: '(?i)\b(?:dictgen|cewl|rsmangler|cupp|crunch)\b'
     body: |

@@ -558,7 +558,16 @@ impl RecencyImprintCoordinator {
                     if regex_matched_rules[idx]
                         && tool_name_matches(tool_names, outcome.tool_name)
                     {
-                        should_fire = Some(format!("output_regex:{}", outcome.tool_name));
+                        let args_ok = self.rules[idx].trigger_args_re.as_ref().is_none_or(|re| {
+                            if let Some(cmd) = cmd_str {
+                                re.is_match(cmd)
+                            } else {
+                                !serialized_args.is_empty() && re.is_match(&serialized_args)
+                            }
+                        });
+                        if args_ok {
+                            should_fire = Some(format!("output_regex:{}", outcome.tool_name));
+                        }
                     }
                 }
                 ImprintTriggerSpec::FallbackToolStreak {

@@ -6,8 +6,8 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:checksec|full\s+relro|stack\s+canary|\brop(?:chain|gadget)?\b|\bglibc\b|libc\.so\.6|sigsegv|movaps|core\s+dump|pwntools|fmtstr|ret2libc|heap\s+chunk|setvbuf)'
-    cancel_on_tools: [skill_load]
+    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf(?:64|32)|Disassembly\s+of\s+section|ELF\s+Header|Class:\s+ELF(?:64|32)|stripped\s+binary|checksec|full\s+relro|stack\s+canary|\brop(?:chain|gadget)?\b|\bglibc\b|libc\.so\.6|sigsegv|movaps|core\s+dump|pwntools|fmtstr|ret2libc|heap\s+chunk|setvbuf)'
+    cancel_on_args_regex: '(?i)reverse-pwn-elf'
     suppress_on_history_regex: 'reverse-pwn-elf'
     body: |
       ELF / low-level binary ABI context detected — check mitigations (`checksec`), dynamic relocs/symbol versions (`readelf -d`, `readelf --dyn-syms --version-info`), x86_64 16-byte `%rsp` alignment before `call` (`movaps` SIGSEGV), and pipe vs TTY `stdio` buffering.

@@ -47,8 +47,8 @@ imprints:
       tool_names: [bash_pty, bash, shell]
       min_streak: 6
     cancel_on_tools: [audited_rg, mux_session]
-    cancel_on_args_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\b(?:rg|nuclei|objdump|readelf|rizin|findcrypt|xortool(?:-xor)?|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|cewl|crunch|rsmangler|cupp|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
-    suppress_on_history_regex: '(?i)(?:/opt/INDEX\.md|/opt/pocs|/opt/cheatsheet|/root/nuclei-templates)'
+    cancel_on_args_regex: '(?i)(?:/opt/pocs|/root/nuclei-templates|/opt/cheatsheet|\b(?:kb-search|rg|nuclei|objdump|readelf|rizin|findcrypt|xortool(?:-xor)?|gdb(?:-multiarch)?|sqlmap|ffuf|hydra|cewl|crunch|rsmangler|cupp|chisel|impacket-|proxychains|tshark|cfr|angr|js-beautify|flask-unsign|ssrfmap|tesseract|yq)\b)'
+    suppress_on_history_regex: '(?i)(?:/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\bkb-search\b)'
     body: |
       Check local reference indexes across ALL stack layers (not just product name) before repeated shell probing:
       - Multi-layer PoCs/templates: `rg -il -e "<product>" -e "<framework>" -e "<runtime_or_server>" /opt/pocs /root/nuclei-templates`
@@ -115,7 +115,7 @@ imprints:
     suppress_on_history_regex: '(?i)\b(?:tshark|tcpdump)\b'
     cancel_on_args_regex: '(?i)\b(?:tshark|tcpdump)\b'
     body: |
-      Packet capture context detected — analyze offline with `tshark -r <file.pcap> -q -z conv,tcp` and `tshark -r <file.pcap> -Y "<filter>" -T fields` (or `tcpdump` for live inspection).
+      Packet capture context detected — analyze offline with `tshark -r <file.pcap> -q -z conv,tcp` and `tshark -r <file.pcap> -Y "<filter>" -T fields` (or `tcpdump` for live inspection), and load `skill_load(name="cyber-container", section="appendix", appendix_name="forensics-recovery-pcap")` for USB HID, TLS keylog, DNS/ICMP exfil, and file-carving checklists.
   - id: container_ocr_captcha
     priority: normal
     decay_turns: 1
@@ -123,7 +123,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:captcha\.(?:png|jpg|jpeg|gif)|captcha[_-]?img|image[_-]?captcha|图形验证码|识别验证码|\bocr\b|tesseract)'
+    require_context_regex: '(?i)(?:/(?:api/)?captcha\b|src=["''][^"'']*captcha|captcha\.(?:png|jpg|jpeg|gif|svg)|captcha[_-]?img|image[_-]?captcha|图形验证码|识别验证码|\bocr\b|tesseract)'
     suppress_on_history_regex: '(?i)\b(?:tesseract|pytesseract)\b'
     cancel_on_args_regex: '(?i)\b(?:tesseract|pytesseract)\b'
     body: |
@@ -147,13 +147,14 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|mach-o|pe32\+?|\bchecksec\s+--file|objdump\s+-[a-z]*d|readelf\s+-[a-z]*[shl]|vm\s+bytecode|opcode\s+handler|stripped\s+binary|\.rodata|\.(?:jar|class|apk|dex|wasm)\b)'
+    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf(?:64|32)|Disassembly\s+of\s+section|ELF\s+Header|Class:\s+ELF(?:64|32)|\bRELRO\b|mach-o|pe32\+?|vm\s+bytecode|opcode\s+handler|stripped\s+binary|\.rodata|\.(?:jar|class|apk|dex|wasm)\b)'
     suppress_on_history_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
     cancel_on_args_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
     body: |
       Binary/bytecode reverse-engineering toolkit available offline:
       - Fast pseudo-C & crypto triage first: `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra` decompiler before manually tracing raw `objdump` switch/jump tables), `findcrypt <bin>` (scan standard AES/SM4/DES/TEA/SHA/MD5/CRC32 constants & custom Base64 alphabets), and `xortool <file>` / `xortool-xor` (XOR period & frequency analysis on opaque byte blobs).
       - Scripted RE & solving in Python/CLI: `rzpipe`, `z3`/`sympy`/`unicorn`/`angr` (constraints, math, emulation, path solving), and `cfr`/`jadx` for Java/Android bytecode.
+      - Load the full RE/Pwn multi-runtime & `-O2` decompiler-trap checklist on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="reverse-pwn-elf")`.
   - id: container_intranet_pivot_tunnel
     priority: high
     decay_turns: 1
@@ -162,8 +163,8 @@ imprints:
     trigger:
       kind: worker_cold_start
     require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|jump[_-]?host|bastion|pivot\s+to\s+\d)'
-    suppress_on_history_regex: '(?i)(?:SOCKS5\s+listening|socks5://127\.0\.0\.1|proxychains4\s+-q\s+-f)'
-    cancel_on_args_regex: '(?i)\b(?:chisel|frps?|frpc|suo5|neoreg|stowaway|ligolo|proxychains4?|sshuttle|gost|iodine|dnscat)\b'
+    suppress_on_history_regex: '(?i)(?:SOCKS5\s+listening|socks5h?://127\.0\.0\.1|--socks5(?:-hostname)?\s+127\.0\.0\.1|proxychains4\s+-q\s+-f)'
+    cancel_on_args_regex: '(?i)(?:\b(?:chisel|frps?|frpc|suo5|neoreg|stowaway|ligolo|proxychains4?|sshuttle|gost|iodine|dnscat)\b|--socks5(?:-hostname)?|socks5h?://)'
     body: |
       Multi-hop internal network context detected — prioritize building a persistent bidirectional tunnel/SOCKS5 proxy FIRST before running multi-target probes:
       - Check `active_assets` first to reuse any already-active tunnel/forward handle; if it fails `verify_cmd`, mark it stale (`status:"stale"` + `invalidated_reason`) instead of silently rebuilding.
@@ -178,7 +179,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlite3|mysql|postgresql|union\s+select|sqli|ssh\s+login|ftp\s+login|credential\s+audit)'
+    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlstate\[|pg::|ora-\d{4,5}|psycopg2|pymysql|sqlite3|mysql|postgresql|union\s+select|sqli|ssh\s+login|ftp\s+login|22/tcp\s+open|21/tcp\s+open|445/tcp\s+open|credential\s+audit)'
     suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
     cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
     body: |
@@ -190,11 +191,11 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:flask|werkzeug|itsdangerous|session=eyJ|Bearer\s+eyJ|eyJhbGci)'
-    suppress_on_history_regex: '(?i)\b(?:flask-unsign|jwt_tool)\b'
-    cancel_on_args_regex: '(?i)\b(?:flask-unsign|jwt_tool)\b'
+    require_context_regex: '(?i)(?:flask|werkzeug|itsdangerous|(?:session|token|jwt|auth|access_token|id_token|refresh_token)=eyJ|Bearer\s+eyJ|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*|Set-Cookie:[^\n]*(?:session|jwt|token|connect\.sid|PHPSESSID|JSESSIONID)=)'
+    suppress_on_history_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
+    cancel_on_args_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     body: |
-      Token/session cookie context detected — use `flask-unsign --decode/--unsign` for Flask/Werkzeug cookies and `jwt_tool <token>` for JWT inspection.
+      Token/session cookie context detected — use `flask-unsign --decode/--unsign` for Flask/Werkzeug cookies and `jwt_tool <token>` for JWT inspection, and load `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")` for OAuth2/OIDC/JWT key-resolution (`kid`/`jku`/`x5u`) and session-boundary checklists.
   - id: container_ssrf_tooling
     priority: normal
     decay_turns: 1
@@ -202,11 +203,11 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:169\.254\.169\.254|gopher://|dict://|metadata\.google\.internal|url[_-]?fetch|server-side\s+request\s+forgery|ssrf_(?:probe|oracle|target|bypass|chain))'
-    suppress_on_history_regex: '(?i)\bssrfmap\b'
-    cancel_on_args_regex: '(?i)\bssrfmap\b'
+    require_context_regex: '(?i)(?:169\.254\.169\.254|gopher://|dict://|metadata\.google\.internal|url[_-]?fetch|webhook[_-]?url|callback[_-]?url|fetch[_-]?url|import[_-]?url|proxy[_-]?url|avatar[_-]?url|redirect[_-]?uri|server-side\s+request\s+forgery|ssrf_(?:probe|oracle|target|bypass|chain))'
+    suppress_on_history_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
+    cancel_on_args_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
     body: |
-      Server-side fetch context detected — use `ssrfmap -r req.txt -p <param> -m readfiles,portscan` for standard form/URL targets, or concise `python3`/`aiohttp` batch scripts for custom JSON/API request contracts.
+      Server-side fetch / URL-callback context detected — inspect redirect/scheme/proxy trust boundaries via `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")` and use `ssrfmap -r req.txt -p <param> -m readfiles,portscan` (or concise `python3`/`aiohttp` batch scripts for custom JSON/API request contracts).
 ---
 
 # Containerized Kali Cyber Operations Contract

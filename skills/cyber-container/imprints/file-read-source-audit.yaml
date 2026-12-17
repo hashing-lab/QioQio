@@ -9,12 +9,13 @@ imprints:
     trigger:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
-      regex: '(?:root:x:0:0:|127\.0\.0\.1\s+localhost|<\?php\b|from\s+flask\s+import|\brequire\([''"]express[''"]\))'
-    require_context_regex: '(?i)(?:file://|php://filter|\.\./|readfile|path\s+traversal|arbitrary\s+file|\blfi\b)'
+      args_regex: '(?i)(?:https?://[^\s''"]*(?:file|path|page|doc|view|download|read|template|include|load|src|img|asset|name|entry|filename)=|file://|php://filter|\.\./|%2e%2e|%252e)'
+      regex: '(?m)(?:root:x:0:0:|127\.0\.0\.1\s+localhost|<\?php\b|from\s+(?:flask|fastapi|django)\b|import\s+(?:express|fastapi|flask)\b|\brequire\([''"]express[''"]\)|^package\s+main\b|@RestController|@SpringBootApplication|^\s*(?:SECRET_KEY|APP_KEY|JWT_SECRET|SESSION_SECRET|DATABASE_URL)\s*=|^\s*server\s*\{\s*$|^\s*location\s+/)'
     suppress_on_history_regex: '(?i)artifact_kind["'':\s]+source_dump'
     cancel_on_args_regex: '(?i)source_dump'
     body: |
       Local file reading confirmed — finish a complete white-box source audit BEFORE slow remote relay probing or black-box guessing:
       1. Read the web server configuration (e.g. `/etc/nginx/nginx.conf`, `/etc/nginx/sites-enabled/*`, `/etc/nginx/conf.d/*`, or `/proc/self/cmdline` + `/proc/self/cwd`) to confirm the exact document root and all entry/admin/internal route paths.
       2. Fetch ALL discovered application source files (entry scripts, auth/session helpers, database config, admin/handler modules, proxy/relay handlers) in ONE fast serial loop, persist them as `artifact_kind: "source_dump"` into `$QIOQIO_ARTIFACTS_DIR`, and run local `rg` static inspection for query construction, command/file-write paths, and credentials — prioritize upgrading read-only access into foothold execution + a persistent tunnel before probing multiple internal services.
-      3. When forwarding internal checks through a target-side web relay (e.g. PHP-FPM/Gunicorn), enforce strict serial execution (`concurrency=1`) and short timeouts (`--connect-timeout 3 -m 4`); never run parallel background relay sweeps against closed or slow internal ports.
+      3. Load the full web/auth/parser/proxy boundary checklist on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
+      4. When forwarding internal checks through a target-side web relay (e.g. PHP-FPM/Gunicorn), enforce strict serial execution (`concurrency=1`) and short timeouts (`--connect-timeout 3 -m 4`); never run parallel background relay sweeps against closed or slow internal ports.

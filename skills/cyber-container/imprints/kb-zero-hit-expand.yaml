@@ -7,10 +7,24 @@ imprints:
     trigger:
       kind: tool_call_outcome
       tool_names: [bash_pty, bash, shell]
-      args_regex: '(?i)(?:\b(?:rg|grep|ag)\b[^\n]*(?:/opt/pocs|/root/nuclei-templates|/opt/cheatsheet)|\bkb-search\b)'
+      args_regex: '(?i)\b(?:rg|grep|ag)\b[^\n]*(?:/opt/pocs|/root/nuclei-templates|/opt/cheatsheet)'
       exit_codes: [0, 1]
       empty_output: true
     body: |
       Local KB search returned 0 hits. Do NOT stop at the top-level product name — immediately run ONE tiered multi-layer `kb-search` query covering all 4 stack layers observed in headers/HTML/JS/configs:
       `kb-search "<app_product>" "<web_framework>" "<runtime_or_server>" "<auth_or_sdk_lib>" --limit 8`
       Inspect HTTP headers (`X-Powered-By`, `Server`, `Set-Cookie`), HTML markers (`__next_f`, `ng-version`, `wp-content`), and JS dependency names before enumerating static assets.
+  - id: container_kb_search_zero_hit_expand
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 4
+    max_fires_per_session: 3
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      args_regex: '(?i)\bkb-search\b'
+      regex: '(?i)(?:kb-search:\s*0\s+hits|"total_hits"\s*:\s*0)'
+    body: |
+      `kb-search` returned 0 hits. Do NOT stop at the top-level product name — immediately broaden into ONE tiered multi-layer `kb-search` query covering the underlying framework, runtime/server, protocol, or library:
+      `kb-search "<web_framework>" "<runtime_or_server>" "<protocol_or_vuln_class>" --limit 8`
+      Also check Exploit-DB via `searchsploit --disable-colour "<software> <ver>"` or `searchsploit --disable-colour --cve <id>`.

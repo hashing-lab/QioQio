@@ -716,3 +716,162 @@ fn internal_service_boundary_audit_cancels_on_appendix_or_kb_search_and_rearms_a
         "VAULT_ADDR=http://vault:8200\n"
     ));
 }
+
+#[test]
+fn file_read_source_audit_unblocks_lfi_via_args_regex_and_ignores_local_cat() {
+    // Previously deadlocked: `../` is in the command arguments while output only has `/etc/passwd`.
+    for (command, output) in [
+        (
+            "curl -s 'http://10.0.0.5/read?file=../../../../etc/passwd'",
+            "root:x:0:0:root:/root:/bin/bash\n",
+        ),
+        (
+            "curl -s 'http://10.0.0.5/download?path=/app/.env'",
+            "SECRET_KEY=super_secret_signing_key\n",
+        ),
+        (
+            "curl -s -X POST http://10.0.0.5/view -d '{\"file\":\"../main.py\"}'",
+            "from fastapi import FastAPI\napp = FastAPI()\n",
+        ),
+    ] {
+        let mut coord = coord_for("file-read-source-audit.yaml");
+        exec(&mut coord, "bash_pty", &json!({"command": command}), output);
+        let cards = coord.render_for_turn(false, None);
+        assert_eq!(cards.len(), 1, "must fire for remote LFI `{command}`");
+        assert!(cards[0].contains("web-protocol-logic"));
+    }
+
+    // Local `cat /etc/hosts` without any LFI/traversal/HTTP file parameter stays silent.
+    let mut coord = coord_for("file-read-source-audit.yaml");
+    assert!(!fires(
+        &mut coord,
+        "cat /etc/hosts",
+        "127.0.0.1 localhost\n"
+    ));
+}
+
+#[test]
+fn widened_triage_gates_and_scoped_skill_load_cancellation_work() {
+    // 1. POST JSON internal relay & internal service-name relay trigger `intranet-tunnel-first`.
+    for (ctx, cmd) in [
+        (
+            "Found internal host 172.20.0.5",
+            r#"curl -s -X POST http://10.0.0.5/proxy -d '{"url":"http://172.20.0.5:8080/admin"}'"#,
+        ),
+        (
+            "Upstream host vault.internal resolved",
+            r#"curl -s -X POST http://10.0.0.5/fetch -d '{"target":"http://vault.internal:8200/v1/sys/health"}'"#,
+        ),
+    ] {
+        let mut coord = coord_for("intranet-tunnel-first.yaml");
+        coord.observe_context(ctx);
+        assert!(
+            fires(&mut coord, cmd, "HTTP/1.1 200 OK\n"),
+            "must fire for internal relay `{cmd}`"
+        );
+    }
+
+    // 2. Appendix-specific `cancel_on_args_regex` on domain triage cards: loading an UNRELATED
+    //    appendix must NOT cancel another active domain triage card, while loading its own DOES.
+    let crypto_spec = load_single("crypto-math-triage.yaml");
+    let pwn_spec = load_single("pwn-elf-abi-triage.yaml");
+    let mut coord = RecencyImprintCoordinator::new(
+        compile_skill_imprints("cyber-container", &[crypto_spec, pwn_spec]),
+        ImprintCoordinatorConfig::default(),
+    );
+    coord.on_worker_cold_start();
+    // Pure RE `file` output + RSA public key unlock both cards mid-session.
+    exec(
+        &mut coord,
+        "bash_pty",
+        &json!({"command": "file ./chall && cat pub.pem"}),
+        "chall: ELF 64-bit LSB executable, x86-64, stripped\n-----BEGIN PUBLIC KEY-----\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 1);
+    assert_eq!(coord.rule_states()[1].remaining_turns, 1);
+
+    // Loading `reverse-pwn-elf` cancels ONLY pwn_elf_abi_triage, leaving crypto_math_triage active!
+    exec(
+        &mut coord,
+        "skill_load",
+        &json!({"name": "cyber-container", "section": "appendix", "appendix_name": "reverse-pwn-elf"}),
+        "# Reverse/Pwn\n",
+    );
+    assert_eq!(coord.rule_states()[0].remaining_turns, 1, "crypto card must survive unrelated skill_load");
+    assert_eq!(coord.rule_states()[1].remaining_turns, 0, "pwn card must cancel on reverse-pwn-elf");
+
+    // 3. `web-parser-quirks.yaml` now routes to `web-protocol-logic`.
+    let wpq = load_single("web-parser-quirks.yaml");
+    assert!(wpq.body.contains("appendix_name=\"web-protocol-logic\""));
+}
+
+#[test]
+fn audited_imprint_deadlocks_and_output_mismatches_are_resolved() {
+    // 1. `fastcgi-port9000.yaml`: verb-before-9000 + curl exit 52/56 now fire cleanly.
+    let mut fcgi = coord_for("fastcgi-port9000.yaml");
+    fcgi.observe_context("Server: nginx/1.24 + index.php");
+    let mut meta52 = BTreeMap::new();
+    meta52.insert("exit_code".to_owned(), json!(52));
+    fcgi.on_tool_executed(ImprintToolOutcome {
+        tool_name: "bash_pty",
+        arguments: &json!({"command": "curl -sS -i http://127.0.0.1:9000/"}),
+        output_content: "curl: (52) Empty reply from server\n",
+        output_metadata: &meta52,
+        offloaded_path: None,
+        is_error: true,
+        ledger_delta: false,
+    });
+    assert_eq!(fcgi.render_for_turn(false, None).len(), 1);
+
+    // 2. `kb-zero-hit-expand.yaml`: companion card fires on non-empty `kb-search: 0 hits` output.
+    let kb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/cyber-container/imprints/kb-zero-hit-expand.yaml");
+    let kb_parsed: ImprintFile =
+        yaml_serde::from_str(&std::fs::read_to_string(&kb_path).unwrap()).unwrap();
+    assert_eq!(kb_parsed.imprints.len(), 2);
+    let mut kb_coord = RecencyImprintCoordinator::new(
+        compile_skill_imprints("cyber-container", &kb_parsed.imprints),
+        ImprintCoordinatorConfig::default(),
+    );
+    assert!(fires(
+        &mut kb_coord,
+        "kb-search obscureapp --limit 8",
+        "kb-search: 0 hits for ['obscureapp']\n"
+    ));
+
+    // 3. `ctf-wordlist-craft.yaml`: matches `Permission denied (password).` AND pure Chinese auth failure.
+    let mut wl_ssh = coord_for("ctf-wordlist-craft.yaml");
+    assert!(fires(
+        &mut wl_ssh,
+        "ssh ops@10.0.0.9",
+        "ops@10.0.0.9: Permission denied (password).\n"
+    ));
+    let mut wl_zh = coord_for("ctf-wordlist-craft.yaml");
+    assert!(fires(
+        &mut wl_zh,
+        "curl -s -X POST http://10.0.0.9/login -d 'u=admin&p=123'",
+        "{\"msg\":\"用户名或密码错误\"}\n"
+    ));
+
+    // 4. `forensics-recovery-triage.yaml`: unlocks on `.pcap` and `.zip`.
+    let mut foren = coord_for("forensics-recovery-triage.yaml");
+    foren.on_worker_cold_start();
+    assert!(fires(&mut foren, "ls -la", "capture.pcapng\narchive.zip\n"));
+
+    // 5. `deep-research/imprints/challenge-or-empty-pivot.yaml`: matches real `web_fetch` / `browser_research` strings.
+    let dr_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/deep-research/imprints/challenge-or-empty-pivot.yaml");
+    let dr_parsed: ImprintFile =
+        yaml_serde::from_str(&std::fs::read_to_string(&dr_path).unwrap()).unwrap();
+    for (tool, out) in [
+        ("web_fetch", "local fetch received HTTP 403 from https://example.com"),
+        ("browser_research", "browser extension is offline or unpaired: reconnect"),
+    ] {
+        let mut dr_coord = RecencyImprintCoordinator::new(
+            compile_skill_imprints("deep-research", &dr_parsed.imprints),
+            ImprintCoordinatorConfig::default(),
+        );
+        exec(&mut dr_coord, tool, &json!({}), out);
+        assert_eq!(dr_coord.render_for_turn(false, None).len(), 1, "must fire for {tool}");
+    }
+}

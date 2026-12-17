@@ -98,11 +98,14 @@ pub enum ImprintTriggerSpec {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         spill_tags: Vec<String>,
     },
-    /// Triggered when a matching tool's output head+tail scan matches `regex`.
+    /// Triggered when a matching tool's output head+tail scan matches `regex` (and optional
+    /// `args_regex` matches the command/serialized arguments).
     ToolOutputRegex {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_names: Vec<String>,
         regex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        args_regex: Option<String>,
     },
     /// Triggered after `min_streak` consecutive calls to matching tools with no ledger delta.
     FallbackToolStreak {
@@ -383,7 +386,8 @@ pub fn compile_skill_imprints(
             continue;
         }
         let trigger_args_re = match &raw.trigger {
-            ImprintTriggerSpec::ToolCallOutcome { args_regex, .. } => {
+            ImprintTriggerSpec::ToolCallOutcome { args_regex, .. }
+            | ImprintTriggerSpec::ToolOutputRegex { args_regex, .. } => {
                 match compile_strict_optional_regex(
                     skill_name,
                     &id,
@@ -481,8 +485,15 @@ pub(crate) fn compute_rules_fingerprint(rules: &[CompiledImprintRule]) -> String
         buf.push(':');
         buf.push_str(&r.spec.id);
         buf.push(':');
-        if let ImprintTriggerSpec::ToolOutputRegex { regex, .. } = &r.spec.trigger {
+        if let ImprintTriggerSpec::ToolOutputRegex {
+            regex, args_regex, ..
+        } = &r.spec.trigger
+        {
             buf.push_str(regex);
+            if let Some(pat) = args_regex {
+                buf.push(':');
+                buf.push_str(pat);
+            }
         } else if let ImprintTriggerSpec::ToolCallOutcome {
             args_regex,
             exit_codes,

@@ -8,7 +8,7 @@ imprints:
     trigger:
       kind: zero_variance_streak
       min_steps: 3
-    require_context_regex: '(?i)(?:xortool|findcrypt|keystream|ciphertext|disas|objdump|rizin|ghidra|bytecode|jumptable|rodata|dead[_ -]?code|printable|crib)'
+    require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf|stripped|most\s+probable\s+key\s+length|undefined\d?\s+\w+\(|keystream|ciphertext|disas|bytecode|jumptable|rodata|dead[_ -]?code|printable|crib)'
     body: |
       Zero-variance streak on opaque binary/ciphertext analysis — stop testing isolated linear/XOR guesses one by one and pivot to systematic synthesis:
       - Check whether visible control flow is already fully reversed yet still disconnected from the output sink (obfuscated, masked, or compiler-elided inner logic).

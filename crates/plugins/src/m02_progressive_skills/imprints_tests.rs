@@ -226,6 +226,7 @@ fn early_cancellation_supports_native_tool_and_args_regex_and_ledger_delta() {
         ImprintTriggerSpec::ToolOutputRegex {
             tool_names: vec!["exec_tool".to_owned()],
             regex: "NEED_ALT_FLAG".to_owned(),
+            args_regex: None,
         },
         "Pass --structured",
     );
@@ -299,6 +300,7 @@ fn output_regex_scans_8kb_head_and_8kb_tail_safely_with_multibyte_utf8() {
         ImprintTriggerSpec::ToolOutputRegex {
             tool_names: vec![],
             regex: "HEAD_MARKER_7000".to_owned(),
+            args_regex: None,
         },
         "Found near 7KB",
     );
@@ -308,6 +310,7 @@ fn output_regex_scans_8kb_head_and_8kb_tail_safely_with_multibyte_utf8() {
         ImprintTriggerSpec::ToolOutputRegex {
             tool_names: vec![],
             regex: "TAIL_MARKER_END".to_owned(),
+            args_regex: None,
         },
         "Found near tail",
     );

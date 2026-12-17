@@ -96,7 +96,6 @@ imprints:
     trigger:
       kind: stall_warning
       min_stall_steps: 2
-    cancel_on_args_regex: '(?i)\b(?:python3|objdump|readelf|rizin|gdb(?:-multiarch)?\s+-batch|ffuf|curl|rg)\b'
     body: |
       Stall detected (repeated identical calls or errors). Stop retrying the same command:
       - Inspect `prior_invocations` / `$QIOQIO_ARTIFACTS_DIR` to skip excluded branches.
