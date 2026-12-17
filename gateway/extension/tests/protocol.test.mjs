@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
 import {
   buildCapabilityPreamble,
   detectSiteFromUrl,
@@ -19,63 +20,63 @@ import {
 
 describe("extension protocol helpers", () => {
   test("detects supported AI web sites accurately", () => {
-    expect(detectSiteFromUrl("https://chat.deepseek.com/a/chat/s/123")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://chat.deepseek.com/a/chat/s/123"), {
       siteId: "deepseek",
       label: "DeepSeek",
       siteDomain: "chat.deepseek.com",
     });
-    expect(detectSiteFromUrl("https://chatgpt.com/c/abc")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://chatgpt.com/c/abc"), {
       siteId: "chatgpt",
       label: "ChatGPT",
       siteDomain: "chatgpt.com",
     });
-    expect(detectSiteFromUrl("https://chat.openai.com/")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://chat.openai.com/"), {
       siteId: "chatgpt",
       label: "ChatGPT",
       siteDomain: "chatgpt.com",
     });
-    expect(detectSiteFromUrl("https://gemini.google.com/app")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://gemini.google.com/app"), {
       siteId: "gemini",
       label: "Gemini",
       siteDomain: "gemini.google.com",
     });
-    expect(detectSiteFromUrl("https://claude.ai/new")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://claude.ai/new"), {
       siteId: "claude",
       label: "Claude",
       siteDomain: "claude.ai",
     });
-    expect(detectSiteFromUrl("https://www.doubao.com/chat")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://www.doubao.com/chat"), {
       siteId: "doubao",
       label: "豆包",
       siteDomain: "www.doubao.com",
     });
-    expect(detectSiteFromUrl("https://kimi.moonshot.cn/")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://kimi.moonshot.cn/"), {
       siteId: "kimi",
       label: "Kimi",
       siteDomain: "kimi.moonshot.cn",
     });
-    expect(detectSiteFromUrl("https://chat.qwen.ai/")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://chat.qwen.ai/"), {
       siteId: "qwen",
       label: "通义千问",
       siteDomain: "chat.qwen.ai",
     });
-    expect(detectSiteFromUrl("https://yuanbao.tencent.com/")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://yuanbao.tencent.com/"), {
       siteId: "yuanbao",
       label: "腾讯元宝",
       siteDomain: "yuanbao.tencent.com",
     });
-    expect(detectSiteFromUrl("https://www.perplexity.ai/")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://www.perplexity.ai/"), {
       siteId: "perplexity",
       label: "Perplexity",
       siteDomain: "www.perplexity.ai",
     });
-    expect(detectSiteFromUrl("https://grok.com/")).toEqual({
+    assert.deepEqual(detectSiteFromUrl("https://grok.com/"), {
       siteId: "grok",
       label: "Grok",
       siteDomain: "grok.com",
     });
-    expect(detectSiteFromUrl("https://example.com")).toBeNull();
-    expect(detectSiteFromUrl("not-a-url")).toBeNull();
+    assert.equal(detectSiteFromUrl("https://example.com"), null);
+    assert.equal(detectSiteFromUrl("not-a-url"), null);
   });
 
   test("builds compact QioQio capability preamble", () => {
@@ -100,12 +101,12 @@ describe("extension protocol helpers", () => {
       ],
       skills: [{ id: "pdf", name: "PDF Helper", effectivePolicy: "allow" }],
     });
-    expect(text).toContain("[QioQio Dynamic Capabilities v1 (rev 7)]");
-    expect(text).toContain("Active Workspace Directory: /Volumes/data/git/qioqio");
-    expect(text).toContain(TOOL_CALL_START);
-    expect(text).toContain("- qioqio.skills.search (builtin) : Search skills");
-    expect(text).toContain("- mcp.fs.write (mcp) [requires approval] : Write file");
-    expect(text).toContain("PDF Helper [pdf]");
+    assert.ok(text.includes("[QioQio Dynamic Capabilities v1 (rev 7)]"));
+    assert.ok(text.includes("Active Workspace Directory: /Volumes/data/git/qioqio"));
+    assert.ok(text.includes(TOOL_CALL_START));
+    assert.ok(text.includes("- qioqio.skills.search (builtin) : Search skills"));
+    assert.ok(text.includes("- mcp.fs.write (mcp) [requires approval] : Write file"));
+    assert.ok(text.includes("PDF Helper [pdf]"));
   });
 
   test("parses plain, fenced, and multi-block tool calls safely with dedup", () => {
@@ -131,13 +132,13 @@ describe("extension protocol helpers", () => {
     ].join("\n");
 
     const parsed = parseToolCallsFromText(sample);
-    expect(parsed).toHaveLength(2);
-    expect(parsed[0].id).toBe("c1");
-    expect(parsed[0].name).toBe("qioqio.skills.search");
-    expect(parsed[0].arguments).toEqual({ query: "pdf" });
-    expect(parsed[1].id).toBe("c2");
-    expect(parsed[1].name).toBe("qioqio.tools.search");
-    expect(parsed[1].arguments).toEqual({ query: "git" });
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].id, "c1");
+    assert.equal(parsed[0].name, "qioqio.skills.search");
+    assert.deepEqual(parsed[0].arguments, { query: "pdf" });
+    assert.equal(parsed[1].id, "c2");
+    assert.equal(parsed[1].name, "qioqio.tools.search");
+    assert.deepEqual(parsed[1].arguments, { query: "git" });
   });
 
   test("formats tool result block cleanly and neutralizes nested sentinels", () => {
@@ -145,29 +146,30 @@ describe("extension protocol helpers", () => {
       { id: "c1", name: "echo" },
       { ok: true, toolName: "echo", output: { msg: `${TOOL_CALL_START} nested` }, truncated: false },
     );
-    expect(formatted.startsWith(TOOL_RESULT_START)).toBe(true);
-    expect(formatted).toContain(TOOL_RESULT_END);
-    expect(formatted).not.toContain(`"msg":"${TOOL_CALL_START}`);
+    assert.equal(formatted.startsWith(TOOL_RESULT_START), true);
+    assert.ok(formatted.includes(TOOL_RESULT_END));
+    assert.ok(!formatted.includes(`"msg":"${TOOL_CALL_START}`));
   });
 
   test("validates qioqio:// extension login URIs", () => {
-    expect(normalizeExtensionLoginUri("qioqio://extension/login?pairId=pair-abc123")).toBe(
+    assert.equal(
+      normalizeExtensionLoginUri("qioqio://extension/login?pairId=pair-abc123"),
       "qioqio://extension/login?pairId=pair-abc123",
     );
-    expect(normalizeExtensionLoginUri("https://evil.com/login?pairId=pair-abc123")).toBeNull();
-    expect(normalizeExtensionLoginUri("qioqio://extension/login?pairId=bad/id")).toBeNull();
-    expect(normalizeExtensionLoginUri("qioqio://extension/login")).toBeNull();
+    assert.equal(normalizeExtensionLoginUri("https://evil.com/login?pairId=pair-abc123"), null);
+    assert.equal(normalizeExtensionLoginUri("qioqio://extension/login?pairId=bad/id"), null);
+    assert.equal(normalizeExtensionLoginUri("qioqio://extension/login"), null);
   });
 
   test("hasCompletedToolCalls waits until every call block is closed and valid", () => {
     const partial = `${TOOL_CALL_START}\n{"id":"c1","name":"qioqio.fs.list_dir","arguments":{}}`;
-    expect(hasCompletedToolCalls(partial)).toBe(false);
+    assert.equal(hasCompletedToolCalls(partial), false);
 
     const complete = `${partial}\n${TOOL_CALL_END}`;
-    expect(hasCompletedToolCalls(complete)).toBe(true);
+    assert.equal(hasCompletedToolCalls(complete), true);
 
     const oneClosedOneOpen = `${complete}\n${TOOL_CALL_START}\n{"id":"c2","name":"qioqio.git.status"`;
-    expect(hasCompletedToolCalls(oneClosedOneOpen)).toBe(false);
+    assert.equal(hasCompletedToolCalls(oneClosedOneOpen), false);
   });
 
   test("formats batched tool results and normalizes extension preferences and default tools", () => {
@@ -181,12 +183,12 @@ describe("extension protocol helpers", () => {
         result: { ok: true, toolName: "qioqio.git.status", output: { clean: true } },
       },
     ]);
-    expect(batched).toContain(TOOL_RESULT_START);
-    expect(batched).toContain("qioqio.fs.list_dir");
-    expect(batched).toContain("qioqio.git.status");
-    expect(batched).toContain("these real tool results");
+    assert.ok(batched.includes(TOOL_RESULT_START));
+    assert.ok(batched.includes("qioqio.fs.list_dir"));
+    assert.ok(batched.includes("qioqio.git.status"));
+    assert.ok(batched.includes("these real tool results"));
 
-    expect(normalizeExtensionPrefs({ autoSendResults: false })).toEqual({
+    assert.deepEqual(normalizeExtensionPrefs({ autoSendResults: false }), {
       autoInjectOnFirstTurn: true,
       autoExecuteCalls: true,
       autoSendResults: false,
@@ -197,14 +199,14 @@ describe("extension protocol helpers", () => {
       { id: "t-fs", name: "qioqio.fs.read_file" },
       { id: "t-git", name: "qioqio.git.status" },
     ]);
-    expect(ids[0]).toBe("t-fs");
-    expect(ids).toContain("t-git");
+    assert.equal(ids[0], "t-fs");
+    assert.ok(ids.includes("t-git"));
   });
 
   test("enforces DeepSeek 30,000-char safe budget with head/tail compaction and outputId paging hints", () => {
-    expect(getSiteMaxInputChars("chat.deepseek.com")).toBe(30_000);
-    expect(getSiteMaxInputChars("https://chat.deepseek.com/a/chat/s/123")).toBe(30_000);
-    expect(getSiteMaxInputChars("unknown.example.com")).toBe(30_000);
+    assert.equal(getSiteMaxInputChars("chat.deepseek.com"), 30_000);
+    assert.equal(getSiteMaxInputChars("https://chat.deepseek.com/a/chat/s/123"), 30_000);
+    assert.equal(getSiteMaxInputChars("unknown.example.com"), 30_000);
 
     const compactPre = buildCapabilityPreamble({
       revision: 3,
@@ -225,12 +227,12 @@ describe("extension protocol helpers", () => {
       ],
       skills: [{ id: "rust", name: "Rust Expert" }],
     });
-    expect(compactPre).toContain("- qioqio.fs.read_file");
-    expect(compactPre).not.toContain("Very long tool description");
-    expect(compactPre).toContain("qioqio.tools.read_output");
+    assert.ok(compactPre.includes("- qioqio.fs.read_file"));
+    assert.ok(!compactPre.includes("Very long tool description"));
+    assert.ok(compactPre.includes("qioqio.tools.read_output"));
 
     const hugeContent = `HEAD_MARKER\n${"line_content_with_\"quotes\"_and_escapes\n".repeat(1850)}\nTAIL_MARKER`;
-    expect(hugeContent.length).toBeGreaterThan(60_000);
+    assert.ok(hugeContent.length > 60_000);
 
     const compacted = formatToolResultsBatchWithMeta(
       [
@@ -248,22 +250,20 @@ describe("extension protocol helpers", () => {
       ],
       { maxChars: getSiteMaxInputChars("chat.deepseek.com") },
     );
-    expect(compacted.wasCompacted).toBe(true);
-    expect(compacted.finalChars).toBeLessThanOrEqual(30_000);
-    expect(compacted.text.length).toBeLessThanOrEqual(30_000);
-    expect(compacted.text).toContain("HEAD_MARKER");
-    expect(compacted.text).toContain("TAIL_MARKER");
-    expect(compacted.text).toContain('"outputId":"out-42"');
-    expect(compacted.text).toContain("qioqio.tools.read_output");
+    assert.equal(compacted.wasCompacted, true);
+    assert.ok(compacted.finalChars <= 30_000);
+    assert.ok(compacted.text.length <= 30_000);
+    assert.ok(compacted.text.includes("HEAD_MARKER"));
+    assert.ok(compacted.text.includes("TAIL_MARKER"));
+    assert.ok(compacted.text.includes('"outputId":"out-42"'));
+    assert.ok(compacted.text.includes("qioqio.tools.read_output"));
 
-    // Verify JSON inside envelope parses cleanly
     const start = compacted.text.indexOf(TOOL_RESULT_START) + TOOL_RESULT_START.length;
     const end = compacted.text.indexOf(TOOL_RESULT_END);
     const parsed = JSON.parse(compacted.text.slice(start, end).trim());
-    expect(parsed.truncated).toBe(true);
-    expect(parsed.outputId).toBe("out-42");
+    assert.equal(parsed.truncated, true);
+    assert.equal(parsed.outputId, "out-42");
 
-    // Mixed batch keeps short results intact while capping total <= 30,000
     const mixed = formatToolResultsBatchWithMeta(
       [
         {
@@ -281,10 +281,10 @@ describe("extension protocol helpers", () => {
       ],
       { maxChars: 30_000 },
     );
-    expect(mixed.wasCompacted).toBe(true);
-    expect(mixed.text.length).toBeLessThanOrEqual(30_000);
-    expect(mixed.text).toContain('"branch":"main"');
-    expect(mixed.text).toContain('"outputId":"out-1"');
-    expect(mixed.text).toContain('"outputId":"out-2"');
+    assert.equal(mixed.wasCompacted, true);
+    assert.ok(mixed.text.length <= 30_000);
+    assert.ok(mixed.text.includes('"branch":"main"'));
+    assert.ok(mixed.text.includes('"outputId":"out-1"'));
+    assert.ok(mixed.text.includes('"outputId":"out-2"'));
   });
 });

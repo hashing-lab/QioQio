@@ -49,6 +49,8 @@ pub mod provider_discovery;
 pub mod providers;
 pub mod proxy;
 pub mod requests;
+pub mod research_broker;
+pub mod research_guard;
 pub mod routing;
 pub mod schedules;
 pub mod settings;

@@ -138,6 +138,16 @@ impl ExtensionPairingStore {
             && constant_time_eq(&credential_digest(token), &item.digest))
     }
 
+    /// Returns `true` if at least one paired extension holds a non-expired scoped credential.
+    #[must_use]
+    pub fn has_active_credentials(&self, now_ms: u64) -> bool {
+        let credentials = self
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        credentials.values().any(|item| item.expires_at > now_ms)
+    }
+
     fn prune_locked(map: &mut HashMap<String, StoredPairSession>, now_ms: u64) {
         map.retain(|_, s| s.expires_at > now_ms);
     }

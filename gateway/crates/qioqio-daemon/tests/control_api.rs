@@ -7451,12 +7451,57 @@ async fn extension_origin_cors_allows_valid_extensions_and_enforces_token() {
     assert_eq!(unauth.status, 401, "{}", unauth.body);
     assert_eq!(unauth.header("Access-Control-Allow-Origin"), Some(ext_origin));
 
-    // Valid token + valid extension origin succeeds with CORS header
-    let auth = http_request_with_headers(
+    // Management token is rejected for extension origins (must use paired scoped credential)
+    let mgmt_with_ext_origin = http_request_with_headers(
         running.port(),
         "GET",
         "/api/capabilities/snapshot",
         Some(running.token()),
+        None,
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(mgmt_with_ext_origin.status, 401, "{}", mgmt_with_ext_origin.body);
+
+    // Paired scoped extension credential + valid extension origin succeeds with CORS header
+    let pair_start = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/start",
+        None,
+        Some(r#"{"extensionName":"CORS Test","browserHint":"Chrome"}"#),
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(pair_start.status, 200, "{}", pair_start.body);
+    let pair_id = pair_start.json()["pairId"].as_str().unwrap().to_string();
+    let poll_secret = pair_start.json()["pollSecret"].as_str().unwrap().to_string();
+    let pair_approve = http_request(
+        running.port(),
+        "POST",
+        "/api/extension/pair/approve",
+        Some(running.token()),
+        Some(&json!({ "pairId": pair_id }).to_string()),
+    )
+    .await;
+    assert_eq!(pair_approve.status, 200, "{}", pair_approve.body);
+    let pair_poll = http_request_with_headers(
+        running.port(),
+        "POST",
+        "/api/extension/pair/poll",
+        None,
+        Some(&json!({ "pairId": pair_id, "pollSecret": poll_secret }).to_string()),
+        &[("Origin", ext_origin)],
+    )
+    .await;
+    assert_eq!(pair_poll.status, 200, "{}", pair_poll.body);
+    let scoped = pair_poll.json()["token"].as_str().unwrap().to_string();
+
+    let auth = http_request_with_headers(
+        running.port(),
+        "GET",
+        "/api/capabilities/snapshot",
+        Some(&scoped),
         None,
         &[("Origin", ext_origin)],
     )

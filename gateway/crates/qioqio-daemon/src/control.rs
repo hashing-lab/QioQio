@@ -131,18 +131,33 @@ fn is_scoped_extension_route(method: &Method, path: &str) -> bool {
             | "/api/capabilities/skills/load"
             | "/api/capabilities/tools/execute"
             | "/api/capabilities/sessions/cancel"
-            | "/api/capabilities/sessions/workspace") => true,
-        (&Method::POST, _) => path.strip_prefix("/api/capabilities/approvals/")
-            .and_then(|suffix| suffix.strip_suffix("/decide"))
-            .is_some_and(|id| !id.is_empty() && !id.contains('/')),
+            | "/api/capabilities/sessions/workspace"
+            | "/api/extension/research/tasks/claim") => true,
+        (&Method::POST, _) => {
+            path.strip_prefix("/api/capabilities/approvals/")
+                .and_then(|suffix| suffix.strip_suffix("/decide"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                || is_extension_research_complete_path(path)
+        }
         _ => false,
     }
+}
+
+fn is_extension_research_complete_path(path: &str) -> bool {
+    path.strip_prefix("/api/extension/research/tasks/")
+        .and_then(|suffix| suffix.strip_suffix("/complete"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 #[cfg(test)]
 #[test]
 fn browser_credential_scope_excludes_management_routes() {
     assert!(is_scoped_extension_route(&Method::GET, "/api/capabilities/snapshot"));
+    assert!(is_scoped_extension_route(&Method::POST, "/api/extension/research/tasks/claim"));
+    assert!(is_scoped_extension_route(&Method::POST, "/api/extension/research/tasks/rtask-123/complete"));
+    assert!(!is_scoped_extension_route(&Method::POST, "/api/extension/research/tasks/a/b/complete"));
+    assert!(!is_scoped_extension_route(&Method::POST, "/api/v1/research/browser-tasks"));
+    assert!(!is_scoped_extension_route(&Method::GET, "/api/v1/research/extension-status"));
     assert!(!is_scoped_extension_route(&Method::POST, "/api/capabilities/snapshot"));
     assert!(!is_scoped_extension_route(&Method::POST, "/api/schedules"));
     assert!(!is_scoped_extension_route(&Method::GET, "/api/providers"));
@@ -264,15 +279,26 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
                 cors_of(origin_allowed, origin.as_deref()),
             );
         }
-        let limit = usize::try_from(MAX_BODY_BYTES).unwrap_or(usize::MAX);
+        let is_research_complete =
+            method == Method::POST && is_extension_research_complete_path(&path);
+        let max_bytes = if is_research_complete {
+            crate::research_broker::MAX_COMPLETE_PAYLOAD_BYTES as u64
+        } else {
+            MAX_BODY_BYTES
+        };
+        let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         let limited = Limited::new(req.into_body(), limit);
         let collected = match limited.collect().await {
             Ok(collected) => collected,
             Err(_) => {
+                let detail = if is_research_complete {
+                    "request body exceeds 4 MiB limit"
+                } else {
+                    "request body exceeds 1 MiB limit"
+                };
                 return error_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    &ApiError::new(codes::BAD_REQUEST)
-                        .with_detail("request body exceeds 1 MiB limit"),
+                    &ApiError::new(codes::BAD_REQUEST).with_detail(detail),
                     cors_of(origin_allowed, origin.as_deref()),
                 );
             }
@@ -945,6 +971,35 @@ async fn route(
         }
         (&Method::POST, ["extension", "pair", "reject"]) => {
             decide_extension_pair_handler(rt, body, false, cors)
+        }
+        (&Method::GET, ["v1", "research", "extension-status"]) => {
+            let resp = crate::research_broker::handle_extension_status(rt);
+            json_response(resp.status, resp.body, cors)
+        }
+        (&Method::POST, ["v1", "research", "browser-tasks"]) => {
+            let resp = crate::research_broker::handle_submit_browser_task(rt, body).await;
+            json_response(resp.status, resp.body, cors)
+        }
+        (&Method::POST, ["extension", "research", "tasks", "claim"]) => {
+            let has_ext_origin = headers
+                .get(http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(is_extension_origin);
+            let resp = crate::research_broker::handle_claim_task(rt, has_ext_origin, body).await;
+            json_response(resp.status, resp.body, cors)
+        }
+        (&Method::POST, ["extension", "research", "tasks", task_id, "complete"]) => {
+            let has_ext_origin = headers
+                .get(http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(is_extension_origin);
+            let resp = crate::research_broker::handle_complete_task(
+                rt,
+                has_ext_origin,
+                &percent_decode_path(task_id),
+                body,
+            );
+            json_response(resp.status, resp.body, cors)
         }
         (&Method::GET, ["schedules"]) => list_schedules_handler(rt, query, cors),
         (&Method::POST, ["schedules"]) => create_schedule_handler(rt, body, cors),

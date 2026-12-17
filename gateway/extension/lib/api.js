@@ -1,4 +1,4 @@
-import { normalizeExtensionPrefs } from "./protocol.js";
+import { normalizeExtensionPrefs, SUPPORTED_SITES } from "./protocol.js";
 
 export const DEFAULT_CONFIG = {
   controlPort: 18082,
@@ -8,6 +8,70 @@ export const DEFAULT_CONFIG = {
 const STORAGE_KEY = "qioqio_extension_config_v1";
 export const PREFS_KEY = "qioqio_extension_prefs_v1";
 export const SELECTION_KEY = "qioqio_extension_selected_v1";
+export const RESEARCH_PREFS_KEY = "qioqio_extension_research_prefs_v1";
+
+const VALID_WEB_AI_SITE_IDS = new Set(SUPPORTED_SITES.map((s) => s.siteId));
+
+export const DEFAULT_RESEARCH_PREFS = Object.freeze({
+  enabled: false,
+  allowWebAi: true,
+  allowedWebAiSites: [
+    "perplexity",
+    "deepseek",
+    "kimi",
+    "chatgpt",
+    "gemini",
+    "qwen",
+    "doubao",
+    "yuanbao",
+    "grok",
+  ],
+  blockedDomains: [],
+});
+
+export function normalizeResearchPrefs(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const rawSites = Array.isArray(src.allowedWebAiSites)
+    ? src.allowedWebAiSites
+    : DEFAULT_RESEARCH_PREFS.allowedWebAiSites;
+  const allowedWebAiSites = [];
+  for (const item of rawSites) {
+    const id = String(item || "").trim().toLowerCase();
+    if (!id || id === "antigravity" || id === "agy" || id.includes("antigravity")) continue;
+    if (!VALID_WEB_AI_SITE_IDS.has(id)) continue;
+    if (!allowedWebAiSites.includes(id)) allowedWebAiSites.push(id);
+  }
+  const rawBlocked = Array.isArray(src.blockedDomains) ? src.blockedDomains : [];
+  const blockedDomains = [];
+  for (const item of rawBlocked) {
+    const dom = String(item || "").trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+    if (dom && !blockedDomains.includes(dom)) blockedDomains.push(dom);
+  }
+  return {
+    enabled: typeof src.enabled === "boolean" ? src.enabled : DEFAULT_RESEARCH_PREFS.enabled,
+    allowWebAi:
+      typeof src.allowWebAi === "boolean" ? src.allowWebAi : DEFAULT_RESEARCH_PREFS.allowWebAi,
+    allowedWebAiSites,
+    blockedDomains,
+  };
+}
+
+export async function loadResearchPrefs() {
+  if (!globalThis.chrome?.storage?.local) {
+    return normalizeResearchPrefs();
+  }
+  const stored = await chrome.storage.local.get(RESEARCH_PREFS_KEY);
+  return normalizeResearchPrefs(stored?.[RESEARCH_PREFS_KEY]);
+}
+
+export async function saveResearchPrefs(partial) {
+  const current = await loadResearchPrefs();
+  const next = normalizeResearchPrefs({ ...current, ...(partial || {}) });
+  if (globalThis.chrome?.storage?.local) {
+    await chrome.storage.local.set({ [RESEARCH_PREFS_KEY]: next });
+  }
+  return next;
+}
 
 export async function loadPrefs() {
   if (!globalThis.chrome?.storage?.local) {
@@ -118,6 +182,7 @@ async function apiRequest(cfg, path, options = {}) {
       method,
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: options.signal,
     });
   } catch (networkErr) {
     const err = new Error(
@@ -278,5 +343,25 @@ export function setSessionWorkspace(cfg, payload) {
       path: payload.path ?? null,
       persist: payload.persist ?? false,
     },
+  });
+}
+
+export function claimResearchTask(cfg, payload = {}, options = {}) {
+  return apiRequest(cfg, "/api/extension/research/tasks/claim", {
+    method: "POST",
+    signal: options.signal,
+    body: {
+      waitMs: payload.waitMs ?? 20_000,
+      researchEnabled: payload.researchEnabled ?? true,
+      activeWebAiSites: Array.isArray(payload.activeWebAiSites) ? payload.activeWebAiSites : [],
+      capabilities: Array.isArray(payload.capabilities) ? payload.capabilities : [],
+    },
+  });
+}
+
+export function completeResearchTask(cfg, taskId, payload) {
+  return apiRequest(cfg, `/api/extension/research/tasks/${encodeURIComponent(taskId)}/complete`, {
+    method: "POST",
+    body: payload,
   });
 }

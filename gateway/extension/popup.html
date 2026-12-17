@@ -81,6 +81,22 @@
           </div>
           <button id="btn-pick-workspace" class="btn btn-sm" type="button">选择目录</button>
         </div>
+        <div id="research-bar" class="research-bar">
+          <div class="research-row">
+            <label class="inline-toggle research-main-toggle">
+              <input id="toggle-research-enabled" type="checkbox" />
+              <span class="research-title">研究辅助检索</span>
+            </label>
+            <span id="research-status-pill" class="pill pill-muted">未开启</span>
+          </div>
+          <div id="research-sub-row" class="research-sub-row hidden">
+            <label class="inline-toggle">
+              <input id="toggle-research-web-ai" type="checkbox" />
+              <span>网页端 AI 协同</span>
+            </label>
+            <span id="research-sub-meta" class="muted small-note">后台折叠标签组</span>
+          </div>
+        </div>
         <nav class="tabs" role="tablist">
           <button class="tab active" data-tab="capabilities" role="tab" aria-selected="true">能力</button>
           <button class="tab" data-tab="calls" role="tab" aria-selected="false">

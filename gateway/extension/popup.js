@@ -2,13 +2,16 @@ import {
   checkHealth,
   clearToken,
   decideApproval,
+  DEFAULT_RESEARCH_PREFS,
   executeTool,
   getCapabilitiesSnapshot,
   listApprovals,
   listExecutions,
   loadConfig,
   loadPrefs,
+  loadResearchPrefs,
   loadSelection,
+  normalizeResearchPrefs,
   saveConfig,
   saveSelectionData,
 } from "./lib/api.js";
@@ -43,6 +46,8 @@ const state = {
   activeTab: "capabilities",
   pairing: null, // { active, pairId, loginUri, expiresAt, status, error }
   pairingTicker: null,
+  researchPrefs: { ...DEFAULT_RESEARCH_PREFS },
+  researchState: { enabled: false, polling: false, online: false, activeTasks: 0, lastError: "" },
 };
 
 const el = (id) => document.getElementById(id);
@@ -258,6 +263,74 @@ async function refreshActiveWorkspace() {
   } catch {
     // Ignore transient context errors
   }
+}
+
+function renderResearchBar() {
+  const toggle = el("toggle-research-enabled");
+  const webAiToggle = el("toggle-research-web-ai");
+  const subRow = el("research-sub-row");
+  const pill = el("research-status-pill");
+  const subMeta = el("research-sub-meta");
+  if (!toggle || !pill) return;
+
+  const enabled = Boolean(state.researchPrefs?.enabled);
+  toggle.checked = enabled;
+  if (webAiToggle) {
+    webAiToggle.checked = Boolean(state.researchPrefs?.allowWebAi);
+  }
+  subRow?.classList.toggle("hidden", !enabled);
+
+  if (!enabled) {
+    pill.textContent = "未开启";
+    pill.className = "pill";
+  } else if (state.researchState?.activeTasks > 0) {
+    pill.textContent = `检索中 (${state.researchState.activeTasks})`;
+    pill.className = "pill pill-ok";
+  } else if (state.researchState?.online) {
+    pill.textContent = "在线轮询";
+    pill.className = "pill pill-ok";
+  } else if (state.researchState?.lastError) {
+    pill.textContent = "连接异常";
+    pill.className = "pill pill-err";
+  } else if (state.researchState?.polling) {
+    pill.textContent = "连接中…";
+    pill.className = "pill pill-warn";
+  } else {
+    pill.textContent = "已启用";
+    pill.className = "pill pill-warn";
+  }
+
+  if (subMeta) {
+    subMeta.textContent = state.researchState?.lastError
+      ? state.researchState.lastError
+      : "后台折叠标签组";
+    subMeta.title = subMeta.textContent;
+  }
+}
+
+async function refreshResearchState() {
+  try {
+    const res = await chrome.runtime?.sendMessage({ type: "QIOQIO_RESEARCH_GET_STATE" });
+    if (res?.ok) {
+      state.researchPrefs = normalizeResearchPrefs(res.prefs);
+      state.researchState = { ...state.researchState, ...(res.state || {}) };
+    } else {
+      state.researchPrefs = await loadResearchPrefs();
+    }
+  } catch {
+    state.researchPrefs = await loadResearchPrefs();
+  }
+  renderResearchBar();
+}
+
+async function requestResearchHostPermissions() {
+  const perms = { origins: ["https://*/*", "http://*/*"] };
+  if (!chrome.permissions?.contains || !chrome.permissions?.request) {
+    return true;
+  }
+  const already = await chrome.permissions.contains(perms).catch(() => false);
+  if (already) return true;
+  return Boolean(await chrome.permissions.request(perms).catch(() => false));
 }
 
 function computeCurrentPreamble() {
@@ -883,6 +956,7 @@ async function refreshAll() {
       refreshApprovals(),
       refreshHistory(),
       refreshActiveWorkspace(),
+      refreshResearchState(),
       scanActivePage(),
     ]);
   } catch (err) {
@@ -960,6 +1034,7 @@ function wireEvents() {
 
   el("btn-logout").addEventListener("click", async () => {
     await chrome.runtime.sendMessage({ type: "QIOQIO_PAIRING_CANCEL" }).catch(() => {});
+    await chrome.runtime.sendMessage({ type: "QIOQIO_RESEARCH_STOP" }).catch(() => {});
     stopPairingUiTicker();
     state.pairing = null;
     state.config = await clearToken();
@@ -1017,6 +1092,57 @@ function wireEvents() {
       renderWorkspaceBar();
     }
   });
+  el("toggle-research-enabled")?.addEventListener("change", async (e) => {
+    const checked = Boolean(e.target.checked);
+    if (checked) {
+      const granted = await requestResearchHostPermissions();
+      if (!granted) {
+        e.target.checked = false;
+        showBanner("未授予网页访问权限，无法开启研究辅助检索", "err");
+        return;
+      }
+    }
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "QIOQIO_RESEARCH_UPDATE_PREFS",
+        prefs: { enabled: checked },
+      });
+      if (res?.ok) {
+        state.researchPrefs = normalizeResearchPrefs(res.prefs);
+        state.researchState = { ...state.researchState, ...(res.state || {}) };
+        renderResearchBar();
+        showBanner(
+          checked ? "已开启研究辅助检索（后台折叠标签组）" : "已关闭研究辅助检索",
+          checked ? "ok" : "info",
+        );
+      } else {
+        e.target.checked = !checked;
+        showBanner(res?.error || "更新研究辅助状态失败", "err");
+      }
+    } catch (err) {
+      e.target.checked = !checked;
+      showBanner(err?.message || "更新研究辅助状态失败", "err");
+    }
+  });
+
+  el("toggle-research-web-ai")?.addEventListener("change", async (e) => {
+    const checked = Boolean(e.target.checked);
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "QIOQIO_RESEARCH_UPDATE_PREFS",
+        prefs: { allowWebAi: checked },
+      });
+      if (res?.ok) {
+        state.researchPrefs = normalizeResearchPrefs(res.prefs);
+        state.researchState = { ...state.researchState, ...(res.state || {}) };
+        renderResearchBar();
+      }
+    } catch (err) {
+      e.target.checked = !checked;
+      showBanner(err?.message || "更新网页端 AI 协同开关失败", "err");
+    }
+  });
+
   el("btn-refresh").addEventListener("click", () => void refreshAll());
   el("cap-search").addEventListener("input", (e) => {
     state.searchQuery = e.target.value || "";
@@ -1102,6 +1228,10 @@ function wireEvents() {
       void refreshHistory();
     } else if (msg.type === "QIOQIO_PREFS_UPDATED" && msg.prefs) {
       applyPrefsToInputs(msg.prefs);
+    } else if (msg.type === "QIOQIO_RESEARCH_STATE") {
+      if (msg.prefs) state.researchPrefs = normalizeResearchPrefs(msg.prefs);
+      if (msg.state) state.researchState = { ...state.researchState, ...msg.state };
+      renderResearchBar();
     } else if (msg.type === "QIOQIO_PAIRING_STATE" && msg.pairing) {
       applyBackgroundPairingState(msg.pairing);
     } else if (msg.type === "QIOQIO_CONFIG_UPDATED" && msg.config) {

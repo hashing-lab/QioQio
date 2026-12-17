@@ -729,6 +729,43 @@ body {
   white-space: nowrap;
 }
 
+.research-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+
+.research-row,
+.research-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.research-main-toggle {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.research-title {
+  font-size: 11.5px;
+}
+
+.research-sub-row {
+  padding-left: 2px;
+}
+
+#research-sub-meta {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .btn-sm {
   padding: 3px 8px;
   font-size: 11px;

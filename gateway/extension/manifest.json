@@ -13,7 +13,13 @@
     "storage",
     "activeTab",
     "tabs",
+    "tabGroups",
+    "alarms",
     "scripting"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",

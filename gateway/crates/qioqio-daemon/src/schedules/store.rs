@@ -198,11 +198,11 @@ impl ScheduleStore {
             }
         }
         adjusted += calibrate_missed_runs_locked(&mut guard, now_ms);
-        if adjusted > 0 {
-            if let Err(err) = self.persist_or_revert(&mut guard, before) {
-                eprintln!("{err}");
-                return 0;
-            }
+        if adjusted > 0
+            && let Err(err) = self.persist_or_revert(&mut guard, before)
+        {
+            eprintln!("{err}");
+            return 0;
         }
         adjusted
     }
@@ -215,11 +215,11 @@ impl ScheduleStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = guard.clone();
         let adjusted = calibrate_missed_runs_locked(&mut guard, now_ms);
-        if adjusted > 0 {
-            if let Err(err) = self.persist_or_revert(&mut guard, before) {
-                eprintln!("{err}");
-                return 0;
-            }
+        if adjusted > 0
+            && let Err(err) = self.persist_or_revert(&mut guard, before)
+        {
+            eprintln!("{err}");
+            return 0;
         }
         adjusted
     }
@@ -232,11 +232,11 @@ impl ScheduleStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = guard.clone();
         let recovered = recover_stale_running_locked(&mut guard, now_ms);
-        if recovered > 0 {
-            if let Err(err) = self.persist_or_revert(&mut guard, before) {
-                eprintln!("{err}");
-                return 0;
-            }
+        if recovered > 0
+            && let Err(err) = self.persist_or_revert(&mut guard, before)
+        {
+            eprintln!("{err}");
+            return 0;
         }
         recovered
     }
@@ -673,11 +673,11 @@ impl ScheduleStore {
             claimed.push(task);
             dirty = true;
         }
-        if dirty {
-            if let Err(err) = self.persist_or_revert(&mut guard, before) {
-                eprintln!("{err}");
-                claimed.clear();
-            }
+        if dirty
+            && let Err(err) = self.persist_or_revert(&mut guard, before)
+        {
+            eprintln!("{err}");
+            claimed.clear();
         }
 
         let mut schedules = guard.schedules.clone();
@@ -757,11 +757,11 @@ impl ScheduleStore {
             claimed.push(claim_task_locked(&mut guard, idx, now_ms, "qioqiod", false));
             dirty = true;
         }
-        if dirty {
-            if let Err(err) = self.persist_or_revert(&mut guard, before) {
-                eprintln!("{err}");
-                return Vec::new();
-            }
+        if dirty
+            && let Err(err) = self.persist_or_revert(&mut guard, before)
+        {
+            eprintln!("{err}");
+            return Vec::new();
         }
         claimed
     }

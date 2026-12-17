@@ -1,5 +1,7 @@
 import {
   cancelSession,
+  claimResearchTask,
+  completeResearchTask,
   decideApproval,
   ensureWebAgentRegistered,
   executeTool,
@@ -7,11 +9,13 @@ import {
   listApprovals,
   loadConfig,
   loadPrefs,
+  loadResearchPrefs,
   loadSelection,
   pickWorkspaceDirectory,
   pollExtensionPair,
   saveConfig,
   savePrefs,
+  saveResearchPrefs,
   saveSelectionData,
   setSessionWorkspace,
   startExtensionPair,
@@ -26,13 +30,34 @@ import {
   selectDefaultSkillIds,
   selectDefaultToolIds,
 } from "./lib/protocol.js";
+import {
+  executeResearchTask,
+  formatResearchCompletionPayload,
+  isForbiddenWebAiSite,
+  MAX_RESEARCH_TABS,
+  TabPoolManager,
+} from "./lib/research.js";
 
 const SNAPSHOT_TTL_MS = 10_000;
+const RESEARCH_ALARM_NAME = "qioqio_research_keepalive";
+const RESEARCH_POLL_WAIT_MS = 20_000;
 let snapshotCache = { at: 0, token: "", port: 0, snapshot: null };
 const inFlightTurns = new Set();
 const activeTabRuns = new Map(); // tabId -> { sessionId, turnKey, aborted, runningTool, steps }
 const registeredSiteDomains = new Set();
 const tabWorkspaces = new Map(); // tabId -> string
+
+const researchTabPool = new TabPoolManager({ maxConcurrency: MAX_RESEARCH_TABS });
+let researchLoopRunning = false;
+let researchAbortController = null;
+let researchRuntimeState = {
+  enabled: false,
+  polling: false,
+  online: false,
+  lastHeartbeatAt: 0,
+  lastError: "",
+  activeTasks: 0,
+};
 
 // Background pairing state survives popup auto-close when QioQio Desktop takes focus
 let activePairing = null; // { pairId, pollSecret, loginUri, expiresAt, helperTabId, timerId, status, error }
@@ -136,6 +161,7 @@ function scheduleBackgroundPairingPoll() {
         snapshotCache.at = 0;
         stopBackgroundPairing({ closeHelperTab: true, finalStatus: "approved" });
         await pushContextToSupportedTabs();
+        void syncResearchPollingLoop();
         chrome.runtime.sendMessage({ type: "QIOQIO_CONFIG_UPDATED", config: saved }).catch(() => {});
         return;
       }
@@ -203,11 +229,213 @@ async function startBackgroundPairing(browserHint = "") {
 
 chrome.runtime.onInstalled.addListener(() => {
   void pushContextToSupportedTabs();
+  void syncResearchPollingLoop();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   void pushContextToSupportedTabs();
+  void syncResearchPollingLoop();
 });
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm?.name === RESEARCH_ALARM_NAME) {
+    void syncResearchPollingLoop();
+  }
+});
+
+async function detectOpenWebAiSites() {
+  if (!chrome.tabs?.query) return [];
+  try {
+    const tabs = await chrome.tabs.query({});
+    const sites = [];
+    for (const tab of tabs) {
+      const site = detectSiteFromUrl(tab?.url);
+      if (site?.siteId && !isForbiddenWebAiSite(site.siteId) && !sites.includes(site.siteId)) {
+        sites.push(site.siteId);
+      }
+    }
+    return sites;
+  } catch {
+    return [];
+  }
+}
+
+function broadcastResearchState(prefs = null) {
+  chrome.runtime
+    .sendMessage({
+      type: "QIOQIO_RESEARCH_STATE",
+      state: { ...researchRuntimeState },
+      ...(prefs ? { prefs } : {}),
+    })
+    .catch(() => {});
+}
+
+async function ensureResearchAlarm(shouldRun) {
+  if (!chrome.alarms) return;
+  try {
+    if (shouldRun) {
+      chrome.alarms.create(RESEARCH_ALARM_NAME, { periodInMinutes: 1 });
+    } else {
+      await chrome.alarms.clear(RESEARCH_ALARM_NAME);
+    }
+  } catch {
+    // Ignore alarm registration errors
+  }
+}
+
+async function sleepAbortable(ms, signal) {
+  if (signal?.aborted) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function runClaimedResearchTask(cfg, prefs, task) {
+  researchRuntimeState.activeTasks += 1;
+  broadcastResearchState(prefs);
+  try {
+    const result = await executeResearchTask(researchTabPool, task, {
+      allowWebAi: prefs.allowWebAi,
+      allowedWebAiSites: prefs.allowedWebAiSites,
+      blockedDomains: prefs.blockedDomains,
+    });
+    const payload = formatResearchCompletionPayload(task.taskId, result);
+    await completeResearchTask(cfg, task.taskId, payload).catch(() => {});
+  } catch (err) {
+    const fallback = formatResearchCompletionPayload(task.taskId, {
+      status: "error",
+      error: err?.message || "research task execution failed",
+    });
+    await completeResearchTask(cfg, task.taskId, fallback).catch(() => {});
+  } finally {
+    researchRuntimeState.activeTasks = Math.max(0, researchRuntimeState.activeTasks - 1);
+    broadcastResearchState();
+  }
+}
+
+async function stopResearchPollingLoop({ notifyDaemonDisabled = false } = {}) {
+  const controller = researchAbortController;
+  researchAbortController = null;
+  if (controller) {
+    controller.abort();
+  }
+  researchLoopRunning = false;
+  researchRuntimeState.polling = false;
+  researchRuntimeState.online = false;
+  researchRuntimeState.lastError = "";
+  await ensureResearchAlarm(false);
+  await researchTabPool.closeAll().catch(() => {});
+
+  if (notifyDaemonDisabled) {
+    const cfg = await loadConfig().catch(() => null);
+    if (cfg?.token) {
+      await claimResearchTask(cfg, {
+        waitMs: 100,
+        researchEnabled: false,
+        activeWebAiSites: [],
+        capabilities: [],
+      }).catch(() => {});
+    }
+  }
+  broadcastResearchState();
+}
+
+async function startResearchPollingLoop() {
+  if (researchLoopRunning) return;
+  researchLoopRunning = true;
+  const controller = new AbortController();
+  researchAbortController = controller;
+
+  try {
+    while (!controller.signal.aborted) {
+      const [cfg, prefs] = await Promise.all([loadConfig(), loadResearchPrefs()]);
+      researchRuntimeState.enabled = Boolean(prefs.enabled);
+      if (!cfg.token || !prefs.enabled) {
+        break;
+      }
+
+      researchRuntimeState.polling = true;
+      if (researchRuntimeState.activeTasks >= MAX_RESEARCH_TABS) {
+        await sleepAbortable(250, controller.signal);
+        continue;
+      }
+
+      const activeWebAiSites = prefs.allowWebAi ? await detectOpenWebAiSites() : [];
+      const capabilities = [
+        "serp_search",
+        "page_extract",
+        ...(prefs.allowWebAi ? ["web_ai_query"] : []),
+      ];
+
+      try {
+        const res = await claimResearchTask(
+          cfg,
+          {
+            waitMs: RESEARCH_POLL_WAIT_MS,
+            researchEnabled: true,
+            activeWebAiSites,
+            capabilities,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) break;
+        researchRuntimeState.online = true;
+        researchRuntimeState.lastHeartbeatAt = Date.now();
+        researchRuntimeState.lastError = "";
+        broadcastResearchState(prefs);
+
+        if (res?.task?.taskId) {
+          void runClaimedResearchTask(cfg, prefs, res.task);
+        }
+      } catch (err) {
+        if (controller.signal.aborted || err?.name === "AbortError") {
+          break;
+        }
+        researchRuntimeState.online = false;
+        researchRuntimeState.lastError = err?.message || "连接守护进程失败";
+        broadcastResearchState(prefs);
+        if (err?.code === "unauthorized" || err?.code === "missing_token") {
+          break;
+        }
+        await sleepAbortable(4_000, controller.signal);
+      }
+    }
+  } finally {
+    if (researchAbortController === controller) {
+      researchAbortController = null;
+    }
+    researchLoopRunning = false;
+    researchRuntimeState.polling = false;
+    if (!researchRuntimeState.enabled) {
+      researchRuntimeState.online = false;
+    }
+    broadcastResearchState();
+  }
+}
+
+async function syncResearchPollingLoop({ notifyOnDisable = false } = {}) {
+  const [cfg, prefs] = await Promise.all([loadConfig(), loadResearchPrefs()]);
+  researchRuntimeState.enabled = Boolean(prefs.enabled);
+  if (cfg.token && prefs.enabled) {
+    await ensureResearchAlarm(true);
+    void startResearchPollingLoop();
+  } else {
+    await stopResearchPollingLoop({
+      notifyDaemonDisabled: notifyOnDisable && Boolean(cfg.token),
+    });
+  }
+  return { prefs, state: { ...researchRuntimeState } };
+}
+
+void syncResearchPollingLoop();
 
 function broadcastActiveTab(tab) {
   if (!tab?.id) return;
@@ -934,6 +1162,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "QIOQIO_PAGE_TURN_CALLS" || msg.type === "QIOQIO_EXECUTE_TURN_CALLS") {
     const tabId = msg.tabId || sender?.tab?.id;
     void executeTurnCalls(tabId, msg).then(sendResponse);
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_RESEARCH_GET_STATE") {
+    void loadResearchPrefs().then((prefs) => {
+      researchRuntimeState.enabled = Boolean(prefs.enabled);
+      sendResponse({ ok: true, prefs, state: { ...researchRuntimeState } });
+    });
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_RESEARCH_UPDATE_PREFS") {
+    void saveResearchPrefs(msg.prefs || {})
+      .then(async (nextPrefs) => {
+        const synced = await syncResearchPollingLoop({ notifyOnDisable: !nextPrefs.enabled });
+        broadcastResearchState(nextPrefs);
+        sendResponse({ ok: true, prefs: nextPrefs, state: synced.state });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "更新研究辅助设置失败" }));
+    return true;
+  }
+
+  if (msg.type === "QIOQIO_RESEARCH_STOP") {
+    void stopResearchPollingLoop({ notifyDaemonDisabled: false }).then(() =>
+      sendResponse({ ok: true, state: { ...researchRuntimeState } }),
+    );
     return true;
   }
 

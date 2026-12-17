@@ -340,6 +340,8 @@ pub struct DaemonRuntime {
     pub capability_updates: Arc<crate::capability_updates::CapabilityUpdateService>,
     /// 浏览器扩展私有协议短期配对会话存储（仅内存 180s TTL）。
     pub extension_pairing: Arc<crate::extension_pairing::ExtensionPairingStore>,
+    /// 浏览器扩展辅助研究任务代理（有界长轮询 + 高敏域名/反滥用门禁）。
+    pub research_broker: Arc<crate::research_broker::ExtensionResearchBroker>,
     /// 权威定时/周期调度任务存储与运行历史（持久化 `<home>/config/schedules.json`）。
     pub schedules: Arc<crate::schedules::ScheduleStore>,
     /// Stage 08：防抖 System Proxy Watchdog（瞬态 RPC 免疫、外部修改绝不覆盖）。
@@ -2022,6 +2024,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         options.scan_home_override.clone(),
     );
     let extension_pairing = Arc::new(crate::extension_pairing::ExtensionPairingStore::new());
+    let research_broker = Arc::new(crate::research_broker::ExtensionResearchBroker::new());
     let schedules = Arc::new(crate::schedules::ScheduleStore::load_or_init(Some(
         paths.schedules_file(),
     )));
@@ -2185,6 +2188,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
         mcp_server,
         capability_updates,
         extension_pairing,
+        research_broker,
         schedules,
         watchdog: Mutex::new(qioqio_platform::SystemProxyWatchdog::default()),
         quic_observer,
