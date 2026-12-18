@@ -431,6 +431,9 @@ async fn m11_429_rate_limit_tracker_serializes_concurrent_subagents_to_1() {
                     target_files: Vec::new(),
                     roster_role: Some("worker".to_owned()),
                     context_notes: None,
+                    work_dir: None,
+                    max_wall_secs: None,
+                    env: Default::default(),
                 },
             )
             .await

@@ -116,6 +116,7 @@ async fn run_chat_or_print(
         no_progress: true,
         untrusted_repo: args.untrusted_repo,
         add_dirs: args.add_dirs,
+        mcp_configs: Vec::new(),
         work_mode: args.work_mode,
     };
     let piped_stdin =
@@ -392,6 +393,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 no_progress: as_json,
                 untrusted_repo: args.untrusted_repo,
                 add_dirs: Vec::new(),
+                mcp_configs: Vec::new(),
                 work_mode: commands::WorkModeArg::Act,
             };
             let outcome = wiring::exec_run(run_args).await?;

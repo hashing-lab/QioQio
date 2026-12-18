@@ -16,7 +16,10 @@ use tokio::sync::{mpsc, watch};
 use crate::m08_clean_critic::CitationVerifier;
 
 use super::super::comm::{AcpSubagentSessionBridge, LiveSubagentTransport};
-use super::runner::{OrchestratorSubagentDelegate, collect_evidence_ids, spawn_cancel_bridge};
+use super::runner::{
+    OrchestratorSubagentDelegate, collect_evidence_ids, resolve_subagent_work_dir,
+    spawn_cancel_bridge,
+};
 
 const ACP_HARD_STEER_CANCEL_GRACE: Duration = Duration::from_secs(5);
 const MAX_ACP_HARD_STEER_ROUNDS: usize = 16;
@@ -75,7 +78,11 @@ impl OrchestratorSubagentDelegate {
             )
             .await;
 
+        let (sub_workspace_root, sub_work_dir) = resolve_subagent_work_dir(ctx, req)?;
         let mut env = ctx.env.clone();
+        for (k, v) in &req.env {
+            env.insert(k.clone(), v.clone());
+        }
         if is_acp {
             // Hard steering uses persistent ACP sessions and strictly disables MCP injection.
             env.insert("QIOQIO_ACP_PERSISTENT_SESSION".to_owned(), "1".to_owned());
@@ -116,8 +123,8 @@ impl OrchestratorSubagentDelegate {
             let turn_ctx = ExecutionContext {
                 session_id: session_id.clone(),
                 agent_id: agent_id.clone(),
-                workspace_root: ctx.workspace_root.clone(),
-                work_dir: ctx.work_dir.clone(),
+                workspace_root: sub_workspace_root.clone(),
+                work_dir: sub_work_dir.clone(),
                 session: Arc::clone(&sub_session),
                 event_log: Arc::clone(&log),
                 blackboard: Arc::clone(&self.fallback_blackboard),

@@ -500,7 +500,7 @@ impl Default for M10SafetyGuardConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct M11MultiAgentOrchestratorConfig {
     pub default_topology: TopologyKind,
@@ -567,6 +567,31 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// (native live steering queue; ACP persistent-session hard steering without MCP).
     #[serde(default = "default_true")]
     pub leader_to_subagent_steering: bool,
+    /// Maximum reasoning/tool steps allowed per spawned subagent (default 12; up to 500).
+    #[serde(default = "default_subagent_max_steps")]
+    pub subagent_max_steps: u32,
+    /// Maximum wall-clock seconds allowed per spawned subagent (default 120).
+    #[serde(default = "default_subagent_timeout_secs")]
+    pub subagent_timeout_secs: u64,
+    /// Maximum percentage slice of parent remaining token budget per subagent (default 25; 1..=100).
+    #[serde(default = "default_subagent_max_token_budget_pct")]
+    pub subagent_max_token_budget_pct: u8,
+    /// Optional skill names baked exclusively into spawned native subagents (when empty,
+    /// subagents inherit the profile's top-level `m02_progressive_skills.force_enable` skills).
+    #[serde(default)]
+    pub subagent_force_skills: Vec<String>,
+}
+
+fn default_subagent_max_steps() -> u32 {
+    12
+}
+
+fn default_subagent_timeout_secs() -> u64 {
+    120
+}
+
+fn default_subagent_max_token_budget_pct() -> u8 {
+    25
 }
 
 impl Default for M11MultiAgentOrchestratorConfig {
@@ -605,6 +630,10 @@ impl Default for M11MultiAgentOrchestratorConfig {
             isolate_worker_cwd: true,
             subagent_to_leader_messaging: true,
             leader_to_subagent_steering: true,
+            subagent_max_steps: default_subagent_max_steps(),
+            subagent_timeout_secs: default_subagent_timeout_secs(),
+            subagent_max_token_budget_pct: default_subagent_max_token_budget_pct(),
+            subagent_force_skills: Vec::new(),
         }
     }
 }

@@ -378,6 +378,9 @@ impl ControllerBackendHook for LiveEngineBackendHook {
                 target_files: Vec::new(),
                 roster_role: Some("verifier".to_owned()),
                 context_notes: Some(evidence_ctx.clone()),
+                work_dir: None,
+                max_wall_secs: None,
+                env: Default::default(),
             };
             match delegate.spawn(&tctx, req).await {
                 Ok(outcome) => {

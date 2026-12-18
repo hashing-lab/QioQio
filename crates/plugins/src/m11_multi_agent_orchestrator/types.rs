@@ -255,6 +255,8 @@ pub struct OrchestratorRuntimeOptions {
     pub rate_limit_tracker: Arc<RateLimitTracker>,
     pub rate_limit_serialize_threshold: u32,
     pub default_hypothesis_timeout_secs: u64,
+    pub subagent_max_steps: u32,
+    pub subagent_max_token_budget_pct: u8,
     pub expose_spawn_subagent_tool: bool,
     pub enable_frontier_pump: bool,
     pub frontier_pump_config: FrontierPumpConfig,
@@ -292,6 +294,8 @@ impl Default for OrchestratorRuntimeOptions {
             rate_limit_tracker: Arc::new(RateLimitTracker::new()),
             rate_limit_serialize_threshold: 1,
             default_hypothesis_timeout_secs: 120,
+            subagent_max_steps: qioqio_tools::DEFAULT_SUBAGENT_MAX_STEPS,
+            subagent_max_token_budget_pct: qioqio_tools::MAX_SUBAGENT_TOKEN_BUDGET_PCT,
             expose_spawn_subagent_tool: false,
             enable_frontier_pump: false,
             frontier_pump_config: FrontierPumpConfig::default(),
@@ -335,6 +339,18 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_default_hypothesis_timeout_secs(mut self, secs: u64) -> Self {
         self.default_hypothesis_timeout_secs = secs.max(1);
+        self
+    }
+
+    pub fn with_subagent_max_steps(mut self, max_steps: u32) -> Self {
+        self.subagent_max_steps =
+            max_steps.clamp(1, qioqio_tools::MAX_CONFIGURABLE_SUBAGENT_STEPS);
+        self
+    }
+
+    pub fn with_subagent_max_token_budget_pct(mut self, pct: u8) -> Self {
+        self.subagent_max_token_budget_pct =
+            pct.clamp(1, qioqio_tools::MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT);
         self
     }
 

@@ -567,6 +567,9 @@ pub(crate) fn parse_cli_spawn_request(raw: &str, locale: Locale) -> Result<Subag
         target_files: Vec::new(),
         roster_role,
         context_notes: None,
+        work_dir: None,
+        max_wall_secs: None,
+        env: Default::default(),
     })
 }
 

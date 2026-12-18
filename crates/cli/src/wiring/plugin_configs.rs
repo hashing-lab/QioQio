@@ -630,6 +630,9 @@ pub(crate) fn build_m11_runtime_options(
     let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
     let mut opts = OrchestratorRuntimeOptions::default()
         .with_max_concurrent_workers(m11.max_concurrent_workers)
+        .with_default_hypothesis_timeout_secs(m11.subagent_timeout_secs)
+        .with_subagent_max_steps(m11.subagent_max_steps)
+        .with_subagent_max_token_budget_pct(m11.subagent_max_token_budget_pct)
         .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
         .with_expose_spawn_subagent_tool(true)
         .with_parent_session(session)
@@ -813,6 +816,17 @@ pub(crate) fn bake_frontier_static_skills(
     m02: Option<&ProgressiveSkillsPlugin>,
     workspace_root: &Path,
 ) -> BakedFrontierSkills {
+    bake_static_skills_bundle(base_prefix, m02, None, workspace_root)
+}
+
+/// Bakes either explicit `skill_names` (if `Some(&[...])`) or `m02`'s profile-level
+/// `force_enable` skills into an immutable epoch-0 static prefix + command contracts.
+pub(crate) fn bake_static_skills_bundle(
+    base_prefix: &str,
+    m02: Option<&ProgressiveSkillsPlugin>,
+    skill_names: Option<&[String]>,
+    workspace_root: &Path,
+) -> BakedFrontierSkills {
     let Some(plugin) = m02 else {
         return BakedFrontierSkills {
             static_prefix: base_prefix.to_owned(),
@@ -823,7 +837,10 @@ pub(crate) fn bake_frontier_static_skills(
             cmd_guard: None,
         };
     };
-    let bundle = plugin.render_forced_skills_static_bundle(workspace_root, workspace_root);
+    let bundle = match skill_names {
+        Some(names) => plugin.render_skills_static_bundle(names, workspace_root, workspace_root),
+        None => plugin.render_forced_skills_static_bundle(workspace_root, workspace_root),
+    };
     let combined_prefix = if bundle.prefix_block.is_empty() {
         base_prefix.to_owned()
     } else {

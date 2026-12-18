@@ -86,6 +86,9 @@ pub(super) async fn run_role_subagent(
             target_files: role.target_files,
             roster_role: Some(role.role_key.to_owned()),
             context_notes: None,
+            work_dir: None,
+            max_wall_secs: None,
+            env: Default::default(),
         };
         let sub = delegate.spawn(&tctx, sub_req).await?;
         let w = outcome_from_subagent(role.role_key, "native", &sub);

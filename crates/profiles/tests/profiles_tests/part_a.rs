@@ -605,16 +605,23 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
     walk_toml(&profiles_dir, &mut all_discovered);
     all_discovered.sort();
 
+    let overlays_dir = profiles_dir.join("overlays");
+    let mut overlay_tomls = Vec::new();
+    if overlays_dir.is_dir() {
+        walk_toml(&overlays_dir, &mut overlay_tomls);
+        overlay_tomls.sort();
+    }
+
     assert_eq!(models.len(), 3, "expected 3 model TOMLs, got {models:?}");
     assert_eq!(
         scenarios.len(),
-        10,
-        "expected 10 scenario TOMLs, got {scenarios:?}"
+        12,
+        "expected 12 scenario TOMLs, got {scenarios:?}"
     );
     assert_eq!(
         all_discovered.len(),
-        models.len() + scenarios.len(),
-        "every .toml under profiles/ must be in models/ or scenarios/"
+        models.len() + scenarios.len() + overlay_tomls.len(),
+        "every .toml under profiles/ must be in models/, scenarios/, or overlays/"
     );
 
     // 1. Validate every model TOML standalone.

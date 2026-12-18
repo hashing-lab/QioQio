@@ -190,6 +190,7 @@ async fn research_fast_exec_run_mounts_web_tools_and_preserves_prefix_stability(
         no_progress: true,
         untrusted_repo: false,
         add_dirs: Vec::new(),
+        mcp_configs: Vec::new(),
         work_mode: WorkModeArg::Act,
     })
     .await
