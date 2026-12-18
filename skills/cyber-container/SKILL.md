@@ -218,7 +218,7 @@ imprints:
 # Containerized Kali Cyber Operations Contract
 
 ## 1. Local Arsenal & Zero-RAG Discipline
-1. **Read Full `/opt/INDEX.md` When Needed (NEVER `head`-truncate)**: During initial recon (Wave 0) or whenever checking installed tools, read the ENTIRE `/opt/INDEX.md` (~200 lines) via `read` (without `head`) so you never miss later sections (§8–§15: Cloud, Binary/RE/Decompilers, Java jars, wordlists, and exact command-name differences such as `rizin`+`rz-ghidra`, `binwalk3`, `testssl`, `fdfind`). Subsequent cold slices do NOT need to re-read `/opt/INDEX.md` unless looking up an unfamiliar tool.
+1. **Read Full `/opt/INDEX.md` When Needed (NEVER `head`-truncate)**: During initial recon (Wave 0) or whenever checking installed tools, read the ENTIRE `/opt/INDEX.md` (~235 lines) via `read` (without `head`) so you never miss later sections (§8–§15: Cloud `aws`/`tccli`/`aliyun`, Binary/RE/Decompilers, Java jars, multi-arch `chisel`, `playwright-cli`, wordlists, and exact command-name differences such as `rizin`+`rz-ghidra`, `binwalk3`, `testssl`). Subsequent cold slices do NOT need to re-read `/opt/INDEX.md` unless looking up an unfamiliar tool.
 2. **Never Waste Time Installing Packages**: Treat the container as offline-first; do not run `apt install` or `pip install` unless explicitly instructed. Verify tool availability with `which`.
 3. **Multi-Layer Fingerprint-First Local Arsenal Lookup (`kb-search` / `rg` Instead of Guessing)**:
    - Whenever a target reveals a web/service fingerprint, query local templates and reference docs FIRST via `kb-search <product> <framework> <runtime> <library> --limit 8` (returns tiered results: verified live experience cards -> runnable templates/scripts -> recent advisories -> code snippets -> docs) or `rg -il`:
