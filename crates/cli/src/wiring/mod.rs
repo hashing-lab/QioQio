@@ -24,6 +24,7 @@ pub mod driver_session;
 pub mod eval_cmd;
 pub mod exec_run;
 pub mod external_exec;
+pub mod fact_cmd;
 pub mod frontier_sweep;
 pub mod llm;
 pub mod llm_chain;
@@ -68,6 +69,7 @@ pub(crate) use acp_exec::{build_acp_executor, build_generic_cli_executor};
 #[allow(unused_imports)]
 pub(crate) use assembly::{assemble_plugins_and_tools, assemble_plugins_and_tools_with_handles};
 pub use blackboard::{exec_bb, exec_bb_mcp};
+pub use fact_cmd::{exec_fact, exec_fact_mcp};
 pub(crate) use blackboard::{open_blackboard_store, resolve_blackboard_path};
 pub(crate) use commands::compute_replay_stats;
 pub use commands::{

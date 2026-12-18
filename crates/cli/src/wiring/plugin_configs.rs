@@ -23,6 +23,7 @@ use qioqio_plugins::m14_frontier_ledger::{
     FrontierLedgerConfig, FrontierLedgerPlugin,
     SurfaceCanonicalizationMode as M14SurfaceCanonicalizationMode,
 };
+use qioqio_plugins::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig};
 use qioqio_profiles::{
     M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, SurfaceCanonicalizationMode,
 };
@@ -576,6 +577,39 @@ pub(crate) fn build_m14_plugin(
         enable_provenance_schema: m14.enable_provenance_schema,
     };
     Arc::new(FrontierLedgerPlugin::new(cfg, blackboard))
+}
+
+pub(crate) fn build_m15_plugin(
+    profile: &ProfileConfig,
+    untrusted_repo: bool,
+) -> Arc<FactCloudPlugin> {
+    let m15 = &profile.plugins.config.m15_fact_cloud;
+    let facts_dir = m15
+        .facts_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| super::fact_cmd::resolve_facts_dir(None));
+    let cfg = FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: if m15.read_vaults.is_empty() {
+            vec!["global".to_owned()]
+        } else {
+            m15.read_vaults.clone()
+        },
+        write_vault: if m15.write_vault.trim().is_empty() {
+            "global".to_owned()
+        } else {
+            m15.write_vault.clone()
+        },
+        inject_session_hint: m15.inject_session_hint,
+        max_hint_chars: m15.max_hint_chars.max(256),
+        allow_agent_writes: m15.allow_agent_writes,
+        subject_hint: m15.subject_hint.clone(),
+        untrusted_repo,
+    };
+    Arc::new(FactCloudPlugin::new(cfg))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -31,7 +31,7 @@ impl Default for PluginsConfig {
             // enabled explicitly on exploration scenarios (`cyber`, `code-audit`).
             enabled: KNOWN_PLUGIN_IDS
                 .iter()
-                .filter(|&&id| id != "m14_frontier_ledger")
+                .filter(|&&id| id != "m14_frontier_ledger" && id != "m15_fact_cloud")
                 .map(|id| (*id).to_owned())
                 .collect(),
             disable_scaffolds: false,
@@ -154,6 +154,8 @@ pub struct PluginConfigs {
     pub m13_output_compressor: M13OutputCompressorConfig,
     #[serde(default)]
     pub m14_frontier_ledger: M14FrontierLedgerConfig,
+    #[serde(default)]
+    pub m15_fact_cloud: M15FactCloudConfig,
     #[serde(default)]
     pub web_research: WebResearchToolsConfig,
 }
@@ -876,6 +878,63 @@ impl Default for M14FrontierLedgerConfig {
             single_carrier_auto_focus: None,
             final_synthesis_mode: FinalSynthesisMode::default(),
             enable_provenance_schema: false,
+        }
+    }
+}
+
+fn default_m15_read_vaults() -> Vec<String> {
+    vec!["global".to_owned()]
+}
+
+fn default_m15_write_vault() -> String {
+    "global".to_owned()
+}
+
+fn default_m15_max_hint_chars() -> usize {
+    1200
+}
+
+/// Configuration for `M15` (`m15_fact_cloud`): local-first, domain-agnostic cross-session Fact Cloud.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct M15FactCloudConfig {
+    /// Optional explicit directory holding `facts.db` (defaults to `$QIOQIO_HOME/facts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts_dir: Option<String>,
+    /// Logical vaults readable by this session (e.g. `["global", "domain/browser"]`).
+    #[serde(default = "default_m15_read_vaults")]
+    pub read_vaults: Vec<String>,
+    /// Logical vault writable by this session (cross-vault challenges stage into this vault).
+    #[serde(default = "default_m15_write_vault")]
+    pub write_vault: String,
+    /// Inject compact KV-cache-safe cold-start catalog hint in `before_agent`.
+    #[serde(default = "default_true")]
+    pub inject_session_hint: bool,
+    /// Hard character budget for the cold-start catalog hint.
+    #[serde(default = "default_m15_max_hint_chars")]
+    pub max_hint_chars: usize,
+    /// Expose gated write tools (`fact_record`, `fact_revise`, `fact_feedback`) to agents.
+    #[serde(default = "default_true")]
+    pub allow_agent_writes: bool,
+    /// Optional default subject filter for cold-start catalog hints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_hint: Option<String>,
+    /// Optional automatic harvest from an `M14` `blackboard.db` on session completion.
+    #[serde(default)]
+    pub auto_harvest_m14_on_stop: bool,
+}
+
+impl Default for M15FactCloudConfig {
+    fn default() -> Self {
+        Self {
+            facts_dir: None,
+            read_vaults: default_m15_read_vaults(),
+            write_vault: default_m15_write_vault(),
+            inject_session_hint: true,
+            max_hint_chars: default_m15_max_hint_chars(),
+            allow_agent_writes: true,
+            subject_hint: None,
+            auto_harvest_m14_on_stop: false,
         }
     }
 }

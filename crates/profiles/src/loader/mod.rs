@@ -476,6 +476,10 @@ impl QioqioHome {
     pub fn credentials_path(home_dir: &Path) -> PathBuf {
         home_dir.join("credentials.toml")
     }
+
+    pub fn facts_dir(home_dir: &Path) -> PathBuf {
+        home_dir.join("facts")
+    }
 }
 
 fn non_empty_env_path(val: Option<&std::ffi::OsStr>) -> Option<PathBuf> {

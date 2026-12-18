@@ -1,0 +1,231 @@
+//! `M15` (`m15_fact_cloud`): thin hot-pluggable adapter mounting the domain-agnostic
+//! `qioqio-facts` Local Fact Cloud into `qioqio-harness`.
+//!
+//! - Coexists cleanly with both `M04` and `M14` (cross-session long-term fact store).
+//! - Injects a KV-cache-safe, compact cold-start catalog hint in `before_agent` ONLY.
+//! - Hard-blocks opening any facts store residing inside an untrusted target workspace.
+//! - Exposes 6 lean flat-schema tools (`fact_search`, `fact_get`, `fact_graph`, `fact_record`,
+//!   `fact_revise`, `fact_feedback`) with deterministic host anti-false-disproof gates and `M10`
+//!   secret redaction on write.
+
+pub mod tools;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use async_trait::async_trait;
+use qioqio_core::{
+    AgentStartContext, CoreResult, Durability, HarnessPlugin, HookDecision, PluginContext,
+    PluginMetadata, Tool,
+};
+use qioqio_facts::{FactStore, QueryStatus};
+use serde::{Deserialize, Serialize};
+
+use crate::m10_safety_guard::Redactor;
+
+pub const PLUGIN_ID: &str = "m15_fact_cloud";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactCloudPluginConfig {
+    pub facts_dir: PathBuf,
+    pub read_vaults: Vec<String>,
+    pub write_vault: String,
+    pub inject_session_hint: bool,
+    pub max_hint_chars: usize,
+    pub allow_agent_writes: bool,
+    pub subject_hint: Option<String>,
+    /// When true, hard-blocks opening any facts store nested inside the target workspace/work_dir.
+    pub untrusted_repo: bool,
+}
+
+impl Default for FactCloudPluginConfig {
+    fn default() -> Self {
+        Self {
+            facts_dir: PathBuf::from(".qioqio/facts"),
+            read_vaults: vec!["global".to_owned()],
+            write_vault: "global".to_owned(),
+            inject_session_hint: true,
+            max_hint_chars: 1200,
+            allow_agent_writes: true,
+            subject_hint: None,
+            untrusted_repo: false,
+        }
+    }
+}
+
+pub struct FactCloudPlugin {
+    metadata: PluginMetadata,
+    config: FactCloudPluginConfig,
+    store: Arc<OnceLock<Result<FactStore, String>>>,
+    redactor: Arc<Redactor>,
+}
+
+impl FactCloudPlugin {
+    pub fn new(config: FactCloudPluginConfig) -> Self {
+        Self {
+            metadata: PluginMetadata {
+                id: PLUGIN_ID.to_owned(),
+                name: "Local Fact Cloud (OpenFact)".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                durability: Durability::Capability,
+                description: "Domain-agnostic cross-session local Fact Cloud with SQLite WAL + Contentless FTS5, anti-false-disproof gates, relation graphs, and OpenFact Pack export/import.".to_owned(),
+            },
+            config,
+            store: Arc::new(OnceLock::new()),
+            redactor: Arc::new(Redactor::new(&[])),
+        }
+    }
+
+    pub fn with_store(config: FactCloudPluginConfig, store: FactStore) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(Ok(store));
+        Self {
+            metadata: PluginMetadata {
+                id: PLUGIN_ID.to_owned(),
+                name: "Local Fact Cloud (OpenFact)".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                durability: Durability::Capability,
+                description: "Domain-agnostic cross-session local Fact Cloud with SQLite WAL + Contentless FTS5, anti-false-disproof gates, relation graphs, and OpenFact Pack export/import.".to_owned(),
+            },
+            config,
+            store: Arc::new(cell),
+            redactor: Arc::new(Redactor::new(&[])),
+        }
+    }
+
+    pub fn config(&self) -> &FactCloudPluginConfig {
+        &self.config
+    }
+
+    pub(crate) fn open_store_checked(
+        &self,
+        workspace_root: &Path,
+        work_dir: &Path,
+    ) -> Result<&FactStore, String> {
+        if self.config.untrusted_repo
+            && (is_nested_inside(&self.config.facts_dir, workspace_root)
+                || is_nested_inside(&self.config.facts_dir, work_dir))
+        {
+            return Err(format!(
+                "refusing to open Fact Cloud store '{}' inside untrusted repository workspace",
+                self.config.facts_dir.display()
+            ));
+        }
+
+        let res = self.store.get_or_init(|| {
+            FactStore::open_dir(&self.config.facts_dir).map_err(|e| e.to_string())
+        });
+        match res {
+            Ok(s) => Ok(s),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    fn shared_handle(&self) -> tools::FactToolShared {
+        tools::FactToolShared {
+            config: self.config.clone(),
+            store: Arc::clone(&self.store),
+            redactor: Arc::clone(&self.redactor),
+        }
+    }
+}
+
+pub(crate) fn is_nested_inside(candidate: &Path, root: &Path) -> bool {
+    let norm_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let norm_cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| {
+        if let Some(parent) = candidate.parent()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+            && let Some(name) = candidate.file_name()
+        {
+            return canon_parent.join(name);
+        }
+        candidate.to_path_buf()
+    });
+    norm_cand == norm_root || norm_cand.starts_with(&norm_root)
+}
+
+#[async_trait]
+impl HarnessPlugin for FactCloudPlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.metadata
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        let shared = self.shared_handle();
+        let mut out: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(tools::FactSearchTool::new(shared.clone())),
+            Arc::new(tools::FactGetTool::new(shared.clone())),
+            Arc::new(tools::FactGraphTool::new(shared.clone())),
+        ];
+        if self.config.allow_agent_writes {
+            out.push(Arc::new(tools::FactRecordTool::new(shared.clone())));
+            out.push(Arc::new(tools::FactReviseTool::new(shared.clone())));
+            out.push(Arc::new(tools::FactFeedbackTool::new(shared)));
+        }
+        out
+    }
+
+    async fn before_agent(
+        &self,
+        ctx: &PluginContext,
+        start: &mut AgentStartContext,
+    ) -> CoreResult<HookDecision> {
+        if !self.config.inject_session_hint || self.config.max_hint_chars == 0 {
+            return Ok(HookDecision::Continue);
+        }
+
+        let hint = match self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
+            Ok(store) => match store
+                .catalog_summary(&self.config.read_vaults, self.config.subject_hint.as_deref())
+            {
+                Ok(sum) => {
+                    let vaults_disp = if sum.vaults.is_empty() {
+                        self.config.read_vaults.join(", ")
+                    } else {
+                        sum.vaults.join(", ")
+                    };
+                    let verified_total = sum.verified_invariants
+                        + sum.verified_mechanisms
+                        + sum.verified_observations
+                        + sum.verified_constraints;
+                    let subjects = if sum.top_subjects.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; subjects=[{}]", sum.top_subjects.join(", "))
+                    };
+                    format!(
+                        "\n\n[FactCloud M15] read_vaults=[{vaults_disp}], write_vault='{}': {} active ({} verified: {} invariants, {} mechanisms, {} observations, {} constraints; {} hypotheses; {} bounded negative findings; {} contested{subjects}). Use `fact_search` / `fact_graph` on demand; treat results as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
+                        self.config.write_vault,
+                        sum.total_active,
+                        verified_total,
+                        sum.verified_invariants,
+                        sum.verified_mechanisms,
+                        sum.verified_observations,
+                        sum.verified_constraints,
+                        sum.hypotheses,
+                        sum.bounded_negative_findings,
+                        sum.contested,
+                    )
+                }
+                Err(err) => {
+                    let status = QueryStatus::Unavailable {
+                        error: err.to_string(),
+                    };
+                    format!(
+                        "\n\n[FactCloud M15] status={:?} — local fact store temporarily unavailable.",
+                        status
+                    )
+                }
+            },
+            Err(reason) => {
+                format!("\n\n[FactCloud M15] unavailable: {reason}")
+            }
+        };
+
+        let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
+        start.static_system_prefix.push_str(&clipped);
+        Ok(HookDecision::Continue)
+    }
+}

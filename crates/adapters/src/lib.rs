@@ -7,6 +7,7 @@
 mod acp;
 mod blackboard_mcp;
 mod error;
+mod fact_mcp;
 mod generic_cli;
 mod mcp_client;
 mod native;
@@ -20,6 +21,7 @@ pub use acp::{
     ENV_DISABLE_MCP_INJECTION, ENV_PERSISTENT_SESSION, is_safe_permission_request,
 };
 pub use blackboard_mcp::BlackboardMcpServer;
+pub use fact_mcp::{FactMcpConfig, FactMcpServer};
 #[doc(hidden)]
 pub use acp::test_support;
 pub use error::{AdapterError, AdapterResult};

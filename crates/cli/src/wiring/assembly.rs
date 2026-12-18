@@ -58,7 +58,7 @@ use super::frontier_sweep::{FrontierSweepRunner, FrontierSweepTool};
 use super::plugin_configs::{
     bake_frontier_static_skills, build_m06_sandbox_config, build_m07_post_checks,
     build_m07_stop_checklist, build_m08_config, build_m09_config, build_m11_runtime_options,
-    build_m13_plugin_with_mux, build_m14_plugin, regex_escape_pattern,
+    build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin, regex_escape_pattern,
 };
 pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
@@ -526,6 +526,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             "m14_frontier_ledger" => {
                 let plugin = build_m14_plugin(profile, Arc::clone(&blackboard));
                 frontier_ledger_opt = Some(Arc::clone(&plugin));
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
+            }
+            "m15_fact_cloud" => {
+                let untrusted_repo = profile.sandbox.read_only_rootfs
+                    || matches!(
+                        profile.scenario.id.trim(),
+                        "code-audit" | "cyber" | "pentest-ctf"
+                    )
+                    || std::env::var_os("QIOQIO_UNTRUSTED_REPO").is_some();
+                let plugin = build_m15_plugin(profile, untrusted_repo);
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m05_context_hygiene" => {

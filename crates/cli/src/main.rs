@@ -295,6 +295,13 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::BbMcp(args)) => {
             wiring::exec_bb_mcp(args).await?;
         }
+        Some(Commands::Fact(args)) => {
+            let val = wiring::exec_fact(*args).await?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Some(Commands::FactMcp(args)) => {
+            wiring::exec_fact_mcp(args).await?;
+        }
         Some(Commands::Eval(args)) => {
             let effective_format = args.effective_output_format();
             let as_json = args.json || matches!(effective_format, EvalOutputFormat::Json);

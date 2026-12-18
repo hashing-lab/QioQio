@@ -98,6 +98,16 @@ pub fn effective_role_visible_tools(
                         set.insert(tool.to_owned());
                     }
                 }
+                "m15_fact_cloud" => {
+                    for tool in ["fact_search", "fact_get", "fact_graph"] {
+                        set.insert(tool.to_owned());
+                    }
+                    if profile.plugins.config.m15_fact_cloud.allow_agent_writes {
+                        for tool in ["fact_record", "fact_revise", "fact_feedback"] {
+                            set.insert(tool.to_owned());
+                        }
+                    }
+                }
                 "m07_deterministic_verifier" => {
                     set.insert("deterministic_verify".to_owned());
                 }

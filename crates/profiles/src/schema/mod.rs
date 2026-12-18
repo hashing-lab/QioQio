@@ -26,8 +26,8 @@ pub use plugins::{
     M04StateBlackboardConfig, M05ContextHygieneConfig, M06SandboxIsolationConfig,
     M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
-    M13OutputCompressorConfig, M14FrontierLedgerConfig, PluginConfigs, PluginsConfig,
-    SurfaceCanonicalizationMode, WebResearchToolsConfig,
+    M13OutputCompressorConfig, M14FrontierLedgerConfig, M15FactCloudConfig, PluginConfigs,
+    PluginsConfig, SurfaceCanonicalizationMode, WebResearchToolsConfig,
 };
 pub use safety_sandbox::{BudgetProfileConfig, SafetyConfig, SandboxConfig};
 
@@ -48,6 +48,7 @@ pub const KNOWN_PLUGIN_IDS: &[&str] = &[
     "m12_temporary_scaffolds",
     "m13_output_compressor",
     "m14_frontier_ledger",
+    "m15_fact_cloud",
 ];
 
 pub const SCAFFOLD_PLUGIN_IDS: &[&str] = &["m12_temporary_scaffolds"];

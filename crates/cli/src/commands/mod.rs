@@ -1,5 +1,7 @@
 mod extra;
+mod fact;
 pub use extra::*;
+pub use fact::*;
 
 use std::path::PathBuf;
 
@@ -43,6 +45,11 @@ pub enum Commands {
     /// Serve the shared blackboard over MCP stdio (NDJSON-RPC 2.0)
     #[command(name = "bb-mcp")]
     BbMcp(BbMcpArgs),
+    /// Manage the local OpenFact cross-session Fact Cloud (search, add, revise, harvest, export, import, stats)
+    Fact(Box<FactArgs>),
+    /// Serve the local OpenFact Fact Cloud over MCP stdio (NDJSON-RPC 2.0)
+    #[command(name = "fact-mcp")]
+    FactMcp(FactMcpArgs),
     /// Run an offline evaluation suite and optional Deletion Test ablation
     Eval(EvalArgs),
     /// Start a persistent qioqio-daemon session host (local IPC, --stdio, or authenticated WebSocket)

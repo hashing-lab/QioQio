@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 qioqio-contract = { workspace = true }
 qioqio-core = { workspace = true }
+qioqio-facts = { workspace = true }
 qioqio-llm = { workspace = true }
 qioqio-sandbox = { workspace = true }
 qioqio-tools = { workspace = true }

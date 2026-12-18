@@ -6947,6 +6947,7 @@ dependencies = [
  "async-trait",
  "globset",
  "qioqio-core",
+ "qioqio-facts",
  "qioqio-sandbox",
  "regex",
  "rmcp",
@@ -6993,6 +6994,7 @@ dependencies = [
  "qioqio-core",
  "qioqio-daemon",
  "qioqio-evals",
+ "qioqio-facts",
  "qioqio-llm",
  "qioqio-platform",
  "qioqio-plugins",
@@ -7118,6 +7120,24 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "qioqio-facts"
+version = "0.8.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flate2",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -7249,6 +7269,7 @@ dependencies = [
  "globset",
  "qioqio-contract",
  "qioqio-core",
+ "qioqio-facts",
  "qioqio-llm",
  "qioqio-sandbox",
  "qioqio-tools",

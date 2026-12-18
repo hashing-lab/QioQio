@@ -207,7 +207,9 @@ impl ModulePreset {
         match self {
             Self::Minimal => is_minimal_default_enabled(module_id),
             Self::SoftwareDev => {
-                module_id != "m08_clean_critic" && module_id != "m14_frontier_ledger"
+                module_id != "m08_clean_critic"
+                    && module_id != "m14_frontier_ledger"
+                    && module_id != "m15_fact_cloud"
             }
             Self::Full => module_id != "m14_frontier_ledger",
             Self::SafetyOnly => {
@@ -493,6 +495,42 @@ pub const MODULE_OPTIONS: &[ModuleOptionSpec] = &[
         badge_zh: None,
         default_value: true,
     },
+    ModuleOptionSpec {
+        key: "m15_fact_cloud.inject_session_hint",
+        module_id: "m15_fact_cloud",
+        toml_key: "inject_session_hint",
+        title_en: "Cold-Start Fact Cloud Catalog Hint",
+        title_zh: "冷启动轻量事实目录提示",
+        desc_en: "Inject a compact KV-cache-safe count summary of matching local facts at session start.",
+        desc_zh: "会话启动时注入不破坏 KV 缓存的精简事实库命中摘要，引导按需拉取。",
+        badge_en: Some("KV-Safe"),
+        badge_zh: Some("KV 安全"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m15_fact_cloud.allow_agent_writes",
+        module_id: "m15_fact_cloud",
+        toml_key: "allow_agent_writes",
+        title_en: "Allow Host-Gated Agent Writes",
+        title_zh: "允许受门禁的 Agent 写入",
+        desc_en: "Expose fact_record, fact_revise, and fact_feedback tools with anti-false-disproof and anti-self-coronation host gates.",
+        desc_zh: "开放受反假证伪与防自封门禁约束的事实写入、挑战与反馈工具；关闭后为只读检索模式。",
+        badge_en: Some("Gated"),
+        badge_zh: Some("门禁写入"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m15_fact_cloud.auto_harvest_m14_on_stop",
+        module_id: "m15_fact_cloud",
+        toml_key: "auto_harvest_m14_on_stop",
+        title_en: "Auto-Harvest M14 Evidence on Stop",
+        title_zh: "任务结束自动收割 M14 证据",
+        desc_en: "Extract verified M14 findings, invariants, and bounded boundaries into the staged Fact Cloud pool on completion.",
+        desc_zh: "任务结束后将 M14 已验证发现、不变量与受限边界提炼至事实云待复核池。",
+        badge_en: Some("M14 Bridge"),
+        badge_zh: Some("M14 桥接"),
+        default_value: false,
+    },
 ];
 
 /// Authoritative catalog of all 13 hot-pluggable Harness modules (`M01`–`M13`).
@@ -677,6 +715,19 @@ pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
         detail_en: "Drives cold-instance exploration with confidence-gated FrontierMatrix cells, exponential zero-gain backoff, and $QIOQIO_FRONTIER_SINK ingestion.",
         detail_zh: "专为探索与审计驱动设计的纯血前沿状态账本，支持置信度门控、指数退避与 $QIOQIO_FRONTIER_SINK 旁路汇流。",
         durability: ModuleDurability::Substrate,
+        kv_impact: ModuleKvImpact::ResetPrefix,
+        default_enabled: false,
+    },
+    ModuleSpec {
+        code: "M15",
+        id: "m15_fact_cloud",
+        title_en: "Local Fact Cloud",
+        title_zh: "本地事实云 (OpenFact)",
+        desc_en: "Domain-agnostic cross-session facts, evidence refs, anti-false-disproof bounds & relation graphs",
+        desc_zh: "跨会话领域无关事实库、反假证伪边界、前置关系图与脱敏 OpenFact Pack 导入导出",
+        detail_en: "Local-first SQLite WAL + Contentless FTS5 fact cloud with logical Vault isolation, explainable ScoreBreakdown ranking, and portable pack sharing.",
+        detail_zh: "基于本地 SQLite WAL + Contentless FTS5 的长期研究事实库，支持 Vault 隔离、可解释排序拆解、反假证伪门禁与确定性脱敏导出分享。",
+        durability: ModuleDurability::Capability,
         kv_impact: ModuleKvImpact::ResetPrefix,
         default_enabled: false,
     },

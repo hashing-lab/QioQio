@@ -295,6 +295,14 @@ lease_health_check_timeout_ms = 150
 enable_async_synthesizer = true
 enable_dimension_convergence = true
 enable_service_rebind = true
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global"]
+write_vault = "global"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = false
 "#;
 
 /// Result of loading a 5-layer profile together with extracted auxiliary user configuration.
