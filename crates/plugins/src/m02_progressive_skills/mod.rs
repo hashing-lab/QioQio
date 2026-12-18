@@ -474,6 +474,17 @@ impl ProgressiveSkillsPlugin {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.policy_options.force_enable.clone());
+        self.render_skills_static_bundle(&force_names, workspace_root, work_dir)
+    }
+
+    /// Renders an explicit list of skill names into an epoch-0 static prefix bundle +
+    /// compiled command contracts without mutating the plugin's own `force_enable` list.
+    pub fn render_skills_static_bundle(
+        &self,
+        force_names: &[String],
+        workspace_root: &Path,
+        work_dir: &Path,
+    ) -> ForcedSkillsStaticBundle {
         if force_names.is_empty() {
             return ForcedSkillsStaticBundle::default();
         }
@@ -508,7 +519,7 @@ impl ProgressiveSkillsPlugin {
         let mut seen_imprint_ids = BTreeSet::new();
         let mut loaded_skills = Vec::new();
         let mut seen_names = BTreeSet::new();
-        for requested in &force_names {
+        for requested in force_names {
             let req = requested.trim();
             if req.is_empty() {
                 continue;

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -11,8 +12,10 @@ use crate::fs_tools::build_object_schema;
 
 pub const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 12;
 pub const MAX_SUBAGENT_MAX_STEPS: u32 = 12;
+pub const MAX_CONFIGURABLE_SUBAGENT_STEPS: u32 = 500;
 pub const DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT: u8 = 25;
 pub const MAX_SUBAGENT_TOKEN_BUDGET_PCT: u8 = 25;
+pub const MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT: u8 = 100;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +35,15 @@ pub struct SubagentRequest {
     pub target_files: Vec<String>,
     pub roster_role: Option<String>,
     pub context_notes: Option<String>,
+    /// Optional working directory override for the isolated subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
+    /// Optional wall-clock limit in seconds (clamped by delegate policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_secs: Option<u64>,
+    /// Optional process environment overrides passed into the subagent's execution context.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +92,12 @@ struct SpawnSubagentArgs {
     roster_role: Option<String>,
     #[serde(default)]
     context_notes: Option<String>,
+    #[serde(default)]
+    work_dir: Option<String>,
+    #[serde(default)]
+    max_wall_secs: Option<u64>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 fn default_executor() -> String {
@@ -134,11 +152,71 @@ fn validate_target_files(files: &[String]) -> ToolsResult<Vec<String>> {
     Ok(out)
 }
 
+fn validate_work_dir(raw: Option<String>) -> ToolsResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\0') {
+        return Err(ToolError::InvalidInput {
+            tool: "spawn_subagent".to_owned(),
+            message: "work_dir must not contain NUL bytes".to_owned(),
+        });
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute()
+        && path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ToolError::PathTraversal {
+            tool: "spawn_subagent".to_owned(),
+            path: trimmed.into(),
+            reason: "relative work_dir must not contain '..'".to_owned(),
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_subagent_env(env: BTreeMap<String, String>) -> ToolsResult<BTreeMap<String, String>> {
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+    ];
+    let mut out = BTreeMap::new();
+    for (k, v) in env {
+        let key = k.trim();
+        if key.is_empty() || key.contains('=') || key.contains('\0') || v.contains('\0') {
+            return Err(ToolError::InvalidInput {
+                tool: "spawn_subagent".to_owned(),
+                message: format!("invalid env entry '{k}'"),
+            });
+        }
+        if FORBIDDEN_KEYS
+            .iter()
+            .any(|blocked| blocked.eq_ignore_ascii_case(key))
+        {
+            return Err(ToolError::InvalidInput {
+                tool: "spawn_subagent".to_owned(),
+                message: format!("env key '{key}' is not permitted"),
+            });
+        }
+        out.insert(key.to_owned(), v);
+    }
+    Ok(out)
+}
+
 #[derive(Clone)]
 pub struct SpawnSubagentTool {
     delegate: Arc<dyn SubagentDelegate>,
     max_steps_cap: u32,
     max_token_budget_pct: u8,
+    max_wall_secs_cap: Option<u64>,
 }
 
 impl SpawnSubagentTool {
@@ -147,12 +225,19 @@ impl SpawnSubagentTool {
             delegate,
             max_steps_cap: DEFAULT_SUBAGENT_MAX_STEPS,
             max_token_budget_pct: MAX_SUBAGENT_TOKEN_BUDGET_PCT,
+            max_wall_secs_cap: None,
         }
     }
 
     pub fn with_caps(mut self, max_steps_cap: u32, max_token_budget_pct: u8) -> Self {
-        self.max_steps_cap = max_steps_cap.max(1);
-        self.max_token_budget_pct = max_token_budget_pct.clamp(1, MAX_SUBAGENT_TOKEN_BUDGET_PCT);
+        self.max_steps_cap = max_steps_cap.clamp(1, MAX_CONFIGURABLE_SUBAGENT_STEPS);
+        self.max_token_budget_pct =
+            max_token_budget_pct.clamp(1, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT);
+        self
+    }
+
+    pub fn with_max_wall_secs_cap(mut self, max_wall_secs: u64) -> Self {
+        self.max_wall_secs_cap = Some(max_wall_secs.max(1));
         self
     }
 
@@ -182,6 +267,14 @@ impl Tool for SpawnSubagentTool {
                     }),
                 ),
                 (
+                    "env",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional non-secret environment variable overrides passed into the subagent context."
+                    }),
+                ),
+                (
                     "executor",
                     json!({
                         "type": "string",
@@ -196,7 +289,15 @@ impl Tool for SpawnSubagentTool {
                         "minimum": 1,
                         "maximum": self.max_steps_cap,
                         "default": self.max_steps_cap,
-                        "description": "Maximum reasoning/tool steps (default 12, capped)."
+                        "description": format!("Maximum reasoning/tool steps (capped at {}).", self.max_steps_cap)
+                    }),
+                ),
+                (
+                    "max_wall_secs",
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional wall-clock timeout in seconds for this subagent (clamped to orchestrator ceiling)."
                     }),
                 ),
                 (
@@ -237,7 +338,14 @@ impl Tool for SpawnSubagentTool {
                         "minimum": 1,
                         "maximum": self.max_token_budget_pct,
                         "default": self.max_token_budget_pct,
-                        "description": "Percentage slice of remaining token budget (1..=25)."
+                        "description": format!("Percentage slice of remaining token budget (1..={}).", self.max_token_budget_pct)
+                    }),
+                ),
+                (
+                    "work_dir",
+                    json!({
+                        "type": "string",
+                        "description": "Optional isolated working directory path for the subagent."
                     }),
                 ),
             ],
@@ -322,6 +430,22 @@ impl Tool for SpawnSubagentTool {
         };
 
         let target_files = validate_target_files(&parsed.target_files)?;
+        let work_dir = validate_work_dir(parsed.work_dir)?;
+        let env = validate_subagent_env(parsed.env)?;
+        let max_wall_secs = match parsed.max_wall_secs {
+            None => None,
+            Some(0) => {
+                return Err(ToolError::InvalidInput {
+                    tool: "spawn_subagent".to_owned(),
+                    message: "max_wall_secs must be >= 1".to_owned(),
+                }
+                .into());
+            }
+            Some(secs) => Some(match self.max_wall_secs_cap {
+                Some(cap) => secs.min(cap),
+                None => secs,
+            }),
+        };
         let req = SubagentRequest {
             task: parsed.task.trim().to_owned(),
             executor: executor.clone(),
@@ -345,6 +469,9 @@ impl Tool for SpawnSubagentTool {
                     Some(t.to_owned())
                 }
             }),
+            work_dir,
+            max_wall_secs,
+            env,
         };
 
         if parsed.background {

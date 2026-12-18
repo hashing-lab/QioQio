@@ -139,6 +139,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
             no_progress: true,
             untrusted_repo: false,
             add_dirs: Vec::new(),
+            mcp_configs: Vec::new(),
             work_mode: crate::commands::WorkModeArg::Act,
         };
 

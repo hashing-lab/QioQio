@@ -88,9 +88,14 @@ impl Tool for SteerSubagentTool {
         s.insert(
             "properties".to_owned(),
             json!({
+                "cancel": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, cancel/abort the running subagent instead of sending a steering directive."
+                },
                 "message": {
                     "type": "string",
-                    "description": "Mid-flight steering directive or answer to deliver to the running subagent."
+                    "description": "Mid-flight steering directive or answer to deliver to the running subagent (optional when cancel=true)."
                 },
                 "target": {
                     "type": "string",
@@ -98,10 +103,10 @@ impl Tool for SteerSubagentTool {
                 }
             }),
         );
-        s.insert("required".to_owned(), json!(["target", "message"]));
+        s.insert("required".to_owned(), json!(["target"]));
         ToolSpec::new(
             "steer_subagent",
-            "Send a mid-flight steering directive to a running subagent (live steering for Native; persistent-session hard steering for ACP without MCP).",
+            "Send a mid-flight steering directive to a running subagent, or cancel/abort it when cancel=true.",
             s,
         )
         .with_read_only(false)
@@ -117,6 +122,29 @@ impl Tool for SteerSubagentTool {
             .get("target")
             .and_then(Value::as_str)
             .ok_or_else(|| CoreError::tool("steer_subagent", "missing required string 'target'"))?;
+        let cancel = args.get("cancel").and_then(Value::as_bool).unwrap_or(false);
+        if cancel {
+            let reason = args
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(cancelled_id) = self.comm_hub.cancel_subagent(target) else {
+                return Err(CoreError::NotFound(format!(
+                    "no running subagent matching '{target}'"
+                )));
+            };
+            let payload = json!({
+                "subagent_id": cancelled_id,
+                "cancelled": true,
+                "mode": "cancelled",
+                "reason": reason,
+            });
+            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
+                .with_metadata("subagent_id", json!(cancelled_id))
+                .with_metadata("cancelled", json!(true))
+                .with_metadata("mode", json!("cancelled")));
+        }
         let message = args
             .get("message")
             .and_then(Value::as_str)

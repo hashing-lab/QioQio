@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -10,9 +11,9 @@ use qioqio_core::{
     SessionId, SessionState, TaskId, ToolContext,
 };
 use qioqio_tools::{
-    DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT, MAX_SUBAGENT_MAX_STEPS,
-    MAX_SUBAGENT_TOKEN_BUDGET_PCT, SubagentDelegate, SubagentOutcome, SubagentRequest,
-    SubagentStrategy,
+    DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,
+    MAX_CONFIGURABLE_SUBAGENT_STEPS, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT,
+    SubagentDelegate, SubagentOutcome, SubagentRequest, SubagentStrategy,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -137,16 +138,26 @@ impl OrchestratorSubagentDelegate {
     }
 
     async fn compute_subagent_budget(&self, req: &SubagentRequest) -> BudgetLimits {
+        let steps_cap = self
+            .options
+            .subagent_max_steps
+            .clamp(1, MAX_CONFIGURABLE_SUBAGENT_STEPS);
+        let default_steps = DEFAULT_SUBAGENT_MAX_STEPS.min(steps_cap);
         let max_steps = usize::try_from(
             req.max_steps
-                .unwrap_or(DEFAULT_SUBAGENT_MAX_STEPS)
-                .clamp(1, MAX_SUBAGENT_MAX_STEPS),
+                .unwrap_or(default_steps)
+                .clamp(1, steps_cap),
         )
         .unwrap_or(12);
+        let pct_cap = self
+            .options
+            .subagent_max_token_budget_pct
+            .clamp(1, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT);
+        let default_pct = DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT.min(pct_cap);
         let pct = req
             .token_budget_pct
-            .unwrap_or(DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT)
-            .clamp(1, MAX_SUBAGENT_TOKEN_BUDGET_PCT);
+            .unwrap_or(default_pct)
+            .clamp(1, pct_cap);
 
         let remaining_pool = if let Some(parent) = &self.options.parent_session {
             let limits = parent.budget_limits().await;
@@ -167,10 +178,15 @@ impl OrchestratorSubagentDelegate {
             let scaled = (u128::from(remaining_pool) * u128::from(pct)) / 100;
             u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
         };
-        let max_wall_secs = self
+        let wall_ceiling = self
             .options
             .default_hypothesis_timeout_secs
-            .min(self.config.default_budget.max_wall_secs.max(1));
+            .min(self.config.default_budget.max_wall_secs.max(1))
+            .max(1);
+        let max_wall_secs = req
+            .max_wall_secs
+            .map(|s| s.clamp(1, wall_ceiling))
+            .unwrap_or(wall_ceiling);
 
         BudgetLimits {
             max_steps,
@@ -329,11 +345,20 @@ impl OrchestratorSubagentDelegate {
             )?;
         }
 
+        let (sub_workspace_root, sub_work_dir) = resolve_subagent_work_dir(ctx, req)?;
+        let _sub_grants =
+            SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id, &sub_work_dir);
+
+        let mut merged_env = ctx.env.clone();
+        for (k, v) in &req.env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+
         let exec_ctx = ExecutionContext {
             session_id,
             agent_id: AgentId::from_string(format!("subagent-{role}")),
-            workspace_root: ctx.workspace_root.clone(),
-            work_dir: ctx.work_dir.clone(),
+            workspace_root: sub_workspace_root,
+            work_dir: sub_work_dir,
             session: sub_session,
             event_log: Arc::clone(&log),
             blackboard: Arc::clone(&self.fallback_blackboard),
@@ -342,7 +367,7 @@ impl OrchestratorSubagentDelegate {
             plugin_manager: Some(Arc::clone(&pm)),
             tool_registry: Some(Arc::clone(&sub_tool_registry)),
             blackboard_path: None,
-            env: ctx.env.clone(),
+            env: merged_env,
             cancel_rx: Some(sub_cancel_rx.clone()),
         };
 
@@ -539,6 +564,70 @@ impl OrchestratorSubagentDelegate {
             }
         }
     }
+}
+
+struct SubagentPathGrantsGuard(SessionId);
+
+impl SubagentPathGrantsGuard {
+    fn inherit_from(parent_sid: &SessionId, child_sid: &SessionId, extra_writable: &Path) -> Self {
+        let mut parent_reads =
+            qioqio_tools::explicit_read_grants::list_session_read_grants(parent_sid);
+        let mut parent_writes =
+            qioqio_tools::approved_write_scope::list_session_writable_roots(parent_sid);
+        let canon_wd = std::fs::canonicalize(extra_writable)
+            .unwrap_or_else(|_| extra_writable.to_path_buf());
+        if !parent_reads.contains(&canon_wd) {
+            parent_reads.push(canon_wd.clone());
+        }
+        if !parent_writes.contains(&canon_wd) {
+            parent_writes.push(canon_wd);
+        }
+        if !parent_reads.is_empty() {
+            qioqio_tools::explicit_read_grants::grant_session_read_paths(child_sid, parent_reads);
+        }
+        if !parent_writes.is_empty() {
+            qioqio_tools::approved_write_scope::grant_session_writable_roots(
+                child_sid,
+                parent_writes,
+            );
+        }
+        Self(child_sid.clone())
+    }
+}
+
+impl Drop for SubagentPathGrantsGuard {
+    fn drop(&mut self) {
+        qioqio_tools::explicit_read_grants::clear_session_read_grants(&self.0);
+        qioqio_tools::approved_write_scope::clear_session_writable_roots(&self.0);
+    }
+}
+
+pub(super) fn resolve_subagent_work_dir(
+    ctx: &ToolContext,
+    req: &SubagentRequest,
+) -> CoreResult<(PathBuf, PathBuf)> {
+    let Some(raw_wd) = req.work_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((ctx.workspace_root.clone(), ctx.work_dir.clone()));
+    };
+    let candidate = PathBuf::from(raw_wd);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        ctx.work_dir.join(candidate)
+    };
+    if !resolved.is_dir() {
+        return Err(CoreError::tool(
+            "spawn_subagent",
+            format!("work_dir '{}' does not exist or is not a directory", resolved.display()),
+        ));
+    }
+    let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let ws_root = if canon.starts_with(&ctx.workspace_root) {
+        ctx.workspace_root.clone()
+    } else {
+        canon.clone()
+    };
+    Ok((ws_root, canon))
 }
 
 pub(super) async fn collect_evidence_ids(log: &Arc<dyn EventLog>) -> Vec<String> {

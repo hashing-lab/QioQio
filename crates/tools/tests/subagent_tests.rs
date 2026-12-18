@@ -196,3 +196,62 @@ async fn spawn_subagent_enforces_defaults_caps_readonly_and_propagates_outcome()
         .unwrap_err();
     assert!(matches!(cancelled, CoreError::Cancelled));
 }
+
+#[tokio::test]
+async fn spawn_subagent_supports_configurable_caps_work_dir_wall_secs_and_env() {
+    let ws = tempdir().unwrap();
+    let sub_dir = ws.path().join("isolated_worker");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let ctx = test_ctx(ws.path());
+    let delegate = Arc::new(MockSubagentDelegate::new());
+    let tool = SpawnSubagentTool::new(delegate.clone())
+        .with_caps(200, 50)
+        .with_max_wall_secs_cap(1800);
+
+    let out = tool
+        .execute(
+            json!({
+                "task": "Run extended isolated work",
+                "strategy": "compile_exec",
+                "max_steps": 180,
+                "token_budget_pct": 40,
+                "max_wall_secs": 2400,
+                "work_dir": sub_dir.to_string_lossy(),
+                "env": { "CUSTOM_SCOPE": "worker-1" }
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!out.is_error);
+    assert_eq!(out.metadata["max_steps"], json!(180));
+    assert_eq!(out.metadata["token_budget_pct"], json!(40));
+
+    {
+        let recorded = delegate.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].max_steps, Some(180));
+        assert_eq!(recorded[0].token_budget_pct, Some(40));
+        assert_eq!(recorded[0].max_wall_secs, Some(1800));
+        assert_eq!(
+            recorded[0].work_dir.as_deref(),
+            Some(sub_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            recorded[0].env.get("CUSTOM_SCOPE").map(String::as_str),
+            Some("worker-1")
+        );
+    }
+
+    // Reject dangerous loader-hijack env vars and relative traversal work_dir
+    for bad in [
+        json!({"task": "x", "work_dir": "../escape"}),
+        json!({"task": "x", "max_wall_secs": 0}),
+        json!({"task": "x", "env": {"LD_PRELOAD": "/tmp/evil.so"}}),
+    ] {
+        assert!(
+            tool.execute(bad.clone(), &ctx).await.is_err(),
+            "expected invalid subagent arg to fail: {bad}"
+        );
+    }
+}

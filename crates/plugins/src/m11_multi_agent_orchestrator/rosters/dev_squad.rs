@@ -128,6 +128,9 @@ pub(super) async fn run_dev_squad(
                             target_files: files,
                             roster_role: Some(spec.key.clone()),
                             context_notes: None,
+                            work_dir: None,
+                            max_wall_secs: None,
+                            env: Default::default(),
                         },
                     )
                     .await?;

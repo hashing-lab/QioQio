@@ -188,6 +188,9 @@ pub(super) async fn run_audit_wolfpack(
                             target_files: files,
                             roster_role: Some(h_key.to_owned()),
                             context_notes: None,
+                            work_dir: None,
+                            max_wall_secs: None,
+                            env: Default::default(),
                         },
                     )
                     .await?;

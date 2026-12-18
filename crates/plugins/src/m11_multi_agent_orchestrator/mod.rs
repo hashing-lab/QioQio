@@ -341,7 +341,14 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
             }),
         ];
         if self.runtime_options.expose_spawn_subagent_tool {
-            list.push(Arc::new(SpawnSubagentTool::new(self.subagent_delegate())));
+            list.push(Arc::new(
+                SpawnSubagentTool::new(self.subagent_delegate())
+                    .with_caps(
+                        self.runtime_options.subagent_max_steps,
+                        self.runtime_options.subagent_max_token_budget_pct,
+                    )
+                    .with_max_wall_secs_cap(self.runtime_options.default_hypothesis_timeout_secs),
+            ));
             list.push(Arc::new(SteerSubagentTool {
                 comm_hub: Arc::clone(&self.comm_hub),
             }));

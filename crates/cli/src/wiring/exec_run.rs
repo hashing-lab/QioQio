@@ -446,6 +446,14 @@ pub(super) async fn exec_run_inner(
     }
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
+    let mcp_manager = super::mcp_loader::connect_mcp_servers_for_run(
+        &workspace_root,
+        &args.mcp_configs,
+        assembled.progressive_skills.as_deref(),
+        args.untrusted_repo || crate::interactive::mode_switch::is_untrusted_env(),
+        &tool_registry,
+    )
+    .await?;
     // Break `ToolRegistry -> HarnessStatusTool/FrontierSweepTool -> ToolRegistry + EventLog`
     // reference cycles on exit so `SessionWriteLock` is released immediately for in-process callers.
     struct ToolRegistryCleanup(Arc<std::sync::RwLock<qioqio_core::ToolRegistry>>);
@@ -951,6 +959,7 @@ pub(super) async fn exec_run_inner(
             handle.abort();
             let _ = handle.await;
         }
+        let _ = mcp_manager.shutdown_all().await;
         run_res?
     } else {
         for rule in &forced_skill_iron_rules {
@@ -1008,9 +1017,11 @@ pub(super) async fn exec_run_inner(
             handle.abort();
             let _ = handle.await;
         }
+        let _ = mcp_manager.shutdown_all().await;
         run_res?
     };
 
+    let _ = mcp_manager.shutdown_all().await;
     progress.emit_finish_with_usage(outcome.verified, &outcome.termination, &outcome.usage);
     Ok(outcome)
 }

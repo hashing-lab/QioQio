@@ -239,6 +239,10 @@ pub struct RunArgs {
     #[arg(long = "add-dir")]
     pub add_dirs: Vec<PathBuf>,
 
+    /// Explicit operator-trusted MCP JSON config file(s) (`{"mcpServers": {...}}`, repeatable)
+    #[arg(long = "mcp-config")]
+    pub mcp_configs: Vec<PathBuf>,
+
     /// Execution permission mode (`act` default, `plan` read-only, `auto` non-interactive approval)
     #[arg(long = "work-mode", value_enum, default_value_t = WorkModeArg::Act)]
     pub work_mode: WorkModeArg,

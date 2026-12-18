@@ -56,9 +56,10 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
 use super::frontier_sweep::{FrontierSweepRunner, FrontierSweepTool};
 use super::plugin_configs::{
-    bake_frontier_static_skills, build_m06_sandbox_config, build_m07_post_checks,
-    build_m07_stop_checklist, build_m08_config, build_m09_config, build_m11_runtime_options,
-    build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin, regex_escape_pattern,
+    bake_frontier_static_skills, bake_static_skills_bundle, build_m06_sandbox_config,
+    build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
+    build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin,
+    regex_escape_pattern,
 };
 pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
@@ -823,10 +824,31 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         .flatten(),
                     workspace_root,
                 );
-                let worker_prefix = baked_skills.static_prefix.clone();
-                let skill_cmd_guard = baked_skills.cmd_guard.clone();
-                let static_skill_guard = baked_skills.static_skill_guard.clone();
-                let baked_prohibs = baked_skills.reasoning_prohibitions.clone();
+                let subagent_baked = if !m11_cfg.subagent_force_skills.is_empty() {
+                    Some(bake_static_skills_bundle(
+                        &base_prefix,
+                        progressive_skills_opt.as_deref(),
+                        Some(&m11_cfg.subagent_force_skills),
+                        workspace_root,
+                    ))
+                } else {
+                    None
+                };
+                let worker_prefix = subagent_baked
+                    .as_ref()
+                    .map_or_else(|| baked_skills.static_prefix.clone(), |b| b.static_prefix.clone());
+                let skill_cmd_guard = subagent_baked
+                    .as_ref()
+                    .and_then(|b| b.cmd_guard.clone())
+                    .or_else(|| baked_skills.cmd_guard.clone());
+                let static_skill_guard = subagent_baked
+                    .as_ref()
+                    .and_then(|b| b.static_skill_guard.clone())
+                    .or_else(|| baked_skills.static_skill_guard.clone());
+                let baked_prohibs = subagent_baked.as_ref().map_or_else(
+                    || baked_skills.reasoning_prohibitions.clone(),
+                    |b| b.reasoning_prohibitions.clone(),
+                );
                 baked_frontier_opt = Some(baked_skills);
                 let cfg = MultiAgentOrchestratorConfig {
                     default_model: profile.model.default_model.clone(),
@@ -1294,6 +1316,62 @@ mod web_research_mount_tests {
                 .frontier_worker_static_prefix
                 .contains("FrontierMatrix"),
             "cyber-session baked prefix must not mention FrontierMatrix"
+        );
+    }
+
+    #[test]
+    fn cyber_commander_loads_cleanly_separates_worker_skills_and_enables_steering() {
+        let tmp = TestTempDir::new("cyber_commander");
+        let assembled = assemble_for_scenario("cyber-commander", tmp.path());
+
+        let specs = assembled.tool_registry.read().unwrap().all_specs();
+        let names: BTreeSet<String> = specs.iter().map(|s| s.name.clone()).collect();
+        for required in [
+            "spawn_subagent",
+            "wait_subagent",
+            "steer_subagent",
+            "bash_pty",
+            "read",
+            "write",
+            "todo",
+        ] {
+            assert!(
+                names.contains(required),
+                "cyber-commander must expose {required}"
+            );
+        }
+        for forbidden in [
+            "pump_frontier_wave",
+            "frontier_upsert",
+            "frontier_record_result",
+            "seed_code_surfaces",
+        ] {
+            assert!(
+                !names.contains(forbidden),
+                "cyber-commander must not expose {forbidden}"
+            );
+        }
+        let orch = assembled
+            .orchestrator
+            .as_ref()
+            .expect("cyber-commander must mount m11_multi_agent_orchestrator");
+        assert_eq!(orch.runtime_options().max_concurrent_workers, 6);
+        assert_eq!(orch.runtime_options().subagent_max_steps, 200);
+        assert_eq!(orch.runtime_options().default_hypothesis_timeout_secs, 1800);
+        assert_eq!(orch.runtime_options().subagent_max_token_budget_pct, 50);
+        assert!(
+            orch.config().default_static_prefix.contains("cyber-session"),
+            "worker static prefix must bake subagent_force_skills (cyber-session)"
+        );
+        assert!(
+            !orch.config().default_static_prefix.contains("cyber-commander"),
+            "worker static prefix must stay isolated from top-level commander skill"
+        );
+        assert!(
+            assembled
+                .frontier_worker_static_prefix
+                .contains("cyber-commander"),
+            "top-level commander prefix must include cyber-commander skill"
         );
     }
 

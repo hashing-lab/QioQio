@@ -354,6 +354,9 @@ async fn t3_14_f8_f12_audit_wolfpack_hunter_respects_aiignore_and_devils_advocat
                 target_files: Vec::new(),
                 roster_role: Some("hunter".to_owned()),
                 context_notes: None,
+                work_dir: None,
+                max_wall_secs: None,
+                env: Default::default(),
             },
         )
         .await

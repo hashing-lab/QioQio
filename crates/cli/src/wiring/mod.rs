@@ -30,6 +30,7 @@ pub mod fact_ui;
 pub mod frontier_sweep;
 pub mod llm;
 pub mod llm_chain;
+pub(crate) mod mcp_loader;
 pub(crate) mod model_override;
 pub mod orchestration;
 pub mod plugin_configs;
