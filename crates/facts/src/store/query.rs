@@ -610,3 +610,58 @@ pub(crate) fn catalog_summary(
         .collect();
     Ok(summary)
 }
+
+pub(crate) fn ui_snapshot(
+    conn: &Connection,
+    fact_limit: usize,
+) -> FactResult<crate::dto::FactUiSnapshot> {
+    let lim = if fact_limit == 0 {
+        250
+    } else {
+        fact_limit.min(1000)
+    };
+    let stats = super::scorecard::store_stats(conn, None)?;
+    let scorecard = super::scorecard::list_contributor_stats(conn)?;
+
+    let f_sql = format!("SELECT {FACT_SELECT_COLS} FROM facts ORDER BY updated_at DESC LIMIT ?1");
+    let mut f_stmt = conn.prepare(&f_sql)?;
+    let facts = f_stmt
+        .query_map(params![lim as i64], map_fact_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut e_stmt = conn.prepare(
+        "SELECT id, vault, from_kind, from_id, to_kind, to_id, relation_kind, fidelity,
+                group_key, evidence_id, constraint_keys_json, status, note, properties_json,
+                origin_key, created_at, updated_at
+         FROM relation_edges ORDER BY updated_at DESC LIMIT 400",
+    )?;
+    let edges = e_stmt
+        .query_map([], map_edge_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut a_stmt = conn.prepare(
+        "SELECT id, vault, supersedes_prefix, active_prefix, entity_kind, mutability,
+                fingerprint_json, reason, ledger_version, ext_json, updated_at
+         FROM entity_aliases ORDER BY updated_at DESC LIMIT 120",
+    )?;
+    let aliases = a_stmt
+        .query_map([], map_alias_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut c_stmt = conn.prepare(
+        "SELECT id, vault, fact_id, kind, from_rev, to_rev, actor, reason, diff_json, recorded_at
+         FROM curation_log ORDER BY recorded_at DESC LIMIT 160",
+    )?;
+    let curations = c_stmt
+        .query_map([], map_curation_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(crate::dto::FactUiSnapshot {
+        stats,
+        facts,
+        edges,
+        aliases,
+        curations,
+        scorecard,
+    })
+}

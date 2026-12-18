@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OpenFact Local Fact Cloud</title>
+<style>
+  :root {
+    --bg: #faf7f2; --sidebar: #f1ece5; --surface: #fffcf8; --ink: #22252c;
+    --muted: #656c78; --border: #e2dbd0; --accent: #326da0; --accent-soft: #e3edf5;
+    --ok: #1f7a4c; --ok-bg: #e7f6ee; --warn: #9a5b13; --warn-bg: #fdf3e2;
+    --bad: #b42318; --bad-bg: #fdeceb; --purple: #6246ea; --purple-bg: #efeafd;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  [data-theme="dark"] {
+    --bg: #15181d; --sidebar: #191c21; --surface: #20242b; --ink: #f3ece3;
+    --muted: #9aa3b2; --border: #2e343e; --accent: #78b4e5; --accent-soft: #263748;
+    --ok: #5cd69a; --ok-bg: #173527; --warn: #f0b254; --warn-bg: #362915;
+    --bad: #f2746c; --bad-bg: #3d1c1a; --purple: #b4a3ff; --purple-bg: #29224a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--ink); font-size: 13px; line-height: 1.45; }
+  header { position: sticky; top: 0; z-index: 20; background: var(--sidebar); border-bottom: 1px solid var(--border); padding: 10px 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between; }
+  .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .pill { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--surface); border: 1px solid var(--border); color: var(--ink); }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+  .pill.bad { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+  .pill.purple { background: var(--purple-bg); color: var(--purple); border-color: transparent; }
+  .toolbar { padding: 10px 18px; background: var(--surface); border-bottom: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select, button { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
+  input:focus, select:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+  button { cursor: pointer; font-weight: 600; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.danger { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+  button.ghost { background: transparent; }
+  .tabs { display: flex; gap: 4px; padding: 8px 18px 0; border-bottom: 1px solid var(--border); background: var(--sidebar); }
+  .tab { border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0; padding: 7px 14px; background: transparent; color: var(--muted); cursor: pointer; font-weight: 600; }
+  .tab.active { background: var(--bg); color: var(--ink); border-color: var(--border); margin-bottom: -1px; }
+  main { padding: 16px 18px 40px; }
+  .board { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; align-items: start; }
+  .col { background: var(--sidebar); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+  .col h3 { margin: 0 0 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); display: flex; justify-content: space-between; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; cursor: pointer; transition: border-color 0.15s; }
+  .card:hover { border-color: var(--accent); }
+  .card-title { font-weight: 600; margin-bottom: 4px; }
+  .card-claim { color: var(--muted); font-size: 12px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .meta { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; font-size: 11px; }
+  .badge { padding: 1px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); font-family: var(--mono); font-size: 10px; }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.bad { background: var(--bad-bg); color: var(--bad); }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .mono { font-family: var(--mono); }
+  .split { display: grid; grid-template-columns: 320px 1fr; gap: 14px; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .tree-node { padding: 4px 8px; border-radius: 5px; cursor: pointer; display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; }
+  .tree-node:hover, .tree-node.active { background: var(--accent-soft); color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .drawer-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.35); z-index: 40; display: none; justify-content: flex-end; }
+  .drawer-backdrop.open { display: flex; }
+  .drawer { width: min(620px, 94vw); height: 100%; background: var(--surface); border-left: 1px solid var(--border); padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+  .drawer pre { background: var(--sidebar); border: 1px solid var(--border); padding: 9px; border-radius: 6px; overflow-x: auto; font-family: var(--mono); font-size: 11px; white-space: pre-wrap; margin: 4px 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+  #graph-svg { width: 100%; min-height: 460px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+  .toast { position: fixed; bottom: 16px; right: 16px; background: var(--ink); color: var(--bg); padding: 9px 14px; border-radius: 8px; font-size: 12px; display: none; z-index: 60; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>OpenFact Local Fact Cloud</span>
+    <span class="pill" id="schema-pill">schema —</span>
+  </div>
+  <div class="pill-row" id="stats-pills"></div>
+  <div class="pill-row">
+    <button class="ghost" id="btn-theme" title="Toggle light/dark">Theme</button>
+    <button class="primary" id="btn-refresh">Refresh</button>
+  </div>
+</header>
+
+<div class="toolbar">
+  <input id="q-input" type="search" placeholder="Search symbols, claims, surfaces, aliases..." style="min-width:260px;flex:1" />
+  <select id="vault-select"><option value="">All vaults</option></select>
+  <input id="subject-input" placeholder="Subject" style="width:140px" />
+  <input id="version-input" placeholder="Target version" style="width:140px" />
+  <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="chk-staged" checked /> Staged</label>
+  <label style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="chk-refuted" /> Refuted</label>
+  <button id="btn-search" class="primary">Search</button>
+  <button id="btn-clear" class="ghost">Reset</button>
+</div>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="board">Facts Board</button>
+  <button class="tab" data-tab="tree">Surface Tree</button>
+  <button class="tab" data-tab="graph">Relation Graph</button>
+  <button class="tab" data-tab="curations">Curations &amp; Aliases</button>
+  <button class="tab" data-tab="scorecard">Scorecard &amp; Export</button>
+</nav>
+
+<main>
+  <section id="tab-board" class="tab-view"></section>
+  <section id="tab-tree" class="tab-view" style="display:none"></section>
+  <section id="tab-graph" class="tab-view" style="display:none"></section>
+  <section id="tab-curations" class="tab-view" style="display:none"></section>
+  <section id="tab-scorecard" class="tab-view" style="display:none"></section>
+</main>
+
+<div class="drawer-backdrop" id="drawer-backdrop">
+  <div class="drawer" id="drawer-content"></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+window.__OPENFACT_TOKEN__ = __OPENFACT_TOKEN_JSON__;
+const state = { snapshot: null, searchHits: null, activeTab: 'board', selectedTreePrefix: '', graphRelationFilter: '' };
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  clearTimeout(toast._t); toast._t = setTimeout(() => el.style.display = 'none', 2800);
+}
+async function apiGet(path) {
+  const r = await fetch(path);
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+async function apiAction(body) {
+  const r = await fetch('/api/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-OpenFact-Token': window.__OPENFACT_TOKEN__ },
+    body: JSON.stringify(body)
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function loadSnapshot() {
+  state.snapshot = await apiGet('/api/snapshot');
+  renderHeader();
+  populateVaultSelect();
+  renderActiveTab();
+}
+
+function renderHeader() {
+  const st = state.snapshot.stats;
+  document.getElementById('schema-pill').textContent = `db v${st.db_schema_version} · ledger #${st.ledger_version}`;
+  const verified = (st.by_verification_status.verified || 0) + (st.by_verification_status.independently_reproduced || 0);
+  const staged = st.by_lifecycle.staged || 0;
+  const negs = st.by_kind.negative_finding || 0;
+  document.getElementById('stats-pills').innerHTML = [
+    `<span class="pill">Facts ${st.total_facts}</span>`,
+    `<span class="pill ok">Verified ${verified}</span>`,
+    `<span class="pill purple">Negatives ${negs}</span>`,
+    `<span class="pill warn">Staged ${staged}</span>`,
+    `<span class="pill bad">Contested ${st.contested_count}</span>`,
+    `<span class="pill">Edges ${st.total_edges}</span>`
+  ].join('');
+}
+
+function populateVaultSelect() {
+  const sel = document.getElementById('vault-select');
+  const cur = sel.value;
+  const vaults = Object.keys(state.snapshot.stats.by_vault || {}).sort();
+  sel.innerHTML = `<option value="">All vaults</option>` + vaults.map(v => `<option value="${esc(v)}">${esc(v)} (${state.snapshot.stats.by_vault[v]})</option>`).join('');
+  sel.value = cur;
+}
+
+function currentFacts() {
+  if (state.searchHits) {
+    const out = [];
+    for (const h of [...state.searchHits.verified_and_active, ...state.searchHits.hypotheses, ...state.searchHits.bounded_negative_findings]) {
+      out.push({ fact: h.fact, hit: h });
+    }
+    return out;
+  }
+  const vault = document.getElementById('vault-select').value;
+  const subject = document.getElementById('subject-input').value.trim().toLowerCase();
+  const incStaged = document.getElementById('chk-staged').checked;
+  const incRefuted = document.getElementById('chk-refuted').checked;
+  return (state.snapshot?.facts || [])
+    .filter(f => (!vault || f.vault === vault)
+      && (!subject || (f.scope?.subject || '').toLowerCase().includes(subject))
+      && (incStaged || f.lifecycle !== 'staged')
+      && (incRefuted || f.verification_status !== 'refuted'))
+    .map(fact => ({ fact, hit: null }));
+}
+
+function renderCard(item) {
+  const f = item.fact;
+  const warn = item.hit?.scope_warning ? `<span class="badge warn">${esc(item.hit.scope_warning)}</span>` : '';
+  const gap = f.untested_gap ? `<span class="badge warn">gap</span>` : '';
+  const contested = f.dispute_state === 'contested' ? `<span class="badge bad">CONTESTED</span>` : '';
+  return `<div class="card" onclick="openFact('${esc(f.id)}')">
+    <div class="card-title">${esc(f.title)}</div>
+    <div class="card-claim">${esc(f.claim)}</div>
+    <div class="meta">
+      <span class="badge">${esc(f.vault)}</span>
+      <span class="badge ok">${esc(typeof f.kind === 'string' ? f.kind : JSON.stringify(f.kind))}</span>
+      <span class="badge">${esc(f.verification_status)}</span>
+      ${f.lifecycle === 'staged' ? '<span class="badge warn">staged</span>' : ''}
+      ${contested}${warn}${gap}
+    </div>
+    ${f.surface ? `<div class="meta"><span class="mono" style="color:var(--muted)">${esc(f.surface)}</span></div>` : ''}
+  </div>`;
+}
+
+function renderBoard() {
+  const items = currentFacts();
+  const cols = { verified: [], hypo: [], neg: [], contested: [] };
+  for (const it of items) {
+    const f = it.fact;
+    if (f.dispute_state === 'contested' || f.verification_status === 'refuted' || f.lifecycle === 'retracted' || f.lifecycle === 'superseded') {
+      cols.contested.push(it);
+    } else if (f.kind === 'negative_finding') {
+      cols.neg.push(it);
+    } else if (f.lifecycle === 'staged' || f.verification_status === 'hypothesis' || f.verification_status === 'observed') {
+      cols.hypo.push(it);
+    } else {
+      cols.verified.push(it);
+    }
+  }
+  const colHtml = (title, list) => `<div class="col"><h3><span>${title}</span><span>${list.length}</span></h3>${list.length ? list.map(renderCard).join('') : '<div style="color:var(--muted);font-size:12px">No facts</div>'}</div>`;
+  document.getElementById('tab-board').innerHTML = `<div class="board">
+    ${colHtml('Verified & Active', cols.verified)}
+    ${colHtml('Hypotheses / Observed / Staged', cols.hypo)}
+    ${colHtml('Bounded Negative Findings', cols.neg)}
+    ${colHtml('Contested / Historical', cols.contested)}
+  </div>`;
+}
+
+function renderTree() {
+  const items = currentFacts();
+  const counts = new Map();
+  for (const { fact } of items) {
+    const surf = fact.surface || '(unaddressed)';
+    const segs = surf.split('/').filter(Boolean);
+    let acc = '';
+    if (!segs.length) { counts.set('(unaddressed)', (counts.get('(unaddressed)') || 0) + 1); }
+    for (const s of segs) {
+      acc = acc ? `${acc}/${s}` : s;
+      counts.set(acc, (counts.get(acc) || 0) + 1);
+    }
+  }
+  const prefixes = [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const filtered = items.filter(({ fact }) => !state.selectedTreePrefix || (fact.surface || '(unaddressed)').startsWith(state.selectedTreePrefix));
+  document.getElementById('tab-tree').innerHTML = `<div class="split">
+    <div class="panel">
+      <div class="tree-node ${!state.selectedTreePrefix ? 'active' : ''}" onclick="selectTree('')"><span>All surfaces</span><span>${items.length}</span></div>
+      ${prefixes.map(([p, c]) => `<div class="tree-node ${state.selectedTreePrefix === p ? 'active' : ''}" style="padding-left:${8 + (p.split('/').length - 1) * 12}px" onclick="selectTree('${esc(p)}')"><span>${esc(p)}</span><span>${c}</span></div>`).join('')}
+    </div>
+    <div class="panel">${filtered.map(renderCard).join('') || '<div style="color:var(--muted)">No facts match prefix</div>'}</div>
+  </div>`;
+}
+window.selectTree = (p) => { state.selectedTreePrefix = p; renderTree(); };
+
+function renderGraph() {
+  const factsById = new Map((state.snapshot.facts || []).map(f => [f.id, f]));
+  const allEdges = state.snapshot.edges || [];
+  const relTypes = [...new Set(allEdges.map(e => typeof e.relation_kind === 'string' ? e.relation_kind : JSON.stringify(e.relation_kind)))].sort();
+  const edges = state.graphRelationFilter ? allEdges.filter(e => String(e.relation_kind) === state.graphRelationFilter) : allEdges;
+  const nodeIds = [...new Set(edges.flatMap(e => [e.from_id, e.to_id]))];
+  const cols = 3, colW = 280, rowH = 88;
+  const pos = new Map();
+  nodeIds.forEach((id, idx) => {
+    const col = idx % cols, row = Math.floor(idx / cols);
+    pos.set(id, { x: 40 + col * colW, y: 40 + row * rowH });
+  });
+  const svgW = Math.max(900, cols * colW + 80);
+  const svgH = Math.max(440, Math.ceil(nodeIds.length / cols) * rowH + 100);
+  const edgeSvg = edges.map(e => {
+    const a = pos.get(e.from_id), b = pos.get(e.to_id);
+    if (!a || !b) return '';
+    const mx = (a.x + b.x) / 2 + 110, my = (a.y + b.y) / 2 + 24;
+    const lbl = e.group_key ? `${e.relation_kind} [AND:${e.group_key}]` : `${e.relation_kind}`;
+    return `<g><line x1="${a.x + 110}" y1="${a.y + 26}" x2="${b.x + 110}" y2="${b.y + 26}" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="${e.group_key ? '5,3' : ''}" />
+      <text x="${mx}" y="${my - 4}" fill="var(--muted)" font-size="10" text-anchor="middle">${esc(lbl)}</text></g>`;
+  }).join('');
+  const nodeSvg = nodeIds.map(id => {
+    const p = pos.get(id), f = factsById.get(id);
+    const label = f ? f.title.slice(0, 28) : id.slice(0, 24);
+    return `<g style="cursor:pointer" onclick="openFact('${esc(id)}')">
+      <rect x="${p.x}" y="${p.y}" width="220" height="52" rx="8" fill="var(--surface)" stroke="var(--border)" stroke-width="1.5" />
+      <text x="${p.x + 10}" y="${p.y + 21}" fill="var(--ink)" font-size="12" font-weight="600">${esc(label)}</text>
+      <text x="${p.x + 10}" y="${p.y + 39}" fill="var(--muted)" font-size="10">${esc(f ? f.verification_status : 'external node')}</text>
+    </g>`;
+  }).join('');
+  document.getElementById('tab-graph').innerHTML = `<div class="panel">
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;align-items:center">
+      <button class="${!state.graphRelationFilter ? 'primary' : 'ghost'}" onclick="filterGraph('')">All (${allEdges.length})</button>
+      ${relTypes.map(r => `<button class="${state.graphRelationFilter === r ? 'primary' : 'ghost'}" onclick="filterGraph('${esc(r)}')">${esc(r)}</button>`).join('')}
+    </div>
+    ${nodeIds.length ? `<svg id="graph-svg" viewBox="0 0 ${svgW} ${svgH}">${edgeSvg}${nodeSvg}</svg>` : '<div style="color:var(--muted)">No relation edges recorded yet.</div>'}
+  </div>`;
+}
+window.filterGraph = (r) => { state.graphRelationFilter = r; renderGraph(); };
+
+function renderCurations() {
+  const cur = state.snapshot.curations || [];
+  const aliases = state.snapshot.aliases || [];
+  document.getElementById('tab-curations').innerHTML = `<div class="split">
+    <div class="panel">
+      <h3 style="margin-top:0">Entity Aliases (${aliases.length})</h3>
+      <table><thead><tr><th>Supersedes</th><th>Active Prefix</th><th>Vault</th></tr></thead><tbody>
+      ${aliases.map(a => `<tr><td class="mono">${esc(a.supersedes_prefix)}</td><td class="mono">${esc(a.active_prefix)}</td><td>${esc(a.vault)}</td></tr>`).join('') || '<tr><td colspan="3" style="color:var(--muted)">No aliases</td></tr>'}
+      </tbody></table>
+    </div>
+    <div class="panel">
+      <h3 style="margin-top:0">Append-Only Curation Log (${cur.length})</h3>
+      <table><thead><tr><th>Time</th><th>Action</th><th>Fact</th><th>Reason</th></tr></thead><tbody>
+      ${cur.map(c => `<tr><td class="mono">${esc(c.created_at.slice(0,19))}</td><td><span class="badge">${esc(c.action)}</span></td><td class="mono"><a href="#" onclick="openFact('${esc(c.fact_id)}');return false">${esc(c.fact_id)}</a></td><td>${esc(c.reason)}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">No curation events</td></tr>'}
+      </tbody></table>
+    </div>
+  </div>`;
+}
+
+function renderScorecard() {
+  const sc = state.snapshot.scorecard || [];
+  document.getElementById('tab-scorecard').innerHTML = `<div class="split">
+    <div class="panel">
+      <h3 style="margin-top:0">Outcome-Grounded Contributor Scorecard</h3>
+      <table><thead><tr><th>Contributor</th><th>Recorded</th><th>Verified</th><th>Helpful</th><th>Breakthrough</th><th>Contested/Refuted</th></tr></thead><tbody>
+      ${sc.map(s => `<tr><td class="mono">${esc(s.contributor_id)}</td><td>${s.facts_recorded}</td><td>${s.facts_verified}</td><td>${s.helpful_yield_count}</td><td>${s.breakthrough_count}</td><td>${s.contested_count}/${s.refuted_count}</td></tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">No contributor metrics yet</td></tr>'}
+      </tbody></table>
+    </div>
+    <div class="panel">
+      <h3 style="margin-top:0">Export &amp; Redaction Dry-Run Preview</h3>
+      <p style="color:var(--muted);margin-top:0">Preview shareable pack contents and M10 secret/local-path redaction before exporting or pushing.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <label><input type="checkbox" id="exp-int" /> Include Internal</label>
+        <label><input type="checkbox" id="exp-priv" /> Include Private</label>
+        <button class="primary" onclick="runExportDryRun()">Run Dry-Run Preview</button>
+      </div>
+      <pre id="export-preview" style="min-height:140px;background:var(--sidebar);padding:10px;border-radius:6px;font-family:var(--mono);font-size:11px;overflow:auto">Click "Run Dry-Run Preview" to inspect redacted pack summary.</pre>
+    </div>
+  </div>`;
+}
+
+window.runExportDryRun = async () => {
+  try {
+    const rep = await apiAction({
+      action: 'export_dry_run',
+      include_internal: document.getElementById('exp-int').checked,
+      include_private: document.getElementById('exp-priv').checked
+    });
+    document.getElementById('export-preview').textContent = JSON.stringify(rep, null, 2);
+    toast(`Dry-run: ${rep.exported_facts} shareable facts, ${rep.redaction.fields_redacted} fields redacted`);
+  } catch (e) { toast(`Dry-run failed: ${e.message}`); }
+};
+
+window.openFact = async (id) => {
+  try {
+    const d = await apiGet(`/api/fact/${encodeURIComponent(id)}`);
+    const f = d.fact;
+    document.getElementById('drawer-content').innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span class="mono" style="color:var(--muted)">${esc(f.id)}</span>
+        <button class="ghost" onclick="closeDrawer()">Close</button>
+      </div>
+      <h2 style="margin:0">${esc(f.title)}</h2>
+      <div class="meta">
+        <span class="badge">${esc(f.vault)}</span>
+        <span class="badge">${esc(f.visibility)}</span>
+        <span class="badge ok">${esc(f.verification_status)}</span>
+        <span class="badge">${esc(f.lifecycle)}</span>
+        <span class="badge">lineages: ${d.independent_lineages}</span>
+      </div>
+      <div><strong>Claim</strong><pre>${esc(f.claim)}</pre></div>
+      ${f.excerpt ? `<div><strong>Excerpt</strong><pre>${esc(f.excerpt)}</pre></div>` : ''}
+      <div><strong>Scope &amp; Addressing</strong><pre>${esc(JSON.stringify({ surface: f.surface, aspect: f.dimension, sub_anchors: f.sub_anchors, scope: f.scope }, null, 2))}</pre></div>
+      ${(f.tested_scope || f.untested_gap || f.closure_proof) ? `<div><strong>Epistemic Gate</strong><pre>${esc(JSON.stringify({ closure_proof: f.closure_proof, tested_scope: f.tested_scope, untested_gap: f.untested_gap, outcome_class: f.outcome_class }, null, 2))}</pre></div>` : ''}
+      <div><strong>Evidence (${d.evidence.length})</strong><pre>${esc(JSON.stringify(d.evidence, null, 2))}</pre></div>
+      <div><strong>Edges (${d.edges.length})</strong><pre>${esc(JSON.stringify(d.edges, null, 2))}</pre></div>
+      <div class="actions">
+        ${f.lifecycle === 'staged' ? `<button class="primary" onclick="curate('${esc(f.id)}','approve_staged',true)">Approve &amp; Verify</button>` : ''}
+        <button onclick="curate('${esc(f.id)}','verify')">Mark Verified</button>
+        <button onclick="curate('${esc(f.id)}','promote')">Promote to global</button>
+        <button class="danger" onclick="curate('${esc(f.id)}','retract')">Retract</button>
+      </div>`;
+    document.getElementById('drawer-backdrop').classList.add('open');
+  } catch (e) { toast(`Failed to load fact: ${e.message}`); }
+};
+
+window.closeDrawer = () => document.getElementById('drawer-backdrop').classList.remove('open');
+document.getElementById('drawer-backdrop').addEventListener('click', e => { if (e.target.id === 'drawer-backdrop') closeDrawer(); });
+
+window.curate = async (factId, action, markVerified = false) => {
+  try {
+    await apiAction({ action, fact_id: factId, mark_verified: markVerified, target_vault: 'global' });
+    toast(`Action '${action}' applied to ${factId}`);
+    await loadSnapshot();
+    await openFact(factId);
+  } catch (e) { toast(`Action failed: ${e.message}`); }
+};
+
+function renderActiveTab() {
+  document.querySelectorAll('.tab-view').forEach(el => el.style.display = 'none');
+  document.getElementById(`tab-${state.activeTab}`).style.display = 'block';
+  if (state.activeTab === 'board') renderBoard();
+  if (state.activeTab === 'tree') renderTree();
+  if (state.activeTab === 'graph') renderGraph();
+  if (state.activeTab === 'curations') renderCurations();
+  if (state.activeTab === 'scorecard') renderScorecard();
+}
+
+document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  state.activeTab = btn.dataset.tab;
+  renderActiveTab();
+}));
+
+async function runSearch() {
+  const q = document.getElementById('q-input').value.trim();
+  const vault = document.getElementById('vault-select').value;
+  const subject = document.getElementById('subject-input').value.trim();
+  const version = document.getElementById('version-input').value.trim();
+  if (!q && !version) { state.searchHits = null; renderActiveTab(); return; }
+  const qs = new URLSearchParams();
+  if (q) qs.set('q', q);
+  if (vault) qs.set('vault', vault);
+  if (subject) qs.set('subject', subject);
+  if (version) qs.set('version', version);
+  if (document.getElementById('chk-staged').checked) qs.set('include_staged', '1');
+  if (document.getElementById('chk-refuted').checked) qs.set('include_refuted', '1');
+  state.searchHits = await apiGet(`/api/search?${qs.toString()}`);
+  renderActiveTab();
+}
+
+document.getElementById('btn-search').addEventListener('click', runSearch);
+document.getElementById('q-input').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch(); });
+document.getElementById('btn-clear').addEventListener('click', () => {
+  document.getElementById('q-input').value = '';
+  document.getElementById('subject-input').value = '';
+  document.getElementById('version-input').value = '';
+  document.getElementById('vault-select').value = '';
+  state.searchHits = null;
+  renderActiveTab();
+});
+document.getElementById('btn-refresh').addEventListener('click', () => { state.searchHits = null; loadSnapshot(); });
+document.getElementById('btn-theme').addEventListener('click', () => {
+  const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+});
+
+loadSnapshot().catch(e => toast(`Load error: ${e.message}`));
+</script>
+</body>
+</html>

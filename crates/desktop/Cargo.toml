@@ -17,6 +17,7 @@ gpui-kit = "=0.11.0"
 qioqio-contract = { workspace = true }
 qioqio-core = { workspace = true }
 qioqio-daemon = { workspace = true }
+qioqio-facts = { workspace = true }
 qioqio-platform = { workspace = true }
 qioqio-plugins = { workspace = true }
 qioqio-profiles = { workspace = true }

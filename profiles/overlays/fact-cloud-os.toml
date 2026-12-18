@@ -1,0 +1,13 @@
+# Opt-in Layer-4 overlay enabling M15 Local Fact Cloud for long-horizon OS / system-component research.
+# Usage: qioqio-harness run --profile code-audit --profile-overlay profiles/overlays/fact-cloud-os.toml ...
+
+[plugins.enabled]
+"$append" = ["m15_fact_cloud"]
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/os-internals"]
+write_vault = "domain/os-internals"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = true

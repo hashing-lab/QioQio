@@ -17,10 +17,12 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentStartContext, CoreResult, Durability, HarnessPlugin, HookDecision, PluginContext,
-    PluginMetadata, Tool,
+    AgentRunOutcome, AgentStartContext, CoreResult, Durability, HarnessPlugin, HookDecision,
+    PluginContext, PluginMetadata, Tool,
 };
-use qioqio_facts::{FactStore, QueryStatus};
+use qioqio_facts::{
+    FactStore, M14HarvestOptions, QueryStatus, Visibility, harvest_from_m14_blackboard,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::m10_safety_guard::Redactor;
@@ -38,6 +40,8 @@ pub struct FactCloudPluginConfig {
     pub subject_hint: Option<String>,
     /// When true, hard-blocks opening any facts store nested inside the target workspace/work_dir.
     pub untrusted_repo: bool,
+    /// When true, performs a read-only harvest from an M14 `blackboard.db` at session completion.
+    pub auto_harvest_m14_on_stop: bool,
 }
 
 impl Default for FactCloudPluginConfig {
@@ -51,6 +55,7 @@ impl Default for FactCloudPluginConfig {
             allow_agent_writes: true,
             subject_hint: None,
             untrusted_repo: false,
+            auto_harvest_m14_on_stop: false,
         }
     }
 }
@@ -227,5 +232,58 @@ impl HarnessPlugin for FactCloudPlugin {
         let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
         start.static_system_prefix.push_str(&clipped);
         Ok(HookDecision::Continue)
+    }
+
+    async fn after_agent(
+        &self,
+        ctx: &PluginContext,
+        _outcome: &mut AgentRunOutcome,
+    ) -> CoreResult<()> {
+        if !self.config.auto_harvest_m14_on_stop {
+            return Ok(());
+        }
+        let explicit_bb = ctx
+            .metadata
+            .get("m14_blackboard_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let candidate_bb = match explicit_bb {
+            Some(p) => Some(p),
+            None if !self.config.untrusted_repo => {
+                let p = ctx.work_dir.join(".qioqio").join("blackboard.db");
+                p.exists().then_some(p)
+            }
+            None => None,
+        };
+        let Some(bb_path) = candidate_bb else {
+            return Ok(());
+        };
+        if !bb_path.exists() {
+            return Ok(());
+        }
+        if self.config.untrusted_repo
+            && (is_nested_inside(&bb_path, &ctx.workspace_root)
+                || is_nested_inside(&bb_path, &ctx.work_dir))
+        {
+            return Ok(());
+        }
+        if let Ok(store) = self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
+            let _ = harvest_from_m14_blackboard(
+                store,
+                &bb_path,
+                &M14HarvestOptions {
+                    target_vault: self.config.write_vault.clone(),
+                    subject: self.config.subject_hint.clone().unwrap_or_default(),
+                    component: String::new(),
+                    version_range: String::new(),
+                    visibility: Visibility::Private,
+                    activate_invariants: false,
+                    session_label: ctx.session_id.to_string(),
+                },
+            );
+        }
+        Ok(())
     }
 }

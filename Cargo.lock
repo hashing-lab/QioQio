@@ -7081,6 +7081,7 @@ dependencies = [
  "qioqio-contract",
  "qioqio-core",
  "qioqio-daemon",
+ "qioqio-facts",
  "qioqio-gateway-daemon",
  "qioqio-platform",
  "qioqio-plugins",

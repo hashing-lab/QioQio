@@ -25,6 +25,8 @@ pub mod eval_cmd;
 pub mod exec_run;
 pub mod external_exec;
 pub mod fact_cmd;
+pub mod fact_sync;
+pub mod fact_ui;
 pub mod frontier_sweep;
 pub mod llm;
 pub mod llm_chain;

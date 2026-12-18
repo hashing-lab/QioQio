@@ -396,3 +396,99 @@ fn m14_blackboard_harvest_and_legacy_importers_work_end_to_end() {
     assert_eq!(loaded_md.vault, "domain/db");
     assert_eq!(loaded_md.excerpt.as_deref(), Some("SHOW max_wal_size;"));
 }
+
+#[tokio::test]
+async fn git_remote_sync_pushes_and_pulls_pack_via_local_bare_repo_and_ui_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare_repo = tmp.path().join("facts-remote.git");
+    let init = std::process::Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&bare_repo)
+        .output()
+        .expect("git init --bare");
+    assert!(
+        init.status.success(),
+        "git init --bare failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let src = FactStore::open_in_memory().unwrap();
+    let (f1, _) = src
+        .record_fact(make_fact(
+            "domain/os",
+            Visibility::Shareable,
+            FactKind::Mechanism,
+            "IPC handle table growth invariant",
+            "Handle slots grow geometrically with power-of-two pages.",
+            "kernel::ipc::HandleTable",
+        ))
+        .unwrap();
+    let (f2, _) = src
+        .record_fact(make_fact(
+            "domain/os",
+            Visibility::Shareable,
+            FactKind::Observation,
+            "Slot reuse FIFO ordering",
+            "Freed slots recycle after grace epoch.",
+            "kernel::ipc::FreeList",
+        ))
+        .unwrap();
+    src.add_edge(NewEdgeInput {
+        vault: "domain/os".to_owned(),
+        from_kind: NodeKind::Fact,
+        from_id: f1.id.clone(),
+        to_kind: NodeKind::Fact,
+        to_id: f2.id.clone(),
+        relation_kind: RelationKind::Enables,
+        fidelity: EdgeFidelity::Direct,
+        group_key: Some("ipc-chain".to_owned()),
+        evidence_id: None,
+        constraint_keys: vec![],
+        status: EdgeStatus::Active,
+        note: "growth precedes reuse".to_owned(),
+        properties: BTreeMap::new(),
+        origin_key: "alice".to_owned(),
+    })
+    .unwrap();
+
+    // Verify ui_snapshot exposes stats, facts, edges, and curations cleanly
+    let snap = src.ui_snapshot(50).unwrap();
+    assert_eq!(snap.stats.total_facts, 2);
+    assert_eq!(snap.facts.len(), 2);
+    assert_eq!(snap.edges.len(), 1);
+    assert_eq!(snap.edges[0].group_key.as_deref(), Some("ipc-chain"));
+
+    // Export deterministic Dir pack and push via GitRemoteSync to local bare repo
+    let pack_out = tmp.path().join("pack_dir");
+    export_pack(
+        &src,
+        &pack_out,
+        &ExportOptions {
+            vaults: vec!["domain/os".to_owned()],
+            format: PackFormat::Dir,
+            ..Default::default()
+        },
+        &DefaultPackRedactor::strict(),
+    )
+    .unwrap();
+
+    let sync = GitRemoteSync::default();
+    let target = RemoteTarget {
+        name: "origin".to_owned(),
+        endpoint: bare_repo.to_string_lossy().into_owned(),
+        namespace: Some("team/os-research".to_owned()),
+    };
+    let push_rec = sync.push_pack(&pack_out, &target).await.unwrap();
+    assert!(push_rec.remote_ref.contains("packs/team/os-research"));
+    assert!(push_rec.uploaded_bytes > 0);
+
+    // Pull back from the bare repo into a fresh store
+    let pulled_dir = tmp.path().join("pulled_pack");
+    let pull_rec = sync.pull_pack(&target, None, &pulled_dir).await.unwrap();
+    assert_eq!(pull_rec.records_fetched, 2);
+
+    let dst = FactStore::open_in_memory().unwrap();
+    let imp = import_pack(&dst, &pulled_dir, &ImportOptions::default()).unwrap();
+    assert_eq!(imp.facts_inserted, 2);
+    assert_eq!(imp.edges_inserted, 1);
+}

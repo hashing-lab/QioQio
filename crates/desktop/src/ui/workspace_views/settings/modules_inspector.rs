@@ -678,6 +678,12 @@ pub(super) fn render_module_inspector(
                             )
                         })),
                 )
+                // 2.5 Native GPUI Live Inspector for M15 Local Fact Cloud
+                .when(spec.id == "m15_fact_cloud", |col| {
+                    col.child(super::fact_cloud_inspector::render_fact_cloud_live_section(
+                        app_state, locale, palette,
+                    ))
+                })
                 // 3. Technical Specs & Effective TOML Preview
                 .child(
                     v_flex()

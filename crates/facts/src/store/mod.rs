@@ -191,6 +191,12 @@ impl FactStore {
         scorecard::store_stats(&conn, vault_filter)
     }
 
+    /// Returns a bounded read-only UI snapshot (facts, edges, aliases, curations, scorecard, stats).
+    pub fn ui_snapshot(&self, fact_limit: usize) -> FactResult<crate::dto::FactUiSnapshot> {
+        let conn = self.lock_conn()?;
+        query::ui_snapshot(&conn, fact_limit)
+    }
+
     /// Rebuilds the derived Contentless FTS5 index losslessly from canonical `facts` rows.
     pub fn rebuild_fts(&self) -> FactResult<usize> {
         let mut conn = self.lock_conn()?;

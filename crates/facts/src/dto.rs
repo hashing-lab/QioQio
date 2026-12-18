@@ -401,3 +401,14 @@ pub struct FactStoreStats {
 pub fn is_contested(state: DisputeState) -> bool {
     state == DisputeState::Contested
 }
+
+/// Complete read-only UI snapshot powering both `qioqio-harness fact ui` and native GPUI views.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FactUiSnapshot {
+    pub stats: FactStoreStats,
+    pub facts: Vec<FactRecord>,
+    pub edges: Vec<RelationEdge>,
+    pub aliases: Vec<EntityAlias>,
+    pub curations: Vec<CurationEvent>,
+    pub scorecard: Vec<crate::model::ContributorStats>,
+}

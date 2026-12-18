@@ -151,6 +151,12 @@ pub enum FactCommand {
     /// Rebuild the derived Contentless FTS5 index losslessly from canonical facts
     #[command(name = "rebuild-fts")]
     RebuildFts,
+    /// Export and push a redacted OpenFact Pack to a Git repository or HTTP endpoint
+    Push(Box<FactPushArgs>),
+    /// Pull and conflict-safely import an OpenFact Pack from a Git repository or HTTP endpoint
+    Pull(Box<FactPullArgs>),
+    /// Launch a local loopback-only interactive web UI for browsing, graphing, and curating facts
+    Ui(FactUiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -254,4 +260,78 @@ pub struct FactMcpArgs {
     /// Caller attribution label
     #[arg(long, default_value = "mcp_client")]
     pub caller: String,
+}
+
+#[derive(Debug, Args)]
+pub struct FactPushArgs {
+    /// Destination Git repository (local path or URL) or HTTP/HTTPS PUT endpoint
+    pub target: String,
+    /// Transport override: git | http (auto-detected if omitted)
+    #[arg(long)]
+    pub mode: Option<String>,
+    /// Pack namespace under packs/<namespace>/ (Git mode)
+    #[arg(long, default_value = "default")]
+    pub namespace: String,
+    /// Restrict export to vault(s) (repeatable; empty = all vaults)
+    #[arg(long = "vault")]
+    pub vaults: Vec<String>,
+    /// Optional RFC3339 lower bound for incremental delta push
+    #[arg(long)]
+    pub since: Option<String>,
+    #[arg(long = "include-internal")]
+    pub include_internal: bool,
+    #[arg(long = "include-private")]
+    pub include_private: bool,
+    #[arg(long)]
+    pub publisher: Option<String>,
+    /// Commit locally in Git repository without running `git push`
+    #[arg(long = "no-git-push")]
+    pub no_git_push: bool,
+    #[arg(long = "git-remote", default_value = "origin")]
+    pub git_remote: String,
+    #[arg(long = "git-branch")]
+    pub git_branch: Option<String>,
+    /// Environment variable holding Bearer token for HTTP mode
+    #[arg(long = "token-env")]
+    pub token_env: Option<String>,
+    /// Preview export & redaction report without pushing
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FactPullArgs {
+    /// Source Git repository (local path or URL) or HTTP/HTTPS GET endpoint
+    pub source: String,
+    /// Transport override: git | http (auto-detected if omitted)
+    #[arg(long)]
+    pub mode: Option<String>,
+    /// Pack namespace under packs/<namespace>/ (Git mode)
+    #[arg(long, default_value = "default")]
+    pub namespace: String,
+    /// Override target vault during import
+    #[arg(long = "target-vault")]
+    pub target_vault: Option<String>,
+    /// Skip `git pull --ff-only` when reading an existing local Git clone
+    #[arg(long = "no-git-pull")]
+    pub no_git_pull: bool,
+    /// Environment variable holding Bearer token for HTTP mode
+    #[arg(long = "token-env")]
+    pub token_env: Option<String>,
+    /// Preview import conflicts & counts without mutating the local store
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FactUiArgs {
+    /// Loopback bind address (non-loopback hosts are strictly rejected)
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// TCP port to listen on (0 selects an ephemeral port)
+    #[arg(long, default_value_t = 8765)]
+    pub port: u16,
+    /// Maximum facts loaded in initial snapshot payload
+    #[arg(long = "fact-limit", default_value_t = 250)]
+    pub fact_limit: usize,
 }

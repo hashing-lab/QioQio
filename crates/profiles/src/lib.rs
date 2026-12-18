@@ -29,7 +29,7 @@ pub use schema::{
     M05ContextHygieneConfig, M06SandboxIsolationConfig, M07DeterministicVerifierConfig,
     M08CleanCriticConfig, M09ModelRouterConfig, M10SafetyGuardConfig,
     M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig, M13OutputCompressorConfig,
-    M14FrontierLedgerConfig, MinEffortFloorScope, ModelDefaultsConfig, ModelInferenceOverride,
+    M14FrontierLedgerConfig, M15FactCloudConfig, MinEffortFloorScope, ModelDefaultsConfig, ModelInferenceOverride,
     NetworkPolicy, PluginConfigs, PluginsConfig, ProfileConfig, ReasoningGuardOverride,
     ReasoningGuardOverrideSpec, ReasoningGuardTierOverride, ReasoningSandwichConfig,
     ReasoningSupervisorOverrideSpec, RoleBinding,

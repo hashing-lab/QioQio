@@ -53,6 +53,7 @@ async fn m15_plugin_tools_end_to_end_and_before_agent_hint() {
         allow_agent_writes: true,
         subject_hint: None,
         untrusted_repo: false,
+        auto_harvest_m14_on_stop: false,
     });
 
     let tools = plugin.tools();
@@ -127,6 +128,7 @@ async fn m15_blocks_workspace_nested_facts_dir_in_untrusted_repo_mode() {
         allow_agent_writes: false,
         subject_hint: None,
         untrusted_repo: true,
+        auto_harvest_m14_on_stop: false,
     });
 
     // Read-only mode omits write tools
@@ -138,4 +140,73 @@ async fn m15_blocks_workspace_nested_facts_dir_in_untrusted_repo_mode() {
         .unwrap();
     assert!(res.is_error);
     assert!(res.content.contains("untrusted workspace"));
+}
+
+#[tokio::test]
+async fn m15_after_agent_auto_harvests_m14_blackboard_when_enabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let facts_dir = tmp.path().join("facts_home");
+    let ws = tmp.path().join("workspace");
+    let bb_dir = ws.join(".qioqio");
+    std::fs::create_dir_all(&bb_dir).unwrap();
+    let bb_path = bb_dir.join("blackboard.db");
+
+    {
+        let conn = rusqlite::Connection::open(&bb_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bb_entries (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                author TEXT,
+                updated_at TEXT,
+                updated_at_micros INTEGER
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bb_entries VALUES (?1, ?2, ?3, ?4, 1)",
+            (
+                "frontier/invariant/inv_auto",
+                json!({
+                    "key": "session_limit",
+                    "rule": "Parser rejects frames larger than 32 KiB.",
+                    "retired": false
+                })
+                .to_string(),
+                "synth",
+                "2026-12-18T00:00:00Z",
+            ),
+        )
+        .unwrap();
+    }
+
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["global".to_owned(), "engagement/auto".to_owned()],
+        write_vault: "engagement/auto".to_owned(),
+        inject_session_hint: false,
+        max_hint_chars: 1200,
+        allow_agent_writes: true,
+        subject_hint: Some("demo-parser".to_owned()),
+        untrusted_repo: false,
+        auto_harvest_m14_on_stop: true,
+    });
+
+    let pctx = test_plugin_ctx(&ws);
+    let mut outcome = qioqio_core::AgentRunOutcome {
+        task_id: qioqio_core::TaskId::new(),
+        agent_id: pctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        final_output: "done".to_owned(),
+        steps: 1,
+        usage: qioqio_core::TokenUsage::default(),
+        head_event_id: None,
+        verified: true,
+        termination: qioqio_core::RunTermination::Completed,
+    };
+    plugin.after_agent(&pctx, &mut outcome).await.unwrap();
+
+    let store = qioqio_facts::FactStore::open_dir(&facts_dir).unwrap();
+    let stats = store.stats(Some("engagement/auto")).unwrap();
+    assert_eq!(stats.total_facts, 1);
 }

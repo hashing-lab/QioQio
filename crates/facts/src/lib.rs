@@ -13,6 +13,7 @@ pub mod scoring;
 pub mod store;
 pub mod surface;
 pub mod sync;
+pub mod sync_git;
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ mod tests_pack_harvest;
 
 pub use dto::{
     AdditiveBreakdown, AndPrerequisiteGroup, CatalogSummary, FactDetail, FactGraphResult,
-    FactQuery, FactSearchHit, FactSearchResponse, FactStoreStats, FeedbackOutcome,
+    FactQuery, FactSearchHit, FactSearchResponse, FactStoreStats, FactUiSnapshot, FeedbackOutcome,
     MultiplicativeBreakdown, NewAliasInput, NewEdgeInput, NewEvidenceInput, NewFactInput,
     QueryStatus, ReviseAction, ReviseFactOutcome, ReviseFactRequest, ScoreBreakdown,
 };
@@ -52,3 +53,4 @@ pub use surface::{
     sanitize_fts5_query,
 };
 pub use sync::{NoopRemoteSync, PullReceipt, PushReceipt, RemoteSync, RemoteTarget};
+pub use sync_git::GitRemoteSync;

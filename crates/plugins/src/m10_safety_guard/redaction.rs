@@ -123,6 +123,22 @@ impl Redactor {
         out
     }
 
+    /// Synchronous best-effort redaction (safe on any Tokio runtime flavor, including `current_thread`).
+    pub fn redact_str_sync(&self, raw: &str) -> String {
+        let mut out = raw.to_owned();
+        if let Ok(guard) = self.literals.try_read() {
+            for lit in guard.iter() {
+                if !lit.is_empty() && out.contains(lit.as_str()) {
+                    out = out.replace(lit.as_str(), "[REDACTED]");
+                }
+            }
+        }
+        for re in &self.secret_regexes {
+            out = re.replace_all(&out, "[REDACTED]").into_owned();
+        }
+        out
+    }
+
     pub async fn redact_value(&self, val: Value) -> Value {
         match val {
             Value::String(s) => Value::String(self.redact_str(&s).await),

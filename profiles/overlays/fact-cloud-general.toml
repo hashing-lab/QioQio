@@ -1,0 +1,13 @@
+# Opt-in Layer-4 overlay enabling M15 Local Fact Cloud for general software engineering & systems work.
+# Usage: qioqio-harness run --profile software-dev --profile-overlay profiles/overlays/fact-cloud-general.toml ...
+
+[plugins.enabled]
+"$append" = ["m15_fact_cloud"]
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/engineering"]
+write_vault = "domain/engineering"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = false

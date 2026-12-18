@@ -344,10 +344,9 @@ pub async fn exec_fact(args: FactArgs) -> Result<Value> {
                 other => bail!("unsupported export format '{other}' (expected 'dir' or 'archive')"),
             };
             let m10 = Redactor::new(&[]);
-            let rt = tokio::runtime::Handle::current();
             let redactor = CompositeRedactor {
                 base: DefaultPackRedactor::strict(),
-                extra: move |s: &str| tokio::task::block_in_place(|| rt.block_on(m10.redact_str(s))),
+                extra: move |s: &str| m10.redact_str_sync(s),
             };
             let rep = export_pack(
                 &store,
@@ -395,6 +394,9 @@ pub async fn exec_fact(args: FactArgs) -> Result<Value> {
             let rebuilt = store.rebuild_fts()?;
             Ok(json!({ "rebuilt_facts": rebuilt, "facts_dir": dir }))
         }
+        FactCommand::Push(boxed) => crate::wiring::fact_sync::exec_fact_push(&store, *boxed).await,
+        FactCommand::Pull(boxed) => crate::wiring::fact_sync::exec_fact_pull(&store, *boxed).await,
+        FactCommand::Ui(ui_args) => crate::wiring::fact_ui::exec_fact_ui(store, ui_args).await,
     }
 }
 

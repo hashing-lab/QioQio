@@ -3,6 +3,7 @@ use super::*;
 mod about;
 mod appearance;
 mod environment_and_models;
+mod fact_cloud_inspector;
 mod font_picker;
 pub(crate) mod modules;
 mod modules_inspector;

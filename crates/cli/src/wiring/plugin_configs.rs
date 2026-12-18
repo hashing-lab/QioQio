@@ -608,6 +608,7 @@ pub(crate) fn build_m15_plugin(
         allow_agent_writes: m15.allow_agent_writes,
         subject_hint: m15.subject_hint.clone(),
         untrusted_repo,
+        auto_harvest_m14_on_stop: m15.auto_harvest_m14_on_stop,
     };
     Arc::new(FactCloudPlugin::new(cfg))
 }
