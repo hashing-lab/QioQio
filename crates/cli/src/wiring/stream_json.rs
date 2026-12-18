@@ -20,7 +20,8 @@ use crate::interactive::turn_exec::NativeStreamObserver;
 use crate::policy::SecretRedactor;
 
 pub async fn exec_run_stream_json(args: RunArgs) -> Result<AgentRunOutcome> {
-    exec_run_stream_json_inner(args, None, true).await
+    let resume_log = args.resume.clone();
+    exec_run_stream_json_inner(args, resume_log, true).await
 }
 
 pub async fn exec_run_stream_json_with_resume(
@@ -29,7 +30,8 @@ pub async fn exec_run_stream_json_with_resume(
 ) -> Result<AgentRunOutcome> {
     // Conversational `chat --print --output-format stream-json` matches interactive `chat`:
     // skip M07 stop verification on pure Q&A turns that performed no writes.
-    exec_run_stream_json_inner(args, resume_log, false).await
+    let effective_resume = resume_log.or_else(|| args.resume.clone());
+    exec_run_stream_json_inner(args, effective_resume, false).await
 }
 
 async fn exec_run_stream_json_inner(

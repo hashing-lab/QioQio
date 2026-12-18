@@ -61,6 +61,7 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         mock_script: Some(mock_script.to_path_buf()),
         disable_scaffolds: false,
         session_dir: Some(session_dir.to_path_buf()),
+        resume: None,
         model: None,
         provider: None,
         sandbox: None,
@@ -439,4 +440,96 @@ fn eval_args_infers_markdown_from_md_extension_unless_explicit() {
         no_progress: false,
     };
     assert_eq!(default_json.effective_output_format(), EvalOutputFormat::Json);
+}
+
+#[tokio::test]
+async fn run_resume_restores_history_and_grants_fresh_step_headroom() {
+    let parsed = Cli::try_parse_from([
+        "qioqio-harness",
+        "run",
+        "--profile",
+        "minimal",
+        "--session-dir",
+        "/tmp/sess",
+        "--resume",
+        "/tmp/sess/events.jsonl",
+        "--prompt",
+        "continue",
+    ])
+    .expect("parse run --resume");
+    match parsed.command {
+        Some(Commands::Run(args)) => {
+            assert_eq!(args.resume, Some(PathBuf::from("/tmp/sess/events.jsonl")));
+        }
+        other => panic!("expected Some(Commands::Run), got {other:?}"),
+    }
+
+    let tmp = UnitTempDir::new("run-resume-headroom");
+    let ws = tmp.path().join("ws");
+    let sess = tmp.path().join("sess");
+    std::fs::create_dir_all(&ws).expect("create ws");
+    std::fs::create_dir_all(&sess).expect("create sess");
+
+    let mock1 = tmp.path().join("mock1.json");
+    std::fs::write(
+        &mock1,
+        r#"{
+            "schema_version": 1,
+            "turns": [
+                {
+                    "role": "planner",
+                    "action": "response",
+                    "response": { "content": "round-1-verified-marker" }
+                }
+            ]
+        }"#,
+    )
+    .expect("write mock1");
+    let mut r1 = base_run_args(&ws, &sess, &mock1);
+    r1.profile = "minimal".to_owned();
+    r1.prompt = "Round 1 initial prompt".to_owned();
+    r1.max_steps = Some(1);
+    let out1 = crate::wiring::exec_run(r1).await.expect("round 1 succeeds");
+    assert_eq!(out1.final_output, "round-1-verified-marker");
+    assert!(matches!(
+        out1.termination,
+        qioqio_core::RunTermination::Completed
+    ));
+    let events_log = sess.join("events.jsonl");
+    assert!(events_log.is_file());
+
+    let mock2 = tmp.path().join("mock2.json");
+    std::fs::write(
+        &mock2,
+        r#"{
+            "schema_version": 1,
+            "turns": [
+                {
+                    "role": "planner",
+                    "action": "response",
+                    "response": { "content": "round-2-resumed-ok" }
+                }
+            ]
+        }"#,
+    )
+    .expect("write mock2");
+    let mut r2 = base_run_args(&ws, &sess, &mock2);
+    r2.profile = "minimal".to_owned();
+    r2.prompt = "Round 2 continuation prompt".to_owned();
+    r2.resume = Some(events_log.clone());
+    // Round 1 already consumed 1 step; passing max_steps=1 again must still grant 1 fresh step.
+    r2.max_steps = Some(1);
+    let out2 = crate::wiring::exec_run(r2).await.expect("round 2 resume succeeds");
+    assert_eq!(out2.final_output, "round-2-resumed-ok");
+    assert!(matches!(
+        out2.termination,
+        qioqio_core::RunTermination::Completed
+    ));
+
+    // Verify llm_trace captured Round 1's assistant response inside Round 2's request history.
+    let trace_raw = std::fs::read_to_string(sess.join("llm_trace.jsonl")).expect("read llm_trace");
+    assert!(
+        trace_raw.contains("round-1-verified-marker"),
+        "expected Round 2 resumed LLM trace to carry Round 1 history"
+    );
 }

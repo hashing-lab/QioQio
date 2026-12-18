@@ -462,6 +462,7 @@ async fn minimal_profile_with_desktop_m11_overlay_exposes_and_executes_spawn_sub
         mock_script: Some(mock_path),
         disable_scaffolds: false,
         session_dir: Some(session_dir.clone()),
+        resume: None,
         model: None,
         provider: None,
         sandbox: Some("local".to_owned()),

@@ -170,6 +170,7 @@ async fn research_fast_exec_run_mounts_web_tools_and_preserves_prefix_stability(
         mock_script: Some(mock_path),
         disable_scaffolds: false,
         session_dir: Some(session_dir.clone()),
+        resume: None,
         model: None,
         provider: None,
         sandbox: Some("local".to_owned()),

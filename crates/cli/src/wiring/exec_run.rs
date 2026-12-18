@@ -102,7 +102,8 @@ pub(crate) fn engine_config_for_profile(profile: &ProfileConfig) -> EngineConfig
 }
 
 pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
-    exec_run_inner(args, None, None, true).await
+    let resume_log = args.resume.clone();
+    exec_run_inner(args, resume_log, None, true).await
 }
 
 pub async fn exec_run_with_resume(
@@ -111,7 +112,8 @@ pub async fn exec_run_with_resume(
 ) -> Result<AgentRunOutcome> {
     // Conversational `chat --print` matches interactive `chat`: run M07 stop verification
     // only on turns that actually modified files, never on pure Q&A turns.
-    exec_run_inner(args, resume_log, None, false).await
+    let effective_resume = resume_log.or_else(|| args.resume.clone());
+    exec_run_inner(args, effective_resume, None, false).await
 }
 
 pub(super) async fn exec_run_inner(
@@ -201,10 +203,56 @@ pub(super) async fn exec_run_inner(
     )?;
     let log_path = concrete_log.path().to_path_buf();
     let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
+    let resolved_resume_log: Option<PathBuf> = resume_log.as_ref().and_then(|p| {
+        if p.is_dir() {
+            let candidate = p.join("events.jsonl");
+            candidate.is_file().then_some(candidate)
+        } else {
+            p.is_file().then(|| p.clone())
+        }
+    });
+    // When resuming a prior session lineage, `restore_session_from_log` replays past step
+    // counts and token totals for accurate cumulative accounting. Add those prior totals onto
+    // the configured per-invocation limits so `--max-steps` / `--max-tokens` grant fresh
+    // headroom for the resumed run instead of immediately tripping BudgetExceeded.
+    if let Some(rlog_path) = resolved_resume_log.as_ref() {
+        let canonical_rlog = qioqio_core::canonical_event_log_path(rlog_path, false)?;
+        let prior_lineage = if canonical_rlog == log_path {
+            match event_log.head().await? {
+                Some(hid) => event_log.lineage(&hid).await?,
+                None => Vec::new(),
+            }
+        } else {
+            let ext_log = JsonlTreeEventLog::open_read_only(&canonical_rlog)?;
+            match ext_log.head().await? {
+                Some(hid) => ext_log.lineage(&hid).await?,
+                None => Vec::new(),
+            }
+        };
+        let (prior_steps, prior_tokens) =
+            prior_lineage
+                .iter()
+                .fold((0usize, 0u64), |(steps, tokens), env| {
+                    if let qioqio_core::EventPayload::ModelResponse { usage, .. } = &env.payload {
+                        (steps.saturating_add(1), tokens.saturating_add(usage.total()))
+                    } else {
+                        (steps, tokens)
+                    }
+                });
+        if profile.safety.budget.max_steps > 0 {
+            profile.safety.budget.max_steps =
+                profile.safety.budget.max_steps.saturating_add(prior_steps);
+        }
+        if profile.safety.budget.max_tokens > 0 {
+            profile.safety.budget.max_tokens =
+                profile.safety.budget.max_tokens.saturating_add(prior_tokens);
+        }
+    }
+    let session_budget = profile.safety.budget.to_budget_limits();
     let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         session_id.clone(),
         Arc::clone(&event_log),
-        profile.safety.budget.to_budget_limits(),
+        session_budget,
         profile.safety.pinned_constraints.clone(),
     ));
 
@@ -323,6 +371,15 @@ pub(super) async fn exec_run_inner(
         (None, None)
     };
     let executor_registry = Arc::new(ExecutorRegistry::new());
+    struct ExecutorRegistryCleanup(Arc<ExecutorRegistry>);
+    impl Drop for ExecutorRegistryCleanup {
+        fn drop(&mut self) {
+            for exec in self.0.list() {
+                let _ = self.0.unregister(exec.id());
+            }
+        }
+    }
+    let _exec_registry_cleanup = ExecutorRegistryCleanup(Arc::clone(&executor_registry));
     let exe_path = std::env::current_exe().ok();
 
     let reviewer_llm: Option<Arc<dyn LlmProvider>> = if mock_script.is_some() || !is_offline_env() {
@@ -368,6 +425,17 @@ pub(super) async fn exec_run_inner(
     }
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
+    // Break `ToolRegistry -> HarnessStatusTool/FrontierSweepTool -> ToolRegistry + EventLog`
+    // reference cycles on exit so `SessionWriteLock` is released immediately for in-process callers.
+    struct ToolRegistryCleanup(Arc<std::sync::RwLock<qioqio_core::ToolRegistry>>);
+    impl Drop for ToolRegistryCleanup {
+        fn drop(&mut self) {
+            if let Ok(mut reg) = self.0.write() {
+                *reg = qioqio_core::ToolRegistry::new();
+            }
+        }
+    }
+    let _tool_registry_cleanup = ToolRegistryCleanup(Arc::clone(&tool_registry));
     let assembled_orchestrator = assembled.orchestrator;
     let assembled_frontier_ledger = assembled.frontier_ledger;
     let frontier_worker_static_prefix = assembled.frontier_worker_static_prefix;
@@ -401,7 +469,7 @@ pub(super) async fn exec_run_inner(
             &mut reg_guard,
         )?;
     }
-    let restored_history = if let Some(rlog_path) = resume_log.as_ref().filter(|p| p.is_file()) {
+    let restored_history = if let Some(rlog_path) = resolved_resume_log.as_ref() {
         let canonical_rlog = qioqio_core::canonical_event_log_path(rlog_path, false)?;
         let restored = if canonical_rlog == log_path {
             crate::interactive::history::restore_session_from_log(
@@ -454,6 +522,14 @@ pub(super) async fn exec_run_inner(
         .collect();
     active_roles.insert(default_role.clone());
 
+    let session_guard_cfg = (mock_script.is_none() && profile.scenario.driver != DriverKind::Frontier)
+        .then(|| {
+            super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+                &profile,
+                &forced_skill_reasoning_prohibitions,
+            )
+        });
+
     let mut role_executors: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
     for role_name in active_roles {
         let binding = profile
@@ -464,8 +540,51 @@ pub(super) async fn exec_run_inner(
         let exec: Arc<dyn AgentExecutor> = match binding.executor {
             ExecutorKindTag::Native => {
                 // Only build native LLM if needed later, or fail-closed if no mock_script & offline when executed
-                if let Ok(llm) = build_llm_for_role(&profile, &role_name, mock_script.as_ref()) {
-                    let llm = TracingLlmProvider::wrap(llm, role_name.clone(), Arc::clone(&llm_trace));
+                if let Ok((raw_llm, guard)) = super::llm::build_llm_for_role_with_guard_and_tracker(
+                    &profile,
+                    &role_name,
+                    mock_script.as_ref(),
+                    None,
+                ) {
+                    let effective_llm: Arc<dyn LlmProvider> =
+                        if let Some(guard_cfg) = session_guard_cfg.as_ref() {
+                            let sup_fallback = guard
+                                .as_ref()
+                                .map(|g| Arc::clone(g.inner()))
+                                .unwrap_or_else(|| Arc::clone(&raw_llm));
+                            match super::llm_chain::build_supervisor_llm_provider(
+                                &profile,
+                                sup_fallback,
+                                false,
+                                None,
+                            ) {
+                                Ok(sup_provider) => {
+                                    let sup_llm = TracingLlmProvider::wrap(
+                                        sup_provider,
+                                        "reasoning-supervisor",
+                                        Arc::clone(&llm_trace),
+                                    );
+                                    Arc::new(
+                                        qioqio_llm::ReasoningPhaseGuardProvider::new(
+                                            raw_llm,
+                                            guard_cfg.clone(),
+                                        )
+                                        .with_supervisor_provider(sup_llm),
+                                    )
+                                }
+                                Err(_) => Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
+                                    raw_llm,
+                                    guard_cfg.clone(),
+                                )),
+                            }
+                        } else {
+                            raw_llm
+                        };
+                    let llm = TracingLlmProvider::wrap(
+                        effective_llm,
+                        role_name.clone(),
+                        Arc::clone(&llm_trace),
+                    );
                     let cfg = NativeExecutorConfig::new(format!("native-{role_name}"))
                         .with_supported_roles(vec![role_name.clone()])
                         .with_engine_config(engine_config.clone());
@@ -809,10 +928,44 @@ pub(super) async fn exec_run_inner(
         #[cfg(unix)]
         if let Some(handle) = sigusr1_guard {
             handle.abort();
+            let _ = handle.await;
         }
         run_res?
     } else {
-        SessionDriver::run(SessionDriverInput {
+        for rule in &forced_skill_iron_rules {
+            let _ = base_ctx.session.pin_constraint(rule.clone()).await;
+        }
+        if let Some(m02) = &assembled.progressive_skills {
+            m02.refresh_index(&base_ctx.workspace_root, &base_ctx.work_dir)
+                .await;
+        }
+        #[cfg(unix)]
+        let sigusr1_guard = {
+            let sig_session = Arc::downgrade(&base_ctx.session);
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()) {
+                Ok(mut sig) => Some(tokio::spawn(async move {
+                    while sig.recv().await.is_some() {
+                        let Some(active_session) = sig_session.upgrade() else {
+                            break;
+                        };
+                        tracing::info!(
+                            "received SIGUSR1: injecting graceful wrap-up steering into session driver"
+                        );
+                        let _ = active_session
+                            .push_steering(SteeringMessage::new(
+                                "GRACEFUL WRAP-UP SIGNAL (SIGUSR1): Stop starting broad new probes. Immediately persist verified findings, artifacts, and open hypotheses, verify any ready deliverables, and output your concise structured final summary now.",
+                                "sigusr1",
+                            ))
+                            .await;
+                    }
+                })),
+                Err(err) => {
+                    tracing::warn!(%err, "failed to install SIGUSR1 graceful wrap-up listener");
+                    None
+                }
+            }
+        };
+        let run_res = SessionDriver::run(SessionDriverInput {
             profile: &profile,
             prompt: &args.prompt,
             effective_default_role: &effective_default_role,
@@ -828,7 +981,13 @@ pub(super) async fn exec_run_inner(
             mock_script: mock_script.as_ref(),
             llm_trace: &llm_trace,
         })
-        .await?
+        .await;
+        #[cfg(unix)]
+        if let Some(handle) = sigusr1_guard {
+            handle.abort();
+            let _ = handle.await;
+        }
+        run_res?
     };
 
     progress.emit_finish_with_usage(outcome.verified, &outcome.termination, &outcome.usage);

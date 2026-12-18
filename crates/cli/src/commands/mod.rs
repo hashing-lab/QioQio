@@ -152,6 +152,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
 
+    /// Resume conversation lineage from an existing `events.jsonl` log (or session directory)
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
+
     /// Override default model ID
     #[arg(long)]
     pub model: Option<String>,

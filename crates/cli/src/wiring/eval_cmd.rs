@@ -120,6 +120,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
             mock_script: req.mock_script,
             disable_scaffolds: req.disable_scaffolds,
             session_dir: Some(req.session_dir),
+            resume: None,
             model: None,
             provider: None,
             sandbox: None,

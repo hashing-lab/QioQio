@@ -176,6 +176,7 @@ async fn minimal_profile_exposes_todo_tool_syncs_todos_json_and_allows_plan_mode
         mock_script: Some(mock_path),
         disable_scaffolds: false,
         session_dir: Some(session_dir.clone()),
+        resume: None,
         model: None,
         provider: None,
         sandbox: Some("local".to_owned()),
