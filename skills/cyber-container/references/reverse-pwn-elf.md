@@ -56,8 +56,9 @@ Use this Stage-3 reference for binary reversing, custom VMs, compiler-optimized 
   - `stdio` defaults to line-buffered (`_IOLBF`) on a TTY but switches to full-buffered (`_IOFBF`) when redirected to pipes/sockets/files — causing apparent hangs or missing prompts unless `setvbuf` or `fflush` is called (or a PTY / `stdbuf -o0` is used).
   - Avoid mixing buffered `stdio` calls and raw `write()` on the same fd, and verify abnormal exit paths do not skip buffer flushes via `_exit()`.
 
-## 7. Dynamic Runtime Verification with Preloaded `gdb` + `gef`
-- **Stop fragmented static slicing early**: Once function boundaries and input parsing paths are located, do NOT burn dozens of `objdump` calls mentally simulating heap/stack layout or indirect call chains. Switch immediately to dynamic observation under the exact handout runtime (`patchelf --set-interpreter ./ld.so --set-rpath . ./bin_patched`).
+## 7. Dynamic-First Runtime Verification (`gdb` + `gef` + `LD_PRELOAD`)
+- **5-minute dynamic-trace contract (zero pure-static heap/stack simulation)**: Within the first 5 minutes of identifying target binary/input paths, produce a concrete local dynamic trace under the exact handout runtime (`patchelf --set-interpreter ./ld.so --set-rpath . ./bin_patched`). NEVER spend 2+ consecutive turns mentally simulating runtime heap, stack, or pointer layout from fragmented `objdump` slices — measure the real runtime state in seconds instead.
+- **Lightweight `LD_PRELOAD` timeline tracing**: When allocator lifecycles, double-frees, or API call sequences are unclear (or when GDB `finish` disrupts batch runs), compile a 20-line `LD_PRELOAD` `.so` hook (`gcc -shared -fPIC`) under the handout loader to capture an exact `malloc`/`free`/API event timeline before writing targeted GDB breakpoints.
 - **Preloaded GEF commands (`/etc/gdb/gdbinit` -> `/opt/gef/gef.py`)**: GEF loads automatically in both `gdb -batch` and `mux_session` interactive `gdb` across arbitrary `$HOME` directories (pass `-nx` only if you explicitly want raw GDB without plugins):
   - Memory & allocator state: `vmmap`, `heap chunks`, `heap bins`, `heap chunk <addr>`, `telescope <addr> 24`, `got`, `canary`, `search-pattern <hex_or_str>`.
   - Single-shot verification template: `gdb -batch -ex "b *<addr>" -ex "run < payload.bin" -ex "vmmap" -ex "heap chunks" -ex "heap bins" -ex "bt" ./bin_patched`.
