@@ -72,9 +72,13 @@ pub enum EventPayload {
     ModelResponse {
         model: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
         tool_calls: Vec<ToolCallSpec>,
         usage: TokenUsage,
         finish_reason: FinishReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opaque_state: Option<Value>,
     },
     ToolCall {
         call_id: ToolCallId,

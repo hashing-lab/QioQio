@@ -454,6 +454,8 @@ fn t3_p3_seed_then_fts_history_search_no_secret_leak() {
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
                     finish_reason: FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ],
         )

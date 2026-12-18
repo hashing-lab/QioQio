@@ -297,6 +297,8 @@ mod tests {
                     ..TokenUsage::default()
                 },
                 finish_reason: FinishReason::ToolCalls,
+                reasoning_content: None,
+                opaque_state: None,
             },
         );
         reporter.on_event(&resp_ev);

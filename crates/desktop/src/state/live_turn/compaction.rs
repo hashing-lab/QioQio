@@ -231,17 +231,19 @@ fn push_active_msg_from_event(
         }
         qioqio_core::EventPayload::ModelResponse {
             content,
+            reasoning_content,
             tool_calls,
+            opaque_state,
             ..
         } => {
-            if tool_calls.is_empty() {
-                out.push(qioqio_core::ChatMessage::assistant(content.clone()));
+            let mut msg = if tool_calls.is_empty() {
+                qioqio_core::ChatMessage::assistant(content.clone())
             } else {
-                out.push(qioqio_core::ChatMessage::assistant_tool_calls(
-                    content.clone(),
-                    tool_calls.clone(),
-                ));
-            }
+                qioqio_core::ChatMessage::assistant_tool_calls(content.clone(), tool_calls.clone())
+            };
+            msg.reasoning_content = reasoning_content.clone();
+            msg.opaque_state = opaque_state.clone();
+            out.push(msg);
         }
         qioqio_core::EventPayload::ToolResult {
             call_id,

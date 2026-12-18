@@ -686,6 +686,7 @@ impl HarnessTelemetryCollector {
                 }
                 EventPayload::ModelResponse {
                     content,
+                    reasoning_content,
                     tool_calls,
                     ..
                 } => {
@@ -693,6 +694,9 @@ impl HarnessTelemetryCollector {
                     user_asst = user_asst
                         .saturating_add(estimate_text_tokens(content))
                         .saturating_add(1);
+                    if let Some(rc) = reasoning_content {
+                        user_asst = user_asst.saturating_add(estimate_text_tokens(rc));
+                    }
                     for tc in tool_calls {
                         let arg_str = serde_json::to_string(&tc.arguments).unwrap_or_default();
                         tool_io = tool_io

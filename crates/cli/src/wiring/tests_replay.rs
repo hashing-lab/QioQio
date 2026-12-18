@@ -49,6 +49,8 @@ async fn replay_stats_computes_branch_lineage_metrics_after_rollback_and_fork() 
                     reasoning_tokens: 5,
                 },
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ))
         .await
@@ -102,6 +104,8 @@ async fn replay_stats_computes_branch_lineage_metrics_after_rollback_and_fork() 
                     reasoning_tokens: 10,
                 },
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ))
         .await
@@ -376,6 +380,8 @@ fn replay_stats_deduplicates_acp_usage_when_verified_model_response_also_emitted
                 tool_calls: Vec::new(),
                 usage: turn_usage,
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ),
     ];

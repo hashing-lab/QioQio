@@ -455,7 +455,7 @@ async fn fts5_history_index_en_cjk_bm25_sanitization_and_corrupt_jsonl_resilienc
     let s1 = qhome_sessions.join("sess_fts_en");
     seed_session_events(&s1, vec![
         EventPayload::UserInput { content: "Investigate rusqlite FTS5 bm25 ranking performance".to_owned(), metadata: BTreeMap::new() },
-        EventPayload::ModelResponse { model: "m".to_owned(), content: "Configured unicode61 tokenizer and incremental indexing".to_owned(), tool_calls: Vec::new(), usage: TokenUsage::default(), finish_reason: FinishReason::Stop },
+        EventPayload::ModelResponse { model: "m".to_owned(), content: "Configured unicode61 tokenizer and incremental indexing".to_owned(), tool_calls: Vec::new(), usage: TokenUsage::default(), finish_reason: FinishReason::Stop, reasoning_content: None, opaque_state: None },
     ]).await;
     {
         use std::io::Write;

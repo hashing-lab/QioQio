@@ -342,6 +342,8 @@ async fn event_enriching_session_observer_receives_redacted_persisted_envelope_a
                 tool_calls: Vec::new(),
                 usage: qioqio_core::TokenUsage::default(),
                 finish_reason: qioqio_core::FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ))
         .await

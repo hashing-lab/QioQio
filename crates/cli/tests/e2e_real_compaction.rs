@@ -1729,6 +1729,8 @@ async fn fresh_session_fault_and_sigkill_before_first_head_never_leak_abandoned_
                 reasoning_tokens: 0,
             },
             finish_reason: qioqio_core::FinishReason::Stop,
+            reasoning_content: None,
+            opaque_state: None,
         },
     );
     std::fs::write(

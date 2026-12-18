@@ -474,9 +474,11 @@ impl AcpAgentAdapter {
                     EventPayload::ModelResponse {
                         model: resolved_model,
                         content: final_output.clone(),
+                        reasoning_content: None,
                         tool_calls: Vec::new(),
                         usage: used_tokens,
                         finish_reason: FinishReason::Stop,
+                        opaque_state: None,
                     },
                 ))
                 .await?;

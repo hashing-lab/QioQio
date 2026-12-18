@@ -504,9 +504,11 @@ pub(crate) async fn execute_turn_once(
                             EventPayload::ModelResponse {
                                 model,
                                 content: res.final_summary.clone(),
+                                reasoning_content: None,
                                 tool_calls: Vec::new(),
                                 usage: res.total_usage,
                                 finish_reason: FinishReason::Stop,
+                                opaque_state: None,
                             },
                         ))
                         .await

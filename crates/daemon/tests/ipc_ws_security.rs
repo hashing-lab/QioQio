@@ -234,6 +234,8 @@ fn outbound_redactor_blocks_secrets_in_all_server_frames() {
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
                     finish_reason: FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ),
         },

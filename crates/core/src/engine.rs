@@ -972,9 +972,11 @@ impl HarnessEngine {
                         EventPayload::ModelResponse {
                             model: resp.model.clone(),
                             content: resp.content.clone(),
+                            reasoning_content: resp.reasoning_content.clone(),
                             tool_calls: resp.tool_calls.clone(),
                             usage: resp.usage,
                             finish_reason: resp.finish_reason.clone(),
+                            opaque_state: resp.opaque_state.clone(),
                         },
                     ))
                     .await?;

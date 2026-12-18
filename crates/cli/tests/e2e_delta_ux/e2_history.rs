@@ -35,6 +35,8 @@ fn t1_e2_fts_index_created_in_qioqio_home() {
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
                     finish_reason: FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ],
         )
@@ -83,6 +85,8 @@ fn t1_e2_en_keyword_hit_and_session_switch() {
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
                     finish_reason: FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ],
         )
@@ -198,6 +202,8 @@ fn t1_e2_plain_history_select_and_continue() {
                     tool_calls: Vec::new(),
                     usage: TokenUsage::default(),
                     finish_reason: FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ],
         )

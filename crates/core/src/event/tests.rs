@@ -68,6 +68,8 @@ fn event_payload_all_11_variants_serde_roundtrip() {
                 reasoning_tokens: 3,
             },
             finish_reason: FinishReason::ToolCalls,
+            reasoning_content: None,
+            opaque_state: None,
         },
         EventPayload::ToolCall {
             call_id: ToolCallId::from_string("c1"),
@@ -819,4 +821,61 @@ async fn file_symlink_and_dangling_file_symlink_share_single_canonical_head_and_
     assert!(fresh_target_dir.join("events.jsonl.head").is_file());
     let reopened_fresh = JsonlTreeEventLog::open_read_only(&fresh_target_log).unwrap();
     assert_eq!(reopened_fresh.head().await.unwrap(), Some(e_dangling));
+}
+
+#[test]
+fn model_response_preserves_reasoning_and_opaque_state_and_accepts_legacy_json() {
+    let payload = EventPayload::ModelResponse {
+        model: "glm-5.3".to_owned(),
+        content: "Checking file".to_owned(),
+        reasoning_content: Some("Let me inspect the entry point.".to_owned()),
+        tool_calls: vec![ToolCallSpec {
+            call_id: ToolCallId::from_string("call_1"),
+            name: "read".to_owned(),
+            arguments: json!({"path": "main.rs"}),
+            opaque_state: Some(json!({"thought_signatures": ["sig-1"]})),
+        }],
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::ToolCalls,
+        opaque_state: Some(json!({
+            "state_v": 1,
+            "parts": [
+                {"ThoughtSignature": "sig-1"},
+                {"ReasoningContent": "Let me inspect the entry point."}
+            ],
+            "response_id": "msg_123"
+        })),
+    };
+
+    let serialized = serde_json::to_string(&payload).unwrap();
+    let round_tripped: EventPayload = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(round_tripped, payload);
+
+    // Legacy events.jsonl entries omit `reasoning_content` and `opaque_state`.
+    let legacy = json!({
+        "type": "model_response",
+        "model": "glm-5.3",
+        "content": "legacy",
+        "tool_calls": [],
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "cached_tokens": 0,
+            "cache_creation_tokens": 0,
+            "reasoning_tokens": 0
+        },
+        "finish_reason": "stop"
+    });
+    let parsed_legacy: EventPayload = serde_json::from_value(legacy).unwrap();
+    match parsed_legacy {
+        EventPayload::ModelResponse {
+            reasoning_content,
+            opaque_state,
+            ..
+        } => {
+            assert_eq!(reasoning_content, None);
+            assert_eq!(opaque_state, None);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
 }

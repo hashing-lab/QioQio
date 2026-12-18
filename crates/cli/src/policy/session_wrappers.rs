@@ -306,10 +306,14 @@ impl SessionState for EventEnrichingSession {
             match &mut event.payload {
                 EventPayload::ModelResponse {
                     content,
+                    reasoning_content,
                     tool_calls,
                     ..
                 } => {
                     *content = self.redactor.redact_str(content);
+                    if let Some(rc) = reasoning_content.as_mut() {
+                        *rc = self.redactor.redact_str(rc);
+                    }
                     for tc in tool_calls {
                         let args = std::mem::take(&mut tc.arguments);
                         tc.arguments = self.redactor.redact_value(args);

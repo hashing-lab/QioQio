@@ -68,14 +68,38 @@ fn extract_thought_signatures(opaque_state: Option<&Value>) -> Vec<String> {
     out
 }
 
-fn to_genai_tool_call(call: &ToolCallSpec) -> ToolCall {
-    let sigs = extract_thought_signatures(call.opaque_state.as_ref());
+fn to_genai_tool_call(call: &ToolCallSpec, include_thought_signatures: bool) -> ToolCall {
+    let sigs = if include_thought_signatures {
+        extract_thought_signatures(call.opaque_state.as_ref())
+    } else {
+        Vec::new()
+    };
     ToolCall {
         call_id: call.call_id.as_str().to_owned(),
         fn_name: call.name.clone(),
         fn_arguments: canonicalize_json_value(&call.arguments),
         thought_signatures: (!sigs.is_empty()).then_some(sigs),
     }
+}
+
+fn sanitize_anthropic_assistant_parts(parts: Vec<ContentPart>) -> Vec<ContentPart> {
+    let has_reasoning = parts
+        .iter()
+        .any(|p| matches!(p, ContentPart::ReasoningContent(r) if !r.is_empty()));
+    if has_reasoning {
+        return parts;
+    }
+    parts
+        .into_iter()
+        .filter_map(|part| match part {
+            ContentPart::ThoughtSignature(_) => None,
+            ContentPart::ToolCall(mut tc) => {
+                tc.thought_signatures = None;
+                Some(ContentPart::ToolCall(tc))
+            }
+            other => Some(other),
+        })
+        .collect()
 }
 
 fn to_genai_tool_response(msg: &ChatMessage) -> ToolResponse {
@@ -92,6 +116,14 @@ fn to_genai_tool_response(msg: &ChatMessage) -> ToolResponse {
 }
 
 fn to_genai_message(msg: &ChatMessage) -> GenaiMessage {
+    to_genai_message_inner(msg, false)
+}
+
+fn to_genai_message_for_anthropic(msg: &ChatMessage) -> GenaiMessage {
+    to_genai_message_inner(msg, true)
+}
+
+fn to_genai_message_inner(msg: &ChatMessage, strip_unpaired_signatures: bool) -> GenaiMessage {
     match msg.role {
         Role::System => GenaiMessage::system(msg.content.clone()),
         Role::User => GenaiMessage::user(msg.content.clone()),
@@ -103,11 +135,32 @@ fn to_genai_message(msg: &ChatMessage) -> GenaiMessage {
                 && let Ok(parts) = serde_json::from_value::<Vec<ContentPart>>(parts_val.clone())
                 && !parts.is_empty()
             {
-                return GenaiMessage::assistant(MessageContent::from_parts(parts));
+                let parts = if strip_unpaired_signatures {
+                    sanitize_anthropic_assistant_parts(parts)
+                } else {
+                    parts
+                };
+                if !parts.is_empty() {
+                    return GenaiMessage::assistant(MessageContent::from_parts(parts));
+                }
             }
 
-            let turn_sigs = extract_thought_signatures(msg.opaque_state.as_ref());
-            let tool_calls: Vec<ToolCall> = msg.tool_calls.iter().map(to_genai_tool_call).collect();
+            let has_reasoning = msg
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|r| !r.is_empty());
+            let include_sigs = !strip_unpaired_signatures || has_reasoning;
+
+            let turn_sigs = if include_sigs {
+                extract_thought_signatures(msg.opaque_state.as_ref())
+            } else {
+                Vec::new()
+            };
+            let tool_calls: Vec<ToolCall> = msg
+                .tool_calls
+                .iter()
+                .map(|call| to_genai_tool_call(call, include_sigs))
+                .collect();
 
             if !turn_sigs.is_empty()
                 && msg.content.is_empty()
@@ -199,7 +252,7 @@ impl PendingAnthropicUserTurn {
     }
 }
 
-fn map_messages_for_anthropic(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
+pub(super) fn map_messages_for_anthropic(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
     let mut out = Vec::with_capacity(messages.len());
     let mut pending = PendingAnthropicUserTurn::new();
     for msg in messages {
@@ -211,7 +264,7 @@ fn map_messages_for_anthropic(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
             }
             Role::Assistant => {
                 pending.flush(&mut out);
-                out.push(to_genai_message(msg));
+                out.push(to_genai_message_for_anthropic(msg));
             }
             Role::Tool => {
                 pending

@@ -26,6 +26,8 @@ fn loads_and_rolls_back_real_jsonl_tree_event_log() {
             usage: qioqio_core::TokenUsage::default(),
             model: "test".to_owned(),
             finish_reason: qioqio_core::FinishReason::Stop,
+            reasoning_content: None,
+            opaque_state: None,
         },
     );
     rt.block_on(async {

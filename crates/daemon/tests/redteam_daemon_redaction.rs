@@ -138,6 +138,8 @@ fn redactor_scrubs_literals_patterns_and_nested_json_in_every_frame_type() {
             )],
             usage: TokenUsage::default(),
             finish_reason: FinishReason::Stop,
+            reasoning_content: None,
+            opaque_state: None,
         },
     );
     let frames = vec![

@@ -447,6 +447,8 @@ fn finish_stream(tx: &mpsc::UnboundedSender<ControllerEvent>, text: &str) {
             tool_calls: Vec::new(),
             usage: Default::default(),
             finish_reason: FinishReason::Stop,
+            reasoning_content: None,
+            opaque_state: None,
         },
     );
     tx.send(ControllerEvent::StatusChanged(RunUiState::Idle))
@@ -473,6 +475,8 @@ async fn native_preview_is_replaced_by_one_final_assistant_block() {
             )],
             usage: Default::default(),
             finish_reason: FinishReason::ToolCalls,
+            reasoning_content: None,
+            opaque_state: None,
         },
     );
     observe_stream_event(

@@ -694,6 +694,8 @@ fn projection_recovery_backfills_runtime_committed_compaction_after_sqlite_failu
                         ..TokenUsage::default()
                     },
                     finish_reason: qioqio_core::FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ))
             .await
@@ -934,6 +936,8 @@ fn multi_request_turn_separates_last_request_from_turn_total_and_daemon_status_s
                         ..TokenUsage::default()
                     },
                     finish_reason: FinishReason::ToolCalls,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ))
             .await
@@ -952,6 +956,8 @@ fn multi_request_turn_separates_last_request_from_turn_total_and_daemon_status_s
                     ..TokenUsage::default()
                 },
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ))
         .await

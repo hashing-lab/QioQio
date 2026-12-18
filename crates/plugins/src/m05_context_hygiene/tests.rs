@@ -208,6 +208,8 @@ async fn m05_l2_policy_pinned_compaction_and_l3_tree_rollback() {
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ))
         .await
@@ -276,6 +278,8 @@ async fn m05_rollback_at_compaction_checkpoint_preserves_kept_recent_messages() 
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ))
         .await
@@ -303,6 +307,8 @@ async fn m05_rollback_at_compaction_checkpoint_preserves_kept_recent_messages() 
                 tool_calls: Vec::new(),
                 usage: TokenUsage::default(),
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ))
         .await

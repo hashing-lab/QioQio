@@ -358,17 +358,19 @@ fn push_rebuilt_message_from_payload(payload: &EventPayload, rebuilt: &mut Vec<C
         }
         EventPayload::ModelResponse {
             content,
+            reasoning_content,
             tool_calls,
+            opaque_state,
             ..
         } => {
-            if tool_calls.is_empty() {
-                rebuilt.push(ChatMessage::assistant(content.clone()));
+            let mut msg = if tool_calls.is_empty() {
+                ChatMessage::assistant(content.clone())
             } else {
-                rebuilt.push(ChatMessage::assistant_tool_calls(
-                    content.clone(),
-                    tool_calls.clone(),
-                ));
-            }
+                ChatMessage::assistant_tool_calls(content.clone(), tool_calls.clone())
+            };
+            msg.reasoning_content = reasoning_content.clone();
+            msg.opaque_state = opaque_state.clone();
+            rebuilt.push(msg);
         }
         EventPayload::ToolResult {
             call_id,

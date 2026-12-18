@@ -68,6 +68,8 @@ fn distill_unit_recovery_validation_and_secret_redaction() {
                 tool_calls: vec![],
                 usage: Default::default(),
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ),
     ];
@@ -125,6 +127,8 @@ fn distill_unit_recovery_validation_and_secret_redaction() {
                 tool_calls: Vec::new(),
                 usage: Default::default(),
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ),
     ];
@@ -474,6 +478,8 @@ async fn distill_rejects_unrecovered_tool_error_with_only_stop_model_response() 
                 tool_calls: vec![],
                 usage: Default::default(),
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         ),
     ];

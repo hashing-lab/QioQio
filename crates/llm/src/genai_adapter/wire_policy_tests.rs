@@ -576,3 +576,132 @@ async fn wrapup_preserves_tools_with_string_tool_choice_none_on_openai_wire() {
     );
     assert_eq!(bodies[0]["tool_choice"], "none");
 }
+
+#[tokio::test]
+async fn anthropic_wire_preserves_paired_thinking_and_strips_orphaned_legacy_signatures() {
+    use qioqio_core::{Role, ToolCallId, ToolCallSpec};
+    use serde_json::json;
+
+    let (base_url, server) = spawn_recording_http_server(vec![
+        ("200 OK", "application/json", anthropic_json_reply("ok-1")),
+    ])
+    .await;
+
+    let provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("custom-anthropic").with_endpoint(
+            EndpointOverride::new()
+                .with_base_url(base_url)
+                .with_adapter_kind("anthropic")
+                .with_api_key("test-key"),
+        ),
+    )
+    .unwrap();
+
+    // Message 1: legacy resumed assistant turn where tool_call has orphaned thought_signatures
+    // but reasoning_content and message opaque_state were not persisted.
+    let legacy_call = ToolCallSpec {
+        call_id: ToolCallId::from_string("toolu_legacy"),
+        name: "run_tool".to_owned(),
+        arguments: json!({"x": 1}),
+        opaque_state: Some(json!({"thought_signatures": ["sig_orphaned_legacy"]})),
+    };
+    let legacy_asst = ChatMessage::assistant_tool_calls("", vec![legacy_call]);
+
+    // Message 2: post-fix resumed assistant turn with full paired genai_v parts + reasoning_content.
+    let paired_call = ToolCallSpec {
+        call_id: ToolCallId::from_string("toolu_paired"),
+        name: "run_tool".to_owned(),
+        arguments: json!({"x": 2}),
+        opaque_state: Some(json!({"thought_signatures": ["sig_paired_ok"]})),
+    };
+    let paired_asst = ChatMessage {
+        role: Role::Assistant,
+        content: String::new(),
+        tool_call_id: None,
+        tool_name: None,
+        tool_calls: vec![paired_call],
+        reasoning_content: Some("Paired reasoning step".to_owned()),
+        opaque_state: Some(json!({
+            "genai_v": 1,
+            "parts": [
+                {"ThoughtSignature": "sig_paired_ok"},
+                {"ReasoningContent": "Paired reasoning step"},
+                {
+                    "ToolCall": {
+                        "call_id": "toolu_paired",
+                        "fn_name": "run_tool",
+                        "fn_arguments": {"x": 2},
+                        "thought_signatures": ["sig_paired_ok"]
+                    }
+                }
+            ],
+            "response_id": "msg_prev"
+        })),
+    };
+
+    let mut req = make_request("claude-sonnet-4-5", ReasoningEffort::High, true);
+    req.messages = vec![
+        ChatMessage::user("start"),
+        legacy_asst,
+        ChatMessage::tool_result(ToolCallId::from_string("toolu_legacy"), "run_tool", "res1"),
+        paired_asst,
+        ChatMessage::tool_result(ToolCallId::from_string("toolu_paired"), "run_tool", "res2"),
+    ];
+
+    // Verify mapped GenaiMessage directly has zero orphaned signatures on legacy turn
+    // (preventing `genai` Anthropic adapter's unpaired reasoning/signature warning).
+    let mapped = super::request_map::map_messages_for_anthropic(&req.messages);
+    assert!(
+        !mapped[1].content.contains_thought_signature(),
+        "legacy unpaired assistant turn must strip orphaned turn thought signatures"
+    );
+    assert!(
+        mapped[1]
+            .content
+            .tool_calls()
+            .into_iter()
+            .all(|tc| tc.thought_signatures.is_none()),
+        "legacy unpaired assistant turn must strip orphaned tool_call thought_signatures"
+    );
+    assert!(
+        mapped[3].content.contains_thought_signature(),
+        "paired resumed assistant turn must retain thought signatures"
+    );
+
+    let resp = provider.complete(req).await.unwrap();
+    assert_eq!(resp.content, "ok-1");
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 1);
+    let msgs = bodies[0]["messages"].as_array().unwrap();
+
+    // Legacy assistant message (index 1): tool_use only, no thinking block and no orphaned sig.
+    let legacy_blocks = msgs[1]["content"].as_array().unwrap();
+    assert!(
+        !legacy_blocks.iter().any(|b| b["type"] == "thinking"),
+        "legacy unpaired assistant turn must not emit thinking block: {}",
+        msgs[1]
+    );
+    assert!(
+        legacy_blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == "toolu_legacy"),
+        "legacy assistant turn must preserve tool_use: {}",
+        msgs[1]
+    );
+
+    // Paired assistant message (index 3): preserves thinking block with signature + tool_use.
+    let paired_blocks = msgs[3]["content"].as_array().unwrap();
+    assert!(
+        paired_blocks.iter().any(|b| {
+            b["type"] == "thinking"
+                && b["thinking"] == "Paired reasoning step"
+                && b["signature"] == "sig_paired_ok"
+        }),
+        "paired resumed assistant turn must preserve thinking+signature block: {}",
+        msgs[3]
+    );
+    assert!(
+        paired_blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == "toolu_paired"),
+        "paired resumed assistant turn must preserve tool_use: {}",
+        msgs[3]
+    );
+}

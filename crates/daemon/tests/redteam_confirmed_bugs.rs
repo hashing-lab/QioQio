@@ -49,6 +49,8 @@ fn bug_daemon_01_secrets_stored_as_the_value_of_a_sensitive_json_key_escape_reda
             )],
             usage: TokenUsage::default(),
             finish_reason: FinishReason::ToolCalls,
+            reasoning_content: None,
+            opaque_state: None,
         },
     );
     let mut metadata = BTreeMap::new();
@@ -144,6 +146,8 @@ async fn bug_daemon_01b_keyed_secret_in_a_tool_call_reaches_attached_clients_ver
             )],
             usage: TokenUsage::default(),
             finish_reason: FinishReason::ToolCalls,
+            reasoning_content: None,
+            opaque_state: None,
         },
     );
     backend.emit_event(ev).await.unwrap();

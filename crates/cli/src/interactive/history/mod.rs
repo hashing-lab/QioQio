@@ -77,11 +77,11 @@ pub fn event_to_transcript_entry(env: &EventEnvelope) -> Option<TranscriptEntry>
         EventPayload::UserInput { content, .. } => (TranscriptKind::User, content.clone()),
         EventPayload::SteeringInject { content, source } => (TranscriptKind::Steering { source: source.clone() }, content.clone()),
         EventPayload::ModelRequest { .. } => return None,
-        EventPayload::ModelResponse { model, content, tool_calls, .. } => {
+        EventPayload::ModelResponse { model, content, reasoning_content, tool_calls, .. } => {
             if content.trim().is_empty() && !tool_calls.is_empty() {
                 return None;
             }
-            (TranscriptKind::Assistant { model: model.clone(), reasoning: None }, content.clone())
+            (TranscriptKind::Assistant { model: model.clone(), reasoning: reasoning_content.clone() }, content.clone())
         }
         EventPayload::ToolCall { call_id, tool_name, arguments } => {
             let args = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_owned());
@@ -558,12 +558,21 @@ fn push_message_from_payload(payload: &EventPayload, rebuilt: &mut Vec<ChatMessa
         EventPayload::UserInput { content, .. } | EventPayload::SteeringInject { content, .. } => {
             rebuilt.push(ChatMessage::user(content.clone()));
         }
-        EventPayload::ModelResponse { content, tool_calls, .. } => {
-            if tool_calls.is_empty() {
-                rebuilt.push(ChatMessage::assistant(content.clone()));
+        EventPayload::ModelResponse {
+            content,
+            reasoning_content,
+            tool_calls,
+            opaque_state,
+            ..
+        } => {
+            let mut msg = if tool_calls.is_empty() {
+                ChatMessage::assistant(content.clone())
             } else {
-                rebuilt.push(ChatMessage::assistant_tool_calls(content.clone(), tool_calls.clone()));
-            }
+                ChatMessage::assistant_tool_calls(content.clone(), tool_calls.clone())
+            };
+            msg.reasoning_content = reasoning_content.clone();
+            msg.opaque_state = opaque_state.clone();
+            rebuilt.push(msg);
         }
         EventPayload::ToolResult { call_id, tool_name, output, .. }
             if output.metadata.get("after_model_rejected") != Some(&serde_json::Value::Bool(true)) =>

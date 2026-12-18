@@ -32,6 +32,7 @@ pub struct HitlResolution {
 
 /// Asynchronous notifications pushed by a session backend into [`crate::server::DaemonSessionHost`].
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // `Event` is the dominant hot-path variant; avoid per-event heap boxing.
 pub enum BackendNotification {
     Event(EventEnvelope),
     PendingHitl(PendingHitlItem),

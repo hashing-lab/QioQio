@@ -493,6 +493,8 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
                         ..TokenUsage::default()
                     },
                     finish_reason: FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ))
             .await

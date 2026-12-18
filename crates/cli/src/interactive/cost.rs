@@ -230,6 +230,8 @@ mod tests {
                         reasoning_tokens: 2_000,
                     },
                     finish_reason: FinishReason::Stop,
+                    reasoning_content: None,
+                    opaque_state: None,
                 },
             ),
         ];

@@ -708,9 +708,11 @@ fn append_fallback_llm_calls(
             EventPayload::ModelResponse {
                 model,
                 content,
+                reasoning_content,
                 tool_calls,
                 usage,
                 finish_reason,
+                ..
             } => {
                 seq += 1;
                 let (started_at, req, msg_cnt, raw_json) =
@@ -763,7 +765,7 @@ fn append_fallback_llm_calls(
                         response: Some(TraceLlmResponse {
                             model: model.clone(),
                             content: content.clone(),
-                            reasoning_content: None,
+                            reasoning_content: reasoning_content.clone(),
                             tool_calls: tool_calls.clone(),
                             usage: *usage,
                             finish_reason: finish_reason.clone(),
@@ -1037,6 +1039,8 @@ mod tests {
                     reasoning_tokens: 0,
                 },
                 finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
             },
         );
         fs::write(
