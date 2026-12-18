@@ -292,6 +292,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut progressive_skills_opt: Option<Arc<ProgressiveSkillsPlugin>> = None;
     let mut blackboard_plugin_opt: Option<Arc<StateBlackboardPlugin>> = None;
     let mut frontier_ledger_opt: Option<Arc<FrontierLedgerPlugin>> = None;
+    let mut fact_cloud_opt: Option<Arc<qioqio_plugins::FactCloudPlugin>> = None;
     let mut deterministic_verifier_opt: Option<Arc<DeterministicVerifierPlugin>> = None;
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
@@ -364,7 +365,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
             .chain(
-                ["m04_state_blackboard", "m14_frontier_ledger"],
+                ["m04_state_blackboard", "m14_frontier_ledger", "m15_fact_cloud"],
             )
             .chain(
                 crate::policy::telemetry::KNOWN_MODULE_IDS
@@ -376,6 +377,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                             "m13_output_compressor"
                                 | "m04_state_blackboard"
                                 | "m14_frontier_ledger"
+                                | "m15_fact_cloud"
                         )
                     }),
             )
@@ -537,6 +539,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     )
                     || std::env::var_os("QIOQIO_UNTRUSTED_REPO").is_some();
                 let plugin = build_m15_plugin(profile, untrusted_repo);
+                fact_cloud_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m05_context_hygiene" => {
@@ -896,6 +899,17 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     }
                     if let Some(comp) = &output_compressor_opt {
                         runtime.base_plugins.push(Arc::new(comp.clone_without_slot_clock()));
+                        runtime.output_compressor = Some(Arc::clone(comp));
+                    }
+                    runtime.subagent_mux_template = Some(
+                        qioqio_plugins::m11_multi_agent_orchestrator::SubagentMuxTemplate {
+                            mux_config: mux_manager.config().clone(),
+                            auto_detach: Some(auto_detach_cfg),
+                            unsandboxed_fallback: unsandboxed_pty,
+                        },
+                    );
+                    if let Some(fact_cloud) = &fact_cloud_opt {
+                        runtime.base_plugins.push(Arc::clone(fact_cloud) as Arc<dyn HarnessPlugin>);
                     }
                     if let Some(hygiene) = &context_hygiene_opt {
                         runtime.base_plugins.push(Arc::clone(hygiene) as Arc<dyn HarnessPlugin>);

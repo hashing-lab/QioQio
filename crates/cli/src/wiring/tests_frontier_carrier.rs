@@ -685,6 +685,8 @@ async fn test_6_async_synthesizer_curation_audit_events_and_cold_worker_disclosu
                 base_plugins: Vec::new(),
                 engine_config: qioqio_core::EngineConfig::default(),
                 route_read_only_to_fast_model: false,
+                subagent_mux_template: None,
+                output_compressor: None,
             }),
             frontier_ledger: Some(Arc::clone(&m14)),
             parent_session: Some(Arc::clone(&session)),

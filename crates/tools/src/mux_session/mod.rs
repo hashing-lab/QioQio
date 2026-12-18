@@ -226,6 +226,10 @@ impl MuxSessionManager {
         })
     }
 
+    pub fn config(&self) -> &MuxConfig {
+        &self.config
+    }
+
     pub fn backend_kind(&self) -> MuxBackendKind {
         self.backend
     }

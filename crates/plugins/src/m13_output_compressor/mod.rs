@@ -127,6 +127,12 @@ impl OutputCompressorPlugin {
     /// `spill_registry` while disabling the outer campaign slot clock (used for bounded frontier
     /// slices that inject their own slice-level budget clock).
     pub fn clone_without_slot_clock(&self) -> Self {
+        self.clone_for_subagent(self.mux_manager.clone())
+    }
+
+    /// Creates an isolated child compressor with a fresh `FingerprintTracker`, disabled outer
+    /// slot clock, and an explicit (typically per-subagent) `mux_manager`.
+    pub fn clone_for_subagent(&self, mux_manager: Option<Arc<MuxSessionManager>>) -> Self {
         let clock = SlotClockConfig {
             enabled: false,
             ..SlotClockConfig::default()
@@ -136,7 +142,7 @@ impl OutputCompressorPlugin {
             config: self.config.clone(),
             http_dom_strip: AtomicBool::new(self.http_dom_strip.load(Ordering::Relaxed)),
             slot_clock: clock,
-            mux_manager: self.mux_manager.clone(),
+            mux_manager,
             rtk_bridge: self.rtk_bridge.clone(),
             spill_registry: self.spill_registry.clone(),
             fingerprints: FingerprintTracker::new(),
@@ -262,7 +268,9 @@ impl HarnessPlugin for OutputCompressorPlugin {
         }
 
         if let Some(mux) = &self.mux_manager
-            && let Some(bg_status) = mux.background_status_projection().await
+            && let Some(bg_status) = mux
+                .background_status_projection_for_session(Some(ctx.session_id.as_str()))
+                .await
         {
             parts.push(bg_status);
         }

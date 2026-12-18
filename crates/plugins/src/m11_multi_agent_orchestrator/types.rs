@@ -8,7 +8,7 @@ use qioqio_core::{
     TokenUsage, ToolContext, ToolRegistry,
 };
 use qioqio_llm::RateLimitTracker;
-use qioqio_tools::{SubagentOutcome, SubagentRequest};
+use qioqio_tools::{AutoDetachConfig, MuxConfig, SubagentOutcome, SubagentRequest};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,7 @@ use crate::m02_progressive_skills::StaticSkillCommandGuardPlugin;
 use crate::m04_state_blackboard::{DeliverableRecord, StateBlackboardPlugin};
 use crate::m07_deterministic_verifier::VerifierCommand;
 use crate::m08_clean_critic::{DevilsAdvocateVerifier, FalsificationReport};
+use crate::m13_output_compressor::OutputCompressorPlugin;
 use crate::m14_frontier_ledger::{DetachedLeaseManager, FrontierLedgerPlugin};
 
 pub const PLUGIN_ID: &str = "m11_multi_agent_orchestrator";
@@ -205,6 +206,17 @@ pub trait CtfDeliverableVerifier: Send + Sync {
     ) -> CoreResult<CtfVerificationOutcome>;
 }
 
+/// Template used by `spawn_subagent` (`run_native_engine`) to mint an isolated
+/// per-subagent `MuxSessionManager` so concurrent subagents never leak `[Background Jobs]`,
+/// collide on `mux_session` IDs, share `max_background_jobs` quotas, or leave orphan
+/// processes behind after exit/cancellation.
+#[derive(Clone, Debug)]
+pub struct SubagentMuxTemplate {
+    pub mux_config: MuxConfig,
+    pub auto_detach: Option<AutoDetachConfig>,
+    pub unsandboxed_fallback: bool,
+}
+
 #[derive(Clone)]
 pub struct NativeSubagentRuntime {
     pub llm: Arc<dyn LlmProvider>,
@@ -216,6 +228,13 @@ pub struct NativeSubagentRuntime {
     pub base_plugins: Vec<Arc<dyn HarnessPlugin>>,
     pub engine_config: EngineConfig,
     pub route_read_only_to_fast_model: bool,
+    /// When set, each spawned subagent receives its own isolated `MuxSessionManager`
+    /// rebound into `bash_pty`, `mux_session`, and a fresh per-subagent `M13` compressor,
+    /// with deterministic `cleanup_all()` on subagent exit.
+    pub subagent_mux_template: Option<SubagentMuxTemplate>,
+    /// Optional `M13` template cloned fresh per spawned subagent (fresh `FingerprintTracker`,
+    /// disabled outer slot clock, and bound to the subagent's isolated `MuxSessionManager`).
+    pub output_compressor: Option<Arc<OutputCompressorPlugin>>,
 }
 
 impl NativeSubagentRuntime {
@@ -230,6 +249,8 @@ impl NativeSubagentRuntime {
             base_plugins: Vec::new(),
             engine_config: EngineConfig::default(),
             route_read_only_to_fast_model: false,
+            subagent_mux_template: None,
+            output_compressor: None,
         }
     }
 
@@ -245,6 +266,16 @@ impl NativeSubagentRuntime {
 
     pub fn with_engine_config(mut self, engine_config: EngineConfig) -> Self {
         self.engine_config = engine_config;
+        self
+    }
+
+    pub fn with_subagent_mux_template(mut self, template: SubagentMuxTemplate) -> Self {
+        self.subagent_mux_template = Some(template);
+        self
+    }
+
+    pub fn with_output_compressor(mut self, compressor: Arc<OutputCompressorPlugin>) -> Self {
+        self.output_compressor = Some(compressor);
         self
     }
 }

@@ -76,6 +76,14 @@ impl BashPtyTool {
         self.mux_detach = Some((mux, config));
         self
     }
+
+    pub fn unsandboxed_fallback(&self) -> bool {
+        self.unsandboxed_fallback
+    }
+
+    pub fn auto_detach_config(&self) -> Option<AutoDetachConfig> {
+        self.mux_detach.as_ref().map(|(_, cfg)| *cfg)
+    }
 }
 
 struct PtyRunResult {
@@ -280,7 +288,7 @@ impl Tool for BashPtyTool {
             && (parsed.background || detach_cfg.sync_detach_ms > 0)
         {
             match mux
-                .run_or_detach_bash(
+                .run_or_detach_bash_for_session(
                     &parsed.command,
                     &resolved_cwd,
                     &merged_env,
@@ -289,6 +297,7 @@ impl Tool for BashPtyTool {
                     parsed.background,
                     *detach_cfg,
                     cancel,
+                    Some(ctx.session_id.as_str()),
                 )
                 .await?
             {

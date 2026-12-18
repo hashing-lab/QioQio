@@ -185,8 +185,9 @@ fn compact_cmd_preview(cmd: &str, max_chars: usize) -> String {
 
 impl MuxSessionManager {
     /// Reaps any auto-background sessions whose `max_wall_secs` safety cap has expired,
-    /// and returns the count of currently running auto-background jobs.
-    async fn reap_expired_background_jobs(&self) -> usize {
+    /// and returns the count of currently running auto-background jobs matching `owner_session`
+    /// (`None` counts all auto-background jobs; `Some(owner)` counts jobs owned by `owner`).
+    async fn reap_expired_background_jobs_for_session(&self, owner_session: Option<&str>) -> usize {
         let now = now_ms();
         let mut to_reap = Vec::new();
         let mut active_bg = 0usize;
@@ -208,7 +209,8 @@ impl MuxSessionManager {
                         sess.finished_at_ms = Some(now);
                         sess.done_notified = false;
                         to_reap.push(sess.detach_handles_for_reap());
-                    } else {
+                    } else if owner_session.is_none_or(|o| sess.owner_session.as_deref() == Some(o))
+                    {
                         active_bg += 1;
                     }
                 }
@@ -220,12 +222,7 @@ impl MuxSessionManager {
         active_bg
     }
 
-    /// Executes `bash -c <command>` in a detachable PTY.
-    ///
-    /// - Fast commands exiting within `detach_cfg.sync_detach_ms` return synchronously with
-    ///   full raw output and clean teardown (no session left behind).
-    /// - Commands still running at `sync_detach_ms` (or launched with `explicit_background = true`)
-    ///   are promoted into `self.builtin_sessions` (`bg_<n>`) without killing the child process.
+    /// Executes `bash -c <command>` in a detachable PTY (unscoped owner for legacy callers).
     #[allow(clippy::too_many_arguments)]
     pub async fn run_or_detach_bash(
         &self,
@@ -238,8 +235,45 @@ impl MuxSessionManager {
         detach_cfg: AutoDetachConfig,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> ToolsResult<BashRunOrDetach> {
+        self.run_or_detach_bash_for_session(
+            command,
+            cwd,
+            env,
+            timeout_ms,
+            max_output_bytes,
+            explicit_background,
+            detach_cfg,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    /// Executes `bash -c <command>` in a detachable PTY tagged with `owner_session`.
+    ///
+    /// - Fast commands exiting within `detach_cfg.sync_detach_ms` return synchronously with
+    ///   full raw output and clean teardown (no session left behind).
+    /// - Commands still running at `sync_detach_ms` (or launched with `explicit_background = true`)
+    ///   are promoted into `self.builtin_sessions` (`bg_<n>`) without killing the child process.
+    /// - When `owner_session` is `Some(sid)`, both `max_background_jobs` enforcement and
+    ///   `background_status_projection_for_session` stay strictly scoped to `sid`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_or_detach_bash_for_session(
+        &self,
+        command: &str,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        timeout_ms: u64,
+        max_output_bytes: usize,
+        explicit_background: bool,
+        detach_cfg: AutoDetachConfig,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<BashRunOrDetach> {
         let max_bg = detach_cfg.max_background_jobs.max(1);
-        let active_bg = self.reap_expired_background_jobs().await;
+        let active_bg = self
+            .reap_expired_background_jobs_for_session(owner_session)
+            .await;
         if explicit_background && active_bg >= max_bg {
             return Err(ToolError::Conflict {
                 tool: "bash_pty".to_owned(),
@@ -332,6 +366,7 @@ impl MuxSessionManager {
                 sess.is_auto_background = true;
                 sess.max_wall_secs = Some(wall_cap);
                 sess.done_notified = false;
+                sess.owner_session = owner_session.map(str::to_owned);
                 {
                     let mut sessions = self.builtin_sessions.lock().await;
                     sessions.insert(session_id.clone(), sess);
@@ -365,10 +400,22 @@ impl MuxSessionManager {
         }
     }
 
-    /// Returns a concise tail-only `[Background Jobs]` status summary whenever any
-    /// auto-detached job is still running or has newly exited since the last turn.
+    /// Returns a concise tail-only `[Background Jobs]` status summary across all
+    /// auto-detached jobs managed by this `MuxSessionManager`.
     pub async fn background_status_projection(&self) -> Option<String> {
-        let _ = self.reap_expired_background_jobs().await;
+        self.background_status_projection_for_session(None).await
+    }
+
+    /// Returns a concise tail-only `[Background Jobs]` status summary scoped to
+    /// `owner_session` (when `Some(sid)`, only projects and marks `done_notified`
+    /// on jobs owned by `sid` or legacy unscoped jobs with `owner_session == None`).
+    pub async fn background_status_projection_for_session(
+        &self,
+        owner_session: Option<&str>,
+    ) -> Option<String> {
+        let _ = self
+            .reap_expired_background_jobs_for_session(owner_session)
+            .await;
         let now = now_ms();
         let mut lines = Vec::new();
 
@@ -377,6 +424,12 @@ impl MuxSessionManager {
             let mut finished_notified_ids: Vec<(u64, String)> = Vec::new();
             for (id, sess) in sessions.iter_mut() {
                 if !sess.is_auto_background {
+                    continue;
+                }
+                if let Some(owner) = owner_session
+                    && let Some(job_owner) = sess.owner_session.as_deref()
+                    && job_owner != owner
+                {
                     continue;
                 }
                 let alive = sess.check_alive();

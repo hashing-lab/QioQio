@@ -713,3 +713,298 @@ async fn acp_subagent_zero_mcp_hard_steering_and_stream_to_leader() {
         "turn 2 must pass raw_user_prompt with leader steering directive"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_subagents_isolate_mux_sessions_and_background_jobs() {
+    use qioqio_plugins::m11_multi_agent_orchestrator::SubagentMuxTemplate;
+    use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
+    use qioqio_tools::{
+        AutoDetachConfig, BashPtyTool, MuxConfig, MuxSessionManager, MuxSessionTool,
+    };
+
+    struct MuxIsolationLlm {
+        seen_beta_msgs: Arc<Mutex<Vec<String>>>,
+        alpha_bg_launched: Arc<Notify>,
+        beta_checked_turn2: Arc<Notify>,
+        alpha_step: AtomicUsize,
+        beta_step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for MuxIsolationLlm {
+        fn provider_id(&self) -> &str {
+            "scripted-mux-isolation-llm"
+        }
+
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            let is_alpha = request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("ALPHA_WORKER_TASK"));
+            let usage = TokenUsage {
+                input_tokens: 16,
+                output_tokens: 8,
+                ..Default::default()
+            };
+
+            if is_alpha {
+                let step = self.alpha_step.fetch_add(1, Ordering::SeqCst) + 1;
+                if step == 1 {
+                    return Ok(LlmResponse {
+                        model: request.model,
+                        content: "Alpha creating shared-pane and background job".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: vec![
+                            ToolCallSpec::new(
+                                ToolCallId::from("a-mux"),
+                                "mux_session",
+                                json!({
+                                    "action": "new_session",
+                                    "session_id": "shared-pane",
+                                    "command": "sleep 30"
+                                }),
+                            ),
+                            ToolCallSpec::new(
+                                ToolCallId::from("a-bg"),
+                                "bash_pty",
+                                json!({
+                                    "command": "echo ALPHA_BG_JOB; sleep 30",
+                                    "background": true
+                                }),
+                            ),
+                        ],
+                        usage,
+                        finish_reason: FinishReason::ToolCalls,
+                        opaque_state: None,
+                    });
+                }
+                if step == 2 {
+                    self.alpha_bg_launched.notify_waiters();
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.beta_checked_turn2.notified(),
+                    )
+                    .await;
+                    // Alpha MUST see its own [Background Jobs] projection!
+                    let saw_own_bg = request
+                        .messages
+                        .iter()
+                        .any(|m| m.content.contains("[Background Jobs]") && m.content.contains("ALPHA_BG_JOB"));
+                    return Ok(LlmResponse {
+                        model: request.model,
+                        content: format!("alpha_done saw_own_bg={saw_own_bg}"),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage,
+                        finish_reason: FinishReason::Stop,
+                        opaque_state: None,
+                    });
+                }
+            } else {
+                let step = self.beta_step.fetch_add(1, Ordering::SeqCst) + 1;
+                if step == 1 {
+                    // Wait until Alpha has created `shared-pane` + background job `bg_*`.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.alpha_bg_launched.notified(),
+                    )
+                    .await;
+                    return Ok(LlmResponse {
+                        model: request.model,
+                        content: "Beta creating identically named shared-pane and listing".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: vec![
+                            ToolCallSpec::new(
+                                ToolCallId::from("b-mux"),
+                                "mux_session",
+                                json!({
+                                    "action": "new_session",
+                                    "session_id": "shared-pane",
+                                    "command": "sleep 30"
+                                }),
+                            ),
+                            ToolCallSpec::new(
+                                ToolCallId::from("b-list"),
+                                "mux_session",
+                                json!({ "action": "list_sessions" }),
+                            ),
+                        ],
+                        usage,
+                        finish_reason: FinishReason::ToolCalls,
+                        opaque_state: None,
+                    });
+                }
+                if step == 2 {
+                    {
+                        let mut guard = self.seen_beta_msgs.lock().unwrap();
+                        for m in &request.messages {
+                            guard.push(m.content.clone());
+                        }
+                    }
+                    self.beta_checked_turn2.notify_waiters();
+                    return Ok(LlmResponse {
+                        model: request.model,
+                        content: "beta_done".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage,
+                        finish_reason: FinishReason::Stop,
+                        opaque_state: None,
+                    });
+                }
+            }
+
+            Ok(LlmResponse {
+                model: request.model,
+                content: "unexpected_step".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage,
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let ws_a = dir.path().join("alpha");
+    let ws_b = dir.path().join("beta");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+
+    let mux_cfg = MuxConfig {
+        force_builtin: true,
+        ..MuxConfig::default()
+    };
+    let detach_cfg = AutoDetachConfig {
+        sync_detach_ms: 150,
+        max_background_jobs: 2,
+        background_job_max_wall_secs: 60,
+    };
+    let parent_mux = Arc::new(MuxSessionManager::new(mux_cfg.clone(), dir.path()).unwrap());
+    let mut reg = ToolRegistry::new();
+    register_atomic_tools(&mut reg).unwrap();
+    reg.unregister("bash_pty");
+    reg.register_builtin(Arc::new(
+        BashPtyTool::new()
+            .with_unsandboxed_fallback(true)
+            .with_mux_detach(Arc::clone(&parent_mux), detach_cfg),
+    ))
+    .unwrap();
+    reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&parent_mux)))).unwrap();
+    let reg_arc = Arc::new(StdRwLock::new(reg));
+
+    let parent_m13 = Arc::new(OutputCompressorPlugin::default().with_mux_manager(Arc::clone(&parent_mux)));
+    let seen_beta_msgs = Arc::new(Mutex::new(Vec::new()));
+    let llm = Arc::new(MuxIsolationLlm {
+        seen_beta_msgs: Arc::clone(&seen_beta_msgs),
+        alpha_bg_launched: Arc::new(Notify::new()),
+        beta_checked_turn2: Arc::new(Notify::new()),
+        alpha_step: AtomicUsize::new(0),
+        beta_step: AtomicUsize::new(0),
+    });
+
+    let plugin = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig {
+            subagent_to_leader_messaging: false,
+            leader_to_subagent_steering: true,
+            ..MultiAgentOrchestratorConfig::default()
+        },
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(
+        OrchestratorRuntimeOptions::default()
+            .with_expose_spawn_subagent_tool(true)
+            .with_native_runtime(
+                NativeSubagentRuntime::new(llm, Arc::clone(&reg_arc))
+                    .with_subagent_mux_template(SubagentMuxTemplate {
+                        mux_config: mux_cfg,
+                        auto_detach: Some(detach_cfg),
+                        unsandboxed_fallback: true,
+                    })
+                    .with_output_compressor(parent_m13),
+            ),
+    );
+
+    let tctx = make_tool_ctx(dir.path());
+    let spawn_tool = find_plugin_tool(&plugin, "spawn_subagent");
+    let wait_tool = find_plugin_tool(&plugin, "wait_subagent");
+
+    let launch_a = spawn_tool
+        .execute(
+            json!({
+                "task": "ALPHA_WORKER_TASK",
+                "executor": "native",
+                "strategy": "compile_exec",
+                "work_dir": ws_a.to_string_lossy(),
+                "background": true
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    let launch_b = spawn_tool
+        .execute(
+            json!({
+                "task": "BETA_WORKER_TASK",
+                "executor": "native",
+                "strategy": "compile_exec",
+                "work_dir": ws_b.to_string_lossy(),
+                "background": true
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    let id_a = serde_json::from_str::<serde_json::Value>(&launch_a.content).unwrap()["subagent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id_b = serde_json::from_str::<serde_json::Value>(&launch_b.content).unwrap()["subagent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let wait_a = wait_tool
+        .execute(json!({ "subagent_id": id_a, "timeout_secs": 10 }), &tctx)
+        .await
+        .unwrap();
+    let wait_b = wait_tool
+        .execute(json!({ "subagent_id": id_b, "timeout_secs": 10 }), &tctx)
+        .await
+        .unwrap();
+    let res_a: WaitSubagentResult = serde_json::from_str(&wait_a.content).unwrap();
+    let res_b: WaitSubagentResult = serde_json::from_str(&wait_b.content).unwrap();
+    assert!(res_a.completed && res_b.completed);
+    let summary_a = &res_a.subagents[0].outcome.as_ref().unwrap().summary;
+    assert!(
+        summary_a.contains("saw_own_bg=true"),
+        "Alpha must see its own background job projection, got: {summary_a}"
+    );
+    let summary_b = &res_b.subagents[0].outcome.as_ref().unwrap().summary;
+    assert_eq!(summary_b, "beta_done");
+
+    // Beta must NEVER see Alpha's [Background Jobs] or ALPHA_BG_JOB, AND Beta's `shared-pane`
+    // creation must NOT collide with Alpha's `shared-pane`!
+    let beta_joined = seen_beta_msgs.lock().unwrap().join("\n");
+    assert!(
+        !beta_joined.contains("[Background Jobs]") && !beta_joined.contains("ALPHA_BG_JOB"),
+        "Beta leaked Alpha's background job: {beta_joined}"
+    );
+    assert!(
+        !beta_joined.contains("already exists"),
+        "Beta collided with Alpha on shared-pane mux_session: {beta_joined}"
+    );
+
+    // Parent MuxSessionManager stays completely clean (0 leaked sessions from child workers).
+    assert!(
+        parent_mux.list_sessions().await.unwrap().is_empty(),
+        "parent mux must stay free of child subagent sessions"
+    );
+    assert!(
+        parent_mux.background_status_projection().await.is_none(),
+        "parent mux must have zero leaked [Background Jobs]"
+    );
+}

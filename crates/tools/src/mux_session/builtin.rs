@@ -178,6 +178,7 @@ pub(super) struct BuiltinSession {
     pub(super) max_wall_secs: Option<u64>,
     pub(super) is_auto_background: bool,
     pub(super) done_notified: bool,
+    pub(super) owner_session: Option<String>,
 }
 
 pub(super) struct ReapedBuiltinHandles {
@@ -454,6 +455,7 @@ pub(super) fn spawn_builtin_shell_session(
         max_wall_secs: None,
         is_auto_background: false,
         done_notified: false,
+        owner_session: None,
     })
 }
 

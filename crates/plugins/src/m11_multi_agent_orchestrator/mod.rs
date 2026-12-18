@@ -111,8 +111,9 @@ pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
     CtfVerificationOutcome, MultiAgentOrchestratorConfig, NativeSubagentRuntime,
     OrchestrationRequest, OrchestrationResult, OrchestrationTopology, OrchestratorRuntimeOptions,
-    PLUGIN_ID, RosterExecutionRequest, RosterExecutionResult, SliceLayoutConfig, SubtaskSpec,
-    TeamRosterPreset, WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
+    PLUGIN_ID, RosterExecutionRequest, RosterExecutionResult, SliceLayoutConfig,
+    SubagentMuxTemplate, SubtaskSpec, TeamRosterPreset, WorkerOutcomeRecord,
+    anonymize_debate_positions, anonymize_text,
 };
 
 use comm_tools::{SteerSubagentTool, WaitSubagentTool};

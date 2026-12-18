@@ -18,6 +18,9 @@ pub(crate) fn static_search_allowed_tools() -> BTreeSet<String> {
         "skill_load",
         "bb_read",
         "bb_list",
+        "fact_search",
+        "fact_get",
+        "fact_graph",
         "tool_search",
         "list_available_executors",
         "web_search",
@@ -41,6 +44,9 @@ pub(crate) fn compile_exec_allowed_tools() -> BTreeSet<String> {
         "bb_write",
         "bb_claim",
         "bb_release",
+        "fact_record",
+        "fact_revise",
+        "fact_feedback",
     ] {
         set.insert(t.to_owned());
     }
@@ -227,5 +233,19 @@ mod tests {
     fn skill_load_is_allowed_in_both_static_search_and_compile_exec_scopes() {
         assert!(static_search_allowed_tools().contains("skill_load"));
         assert!(compile_exec_allowed_tools().contains("skill_load"));
+    }
+
+    #[test]
+    fn m15_fact_tools_respect_read_only_vs_compile_exec_subagent_scopes() {
+        let ro = static_search_allowed_tools();
+        let rw = compile_exec_allowed_tools();
+        for read_tool in ["fact_search", "fact_get", "fact_graph"] {
+            assert!(ro.contains(read_tool), "StaticSearch must allow {read_tool}");
+            assert!(rw.contains(read_tool), "CompileExec must allow {read_tool}");
+        }
+        for write_tool in ["fact_record", "fact_revise", "fact_feedback"] {
+            assert!(!ro.contains(write_tool), "StaticSearch must block {write_tool}");
+            assert!(rw.contains(write_tool), "CompileExec must allow {write_tool}");
+        }
     }
 }

@@ -11,9 +11,10 @@ use qioqio_core::{
     SessionId, SessionState, TaskId, ToolContext,
 };
 use qioqio_tools::{
-    DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,
+    BashPtyTool, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,
     MAX_CONFIGURABLE_SUBAGENT_STEPS, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT,
-    SubagentDelegate, SubagentOutcome, SubagentRequest, SubagentStrategy,
+    MuxSessionManager, MuxSessionTool, SubagentDelegate, SubagentOutcome, SubagentRequest,
+    SubagentStrategy,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -305,6 +306,29 @@ impl OrchestratorSubagentDelegate {
             )
             .await;
 
+        let (sub_workspace_root, sub_work_dir) = resolve_subagent_work_dir(ctx, req)?;
+        let _sub_grants =
+            SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id, &sub_work_dir);
+
+        // Mint an isolated per-subagent MuxSessionManager when configured so concurrent
+        // subagents never leak `[Background Jobs]`, collide on `mux_session` IDs, contend on
+        // shared `max_background_jobs` quotas, or leave orphan processes behind on exit.
+        let child_mux: Option<Arc<MuxSessionManager>> =
+            if let Some(tpl) = &rt.subagent_mux_template {
+                Some(Arc::new(
+                    MuxSessionManager::new(tpl.mux_config.clone(), &sub_work_dir).map_err(
+                        |e| {
+                            CoreError::plugin(
+                                PLUGIN_ID,
+                                format!("failed to initialize isolated subagent mux manager: {e}"),
+                            )
+                        },
+                    )?,
+                ))
+            } else {
+                None
+            };
+
         let sub_tool_registry = {
             let cloned = rt
                 .tool_registry
@@ -312,6 +336,19 @@ impl OrchestratorSubagentDelegate {
                 .map_err(|_| CoreError::InvalidState("tool registry lock poisoned".to_owned()))?
                 .clone();
             let mut reg = cloned;
+            if let (Some(tpl), Some(mux)) = (&rt.subagent_mux_template, &child_mux) {
+                if reg.unregister("bash_pty") {
+                    let mut bash_tool =
+                        BashPtyTool::new().with_unsandboxed_fallback(tpl.unsandboxed_fallback);
+                    if let Some(detach_cfg) = tpl.auto_detach {
+                        bash_tool = bash_tool.with_mux_detach(Arc::clone(mux), detach_cfg);
+                    }
+                    reg.register_builtin(Arc::new(bash_tool))?;
+                }
+                if reg.unregister("mux_session") {
+                    reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(mux))))?;
+                }
+            }
             if allow_message_leader {
                 reg.unregister("message_leader");
                 reg.register_for_plugin(
@@ -327,11 +364,26 @@ impl OrchestratorSubagentDelegate {
         };
 
         let pm = Arc::new(PluginManager::new(1));
+        let has_isolated_m13 = rt.output_compressor.is_some();
         for base in &rt.base_plugins {
-            if base.metadata().id != PLUGIN_ID {
-                let mut tmp_reg = qioqio_core::ToolRegistry::new();
-                let _ = pm.mount(Arc::clone(base), &mut tmp_reg);
+            let id = base.metadata().id.as_str();
+            if id == PLUGIN_ID {
+                continue;
             }
+            if has_isolated_m13 && id == crate::m13_output_compressor::PLUGIN_ID {
+                continue;
+            }
+            let mut tmp_reg = qioqio_core::ToolRegistry::new();
+            let _ = pm.mount(Arc::clone(base), &mut tmp_reg);
+        }
+        if let Some(comp) = &rt.output_compressor {
+            let mut tmp_reg = qioqio_core::ToolRegistry::new();
+            let child_comp = if let Some(mux) = &child_mux {
+                comp.clone_for_subagent(Some(Arc::clone(mux)))
+            } else {
+                comp.clone_without_slot_clock()
+            };
+            let _ = pm.mount(Arc::new(child_comp), &mut tmp_reg);
         }
         {
             let mut scope_reg = qioqio_core::ToolRegistry::new();
@@ -344,10 +396,6 @@ impl OrchestratorSubagentDelegate {
                 &mut scope_reg,
             )?;
         }
-
-        let (sub_workspace_root, sub_work_dir) = resolve_subagent_work_dir(ctx, req)?;
-        let _sub_grants =
-            SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id, &sub_work_dir);
 
         let mut merged_env = ctx.env.clone();
         for (k, v) in &req.env {
@@ -399,14 +447,32 @@ impl OrchestratorSubagentDelegate {
 
         let timeout = Duration::from_secs(sub_budget.max_wall_secs.max(1));
 
-        let run_res = tokio::select! {
+        enum SubagentSelectOutcome {
+            Cancelled,
+            TimedOut,
+            Finished(Box<CoreResult<qioqio_core::AgentRunOutcome>>),
+        }
+
+        let selected = tokio::select! {
             biased;
             _ = async {
                 if *sub_cancel_rx.borrow() {
                     return;
                 }
                 let _ = sub_cancel_rx.changed().await;
-            } => {
+            } => SubagentSelectOutcome::Cancelled,
+            _ = tokio::time::sleep(timeout) => SubagentSelectOutcome::TimedOut,
+            res = engine.run(task, &exec_ctx) => SubagentSelectOutcome::Finished(Box::new(res)),
+        };
+
+        // Deterministically tear down every mux_session and bg_* process owned by this
+        // subagent on all exit paths (completed, timed out, cancelled, or errored).
+        if let Some(mux) = &child_mux {
+            let _ = mux.cleanup_all().await;
+        }
+
+        let run_res = match selected {
+            SubagentSelectOutcome::Cancelled => {
                 return Ok(SubagentOutcome {
                     summary: "Subagent cancelled by parent/global cancellation signal.".to_owned(),
                     evidence_event_ids: Vec::new(),
@@ -417,9 +483,12 @@ impl OrchestratorSubagentDelegate {
                     aborted: true,
                 });
             }
-            _ = tokio::time::sleep(timeout) => {
+            SubagentSelectOutcome::TimedOut => {
                 return Ok(SubagentOutcome {
-                    summary: format!("Subagent hypothesis timed out after {}s.", sub_budget.max_wall_secs),
+                    summary: format!(
+                        "Subagent hypothesis timed out after {}s.",
+                        sub_budget.max_wall_secs
+                    ),
                     evidence_event_ids: collect_evidence_ids(&log).await,
                     file_line_refs: Vec::new(),
                     used_steps: 0,
@@ -428,7 +497,7 @@ impl OrchestratorSubagentDelegate {
                     aborted: true,
                 });
             }
-            res = engine.run(task, &exec_ctx) => res,
+            SubagentSelectOutcome::Finished(res) => *res,
         };
 
         match run_res {

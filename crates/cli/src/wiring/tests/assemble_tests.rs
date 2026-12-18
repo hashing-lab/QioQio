@@ -644,3 +644,107 @@ async fn cyber_tsecbench_wires_m05_compaction_to_workers_and_loads_overlay_appen
         .expect("load overridden overlay appendix");
     assert!(out_override.content.contains("OVERRIDDEN_OVERLAY_SENTINEL"));
 }
+
+#[tokio::test]
+async fn cyber_commander_with_m15_wires_subagent_mux_isolation_and_fact_cloud() {
+    let dir = TestTempDir::new("commander-m15-mux-isolation");
+    let facts_dir = dir.path().join("external_facts");
+    let profiles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let overlay_path = profiles_dir.join("overlays/fact-cloud-bench-reuse.toml");
+    let mut profile = load_effective_profile(
+        &profiles_dir,
+        None,
+        Some("cyber-commander"),
+        &[overlay_path],
+        None,
+    )
+    .expect("load cyber-commander + fact-cloud-bench-reuse overlay");
+    profile.plugins.config.m15_fact_cloud.facts_dir =
+        Some(facts_dir.to_string_lossy().into_owned());
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let exec_reg = Arc::new(ExecutorRegistry::new());
+    let hitl = Arc::new(StdinHitlApprover);
+    let mock = Arc::new(crate::mock_script::ScriptedMockLlm::from_script(
+        "mock-test",
+        qioqio_evals::MockScript::from_json_str(r#"{"turns":[]}"#, "inline.json")
+            .expect("empty mock script"),
+    ));
+    let assembled = crate::wiring::assembly::assemble_plugins_and_tools_with_handles(
+        &profile,
+        dir.path(),
+        session,
+        bb,
+        None,
+        None,
+        exec_reg,
+        Some(&mock),
+        None,
+        Vec::new(),
+        None,
+        hitl,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("assemble cyber-commander with M15");
+
+    // Parent registry exposes all 6 M15 Fact Cloud tools.
+    {
+        let reg_guard = assembled.tool_registry.read().unwrap();
+        for tool_name in [
+            "fact_search",
+            "fact_get",
+            "fact_graph",
+            "fact_record",
+            "fact_revise",
+            "fact_feedback",
+        ] {
+            assert!(
+                reg_guard.get(tool_name).is_some(),
+                "parent commander registry must register {tool_name}"
+            );
+        }
+    }
+
+    // NativeSubagentRuntime inherits isolated mux template, per-subagent M13 compressor, and M15 plugin.
+    let orch = assembled
+        .orchestrator
+        .as_ref()
+        .expect("orchestrator mounted");
+    let pump = orch.build_frontier_pump();
+    let rt = pump
+        .runtime_options()
+        .native_runtime
+        .as_ref()
+        .expect("native runtime mounted");
+    let mux_tpl = rt
+        .subagent_mux_template
+        .as_ref()
+        .expect("subagent_mux_template must be wired for per-subagent mux isolation");
+    assert!(mux_tpl.unsandboxed_fallback);
+    assert_eq!(
+        mux_tpl.auto_detach.map(|d| d.max_background_jobs),
+        Some(profile.sandbox.max_background_jobs)
+    );
+    assert!(
+        rt.output_compressor.is_some(),
+        "output_compressor template must be wired for per-subagent M13 isolation"
+    );
+    assert!(
+        rt.base_plugins
+            .iter()
+            .any(|p| p.metadata().id == qioqio_plugins::M15_PLUGIN_ID),
+        "m15_fact_cloud must be included in subagent base_plugins"
+    );
+}

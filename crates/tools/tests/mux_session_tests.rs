@@ -495,3 +495,86 @@ async fn bash_pty_soft_timeout_auto_detaches_and_pushes_background_status() {
     mgr.cleanup_all().await.unwrap();
     assert!(mgr.list_sessions().await.unwrap().is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_jobs_are_isolated_per_owner_session_and_do_not_steal_done() {
+    let ws = tempfile::TempDir::new().unwrap();
+    let mgr = Arc::new(MuxSessionManager::new(MuxConfig::default(), ws.path()).unwrap());
+    let detach_cfg = AutoDetachConfig {
+        sync_detach_ms: 150,
+        max_background_jobs: 1,
+        background_job_max_wall_secs: 30,
+    };
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(Arc::clone(&mgr), detach_cfg);
+
+    let ctx_a = ToolContext::new(SessionId::new(), AgentId::from_string("worker-a"), ws.path().to_path_buf());
+    let ctx_b = ToolContext::new(SessionId::new(), AgentId::from_string("worker-b"), ws.path().to_path_buf());
+
+    // Worker A launches a short background job (fills A's max_background_jobs=1 quota).
+    let out_a = bash
+        .execute(
+            json!({"command": "echo WORKER_A_START; sleep 0.35; echo WORKER_A_DONE", "background": true}),
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+    let sid_a = out_a.metadata["mux_session_id"].as_str().unwrap().to_owned();
+
+    // Worker B must NOT be blocked by Worker A's quota (independent per-session limit = 1)
+    // and must NOT see Worker A's job in its [Background Jobs] projection.
+    assert!(
+        mgr.background_status_projection_for_session(Some(ctx_b.session_id.as_str()))
+            .await
+            .is_none(),
+        "Worker B must not see Worker A's running background job"
+    );
+    let out_b = bash
+        .execute(json!({"command": "sleep 30", "background": true}), &ctx_b)
+        .await
+        .expect("Worker B must have its own max_background_jobs=1 quota");
+    let sid_b = out_b.metadata["mux_session_id"].as_str().unwrap().to_owned();
+
+    // Each worker only sees its own background job.
+    let proj_a = mgr
+        .background_status_projection_for_session(Some(ctx_a.session_id.as_str()))
+        .await
+        .expect("Worker A should see its job");
+    assert!(proj_a.contains(&sid_a) && !proj_a.contains(&sid_b), "proj_a={proj_a}");
+
+    let proj_b = mgr
+        .background_status_projection_for_session(Some(ctx_b.session_id.as_str()))
+        .await
+        .expect("Worker B should see its job");
+    assert!(proj_b.contains(&sid_b) && !proj_b.contains(&sid_a), "proj_b={proj_b}");
+
+    // Wait for Worker A's job to finish, then poll Worker B FIRST to verify Worker B
+    // CANNOT steal Worker A's one-shot DONE notification.
+    let _ = wait_for_pane_contains(&mgr, &sid_a, "WORKER_A_DONE", Duration::from_secs(4)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let proj_b_after = mgr
+        .background_status_projection_for_session(Some(ctx_b.session_id.as_str()))
+        .await
+        .expect("Worker B still sees only its running job");
+    assert!(!proj_b_after.contains(&sid_a), "Worker B leaked Worker A DONE: {proj_b_after}");
+
+    let mut saw_a_done = false;
+    for _ in 0..20 {
+        if let Some(proj) = mgr
+            .background_status_projection_for_session(Some(ctx_a.session_id.as_str()))
+            .await
+            && proj.contains(&sid_a)
+            && proj.contains("DONE exit=0")
+        {
+            assert!(!proj.contains(&sid_b), "Worker A leaked Worker B job: {proj}");
+            saw_a_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_a_done, "Worker A must still receive its own one-shot DONE notification");
+
+    mgr.cleanup_all().await.unwrap();
+}
