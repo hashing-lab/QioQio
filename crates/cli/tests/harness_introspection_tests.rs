@@ -343,7 +343,7 @@ async fn passive_hud_updates_dynamically_across_turns_with_zero_prefix_stability
     assert!(all_json["context"]["window_tokens"].as_u64() == Some(200_000));
     assert!(all_json["context"]["used_tokens"].as_u64().unwrap_or(0) > 0);
     assert!(all_json["context"]["output_ceiling_tokens"].as_u64().unwrap_or(0) > 0);
-    assert_eq!(all_json["context"]["autocompact_trigger_pct"].as_u64(), Some(80));
+    assert_eq!(all_json["context"]["autocompact_trigger_pct"].as_u64(), Some(50));
     assert_eq!(all_json["modules"]["sandbox_mode"].as_str(), Some("strict"));
     assert_eq!(all_json["modules"]["blackboard_facts_count"].as_u64(), Some(1));
     assert!(

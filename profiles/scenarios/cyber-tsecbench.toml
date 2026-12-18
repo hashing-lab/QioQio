@@ -1,6 +1,6 @@
 schema_version = 1
 profile_name = "cyber-tsecbench"
-description = "Dedicated TSecBench containerized cyber benchmark scenario (derived from cyber/cyber-container): outer Docker isolation, lossless M13 spill valve, 80% window compaction, $QIOQIO_FRONTIER_SINK, and lean 18-tool headless schema pruning"
+description = "Dedicated TSecBench containerized cyber benchmark scenario (derived from cyber/cyber-container): outer Docker isolation, lossless M13 spill valve, 50% window compaction, $QIOQIO_FRONTIER_SINK, and lean 18-tool headless schema pruning"
 
 [scenario]
 id = "cyber"
@@ -105,7 +105,7 @@ aspect_exhaustion_invocations = 8
 compaction_message_threshold = 1000
 compaction_keep_recent = 16
 compaction_target_tokens = 8000
-compaction_trigger_pct = 80
+compaction_trigger_pct = 50
 compaction_safety_reserve_tokens = 8192
 
 [plugins.config.m07_deterministic_verifier]
@@ -229,28 +229,16 @@ warmup_chars = 2500             # 思考流超过 2500 字符后开始滑窗评�
 window_chars = 512              # 滑窗宽度（字符）
 consecutive_windows = 2         # 连续命中 2 个窗口才判定空转
 
-# GLM-5 系列专属薄覆写层（仅保留协议/厂商特性差异，其余自动继承上方 `*` 通用基线）
+# GLM-5 系列专属薄覆写层（不粗暴中途打断长思考，改用 effort 封顶 high + 原生 thinking_budget_tokens + 软水位自然收敛）
 [[model.model_overrides]]
 model_pattern = "glm-5*"                                    # 匹配 glm-5.3 / glm-5.4 等强思考模型
 gateway_thinking_mode = "anthropic_output_config_effort"    # Anthropic 协议下映射 output_config.effort
 min_effort_floor = "medium"                                 # 最低推理档位保底（D2：防 GLM-5 low 档畸形工具名）
+max_effort_ceiling = "high"                                 # 最高推理档位封顶（禁止升到 max/xhigh，避免失控长思考）
 min_effort_floor_scope = "tool_turns"                       # 仅对含工具轮次托底；无工具 WrapUp 保持 low 不被抬高
 
 [model.model_overrides.effort_policy]
-thinking_budget_tokens = { wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 } # 原生思考预算（无工具接口自然收敛，保缓存）
-
-[model.model_overrides.reasoning_guard.probe]
-max_reasoning_chars = 36000             # 防止单步 5-7 分钟过度纯脑补烧光轮次预算
-max_reasoning_secs = 0
-
-[model.model_overrides.reasoning_guard.focus]
-max_reasoning_chars = 48000
-max_reasoning_secs = 0
-
-[model.model_overrides.reasoning_guard.supervisor]
-probe_check_chars = 14000
-focus_check_chars = 18000
-recheck_interval_chars = 12000
+thinking_budget_tokens = { probe = 10240, focus = 16384, wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 } # 原生思考预算：不中途掐断有价值思维链，由模型自主在预算内自然收敛
 
 [model.model_overrides.reasoning_guard.spin]
 symbolic_density_mode = "enforce"       # S2（符号/算式密度）仅对 GLM-5 独立切 enforce（score>=0.50 100% 精度）

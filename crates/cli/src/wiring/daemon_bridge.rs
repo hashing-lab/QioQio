@@ -426,6 +426,9 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
 
     let profiles_dir = resolve_profiles_dir(args.profiles_dir.as_deref());
     let overrides = CliOverrides {
+        context_window: args.context_window,
+        compaction_trigger_pct: args.compaction_trigger_pct,
+        compaction_token_threshold: args.compaction_token_threshold,
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
     };
@@ -446,6 +449,12 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         false,
         false,
         args.mock_script.is_some() || is_offline_env(),
+    )?;
+    super::profile::apply_env_context_overrides(
+        &mut profile,
+        args.context_window.is_some(),
+        args.compaction_trigger_pct.is_some(),
+        args.compaction_token_threshold.is_some(),
     )?;
 
     let qioqio_home = QioqioHome::resolve(None);

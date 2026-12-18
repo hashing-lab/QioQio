@@ -232,21 +232,7 @@ impl SwarmHudState {
 
 /// Estimates default context window size from a model identifier.
 pub fn estimate_context_window(model: &str) -> u64 {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.contains("gemini") || lower.contains("gpt-4.1") {
-        1_000_000
-    } else if lower.contains("claude")
-        || lower.contains("glm-5")
-        || lower.contains("gpt-5")
-        || lower.contains("codex")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        200_000
-    } else {
-        128_000
-    }
+    crate::policy::telemetry::default_context_window_for_model(model)
 }
 
 pub fn format_compact_k(tokens: u64) -> String {

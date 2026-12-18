@@ -162,6 +162,7 @@ fn clamp_min_effort_and_options_respect_tool_turns_scope_and_minimal_bypass() {
         .with_model_wire_overrides(vec![ModelWireOverride {
             model_pattern: "custom-*".to_owned(),
             min_reasoning_effort: Some(ReasoningEffort::Medium),
+            max_reasoning_effort: None,
             min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
             anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
             thinking_budget_tokens: None,
@@ -200,6 +201,7 @@ async fn wire_min_effort_floor_scope_tool_turns_keeps_wrapup_low_and_clamps_tool
             .with_model_wire_overrides(vec![ModelWireOverride {
                 model_pattern: "custom-*".to_owned(),
                 min_reasoning_effort: Some(ReasoningEffort::Medium),
+                max_reasoning_effort: None,
                 min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
                 anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
                 thinking_budget_tokens: None,
@@ -254,6 +256,7 @@ async fn budget_tokens_capability_fallback_latches_and_retries_once_on_complete(
             .with_model_wire_overrides(vec![ModelWireOverride {
                 model_pattern: "custom-*".to_owned(),
                 min_reasoning_effort: Some(ReasoningEffort::Medium),
+                max_reasoning_effort: None,
                 min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
                 anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
                 thinking_budget_tokens: Some(RoleBudgetTokens {
@@ -351,6 +354,7 @@ async fn budget_tokens_fallback_on_stream_and_wire_effort_flows_to_observation()
                 .with_model_wire_overrides(vec![ModelWireOverride {
                     model_pattern: "custom-*".to_owned(),
                     min_reasoning_effort: Some(ReasoningEffort::Medium),
+                    max_reasoning_effort: None,
                     min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
                     anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
                     thinking_budget_tokens: None,
@@ -475,6 +479,7 @@ async fn wrapup_preserves_tools_with_tool_choice_none_and_falls_back_on_400_anth
             .with_model_wire_overrides(vec![ModelWireOverride {
                 model_pattern: "custom-*".to_owned(),
                 min_reasoning_effort: Some(ReasoningEffort::Medium),
+                max_reasoning_effort: None,
                 min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
                 anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
                 thinking_budget_tokens: None,
@@ -703,5 +708,77 @@ async fn anthropic_wire_preserves_paired_thinking_and_strips_orphaned_legacy_sig
         paired_blocks.iter().any(|b| b["type"] == "tool_use" && b["id"] == "toolu_paired"),
         "paired resumed assistant turn must preserve tool_use: {}",
         msgs[3]
+    );
+}
+
+#[tokio::test]
+async fn wire_max_effort_ceiling_caps_max_to_high_and_combines_native_thinking_budget() {
+    let (base_url, server) = spawn_recording_http_server(vec![
+        ("200 OK", "application/json", anthropic_json_reply("ok-1")),
+        ("200 OK", "application/json", anthropic_json_reply("ok-2")),
+        ("200 OK", "application/json", anthropic_json_reply("ok-3")),
+    ])
+    .await;
+
+    let provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("custom-anthropic")
+            .with_endpoint(
+                EndpointOverride::new()
+                    .with_base_url(base_url)
+                    .with_adapter_kind("anthropic")
+                    .with_api_key("test-key"),
+            )
+            .with_model_wire_overrides(vec![ModelWireOverride {
+                model_pattern: "glm-5*".to_owned(),
+                min_reasoning_effort: Some(ReasoningEffort::Medium),
+                max_reasoning_effort: Some(ReasoningEffort::High),
+                min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
+                anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
+                thinking_budget_tokens: Some(RoleBudgetTokens {
+                    probe: Some(10240),
+                    focus: Some(16384),
+                    wrapup: Some(1024),
+                    synthesizer: Some(2048),
+                }),
+            }]),
+    )
+    .unwrap();
+
+    // 1. Requested Max on Focus tier -> clamped down to High + thinking.budget_tokens=16384.
+    scope_reasoning_guard_tier(
+        ReasoningGuardTier::Focus,
+        provider.complete(make_request("glm-5.3", ReasoningEffort::Max, true)),
+    )
+    .await
+    .unwrap();
+
+    // 2. Requested Low on Probe tool turn -> clamped up to Medium + thinking.budget_tokens=10240.
+    scope_reasoning_guard_tier(
+        ReasoningGuardTier::Probe,
+        provider.complete(make_request("glm-5.3", ReasoningEffort::Low, true)),
+    )
+    .await
+    .unwrap();
+
+    // 3. Minimal urgent salvage -> bypasses floor/ceiling & budget_tokens cleanly -> "low".
+    provider
+        .complete(make_request("glm-5.3", ReasoningEffort::Minimal, true))
+        .await
+        .unwrap();
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["output_config"]["effort"], "high");
+    assert_eq!(bodies[0]["thinking"]["budget_tokens"], 16384);
+    assert_eq!(bodies[1]["output_config"]["effort"], "medium");
+    assert_eq!(bodies[1]["thinking"]["budget_tokens"], 10240);
+    assert_eq!(bodies[2]["output_config"]["effort"], "low");
+    assert_ne!(
+        bodies[2].pointer("/thinking/budget_tokens"),
+        Some(&serde_json::json!(16384))
+    );
+    assert_ne!(
+        bodies[2].pointer("/thinking/budget_tokens"),
+        Some(&serde_json::json!(10240))
     );
 }

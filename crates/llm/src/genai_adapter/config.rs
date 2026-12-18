@@ -143,6 +143,7 @@ impl RoleBudgetTokens {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EffectiveWireSettings {
     pub min_reasoning_effort: Option<ReasoningEffort>,
+    pub max_reasoning_effort: Option<ReasoningEffort>,
     pub min_effort_floor_scope: MinEffortFloorScope,
     pub anthropic_effort_relay: AnthropicEffortRelayMode,
     pub thinking_budget_tokens: Option<RoleBudgetTokens>,
@@ -154,6 +155,8 @@ pub struct ModelWireOverride {
     pub model_pattern: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_effort_floor_scope: Option<MinEffortFloorScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,12 +375,16 @@ impl GenaiProviderConfig {
         matched.sort_by_key(|&(spec, idx, _)| (spec, idx));
 
         let mut floor_override: Option<ReasoningEffort> = None;
+        let mut ceiling_override: Option<ReasoningEffort> = None;
         let mut scope = self.min_effort_floor_scope;
         let mut relay = self.anthropic_effort_relay;
         let mut merged_budgets = RoleBudgetTokens::default();
         for (_, _, rule) in matched {
             if let Some(eff) = rule.min_reasoning_effort {
                 floor_override = Some(eff);
+            }
+            if let Some(eff) = rule.max_reasoning_effort {
+                ceiling_override = Some(eff);
             }
             if let Some(sc) = rule.min_effort_floor_scope {
                 scope = sc;
@@ -404,6 +411,7 @@ impl GenaiProviderConfig {
         let budgets = (!merged_budgets.is_empty()).then_some(merged_budgets);
         EffectiveWireSettings {
             min_reasoning_effort: floor,
+            max_reasoning_effort: ceiling_override,
             min_effort_floor_scope: scope,
             anthropic_effort_relay: relay,
             thinking_budget_tokens: budgets,

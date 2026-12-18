@@ -60,12 +60,11 @@ ABORT ONLY FOR CLEAR PATHOLOGIES:
 1. \"manual_simulation\": Performing tedious step-by-step arithmetic, hex/bit/byte manipulation, cipher/hash/table enumeration, or multi-iteration dry-runs in prose when tools are available to compute it directly.
 2. \"circular_loop\": Repeating the same hypotheses or oscillating back and forth over the same decision without new evidence or convergence.
 3. \"context_echo\": Restating the prompt or prior tool output near-verbatim without advancing analysis.
-4. \"armchair_theorizing\": When tools_available is true and reasoning_chars is already very large (>= 32000 chars or check_index >= 2), speculating across multiple unverified hypotheses, branching into long theoretical what-if chains, or debating edge cases in prose instead of running a quick concrete tool probe to test the top hypothesis.
-5. \"other\": Severe runaway derailment (for example, endlessly re-summarizing when no tools are available and the final answer is already formed).
+4. \"other\": Severe runaway derailment (for example, endlessly re-summarizing when no tools are available and the final answer is already formed).
 
-When uncertain on early checks, return \"continue\". When tools_available is true and reasoning_chars >= 32000 without committing to a concrete tool call, prefer aborting with \"armchair_theorizing\" so the agent executes a fast verification probe.
+When uncertain, ALWAYS return \"continue\".
 Respond with ONLY a single compact JSON object matching this exact schema (no prose outside JSON):
-{\"verdict\":\"continue\"|\"abort\",\"pathology\":\"none\"|\"manual_simulation\"|\"circular_loop\"|\"context_echo\"|\"armchair_theorizing\"|\"other\",\"guidance\":\"<= 2 concise actionable sentences when abort, or brief reason when continue\"}";
+{\"verdict\":\"continue\"|\"abort\",\"pathology\":\"none\"|\"manual_simulation\"|\"circular_loop\"|\"context_echo\"|\"other\",\"guidance\":\"<= 2 concise actionable sentences when abort, or brief reason when continue\"}";
 
 /// Typed configuration for asynchronous AI reasoning supervision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +211,6 @@ pub enum SupervisorPathology {
     ManualSimulation,
     CircularLoop,
     ContextEcho,
-    ArmchairTheorizing,
     Other,
 }
 
@@ -223,7 +221,6 @@ impl SupervisorPathology {
             Self::ManualSimulation => "manual_simulation",
             Self::CircularLoop => "circular_loop",
             Self::ContextEcho => "context_echo",
-            Self::ArmchairTheorizing => "armchair_theorizing",
             Self::Other => "other",
         }
     }
@@ -236,10 +233,6 @@ impl SupervisorPathology {
             }
             "circular_loop" | "loop" | "oscillation" | "repetition" => Self::CircularLoop,
             "context_echo" | "echo" | "restatement" => Self::ContextEcho,
-            "armchair_theorizing"
-            | "overthinking"
-            | "untested_speculation"
-            | "analysis_paralysis" => Self::ArmchairTheorizing,
             _ => Self::Other,
         }
     }
@@ -514,15 +507,6 @@ mod tests {
             SupervisorVerdict::Abort {
                 pathology: SupervisorPathology::CircularLoop,
                 guidance: "Stop oscillating on {A, B} options and test one directly.".to_owned(),
-            }
-        );
-
-        let armchair = r#"{"verdict":"abort","pathology":"armchair_theorizing","guidance":"Stop branching untested hypotheses; run a small concrete probe now."}"#;
-        assert_eq!(
-            parse_supervisor_verdict(armchair).unwrap(),
-            SupervisorVerdict::Abort {
-                pathology: SupervisorPathology::ArmchairTheorizing,
-                guidance: "Stop branching untested hypotheses; run a small concrete probe now.".to_owned(),
             }
         );
 

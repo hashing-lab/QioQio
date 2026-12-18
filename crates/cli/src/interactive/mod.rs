@@ -227,6 +227,9 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     let overrides = CliOverrides {
         model: args.model.clone(),
         provider: args.provider.clone(),
+        context_window: args.context_window,
+        compaction_trigger_pct: args.compaction_trigger_pct,
+        compaction_token_threshold: args.compaction_token_threshold,
         sandbox: sandbox_override,
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
@@ -338,6 +341,12 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         args.model.is_some(),
         args.sandbox.is_some(),
         args.mock_script.is_some() || crate::wiring::is_offline_env(),
+    )?;
+    crate::wiring::apply_env_context_overrides(
+        &mut profile,
+        args.context_window.is_some(),
+        args.compaction_trigger_pct.is_some(),
+        args.compaction_token_threshold.is_some(),
     )?;
 
     let zero_config_default = preferred_scenario.is_none()

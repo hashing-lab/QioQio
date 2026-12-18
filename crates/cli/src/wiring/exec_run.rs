@@ -141,6 +141,21 @@ pub(super) async fn exec_run_inner(
         Some(&overrides),
     )?;
     let mut profile = loaded.profile;
+    let explicit_ctx_window = args.context_window.is_some()
+        || args
+            .set_overrides
+            .iter()
+            .any(|s| s.trim_start().starts_with("model.context_window="));
+    let explicit_trigger_pct = args.compaction_trigger_pct.is_some()
+        || args.set_overrides.iter().any(|s| {
+            s.trim_start()
+                .starts_with("plugins.config.m05_context_hygiene.compaction_trigger_pct=")
+        });
+    let explicit_tok_threshold = args.compaction_token_threshold.is_some()
+        || args
+            .set_overrides
+            .iter()
+            .any(|s| s.trim_start().starts_with("model.compaction_token_threshold="));
     apply_env_profile_defaults(
         &mut profile,
         args.model_profile.is_some(),
@@ -149,6 +164,12 @@ pub(super) async fn exec_run_inner(
         args.model.is_some(),
         args.sandbox.is_some(),
         args.mock_script.is_some() || is_offline_env(),
+    )?;
+    super::profile::apply_env_context_overrides(
+        &mut profile,
+        explicit_ctx_window,
+        explicit_trigger_pct,
+        explicit_tok_threshold,
     )?;
     // Sandbox mode: CLI overrides win (`--no-sandbox` → off, `--untrusted-repo` → strict),
     // otherwise the profile's `sandbox.mode` (denylist-only default `guard`) applies. Headless

@@ -171,6 +171,18 @@ pub struct RunArgs {
     #[arg(long)]
     pub provider: Option<String>,
 
+    /// Override model context window size in tokens (e.g. 512000)
+    #[arg(long = "context-window")]
+    pub context_window: Option<u64>,
+
+    /// Override M05 autocompact trigger percentage of context window (10..=98, default 50)
+    #[arg(long = "compaction-trigger-pct")]
+    pub compaction_trigger_pct: Option<u8>,
+
+    /// Override explicit M05 autocompact token threshold (takes precedence over percentage)
+    #[arg(long = "compaction-token-threshold")]
+    pub compaction_token_threshold: Option<u64>,
+
     /// Override sandbox kind (local | git_worktree | docker)
     #[arg(long)]
     pub sandbox: Option<String>,
@@ -349,6 +361,18 @@ pub struct ChatArgs {
     /// Override default model provider
     #[arg(long)]
     pub provider: Option<String>,
+
+    /// Override model context window size in tokens (e.g. 512000)
+    #[arg(long = "context-window")]
+    pub context_window: Option<u64>,
+
+    /// Override M05 autocompact trigger percentage of context window (10..=98, default 50)
+    #[arg(long = "compaction-trigger-pct")]
+    pub compaction_trigger_pct: Option<u8>,
+
+    /// Override explicit M05 autocompact token threshold (takes precedence over percentage)
+    #[arg(long = "compaction-token-threshold")]
+    pub compaction_token_threshold: Option<u64>,
 
     /// Override sandbox kind (local | git_worktree | docker)
     #[arg(long)]
@@ -733,6 +757,18 @@ pub struct DaemonArgs {
     /// Explicit profiles directory override
     #[arg(long)]
     pub profiles_dir: Option<PathBuf>,
+
+    /// Override model context window size in tokens (e.g. 512000)
+    #[arg(long = "context-window")]
+    pub context_window: Option<u64>,
+
+    /// Override M05 autocompact trigger percentage of context window (10..=98, default 50)
+    #[arg(long = "compaction-trigger-pct")]
+    pub compaction_trigger_pct: Option<u8>,
+
+    /// Override explicit M05 autocompact token threshold (takes precedence over percentage)
+    #[arg(long = "compaction-token-threshold")]
+    pub compaction_token_threshold: Option<u64>,
 
     /// Explicit session artifact directory
     #[arg(long)]

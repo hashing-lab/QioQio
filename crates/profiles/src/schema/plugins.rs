@@ -195,7 +195,7 @@ fn default_max_projection_chars() -> usize {
 }
 
 fn default_compaction_trigger_pct() -> u8 {
-    80
+    50
 }
 
 fn default_compaction_safety_reserve_tokens() -> u64 {

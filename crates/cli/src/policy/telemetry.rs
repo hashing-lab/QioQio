@@ -17,10 +17,39 @@ pub use super::telemetry_collector::HarnessTelemetryCollector;
 
 /// Default context window fallback when the profile sets no explicit override.
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
-/// Default autocompact trigger percentage of context window.
-pub const DEFAULT_AUTOCOMPACT_TRIGGER_PCT: u8 = 80;
+/// Default autocompact trigger percentage of context window (half of the model's max window).
+pub const DEFAULT_AUTOCOMPACT_TRIGGER_PCT: u8 = 50;
 /// Safety reserve kept free alongside the active output ceiling when computing autocompact thresholds.
 pub const AUTOCOMPACT_SAFETY_RESERVE_TOKENS: u64 = 8_192;
+
+/// Estimates the default maximum context window (in tokens) for a model identifier.
+///
+/// DeepSeek and GLM model families default to 1,024,000 tokens (1M class) so the default
+/// 50% half-window autocompact threshold lands at 512k tokens; explicit profile/CLI/env
+/// `context_window` or `compaction_token_threshold` overrides take precedence.
+pub fn default_context_window_for_model(model: &str) -> u64 {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("deepseek") || lower.contains("glm") {
+        1_024_000
+    } else if lower.contains("gemini") || lower.contains("gpt-4.1") {
+        1_000_000
+    } else if lower.contains("claude")
+        || lower.contains("gpt-5")
+        || lower.contains("codex")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        200_000
+    } else if lower.contains("gpt-4o")
+        || lower.contains("gpt-4-turbo")
+        || lower.contains("qwen")
+    {
+        128_000
+    } else {
+        DEFAULT_CONTEXT_WINDOW_TOKENS
+    }
+}
 
 /// Resolves the effective context window (in tokens) from explicit profile config or known model IDs,
 /// falling back to `DEFAULT_CONTEXT_WINDOW_TOKENS` (200k) for unknown/mock identifiers.
@@ -35,28 +64,7 @@ pub(crate) fn effective_context_window(
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| profile.model.default_model.trim());
-    let lower = model.to_ascii_lowercase();
-    if lower.contains("gemini") || lower.contains("gpt-4.1") {
-        1_000_000
-    } else if lower.contains("claude")
-        || lower.contains("glm-5")
-        || lower.contains("gpt-5")
-        || lower.contains("codex")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        200_000
-    } else if lower.contains("deepseek")
-        || lower.contains("gpt-4o")
-        || lower.contains("gpt-4-turbo")
-        || lower.contains("qwen")
-        || lower.contains("glm-4")
-    {
-        128_000
-    } else {
-        DEFAULT_CONTEXT_WINDOW_TOKENS
-    }
+    default_context_window_for_model(model)
 }
 
 /// Resolves the active output ceiling (in tokens) used for compaction headroom calculation.
@@ -369,6 +377,7 @@ pub fn format_harness_hud_tag(snap: &HarnessTelemetrySnapshot) -> String {
     let mods = &snap.modules;
     let used_str = format_compact_tokens(ctx.used_tokens);
     let win_str = format_compact_tokens(ctx.window_tokens);
+    let compact_str = format_compact_tokens(ctx.autocompact_trigger_tokens);
     let pct_round = ctx.used_pct.round() as u64;
     let out_str = format_compact_tokens(u64::from(ctx.output_ceiling_tokens));
     let active_mods = mods.active_short_ids.join(",");
@@ -409,7 +418,7 @@ pub fn format_harness_hud_tag(snap: &HarnessTelemetrySnapshot) -> String {
         })
         .unwrap_or_default();
     let mut out = format!(
-        "<harness_hud scenario=\"{scenario_str}\"{avail_attr} mode=\"{mode_str}\" ctx=\"{used_str}/{win_str}({pct_round}%)\" autocompact_at=\"{}%\" out_ceiling=\"{out_str}\" sandbox=\"{}\" active_modules=\"{active_mods}\"{frontier_attr} tools=\"{}\" mcp_servers=\"{}\" skills=\"{}_loaded/{}_available\" />",
+        "<harness_hud scenario=\"{scenario_str}\"{avail_attr} mode=\"{mode_str}\" ctx=\"{used_str}/{win_str}({pct_round}%)\" autocompact_at=\"{compact_str}({}%)\" out_ceiling=\"{out_str}\" sandbox=\"{}\" active_modules=\"{active_mods}\"{frontier_attr} tools=\"{}\" mcp_servers=\"{}\" skills=\"{}_loaded/{}_available\" />",
         ctx.autocompact_trigger_pct,
         mods.sandbox_mode,
         snap.tools_and_mcp.visible_tool_count,

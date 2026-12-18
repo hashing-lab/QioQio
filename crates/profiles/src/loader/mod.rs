@@ -102,6 +102,9 @@ pub enum CliOp {
 pub struct CliOverrides {
     pub model: Option<String>,
     pub provider: Option<String>,
+    pub context_window: Option<u64>,
+    pub compaction_trigger_pct: Option<u8>,
+    pub compaction_token_threshold: Option<u64>,
     pub sandbox: Option<SandboxKind>,
     pub topology: Option<TopologyKind>,
     pub max_steps: Option<usize>,
@@ -115,6 +118,9 @@ impl CliOverrides {
     pub fn is_empty(&self) -> bool {
         self.model.is_none()
             && self.provider.is_none()
+            && self.context_window.is_none()
+            && self.compaction_trigger_pct.is_none()
+            && self.compaction_token_threshold.is_none()
             && self.sandbox.is_none()
             && self.topology.is_none()
             && self.max_steps.is_none()
@@ -221,6 +227,42 @@ impl CliOverrides {
                 &mut root,
                 "model.provider",
                 toml::Value::String(provider.clone()),
+            )?;
+        }
+
+        if let Some(context_window) = self.context_window {
+            let window = i64::try_from(context_window).map_err(|_| {
+                ProfileError::invalid_override(
+                    format!("context_window={context_window}"),
+                    "value exceeds i64::MAX",
+                )
+            })?;
+            insert_dotted_value(
+                &mut root,
+                "model.context_window",
+                toml::Value::Integer(window),
+            )?;
+        }
+
+        if let Some(compaction_trigger_pct) = self.compaction_trigger_pct {
+            insert_dotted_value(
+                &mut root,
+                "plugins.config.m05_context_hygiene.compaction_trigger_pct",
+                toml::Value::Integer(i64::from(compaction_trigger_pct)),
+            )?;
+        }
+
+        if let Some(compaction_token_threshold) = self.compaction_token_threshold {
+            let threshold = i64::try_from(compaction_token_threshold).map_err(|_| {
+                ProfileError::invalid_override(
+                    format!("compaction_token_threshold={compaction_token_threshold}"),
+                    "value exceeds i64::MAX",
+                )
+            })?;
+            insert_dotted_value(
+                &mut root,
+                "model.compaction_token_threshold",
+                toml::Value::Integer(threshold),
             )?;
         }
 

@@ -51,6 +51,14 @@ impl ProfileConfig {
             ));
         }
 
+        let trigger_pct = self.plugins.config.m05_context_hygiene.compaction_trigger_pct;
+        if !(10..=98).contains(&trigger_pct) {
+            return Err(ProfileError::validation(
+                "plugins.config.m05_context_hygiene.compaction_trigger_pct",
+                "compaction_trigger_pct must be within 10..=98",
+            ));
+        }
+
         for (idx, rule) in self.model.model_overrides.iter().enumerate() {
             if rule.model_pattern.trim().is_empty() {
                 return Err(ProfileError::validation(
@@ -378,5 +386,36 @@ mod tests {
                 profile.validate().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn compaction_trigger_pct_defaults_to_half_window_and_validates_bounds() {
+        let mut profile = ProfileConfig::default();
+        assert_eq!(
+            profile.plugins.config.m05_context_hygiene.compaction_trigger_pct,
+            50
+        );
+        profile.validate().unwrap();
+
+        profile.plugins.config.m05_context_hygiene.compaction_trigger_pct = 9;
+        assert!(
+            profile
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("compaction_trigger_pct")
+        );
+
+        profile.plugins.config.m05_context_hygiene.compaction_trigger_pct = 99;
+        assert!(
+            profile
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("compaction_trigger_pct")
+        );
+
+        profile.plugins.config.m05_context_hygiene.compaction_trigger_pct = 65;
+        profile.validate().unwrap();
     }
 }

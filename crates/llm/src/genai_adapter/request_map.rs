@@ -410,6 +410,23 @@ pub(super) fn clamp_min_effort(
     }
 }
 
+pub(super) fn clamp_effort_bounds(
+    effort: ReasoningEffort,
+    floor: Option<ReasoningEffort>,
+    ceiling: Option<ReasoningEffort>,
+    scope: MinEffortFloorScope,
+    has_tools: bool,
+) -> ReasoningEffort {
+    if effort == ReasoningEffort::Minimal {
+        return effort;
+    }
+    let after_floor = clamp_min_effort(effort, floor, scope, has_tools);
+    match ceiling {
+        Some(max_eff) if effort_rank(after_floor) > effort_rank(max_eff) => max_eff,
+        _ => after_floor,
+    }
+}
+
 fn anthropic_effort_label(effort: ReasoningEffort) -> &'static str {
     match effort {
         ReasoningEffort::Zero | ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
@@ -539,9 +556,10 @@ pub(super) fn to_genai_options(
     let mut extra_body_map = serde_json::Map::new();
 
     if let Some(raw_effort) = req.reasoning_effort.or(effective_floor) {
-        let effort = clamp_min_effort(
+        let effort = clamp_effort_bounds(
             raw_effort,
             effective_floor,
+            wire.max_reasoning_effort,
             wire.min_effort_floor_scope,
             has_tools,
         );

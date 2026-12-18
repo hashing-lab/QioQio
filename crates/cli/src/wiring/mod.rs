@@ -104,5 +104,6 @@ pub use profile::{load_effective_profile, load_effective_profile_5layer, resolve
 #[cfg(test)]
 pub(crate) use profile::load_effective_profile_5layer_with;
 pub(crate) use profile::{
-    apply_env_profile_defaults, is_offline_env, parse_sandbox_kind_str,
+    apply_env_context_overrides, apply_env_profile_defaults, is_offline_env,
+    parse_sandbox_kind_str,
 };

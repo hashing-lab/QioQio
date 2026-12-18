@@ -648,10 +648,10 @@ async fn b01_20_turns_at_35k_tokens_does_not_trigger_premature_compaction() {
         );
         let tok_thresh = cfg
             .compaction_token_threshold
-            .expect("80% token threshold must be derived");
-        assert!(
-            (150_000..=160_000).contains(&tok_thresh),
-            "{scenario} expected ~159k-160k threshold for 200k window, got {tok_thresh}"
+            .expect("50% token threshold must be derived");
+        assert_eq!(
+            tok_thresh, 100_000,
+            "{scenario} expected half-window (100k) threshold for 200k window, got {tok_thresh}"
         );
 
         let dir = std::env::temp_dir().join(format!(
@@ -729,4 +729,99 @@ async fn b01_20_turns_at_35k_tokens_does_not_trigger_premature_compaction() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn deepseek_and_glm_default_to_512k_half_window_compaction_and_support_manual_overrides() {
+    use crate::interactive::hud::estimate_context_window;
+    use crate::policy::telemetry::{
+        default_context_window_for_model, effective_engine_config_for_profile,
+    };
+    use crate::wiring::profile::{apply_env_context_overrides_with, build_cli_overrides};
+    use clap::Parser;
+    use qioqio_profiles::ProfileConfig;
+
+    // 1. Model family defaults: DeepSeek & GLM -> 1,024k max window (50% = 512k compaction);
+    // Claude/GPT-5 -> 200k; Gemini -> 1M.
+    for model in ["glm-5.3", "glm-4.6v", "deepseek-chat", "deepseek-r1"] {
+        assert_eq!(default_context_window_for_model(model), 1_024_000, "{model}");
+        assert_eq!(estimate_context_window(model), 1_024_000, "{model}");
+    }
+    assert_eq!(default_context_window_for_model("claude-sonnet-4"), 200_000);
+    assert_eq!(default_context_window_for_model("gemini-2.5-pro"), 1_000_000);
+
+    // 2. Default autocompact threshold is half of the model max window (50%):
+    // DeepSeek & GLM compact at 512,000 tokens.
+    let mut profile = ProfileConfig::default();
+    profile.plugins.enabled = vec!["m05_context_hygiene".to_owned()];
+    assert_eq!(
+        profile.plugins.config.m05_context_hygiene.compaction_trigger_pct,
+        50
+    );
+    let glm_cfg = effective_engine_config_for_profile(&profile, Some("glm-5.3"));
+    assert_eq!(glm_cfg.compaction_token_threshold, Some(512_000));
+    let ds_cfg = effective_engine_config_for_profile(&profile, Some("deepseek-chat"));
+    assert_eq!(ds_cfg.compaction_token_threshold, Some(512_000));
+    let claude_cfg = effective_engine_config_for_profile(&profile, Some("claude-sonnet-4"));
+    assert_eq!(claude_cfg.compaction_token_threshold, Some(100_000));
+    let gem_cfg = effective_engine_config_for_profile(&profile, Some("gemini-2.5-pro"));
+    assert_eq!(gem_cfg.compaction_token_threshold, Some(500_000));
+
+    // 3. Explicit CLI flags (--context-window, --compaction-trigger-pct, --compaction-token-threshold).
+    let cli = crate::commands::Cli::try_parse_from([
+        "qioqio-harness",
+        "run",
+        "--prompt",
+        "hi",
+        "--context-window",
+        "1000000",
+        "--compaction-trigger-pct",
+        "60",
+    ])
+    .expect("parse context/compaction flags");
+    let crate::commands::Commands::Run(run_args) = cli.command.expect("run subcommand") else {
+        panic!("expected run");
+    };
+    let ov = build_cli_overrides(&run_args).expect("build overrides");
+    assert_eq!(ov.context_window, Some(1_000_000));
+    assert_eq!(ov.compaction_trigger_pct, Some(60));
+    let profiles_dir = resolve_profiles_dir(None);
+    let loaded = load_effective_profile(&profiles_dir, None, Some("cyber-session"), &[], Some(&ov))
+        .expect("load with CLI overrides");
+    assert_eq!(loaded.model.context_window, Some(1_000_000));
+    assert_eq!(
+        loaded.plugins.config.m05_context_hygiene.compaction_trigger_pct,
+        60
+    );
+    let ov_cfg = effective_engine_config_for_profile(&loaded, Some("glm-5.3"));
+    assert_eq!(ov_cfg.compaction_token_threshold, Some(600_000));
+
+    // 4. Env overrides apply when CLI did not set them, and respect explicit CLI precedence.
+    let mut env_prof = loaded.clone();
+    apply_env_context_overrides_with(&mut env_prof, false, false, false, |k| match k {
+        "QIOQIO_CONTEXT_WINDOW" => Some("400000".to_owned()),
+        "QIOQIO_COMPACTION_TRIGGER_PCT" => Some("70".to_owned()),
+        "QIOQIO_COMPACTION_TOKEN_THRESHOLD" => Some("222000".to_owned()),
+        _ => None,
+    })
+    .expect("apply env overrides");
+    assert_eq!(env_prof.model.context_window, Some(400_000));
+    assert_eq!(
+        env_prof.plugins.config.m05_context_hygiene.compaction_trigger_pct,
+        70
+    );
+    assert_eq!(env_prof.model.compaction_token_threshold, Some(222_000));
+
+    let mut cli_wins = loaded;
+    apply_env_context_overrides_with(&mut cli_wins, true, true, false, |k| match k {
+        "QIOQIO_CONTEXT_WINDOW" => Some("400000".to_owned()),
+        "QIOQIO_COMPACTION_TRIGGER_PCT" => Some("70".to_owned()),
+        _ => None,
+    })
+    .expect("cli precedence");
+    assert_eq!(cli_wins.model.context_window, Some(1_000_000));
+    assert_eq!(
+        cli_wins.plugins.config.m05_context_hygiene.compaction_trigger_pct,
+        60
+    );
 }

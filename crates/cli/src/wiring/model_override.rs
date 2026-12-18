@@ -120,6 +120,7 @@ pub(crate) fn build_model_wire_overrides(profile: &ProfileConfig) -> Vec<ModelWi
         .map(|rule| ModelWireOverride {
             model_pattern: rule.model_pattern.clone(),
             min_reasoning_effort: rule.min_effort_floor,
+            max_reasoning_effort: rule.max_effort_ceiling,
             min_effort_floor_scope: rule.min_effort_floor_scope.map(map_floor_scope),
             anthropic_effort_relay: rule.gateway_thinking_mode.map(map_gateway_mode),
             thinking_budget_tokens: rule
@@ -420,6 +421,7 @@ mod tests {
                     synthesizer_deep: None,
                 },
                 min_effort_floor: Some(ReasoningEffort::Medium),
+                max_effort_ceiling: None,
                 min_effort_floor_scope: Some(ProfileMinEffortFloorScope::ToolTurns),
                 gateway_thinking_mode: Some(GatewayThinkingMode::AnthropicOutputConfigEffort),
                 effort_policy: Some(EffortPolicyOverride {
@@ -610,9 +612,22 @@ mod tests {
             .with_model_wire_overrides(build_model_wire_overrides(&profile));
         let glm_wire = wire_cfg.resolve_wire_settings("anthropic::glm-5.3");
         assert_eq!(glm_wire.min_reasoning_effort, Some(ReasoningEffort::Medium));
+        assert_eq!(glm_wire.max_reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(
             glm_wire.min_effort_floor_scope,
             LlmMinEffortFloorScope::ToolTurns
+        );
+        assert_eq!(
+            glm_wire
+                .thinking_budget_tokens
+                .and_then(|b| b.for_tier(ReasoningGuardTier::Probe)),
+            Some(10240)
+        );
+        assert_eq!(
+            glm_wire
+                .thinking_budget_tokens
+                .and_then(|b| b.for_tier(ReasoningGuardTier::Focus)),
+            Some(16384)
         );
         assert_eq!(
             glm_wire

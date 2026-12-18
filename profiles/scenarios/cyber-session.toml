@@ -1,6 +1,6 @@
 schema_version = 1
 profile_name = "cyber-session"
-description = "Clean continuous single-session containerized cyber scenario (derived from cyber-tsecbench): native SessionDriver + --resume continuity, zero M14/FrontierPump ceremony, full cyber-container imprints/tools, lossless M13 spill valve, 80% M05 compaction, and AI Reasoning Supervisor"
+description = "Clean continuous single-session containerized cyber scenario (derived from cyber-tsecbench): native SessionDriver + --resume continuity, zero M14/FrontierPump ceremony, full cyber-container imprints/tools, lossless M13 spill valve, 50% M05 compaction, and AI Reasoning Supervisor"
 
 [scenario]
 id = "cyber"
@@ -93,7 +93,7 @@ enable_codemode = false
 compaction_message_threshold = 1000
 compaction_keep_recent = 16
 compaction_target_tokens = 8000
-compaction_trigger_pct = 80
+compaction_trigger_pct = 50
 compaction_safety_reserve_tokens = 8192
 
 [plugins.config.m07_deterministic_verifier]
@@ -206,28 +206,16 @@ warmup_chars = 2500
 window_chars = 512
 consecutive_windows = 2
 
-# GLM-5 系列专属薄覆写层
+# GLM-5 系列专属薄覆写层（不粗暴中途打断长思考，改用 effort 封顶 high + 原生 thinking_budget_tokens + 软水位自然收敛）
 [[model.model_overrides]]
 model_pattern = "glm-5*"
 gateway_thinking_mode = "anthropic_output_config_effort"
 min_effort_floor = "medium"
+max_effort_ceiling = "high"
 min_effort_floor_scope = "tool_turns"
 
 [model.model_overrides.effort_policy]
-thinking_budget_tokens = { wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 }
-
-[model.model_overrides.reasoning_guard.probe]
-max_reasoning_chars = 36000
-max_reasoning_secs = 0
-
-[model.model_overrides.reasoning_guard.focus]
-max_reasoning_chars = 48000
-max_reasoning_secs = 0
-
-[model.model_overrides.reasoning_guard.supervisor]
-probe_check_chars = 14000
-focus_check_chars = 18000
-recheck_interval_chars = 12000
+thinking_budget_tokens = { probe = 10240, focus = 16384, wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 }
 
 [model.model_overrides.reasoning_guard.spin]
 symbolic_density_mode = "enforce"

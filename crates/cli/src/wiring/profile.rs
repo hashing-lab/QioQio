@@ -342,6 +342,9 @@ pub(crate) fn build_cli_overrides(args: &RunArgs) -> Result<CliOverrides> {
     let mut ov = CliOverrides {
         model: args.model.clone(),
         provider: args.provider.clone(),
+        context_window: args.context_window,
+        compaction_trigger_pct: args.compaction_trigger_pct,
+        compaction_token_threshold: args.compaction_token_threshold,
         sandbox: args
             .sandbox
             .as_deref()
@@ -584,6 +587,63 @@ pub(crate) fn apply_env_profile_defaults_with(
 
     profile.validate()?;
     Ok(())
+}
+
+pub(crate) fn apply_env_context_overrides_with(
+    profile: &mut ProfileConfig,
+    explicit_context_window: bool,
+    explicit_compaction_trigger_pct: bool,
+    explicit_compaction_token_threshold: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if !explicit_context_window
+        && let Some(raw) = non_empty_env(&get_env, "QIOQIO_CONTEXT_WINDOW")
+    {
+        let parsed: u64 = raw.parse().map_err(|_| {
+            anyhow::anyhow!("invalid QIOQIO_CONTEXT_WINDOW='{raw}'; expected positive integer tokens")
+        })?;
+        profile.model.context_window = Some(parsed);
+    }
+    if !explicit_compaction_trigger_pct
+        && let Some(raw) = non_empty_env(&get_env, "QIOQIO_COMPACTION_TRIGGER_PCT")
+    {
+        let parsed: u8 = raw.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid QIOQIO_COMPACTION_TRIGGER_PCT='{raw}'; expected integer within 10..=98"
+            )
+        })?;
+        profile.plugins.config.m05_context_hygiene.compaction_trigger_pct = parsed;
+    }
+    if !explicit_compaction_token_threshold
+        && let Some(raw) = non_empty_env(&get_env, "QIOQIO_COMPACTION_TOKEN_THRESHOLD")
+    {
+        let parsed: u64 = raw.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid QIOQIO_COMPACTION_TOKEN_THRESHOLD='{raw}'; expected positive integer tokens"
+            )
+        })?;
+        profile.model.compaction_token_threshold = Some(parsed);
+    }
+    profile.validate()?;
+    Ok(())
+}
+
+pub(crate) fn apply_env_context_overrides(
+    profile: &mut ProfileConfig,
+    explicit_context_window: bool,
+    explicit_compaction_trigger_pct: bool,
+    explicit_compaction_token_threshold: bool,
+) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    apply_env_context_overrides_with(
+        profile,
+        explicit_context_window,
+        explicit_compaction_trigger_pct,
+        explicit_compaction_token_threshold,
+        |k| std::env::var(k).ok(),
+    )
 }
 
 pub(crate) fn apply_env_profile_defaults(

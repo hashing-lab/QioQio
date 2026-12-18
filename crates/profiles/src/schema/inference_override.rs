@@ -428,6 +428,9 @@ pub struct ModelInferenceOverride {
     pub role_efforts: RoleEffortOverrides,
     /// Optional minimum wire `ReasoningEffort` floor for normal turns (bypassed on salvage `Minimal`).
     pub min_effort_floor: Option<ReasoningEffort>,
+    /// Optional maximum wire `ReasoningEffort` ceiling for normal turns (e.g. cap a model family at `"high"`
+    /// so it naturally converges without escalating to `"max"` or getting mid-stream aborted).
+    pub max_effort_ceiling: Option<ReasoningEffort>,
     /// Optional scope restricting which requests are clamped by `min_effort_floor` (default: `All`).
     pub min_effort_floor_scope: Option<MinEffortFloorScope>,
     /// Optional native gateway thinking / effort wire mapping override.
@@ -461,6 +464,9 @@ impl ModelInferenceOverride {
         self.role_efforts.merge_from(&higher.role_efforts);
         if higher.min_effort_floor.is_some() {
             self.min_effort_floor = higher.min_effort_floor;
+        }
+        if higher.max_effort_ceiling.is_some() {
+            self.max_effort_ceiling = higher.max_effort_ceiling;
         }
         if higher.min_effort_floor_scope.is_some() {
             self.min_effort_floor_scope = higher.min_effort_floor_scope;
@@ -878,5 +884,32 @@ mod tests {
                 .and_then(|s| s.symbolic_density_mode),
             None
         );
+    }
+
+    #[test]
+    fn max_effort_ceiling_parses_and_merges_by_specificity() {
+        let parsed: ModelInferenceOverride = toml::from_str(
+            r#"
+model_pattern = "glm-5*"
+min_effort_floor = "medium"
+max_effort_ceiling = "high"
+"#,
+        )
+        .expect("max_effort_ceiling parses cleanly");
+        assert_eq!(parsed.min_effort_floor, Some(ReasoningEffort::Medium));
+        assert_eq!(parsed.max_effort_ceiling, Some(ReasoningEffort::High));
+
+        let rules = vec![
+            ModelInferenceOverride {
+                model_pattern: "*".to_owned(),
+                max_effort_ceiling: Some(ReasoningEffort::Max),
+                ..Default::default()
+            },
+            parsed,
+        ];
+        let glm = resolve_merged_model_override(&rules, "anthropic::glm-5.3").expect("match");
+        assert_eq!(glm.max_effort_ceiling, Some(ReasoningEffort::High));
+        let other = resolve_merged_model_override(&rules, "other-model").expect("wildcard");
+        assert_eq!(other.max_effort_ceiling, Some(ReasoningEffort::Max));
     }
 }
