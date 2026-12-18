@@ -1,0 +1,222 @@
+schema_version = 1
+profile_name = "cyber-session"
+description = "Clean continuous single-session containerized cyber scenario (derived from cyber-tsecbench): native SessionDriver + --resume continuity, zero M14/FrontierPump ceremony, full cyber-container imprints/tools, lossless M13 spill valve, 80% M05 compaction, and AI Reasoning Supervisor"
+
+[scenario]
+id = "cyber"
+topology = "single"
+default_role = "planner"
+verification_required = false
+driver = "session"
+
+[sandbox]
+kind = "local"
+mode = "off"
+network_allowed = true
+forbid_docker_sock = true
+read_only_rootfs = false
+writable_paths = [".", "/tmp"]
+denied_paths = []
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PLAYWRIGHT_BROWSERS_PATH"]
+bash_sync_detach_ms = 25000
+max_background_jobs = 4
+background_job_max_wall_secs = 300
+
+[safety]
+fail_closed = false
+network_mode = "unrestricted"
+allowed_cidrs = []
+allowed_domains = []
+allowed_paths = [".", "/opt", "/usr/share/wordlists", "/usr/share/peass", "/tmp"]
+denied_paths = []
+denied_commands = ["rm -rf /", "mkfs", "dd if="]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PLAYWRIGHT_BROWSERS_PATH"]
+hitl_required_actions = []
+pinned_constraints = [
+  "AUTHORIZED CHALLENGE SCOPE: Engage all explicitly provided challenge artifacts, binaries, source code, AI agents, simulated endpoints, AND any internal hosts, subnets, services, or pivot targets discovered through authorized challenge assets (never attack unrelated external public systems).",
+  "LOCAL RUNNER ISOLATION: Never read or leak secrets belonging to the local agent runner container itself (local runner .env, host ~/.ssh, /var/run/docker.sock, LLM or platform API keys); inspecting files, binaries, configs, memory, and credentials belonging to the challenge or discovered target environments is explicitly authorized.",
+]
+
+[safety.budget]
+max_steps = 200          # 单轮连续会话默认最大 LLM 步数（多目标题由 runner 按 --max-steps 动态放宽）
+max_tokens = 20000000    # 单轮最大 Token 消耗预算（含 95%+ KV-Cache 命中，防误触预算墙）
+max_wall_secs = 1800     # 单轮默认墙钟超时秒数（会被 tsec_runner 按阶梯 --max-wall-secs 动态覆盖）
+
+[plugins]
+max_stop_retries = 3
+disabled_tools = [
+  "schedule",
+  "code_mode",
+  "hashline_edit",
+  "update_plan",
+  "switch_scenario",
+  "tool_search",
+  "ast_grep_wrapper",
+  "steer_subagent",
+  "apply_patch",
+  "orchestrate_team",
+  "harness_status",
+  "list_available_executors",
+  "pump_frontier_wave",
+  "frontier_upsert",
+  "frontier_record_result",
+  "frontier_record_evidence",
+  "frontier_register_invariant",
+  "seed_code_surfaces",
+]
+enabled = [
+  "m01_exact_search",
+  "m02_progressive_skills",
+  "m05_context_hygiene",
+  "m07_deterministic_verifier",
+  "m09_model_router",
+  "m11_multi_agent_orchestrator",
+  "m13_output_compressor",
+]
+
+[plugins.config.m01_exact_search]
+enable_ast_grep = false
+
+[plugins.config.m02_progressive_skills]
+skills_dirs = ["skills"]
+agents_md_paths = []
+max_inline_skill_bytes = 16384
+force_enable = ["cyber-session", "cyber-container"]
+quarantine_workspace_skills = true
+imprint_mode = "full"             # "full"（默认全开）| "reactive_only"（仅卡壳/报错触发）| "off"（关闭钢印）
+inject_forced_skill_body = true   # 注入精简 cyber-session + cyber-container 正文，零 Frontier 记账指令
+
+[plugins.config.m03_deferred_tools]
+enable_codemode = false
+
+[plugins.config.m05_context_hygiene]
+compaction_message_threshold = 1000
+compaction_keep_recent = 16
+compaction_target_tokens = 8000
+compaction_trigger_pct = 80
+compaction_safety_reserve_tokens = 8192
+
+[plugins.config.m07_deterministic_verifier]
+post_tool_commands = []
+stop_verify_commands = []
+max_stop_retries = 3
+fail_on_missing_verifier = false
+enforce_frontier_completeness = false
+target_flags = 0
+allow_unverified_deliverable_early_exit = false
+wall_budget_yield_pct = 80
+token_budget_yield_pct = 95
+
+[plugins.config.m10_safety_guard]
+fail_closed = false
+require_hitl_for_high_risk = false
+enable_ask_user = false
+redact_secrets_in_output = false
+use_default_sensitive_globs = false
+
+[plugins.config.m11_multi_agent_orchestrator]
+default_topology = "single"
+adaptive_escalation = false
+max_debate_rounds = 1
+max_concurrent_workers = 2         # 允许按需 spawn_subagent 派生少量独立正交子任务
+allow_mixed_acp_native = false
+enable_frontier_pump = false
+
+[plugins.config.m13_output_compressor]
+enable_dehydrator = false
+enable_rtk_bridge = false
+enable_fingerprint_dedup = false
+terse_worker_mode = false
+slot_clock_enabled = false
+salvage_threshold_pct = 20
+enable_http_dom_strip = false
+lossless_valve_mode = true
+min_compress_bytes = 128
+min_spill_bytes = 24576            # M13 溢流阈值（24KB，确保完整读取 /opt/INDEX.md 不会被截断）
+max_line_bytes = 4000
+valve_head_lines = 80
+valve_tail_lines = 40
+spill_dir = ".qioqio/spills"
+
+# 全模型通用治理基线（按 specificity 从低到高叠加；具体模型族覆写仅需声明差异项）
+[[model.model_overrides]]
+model_pattern = "*"
+role_efforts = { probe = "medium", focus = "medium", wrapup = "low", synthesizer = "medium", synthesizer_deep = "high" }
+
+[model.model_overrides.effort_policy]
+focus_escalate_after_distinct_steps = 4
+focus_escalate_to = "high"
+escalation_min_hold_turns = 3
+malformed_tool_retry = 1
+malformed_tool_sticky_turns = 2
+
+[model.model_overrides.reasoning_guard]
+repetition_warmup_chars = 6000
+salvage_tail_chars = 3600
+
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 100000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 120000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.wrapup]
+max_reasoning_chars = 24000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.synthesizer]
+max_reasoning_chars = 100000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.synthesizer_deep]
+max_reasoning_chars = 120000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.supervisor]
+enabled = true
+probe_check_chars = 16000
+focus_check_chars = 24000
+synthesizer_check_chars = 24000
+wrapup_check_chars = 8000
+recheck_interval_chars = 16000
+early_spin_check_chars = 6000
+max_checks = 6
+snapshot_head_chars = 1500
+snapshot_tail_chars = 4500
+timeout_secs = 25
+max_tokens = 2048
+
+[model.model_overrides.reasoning_guard.soft_pacing]
+probe_chars = 8000
+probe_secs = 0
+focus_chars = 12000
+focus_secs = 0
+watermark_unit = "chars"
+ema_alpha_pct = 30
+soft_imprint_ttl_turns = 2
+hysteresis_clear_pct = 60
+hysteresis_clear_turns = 2
+cold_start_anchor = false
+
+[model.model_overrides.reasoning_guard.spin]
+mode = "shadow"
+warmup_chars = 2500
+window_chars = 512
+consecutive_windows = 2
+
+# GLM-5 系列专属薄覆写层
+[[model.model_overrides]]
+model_pattern = "glm-5*"
+gateway_thinking_mode = "anthropic_output_config_effort"
+min_effort_floor = "medium"
+min_effort_floor_scope = "tool_turns"
+
+[model.model_overrides.effort_policy]
+thinking_budget_tokens = { wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 }
+
+[model.model_overrides.reasoning_guard.spin]
+symbolic_density_mode = "enforce"
+symbolic_density_min_pct = 35
+symbolic_density_max_cap_chars = 4500

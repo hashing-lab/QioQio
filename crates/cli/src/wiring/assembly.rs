@@ -602,7 +602,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .with_options(verifier_opts)
                     .with_mux_manager(Arc::clone(&mux_manager))
                     .with_hitl(Arc::clone(&hitl));
-                if is_hosted {
+                if is_hosted || (!m14_enabled && !m07.enforce_frontier_completeness) {
                     verifier = verifier.without_frontier_gate();
                 } else if !is_standby {
                     if m04_enabled && let Some(m04) = &blackboard_plugin_opt {
@@ -798,9 +798,19 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .static_system_prefix
                     .clone()
                     .unwrap_or_else(|| DEFAULT_STATIC_PREFIX.to_owned());
+                let bake_forced_skills = !is_hosted
+                    && (m14_enabled
+                        || !profile
+                            .plugins
+                            .config
+                            .m02_progressive_skills
+                            .force_enable
+                            .is_empty());
                 let baked_skills = bake_frontier_static_skills(
                     &base_prefix,
-                    (m14_enabled && !is_hosted).then_some(progressive_skills_opt.as_deref()).flatten(),
+                    bake_forced_skills
+                        .then_some(progressive_skills_opt.as_deref())
+                        .flatten(),
                     workspace_root,
                 );
                 let worker_prefix = baked_skills.static_prefix.clone();
@@ -1047,7 +1057,17 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
 
     let baked = baked_frontier_opt.unwrap_or_else(|| {
         let base_prefix = profile.model.static_system_prefix.as_deref().unwrap_or(DEFAULT_STATIC_PREFIX);
-        let m02_ref = (m14_enabled && !is_hosted).then_some(progressive_skills_opt.as_deref()).flatten();
+        let bake_forced_skills = !is_hosted
+            && (m14_enabled
+                || !profile
+                    .plugins
+                    .config
+                    .m02_progressive_skills
+                    .force_enable
+                    .is_empty());
+        let m02_ref = bake_forced_skills
+            .then_some(progressive_skills_opt.as_deref())
+            .flatten();
         bake_frontier_static_skills(base_prefix, m02_ref, workspace_root)
     });
 
@@ -1212,6 +1232,59 @@ mod web_research_mount_tests {
             .expect("second identical assembly must match epoch-0 hash");
         assert_eq!(guard.epoch(), 0);
         assert_eq!(guard.baseline_hash().as_deref(), Some(hash_a.as_str()));
+    }
+
+    #[test]
+    fn cyber_session_has_zero_frontier_tools_and_keeps_forced_skill_guards() {
+        let tmp = TestTempDir::new("cyber_session");
+        let assembled = assemble_for_scenario("cyber-session", tmp.path());
+
+        let specs = assembled.tool_registry.read().unwrap().all_specs();
+        let names: BTreeSet<String> = specs.iter().map(|s| s.name.clone()).collect();
+        let expected: BTreeSet<String> = [
+            "audited_rg",
+            "bash_pty",
+            "mux_session",
+            "read",
+            "skill_load",
+            "spawn_subagent",
+            "todo",
+            "wait_subagent",
+            "write",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(names, expected);
+        for forbidden in [
+            "pump_frontier_wave",
+            "frontier_upsert",
+            "frontier_record_result",
+            "frontier_record_evidence",
+            "frontier_register_invariant",
+            "seed_code_surfaces",
+        ] {
+            assert!(!names.contains(forbidden), "cyber-session must not expose {forbidden}");
+        }
+        assert!(assembled.frontier_ledger.is_none());
+        assert!(
+            !assembled.forced_skill_iron_rules.is_empty(),
+            "cyber-session must preserve forced-skill iron_rules"
+        );
+        assert!(
+            !assembled.forced_skill_reasoning_prohibitions.is_empty(),
+            "cyber-session must preserve on_reasoning_guard prohibitions"
+        );
+        assert!(
+            assembled.static_skill_cmd_guard.is_some(),
+            "cyber-session must preserve forbid_cmd_regex guard for subagents"
+        );
+        assert!(
+            !assembled
+                .frontier_worker_static_prefix
+                .contains("FrontierMatrix"),
+            "cyber-session baked prefix must not mention FrontierMatrix"
+        );
     }
 
     #[test]
