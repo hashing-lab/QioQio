@@ -8,6 +8,8 @@ infra/cyber-docker/.build/
 infra/cyber-docker/.cache/
 infra/cyber-docker/.tsec-data/
 infra/cyber-docker/.tsec-data-*/
+infra/cyber-docker/.arena-data/
+infra/cyber-docker/.arena-data-*/
 
 # Agent tooling session state
 .zcode/
