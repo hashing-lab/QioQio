@@ -58,9 +58,9 @@ Container slots (`max_containers`, typically 1–3) are the scarcest resource; W
 - **Zero Idle Lease Waste**:
   - If a Worker finishes without solving and you are switching focus to another challenge, immediately call `env_release(unique_code, reason="rotating_slot")` unless you are immediately launching a warm continuation on a partial-flag breakthrough.
   - When a challenge finishes (`all_solved=true`), cancel any lingering Worker for that challenge (`steer_subagent(cancel=true)`) and confirm via `env_status` that its lease was released.
-- **Container Reset Discipline (`env_reset`)**:
+- **Container Reset & Re-Acquisition Discipline (`env_reset` / fresh lease)**:
   - Call `env_reset` ONLY on concrete environment corruption/unresponsiveness (e.g., locked DB, crashed target daemon, persistent 500/connection refused) — NEVER for normal failed attempts.
-  - After any `env_reset` or re-acquire that changes `container_addr`/`epoch`, immediately `steer_subagent` the active Worker with the new target address and note that in-container transient state/sessions were reset.
+  - After any `env_reset` or re-acquire that changes `container_addr`/`epoch` (including resuming a partial-flag challenge in a new container), immediately `steer_subagent` (or brief a fresh Worker) with the new `container_addr` AND explicitly warn that **in-container state, sessions, rotated flags, AND multi-container internal network IPs (e.g., internal bridge subnets) may all have changed** — so prior-session scripts or FactCloud entries with hardcoded internal IPs must be re-verified/remapped before reuse.
 
 ## 4. Event-Driven Reactor Loop & Worker Brief Template
 Keep all container slots + spare local Worker slots productively filled (respecting rate limits — if Workers report 429 rate limits, temporarily lower active Worker count before scaling back up).
@@ -78,6 +78,7 @@ Every `spawn_subagent` `task` MUST include these crisp sections:
 1. **Mission Anchor**: `unique_code`, title, category, difficulty, flag progress (`correct/total`), full challenge description, and any platform hints.
 2. **Environment & Target**:
    - Exact live `container_addr` (or explicit `local-only` / `lazy_online: analyze handouts first, then run tsec-env acquire`).
+   - Whenever resuming on a freshly (re)acquired or reset container: explicitly warn that **both external `container_addr` and internal multi-container service IPs/host mappings may have been reassigned**, so prior-session scripts/facts with hardcoded internal IPs must NOT be blindly executed without re-verifying current internal mappings first (using passive files like `/etc/hosts` & `/proc/net/*` or strictly low-concurrency/serial probing when going through a web/SSRF relay).
    - `vpn_iface` + `local_vpn_ip` (if present, remind Worker to bind listeners/callbacks to this VPN IP, never `eth0`).
    - Pre-downloaded handout relative paths in `$PWD` (`prep.handouts`), offline constraint (`no apt/pip internet; check /opt/INDEX.md` when `offline=true`).
 3. **Scope & Safety Contract**:
