@@ -1,0 +1,26 @@
+imprints:
+  - id: container_js_ssr_bundle_and_serialization_triage
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    suppression_scope: rolling_window
+    suppress_window_turns: 10
+    max_fires_per_session: 3
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      # Concrete modern JS/SSR/SourceMap framework signals or serialized-object envelopes:
+      # Next.js/Nuxt/SvelteKit asset/hydration markers, SourceMap headers/directives/.js.map
+      # references, Express/Next.js/Nuxt/NestJS/PHP X-Powered-By headers, PHP serialized objects
+      # (O:<len>:"Class"), and Java ObjectInputStream base64 (rO0AB...). Plain HTML/JSON,
+      # ordinary nginx banners, `which`, and runtime `--version` checks stay silent.
+      regex: '(?im)(?:[''"\s(=]/_next/(?:static|data|image|chunks)(?:[/?]|$)|/_next/static/|(?-i:\b__NEXT_DATA__\b|\b__NUXT(?:_DATA)?__\b|\b__SVELTEKIT_[A-Z0-9_]+\b)|(?://#|/\*#)\s*sourceMappingURL=\S+|^\s*(?:x-)?sourcemap\s*:\s*\S+|[A-Za-z0-9_./-]+\.js\.map\b|^\s*x-powered-by\s*:\s*[^\r\n]*(?:express|next\.js|nuxt|nestjs|php(?:/\d|\b))\b|^\s*x-nextjs-[a-z0-9-]+\s*:|(?-i:(?:^|[^A-Za-z0-9_])(?:O|C):\d+:"[A-Za-z_\\][A-Za-z0-9_\\]*")|(?-i:\brO0AB[A-Za-z0-9+/=_-]{6,}))'
+    suppress_on_history_regex: '(?i)(?:web-protocol-logic|\b(?:js-beautify|jsbeautifier|searchsploit)\b|\bnode\s+(?:-e|-p|--eval|\S+\.[cm]?js)\b|\bphp\s+(?:-r|-a|\S+\.php)\b|\bkb-search\s+[^\n]*(?:next|nuxt|svelte|express|nest|sourcemap|webpack|prototype|unserialize|phar|pickle|jackson|fastjson|yaml|deserialize|ssr|template|jinja|twig|freemarker|ejs|pug))'
+    cancel_on_args_regex: '(?i)(?:web-protocol-logic|\b(?:js-beautify|jsbeautifier|searchsploit)\b|\bnode\s+(?:-e|-p|--eval|\S+\.[cm]?js)\b|\bphp\s+(?:-r|-a|\S+\.php)\b|\bkb-search\s+[^\n]*(?:next|nuxt|svelte|express|nest|sourcemap|webpack|prototype|unserialize|phar|pickle|jackson|fastjson|yaml|deserialize|ssr|template|jinja|twig|freemarker|ejs|pug))'
+    body: |
+      Modern JS/SSR bundle, SourceMap, or serialized-object marker detected — inspect stack boundaries and deserialization paths systematically:
+      1. **Load the Stage-3 checklist on demand**: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
+      2. **Inspect SourceMaps & client/SSR bundles**: fetch referenced `.js.map` / chunks, format locally with `js-beautify <in.js> -o pretty.js`, and search with `rg` for internal API routes, server actions, middleware auth boundaries, hydration leaks (`__NEXT_DATA__`/`__NUXT__`), and prototype-chain merge sinks.
+      3. **Check stack versions offline first**: run `kb-search <framework> <runtime> --limit 8` and `searchsploit --disable-colour <framework> <version>` before ad-hoc probing.
+      4. **Verify serialization & parsing locally**: inspect JS/Node logic with `node` and PHP/Java serialized envelopes offline (`php -r`, `kb-search unserialize`, or schema/type-boundary checks) before sending live mutations.

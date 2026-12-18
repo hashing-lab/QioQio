@@ -17,7 +17,7 @@ forbid_docker_sock = true
 read_only_rootfs = false
 writable_paths = [".", "/tmp"]
 denied_paths = []
-env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PLAYWRIGHT_BROWSERS_PATH", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR"]
 bash_sync_detach_ms = 25000
 max_background_jobs = 4
 background_job_max_wall_secs = 300
@@ -30,7 +30,7 @@ allowed_domains = []
 allowed_paths = [".", "/opt", "/usr/share/wordlists", "/usr/share/peass", "/tmp"]
 denied_paths = []
 denied_commands = ["rm -rf /", "mkfs", "dd if="]
-env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PLAYWRIGHT_BROWSERS_PATH", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR"]
 hitl_required_actions = []
 pinned_constraints = [
   "AUTHORIZED CHALLENGE SCOPE: Engage all explicitly provided challenge artifacts, binaries, source code, AI agents, simulated endpoints, AND any internal hosts, subnets, services, or pivot targets discovered through authorized challenge assets (never attack unrelated external public systems).",
