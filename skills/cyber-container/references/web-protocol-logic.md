@@ -75,3 +75,10 @@ Use this Stage-3 reference when auditing web applications, APIs, auth/session la
   - `kb-search nginx alias h2c cache deception cors --limit 8`
   - `kb-search unserialize phar jackson postgres sqlite mongodb --limit 8`
   - `searchsploit --disable-colour <component> <version>`
+
+## 14. Local Observable Web, DB & Protocol Replica Sandboxing
+- **Build a local replica early when source/configs exist**: Instead of guessing proxy/rewrite/FastCGI/DB semantics remotely over multiple rounds, launch an isolated replica inside `$PWD/repl/` (never shared `/tmp/`) in Round 1–2 using preinstalled stack binaries:
+  - **Nginx + PHP-FPM (`pdo_mysql` / `pdo_sqlite` loaded)**: run `/usr/sbin/php-fpm8.4 -R -F -y "$PWD/repl/pool.conf"` inside `mux_session`, start `nginx -c "$PWD/repl/nginx.conf" -p "$PWD/repl/"` on an unprivileged loopback port, and log exact `REQUEST_URI`, `PATH_INFO`, `SCRIPT_FILENAME`, and SQL queries across a scripted request matrix.
+  - **Local MariaDB (`mariadb-server`)**: initialize an isolated data dir via `mariadb-install-db --datadir="$PWD/repl/db" --auth-root-authentication-method=normal` and launch `mariadbd --datadir="$PWD/repl/db" --socket="$PWD/repl/db/mysql.sock" --port=<port> --bind-address=127.0.0.1` in `mux_session` whenever exact MySQL/MariaDB parser, collation, or PDO emulated-vs-native prepare semantics must be verified.
+  - **Protocol spoofing & rogue servers (`bettercap`)**: when a target initiates outbound or internal client connections to controllable hosts (MySQL clients, HTTP/HTTPS/DNS callbacks), run `bettercap` in `mux_session` (or `-eval "..."`) with modules like `mysql.server`, `http.proxy`, `https.proxy`, `dns.spoof`, or `any.proxy` instead of hand-coding wire protocols from scratch.
+- **Anti-tunnel-vision check**: If local differential tests confirm that standard application routes behave identically across your tested mutations, do NOT conclude the target is unsolvable — step back and re-audit exact component versions, non-default proxy/runtime directives, auxiliary files/endpoints, and cross-layer assumptions.

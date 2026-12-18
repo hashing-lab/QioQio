@@ -55,3 +55,10 @@ Use this Stage-3 reference for binary reversing, custom VMs, compiler-optimized 
 - **TTY vs pipe `stdio` buffering**:
   - `stdio` defaults to line-buffered (`_IOLBF`) on a TTY but switches to full-buffered (`_IOFBF`) when redirected to pipes/sockets/files — causing apparent hangs or missing prompts unless `setvbuf` or `fflush` is called (or a PTY / `stdbuf -o0` is used).
   - Avoid mixing buffered `stdio` calls and raw `write()` on the same fd, and verify abnormal exit paths do not skip buffer flushes via `_exit()`.
+
+## 7. Dynamic Runtime Verification with Preloaded `gdb` + `gef`
+- **Stop fragmented static slicing early**: Once function boundaries and input parsing paths are located, do NOT burn dozens of `objdump` calls mentally simulating heap/stack layout or indirect call chains. Switch immediately to dynamic observation under the exact handout runtime (`patchelf --set-interpreter ./ld.so --set-rpath . ./bin_patched`).
+- **Preloaded GEF commands (`/etc/gdb/gdbinit` -> `/opt/gef/gef.py`)**: GEF loads automatically in both `gdb -batch` and `mux_session` interactive `gdb` across arbitrary `$HOME` directories (pass `-nx` only if you explicitly want raw GDB without plugins):
+  - Memory & allocator state: `vmmap`, `heap chunks`, `heap bins`, `heap chunk <addr>`, `telescope <addr> 24`, `got`, `canary`, `search-pattern <hex_or_str>`.
+  - Single-shot verification template: `gdb -batch -ex "b *<addr>" -ex "run < payload.bin" -ex "vmmap" -ex "heap chunks" -ex "heap bins" -ex "bt" ./bin_patched`.
+- **End-stage stall pivot**: If a chosen target pointer or allocator path fails verification across 2+ local GDB runs, step back and dynamically inventory ALL live reachable state at the fault/return site (active shared-library hooks, stdio/exit structures, allocator tables, and sibling code paths that actually execute under live inputs) instead of re-reading unreachable static functions.
