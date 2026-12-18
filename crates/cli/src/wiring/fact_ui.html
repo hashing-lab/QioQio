@@ -316,8 +316,8 @@ function renderCurations() {
     </div>
     <div class="panel">
       <h3 style="margin-top:0">Append-Only Curation Log (${cur.length})</h3>
-      <table><thead><tr><th>Time</th><th>Action</th><th>Fact</th><th>Reason</th></tr></thead><tbody>
-      ${cur.map(c => `<tr><td class="mono">${esc(c.created_at.slice(0,19))}</td><td><span class="badge">${esc(c.action)}</span></td><td class="mono"><a href="#" onclick="openFact('${esc(c.fact_id)}');return false">${esc(c.fact_id)}</a></td><td>${esc(c.reason)}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">No curation events</td></tr>'}
+      <table><thead><tr><th>Time</th><th>Kind</th><th>Fact</th><th>Actor &amp; Reason</th></tr></thead><tbody>
+      ${cur.map(c => `<tr><td class="mono">${esc((c.recorded_at || '').slice(0,19))}</td><td><span class="badge">${esc(c.kind)}</span></td><td class="mono">${c.fact_id ? `<a href="#" onclick="openFact('${esc(c.fact_id)}');return false">${esc(c.fact_id.slice(0,12))}</a>` : '—'}</td><td><span class="mono" style="color:var(--muted)">${esc(c.actor)}</span> · ${esc(c.reason)}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted)">No curation events</td></tr>'}
       </tbody></table>
     </div>
   </div>`;
@@ -328,8 +328,8 @@ function renderScorecard() {
   document.getElementById('tab-scorecard').innerHTML = `<div class="split">
     <div class="panel">
       <h3 style="margin-top:0">Outcome-Grounded Contributor Scorecard</h3>
-      <table><thead><tr><th>Contributor</th><th>Recorded</th><th>Verified</th><th>Helpful</th><th>Breakthrough</th><th>Contested/Refuted</th></tr></thead><tbody>
-      ${sc.map(s => `<tr><td class="mono">${esc(s.contributor_id)}</td><td>${s.facts_recorded}</td><td>${s.facts_verified}</td><td>${s.helpful_yield_count}</td><td>${s.breakthrough_count}</td><td>${s.contested_count}/${s.refuted_count}</td></tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">No contributor metrics yet</td></tr>'}
+      <table><thead><tr><th>Origin</th><th>Created</th><th>Verified / Repro</th><th>Yield / Breakthrough</th><th>Rejected / Misdirect</th></tr></thead><tbody>
+      ${sc.map(s => `<tr><td class="mono">${esc(s.origin_key)}</td><td>${s.facts_created}</td><td>${s.verified_count} / ${s.reproduced_count}</td><td>${s.downstream_yield} / ${s.breakthroughs}</td><td>${s.contradicted_rejects} / ${s.misdirection_events}</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">No contributor metrics yet</td></tr>'}
       </tbody></table>
     </div>
     <div class="panel">
@@ -353,7 +353,9 @@ window.runExportDryRun = async () => {
       include_private: document.getElementById('exp-priv').checked
     });
     document.getElementById('export-preview').textContent = JSON.stringify(rep, null, 2);
-    toast(`Dry-run: ${rep.exported_facts} shareable facts, ${rep.redaction.fields_redacted} fields redacted`);
+    const cnt = rep.manifest?.record_counts?.facts ?? 0;
+    const red = rep.manifest?.redaction_report?.fields_touched ?? 0;
+    toast(`Dry-run: ${cnt} shareable facts, ${red} fields redacted`);
   } catch (e) { toast(`Dry-run failed: ${e.message}`); }
 };
 
