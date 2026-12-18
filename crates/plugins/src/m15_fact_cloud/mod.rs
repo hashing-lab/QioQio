@@ -17,8 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentRunOutcome, AgentStartContext, CoreResult, Durability, HarnessPlugin, HookDecision,
-    PluginContext, PluginMetadata, Tool,
+    AgentRunOutcome, AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin,
+    HookDecision, ModelHookContext, PluginContext, PluginMetadata, Tool,
 };
 use qioqio_facts::{
     FactStore, M14HarvestOptions, QueryStatus, Visibility, harvest_from_m14_blackboard,
@@ -181,7 +181,41 @@ impl HarnessPlugin for FactCloudPlugin {
             return Ok(HookDecision::Continue);
         }
 
+        // Keep `static_system_prefix` 100% deterministic from static config ONLY so concurrent
+        // subagents sharing a `PrefixStabilityGuard` never suffer `[permanent:prefix_mutation]`
+        // when sibling workers record new facts mid-campaign. Live catalog counts are injected
+        // once on Turn 1 at the message tail via `before_model`.
         let hint = match self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
+            Ok(_) => {
+                let vaults_disp = self.config.read_vaults.join(", ");
+                format!(
+                    "\n\n[FactCloud M15] read_vaults=[{vaults_disp}], write_vault='{}'. Use `fact_search` / `fact_graph` on demand and `fact_record` / `fact_revise` to persist verified non-secret mechanics; treat results as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
+                    self.config.write_vault,
+                )
+            }
+            Err(reason) => {
+                format!("\n\n[FactCloud M15] unavailable: {reason}")
+            }
+        };
+
+        let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
+        start.static_system_prefix.push_str(&clipped);
+        Ok(HookDecision::Continue)
+    }
+
+    async fn before_model(
+        &self,
+        ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        if model_ctx.step != 1
+            || !self.config.inject_session_hint
+            || self.config.max_hint_chars == 0
+        {
+            return Ok(HookDecision::Continue);
+        }
+
+        let summary_msg = match self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
             Ok(store) => match store
                 .catalog_summary(&self.config.read_vaults, self.config.subject_hint.as_deref())
             {
@@ -200,8 +234,8 @@ impl HarnessPlugin for FactCloudPlugin {
                     } else {
                         format!("; subjects=[{}]", sum.top_subjects.join(", "))
                     };
-                    format!(
-                        "\n\n[FactCloud M15] read_vaults=[{vaults_disp}], write_vault='{}': {} active ({} verified: {} invariants, {} mechanisms, {} observations, {} constraints; {} hypotheses; {} bounded negative findings; {} contested{subjects}). Use `fact_search` / `fact_graph` on demand; treat results as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
+                    Some(format!(
+                        "[FactCloud M15 Catalog] read_vaults=[{vaults_disp}], write_vault='{}': {} active ({} verified: {} invariants, {} mechanisms, {} observations, {} constraints; {} hypotheses; {} bounded negative findings; {} contested{subjects}).",
                         self.config.write_vault,
                         sum.total_active,
                         verified_total,
@@ -212,25 +246,26 @@ impl HarnessPlugin for FactCloudPlugin {
                         sum.hypotheses,
                         sum.bounded_negative_findings,
                         sum.contested,
-                    )
+                    ))
                 }
                 Err(err) => {
                     let status = QueryStatus::Unavailable {
                         error: err.to_string(),
                     };
-                    format!(
-                        "\n\n[FactCloud M15] status={:?} — local fact store temporarily unavailable.",
+                    Some(format!(
+                        "[FactCloud M15 Catalog] status={:?} — local fact store temporarily unavailable.",
                         status
-                    )
+                    ))
                 }
             },
-            Err(reason) => {
-                format!("\n\n[FactCloud M15] unavailable: {reason}")
-            }
+            Err(_) => None,
         };
 
-        let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
-        start.static_system_prefix.push_str(&clipped);
+        if let Some(msg) = summary_msg {
+            let clipped: String = msg.chars().take(self.config.max_hint_chars).collect();
+            model_ctx.messages.push(ChatMessage::user(clipped));
+        }
+
         Ok(HookDecision::Continue)
     }
 

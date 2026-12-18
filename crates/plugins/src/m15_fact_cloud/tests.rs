@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use qioqio_core::{
     AgentId, AgentStartContext, BudgetLimits, DefaultSessionState, EventLog, ExecutorKind,
-    HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog, PluginContext, SessionId,
-    ToolContext,
+    HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog, ModelHookContext, PluginContext,
+    SessionId, ToolContext,
 };
 use serde_json::json;
 
@@ -98,18 +98,102 @@ async fn m15_plugin_tools_end_to_end_and_before_agent_hint() {
     assert!(!fb_out.is_error);
     assert!(fb_out.content.contains("\"positive_yield_cnt\": 1"));
 
-    // Cold-start before_agent hint
+    // Cold-start before_agent hint must stay strictly static across fact mutations so shared
+    // PrefixStabilityGuard never rejects subsequent subagents, while Turn-1 before_model delivers
+    // the live catalog count at the message tail.
     let pctx = test_plugin_ctx(&ws);
-    let mut start = AgentStartContext {
+    let mut start1 = AgentStartContext {
         static_system_prefix: "System prompt.".to_owned(),
         work_dir: ws.clone(),
         sandbox_handle: None,
         env: BTreeMap::new(),
         metadata: BTreeMap::new(),
     };
-    plugin.before_agent(&pctx, &mut start).await.unwrap();
-    assert!(start.static_system_prefix.contains("[FactCloud M15]"));
-    assert!(start.static_system_prefix.contains("1 active"));
+    plugin.before_agent(&pctx, &mut start1).await.unwrap();
+    assert!(start1.static_system_prefix.contains("[FactCloud M15]"));
+    assert!(
+        !start1.static_system_prefix.contains("1 active"),
+        "static_system_prefix must NOT embed mutable live fact counts: {}",
+        start1.static_system_prefix
+    );
+
+    let mut msgs1 = Vec::new();
+    let mut mask1 = None;
+    let mut mctx1 = ModelHookContext {
+        step: 1,
+        static_system_prefix: &start1.static_system_prefix,
+        messages: &mut msgs1,
+        tools: &[],
+        visible_tool_mask: &mut mask1,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx1).await.unwrap();
+    assert_eq!(msgs1.len(), 1);
+    assert!(msgs1[0].content.contains("[FactCloud M15 Catalog]"));
+    assert!(msgs1[0].content.contains("1 active"));
+
+    // Step 2 must not re-inject the Turn-1 catalog message.
+    let mut msgs2 = Vec::new();
+    let mut mask2 = None;
+    let mut mctx2 = ModelHookContext {
+        step: 2,
+        static_system_prefix: &start1.static_system_prefix,
+        messages: &mut msgs2,
+        tools: &[],
+        visible_tool_mask: &mut mask2,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx2).await.unwrap();
+    assert!(msgs2.is_empty());
+
+    // Recording a second fact mid-campaign must keep `before_agent` static_system_prefix byte-identical
+    // while Turn-1 `before_model` for a new sibling session reflects `2 active`.
+    let out2 = record
+        .execute(
+            json!({
+                "kind": "mechanism",
+                "title": "Second mechanism",
+                "claim": "Admin socket is world-writable.",
+                "surface": "svc::admin::sock",
+                "subject": "demo-svc-2",
+                "evidence_locator": "src/admin.rs:10"
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    assert!(!out2.is_error);
+
+    let pctx_b = test_plugin_ctx(&ws);
+    let mut start2 = AgentStartContext {
+        static_system_prefix: "System prompt.".to_owned(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    plugin.before_agent(&pctx_b, &mut start2).await.unwrap();
+    assert_eq!(
+        start1.static_system_prefix, start2.static_system_prefix,
+        "subsequent subagents must receive byte-identical static_system_prefix after fact writes"
+    );
+
+    let mut msgs_b = Vec::new();
+    let mut mask_b = None;
+    let mut mctx_b = ModelHookContext {
+        step: 1,
+        static_system_prefix: &start2.static_system_prefix,
+        messages: &mut msgs_b,
+        tools: &[],
+        visible_tool_mask: &mut mask_b,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx_b, &mut mctx_b).await.unwrap();
+    assert_eq!(msgs_b.len(), 1);
+    assert!(msgs_b[0].content.contains("2 active"));
 }
 
 #[tokio::test]
