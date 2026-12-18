@@ -239,6 +239,19 @@ min_effort_floor_scope = "tool_turns"                       # 仅对含工具轮
 [model.model_overrides.effort_policy]
 thinking_budget_tokens = { wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 } # 原生思考预算（无工具接口自然收敛，保缓存）
 
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 36000             # 防止单步 5-7 分钟过度纯脑补烧光轮次预算
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 48000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.supervisor]
+probe_check_chars = 14000
+focus_check_chars = 18000
+recheck_interval_chars = 12000
+
 [model.model_overrides.reasoning_guard.spin]
 symbolic_density_mode = "enforce"       # S2（符号/算式密度）仅对 GLM-5 独立切 enforce（score>=0.50 100% 精度）
 symbolic_density_min_pct = 35           # 对应 spin_score >= 0.50

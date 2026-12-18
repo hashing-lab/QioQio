@@ -216,6 +216,19 @@ min_effort_floor_scope = "tool_turns"
 [model.model_overrides.effort_policy]
 thinking_budget_tokens = { wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 }
 
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 36000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 48000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.supervisor]
+probe_check_chars = 14000
+focus_check_chars = 18000
+recheck_interval_chars = 12000
+
 [model.model_overrides.reasoning_guard.spin]
 symbolic_density_mode = "enforce"
 symbolic_density_min_pct = 35
