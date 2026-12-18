@@ -143,6 +143,21 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
             shortcut: None,
         },
         SlashCommandDef {
+            command: "/quick-research",
+            description: tr(locale, "Select Quick Research for this conversation", "为当前会话选择快速研究"),
+            shortcut: None,
+        },
+        SlashCommandDef {
+            command: "/deep-research",
+            description: tr(locale, "Select Deep Research for this conversation", "为当前会话选择深度研究"),
+            shortcut: None,
+        },
+        SlashCommandDef {
+            command: "/research-off",
+            description: tr(locale, "Return to standard chat", "恢复普通会话"),
+            shortcut: None,
+        },
+        SlashCommandDef {
             command: "/todo",
             description: tr(
                 locale,

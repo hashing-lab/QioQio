@@ -231,6 +231,7 @@ pub(super) fn render_report_tab(
                             col.children(segments.into_iter().enumerate().map(|(idx, seg)| {
                                 match seg {
                                     MarkdownSegment::Prose(chunk) => div()
+                                        .id(("research-report-prose", idx))
                                         .w_full()
                                         .min_w_0()
                                         .child(render_selectable_markdown_chunk_with_citations(
@@ -244,6 +245,7 @@ pub(super) fn render_report_tab(
                                             palette,
                                             locale,
                                         ))
+                                        .test_support()
                                         .into_any_element(),
                                     MarkdownSegment::CodeBlock { language, code } => {
                                         render_treesitter_code_card(

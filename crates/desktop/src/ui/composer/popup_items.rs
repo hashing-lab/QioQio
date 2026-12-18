@@ -87,6 +87,9 @@ pub(crate) fn file_icon_for_path(path: &str) -> LucideIcon {
 
 fn slash_command_meta(command: &str) -> (LucideIcon, Option<&'static str>) {
     match command {
+        "/quick-research" => (LucideIcon::Search, None),
+        "/deep-research" => (LucideIcon::BookOpen, None),
+        "/research-off" => (LucideIcon::MessageCircle, None),
         "/plan" => (LucideIcon::Eye, None),
         "/act" => (LucideIcon::Shield, None),
         "/auto" => (LucideIcon::Sparkles, None),
@@ -121,7 +124,7 @@ pub(crate) fn build_popup_items(
     let q = query.trim();
     match kind {
         ComposerPopupKind::MentionFile => build_mention_items(store, q, locale),
-        ComposerPopupKind::SlashCommand => build_slash_items(q, locale),
+        ComposerPopupKind::SlashCommand => build_slash_items(store, q, locale),
         ComposerPopupKind::Skill => build_skill_items(store, q),
         ComposerPopupKind::PullRequest => build_ref_items(store, q),
     }
@@ -209,7 +212,7 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
     }
 }
 
-fn build_slash_items(query: &str, locale: Locale) -> BuiltPopupCatalog {
+fn build_slash_items(store: &DesktopStore, query: &str, locale: Locale) -> BuiltPopupCatalog {
     let mut cmds: Vec<(&'static str, &'static str, Option<&'static str>)> =
         slash_commands_for(locale)
             .into_iter()
@@ -301,7 +304,9 @@ fn build_slash_items(query: &str, locale: Locale) -> BuiltPopupCatalog {
             None,
         ),
     ]);
-    let total_available = cmds.len();
+    let mut reserved: std::collections::HashSet<String> = cmds.iter().map(|(cmd, _, _)| cmd.to_ascii_lowercase()).collect();
+    reserved.insert("/qucik-research".into());
+    let builtin_count = cmds.len();
     let normalized_q = query.trim_start_matches('/');
 
     let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
@@ -338,6 +343,41 @@ fn build_slash_items(query: &str, locale: Locale) -> BuiltPopupCatalog {
                 },
             },
         ));
+    }
+
+    let mut total_available = builtin_count;
+    for (index, skill) in store.local_skills.iter().enumerate() {
+        if skill.name.is_empty() || !skill.name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) {
+            continue;
+        }
+        let command = format!("/{}", skill.name);
+        if !reserved.insert(command.to_ascii_lowercase()) {
+            continue;
+        }
+        total_available += 1;
+        let (score, highlights) = if normalized_q.is_empty() {
+            (0, Vec::new())
+        } else if let Some(hit) = fuzzy_match_scored(&skill.name, normalized_q) {
+            (hit.score + 50, shift_ranges(hit.ranges, 1))
+        } else {
+            continue;
+        };
+        scored.push((score, builtin_count + index, ComposerPopupItem {
+            id: format!("sc-{command}"),
+            icon: LucideIcon::Sparkles,
+            primary: command,
+            primary_highlights: highlights,
+            secondary: None,
+            secondary_highlights: Vec::new(),
+            description: skill.description.clone(),
+            description_highlights: Vec::new(),
+            badge: Some(tr(locale, "Skill", "技能").to_owned()),
+            commit: ComposerPopupCommit::AttachChip {
+                kind: ContextChipKind::Skill,
+                label: format!("${}", skill.name),
+                detail: skill.path.display().to_string(),
+            },
+        }));
     }
 
     if !normalized_q.is_empty() {
@@ -533,6 +573,7 @@ pub(crate) fn commit_composer_popup_item(
             detail,
         } => {
             let fallback_ch = match kind {
+                ContextChipKind::Skill if item.primary.starts_with('/') => '/',
                 ContextChipKind::Skill => '$',
                 ContextChipKind::PullRequest => '#',
                 _ => '@',
@@ -560,6 +601,9 @@ pub(crate) fn commit_composer_popup_item(
             });
         }
         ComposerPopupCommit::SlashCommand { command, needs_arg } => {
+            if !prefer_insert_only && select_research_slash(app_state, composer_input, command, window, cx) {
+                return;
+            }
             if prefer_insert_only || *needs_arg {
                 let inserted = format!("{command} ");
                 composer_input.update(cx, |i, cx| {
@@ -581,6 +625,109 @@ pub(crate) fn commit_composer_popup_item(
             }
         }
     }
+}
+
+fn research_slash_tier(command: &str) -> Option<crate::domain::ResearchTier> {
+    use crate::domain::ResearchTier;
+    match command {
+        "/quick-research" | "/qucik-research" => Some(ResearchTier::Fast),
+        "/deep-research" => Some(ResearchTier::Deep),
+        "/research-off" => Some(ResearchTier::Off),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_research_slash_item(item: &ComposerPopupItem) -> bool {
+    matches!(&item.commit, ComposerPopupCommit::SlashCommand { command, .. }
+        if research_slash_tier(command).is_some())
+}
+
+/// Remove only the leading capability token, retaining rich draft content and selection.
+fn strip_leading_capability_slash(
+    input: &mut TextareaState,
+    window: &mut Window,
+    cx: &mut gpui_kit::Context<TextareaState>,
+) {
+    let text = input.value().to_string();
+    let full = text.trim_start();
+    if !full.starts_with('/') {
+        return;
+    }
+    let end = full.find(char::is_whitespace).unwrap_or(full.len());
+    let remove = text.len() - full[end..].trim_start().len();
+    let old = input.selected_range();
+    let reversed = input.is_selection_reversed();
+    input.set_selected_range(0..remove, cx);
+    input.replace("", window, cx);
+    input.set_selected_range_with_direction(
+        old.start.saturating_sub(remove)..old.end.saturating_sub(remove), reversed, cx,
+    );
+    input.focus_handle(cx).focus(window, cx);
+}
+
+pub(crate) fn select_typed_skill_slash(
+    app: &Entity<AppState>,
+    input: &Entity<TextareaState>,
+    raw: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(command) = raw
+        .split_whitespace()
+        .next()
+        .filter(|word| word.starts_with('/'))
+    else {
+        return false;
+    };
+    let skill = {
+        let store = &app.read(cx).store;
+        build_slash_items(store, command, store.active_locale())
+            .items
+            .into_iter()
+            .find(|item| item.primary == command)
+            .and_then(|item| match item.commit {
+                ComposerPopupCommit::AttachChip {
+                    kind: ContextChipKind::Skill,
+                    label,
+                    detail,
+                } => Some((label, detail)),
+                _ => None,
+            })
+    };
+    let Some((label, detail)) = skill else {
+        return false;
+    };
+    input.update(cx, |input, cx| strip_leading_capability_slash(input, window, cx));
+    let content = input.read(cx).content();
+    app.update(cx, |state, cx| {
+        state.store.set_composer_draft_content(state.store.active_thread_id.clone(), content);
+        state.store.add_composer_chip(ContextChipKind::Skill, &label, &detail);
+        state.store.dismiss_composer_popup();
+        cx.notify();
+    });
+    true
+}
+
+pub(crate) fn select_research_slash(
+    app_state: &Entity<AppState>,
+    input: &Entity<TextareaState>,
+    raw: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let raw = raw.trim_start();
+    let end = raw.find(char::is_whitespace).unwrap_or(raw.len());
+    let Some(tier) = research_slash_tier(&raw[..end]) else {
+        return false;
+    };
+    input.update(cx, |input, cx| strip_leading_capability_slash(input, window, cx));
+    let content = input.read(cx).content();
+    app_state.update(cx, |state, cx| {
+        state.store.set_composer_draft_content(state.store.active_thread_id.clone(), content);
+        state.store.dismiss_composer_popup();
+        state.select_research_tier(tier, cx);
+    });
+    true
 }
 
 /// Handles Codex-style keyboard navigation (`Up`/`Down`/`Ctrl+P`/`Ctrl+N`/`PageUp`/`PageDown`/
@@ -665,7 +812,7 @@ pub(crate) fn handle_composer_popup_keystroke(
                 app_state,
                 composer_input,
                 &item,
-                true,
+                key == "tab" || !is_research_slash_item(&item),
                 window,
                 cx,
             );

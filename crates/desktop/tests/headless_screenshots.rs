@@ -1577,29 +1577,48 @@ fn capture_headless_showcase_screenshots() {
     }
 
     if should_run(&filter, "right_dock_white_contrast") {
-        let mut h = HeadlessHarness::launch(
-            size(px(1120.0), px(720.0)),
-            ThemePreference::Light,
-            PresetId::IdleWorkspace,
-        );
-        h.update_store(|s| {
-            s.clear_toasts();
-            s.runtime_consistency = None;
-            s.set_language(LanguagePreference::ZhCn);
-            s.dev_mock_mode = true;
-            s.right_dock_open = true;
-            s.right_dock_tab = RightDockTab::Files;
-            s.workspace_files.clear();
-        });
-        h.click("dock-add-tab");
-        h.click("ctx-item-dock-add-dev");
-        h.click("dock-tab-files");
-        h.capture_png(&out_dir.join("white_tabs_rest.png"));
-        h.cx.update_window(h.handle, |_, window, cx| {
-            window.hover("dock-tab-close-files", cx);
-            window.render_frame(cx);
-        }).unwrap();
-        h.capture_png(&out_dir.join("white_tabs_hover.png"));
+        let viewport = size(px(1120.0), px(720.0));
+        for (name, theme) in [("white", ThemePreference::Light), ("cream", ThemePreference::QioQioCream)] {
+            let mut h = HeadlessHarness::launch(
+                viewport,
+                theme,
+                PresetId::IdleWorkspace,
+            );
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.runtime_consistency = None;
+                s.set_language(LanguagePreference::ZhCn);
+                s.dev_mock_mode = true;
+                s.right_dock_open = true;
+                s.right_dock_tab = RightDockTab::Files;
+                s.workspace_files.clear();
+            });
+            h.click("dock-add-tab");
+            h.click("ctx-item-dock-add-dev");
+            h.click("dock-tab-files");
+
+            let sample = |h: &mut HeadlessHarness, hover: &'static str| {
+                h.cx.update_window(h.handle, |_, window, cx| window.hover(hover, cx))
+                    .expect("hover without activating the tab");
+                h.settle_frames();
+                let (close, tab) = h.cx.update_window(h.handle, |_, window, _| {
+                    (window.find("dock-tab-close-files").bounds(), window.find("dock-tab-files").bounds())
+                }).expect("locate the close target and its tab");
+                let img = h.cx.capture_screenshot(h.handle).expect("capture close state");
+                let x = (f32::from(close.center().x) * img.width() as f32 / f32::from(viewport.width)) as u32;
+                let y = ((f32::from(close.top()) + 4.) * img.height() as f32 / f32::from(viewport.height)) as u32;
+                (close, tab, img.get_pixel(x, y).0)
+            };
+            let rest = sample(&mut h, "dock-add-tab");
+            h.capture_png(&out_dir.join(format!("{name}_tabs_rest.png")));
+            let hover = sample(&mut h, "dock-tab-close-files");
+            h.capture_png(&out_dir.join(format!("{name}_tabs_hover.png")));
+            let leave = sample(&mut h, "dock-add-tab");
+            assert_eq!((rest.0, rest.1), (hover.0, hover.1), "{name}: hover moves target");
+            assert_eq!(rest, leave, "{name}: close stays visually active after leaving");
+            let delta = rest.2[..3].iter().zip(hover.2).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            assert!(delta >= 16, "{name}: close hover too faint: {:?} -> {:?}", rest.2, hover.2);
+        }
     }
 
     if should_run(&filter, "right_dock_label_fit") {
@@ -1653,6 +1672,51 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("quick_search_compact_midnight_last.png"));
     }
 
+    if should_run(&filter, "project_filter_long_name_hover") {
+        let viewport = size(px(1024.), px(680.));
+        for (name, theme) in [("light", ThemePreference::Light), ("cream", ThemePreference::QioQioCream)] {
+            let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+                s.sidebar_project_filter = None;
+                let project = s.projects.iter_mut().find(|project| project.id == "proj-acme").unwrap();
+                project.name = "用于验证长名称的中文项目".repeat(10);
+            });
+            h.click("sb-project-filter");
+            h.cx.advance_clock(Duration::from_millis(300));
+            h.settle_frames();
+            let row = "sb-proj-opt-proj-acme";
+            let bounds = |h: &mut HeadlessHarness, id: &'static str| {
+                h.cx.update_window(h.handle, |_, window, _| window.find(id).bounds()).unwrap()
+            };
+            let menu = bounds(&mut h, "sb-project-menu");
+            let target = bounds(&mut h, row);
+            assert!(menu.left() >= px(0.) && menu.right() <= viewport.width);
+            assert!(target.left() >= menu.left() && target.right() <= menu.right());
+            let sample = |h: &mut HeadlessHarness, hover: &'static str| {
+                h.cx.update_window(h.handle, |_, window, cx| window.hover(hover, cx)).unwrap();
+                h.settle_frames();
+                let img = h.cx.capture_screenshot(h.handle).expect("capture project filter");
+                let x = ((f32::from(target.right()) - 5.) * img.width() as f32 / f32::from(viewport.width)) as u32;
+                let y = ((f32::from(target.top()) + 5.) * img.height() as f32 / f32::from(viewport.height)) as u32;
+                img.get_pixel(x, y).0
+            };
+            let rest = sample(&mut h, "sb-proj-opt-all");
+            let hover = sample(&mut h, row);
+            assert_eq!(target, bounds(&mut h, row));
+            let delta = rest[..3].iter().zip(hover).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            assert!(delta >= 12, "{name}: project hover too faint {rest:?} -> {hover:?}");
+            assert_eq!(rest, sample(&mut h, "sb-proj-opt-all"));
+            h.click(row);
+            h.cx.update_window(h.handle, |_, window, _| {
+                assert!(window.try_find("sb-project-menu").is_none());
+                assert!(window.try_find("sb-project-filter").is_some());
+            }).unwrap();
+        }
+    }
+
     if should_run(&filter, "sidebar_action_hover") {
         let viewport = size(px(1120.), px(760.));
         for (name, theme) in [
@@ -1703,10 +1767,10 @@ fn capture_headless_showcase_screenshots() {
             h.cx.advance_clock(Duration::from_millis(240));
             h.settle_frames();
             let row = "cp-th-th-daemon-ws";
-            let bounds = h.cx.update_window(h.handle, |_, window, _| {
-                window.find(row).bounds()
-            }).expect("locate chat search row");
-            let sample = |h: &mut HeadlessHarness| {
+            let sample = |h: &mut HeadlessHarness, id: &'static str| {
+                let bounds = h.cx.update_window(h.handle, |_, window, _| {
+                    window.find(id).bounds()
+                }).expect("locate search result row");
                 let img = h.cx.capture_screenshot(h.handle).expect("capture row state");
                 let x = u32::try_from(((f32::from(bounds.origin.x) + 50.0)
                     * img.width() as f32 / f32::from(viewport.width)) as i32).unwrap();
@@ -1714,17 +1778,30 @@ fn capture_headless_showcase_screenshots() {
                     * img.height() as f32 / f32::from(viewport.height)) as i32).unwrap();
                 *img.get_pixel(x, y)
             };
-            let normal = sample(&mut h);
+            let previous = "src-local";
+            let previous_normal = sample(&mut h, previous);
+            let normal = sample(&mut h, row);
             h.cx.update_window(h.handle, |_, window, cx| window.hover(row, cx))
                 .expect("hover over chat search row");
             h.settle_frames();
-            let hovered = sample(&mut h);
+            let hovered = sample(&mut h, row);
             h.cx.advance_clock(Duration::from_millis(600));
             h.settle_frames();
-            let stationary = sample(&mut h);
+            let stationary = sample(&mut h, row);
             assert_ne!(hovered, normal, "{name}: hovered row must contrast with its resting surface");
             assert_eq!(stationary, hovered, "{name}: hover must persist across frames without pointer movement");
             h.capture_png(&out_dir.join(format!("quick_search_hover_{name}.png")));
+            // Hover may move the selection, but the next keystroke must
+            // paint only its new destination even if the pointer is still.
+            h.cx.update_window(h.handle, |_, window, cx| window.hover(previous, cx))
+                .expect("hover the previous action");
+            h.settle_frames();
+            assert_ne!(sample(&mut h, previous), previous_normal);
+            h.cx.update_window(h.handle, |_, window, cx| window.press("down", cx))
+                .expect("move to the next keyboard result");
+            h.settle_frames();
+            assert_eq!(sample(&mut h, previous), previous_normal, "{name}: stale hover highlight");
+            assert_eq!(sample(&mut h, row), hovered, "{name}: keyboard destination is not highlighted");
         }
     }
 

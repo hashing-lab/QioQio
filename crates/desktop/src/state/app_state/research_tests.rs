@@ -244,3 +244,41 @@ fn browser_challenge_notice_records_and_dismisses_cleanly() {
     store.dismiss_research_challenge(&notice_id);
     assert!(store.active_research_challenges().is_empty());
 }
+
+#[test]
+fn fast_sources_follow_only_the_hosted_turn_owner_after_lock_release() {
+    use crate::state::research::{bind_fast_owner, fast_runtime_id};
+    use qioqio_core::{SessionId, SessionOwnerInfo, SessionWriteLock};
+    use std::fs;
+
+    let (dir, mut store) = test_store_with_dir();
+    let tid = store.active_thread_id.clone().unwrap();
+    let workdir = dir.path().join("workspace");
+    let session = store.thread_session_dir(&tid);
+    fs::create_dir_all(&session).unwrap();
+    let log = session.join("events.jsonl");
+    fs::write(&log, "").unwrap();
+    let id = SessionId::new();
+    let sources = workdir.join(".qioqio/research").join(id.as_str()).join("sources");
+    fs::create_dir_all(&sources).unwrap();
+    fs::write(sources.join("paper.meta.json"), r#"{"source_id":"paper"}"#).unwrap();
+    let project = store.active_thread().unwrap().project_id.clone();
+    store.projects.iter_mut().find(|p| p.id == project).unwrap().root_path =
+        workdir.to_string_lossy().into_owned();
+    store.set_active_research_tier(ResearchTier::Fast);
+    assert!(store.active_research_snapshot().sources.is_empty());
+
+    let owner = SessionOwnerInfo::current("cli-interactive", Some(id.as_str()));
+    let lock = SessionWriteLock::try_acquire(&log, owner.clone()).unwrap();
+    assert!(!bind_fast_owner(&session, &tid, owner.pid.wrapping_add(1)));
+    assert!(bind_fast_owner(&session, &tid, owner.pid));
+    drop(lock);
+    assert!(!bind_fast_owner(&session, &tid, owner.pid));
+    assert!(fast_runtime_id(&session, "other-thread").is_none());
+    store.invalidate_research_snapshot();
+    let snap = store.active_research_snapshot();
+    assert_eq!(snap.sources.len(), 1);
+    assert_eq!(snap.sources[0].source_id, "paper");
+    store.set_active_research_tier(ResearchTier::Deep);
+    assert!(store.active_research_snapshot().sources.is_empty());
+}

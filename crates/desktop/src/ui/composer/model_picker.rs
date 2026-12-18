@@ -1,3 +1,5 @@
+use gpui_kit::base::InteractiveElementExt as _;
+
 use super::*;
 
 /// Fixed number of compact model rows visible in the picker list viewport so
@@ -107,7 +109,12 @@ pub(super) fn build_model_popover(
             });
         })
         .trigger(trigger_btn)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
+            let list_scroll = window
+                .use_keyed_state("cmp-model-picker-list-scroll", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
+            let keys_scroll = list_scroll.clone();
             let pop = cx.entity();
             let store_snap = &app.read(cx).store;
             let locale = store_snap.active_locale();
@@ -639,6 +646,8 @@ pub(super) fn build_model_popover(
                                     _ => enabled_indices[0],
                                 };
                                 s.store.model_picker_focus_index = Some(next);
+                                // Mock rows have a section heading above them in the scroll area.
+                                keys_scroll.scroll_to_item(next + usize::from(rows[next].is_mock));
                                 cx.notify();
                             });
                             cx.stop_propagation();
@@ -1175,6 +1184,7 @@ pub(super) fn build_model_popover(
                                                         .on_click(move |_, window, cx| {
                                                             search_clear.update(cx, |i, cx| {
                                                                 i.set_value("", window, cx);
+                                                                i.focus_handle(cx).focus(window, cx);
                                                             });
                                                             st_clear.update(cx, |s, cx| {
                                                                 s.store.model_picker_query.clear();
@@ -1352,7 +1362,9 @@ pub(super) fn build_model_popover(
                                                         v_flex()
                                                             .id("mdl-picker-list-scroll")
                                                             .size_full()
-                                                            .overflow_y_scrollbar()
+                                                            .overflow_y_scroll()
+                                                            .lock_scroll_axis()
+                                                            .track_scroll(&list_scroll)
                                                             .pl_1p5()
                                                             .pr_2p5()
                                                             .py(px(5.0))
@@ -1558,8 +1570,16 @@ pub(super) fn build_model_popover(
                                                                     },
                                                                 ),
                                                         )
+                                                    })
+                                                    .map(|rows| {
+                                                        gpui_kit::base::ScrollBounce::new(
+                                                            "cmp-model-picker-list-bounce",
+                                                            &list_scroll,
+                                                            rows,
+                                                        )
                                                     }),
-                                                    ),
+                                                    )
+                                                    .vertical_scrollbar(&list_scroll),
                                             )
                                             .test_support(),
                                     ),

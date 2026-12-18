@@ -168,10 +168,24 @@ fn qa_kb_ctrl_comma_opens_settings(cx: &mut gpui_kit::TestAppContext) {
 fn qa_kb_escape_closes_model_picker(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_kb_escape_closes_model_picker");
     let ui = launch_en(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("notes.txt");
+    std::fs::write(&file, "Synthetic attachment").unwrap();
+    ui.store_update(cx, |s| { assert_eq!(s.add_composer_files(&[file]), 1); });
+    let attachments = ui.store_read(cx, |s| s.composer_chips.clone());
+    ui.set_composer_text(cx, "保留草稿🙂");
+    ui.focus_composer(cx);
     ui.open_model_picker(cx);
+    ui.input(cx, "qq-no-matches");
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_query.clone()), "qq-no-matches");
     ui.press(cx, "escape");
     ui.assert_absent(cx, "cmp-model-panel");
     assert!(!ui.store_read(cx, |s| s.model_picker_open));
+    assert_eq!(ui.composer_text(cx), "保留草稿🙂");
+    ui.press(cx, if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+    ui.input(cx, "继续输入🙂");
+    assert_eq!(ui.composer_text(cx), "继续输入🙂");
+    assert_eq!(ui.store_read(cx, |s| s.composer_chips.clone()), attachments);
     qa.pass();
 }
 

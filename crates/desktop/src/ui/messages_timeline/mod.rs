@@ -10,7 +10,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, ElementId, Entity, Focusable as _, HighlightStyle, Hsla,
+    AnyElement, App, ClipboardItem, ElementId, Entity, HighlightStyle, Hsla,
     InteractiveElement as _, IntoElement, ObjectFit, Overflow, ParentElement as _, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
     Window, div, img, linear_color_stop, linear_gradient, px,
@@ -905,11 +905,9 @@ pub fn render_empty_hero_header(
     )
 }
 
-/// Capsule-free empty-thread quick actions for Dual-Tier Research, plus optional setup shortcut
-/// for external agents and developer-only preview chips.
+/// Empty-thread setup shortcut for external agents and developer-only preview chips.
 pub fn render_empty_quick_actions(
     app_state: &Entity<AppState>,
-    composer_input: &Entity<TextareaState>,
     palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
@@ -917,14 +915,12 @@ pub fn render_empty_quick_actions(
     let locale = store.active_locale();
     let dev_mock = store.dev_mock_mode || DesktopConfig::dev_mock_enabled();
     let backend = store.active_agent_backend;
-    let active_tier = store.active_research_tier();
     // A successful handshake can use the external agent's default model even when
     // the agent does not expose a list of model choices.
     let needs_agent_setup = !dev_mock
         && backend != AgentBackend::Native
         && (!store.acp_config_options.contains_key(&backend)
             || store.acp_probe_errors.contains_key(&backend));
-    let show_research_quick_actions = !needs_agent_setup && backend == AgentBackend::Native;
     let primary_state = app_state.clone();
 
     let quick_chips = [
@@ -935,26 +931,9 @@ pub fn render_empty_quick_actions(
         (tr(locale, "Multi-Diff", "多文件变更"), PresetId::MultiFileDiffAndCheckpoints),
     ];
 
-    if !needs_agent_setup && !dev_mock && !show_research_quick_actions {
+    if !needs_agent_setup && !dev_mock {
         return div().into_any_element();
     }
-
-    let research_links = [
-        (
-            "empty-quick-research-fast",
-            ResearchTier::Fast,
-            LucideIcon::Search,
-            tr(locale, "Fast Research", "快速研究"),
-            tr(locale, "1–3 min concurrent cited answer", "1–3 分钟并发检索与引用解答"),
-        ),
-        (
-            "empty-quick-research-deep",
-            ResearchTier::Deep,
-            LucideIcon::BookOpen,
-            tr(locale, "Deep Research", "深度研究"),
-            tr(locale, "5–20 min multi-wave research report", "5–20 分钟多波次深度调研报告"),
-        ),
-    ];
 
     v_flex()
         .w_full()
@@ -963,69 +942,6 @@ pub fn render_empty_quick_actions(
         .items_center()
         .pt_3p5()
         .gap_2p5()
-        .when(show_research_quick_actions, |col| {
-            col.child(
-                h_flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .items_center()
-                    .gap_5()
-                    .children(research_links.into_iter().map(
-                        |(id, tier, icon, label, tip)| {
-                            let selected = active_tier == tier;
-                            let st = app_state.clone();
-                            let inp = composer_input.clone();
-                            h_flex()
-                                .id(id)
-                                .cursor_pointer()
-                                .py_1()
-                                .px_1p5()
-                                .gap_1p5()
-                                .items_center()
-                                .text_color(if selected {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .hover(|s| s.text_color(palette.accent))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tip).build(window, cx)
-                                })
-                                .on_click(move |_, window, cx| {
-                                    let next = if selected {
-                                        ResearchTier::Off
-                                    } else {
-                                        tier
-                                    };
-                                    st.update(cx, |s, cx| {
-                                        s.select_research_tier(next, cx);
-                                    });
-                                    inp.update(cx, |ta, cx| {
-                                        ta.focus_handle(cx).focus(window, cx);
-                                    });
-                                })
-                                .child(
-                                    Icon::new(icon)
-                                        .size(palette.controls.icon_sm)
-                                        .text_color(if selected {
-                                            palette.accent
-                                        } else {
-                                            palette.text_muted
-                                        }),
-                                )
-                                .child(
-                                    inline_label(label, palette.fonts.xs, palette)
-                                        .font_weight(if selected {
-                                            gpui_kit::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui_kit::FontWeight::MEDIUM
-                                        }),
-                                )
-                                .test_support()
-                        },
-                    )),
-            )
-        })
         .when(needs_agent_setup, |col| {
             col.child(
                 h_flex()

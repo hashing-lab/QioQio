@@ -23,36 +23,19 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label}
 pub(super) fn render_sources_tab(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
+    scroll: &gpui_kit::ScrollHandle,
     snapshot: &ResearchPanelSnapshot,
     palette: &DesktopPalette,
     locale: Locale,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
-    let query = store.research_ui.search_query.trim().to_ascii_lowercase();
     let status_filter = store.research_ui.status_filter;
     let expanded_idx = store.research_ui.expanded_source_index;
     let highlighted_idx = store.research_ui.highlighted_source_index;
-
-    let filtered: Vec<&ResearchSourceCard> = snapshot
-        .sources
-        .iter()
-        .filter(|src| {
-            if let Some(st) = status_filter
-                && src.verification != st
-            {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            src.title.to_ascii_lowercase().contains(&query)
-                || src.url.to_ascii_lowercase().contains(&query)
-                || src.independence_key.to_ascii_lowercase().contains(&query)
-                || src.channel_label.to_ascii_lowercase().contains(&query)
-                || format!("[{}]", src.index) == query
-                || src.index.to_string() == query
-        })
+    let filtered: Vec<&ResearchSourceCard> = snapshot.sources.iter()
+        .filter(|src| src.matches_search(&store.research_ui.search_query)
+            && status_filter.is_none_or(|status| src.verification == status))
         .collect();
 
     let filters: [(Option<CitationVerificationStatus>, &'static str); 4] = [
@@ -85,6 +68,7 @@ pub(super) fn render_sources_tab(
                 .border_color(palette.border_subtle)
                 .child(
                     Input::new(search_input)
+                        .id("research-source-search")
                         .small()
                         .prefix(
                             Icon::new(LucideIcon::Search)
@@ -122,12 +106,13 @@ pub(super) fn render_sources_tab(
                 ),
         )
         .child(
-            v_flex()
+            v_flex().relative().flex_1().min_h_0().min_w_0().overflow_hidden()
+              .child(v_flex()
                 .id("research-sources-scroll")
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .overflow_y_scrollbar()
+                .overflow_y_scroll().track_scroll(scroll)
                 .p_3()
                 .gap_2()
                 .when(filtered.is_empty(), |col| {
@@ -168,7 +153,8 @@ pub(super) fn render_sources_tab(
                         palette,
                         locale,
                     )
-                })),
+                })).test_support())
+              .vertical_scrollbar(scroll),
         )
         .test_support()
 }
@@ -200,6 +186,7 @@ fn render_source_card(
 
     v_flex()
         .id(ElementId::Name(format!("research-source-card-{idx}").into()))
+        .flex_shrink_0()
         .w_full()
         .min_w_0()
         .p_2p5()

@@ -5,7 +5,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Entity, InteractiveElement as _, IntoElement, ObjectFit,
+    AnyElement, App, ClipboardItem, Entity, FocusHandle, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
     div, img, px, rgba,
 };
@@ -57,6 +57,7 @@ pub(crate) fn compute_lightbox_image_size(
 pub fn render_attachment_preview_modal(
     app_state: &Entity<AppState>,
     target: &AttachmentPreviewTarget,
+    restore_focus: Option<FocusHandle>,
     palette: &DesktopPalette,
     window: &Window,
     cx: &App,
@@ -76,6 +77,7 @@ pub fn render_attachment_preview_modal(
         return render_pure_image_lightbox(
             app_state,
             &target.chip.label,
+            restore_focus,
             path,
             &ext,
             size_bytes,
@@ -87,13 +89,29 @@ pub fn render_attachment_preview_modal(
         .into_any_element();
     }
 
-    render_file_preview_modal(app_state, target, data, palette, locale).into_any_element()
+    render_file_preview_modal(app_state, target, data, palette, locale, restore_focus).into_any_element()
+}
+
+fn dismiss_preview(
+    state: &Entity<AppState>,
+    restore_focus: Option<&FocusHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    state.update(cx, |s, cx| {
+        s.store.close_attachment_preview();
+        cx.notify();
+    });
+    if let Some(focus) = restore_focus {
+        focus.focus(window, cx);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_pure_image_lightbox(
     app_state: &Entity<AppState>,
     label: &str,
+    restore_focus: Option<FocusHandle>,
     path: std::path::PathBuf,
     ext: &str,
     size_bytes: u64,
@@ -122,6 +140,7 @@ fn render_pure_image_lightbox(
 
     let st_bg = app_state.clone();
     let st_close = app_state.clone();
+    let bg_focus = restore_focus.clone();
     let fb_bg = palette.bg_surface_elevated;
     let fb_fg = palette.text_muted;
     let fb_sz = palette.icon(32.0);
@@ -135,11 +154,8 @@ fn render_pure_image_lightbox(
         .flex()
         .items_center()
         .justify_center()
-        .on_click(move |_, _, cx| {
-            st_bg.update(cx, |s, cx| {
-                s.store.close_attachment_preview();
-                cx.notify();
-            });
+        .on_click(move |_, window, cx| {
+            dismiss_preview(&st_bg, bg_focus.as_ref(), window, cx);
         })
         // Floating minimal close button in top-right corner
         .child(
@@ -158,11 +174,8 @@ fn render_pure_image_lightbox(
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .on_click(move |_, _, cx| {
-                    st_close.update(cx, |s, cx| {
-                        s.store.close_attachment_preview();
-                        cx.notify();
-                    });
+                .on_click(move |_, window, cx| {
+                    dismiss_preview(&st_close, restore_focus.as_ref(), window, cx);
                     cx.stop_propagation();
                 })
                 .child(
@@ -228,6 +241,7 @@ fn render_file_preview_modal(
     data: AttachmentPreviewData,
     palette: &DesktopPalette,
     locale: Locale,
+    restore_focus: Option<FocusHandle>,
 ) -> impl IntoElement {
     let (resolved_path_opt, meta_badge, copy_text_opt, display_path) = match &data {
         AttachmentPreviewData::Text {
@@ -301,6 +315,7 @@ fn render_file_preview_modal(
     let header_icon = attachment_icon_for_path(resolved_path_opt, &target.chip);
     let st_bg = app_state.clone();
     let st_close = app_state.clone();
+    let bg_focus = restore_focus.clone();
     let st_copy_path = app_state.clone();
     let st_copy_content = app_state.clone();
     let st_remove = app_state.clone();
@@ -315,6 +330,7 @@ fn render_file_preview_modal(
             .h(px(440.0))
             .child(DocumentPreview {
                 dock: None,
+                dock_mode: None,
                 surface: "att", actions: None, path: path.display().to_string(), ext,
                 content, truncated, locale, palette: *palette,
             })
@@ -472,11 +488,8 @@ fn render_file_preview_modal(
         .items_center()
         .justify_center()
         .p_6()
-        .on_click(move |_, _, cx| {
-            st_bg.update(cx, |s, cx| {
-                s.store.close_attachment_preview();
-                cx.notify();
-            });
+        .on_click(move |_, window, cx| {
+            dismiss_preview(&st_bg, bg_focus.as_ref(), window, cx);
         })
         .child(motion::animate_modal_card(
             v_flex()
@@ -628,11 +641,8 @@ fn render_file_preview_modal(
                                         ControlSize::Compact,
                                         palette,
                                     )
-                                    .on_click(move |_, _, cx| {
-                                        st_close.update(cx, |s, cx| {
-                                            s.store.close_attachment_preview();
-                                            cx.notify();
-                                        });
+                                    .on_click(move |_, window, cx| {
+                                        dismiss_preview(&st_close, restore_focus.as_ref(), window, cx);
                                     }),
                                 ),
                         ),

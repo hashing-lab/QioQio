@@ -123,6 +123,8 @@ pub struct DesktopShell {
     blackboard_note_input: Entity<InputState>,
     blackboard_value_input: Entity<InputState>,
     blackboard_search_input: Entity<InputState>,
+    research_sources_scroll: ScrollHandle,
+    research_sources_thread: Option<String>,
     research_search_input: Entity<InputState>,
     research_deepseek_url_input: Entity<InputState>,
     research_searxng_url_input: Entity<InputState>,
@@ -418,12 +420,7 @@ impl Render for DesktopShell {
                     window,
                     cx,
                 ))
-                .child(render_empty_quick_actions(
-                    &self.app_state,
-                    &self.composer_input,
-                    &palette,
-                    cx,
-                ))
+                .child(render_empty_quick_actions(&self.app_state, &palette, cx))
         } else {
             v_flex()
                 .id("ws-chat-drop-zone")

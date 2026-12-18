@@ -143,10 +143,18 @@ fn terminal_drawer_strip_and_prompt(cx: &mut gpui_kit::TestAppContext) {
             store.add_terminal_tab();
             store.add_terminal_tab();
             store.active_terminal_idx = 1;
+            store.terminals[1].feed_bytes(b"active terminal output");
             let active = store.terminals[1].id.clone();
-            store.close_terminal_tab(0);
+            let later = store.terminals[2].id.clone();
+            let cursor = store.terminals[1].cursor_position();
+            store.close_terminal_tab(2);
+            assert!(store.terminals.iter().all(|term| term.id != later));
             assert_eq!(store.terminals[store.active_terminal_idx].id, active);
             store.close_terminal_tab(0);
+            let survivor = &store.terminals[store.active_terminal_idx];
+            assert_eq!(survivor.id, active);
+            assert_eq!(survivor.cursor_position(), cursor);
+            assert!(survivor.plain_text_snapshot().contains("active terminal output"));
             assert!(store.terminal_open);
             assert_eq!(store.terminals.len(), 1);
             assert_eq!(store.active_terminal_idx, 0);
@@ -172,6 +180,35 @@ fn terminal_drawer_strip_and_prompt(cx: &mut gpui_kit::TestAppContext) {
         assert!(tabs.bounds().right() <= add.origin.x);
         let last = window.find("term-tab-close-32").bounds();
         assert!(last.right() <= tabs.bounds().right() && last.origin.x >= tabs.bounds().origin.x);
+        // Real wheel input must pass through the edge-fade layer, while
+        // leaving the active terminal and fixed toolbar controls untouched.
+        use gpui_kit::{InputEvent as _, ScrollDelta, ScrollEvent, point};
+        let active = {
+            let store = &state.read(cx).store;
+            store.terminals[store.active_terminal_idx].id.clone()
+        };
+        let right_offset = tabs.offset();
+        let wheel = |window: &mut Window, cx: &mut gpui_kit::App, dy: f32| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(tabs.bounds().right() - px(8.), tabs.bounds().center().y),
+                    delta: ScrollDelta::Lines(point(0., dy)),
+                    ..Default::default()
+                }.to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        };
+        wheel(window, cx, 500.);
+        assert_eq!(tabs.offset().x, px(0.));
+        assert!(window.find("term-tab-close-0").visible());
+        wheel(window, cx, -500.);
+        assert_eq!(tabs.offset(), right_offset);
+        assert!(window.find("term-tab-close-32").visible());
+        assert_eq!(add, window.find("term-add-tab").bounds());
+        assert_eq!(hide, window.find("term-drawer-hide").bounds());
+        let store = &state.read(cx).store;
+        assert_eq!(store.terminals[store.active_terminal_idx].id, active);
         assert!(
             state
                 .read(cx)

@@ -18,10 +18,10 @@ pub(super) fn close_button(
     cx: &App,
 ) -> Button {
     let metrics = palette.controls;
-    let classic_light = palette.theme == ResolvedTheme::Light;
+    let light_surface = matches!(palette.theme, ResolvedTheme::Light | ResolvedTheme::QioQioCream);
     let close = icon_button(id, IconName::X, ControlSize::Compact, palette);
     // Keep the close target visible against both the selected tab and the strip.
-    let close = if classic_light {
+    let close = if light_surface {
         close.custom(
             ButtonCustomVariant::new(cx)
                 .foreground(palette.text_secondary)

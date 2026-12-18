@@ -213,7 +213,12 @@ fn preview_middle_click_closes_only_its_target(cx: &mut TestAppContext) {
         .unwrap();
         ui.render(cx);
     };
+    ui.focus_composer(cx);
+    ui.input(cx, "未发🙂");
     middle(cx, "dock-tab-file-a.md");
+    // Closing a background preview must not steal keyboard input from the draft.
+    ui.input(cx, "继续");
+    assert_eq!(ui.composer_text(cx), "未发🙂继续");
     ui.assert_absent(cx, "dock-tab-file-a.md");
     assert_eq!(ui.find(cx, "dock-tab-file-b.md").selected(), Some(true));
     ui.click(cx, "dock-tab-files");
@@ -223,4 +228,45 @@ fn preview_middle_click_closes_only_its_target(cx: &mut TestAppContext) {
     middle(cx, "dock-tab-file-b.md");
     ui.assert_absent(cx, "ws-right-dock");
     assert_eq!(ui.find(cx, "hdr-toggle-right-dock").focused(), Some(true));
+}
+
+#[gpui_kit::test]
+fn preview_keyboard_closes_last_tab_and_focuses_dock_toggle(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "Keyboard preview fixture").unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, dir.path());
+    ui.store_update(cx, |s| s.open_file_tree_preview("notes.txt"));
+    ui.set_composer_text(cx, "键盘草稿🙂");
+    let close = "dock-tab-close-file-notes.txt";
+    for _ in 0..150 {
+        if ui.find(cx, close).focused() == Some(true) {
+            break;
+        }
+        cx.update_window(ui.handle.into(), |_, window, cx| window.focus_next(cx))
+            .expect("advance keyboard focus");
+        ui.render(cx);
+    }
+    assert_eq!(ui.find(cx, close).focused(), Some(true));
+    let enter = |cx: &mut TestAppContext| {
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            let keystroke = Keystroke::parse("enter").unwrap();
+            window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }), cx);
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        }).expect("activate the focused control");
+        ui.render(cx);
+    };
+    enter(cx);
+    ui.assert_absent(cx, "ws-right-dock");
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").focused(), Some(true));
+    enter(cx);
+    ui.assert_visible(cx, "ws-right-dock");
+    ui.assert_absent(cx, "dock-tab-file-notes.txt");
+    assert_eq!(ui.composer_text(cx), "键盘草稿🙂");
 }

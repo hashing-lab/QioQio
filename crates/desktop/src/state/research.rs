@@ -184,7 +184,7 @@ pub fn project_research_snapshot(
         .map(|e| &e.value);
 
     let (research_dir, report_path) =
-        resolve_research_paths(blackboard, meta_val, workdir, thread_id);
+        resolve_research_paths(meta_val, workdir, thread_id);
 
     let mut report_markdown = None;
     let mut report_modified_ms = None;
@@ -199,7 +199,7 @@ pub fn project_research_snapshot(
     let disk_verification = research_dir
         .as_deref()
         .map(|d| d.join("verification_status.json"))
-        .filter(|p| p.is_file())
+        .filter(|p| regular_file(p))
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let ver_root = verification_val.or(disk_verification.as_ref());
@@ -211,13 +211,14 @@ pub fn project_research_snapshot(
 
     if let Some(ref dir) = research_dir {
         let sources_dir = dir.join("sources");
-        if sources_dir.is_dir() {
+        if regular_dir(&sources_dir) {
             let mut meta_files: Vec<PathBuf> = fs::read_dir(&sources_dir)
                 .ok()
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
+                .filter(|p| regular_file(p))
                 .filter(|p| {
                     p.file_name()
                         .and_then(|n| n.to_str())
@@ -246,7 +247,7 @@ pub fn project_research_snapshot(
                     .and_then(|n| n.to_str())
                     .map(|n| n.trim_end_matches(".meta.json"))
                     .map(|stem| sources_dir.join(format!("{stem}.md")))
-                    .filter(|p| p.is_file());
+                    .filter(|p| regular_file(p));
                 let excerpt = md_path.as_deref().and_then(read_snapshot_excerpt);
                 let title = if !meta.title.trim().is_empty() {
                     meta.title.trim().to_owned()
@@ -264,7 +265,6 @@ pub fn project_research_snapshot(
                     &ver_by_key,
                     &meta.source_id,
                     &url,
-                    md_path.is_some(),
                     false,
                 );
                 if !by_dedup.contains_key(&dedup) {
@@ -314,7 +314,7 @@ pub fn project_research_snapshot(
         let snapshot_loc = first_nonempty_str(prov, &["snapshot_locator", "snapshot_path"]);
         let snapshot_path = snapshot_loc
             .as_deref()
-            .and_then(|loc| resolve_snapshot_locator(loc, workdir));
+            .and_then(|loc| resolve_snapshot_locator(loc, workdir, research_dir.as_deref()));
         let excerpt = first_nonempty_str(prov, &["verbatim_excerpt", "excerpt", "summary"])
             .or_else(|| first_nonempty_str(val, &["summary", "claim", "detail"]))
             .or_else(|| snapshot_path.as_deref().and_then(read_snapshot_excerpt));
@@ -333,11 +333,6 @@ pub fn project_research_snapshot(
         let channel = first_nonempty_str(prov, &["channel", "source_kind"]).unwrap_or_default();
         let fetched_at = first_nonempty_str(prov, &["fetched_at_utc", "timestamp"])
             .unwrap_or_else(|| entry.updated_at.to_rfc3339());
-        let has_evidence_ref = first_nonempty_str(val, &["evidence_event_id", "event_id"])
-            .is_some()
-            || first_nonempty_str(prov, &["evidence_event_id", "snapshot_sha256"]).is_some()
-            || snapshot_path.is_some();
-
         if let Some(existing) = by_dedup.get_mut(&dedup) {
             if existing.excerpt.is_none() {
                 existing.excerpt = excerpt;
@@ -359,7 +354,6 @@ pub fn project_research_snapshot(
                     &ver_by_key,
                     &existing.source_id,
                     &existing.url,
-                    existing.snapshot_path.is_some() || has_evidence_ref,
                     false,
                 );
             }
@@ -368,7 +362,6 @@ pub fn project_research_snapshot(
                 &ver_by_key,
                 &source_id,
                 &url,
-                has_evidence_ref,
                 has_contradiction,
             );
             order.push(dedup.clone());
@@ -478,111 +471,99 @@ fn project_frontier_metrics(
     ResearchFrontierMetrics::default()
 }
 
+impl ResearchSourceCard {
+    pub(crate) fn matches_search(&self, raw: &str) -> bool {
+        let query = raw.trim().to_lowercase();
+        query.is_empty()
+            || [&self.title, &self.url, &self.independence_key, &self.channel_label]
+                .iter().any(|text| text.to_lowercase().contains(&query))
+            || format!("[{}]", self.index) == query
+            || self.index.to_string() == query
+    }
+}
+
+const FAST_BINDING: &str = "desktop-fast-research.json";
+
+#[derive(Serialize, Deserialize)]
+struct FastBinding {
+    thread_id: String,
+    runtime_id: String,
+}
+
+// Desktop's hosted CLI allocates a new UUID per turn, even on --resume.
+// Capture it while that exact child holds this thread's event log lock.
+// Never infer ownership from artifact timestamps or trust a stale lock file.
+pub(crate) fn bind_fast_owner(dir: &Path, thread: &str, pid: u32) -> bool {
+    use std::io::Write as _;
+
+    let log = dir.join("events.jsonl");
+    if !regular_dir(dir) || !regular_file(&log) || !regular_file(&dir.join("events.jsonl.lock")) {
+        return false;
+    }
+    let Some(owner) = qioqio_core::probe_active_session_owner(&log) else {
+        return false;
+    };
+    if owner.pid != pid || owner.owner_kind != "cli-interactive" {
+        return false;
+    }
+    let Some(runtime_id) = owner.session_id.filter(|s| uuid::Uuid::parse_str(s).is_ok()) else {
+        return false;
+    };
+    let binding = FastBinding { thread_id: thread.to_owned(), runtime_id };
+    let Ok(bytes) = serde_json::to_vec(&binding) else { return false };
+    let tmp = dir.join(format!(".{FAST_BINDING}.{}", uuid::Uuid::new_v4()));
+    let Ok(mut file) = fs::File::create_new(&tmp) else { return false };
+    let written = file.write_all(&bytes);
+    drop(file);
+    if written.is_err() || fs::rename(&tmp, dir.join(FAST_BINDING)).is_err() {
+        let _ = fs::remove_file(tmp);
+        return false;
+    }
+    true
+}
+
+pub(crate) fn fast_runtime_id(dir: &Path, thread: &str) -> Option<String> {
+    let path = dir.join(FAST_BINDING);
+    if !regular_dir(dir) || !regular_file(&path) || fs::metadata(&path).ok()?.len() > 1024 {
+        return None;
+    }
+    let binding: FastBinding = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (binding.thread_id == thread && uuid::Uuid::parse_str(&binding.runtime_id).is_ok())
+        .then_some(binding.runtime_id)
+}
+
+fn regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn regular_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+// A desktop thread can own a distinct runtime session. Only its scoped
+// blackboard can establish that binding; a path or modification time cannot.
 fn resolve_research_paths(
-    blackboard: &BlackboardSnapshot,
     meta_val: Option<&Value>,
     workdir: Option<&Path>,
     thread_id: Option<&str>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    let mut explicit_report: Option<PathBuf> = None;
-    let mut explicit_dir: Option<PathBuf> = None;
-
-    if let Some(meta) = meta_val {
-        if let Some(rp) = first_nonempty_str(meta, &["report_path", "deliverable_path"]) {
-            let p = resolve_path_relative(&rp, workdir);
-            if p.is_file() {
-                explicit_dir = p.parent().map(Path::to_path_buf);
-                explicit_report = Some(p);
-            }
-        }
-        if explicit_dir.is_none()
-            && let Some(rd) = first_nonempty_str(meta, &["research_dir"])
-        {
-            let p = resolve_path_relative(&rd, workdir);
-            if p.is_dir() {
-                explicit_dir = Some(p);
-            }
-        }
-        if explicit_dir.is_none()
-            && let Some(sid) = first_nonempty_str(meta, &["session_id"])
-            && let Some(wd) = workdir
-        {
-            let cand = wd.join(".qioqio").join("research").join(sanitize_slug(&sid));
-            if cand.is_dir() {
-                explicit_dir = Some(cand);
-            }
+    let (Some(wd), Some(tid)) = (workdir, thread_id) else {
+        return (None, None);
+    };
+    let runtime_id = meta_val.and_then(|v| first_nonempty_str(v, &["session_id"]));
+    let sid = runtime_id.as_deref().unwrap_or(tid);
+    if sid.is_empty() || sanitize_slug(sid) != sid {
+        return (None, None);
+    }
+    let mut dir = wd.to_path_buf();
+    for component in [".qioqio", "research", sid] {
+        dir.push(component);
+        if !regular_dir(&dir) {
+            return (None, None);
         }
     }
-
-    // Check blackboard evidence snapshot locators for `.qioqio/research/<sid>/sources/...`
-    if explicit_dir.is_none() {
-        for entry in &blackboard.entries {
-            let prov = entry.value.get("provenance").unwrap_or(&entry.value);
-            if let Some(loc) = first_nonempty_str(prov, &["snapshot_locator", "snapshot_path"])
-                && let Some(snap_path) = resolve_snapshot_locator(&loc, workdir)
-                && let Some(parent) = snap_path.parent()
-            {
-                let dir = if parent.file_name().and_then(|n| n.to_str()) == Some("sources") {
-                    parent.parent().map(Path::to_path_buf)
-                } else {
-                    Some(parent.to_path_buf())
-                };
-                if let Some(d) = dir.filter(|p| p.is_dir()) {
-                    explicit_dir = Some(d);
-                    break;
-                }
-            }
-        }
-    }
-
-    if let Some(wd) = workdir {
-        let research_root = wd.join(".qioqio").join("research");
-        if explicit_dir.is_none()
-            && let Some(tid) = thread_id
-        {
-            let cand = research_root.join(sanitize_slug(tid));
-            if cand.is_dir() {
-                explicit_dir = Some(cand);
-            }
-        }
-        if explicit_dir.is_none() && research_root.is_dir() {
-            // Pick most recently modified session subdir containing `report.md` or `sources/`.
-            let mut best: Option<(u64, PathBuf)> = None;
-            if let Ok(read_dir) = fs::read_dir(&research_root) {
-                for entry in read_dir.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() && (p.join("report.md").is_file() || p.join("sources").is_dir()) {
-                        let mtime = file_modified_ms(&p.join("report.md"))
-                            .or_else(|| file_modified_ms(&p))
-                            .unwrap_or(0);
-                        if best.as_ref().is_none_or(|(b_t, _)| mtime >= *b_t) {
-                            best = Some((mtime, p));
-                        }
-                    }
-                }
-            }
-            if let Some((_, dir)) = best {
-                explicit_dir = Some(dir);
-            } else if research_root.join("report.md").is_file()
-                || research_root.join("sources").is_dir()
-            {
-                explicit_dir = Some(research_root.clone());
-            }
-        }
-        if explicit_report.is_none() {
-            let candidate = explicit_dir
-                .as_ref()
-                .map(|d| d.join("report.md"))
-                .filter(|p| p.is_file())
-                .or_else(|| {
-                    let direct = research_root.join("report.md");
-                    direct.is_file().then_some(direct)
-                });
-            explicit_report = candidate;
-        }
-    }
-
-    (explicit_dir, explicit_report)
+    let report = dir.join("report.md");
+    (Some(dir), regular_file(&report).then_some(report))
 }
 
 fn parse_verification_lookup(
@@ -617,7 +598,7 @@ fn parse_verification_lookup(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    map.insert(k.to_ascii_lowercase(), status);
+                    map.insert(k.to_owned(), status);
                 }
             }
         }
@@ -625,7 +606,7 @@ fn parse_verification_lookup(
     if let Some(unverified) = val.get("unverified_urls").and_then(Value::as_array) {
         for u in unverified.iter().filter_map(Value::as_str) {
             map.insert(
-                u.trim().to_ascii_lowercase(),
+                u.trim().to_owned(),
                 CitationVerificationStatus::Unverified,
             );
         }
@@ -637,31 +618,24 @@ fn lookup_verification_status(
     lookup: &HashMap<String, CitationVerificationStatus>,
     source_id: &str,
     url: &str,
-    has_snapshot_or_event: bool,
     has_contradiction: bool,
 ) -> CitationVerificationStatus {
     if has_contradiction {
         return CitationVerificationStatus::Contradicted;
     }
-    if let Some(&st) = lookup
-        .get(&source_id.trim().to_ascii_lowercase())
-        .or_else(|| lookup.get(&url.trim().to_ascii_lowercase()))
-    {
-        return st;
-    }
-    if has_snapshot_or_event {
-        CitationVerificationStatus::Verified
-    } else {
-        CitationVerificationStatus::Unverified
+    // A cached page or event is evidence of collection, not verification.
+    use CitationVerificationStatus::{Contradicted, Unverified, Verified};
+    match (lookup.get(source_id.trim()), lookup.get(url.trim())) {
+        (Some(Contradicted), _) | (_, Some(Contradicted)) => Contradicted,
+        (Some(Unverified), _) | (_, Some(Unverified)) => Unverified,
+        (Some(Verified), _) | (_, Some(Verified)) => Verified,
+        _ => Unverified,
     }
 }
 
 fn source_dedup_key(source_id: &str, url: &str) -> String {
-    let clean_url = url.trim().trim_end_matches('/').to_ascii_lowercase();
-    if !clean_url.is_empty() {
-        return clean_url;
-    }
-    source_id.trim().to_ascii_lowercase()
+    let url = url.trim();
+    if url.is_empty() { source_id.trim() } else { url }.to_owned()
 }
 
 fn host_from_locator(locator: &str) -> String {
@@ -697,7 +671,7 @@ fn resolve_path_relative(raw: &str, workdir: Option<&Path>) -> PathBuf {
     }
 }
 
-fn resolve_snapshot_locator(raw: &str, workdir: Option<&Path>) -> Option<PathBuf> {
+fn resolve_snapshot_locator(raw: &str, workdir: Option<&Path>, dir: Option<&Path>) -> Option<PathBuf> {
     let stripped = raw
         .trim()
         .split_once(":L")
@@ -706,7 +680,12 @@ fn resolve_snapshot_locator(raw: &str, workdir: Option<&Path>) -> Option<PathBuf
         return None;
     }
     let path = resolve_path_relative(stripped, workdir);
-    path.is_file().then_some(path)
+    let sources = dir?.join("sources");
+    (path.parent() == Some(sources.as_path())
+        && path.extension().is_some_and(|ext| ext == "md")
+        && regular_dir(&sources)
+        && regular_file(&path))
+        .then_some(path)
 }
 
 fn read_snapshot_excerpt(path: &Path) -> Option<String> {

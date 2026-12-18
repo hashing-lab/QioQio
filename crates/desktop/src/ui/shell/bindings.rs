@@ -7,6 +7,7 @@ use gpui_kit::{
 
 use crate::domain::RightDockTab;
 use crate::infra::config::{UI_FONT_SIZE_DEFAULT, UI_FONT_SIZE_MAX, UI_FONT_SIZE_MIN};
+use crate::state::app_state::SchedulePage;
 use crate::state::{AppState, PrimaryMode};
 use crate::ui::command_palette::{
     activate_selected_quick_search_item, move_quick_search_selection, prompt_open_local_folder,
@@ -189,12 +190,23 @@ pub(super) fn with_shell_actions(
                 cx.notify();
             });
         }))
-        .on_action(cx.listener(|this, _: &NavigatePageBack, _, cx| {
+        .on_action(cx.listener(|this, _: &NavigatePageBack, window, cx| {
+            let store = &this.app_state.read(cx).store;
+            let in_schedule_editor = store.primary_mode == PrimaryMode::Schedules
+                && store.schedule_page == SchedulePage::Editor;
             this.app_state.update(cx, |s, cx| {
-                if s.store.navigate_page_back().is_some() {
+                if in_schedule_editor {
+                    // Follow the editor's visible Back button before leaving Schedules.
+                    s.store.open_schedules_page();
+                    cx.notify();
+                } else if s.store.navigate_page_back().is_some() {
                     cx.notify();
                 }
             });
+            if in_schedule_editor {
+                // The editor's focused control disappears; keep Back reachable on the list.
+                this.focus_handle.focus(window, cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &FindInView, window, cx| {
             if this.app_state.read(cx).store.primary_mode == PrimaryMode::CallTrace {
@@ -241,7 +253,7 @@ pub(super) fn with_shell_actions(
                 });
                 return;
             }
-            let (was_ctx_open, had_overlay) = {
+            let (was_ctx_open, composer_attachment_open, had_overlay) = {
                 let store = &this.app_state.read(cx).store;
                 let had = store.command_palette_open
                     || store.settings_open
@@ -270,7 +282,13 @@ pub(super) fn with_shell_actions(
                     || store.composer_popup.is_some()
                     || (!store.runtime_consistency_repairing
                         && is_runtime_consistency_modal_open(store));
-                (store.context_popover_open, had)
+                (
+                    store.context_popover_open,
+                    store.attachment_preview.as_ref().is_some_and(|target| {
+                        target.removable_composer_chip_id.is_some()
+                    }),
+                    had,
+                )
             };
             if !had_overlay {
                 if this.app_state.read(cx).store.active_child().is_some() {
@@ -284,16 +302,7 @@ pub(super) fn with_shell_actions(
                     });
                     return;
                 }
-                let cleared_sidebar = this.app_state.update(cx, |s, cx| {
-                    let cleared = s.store.sidebar_selection.clear_range();
-                    if cleared {
-                        cx.notify();
-                    }
-                    cleared
-                });
-                if cleared_sidebar {
-                    return;
-                }
+                // Return from the foreground preview before changing sidebar selection.
                 if dock_review_expanded {
                     this.app_state.update(cx, |s, cx| {
                         s.store.set_file_preview_expanded(false);
@@ -302,6 +311,16 @@ pub(super) fn with_shell_actions(
                         s.store.research_expanded = false;
                         cx.notify();
                     });
+                    return;
+                }
+                let cleared_sidebar = this.app_state.update(cx, |s, cx| {
+                    let cleared = s.store.sidebar_selection.clear_range();
+                    if cleared {
+                        cx.notify();
+                    }
+                    cleared
+                });
+                if cleared_sidebar {
                     return;
                 }
                 if this.app_state.read(cx).store.primary_mode == PrimaryMode::CallTrace {
@@ -374,7 +393,7 @@ pub(super) fn with_shell_actions(
                 }
                 cx.notify();
             });
-            if was_ctx_open {
+            if was_ctx_open || composer_attachment_open {
                 this.composer_input.update(cx, |ta, cx| {
                     ta.focus_handle(cx).focus(window, cx);
                 });
@@ -442,6 +461,17 @@ pub(super) fn with_shell_actions(
                 let mods = event.keystroke.modifiers;
                 let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
                 let query_focused = this.palette_input.read(cx).focus_handle(cx).is_focused(window);
+                // The input method owns navigation over candidates, not the
+                // stale results for the last committed query.
+                if query_focused
+                    && unmodified
+                    && matches!(event.keystroke.key.as_str(), "up" | "down" | "enter")
+                    && this.palette_input.update(cx, |input, cx| {
+                        input.marked_text_range(window, cx).is_some()
+                    })
+                {
+                    return;
+                }
                 match event.keystroke.key.as_str() {
                     "escape" => {
                         this.app_state.update(cx, |s, cx| {
@@ -462,14 +492,6 @@ pub(super) fn with_shell_actions(
                         return;
                     }
                     "enter" if unmodified && query_focused => {
-                        // The confirmed query still shows the previous results during
-                        // IME preedit. Leave Enter to the active composition.
-                        let composing = this.palette_input.update(cx, |input, cx| {
-                            input.marked_text_range(window, cx).is_some()
-                        });
-                        if composing {
-                            return;
-                        }
                         if activate_selected_quick_search_item(&this.app_state, cx) {
                             cx.stop_propagation();
                         }

@@ -525,7 +525,7 @@ fn render_file_document(
     cx: &App,
 ) -> impl IntoElement {
     use crate::ui::composer::attachments::AttachmentPreviewData;
-    use crate::ui::document_preview::{DocumentPreview, preview_toolbar};
+    use crate::ui::document_preview::{DockDocumentMode, DocumentPreview, preview_toolbar};
     use gpui_kit::{ObjectFit, StyledImage as _, img};
 
     let store = &app_state.read(cx).store;
@@ -632,6 +632,11 @@ fn render_file_document(
             truncated,
             ..
         }) => DocumentPreview {
+            dock_mode: Some(DockDocumentMode {
+                app: app_state.clone(),
+                thread: store.active_thread_id.clone(),
+                path: path_for_motion.clone(),
+            }),
             dock: Some((path_for_motion, expanded)),
             surface: "ft",
             actions: Some(actions),

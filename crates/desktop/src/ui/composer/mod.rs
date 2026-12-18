@@ -80,7 +80,9 @@ pub fn render_composer(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let composer_focused = composer_input.read(cx).focus_handle(cx).is_focused(window);
-    let chips = store.composer_chips.clone();
+    let (skills, chips): (Vec<_>, Vec<_>) = store.composer_chips.iter().cloned()
+        .partition(|chip| matches!(chip.kind, crate::domain::ContextChipKind::Skill));
+    let research_tier = store.active_research_tier();
     let project_root = store.active_project().map(|p| p.root_path.clone());
     let queued = store.active_queued().to_vec();
     let compacting_active_thread = store.active_thread_id.is_some()
@@ -336,15 +338,6 @@ pub fn render_composer(
         locale,
         cx,
     );
-    let research_tier = store.active_research_tier();
-    let research_popover = build_research_popover(
-        app_state,
-        research_tier,
-        timeline_scroll_y,
-        picker_trigger_max_w,
-        *palette,
-        locale,
-    );
     let ctx_ring_popover = build_context_ring_popover(
         app_state,
         composer_input,
@@ -493,6 +486,11 @@ pub fn render_composer(
                         .pb_2p5()
                         .gap_2()
                         .test_support()
+                        .when(research_tier.is_active() || !skills.is_empty(), |this| {
+                            this.child(render_capability_blocks(
+                                app_state, composer_input, research_tier, skills, project_root.as_deref(), palette, locale,
+                            ))
+                        })
                         // Inline attachment thumbnails & file/context chips (click to preview)
                         .when(!chips.is_empty(), |this| {
                             this.child(render_composer_attachments(
@@ -507,6 +505,7 @@ pub fn render_composer(
                         .child(
                             div()
                                 .id("cmp-textarea-wrap")
+                                .test_support()
                                 .relative()
                                 .w_full()
                                 .capture_action(move |_: &Paste, window, cx| {
@@ -770,8 +769,7 @@ pub fn render_composer(
                                                 }),
                                         )
                                         .child(backend_popover)
-                                        .child(mode_popover)
-                                        .child(research_popover),
+                                        .child(mode_popover),
                                 )
                                 .child(
                                     h_flex()
@@ -881,6 +879,11 @@ pub fn render_composer(
                                                         {
                                                             return;
                                                         }
+                                                        if popup_items::select_research_slash(
+                                                            &st_send, &input_for_send, &raw, window, cx,
+                                                        ) {
+                                                            return;
+                                                        }
                                                         input_for_send.update(cx, |inp, cx| {
                                                             inp.set_value("", window, cx);
                                                         });
@@ -947,3 +950,112 @@ fn set_textarea_history_end(
     inp.set_cursor_position(Position::new(last_line, last_col), window, cx);
 }
 
+
+fn render_capability_blocks(
+    app: &Entity<AppState>,
+    input: &Entity<TextareaState>,
+    research: crate::domain::ResearchTier,
+    skills: Vec<crate::domain::ContextChip>,
+    project_root: Option<&str>,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> impl IntoElement {
+    use crate::domain::ResearchTier;
+    type CapabilityAction = Box<dyn Fn(&mut App)>;
+    let row = |id: ElementId, remove_id: ElementId, icon, label: String,
+               preview: Option<(ElementId, CapabilityAction)>, remove: CapabilityAction| {
+        let input = input.clone();
+        let remove_label = match locale {
+            Locale::ZhCn => format!("移除{label}"),
+            Locale::EnUs => format!("Remove {label}"),
+        };
+        h_flex()
+            .id(id)
+            .min_w_0()
+            .max_w_full()
+            .self_start()
+            .gap_1p5()
+            .pl_2()
+            .pr_0p5()
+            .rounded(palette.controls.radius_md)
+            .bg(palette.bg_sidebar)
+            .child(Icon::new(icon).size(palette.controls.icon_sm)
+                .text_color(palette.text_secondary).flex_shrink_0())
+            .child(
+                div().min_w_0().truncate().text_size(palette.fonts.sm)
+                    .text_color(palette.text_primary).child(label)
+                    .map(|name| match preview {
+                        Some((id, open)) => name.id(id).cursor_pointer()
+                            .on_click(move |_, _, cx| open(cx))
+                            .test_support()
+                            .into_any_element(),
+                        None => name.into_any_element(),
+                    }),
+            )
+            .child(icon_button(remove_id, LucideIcon::X, ControlSize::Compact, palette)
+                .flex_shrink_0()
+                .accessibility_label(remove_label.clone())
+                .tooltip(remove_label)
+                .on_click(move |_, window, cx| {
+                    remove(cx);
+                    input.read(cx).focus_handle(cx).focus(window, cx);
+                }))
+            .test_support()
+    };
+    let count = skills.len() + usize::from(research.is_active());
+    let mut blocks = v_flex().w_full().gap_1();
+    let name = match research {
+        ResearchTier::Off => None,
+        ResearchTier::Fast => Some(tr(locale, "Quick research", "快速研究")),
+        ResearchTier::Deep => Some(tr(locale, "Deep research", "深度研究")),
+    };
+    if let Some(name) = name {
+        let state = app.clone();
+        blocks = blocks.child(row(
+            "cmp-capability-research".into(), "cmp-capability-research-remove".into(),
+            LucideIcon::Search, name.to_owned(), None, Box::new(move |cx| {
+                state.update(cx, |s, cx| s.select_research_tier(ResearchTier::Off, cx));
+            }),
+        ));
+    }
+    for skill in skills {
+        let state = app.clone();
+        let id = skill.id.clone();
+        let label = skill.label.trim_start_matches('$').to_owned();
+        let preview = attachments::resolve_attachment_path(&skill.detail, project_root).map(|_| {
+            let app = app.clone();
+            let target = skill.clone();
+            let open: CapabilityAction = Box::new(move |cx| {
+                app.update(cx, |s, cx| {
+                    s.store.open_attachment_preview(target.clone(), Some(target.id.clone()));
+                    cx.notify();
+                });
+            });
+            (ElementId::Name(format!("cmp-capability-skill-preview-{id}").into()), open)
+        });
+        blocks = blocks.child(row(
+            ElementId::Name(format!("cmp-capability-skill-{id}").into()),
+            ElementId::Name(format!("cmp-capability-skill-remove-{id}").into()),
+            LucideIcon::Sparkles, label, preview,
+            Box::new(move |cx| {
+                state.update(cx, |s, cx| {
+                    s.store.remove_composer_chip(&id);
+                    cx.notify();
+                });
+            }),
+        ));
+    }
+    v_flex()
+        .id("cmp-capability-blocks")
+        .w_full()
+        .child(if count > 4 {
+            blocks
+                .max_h(palette.controls.compact_h * 4. + px(12.))
+                .overflow_y_scrollbar()
+                .id("cmp-capability-scroll")
+                .into_any_element()
+        } else {
+            blocks.into_any_element()
+        })
+        .test_support()
+}

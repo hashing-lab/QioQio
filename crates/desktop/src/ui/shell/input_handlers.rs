@@ -7,7 +7,7 @@ use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
 use crate::theme::{UiFontRole, build_font_picker_sections, cached_font_inventory};
 use crate::ui::composer::popup_items::{
     build_popup_items, commit_composer_popup_item, detect_composer_popup_trigger,
-    handle_composer_popup_keystroke,
+    handle_composer_popup_keystroke, is_research_slash_item, select_research_slash, select_typed_skill_slash,
 };
 
 use super::DesktopShell;
@@ -156,13 +156,19 @@ pub(super) fn subscribe_composer(
                     })
                 };
                 if let Some(item) = popup_choice {
-                    commit_composer_popup_item(&st_cmp, input, &item, true, window, cx);
+                    commit_composer_popup_item(&st_cmp, input, &item, !is_research_slash_item(&item), window, cx);
                     return;
                 }
                 let raw = crate::ui::composer::expanded_paste_text(&input.read(cx).content());
                 let has_chips = !st_cmp.read(cx).store.composer_chips.is_empty();
                 if (raw.trim().is_empty() && !has_chips)
                     || st_cmp.read(cx).store.workspace_storage_error.is_some()
+                {
+                    return;
+                }
+                let literal = input.read(cx).value().to_string();
+                if select_research_slash(&st_cmp, input, &literal, window, cx)
+                    || select_typed_skill_slash(&st_cmp, input, &literal, window, cx)
                 {
                     return;
                 }

@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{FocusTrapElement as _, TestSupportExt as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Escape, Input, InputState};
+use gpui_kit::EntityInputHandler as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -860,6 +861,8 @@ pub fn render_command_palette(
         store.command_palette_selected.min(entries.len() - 1)
     };
 
+    let query_input = palette_input.clone();
+    let query_state = app_state.clone();
     let st_close_bg = app_state.clone();
     let st_close_btn = app_state.clone();
 
@@ -932,6 +935,18 @@ pub fn render_command_palette(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    // GPUI Escape normally commits preedit before dismissing overlays.
+                                    // Cancel only the composition and keep the search input focused.
+                                    .capture_action(move |_: &Escape, window, cx| {
+                                        query_input.update(cx, |input, cx| {
+                                            if input.marked_text_range(window, cx).is_some() {
+                                                let query = query_state.read(cx).store.command_palette_query.clone();
+                                                let len = input.value().encode_utf16().count();
+                                                input.replace_text_in_range(Some(0..len), &query, window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        });
+                                    })
                                     .child(
                                         crate::ui::context_menu::with_input_edit_context_menu(
                                             Input::new(palette_input)

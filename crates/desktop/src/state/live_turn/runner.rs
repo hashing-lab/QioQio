@@ -87,6 +87,7 @@ async fn run_host(
             .join("sessions")
             .join(format!("desktop-{safe_id}"))
     };
+    let desktop_session = req.session_dir.clone();
     let session_dir = req.session_dir.unwrap_or_else(default_session);
     cmd.env("PATH", enriched_gui_path())
         .arg("chat")
@@ -161,6 +162,7 @@ async fn run_host(
         previous_scenario: req.scenario_id,
         action,
     };
+    let mut fast_bound = false;
     let mut saw_done = false;
     let mut final_event = None;
     let mut lines = BufReader::new(stdout).lines();
@@ -189,6 +191,15 @@ async fn run_host(
                         break;
                     }
                     if cancelled_at.is_none() {
+                        // A status is emitted before the first tool runs. Only bind real
+                        // Fast turns, never a scenario switch or a blackboard read.
+                        if is_turn && !fast_bound
+                            && matches!(&output, LocalSessionOutput::LocalStatus { status }
+                                if status.scenario == "research-fast")
+                            && let (Some(dir), Some(pid)) = (desktop_session.as_deref(), child.id())
+                        {
+                            fast_bound = crate::state::research::bind_fast_owner(dir, &req.thread_id, pid);
+                        }
                         tx.send(LiveTurnEvent::LocalOutput {
                             thread_id: req.thread_id.clone(),
                             turn_id: req.turn_id.clone(),

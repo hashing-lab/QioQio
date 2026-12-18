@@ -60,6 +60,10 @@ fn projects_sources_report_frontier_and_m08_badges_from_disk_and_blackboard() {
     fs::write(research_dir.join("report.md"), "# Research Report\n\nFindings [1].\n")
         .expect("write report");
 
+    fs::write(
+        research_dir.join("verification_status.json"),
+        r#"{"sources":[{"source_id":"src-rfc","status":"verified"}]}"#,
+    ).unwrap();
     let mut bb = BlackboardSnapshot::default();
     let ev_entry = BlackboardEntry::new(
         "frontier/evidence/e2",
@@ -129,4 +133,67 @@ fn detects_human_action_required_challenge_notice() {
         Some("https://example.com/verify")
     );
     assert!(detect_human_action_required("read", out).is_none());
+}
+
+#[test]
+fn missing_current_session_never_borrows_another_report_or_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".qioqio/research");
+    fs::create_dir_all(root.join("other/sources")).unwrap();
+    fs::write(root.join("other/report.md"), "# Other session").unwrap();
+    fs::write(root.join("report.md"), "# Shared report").unwrap();
+    fs::write(root.join("other/sources/item.meta.json"), r#"{"source_id":"other"}"#).unwrap();
+    for tid in [Some("missing"), None] {
+        let snap = project_research_snapshot(&BlackboardSnapshot::default(), Some(dir.path()), tid, None);
+        assert!(!snap.has_report());
+        assert!(snap.sources.is_empty());
+    }
+
+    // A nested research run can have a different ID from the desktop thread.
+    let mut bb = BlackboardSnapshot::default();
+    bb.entries.push(BlackboardEntry::new(
+        "research/meta", BlackboardLayer::Working, BlackboardEntryKind::Fact,
+        json!({"session_id":"child-run", "report_path":".qioqio/research/other/report.md"}),
+        AgentId::from_string("fixture"),
+    ));
+    fs::create_dir_all(root.join("child-run")).unwrap();
+    fs::write(root.join("child-run/report.md"), "# Child report").unwrap();
+    let snap = project_research_snapshot(&bb, Some(dir.path()), Some("parent"), None);
+    assert_eq!(snap.report_markdown.as_deref(), Some("# Child report"));
+    assert!(snap.sources.is_empty());
+}
+
+#[test]
+fn source_badge_requires_an_explicit_verification_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".qioqio/research/thread");
+    fs::create_dir_all(root.join("sources")).unwrap();
+    fs::write(root.join("sources/doc.meta.json"), r#"{"source_id":"fixture","final_url":"https://example.org/Paper"}"#).unwrap();
+    fs::write(root.join("sources/doc.md"), "A local snapshot alone is not proof.").unwrap();
+    let project = || project_research_snapshot(&BlackboardSnapshot::default(), Some(dir.path()), Some("thread"), None);
+    assert_eq!(project().unverified_count, 1);
+    fs::write(root.join("verification_status.json"), r#"{"sources":[{"url":"https://example.org/paper","status":"verified"}]}"#).unwrap();
+    assert_eq!(project().unverified_count, 1);
+    fs::write(root.join("verification_status.json"), r#"{"sources":[{"source_id":"fixture","status":"verified"}]}"#).unwrap();
+    assert_eq!(project().verified_count, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn research_surface_ignores_artifact_symlinks() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".qioqio/research");
+    fs::create_dir_all(root.join("a/sources")).unwrap();
+    fs::create_dir_all(root.join("b/sources")).unwrap();
+    fs::write(root.join("b/report.md"), "Other report").unwrap();
+    fs::write(root.join("b/sources/doc.meta.json"), r#"{"source_id":"other"}"#).unwrap();
+    symlink(root.join("b/report.md"), root.join("a/report.md")).unwrap();
+    symlink(root.join("b/sources/doc.meta.json"), root.join("a/sources/doc.meta.json")).unwrap();
+    symlink(root.join("b"), root.join("c")).unwrap();
+    for tid in ["a", "c"] {
+        let snap = project_research_snapshot(&BlackboardSnapshot::default(), Some(dir.path()), Some(tid), None);
+        assert!(!snap.has_report());
+        assert!(snap.sources.is_empty());
+    }
 }

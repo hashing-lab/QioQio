@@ -30,15 +30,26 @@ impl DockItem {
 }
 
 #[derive(Default)]
+struct FileTabView {
+    source: bool,
+    source_scroll: gpui_kit::ScrollHandle,
+    rendered_scroll: gpui_kit::ScrollHandle,
+}
+
+#[derive(Default)]
 struct TabDeck {
     items: Vec<DockItem>,
     active: Option<DockItem>,
     file_expanded: bool,
+    file_views: HashMap<String, FileTabView>,
 }
 
 impl TabDeck {
     fn select(&mut self, item: DockItem) {
         if !self.items.contains(&item) {
+            if let DockItem::File(path) = &item {
+                self.file_views.entry(path.clone()).or_default();
+            }
             self.items.push(item.clone());
         }
         self.active = Some(item);
@@ -50,6 +61,9 @@ impl TabDeck {
             return false;
         };
         self.items.remove(index);
+        if let DockItem::File(path) = item {
+            self.file_views.remove(path);
+        }
         if self.active.as_ref() != Some(item) {
             return false;
         }
@@ -102,6 +116,34 @@ impl DesktopStore {
         if let Some(deck) = self.right_tabs.0.get_mut(&self.active_thread_id) {
             deck.file_expanded = expanded;
         }
+    }
+
+    pub(crate) fn dock_file_prefers_source(&self, path: &str) -> bool {
+        self.right_tabs.0.get(&self.active_thread_id)
+            .and_then(|deck| deck.file_views.get(path))
+            .is_some_and(|view| view.source)
+    }
+
+    pub(crate) fn set_dock_file_prefers_source(&mut self, path: &str, source: bool) {
+        let Some(deck) = self.right_tabs.0.get_mut(&self.active_thread_id) else {
+            return;
+        };
+        if !matches!(deck.active.as_ref(), Some(DockItem::File(active)) if active == path) {
+            return;
+        }
+        if let Some(view) = deck.file_views.get_mut(path) {
+            view.source = source;
+        }
+    }
+
+    pub(crate) fn dock_file_source_scroll(&self, path: &str) -> Option<gpui_kit::ScrollHandle> {
+        let deck = self.right_tabs.0.get(&self.active_thread_id)?;
+        Some(deck.file_views.get(path)?.source_scroll.clone())
+    }
+
+    pub(crate) fn dock_file_rendered_scroll(&self, path: &str) -> Option<gpui_kit::ScrollHandle> {
+        let deck = self.right_tabs.0.get(&self.active_thread_id)?;
+        Some(deck.file_views.get(path)?.rendered_scroll.clone())
     }
 
     fn current_dock_item(&self) -> Option<DockItem> {

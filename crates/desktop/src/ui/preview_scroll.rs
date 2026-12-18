@@ -16,6 +16,7 @@ struct CodeViewport {
     palette: DesktopPalette,
     document: bool,
     body: AnyElement,
+    scroll: Option<ScrollHandle>,
 }
 
 pub(super) fn code_viewport(
@@ -24,11 +25,22 @@ pub(super) fn code_viewport(
     document: bool,
     body: impl IntoElement,
 ) -> impl IntoElement {
+    code_viewport_with_handle(id, palette, document, body, None)
+}
+
+pub(super) fn code_viewport_with_handle(
+    id: impl Into<ElementId>,
+    palette: &DesktopPalette,
+    document: bool,
+    body: impl IntoElement,
+    scroll: Option<ScrollHandle>,
+) -> impl IntoElement {
     CodeViewport {
         id: id.into(),
         palette: *palette,
         document,
         body: body.into_any_element(),
+        scroll,
     }
 }
 
@@ -39,11 +51,14 @@ impl RenderOnce for CodeViewport {
             palette,
             document,
             body,
+            scroll,
         } = self;
-        let scroll = window
-            .use_keyed_state((id.clone(), "offset"), cx, |_, _| ScrollHandle::default())
-            .read(cx)
-            .clone();
+        let scroll = scroll.unwrap_or_else(|| {
+            window
+                .use_keyed_state((id.clone(), "offset"), cx, |_, _| ScrollHandle::default())
+                .read(cx)
+                .clone()
+        });
         // Diff hunks scroll horizontally only: let normal wheel input bubble
         // to the outer changes list, not turn it into a horizontal gesture.
         let area = div()

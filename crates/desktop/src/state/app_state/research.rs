@@ -51,6 +51,7 @@ pub struct ResearchUiState {
     pub search_query: String,
     pub status_filter: Option<CitationVerificationStatus>,
     pub expanded_source_index: Option<usize>,
+    pub pending_source_jump: Option<usize>,
     pub highlighted_source_index: Option<usize>,
     pub challenge_notices: HashMap<ThreadId, Vec<ResearchChallengeNotice>>,
     pub auto_opened_reports: HashMap<ThreadId, u64>,
@@ -66,6 +67,7 @@ impl Default for ResearchUiState {
             status_filter: None,
             expanded_source_index: None,
             highlighted_source_index: None,
+            pending_source_jump: None,
             challenge_notices: HashMap::new(),
             auto_opened_reports: HashMap::new(),
             revision_seq: 0,
@@ -83,6 +85,10 @@ impl ResearchUiState {
     }
 
     pub fn reset_thread_transient(&mut self) {
+        self.sub_tab = ResearchSubTab::Plan;
+        self.search_query.clear();
+        self.status_filter = None;
+        self.pending_source_jump = None;
         self.expanded_source_index = None;
         self.highlighted_source_index = None;
         self.invalidate();
@@ -102,8 +108,8 @@ impl DesktopStore {
 
     /// Updates the active thread's (or pre-thread draft's) research tier, persisting to SQLite.
     pub fn set_active_research_tier(&mut self, tier: ResearchTier) {
-        self.draft_research_tier = tier;
         let Some(tid) = self.active_thread_id.clone() else {
+            self.draft_research_tier = tier;
             return;
         };
         let next_scenario = match tier {
@@ -144,12 +150,31 @@ impl DesktopStore {
         {
             return cached.snapshot.clone();
         }
-        let bb = self.active_blackboard_snapshot();
+        // Legacy workspace-wide blackboards have no session ownership.
+        let mut bb = self.active_blackboard_snapshot();
+        if bb.store_path.as_deref().is_some_and(|path| {
+            path.parent() != self.active_thread_session_dir().as_deref()
+        }) {
+            bb = Default::default();
+        }
         let status_frontier = self
             .active_local_session_status()
             .filter(|s| s.frontier_total > 0)
             .map(|s| (s.frontier_covered, s.frontier_total));
-        let snap = project_research_snapshot(&bb, wd.as_deref(), tid.as_deref(), status_frontier);
+        let mut scoped_id = tid.clone();
+        if self.active_research_tier() == ResearchTier::Fast {
+            // A prior Deep turn may have left its nested report and verdict on the board.
+            // Neither identifies the current Fast turn.
+            bb.entries.retain(|e| !matches!(e.key.as_str(), "research/meta" | "research/verification"));
+            if let Some(thread) = tid.as_deref()
+                && let Some(runtime_id) = crate::state::research::fast_runtime_id(
+                    &self.thread_session_dir(thread), thread,
+                )
+            {
+                scoped_id = Some(runtime_id);
+            }
+        }
+        let snap = project_research_snapshot(&bb, wd.as_deref(), scoped_id.as_deref(), status_frontier);
         if let Ok(mut guard) = self.research_ui.cache.lock() {
             *guard = Some(CachedResearchSnapshot {
                 workdir: wd,
@@ -183,7 +208,25 @@ impl DesktopStore {
         self.open_research_panel(Some(ResearchSubTab::Sources));
         self.research_ui.highlighted_source_index = Some(index);
         self.research_ui.expanded_source_index = Some(index);
-        self.research_ui.status_filter = None;
+        let snapshot = self.active_research_snapshot();
+        if let Some(source) = snapshot.sources.iter().find(|source| source.index == index) {
+            if !source.matches_search(&self.research_ui.search_query) {
+                self.research_ui.search_query.clear();
+            }
+            if self.research_ui.status_filter.is_some_and(|status| source.verification != status) {
+                self.research_ui.status_filter = None;
+            }
+        }
+        self.research_ui.pending_source_jump = Some(index);
+    }
+
+    pub fn take_research_source_jump(&mut self) -> Option<usize> {
+        let index = self.research_ui.pending_source_jump.take()?;
+        let snapshot = self.active_research_snapshot();
+        snapshot.sources.iter()
+            .filter(|source| source.matches_search(&self.research_ui.search_query)
+                && self.research_ui.status_filter.is_none_or(|status| source.verification == status))
+            .position(|source| source.index == index)
     }
 
     /// Tier-2 (`deep-research`) delivery: automatically slides open `Research -> Report` when

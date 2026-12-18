@@ -119,9 +119,18 @@ fn ui_developer_child_demo_opens_read_only_result(cx: &mut TestAppContext) {
     ui.click(cx, dock_id("dock-tab", &done));
     ui.assert_visible(cx, "child-demo-reply");
     ui.assert_visible(cx, "child-delegation-result");
+    let parent = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.focus_composer(cx);
+    ui.press(cx, "end");
     ui.click(cx, dock_id("dock-tab-close", &running));
+    ui.assert_absent(cx, dock_id("dock-tab", &running));
+    assert_eq!(ui.find(cx, dock_id("dock-tab", &done)).selected(), Some(true));
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), parent);
     ui.assert_visible(cx, "child-delegation-result");
+    ui.assert_absent(cx, "child-send");
     assert_eq!(ui.composer_text(cx), "Unsent parent note");
+    ui.input(cx, " 继续🙂");
+    assert_eq!(ui.composer_text(cx), "Unsent parent note 继续🙂");
 }
 
 #[gpui_kit::test]

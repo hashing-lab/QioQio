@@ -547,7 +547,9 @@ impl DesktopStore {
             unread: false,
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
-            scenario_id: self.draft_research_tier.scenario_id().map(str::to_owned),
+            scenario_id: std::mem::replace(&mut self.draft_research_tier, ResearchTier::Off)
+                .scenario_id()
+                .map(str::to_owned),
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {

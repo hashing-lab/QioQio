@@ -139,14 +139,14 @@ fn build_popup_items_ranks_basename_and_marks_slash_args() {
 
     // Slash commands: `/cm` matches compare, compact, commit and distinguishes arg-taking vs instant
     let cmds = build_popup_items(&store, ComposerPopupKind::SlashCommand, "cm", Locale::ZhCn);
-    assert_eq!(cmds.total_available, 24);
+    assert_eq!(cmds.total_available, 27);
     let ids: Vec<&str> = cmds.items.iter().map(|i| i.id.as_str()).collect();
     assert!(ids.contains(&"sc-/compare"));
     assert!(ids.contains(&"sc-/compact"));
     assert!(ids.contains(&"sc-/commit"));
     let bb_hits = build_popup_items(&store, ComposerPopupKind::SlashCommand, "bb", Locale::ZhCn);
     assert!(bb_hits.items.iter().any(|i| i.id == "sc-/bb"));
-    for command in ["mode", "context", "scenario"] {
+    for command in ["mode", "context", "scenario", "quick-research", "deep-research", "research-off"] {
         let hits = build_popup_items(&store, ComposerPopupKind::SlashCommand, command, Locale::ZhCn);
         assert!(hits.items.iter().any(|item| item.primary == format!("/{command}")));
     }

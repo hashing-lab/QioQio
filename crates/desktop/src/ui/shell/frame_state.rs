@@ -25,6 +25,23 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) -> PreparedFrame {
         self.reset_inactive_settings_search(window, cx);
+        let research_thread = self.app_state.read(cx).store.active_thread_id.clone();
+        let research_thread_changed = self.research_sources_thread != research_thread;
+        if research_thread_changed {
+            self.research_sources_thread = research_thread;
+            self.research_sources_scroll.set_offset(Default::default());
+        }
+        if research_thread_changed || self.app_state.read(cx).store.research_ui.pending_source_jump.is_some() {
+            let (jump, query) = self.app_state.update(cx, |state, _| {
+                (state.store.take_research_source_jump(), state.store.research_ui.search_query.clone())
+            });
+            if self.research_search_input.read(cx).value().as_ref() != query.as_str() {
+                self.research_search_input.update(cx, |input, cx| input.set_value(query, window, cx));
+            }
+            if let Some(row) = jump {
+                self.research_sources_scroll.scroll_to_top_of_item(row);
+            }
+        }
         // Adapt legacy entry points (including deep links and shortcuts) into the
         // same tab model as explicit clicks on the right dock strip.
         self.app_state.update(cx, |state, cx| {

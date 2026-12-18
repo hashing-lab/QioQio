@@ -72,6 +72,49 @@ fn ui_summary_panel_absent_on_empty_thread_and_hides_empty_sections(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn ui_summary_quick_add_opens_inline_editor_in_narrow_layout(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, PlatformInput};
+
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(680.)));
+    ui.seed_completed_turn(cx, "Organize release notes", "Draft is ready.");
+    for (menu_id, title) in [
+        ("ctx-item-sum-menu-add-task", "Polish examples"),
+        ("ctx-item-sum-menu-add-milestone", "Publish notes"),
+    ] {
+        ui.assert_visible(cx, "thread-summary-pill");
+        let at = ui.bounds(cx, "thread-summary-pill").center();
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        ui.click(cx, menu_id);
+        ui.assert_visible(cx, "thread-summary-card");
+        ui.assert_visible(cx, "summary-quick-add-confirm");
+        ui.input(cx, title);
+        ui.press(cx, "enter");
+        ui.assert_absent(cx, "summary-quick-add-confirm");
+        ui.click(cx, "summary-fold-pill");
+        assert_eq!(
+            ui.store_read(cx, |s| s.config.summary_panel_mode),
+            SummaryPanelMode::Expanded
+        );
+    }
+    let snap = ui.store_read(cx, |s| s.active_thread_summary().unwrap());
+    assert!(snap.next_steps.iter().any(|step| step.title == "Polish examples"));
+    assert!(snap.milestones.iter().any(|milestone| milestone.title == "Publish notes"));
+}
+
+#[gpui_kit::test]
 fn ui_summary_overview_uses_scoped_records_and_only_shows_more_when_needed(cx: &mut TestAppContext) {
     use qioqio_desktop::domain::{ToolKind, ToolStatus, WorkLogEntry};
 
@@ -1404,4 +1447,47 @@ fn ui_summary_header_native_button_retains_context_menu(cx: &mut TestAppContext)
     assert_eq!(ui.find(cx, "hdr-toggle-summary").focused(), Some(true));
     ui.press(cx, "enter");
     assert_ne!(ui.store_read(cx, |s| s.config.summary_panel_mode), clicked);
+}
+
+#[gpui_kit::test]
+fn ui_schedule_editor_keyboard_back_matches_visible_parent(cx: &mut TestAppContext) {
+    use qioqio_desktop::state::PrimaryMode;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    let (thread, schedules) = ui.store_read(cx, |s| {
+        (s.active_thread_id.clone(), s.scheduled_tasks.len())
+    });
+    ui.set_composer_text(cx, "返回后保留这条草稿");
+    ui.click(cx, "sb-schedules");
+    ui.click(cx, "sched-new");
+    ui.assert_visible(cx, "schedule-editor");
+    ui.assert_visible(cx, "schedules-up");
+    let back = if cfg!(target_os = "macos") {
+        "cmd-["
+    } else {
+        "alt-left"
+    };
+    ui.press(cx, back);
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Schedules,
+        "The first Back must return to the plans list, not leave Schedules",
+    );
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "schedule-editor");
+    ui.press(cx, back);
+    ui.assert_absent(cx, "schedules-page");
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Workspace
+    );
+    assert_eq!(ui.composer_text(cx), "返回后保留这条草稿");
+    assert_eq!(
+        ui.store_read(cx, |s| (
+            s.active_thread_id.clone(),
+            s.scheduled_tasks.len()
+        )),
+        (thread, schedules),
+    );
 }

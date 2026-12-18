@@ -1,7 +1,7 @@
 //! Floating workspace overlays, captured before layout so rendering order stays deterministic.
 
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{Context, Div, ParentElement as _, Window};
+use gpui_kit::{Context, Div, Focusable as _, ParentElement as _, Window};
 
 use crate::state::{
     AttachmentPreviewTarget, DeleteConfirmTarget, DesktopStore, ModulesPopupTarget,
@@ -183,6 +183,9 @@ impl DesktopShell {
                 this.child(render_attachment_preview_modal(
                     &self.app_state,
                     &target,
+                    target.removable_composer_chip_id.as_ref().map(|_| {
+                        self.composer_input.read(cx).focus_handle(cx)
+                    }),
                     palette,
                     window,
                     cx,

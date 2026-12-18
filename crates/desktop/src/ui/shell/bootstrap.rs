@@ -603,6 +603,8 @@ impl DesktopShell {
             blackboard_note_input,
             blackboard_value_input,
             blackboard_search_input,
+            research_sources_scroll: ScrollHandle::new(),
+            research_sources_thread: None,
             research_search_input,
             research_deepseek_url_input,
             research_searxng_url_input,

@@ -132,6 +132,17 @@ pub(super) fn compute_row_budget(viewport_h: f32, active_list_sections: usize) -
     }
 }
 
+fn reveal_summary_for_quick_add(store: &mut crate::state::DesktopStore, window: &Window) {
+    store.set_summary_panel_mode(SummaryPanelMode::Expanded);
+    if crate::ui::messages_timeline::compute_chat_column_gutters(store, window)
+        .summary_layout
+        .is_narrow_auto_pill
+    {
+        store.summary_expand.narrow_overlay_expanded = true;
+        store.summary_anim_generation = store.summary_anim_generation.wrapping_add(1);
+    }
+}
+
 /// 构造摘要面板统一 `...` / 右键菜单（三态切换 + 快捷新增条目 + 5 大模块显隐勾选 + 刷新）。
 pub fn build_summary_context_menu(
     app_state: &Entity<AppState>,
@@ -205,10 +216,10 @@ pub fn build_summary_context_menu(
             "sum-menu-add-task",
             tr(locale, "Add Todo...", "新增待办…"),
             Some(LucideIcon::Plus),
-            move |_, cx| {
+            move |window, cx| {
                 st_add_task.update(cx, |s, cx| {
                     s.store.config.summary_sections.next_steps = true;
-                    s.store.set_summary_panel_mode(SummaryPanelMode::Expanded);
+                    reveal_summary_for_quick_add(&mut s.store, window);
                     s.store.summary_expand.next_steps_collapsed = false;
                     s.store.summary_expand.quick_add_target = Some(SummaryQuickAddTarget::Task);
                     cx.notify();
@@ -219,10 +230,10 @@ pub fn build_summary_context_menu(
             "sum-menu-add-milestone",
             tr(locale, "Add Milestone...", "新增里程碑…"),
             Some(LucideIcon::Milestone),
-            move |_, cx| {
+            move |window, cx| {
                 st_add_ms.update(cx, |s, cx| {
                     s.store.config.summary_sections.milestones = true;
-                    s.store.set_summary_panel_mode(SummaryPanelMode::Expanded);
+                    reveal_summary_for_quick_add(&mut s.store, window);
                     s.store.summary_expand.milestones_collapsed = false;
                     s.store.summary_expand.quick_add_target =
                         Some(SummaryQuickAddTarget::Milestone);

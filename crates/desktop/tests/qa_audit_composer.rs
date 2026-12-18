@@ -503,38 +503,23 @@ fn qa_composer_model_picker_search_empty_state(cx: &mut gpui_kit::TestAppContext
     ui.assert_visible(cx, "pop-cat-mdl-0");
     ui.assert_visible(cx, "pop-cat-mdl-1");
 
-    // The row list filters off the STORE field (`store_snap.model_picker_query`,
-    // model_picker.rs:113), while the clear button's visibility reads the search
-    // `Input` entity — two sources of truth kept in sync only via the input's Change
-    // subscription. The input has no element id and the shell exposes no accessor
-    // (TESTABILITY GAP), so drive the store field and verify the reactive list path.
-    ui.store_update(cx, |s| s.model_picker_query = "zzz".to_owned());
-    assert!(
-        !ui.exists(cx, "pop-cat-mdl-0") && !ui.exists(cx, "pop-cat-mdl-1"),
-        "query 'zzz' must filter out every model row"
-    );
-    if !ui.exists(cx, "mdl-search-clear") {
-        qa_harness::record(
-            "qa_testability_model_search_input",
-            "NOTE",
-            "model picker search input has no element id/shell accessor; store-driven query \
-             filters rows but mdl-search-clear (input-entity driven) stays hidden — cannot \
-             automate the clear affordance headlessly",
-            0,
-        );
-        ui.store_update(cx, |s| s.model_picker_query = String::new());
-        ui.assert_visible(cx, "pop-cat-mdl-0");
-    } else {
-        ui.click(cx, "mdl-search-clear");
-        assert!(
-            ui.store_read(cx, |s| s.model_picker_query.is_empty()),
-            "mdl-search-clear must reset model_picker_query"
-        );
-        ui.assert_visible(cx, "pop-cat-mdl-0");
-        ui.assert_visible(cx, "pop-cat-mdl-1");
-        ui.assert_absent(cx, "mdl-search-clear");
-    }
-    close_overlay(&ui, cx, "cmp-model-panel");
+    ui.input(cx, "zzznomatch");
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_query.clone()), "zzznomatch");
+    ui.assert_absent(cx, "pop-cat-mdl-0");
+    ui.assert_absent(cx, "pop-cat-mdl-1");
+    ui.press(cx, "down");
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_focus_index), None);
+
+    ui.click(cx, "mdl-search-clear");
+    assert!(ui.store_read(cx, |s| s.model_picker_query.is_empty()));
+    ui.assert_visible(cx, "pop-cat-mdl-0");
+    ui.assert_visible(cx, "pop-cat-mdl-1");
+    ui.assert_absent(cx, "mdl-search-clear");
+
+    // Clearing must leave typing available without clicking the search field again.
+    ui.input(cx, "zzznomatch");
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_query.clone()), "zzznomatch");
+    ui.close_model_picker(cx);
     qa.pass();
 }
 
@@ -589,4 +574,112 @@ fn qa_composer_context_ring_and_popover_states(cx: &mut gpui_kit::TestAppContext
         "escape-close must reset context_popover_open"
     );
     qa.pass();
+}
+
+#[gpui_kit::test]
+fn qa_composer_model_picker_scrolls_keyboard_highlight_into_view(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use qioqio_desktop::infra::http_client::GatewayProviderSummary;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = launch_en_empty(cx);
+    ui.store_update(cx, |s| {
+        s.live_providers.push(GatewayProviderSummary {
+            id: "offline-fixture".into(),
+            name: "Offline fixture".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            protocol: "anthropic".into(),
+            key_stored: true,
+            local: Some(true),
+            enabled: true,
+            health: "healthy".into(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some((0..12).map(|i| format!("claude-demo-{i:02}")).collect()),
+            auth_type: Some("api_key".into()),
+        });
+    });
+    ui.set_composer_text(cx, "未发送");
+    let original = ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone());
+    ui.open_model_picker(cx);
+    assert!(
+        ui.bounds(cx, "pop-cat-mdl-11").bottom()
+            > ui.bounds(cx, "mdl-picker-list-viewport").bottom()
+    );
+    for _ in 0..12 {
+        ui.press(cx, "down");
+    }
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_focus_index), Some(11));
+    let row = ui.bounds(cx, "pop-cat-mdl-11");
+    let viewport = ui.bounds(cx, "mdl-picker-list-viewport");
+    assert!(
+        row.top() >= viewport.top() && row.bottom() <= viewport.bottom(),
+        "keyboard-highlighted model should be visible: row {row:?}, viewport {viewport:?}",
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        original
+    );
+    for _ in 0..11 {
+        ui.press(cx, "up");
+    }
+    let first = ui.bounds(cx, "pop-cat-mdl-0");
+    assert!(first.top() >= viewport.top() && first.bottom() <= viewport.bottom());
+    ui.close_model_picker(cx);
+    assert_eq!(ui.composer_text(cx), "未发送");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        original
+    );
+}
+
+#[gpui_kit::test]
+fn qa_composer_long_attachment_controls_fit_narrow_zh_at_large_font(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{ElementId, px, size};
+    use qioqio_desktop::i18n::LanguagePreference;
+    use qioqio_desktop::infra::config::UI_FONT_SIZE_MAX;
+
+    let viewport = size(px(1024.), px(680.));
+    let ui = UiDriver::launch_with_size(cx, viewport);
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..3)
+        .map(|i| dir.path().join(format!("周报草稿-{i}-{}.txt", "long-file-name-".repeat(8))))
+        .collect();
+    for path in &paths {
+        std::fs::write(path, "Synthetic attachment").unwrap();
+    }
+    ui.store_update(cx, |s| {
+        s.create_thread(None, Some("Attachment fixture".into()));
+        s.sidebar_open = true;
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_ui_font_size(UI_FONT_SIZE_MAX);
+        assert_eq!(s.add_composer_files(&paths), paths.len());
+    });
+    let draft = "保留这份草稿🙂";
+    ui.set_composer_text(cx, draft);
+    let ids = ui.store_read(cx, |s| s.composer_chips.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+    let card = ui.bounds(cx, "cmp-card");
+    let send = ui.bounds(cx, "cmp-send-circle");
+    assert!(send.left() >= card.left() && send.right() <= card.right());
+    assert!(send.bottom() <= viewport.height);
+    for id in &ids {
+        let chip = ui.bounds(cx, ElementId::Name(format!("cmp-att-{id}").into()));
+        let close = ui.bounds(cx, ElementId::Name(format!("chip-rm-{id}").into()));
+        assert!(chip.left() >= card.left() && chip.right() <= card.right(), "{chip:?} in {card:?}");
+        assert!(close.left() >= chip.left() && close.right() <= chip.right(), "{close:?} in {chip:?}");
+        assert!(close.bottom() <= send.top());
+    }
+    let target = ElementId::Name(format!("chip-rm-{}", ids[1]).into());
+    ui.click(cx, target.clone());
+    ui.assert_absent(cx, target);
+    ui.assert_absent(cx, "att-preview-modal");
+    assert_eq!(
+        ui.store_read(cx, |s| s.composer_chips.iter().map(|c| c.id.clone()).collect::<Vec<_>>()),
+        vec![ids[0].clone(), ids[2].clone()],
+    );
+    assert_eq!(ui.composer_text(cx), draft);
 }

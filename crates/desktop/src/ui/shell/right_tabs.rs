@@ -36,6 +36,7 @@ pub(super) fn render_tab_strip(
     }).cloned().collect::<Vec<_>>();
     let selected = store.selected_dock_item();
     let menu_state = app.clone();
+    let menu_scroll = scroll.clone();
     let add_focus = add_focus.clone();
     let add_label = tr(locale, "Open a tab", "打开标签页");
     let add = icon_button(
@@ -50,7 +51,12 @@ pub(super) fn render_tab_strip(
     .on_click(move |ev, window, cx| {
         // The menu restores focus to the control that opened it.
         add_focus.focus(window, cx);
-        let menu = build_menu(&menu_state, menu_state.read(cx).store.is_dev_mode(), cx);
+        let menu = build_menu(
+            &menu_state,
+            &menu_scroll,
+            menu_state.read(cx).store.is_dev_mode(),
+            cx,
+        );
         open_context_menu(&menu_state, ev.position(), menu, window, cx);
     });
     // A manually reopened empty dock still needs an entry point for new tabs.
@@ -160,7 +166,7 @@ fn activate(app: &Entity<AppState>, item: &DockItem, cx: &mut App) {
     });
 }
 
-fn build_menu(app: &Entity<AppState>, show_dev: bool, cx: &App) -> ContextMenuBuilder {
+fn build_menu(app: &Entity<AppState>, scroll: &ScrollHandle, show_dev: bool, cx: &App) -> ContextMenuBuilder {
     let store = &app.read(cx).store;
     let locale = store.active_locale();
     let mut menu = ContextMenuBuilder::new("dock-add");
@@ -200,12 +206,22 @@ fn build_menu(app: &Entity<AppState>, show_dev: bool, cx: &App) -> ContextMenuBu
         for item in preview_tabs {
             let (label, icon) = item_label(&item, store, locale);
             let state = app.clone();
+            let scroll = scroll.clone();
             menu = menu.item(
                 format!("dock-add-{}", item.id()),
                 label,
                 Some(icon),
                 move |_, cx| {
                     activate(&state, &item, cx);
+                    // Explicitly revealing an already-selected preview does not
+                    // change selection identity, so frame sync will not scroll it.
+                    let store = &state.read(cx).store;
+                    if let Some(index) = store.dock_items().iter()
+                        .filter(|item| show_dev || **item != DockItem::Tool(RightDockTab::DevPanel))
+                        .position(|tab| tab == &item)
+                    {
+                        scroll.scroll_to_item(index);
+                    }
                 },
             );
         }

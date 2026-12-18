@@ -8,19 +8,28 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, Styled as _, Window, div, px,
+    App, ElementId, Entity, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use std::sync::Arc;
 
 use super::controls::{ControlSize, SegmentedOption, segmented_control};
 use super::messages_timeline::render_selectable_code_body;
+use crate::domain::ThreadId;
+use crate::state::AppState;
 use crate::i18n::{Locale, tr};
 use crate::theme::DesktopPalette;
+
+pub(super) struct DockDocumentMode {
+    pub app: Entity<AppState>,
+    pub thread: Option<ThreadId>,
+    pub path: String,
+}
 
 #[derive(IntoElement)]
 pub(super) struct DocumentPreview {
     pub dock: Option<(String, bool)>,
+    pub dock_mode: Option<DockDocumentMode>,
     pub actions: Option<gpui_kit::AnyElement>,
     pub surface: &'static str,
     pub path: String,
@@ -35,6 +44,7 @@ impl RenderOnce for DocumentPreview {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             dock,
+            dock_mode,
             surface,
             actions,
             path,
@@ -56,7 +66,26 @@ impl RenderOnce for DocumentPreview {
                     .lines()
                     .any(|line| line.bytes().filter(|b| *b == b'>').count() > 128));
         let state = window.use_keyed_state((document.clone(), "render"), cx, |_, _| true);
-        let rendered = rich && !limited && *state.read(cx);
+        let prefers_rendered = dock_mode.as_ref().map_or_else(
+            || *state.read(cx),
+            |tab| !tab.app.read(cx).store.dock_file_prefers_source(&tab.path),
+        );
+        let rendered = rich && !limited && prefers_rendered;
+        // Open dock tabs outlive the mounted preview. Attachments still keep
+        // their handle only while the lightbox is mounted.
+        let source_scroll = dock_mode.as_ref()
+            .and_then(|tab| tab.app.read(cx).store.dock_file_source_scroll(&tab.path))
+            .unwrap_or_else(|| {
+                window
+                    .use_keyed_state((document.clone(), "source-offset"), cx, |_, _| {
+                        gpui_kit::ScrollHandle::default()
+                    })
+                    .read(cx)
+                    .clone()
+            });
+        let rendered_scroll = dock_mode.as_ref().and_then(|tab| {
+            tab.app.read(cx).store.dock_file_rendered_scroll(&tab.path)
+        });
         let mut panel = v_flex()
             .w_full()
             .min_w_0()
@@ -88,10 +117,19 @@ impl RenderOnce for DocumentPreview {
                 ControlSize::Compact,
                 &palette,
                 move |index, window, cx| {
-                    state.update(cx, |view, cx| {
-                        *view = index == 0;
-                        cx.notify();
-                    });
+                    if let Some(tab) = &dock_mode {
+                        tab.app.update(cx, |app, cx| {
+                            if app.store.active_thread_id == tab.thread {
+                                app.store.set_dock_file_prefers_source(&tab.path, index != 0);
+                                cx.notify();
+                            }
+                        });
+                    } else {
+                        state.update(cx, |view, cx| {
+                            *view = index == 0;
+                            cx.notify();
+                        });
+                    }
                     window.refresh();
                 },
             ))
@@ -136,25 +174,41 @@ impl RenderOnce for DocumentPreview {
                 .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
                 .link(|_, _| None)
                 .on_link_click(|_, _, _, _| {});
-            v_flex()
+            let content = div()
+                .id(id("document"))
+                .w_full()
+                .min_w_0()
+                .when(rendered_scroll.is_some(), |content| content.flex_shrink_0())
+                .text_color(palette.text_primary)
+                .text_size(palette.fonts.sm)
+                .child(view)
+                .test_support();
+            let area = v_flex()
                 .w_full()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .p_4()
-                .overflow_y_scrollbar()
-                .id((document, "rich-scroll"))
-                .child(
-                    div()
-                        .id(id("document"))
-                        .w_full()
-                        .min_w_0()
-                        .text_color(palette.text_primary)
-                        .text_size(palette.fonts.sm)
-                        .child(view)
-                        .test_support(),
-                )
-                .into_any_element()
+                .child(content);
+            if let Some(scroll) = rendered_scroll {
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        area.id((document, "rich-scroll"))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll),
+                    )
+                    .vertical_scrollbar(&scroll)
+                    .into_any_element()
+            } else {
+                area.overflow_y_scrollbar()
+                    .id((document, "rich-scroll"))
+                    .into_any_element()
+            }
         } else {
             // Keep normal source unwrapped. Wrap exceptionally long/minified
             // lines at a bounded width so the layout stays within GPU limits.
@@ -174,7 +228,7 @@ impl RenderOnce for DocumentPreview {
                 .min(1024);
             let width = palette.code_font_size * (columns as f32 * 0.62) + px(48.);
             let key = format!("{surface}-preview");
-            super::preview_scroll::code_viewport(
+            super::preview_scroll::code_viewport_with_handle(
                 (document, "source-scroll"),
                 &palette,
                 true,
@@ -187,6 +241,7 @@ impl RenderOnce for DocumentPreview {
                         .child(render_selectable_code_body(&key, &ext, &content, &palette))
                         .test_support(),
                 ),
+                Some(source_scroll),
             )
             .into_any_element()
         };

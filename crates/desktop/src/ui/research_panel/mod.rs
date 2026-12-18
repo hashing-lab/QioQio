@@ -34,6 +34,7 @@ use sources_tab::render_sources_tab;
 pub fn render_research_panel(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
+    source_scroll: &gpui_kit::ScrollHandle,
     expanded: bool,
     palette: &DesktopPalette,
     _window: &mut Window,
@@ -179,7 +180,7 @@ pub fn render_research_panel(
                         render_plan_tab(app_state, &snapshot, palette, locale, cx).into_any_element()
                     }
                     ResearchSubTab::Sources => {
-                        render_sources_tab(app_state, search_input, &snapshot, palette, locale, cx)
+                        render_sources_tab(app_state, search_input, source_scroll, &snapshot, palette, locale, cx)
                             .into_any_element()
                     }
                     ResearchSubTab::Report => {
@@ -241,8 +242,8 @@ pub fn render_challenge_notices(
                                 .text_color(palette.text_primary)
                                 .child(tr(
                                     locale,
-                                    "Target site requested browser verification; fallback source used or open in browser to complete.",
-                                    "目标站点触发浏览器人机验证，已自动切换备用信源，或点击打开浏览器手动完成。",
+                                    "This site requires manual browser verification.",
+                                    "该站点需要在浏览器中手动验证。",
                                 )),
                         ),
                 )

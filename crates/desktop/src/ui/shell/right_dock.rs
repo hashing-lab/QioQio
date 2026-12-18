@@ -240,6 +240,7 @@ impl DesktopShell {
                             RightDockTab::Research => render_research_panel(
                                 &self.app_state,
                                 &self.research_search_input,
+                                &self.research_sources_scroll,
                                 research_expanded,
                                 palette,
                                 window,
