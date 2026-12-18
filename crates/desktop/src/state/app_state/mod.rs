@@ -185,6 +185,7 @@ pub enum PrimaryMode {
     Settings,
     CallTrace,
     Schedules,
+    FactCloud,
 }
 
 impl PrimaryMode {
@@ -200,6 +201,7 @@ impl PrimaryMode {
             Self::Settings => t(locale, UiText::ModeSettings),
             Self::Schedules => tr(locale, "Schedules", "定时计划"),
             Self::CallTrace => crate::i18n::tr(locale, "Call Trace", "调用轨迹"),
+            Self::FactCloud => tr(locale, "Fact Cloud", "事实云"),
         }
     }
 }
@@ -795,6 +797,7 @@ pub struct DesktopStore {
     pub runtime_consistency_dismissed_sig: Option<String>,
     pub runtime_consistency_details_open: bool,
     pub resolved_harness_bin_override: Option<std::path::PathBuf>,
+    pub fact_cloud: FactCloudExplorerState,
 }
 
 
@@ -834,6 +837,7 @@ mod blackboard;
 mod bootstrap;
 mod call_trace;
 mod composer_and_handoff;
+mod fact_cloud;
 mod gateway_control;
 mod git_and_files;
 mod modules;
@@ -854,6 +858,10 @@ pub use turn_projection::sanitize_thinking_text;
 
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
+pub use fact_cloud::{
+    FactCloudExplorerState, FactCloudTab, GraphDragState, fact_version_drift_warning,
+    resolve_desktop_facts_dir,
+};
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
 pub use research::{ResearchChannelReadiness, ResearchUiState};

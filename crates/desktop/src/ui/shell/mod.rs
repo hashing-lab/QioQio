@@ -33,7 +33,8 @@ use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::window_drag::use_unified_top_titlebar;
 use crate::ui::workspace_views::{
-    WorkspaceViewInputs, render_resources_view, render_settings_view,
+    WorkspaceViewInputs, render_fact_cloud_explorer_view, render_resources_view,
+    render_settings_view,
 };
 
 mod bindings;
@@ -140,6 +141,8 @@ pub struct DesktopShell {
     diff_filter_input: Entity<InputState>,
     diff_review_note_input: Entity<InputState>,
     trace_search_input: Entity<InputState>,
+    fact_cloud_search_input: Entity<InputState>,
+    fact_cloud_version_input: Entity<InputState>,
     summary_quick_add_input: Entity<InputState>,
     schedule_title_input: Entity<InputState>,
     schedule_trigger_input: Entity<InputState>,
@@ -663,6 +666,14 @@ impl Render for DesktopShell {
                 )
                 .into_any_element()
             }
+            PrimaryMode::FactCloud => render_fact_cloud_explorer_view(
+                &self.app_state,
+                &self.fact_cloud_search_input,
+                &self.fact_cloud_version_input,
+                &self.composer_input,
+                &palette,
+                cx,
+            ),
         };
 
         let unified_top = use_unified_top_titlebar();

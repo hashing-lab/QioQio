@@ -200,7 +200,9 @@ impl PageMotion {
             ),
             PrimaryMode::Resources => Section::Resources(store.resources_tab),
             PrimaryMode::Integrations => Section::Integrations(store.integrations_tab),
-            PrimaryMode::Workspace | PrimaryMode::CallTrace => Section::Root,
+            PrimaryMode::Workspace | PrimaryMode::CallTrace | PrimaryMode::FactCloud => {
+                Section::Root
+            }
         };
         self.enter(store.primary_mode, section);
     }

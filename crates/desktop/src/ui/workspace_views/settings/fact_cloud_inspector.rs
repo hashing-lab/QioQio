@@ -245,6 +245,7 @@ pub fn render_fact_cloud_live_section(
     palette: &DesktopPalette,
 ) -> AnyElement {
     let pal = *palette;
+    let st_open_explorer = app_state.clone();
     let st_refresh = app_state.clone();
     let (facts_dir, snap_res) = load_cached_snapshot();
 
@@ -283,18 +284,39 @@ pub fn render_fact_cloud_live_section(
                         ),
                 )
                 .child(
-                    action_button(
-                        ElementId::Name("m15-fact-cloud-refresh".into()),
-                        tr(locale, "Refresh", "刷新"),
-                        ControlTone::Ghost,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .icon(Icon::new(LucideIcon::RotateCcw))
-                    .on_click(move |_, _, cx| {
-                        MANUAL_REFRESH_GEN.fetch_add(1, Ordering::Relaxed);
-                        st_refresh.update(cx, |_, cx| cx.notify());
-                    }),
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            action_button(
+                                ElementId::Name("m15-open-fact-cloud-explorer".into()),
+                                tr(locale, "Open Explorer", "打开事实云工作台"),
+                                ControlTone::Primary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::LayoutDashboard))
+                            .on_click(move |_, _, cx| {
+                                st_open_explorer.update(cx, |s, cx| {
+                                    s.store.open_fact_cloud_explorer(0.0);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                ElementId::Name("m15-fact-cloud-refresh".into()),
+                                tr(locale, "Refresh", "刷新"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::RotateCcw))
+                            .on_click(move |_, _, cx| {
+                                MANUAL_REFRESH_GEN.fetch_add(1, Ordering::Relaxed);
+                                st_refresh.update(cx, |_, cx| cx.notify());
+                            }),
+                        ),
                 ),
         )
         .child(match snap_res {

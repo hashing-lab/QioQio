@@ -211,6 +211,20 @@ impl DesktopShell {
                 "搜索调用轨迹内容...",
             ))
         });
+        let fact_cloud_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search symbols, claims, surfaces, untested gaps...",
+                "搜索符号、声明、Surface 路径或未覆盖缺口…",
+            ))
+        });
+        let fact_cloud_version_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Target version (drift check)",
+                "目标版本（触发漂移预警）",
+            ))
+        });
         let summary_quick_add_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -497,6 +511,35 @@ impl DesktopShell {
             },
         ));
 
+        let st_fc_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &fact_cloud_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_fc_search.update(cx, |s, cx| {
+                        s.store.fact_cloud.search_query = q;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+        let st_fc_ver = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &fact_cloud_version_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let v = input.read(cx).value().to_string();
+                    st_fc_ver.update(cx, |s, cx| {
+                        s.store.fact_cloud.target_version = v;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
         let st_sum_add = app_state.clone();
         subs.push(cx.subscribe_in(
             &summary_quick_add_input,
@@ -620,6 +663,8 @@ impl DesktopShell {
             diff_filter_input,
             diff_review_note_input,
             trace_search_input,
+            fact_cloud_search_input,
+            fact_cloud_version_input,
             summary_quick_add_input,
             schedule_title_input,
             schedule_trigger_input,

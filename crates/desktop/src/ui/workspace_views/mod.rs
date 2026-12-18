@@ -195,6 +195,7 @@ mod integrations_research;
 mod provider_inspector;
 mod resources;
 mod resources_providers;
+mod fact_cloud;
 mod settings;
 
 use integrations_agents::render_integrations_agents_tab;
@@ -204,6 +205,7 @@ use resources_providers::render_providers_tab;
 
 pub use integrations::{render_integrations_view, render_integrations_view_with_inputs};
 pub use resources::render_resources_view;
+pub use fact_cloud::render_fact_cloud_explorer_view;
 pub use settings::render_settings_view;
 pub(crate) use settings::modules_row::render_module_row;
 

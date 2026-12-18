@@ -539,7 +539,10 @@ impl UiDriver {
                     self.click(cx, ElementId::Name(format!("subnav-{settings_title}-{lbl}").into()));
                 }
             }
-            PrimaryMode::Workspace | PrimaryMode::CallTrace | PrimaryMode::Schedules => {}
+            PrimaryMode::Workspace
+            | PrimaryMode::CallTrace
+            | PrimaryMode::Schedules
+            | PrimaryMode::FactCloud => {}
         }
     }
 }

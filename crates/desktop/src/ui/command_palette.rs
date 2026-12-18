@@ -56,6 +56,7 @@ enum QuickSearchAction {
     OpenExtensions,
     OpenSettings,
     OpenModulesSettings,
+    OpenFactCloud,
     EnvSelfCheck,
     ToggleDiff,
     ToggleSummaryPanel,
@@ -359,6 +360,19 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         ),
         (
             QuickSearchEntry {
+                id: "act-fact-cloud".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Globe),
+                title: tr(locale, "Open Fact Cloud Explorer (M15)", "打开本地事实云工作台 (M15)").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenFactCloud,
+            },
+            "fact cloud m15 openfact knowledge graph 事实云 知识图谱 关系图",
+            false,
+        ),
+        (
+            QuickSearchEntry {
                 id: "act-tree".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::GitBranch),
@@ -651,6 +665,13 @@ fn execute_quick_search_action(
                 s.store.close_quick_search();
                 s.store.settings_tab = SettingsTab::Modules;
                 s.store.navigate_to_mode(PrimaryMode::Settings, 0.0, false);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenFactCloud => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.open_fact_cloud_explorer(0.0);
                 cx.notify();
             });
         }

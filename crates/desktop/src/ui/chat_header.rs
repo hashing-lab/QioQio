@@ -126,6 +126,9 @@ pub fn render_chat_header(
                 .map(|th| th.display_title(locale).to_owned())
                 .unwrap_or_else(|| tr_state.thread_id.clone())
         }),
+        PrimaryMode::FactCloud => Some(
+            tr(locale, "OpenFact Local Fact Cloud (M15)", "OpenFact 本地事实云 (M15)").to_owned(),
+        ),
     };
 
     let project_name = store
@@ -330,7 +333,11 @@ pub fn render_chat_header(
                             },
                         )
                         .when(
-                            (has_page_back || primary_mode == PrimaryMode::CallTrace)
+                            (has_page_back
+                                || matches!(
+                                    primary_mode,
+                                    PrimaryMode::CallTrace | PrimaryMode::FactCloud
+                                ))
                                 && !schedule_editor_has_parent_action
                                 && !(in_settings_shell && sidebar_open),
                             |this| {
@@ -355,6 +362,8 @@ pub fn render_chat_header(
                                                     == crate::state::SettingsTab::ModelProviders);
                                         if s.store.primary_mode == PrimaryMode::CallTrace {
                                             s.store.close_call_trace();
+                                        } else if s.store.primary_mode == PrimaryMode::FactCloud {
+                                            s.store.close_fact_cloud_explorer();
                                         } else {
                                             s.store.navigate_page_back();
                                         }

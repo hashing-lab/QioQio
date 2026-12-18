@@ -504,6 +504,7 @@ impl DesktopStore {
             runtime_consistency_dismissed_sig: None,
             runtime_consistency_details_open: false,
             resolved_harness_bin_override: None,
+            fact_cloud: FactCloudExplorerState::default(),
         };
         store.deduplicate_empty_draft_threads();
         store.hydrate_projects_from_profile_toml();
