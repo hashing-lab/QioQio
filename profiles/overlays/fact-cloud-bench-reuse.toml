@@ -1,0 +1,13 @@
+# Non-blind benchmark / long-horizon research overlay: enables M15 Fact Cloud with both
+# cross-challenge retrieval and automatic M14 harvest on session completion.
+
+[plugins.enabled]
+"$append" = ["m15_fact_cloud"]
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/code-audit", "domain/bench-cards", "engagement/bench"]
+write_vault = "engagement/bench"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = true

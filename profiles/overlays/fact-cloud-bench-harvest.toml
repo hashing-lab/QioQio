@@ -1,0 +1,16 @@
+# Blind-safe benchmark overlay: enables M15 Fact Cloud in harvest-only / write-only mode.
+# Agents cannot query prior benchmark vaults (zero cross-challenge contamination), while verified
+# session facts and M14 blackboard deliverables are automatically persisted to QIOQIO_FACTS_DIR.
+
+[plugins.enabled]
+"$append" = ["m15_fact_cloud"]
+
+[plugins.disabled_tools]
+"$append" = ["fact_search", "fact_get", "fact_graph"]
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["__blind_isolated__"]
+write_vault = "engagement/bench"
+inject_session_hint = false
+allow_agent_writes = true
+auto_harvest_m14_on_stop = true

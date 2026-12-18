@@ -275,6 +275,8 @@ fn cli_fact_git_push_pull_and_starter_overlays_load_cleanly() {
         "fact-cloud-browser.toml",
         "fact-cloud-audit.toml",
         "fact-cloud-general.toml",
+        "fact-cloud-bench-harvest.toml",
+        "fact-cloud-bench-reuse.toml",
     ] {
         let ov_path = repo_root.join("profiles/overlays").join(overlay_name);
         assert!(ov_path.is_file(), "missing overlay {}", ov_path.display());

@@ -248,7 +248,12 @@ impl HarnessPlugin for FactCloudPlugin {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("QIOQIO_BLACKBOARD_PATH")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
         let candidate_bb = match explicit_bb {
             Some(p) => Some(p),
             None if !self.config.untrusted_repo => {
