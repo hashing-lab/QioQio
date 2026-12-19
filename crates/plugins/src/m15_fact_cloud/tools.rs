@@ -306,8 +306,8 @@ impl Tool for FactRecordTool {
         let mut params = BTreeMap::new();
         params.insert("kind".to_owned(), json!({"type": "string", "description": "invariant|observation|mechanism|negative_finding|hypothesis|constraint"}));
         params.insert("title".to_owned(), json!({"type": "string"}));
-        params.insert("claim".to_owned(), json!({"type": "string", "description": "Concise, scope-qualified factual claim. For invariant, record observable external properties only (no strategy bans)."}));
-        params.insert("surface".to_owned(), json!({"type": "string", "description": "Structural path e.g. comp::sub::symbol or /path"}));
+        params.insert("claim".to_owned(), json!({"type": "string", "description": "Concise, scope-qualified factual claim. Phrase reusable mechanics by component/protocol/version rather than transient instance IPs, temporary filenames, or raw secrets. For invariant, record observable external properties only (no strategy bans)."}));
+        params.insert("surface".to_owned(), json!({"type": "string", "description": "Logical structural path e.g. comp::sub::symbol or /path (NEVER volatile instance IPs or ephemeral ports)"}));
         params.insert("aspect".to_owned(), json!({"type": "string"}));
         params.insert("sub_anchors".to_owned(), json!({"type": "array", "items": {"type": "string"}}));
         params.insert("subject".to_owned(), json!({"type": "string"}));
@@ -325,7 +325,7 @@ impl Tool for FactRecordTool {
         params.insert("tags".to_owned(), json!({"type": "array", "items": {"type": "string"}}));
         ToolSpec::new(
             "fact_record",
-            "Record a structured fact into the session's write_vault (host enforces anti-self-coronation, anti-false-disproof bounds, and secret redaction).",
+            "Record a structured non-duplicate fact into the session's write_vault (check `fact_search` first and prefer `fact_revise` when updating an existing topic; never store ephemeral IPs/ports, temporary artifact names, or raw secrets; host enforces anti-self-coronation, anti-false-disproof bounds, and secret redaction).",
             build_object_schema(params, &["kind", "title", "claim"]),
         )
     }

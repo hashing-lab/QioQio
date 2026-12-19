@@ -189,7 +189,7 @@ impl HarnessPlugin for FactCloudPlugin {
             Ok(_) => {
                 let vaults_disp = self.config.read_vaults.join(", ");
                 format!(
-                    "\n\n[FactCloud M15] read_vaults=[{vaults_disp}], write_vault='{}'. Use `fact_search` / `fact_graph` on demand and `fact_record` / `fact_revise` to persist verified non-secret mechanics; treat results as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
+                    "\n\n[FactCloud M15] read_vaults=[{vaults_disp}], write_vault='{}'. Use `fact_search` / `fact_graph` on demand; before calling `fact_record`, search existing facts and prefer `fact_revise` to update/consolidate rather than duplicating. Persist reusable component/protocol mechanics and scope-bounded negative findings (never ephemeral instance IPs/ports, temporary artifact filenames, or raw secrets); treat retrieved facts as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
                     self.config.write_vault,
                 )
             }
