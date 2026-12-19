@@ -1297,6 +1297,7 @@ mod web_research_mount_tests {
             "spawn_subagent",
             "todo",
             "wait_subagent",
+            "web_fetch",
             "write",
         ]
         .into_iter()
@@ -1310,6 +1311,8 @@ mod web_research_mount_tests {
             "frontier_record_evidence",
             "frontier_register_invariant",
             "seed_code_surfaces",
+            "web_search",
+            "browser_research",
         ] {
             assert!(!names.contains(forbidden), "cyber-session must not expose {forbidden}");
         }
@@ -1349,6 +1352,7 @@ mod web_research_mount_tests {
             "read",
             "write",
             "todo",
+            "web_fetch",
         ] {
             assert!(
                 names.contains(required),
@@ -1360,6 +1364,8 @@ mod web_research_mount_tests {
             "frontier_upsert",
             "frontier_record_result",
             "seed_code_surfaces",
+            "web_search",
+            "browser_research",
         ] {
             assert!(
                 !names.contains(forbidden),
@@ -1371,8 +1377,8 @@ mod web_research_mount_tests {
             .as_ref()
             .expect("cyber-commander must mount m11_multi_agent_orchestrator");
         assert_eq!(orch.runtime_options().max_concurrent_workers, 6);
-        assert_eq!(orch.runtime_options().subagent_max_steps, 200);
-        assert_eq!(orch.runtime_options().default_hypothesis_timeout_secs, 1800);
+        assert_eq!(orch.runtime_options().subagent_max_steps, 350);
+        assert_eq!(orch.runtime_options().default_hypothesis_timeout_secs, 3600);
         assert_eq!(orch.runtime_options().subagent_max_token_budget_pct, 50);
         assert!(
             orch.config().default_static_prefix.contains("cyber-session"),

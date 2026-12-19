@@ -63,6 +63,8 @@ disabled_tools = [
   "frontier_record_evidence",
   "frontier_register_invariant",
   "seed_code_surfaces",
+  "web_search",
+  "browser_research",
 ]
 enabled = [
   "m01_exact_search",
@@ -144,6 +146,15 @@ max_line_bytes = 4000
 valve_head_lines = 80
 valve_tail_lines = 40
 spill_dir = ".qioqio/spills"
+
+[plugins.config.web_research]
+enabled = true
+primary_provider = "auto"
+enable_browser_extension = false
+enable_web_ai_assist = false
+max_fetch_bytes = 5242880
+fetch_timeout_secs = 15
+max_redirects = 5
 
 [[model.model_overrides]]
 model_pattern = "*"
