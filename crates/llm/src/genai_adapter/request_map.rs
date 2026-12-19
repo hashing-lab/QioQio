@@ -26,12 +26,38 @@ fn canonical_tool_schema(spec: &ToolSpec) -> Value {
             "type": "object",
             "properties": {}
         })
-    } else {
+    } else if spec
+        .parameters_schema
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some()
+        || spec
+            .parameters_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some()
+        || spec.parameters_schema.contains_key("anyOf")
+        || spec.parameters_schema.contains_key("oneOf")
+    {
         let mut map = serde_json::Map::new();
         for (k, v) in &spec.parameters_schema {
             map.insert(k.clone(), canonicalize_json_value(v));
         }
+        if !map.contains_key("type") && map.contains_key("properties") {
+            map.insert("type".to_owned(), json!("object"));
+        }
         Value::Object(map)
+    } else {
+        // Defensive fallback: wrap legacy flat property maps as a Draft-7 object schema so
+        // strict providers (DeepSeek/Anthropic/OpenAI) never reject reserved root keys like `/title`.
+        let mut props = serde_json::Map::new();
+        for (k, v) in &spec.parameters_schema {
+            props.insert(k.clone(), canonicalize_json_value(v));
+        }
+        json!({
+            "type": "object",
+            "properties": Value::Object(props)
+        })
     }
 }
 

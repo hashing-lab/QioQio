@@ -96,6 +96,23 @@ fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn build_object_schema(
+    props: BTreeMap<String, Value>,
+    required: &[&str],
+) -> BTreeMap<String, Value> {
+    let mut properties = serde_json::Map::new();
+    for (k, v) in props {
+        properties.insert(k, v);
+    }
+    let mut schema = BTreeMap::new();
+    schema.insert("type".to_owned(), json!("object"));
+    schema.insert("properties".to_owned(), Value::Object(properties));
+    if !required.is_empty() {
+        schema.insert("required".to_owned(), json!(required));
+    }
+    schema
+}
+
 pub struct FactSearchTool {
     shared: FactToolShared,
 }
@@ -121,7 +138,7 @@ impl Tool for FactSearchTool {
         ToolSpec::new(
             "fact_search",
             "Search the local OpenFact store (hybrid facets + symbols/aliases + BM25). Returns 4-state QueryStatus, explainable ScoreBreakdown, scope-drift warnings, and separate verified vs hypothesis vs bounded-negative columns.",
-            params,
+            build_object_schema(params, &[]),
         )
     }
 
@@ -183,7 +200,7 @@ impl Tool for FactGetTool {
         ToolSpec::new(
             "fact_get",
             "Retrieve full fact details, all lightweight EvidenceRefs, untruncated untested_gap, relation edges, and revision history.",
-            params,
+            build_object_schema(params, &["fact_id"]),
         )
     }
 
@@ -241,7 +258,7 @@ impl Tool for FactGraphTool {
         ToolSpec::new(
             "fact_graph",
             "Traverse prerequisite, enablement, reachability, supersession, and contradiction edges from a fact_id or surface prefix (including composite AND-groups).",
-            params,
+            build_object_schema(params, &["anchor"]),
         )
     }
 
@@ -309,7 +326,7 @@ impl Tool for FactRecordTool {
         ToolSpec::new(
             "fact_record",
             "Record a structured fact into the session's write_vault (host enforces anti-self-coronation, anti-false-disproof bounds, and secret redaction).",
-            params,
+            build_object_schema(params, &["kind", "title", "claim"]),
         )
     }
 
@@ -436,7 +453,7 @@ impl Tool for FactReviseTool {
         ToolSpec::new(
             "fact_revise",
             "Revise, add evidence, challenge with counter-evidence, retract, supersede, or link a relation edge on an existing fact (enforces cross-vault challenge firewall).",
-            params,
+            build_object_schema(params, &["fact_id", "action", "reason"]),
         )
     }
 
@@ -579,7 +596,7 @@ impl Tool for FactFeedbackTool {
         ToolSpec::new(
             "fact_feedback",
             "Report downstream reuse utility for a fact (updates reuse/contributor scorecard without altering truth status).",
-            params,
+            build_object_schema(params, &["fact_id", "outcome"]),
         )
     }
 

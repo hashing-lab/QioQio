@@ -1115,10 +1115,17 @@ impl Tool for FrontierUpsertTool {
                 "description": "Optional batch array of {uri, dims?, trust?, meta?} records"
             }),
         );
+        let mut properties = serde_json::Map::new();
+        for (k, v) in params {
+            properties.insert(k, v);
+        }
+        let mut schema = BTreeMap::new();
+        schema.insert("type".to_owned(), json!("object"));
+        schema.insert("properties".to_owned(), Value::Object(properties));
         ToolSpec::new(
             "frontier_upsert",
             "Register one or more domain-agnostic surfaces into M14 FrontierMatrix with explicit trust ('confirmed' | 'inferred' | 'isolated_noise').",
-            params,
+            schema,
         )
     }
 

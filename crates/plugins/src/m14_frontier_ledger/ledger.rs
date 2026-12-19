@@ -1081,8 +1081,16 @@ mod tests {
             store: Arc::clone(&bb),
             enable_provenance_schema: true,
         };
-        assert!(!tool_off.spec().parameters_schema.contains_key("provenance"));
-        assert!(tool_on.spec().parameters_schema.contains_key("provenance"));
+        let off_props = tool_off.spec().parameters_schema["properties"]
+            .as_object()
+            .expect("frontier_record_evidence properties must be an object")
+            .clone();
+        let on_props = tool_on.spec().parameters_schema["properties"]
+            .as_object()
+            .expect("frontier_record_evidence properties must be an object")
+            .clone();
+        assert!(!off_props.contains_key("provenance"));
+        assert!(on_props.contains_key("provenance"));
 
         // Even when schema is hidden, passing optional `provenance` still deserializes and persists.
         let ctx = ToolContext::new(

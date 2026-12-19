@@ -294,3 +294,42 @@ async fn m15_after_agent_auto_harvests_m14_blackboard_when_enabled() {
     let stats = store.stats(Some("engagement/auto")).unwrap();
     assert_eq!(stats.total_facts, 1);
 }
+
+#[test]
+fn m15_tool_specs_emit_valid_json_schema_object_properties() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: tmp.path().join("facts"),
+        allow_agent_writes: true,
+        ..FactCloudPluginConfig::default()
+    });
+    let specs: Vec<_> = plugin.tools().into_iter().map(|t| t.spec()).collect();
+    assert_eq!(specs.len(), 6);
+    for spec in &specs {
+        assert_eq!(
+            spec.parameters_schema.get("type"),
+            Some(&json!("object")),
+            "tool '{}' must declare root type=object",
+            spec.name
+        );
+        assert!(
+            spec.parameters_schema
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .is_some(),
+            "tool '{}' must nest parameters under 'properties'",
+            spec.name
+        );
+        // Reserved JSON Schema keyword `title` must never collide with the `title` parameter at root.
+        assert!(
+            !spec.parameters_schema.contains_key("title"),
+            "tool '{}' leaked parameter 'title' to JSON Schema root",
+            spec.name
+        );
+    }
+    let rec = specs.iter().find(|s| s.name == "fact_record").unwrap();
+    let props = rec.parameters_schema["properties"].as_object().unwrap();
+    assert!(props.contains_key("title"));
+    assert!(props.contains_key("claim"));
+    assert!(props.contains_key("kind"));
+}

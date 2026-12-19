@@ -19,6 +19,23 @@ use super::ledger::{
 use super::matrix::{FrontierCellUpdate, FrontierMatrix, FrontierUpdateKind};
 use super::policy::{ProbeDisposition, ScopeDescriptor};
 
+fn build_object_schema(
+    props: BTreeMap<String, Value>,
+    required: &[&str],
+) -> BTreeMap<String, Value> {
+    let mut properties = serde_json::Map::new();
+    for (k, v) in props {
+        properties.insert(k, v);
+    }
+    let mut schema = BTreeMap::new();
+    schema.insert("type".to_owned(), json!("object"));
+    schema.insert("properties".to_owned(), Value::Object(properties));
+    if !required.is_empty() {
+        schema.insert("required".to_owned(), json!(required));
+    }
+    schema
+}
+
 /// Structured tool for recording cell outcomes without free-text notes.
 pub struct FrontierRecordResultTool {
     pub(crate) store: Arc<dyn BlackboardStore>,
@@ -54,7 +71,7 @@ impl Tool for FrontierRecordResultTool {
         ToolSpec::new(
             "frontier_record_result",
             "Record a structured probe outcome on a (surface_key, dimension) cell in M14 FrontierMatrix.",
-            params,
+            build_object_schema(params, &[]),
         )
     }
 
@@ -129,7 +146,7 @@ impl Tool for FrontierRecordEvidenceTool {
         ToolSpec::new(
             "frontier_record_evidence",
             "Record a verified objective evidence item bound to an execution evidence_event_id (auto-reopens matching ScopedTried cells).",
-            params,
+            build_object_schema(params, &[]),
         )
     }
 
@@ -169,7 +186,7 @@ impl Tool for FrontierRegisterInvariantTool {
         ToolSpec::new(
             "frontier_register_invariant",
             "Register a verified scoped ProtocolInvariant (<= 120 chars) injected into relevant cold probe slices.",
-            params,
+            build_object_schema(params, &["key", "rule"]),
         )
     }
 
