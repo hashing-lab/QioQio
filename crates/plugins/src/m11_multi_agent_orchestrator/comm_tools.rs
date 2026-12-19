@@ -153,7 +153,7 @@ impl Tool for SteerSubagentTool {
                 "cancel": {
                     "type": "boolean",
                     "default": false,
-                    "description": "When true, cancel/abort the running subagent instead of sending a steering directive."
+                    "description": "When true, immediately abort the running subagent. Before closing a worker with active background work, first send a non-cancel handoff steering directive (cancel=false) asking it to report current state, live scripts/sessions, and handoff details, then wait briefly for its report."
                 },
                 "message": {
                     "type": "string",

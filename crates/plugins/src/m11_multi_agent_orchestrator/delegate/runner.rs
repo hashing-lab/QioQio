@@ -8,7 +8,7 @@ use qioqio_core::{
     AgentExecutor, AgentId, AgentTask, BudgetLimits, CoreError, CoreResult, DefaultSessionState,
     EventLog, EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry,
     HarnessEngine, InMemoryBlackboardStore, InMemoryEventLog, PluginManager, RunTermination,
-    SessionId, SessionState, TaskId, ToolContext,
+    SessionId, SessionState, SteeringMessage, TaskId, ToolContext,
 };
 use qioqio_tools::{
     BashPtyTool, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,
@@ -311,20 +311,28 @@ impl OrchestratorSubagentDelegate {
             SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id, &sub_work_dir);
 
         // Mint an isolated per-subagent MuxSessionManager when configured so concurrent
-        // subagents never leak `[Background Jobs]`, collide on `mux_session` IDs, contend on
-        // shared `max_background_jobs` quotas, or leave orphan processes behind on exit.
+        // subagents never leak `[Background Jobs]`, collide on `mux_session` IDs, or contend on
+        // shared `max_background_jobs` quotas. When `preserve_processes_on_exit` is enabled,
+        // live external mux sessions (`tmux`/`rmux`) survive exit and are handed off in the
+        // outcome manifest instead of being killed on teardown.
+        let preserve_processes = rt
+            .subagent_mux_template
+            .as_ref()
+            .is_some_and(|tpl| tpl.preserve_processes_on_exit);
         let child_mux: Option<Arc<MuxSessionManager>> =
             if let Some(tpl) = &rt.subagent_mux_template {
-                Some(Arc::new(
-                    MuxSessionManager::new(tpl.mux_config.clone(), &sub_work_dir).map_err(
-                        |e| {
-                            CoreError::plugin(
-                                PLUGIN_ID,
-                                format!("failed to initialize isolated subagent mux manager: {e}"),
-                            )
-                        },
-                    )?,
-                ))
+                let mgr = MuxSessionManager::new(tpl.mux_config.clone(), &sub_work_dir).map_err(
+                    |e| {
+                        CoreError::plugin(
+                            PLUGIN_ID,
+                            format!("failed to initialize isolated subagent mux manager: {e}"),
+                        )
+                    },
+                )?;
+                if tpl.preserve_processes_on_exit {
+                    mgr.set_preserve_on_drop(true);
+                }
+                Some(Arc::new(mgr))
             } else {
                 None
             };
@@ -407,7 +415,7 @@ impl OrchestratorSubagentDelegate {
             agent_id: AgentId::from_string(format!("subagent-{role}")),
             workspace_root: sub_workspace_root,
             work_dir: sub_work_dir,
-            session: sub_session,
+            session: Arc::clone(&sub_session),
             event_log: Arc::clone(&log),
             blackboard: Arc::clone(&self.fallback_blackboard),
             sandbox: ctx.sandbox.clone(),
@@ -447,6 +455,37 @@ impl OrchestratorSubagentDelegate {
 
         let timeout = Duration::from_secs(sub_budget.max_wall_secs.max(1));
 
+        // Inject a pre-deadline handoff steering nudge so long-running subagents can report
+        // current progress, live scripts/sessions, and workspace handoff paths before hitting
+        // their wall-clock cap.
+        let wrapup_guard = if sub_budget.max_wall_secs >= 120 {
+            let lead_secs = (sub_budget.max_wall_secs / 6).clamp(30, 90);
+            let fire_after = Duration::from_secs(sub_budget.max_wall_secs.saturating_sub(lead_secs));
+            let wrapup_session = Arc::clone(&sub_session);
+            let keep_note = if preserve_processes {
+                "Do NOT kill healthy running background scripts or tunnels — leave them alive in mux_session for the successor."
+            } else {
+                "Stop temporary background processes cleanly unless explicitly handed off."
+            };
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(fire_after).await;
+                let msg = format!(
+                    "[SYSTEM HANDOFF WRAP-UP — ~{lead_secs}s remaining before wall-clock limit] \
+Stop starting new exploratory branches. Immediately emit a concise handoff report (and call `message_leader` if available) covering: \
+(1) current status & verified progress, \
+(2) ALL live background scripts/sessions still running (exact mux session IDs, socket paths, PIDs, commands, log/progress file paths), \
+(3) active workspace files/state paths to reuse, and \
+(4) exact next steps for the successor. {keep_note}"
+                );
+                let _ = wrapup_session
+                    .push_steering(SteeringMessage::new(msg, "subagent_wrapup"))
+                    .await;
+            });
+            CancelBridgeGuard(Some(handle))
+        } else {
+            CancelBridgeGuard(None)
+        };
+
         enum SubagentSelectOutcome {
             Cancelled,
             TimedOut,
@@ -464,17 +503,38 @@ impl OrchestratorSubagentDelegate {
             _ = tokio::time::sleep(timeout) => SubagentSelectOutcome::TimedOut,
             res = engine.run(task, &exec_ctx) => SubagentSelectOutcome::Finished(Box::new(res)),
         };
+        drop(wrapup_guard);
 
-        // Deterministically tear down every mux_session and bg_* process owned by this
-        // subagent on all exit paths (completed, timed out, cancelled, or errored).
-        if let Some(mux) = &child_mux {
-            let _ = mux.cleanup_all().await;
-        }
+        let preserved_manifest = if preserve_processes {
+            match &child_mux {
+                Some(mux) => mux.live_handoff_manifest().await,
+                None => None,
+            }
+        } else {
+            // Deterministically tear down every mux_session and bg_* process owned by this
+            // subagent on all exit paths when preservation is disabled.
+            if let Some(mux) = &child_mux {
+                let _ = mux.cleanup_all().await;
+            }
+            None
+        };
+
+        let attach_manifest = |mut summary: String| -> String {
+            if let Some(manifest) = &preserved_manifest {
+                if !summary.is_empty() {
+                    summary.push_str("\n\n");
+                }
+                summary.push_str(manifest);
+            }
+            summary
+        };
 
         let run_res = match selected {
             SubagentSelectOutcome::Cancelled => {
                 return Ok(SubagentOutcome {
-                    summary: "Subagent cancelled by parent/global cancellation signal.".to_owned(),
+                    summary: attach_manifest(
+                        "Subagent cancelled by parent/global cancellation signal.".to_owned(),
+                    ),
                     evidence_event_ids: Vec::new(),
                     file_line_refs: Vec::new(),
                     used_steps: 0,
@@ -485,10 +545,10 @@ impl OrchestratorSubagentDelegate {
             }
             SubagentSelectOutcome::TimedOut => {
                 return Ok(SubagentOutcome {
-                    summary: format!(
+                    summary: attach_manifest(format!(
                         "Subagent hypothesis timed out after {}s.",
                         sub_budget.max_wall_secs
-                    ),
+                    )),
                     evidence_event_ids: collect_evidence_ids(&log).await,
                     file_line_refs: Vec::new(),
                     used_steps: 0,
@@ -518,7 +578,7 @@ impl OrchestratorSubagentDelegate {
                     RunTermination::Cancelled | RunTermination::BudgetExceeded { .. }
                 );
                 Ok(SubagentOutcome {
-                    summary: outcome.final_output,
+                    summary: attach_manifest(outcome.final_output),
                     evidence_event_ids,
                     file_line_refs,
                     used_steps: u32::try_from(outcome.steps).unwrap_or(u32::MAX),
@@ -528,7 +588,7 @@ impl OrchestratorSubagentDelegate {
                 })
             }
             Err(CoreError::Cancelled) => Ok(SubagentOutcome {
-                summary: "Subagent cancelled.".to_owned(),
+                summary: attach_manifest("Subagent cancelled.".to_owned()),
                 evidence_event_ids: collect_evidence_ids(&log).await,
                 file_line_refs: Vec::new(),
                 used_steps: 0,

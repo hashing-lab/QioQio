@@ -123,10 +123,11 @@ allow_mixed_acp_native = false
 enable_frontier_pump = false
 subagent_to_leader_messaging = true
 leader_to_subagent_steering = true
-subagent_max_steps = 200
-subagent_timeout_secs = 1800
+subagent_max_steps = 350
+subagent_timeout_secs = 3600
 subagent_max_token_budget_pct = 50
 subagent_force_skills = ["cyber-session", "cyber-container"]
+preserve_subagent_processes_on_exit = true
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false

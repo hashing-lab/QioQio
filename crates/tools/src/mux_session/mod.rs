@@ -15,7 +15,7 @@ mod wait;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -180,6 +180,7 @@ pub struct MuxSessionManager {
     backend: MuxBackendKind,
     backend_impl: BackendImpl,
     builtin_sessions: AsyncMutex<BTreeMap<String, BuiltinSession>>,
+    preserve_on_drop: AtomicBool,
 }
 
 impl MuxSessionManager {
@@ -223,7 +224,56 @@ impl MuxSessionManager {
             backend,
             backend_impl,
             builtin_sessions: AsyncMutex::new(BTreeMap::new()),
+            preserve_on_drop: AtomicBool::new(false),
         })
+    }
+
+    /// Controls whether external multiplexer sessions (`tmux`/`rmux`) stay alive
+    /// when this manager is dropped (used for graceful subagent handoffs so long-running
+    /// scripts and tunnels survive worker rotation).
+    pub fn set_preserve_on_drop(&self, preserve: bool) {
+        self.preserve_on_drop.store(preserve, Ordering::Relaxed);
+    }
+
+    pub fn preserve_on_drop(&self) -> bool {
+        self.preserve_on_drop.load(Ordering::Relaxed)
+    }
+
+    /// Formats a concise handoff manifest of any surviving external mux sessions
+    /// (`tmux` / `rmux`) so a leader or successor worker can inspect or manage them.
+    pub async fn live_handoff_manifest(&self) -> Option<String> {
+        let sessions = self.list_sessions().await.ok()?;
+        let live: Vec<&MuxSessionInfo> = sessions
+            .iter()
+            .filter(|s| s.alive && s.backend != MuxBackendKind::Builtin)
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let mut out = String::from("[Preserved Live Sessions]\n");
+        if let Some(sock) = self.socket_path() {
+            out.push_str(&format!("mux_socket: {}\n", sock.display()));
+        }
+        for s in &live {
+            let cmd_preview: String = s.command.chars().take(140).collect();
+            out.push_str(&format!(
+                "- session_id={} backend={:?} cwd={} cmd={}\n",
+                s.id,
+                s.backend,
+                s.cwd.display(),
+                cmd_preview
+            ));
+        }
+        if matches!(self.backend, MuxBackendKind::Tmux)
+            && let Some(sock) = self.socket_path()
+        {
+            out.push_str(&format!(
+                "Inspect/manage from successor via: tmux -S '{}' capture-pane -pt <session_id> -S -50 | tmux -S '{}' kill-session -t <session_id>",
+                sock.display(),
+                sock.display()
+            ));
+        }
+        Some(out)
     }
 
     pub fn config(&self) -> &MuxConfig {
@@ -429,6 +479,9 @@ impl Drop for MuxSessionManager {
                 }
             }
             sessions.clear();
+        }
+        if self.preserve_on_drop.load(Ordering::Relaxed) {
+            return;
         }
         match &self.backend_impl {
             BackendImpl::Tmux(b) => b.force_kill_server(),

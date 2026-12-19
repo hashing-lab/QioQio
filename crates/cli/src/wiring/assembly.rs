@@ -906,6 +906,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                             mux_config: mux_manager.config().clone(),
                             auto_detach: Some(auto_detach_cfg),
                             unsandboxed_fallback: unsandboxed_pty,
+                            preserve_processes_on_exit: m11_cfg.preserve_subagent_processes_on_exit,
                         },
                     );
                     if let Some(fact_cloud) = &fact_cloud_opt {

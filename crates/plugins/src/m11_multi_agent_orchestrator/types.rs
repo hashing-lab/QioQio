@@ -215,6 +215,9 @@ pub struct SubagentMuxTemplate {
     pub mux_config: MuxConfig,
     pub auto_detach: Option<AutoDetachConfig>,
     pub unsandboxed_fallback: bool,
+    /// When true, external `mux_session` processes (`tmux`/`rmux`) stay alive on subagent
+    /// exit and are reported in the outcome handoff manifest for seamless successor handoff.
+    pub preserve_processes_on_exit: bool,
 }
 
 #[derive(Clone)]

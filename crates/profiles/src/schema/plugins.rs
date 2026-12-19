@@ -580,6 +580,11 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// subagents inherit the profile's top-level `m02_progressive_skills.force_enable` skills).
     #[serde(default)]
     pub subagent_force_skills: Vec<String>,
+    /// When true, live external `mux_session` processes (`tmux`/`rmux`) created by a subagent
+    /// are preserved across subagent exit/timeout/rotation and reported in the outcome handoff
+    /// manifest rather than killed on subagent teardown.
+    #[serde(default)]
+    pub preserve_subagent_processes_on_exit: bool,
 }
 
 fn default_subagent_max_steps() -> u32 {
@@ -634,6 +639,7 @@ impl Default for M11MultiAgentOrchestratorConfig {
             subagent_timeout_secs: default_subagent_timeout_secs(),
             subagent_max_token_budget_pct: default_subagent_max_token_budget_pct(),
             subagent_force_skills: Vec::new(),
+            preserve_subagent_processes_on_exit: false,
         }
     }
 }

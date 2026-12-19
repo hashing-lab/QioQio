@@ -923,6 +923,7 @@ async fn concurrent_subagents_isolate_mux_sessions_and_background_jobs() {
                         mux_config: mux_cfg,
                         auto_detach: Some(detach_cfg),
                         unsandboxed_fallback: true,
+                        preserve_processes_on_exit: false,
                     })
                     .with_output_compressor(parent_m13),
             ),
@@ -1007,4 +1008,164 @@ async fn concurrent_subagents_isolate_mux_sessions_and_background_jobs() {
         parent_mux.background_status_projection().await.is_none(),
         "parent mux must have zero leaked [Background Jobs]"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_preserves_live_mux_processes_and_reports_handoff_manifest_on_exit() {
+    use qioqio_plugins::m11_multi_agent_orchestrator::SubagentMuxTemplate;
+    use qioqio_tools::{MuxBackendKind, MuxConfig, MuxSessionManager, MuxSessionTool, detect_tmux};
+
+    if !detect_tmux(&MuxConfig::default().tmux_binary) {
+        return;
+    }
+
+    struct PreserveMuxLlm {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for PreserveMuxLlm {
+        fn provider_id(&self) -> &str {
+            "scripted-preserve-mux-llm"
+        }
+
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            let step = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+            let usage = TokenUsage {
+                input_tokens: 12,
+                output_tokens: 6,
+                ..Default::default()
+            };
+            if step == 1 {
+                return Ok(LlmResponse {
+                    model: request.model,
+                    content: "Starting long background script in mux_session".to_owned(),
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCallSpec::new(
+                        ToolCallId::from("p-mux"),
+                        "mux_session",
+                        json!({
+                            "action": "new_session",
+                            "session_id": "long-job",
+                            "command": "sleep 30"
+                        }),
+                    )],
+                    usage,
+                    finish_reason: FinishReason::ToolCalls,
+                    opaque_state: None,
+                });
+            }
+            Ok(LlmResponse {
+                model: request.model,
+                content: "Handoff summary: long-job is running cleanly.".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage,
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws_handoff");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mux_cfg = MuxConfig {
+        backend: MuxBackendKind::Tmux,
+        ..MuxConfig::default()
+    };
+    let parent_mux = Arc::new(MuxSessionManager::new(mux_cfg.clone(), dir.path()).unwrap());
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&parent_mux))))
+        .unwrap();
+    let reg_arc = Arc::new(std::sync::RwLock::new(reg));
+
+    let plugin = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig {
+            subagent_to_leader_messaging: false,
+            leader_to_subagent_steering: true,
+            ..MultiAgentOrchestratorConfig::default()
+        },
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(
+        OrchestratorRuntimeOptions::default()
+            .with_expose_spawn_subagent_tool(true)
+            .with_native_runtime(
+                NativeSubagentRuntime::new(
+                    Arc::new(PreserveMuxLlm {
+                        step: AtomicUsize::new(0),
+                    }),
+                    Arc::clone(&reg_arc),
+                )
+                .with_subagent_mux_template(SubagentMuxTemplate {
+                    mux_config: mux_cfg,
+                    auto_detach: None,
+                    unsandboxed_fallback: true,
+                    preserve_processes_on_exit: true,
+                }),
+            ),
+    );
+
+    let tctx = make_tool_ctx(dir.path());
+    let spawn_tool = find_plugin_tool(&plugin, "spawn_subagent");
+    let wait_tool = find_plugin_tool(&plugin, "wait_subagent");
+
+    let launch = spawn_tool
+        .execute(
+            json!({
+                "task": "Run long background job and hand off",
+                "executor": "native",
+                "strategy": "compile_exec",
+                "work_dir": ws.to_string_lossy(),
+                "background": true
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    let sub_id = serde_json::from_str::<serde_json::Value>(&launch.content).unwrap()["subagent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let wait_out = wait_tool
+        .execute(json!({ "subagent_id": sub_id, "timeout_secs": 10 }), &tctx)
+        .await
+        .unwrap();
+    let res: WaitSubagentResult = serde_json::from_str(&wait_out.content).unwrap();
+    assert!(res.completed);
+    let summary = &res.subagents[0].outcome.as_ref().unwrap().summary;
+    assert!(
+        summary.contains("[Preserved Live Sessions]"),
+        "outcome summary must include preserved live sessions manifest, got: {summary}"
+    );
+    assert!(
+        summary.contains("session_id=long-job"),
+        "manifest must list live session_id=long-job, got: {summary}"
+    );
+
+    // Extract the tmux socket path from the manifest and verify the tmux session is STILL ALIVE
+    // even after the subagent exited and dropped its MuxSessionManager!
+    let sock_line = summary
+        .lines()
+        .find(|l| l.starts_with("mux_socket: "))
+        .expect("manifest must report mux_socket path");
+    let sock_path = sock_line.trim_start_matches("mux_socket: ").trim();
+    let has_status = std::process::Command::new("tmux")
+        .args(["-f", "/dev/null", "-S", sock_path, "has-session", "-t", "long-job"])
+        .status()
+        .expect("run tmux has-session");
+    assert!(
+        has_status.success(),
+        "live tmux session 'long-job' MUST survive subagent exit when preserve_processes_on_exit=true"
+    );
+
+    // Clean up test tmux server explicitly so cargo test leaves zero orphan processes.
+    let _ = std::process::Command::new("tmux")
+        .args(["-f", "/dev/null", "-S", sock_path, "kill-server"])
+        .status();
 }
