@@ -86,7 +86,7 @@ Every `spawn_subagent` `task` MUST include these crisp sections:
    - Exact live `container_addr` (or explicit `local-only` / `lazy_online: analyze handouts first, then run tsec-env acquire`).
    - Whenever resuming on a freshly (re)acquired or reset container: explicitly warn that **both external `container_addr` and internal multi-container service IPs/host mappings may have been reassigned**, so prior-session scripts/facts with hardcoded internal IPs must NOT be blindly executed without re-verifying current internal mappings first (using passive files like `/etc/hosts` & `/proc/net/*` or strictly low-concurrency/serial probing when going through a web/SSRF relay).
    - `vpn_iface` + `local_vpn_ip` (if present, remind Worker to bind listeners/callbacks to this VPN IP, never `eth0`).
-   - Pre-downloaded handout relative paths in `$PWD` (`prep.handouts`), offline constraint (`no apt/pip internet; check /opt/INDEX.md` when `offline=true`).
+   - Pre-downloaded handout relative paths in `$PWD` (`prep.handouts`), network policy (`offline=true` -> local `/opt/INDEX.md` only; `offline=false` -> offline-first `grype` + `kb-search` / `kb-search --show`, then built-in `web_fetch(url=...)` for official advisories/patch diffs after a 3s connectivity check).
 3. **Scope & Safety Contract**:
    - Engage ONLY assigned target IP/ports and handouts; NEVER scan unrelated subnet IPs or platform infrastructure; NEVER run destructive commands on target services.
    - Keep all files inside `.` (`$QIOQIO_SHARED_WORKSPACE`) or `$TMPDIR`; NEVER write to shared `/tmp/`.
@@ -122,8 +122,9 @@ On each `wait_subagent` wake-up, inspect active Worker snapshots (`elapsed_secs`
   - If hints are free (`hint_cost_ratio == 0`), request progressively after a genuine zero-flag attempt.
   - If hints are paid or unknown cost, hold off until Attempt 3+ AND inside the endgame window (remaining budget <=60m or <=25%).
   - When injecting a hint to a Worker, instruct it to test 2–3 orthogonal interpretations rather than locking onto one literal reading.
-- **Endgame Freeze** (`endgame_freeze_active == true`, typically final <=15m or <=25% of finite budget):
+- **Endgame Freeze & Short-Window Sprint** (`endgame_freeze_active == true` or remaining wall window <=30m):
   - Stop launching untouched low-priority challenges.
+  - When `<= max_containers` unsolved challenges remain in a tight window (e.g. 15–30m), immediately acquire ALL remaining targets in parallel via `env_acquire_batch`, cap Worker `max_wall_secs` to `remaining_secs - 60`, use tighter `wait_subagent(timeout_secs=180..240)` wakeups so any Worker stuck >6–8m gets early `steer_subagent` pivoting, and require fresh Workers to verify component version + run un-truncated `grype db search <product>` + `kb-search` / `kb-search --show` (+ connectivity-gated `web_fetch` on official advisories/patch diffs if `offline=false`) immediately after initial fingerprinting.
   - Concentrate all remaining container slots and Workers on: (1) partial multi-flag challenges (`correct_flags > 0`), (2) warm containers already near verification, and (3) highest-leverage unfinished targets.
 - **Graceful Completion**:
   - Check `campaign_status()` after every Worker settlement or flag solve.
