@@ -936,3 +936,42 @@ async fn web_fetch_escalates_to_browser_extension_on_403_and_js_skeleton() {
     site_srv.abort();
     gw_srv.abort();
 }
+
+#[tokio::test]
+async fn web_fetch_fail_fast_timeout_bounds_are_tight_for_offline_sandboxes() {
+    use super::egress::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_DNS_TIMEOUT_SECS};
+
+    assert!(
+        (1..=5).contains(&DEFAULT_DNS_TIMEOUT_SECS),
+        "DNS timeout must fail fast in blackholed sandboxes"
+    );
+    assert!(
+        (1..=5).contains(&DEFAULT_CONNECT_TIMEOUT_SECS),
+        "TCP connect timeout must fail fast in blackholed sandboxes"
+    );
+
+    // Offline egress policy still rejects immediately (<50ms) before any network I/O.
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::new(
+        SessionId::from_string("sess-offline"),
+        AgentId::from_string("w1"),
+        tmp.path().to_path_buf(),
+    );
+    let tool = WebFetchTool::new(WebToolsConfig {
+        egress_policy: WebEgressPolicy::Offline,
+        enable_browser_extension: false,
+        ..WebToolsConfig::default()
+    });
+    let t0 = std::time::Instant::now();
+    let out = tool
+        .execute(json!({ "url": "https://example.com/" }), &ctx)
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(out.content.contains("offline egress policy"), "{}", out.content);
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "offline policy must fail immediately, took {:?}",
+        t0.elapsed()
+    );
+}

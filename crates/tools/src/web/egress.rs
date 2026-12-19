@@ -16,6 +16,8 @@ use url::Url;
 pub const MAX_URL_CHARS: usize = 8_192;
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 10_485_760;
 pub const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 20;
+pub const DEFAULT_DNS_TIMEOUT_SECS: u64 = 4;
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 4;
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 pub const DEFAULT_USER_AGENT: &str = "qioqio-harness-research/1.0";
 
@@ -385,8 +387,18 @@ pub async fn validate_url_and_resolve(
 }
 
 async fn resolve_host_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, EgressHttpError> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(DEFAULT_DNS_TIMEOUT_SECS),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| EgressHttpError::DnsFailed {
+        host: host.to_owned(),
+        reason: format!(
+            "DNS lookup timed out after {DEFAULT_DNS_TIMEOUT_SECS}s (network unreachable or DNS blackholed)"
+        ),
+    })?;
+    let addrs: Vec<SocketAddr> = lookup
         .map_err(|err| EgressHttpError::DnsFailed {
             host: host.to_owned(),
             reason: err.to_string(),
@@ -414,8 +426,12 @@ fn build_hop_client(
     resolved_addrs: &[SocketAddr],
     opts: &GuardedHttpOptions,
 ) -> Result<Client, EgressHttpError> {
+    let connect_timeout = opts
+        .timeout
+        .min(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS));
     let mut builder = Client::builder()
         .redirect(RedirectPolicy::none())
+        .connect_timeout(connect_timeout)
         .timeout(opts.timeout)
         .user_agent(&opts.user_agent);
 

@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Proxy};
 use serde::{Deserialize, Serialize};
 
-use super::egress::{DEFAULT_FETCH_TIMEOUT_SECS, DEFAULT_USER_AGENT};
+use super::egress::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_FETCH_TIMEOUT_SECS, DEFAULT_USER_AGENT};
 
 pub use commercial::{
     BraveProvider, CustomJsonSearchProvider, ExaProvider, SearxngProvider, TavilyProvider,
@@ -214,6 +214,7 @@ impl WebResearchRuntimeConfig {
     pub fn build_api_client(&self) -> Result<Client, String> {
         let mut builder = Client::builder()
             .timeout(self.timeout)
+            .connect_timeout(self.timeout.min(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS)))
             .user_agent(DEFAULT_USER_AGENT);
         if let Some(proxy_url) = self.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
