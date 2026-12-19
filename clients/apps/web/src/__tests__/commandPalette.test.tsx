@@ -1,0 +1,103 @@
+import { useState } from "react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { CommandPalette, type CommandPaletteProps } from "../components/desktop/CommandPalette";
+
+const cleanups: Array<() => void> = [];
+
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const mockMethod = (target: object, key: string, value: unknown) => {
+    const original = Object.getOwnPropertyDescriptor(target, key);
+    Object.defineProperty(target, key, { configurable: true, writable: true, value });
+    cleanups.push(() => {
+      if (original) Object.defineProperty(target, key, original);
+      else Reflect.deleteProperty(target, key);
+    });
+  };
+  mockMethod(Element.prototype, "scrollIntoView", () => {});
+  mockMethod(HTMLDialogElement.prototype, "showModal", function (this: HTMLDialogElement) {
+    this.setAttribute("open", "");
+  });
+  mockMethod(HTMLDialogElement.prototype, "close", function (this: HTMLDialogElement) {
+    this.removeAttribute("open");
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  cleanups.splice(0).forEach((restore) => restore());
+  vi.unstubAllGlobals();
+});
+
+function fixture() {
+  const selectedThread = vi.fn();
+  const doNotRun = vi.fn();
+  function Harness() {
+    const [open, setOpen] = useState(false);
+    return <>
+      <textarea aria-label="Draft" defaultValue="草稿🙂" onKeyDown={(event) => {
+        if (event.key === "F2") setOpen(true);
+      }} />
+      <button onClick={() => setOpen(true)}>Open search</button>
+      <CommandPalette
+        open={open} onOpenChange={setOpen}
+        threads={[{ id: "thread-1", title: "Product notes" }] as CommandPaletteProps["threads"]}
+        onSelectThread={selectedThread} onOpenNewThread={doNotRun} onCycleWorkMode={doNotRun}
+        onToggleInspector={doNotRun} onToggleToolLogs={doNotRun} onCompactThread={doNotRun}
+        onCycleLayout={doNotRun}
+      />
+    </>;
+  }
+  render(<Harness />);
+  return { selectedThread, doNotRun };
+}
+
+it("dismisses a no-results search with Escape, restores the draft selection and clears the query", () => {
+  const { selectedThread, doNotRun } = fixture();
+  const draft = screen.getByRole("textbox", { name: "Draft" }) as HTMLTextAreaElement;
+  draft.focus();
+  draft.setSelectionRange(2, 4);
+  fireEvent.keyDown(draft, { key: "F2" });
+  const search = screen.getByRole("combobox");
+  expect(search).toHaveFocus();
+  fireEvent.change(search, { target: { value: "no-such-result" } });
+  expect(screen.getByText("No matching commands.")).toBeVisible();
+  fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+  expect(search).toBeVisible();
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(draft).toHaveFocus();
+  expect(draft).toHaveValue("草稿🙂");
+  expect([draft.selectionStart, draft.selectionEnd]).toEqual([2, 4]);
+  expect(selectedThread).not.toHaveBeenCalled();
+  expect(doNotRun).not.toHaveBeenCalled();
+  fireEvent.keyDown(draft, { key: "F2" });
+  expect(screen.getByRole("combobox")).toHaveValue("");
+});
+
+it("restores the mouse opener when dismissing from outside the card", () => {
+  fixture();
+  const opener = screen.getByRole("button", { name: "Open search" });
+  opener.focus();
+  fireEvent.click(opener);
+  const search = screen.getByRole("combobox");
+  expect(search).toHaveFocus();
+  fireEvent.click(screen.getByRole("dialog"));
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  expect(opener).toHaveFocus();
+});
+
+it("contains wheel defaults outside the result list without intercepting list scroll or browser zoom", () => {
+  fixture();
+  fireEvent.click(screen.getByRole("button", { name: "Open search" }));
+  const dialog = screen.getByRole("dialog");
+  const results = screen.getByRole("listbox");
+  expect(fireEvent.wheel(dialog, { deltaY: 150 })).toBe(false);
+  expect(fireEvent.wheel(results, { deltaY: 150 })).toBe(true);
+  expect(fireEvent.wheel(dialog, { deltaY: 150, ctrlKey: true })).toBe(true);
+});

@@ -1,10 +1,14 @@
 import type { UseThreadDockResult } from "@qioqio/client-core";
-import { ArrowLeft, ChevronUp, FileCode2, Folder, RefreshCw } from "lucide-react";
+import { ArrowLeft, ChevronUp, FileCode2, Folder, Plus, RefreshCw, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { MarkdownRenderer } from "../../dom-widgets/MarkdownRenderer";
 import { ShikiCodeBlock } from "../../dom-widgets/ShikiCodeBlock";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 
 export interface FilesDockTabProps {
   dock: UseThreadDockResult;
+  restoredTabs?: FileTabSnapshot;
+  onRememberTabs?: (snapshot: FileTabSnapshot) => void;
 }
 
 function formatBytes(n: number | undefined): string {
@@ -14,41 +18,157 @@ function formatBytes(n: number | undefined): string {
   return `${n} B`;
 }
 
-export function FilesDockTab({ dock }: FilesDockTabProps) {
+type OpenFile = NonNullable<UseThreadDockResult["openFile"]>;
+
+interface FileTab {
+  file: OpenFile;
+  source: boolean;
+  sourceScroll: { left: number };
+}
+
+export interface FileTabSnapshot {
+  openTabs: FileTab[];
+  selectedPath: string | null;
+}
+
+function FilePreview({
+  file, onBack, source, onSourceChange, sourceScroll,
+}: { file: OpenFile; onBack: () => void; source: boolean; onSourceChange: (source: boolean) => void; sourceScroll: FileTab["sourceScroll"] }) {
+  const { t } = useUiPrefs();
+  const markdown = /\.(md|markdown|mdown)$/i.test(file.rel_path)
+    || /^(md|markdown|mdown)$/i.test(file.language ?? "");
+
+  return (
+    <div className="min-w-0 space-y-2.5 text-[var(--qio-font-xs)]">
+      <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--qio-line-subtle)]">
+        <button
+          type="button"
+          onClick={onBack}
+          className="h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>{t("Back", "返回")}</span>
+        </button>
+        <span title={file.rel_path} className="font-mono text-[11px] text-[var(--qio-text)] truncate flex-1 text-right">
+          {file.rel_path}
+        </span>
+      </div>
+
+      {markdown && (
+        <div
+          role="group"
+          aria-label={t("Markdown view", "Markdown 显示方式")}
+          className="inline-flex rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-sunken)] p-0.5"
+        >
+          {[{ selected: !source, label: t("Preview", "预览"), isSource: false },
+            { selected: source, label: t("Source", "源码"), isSource: true }].map(({ selected, label, isSource }) => (
+            <button
+              key={isSource ? "source" : "preview"}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => onSourceChange(isSource)}
+              className={`px-2.5 py-1 rounded-[var(--qio-radius-sm)] text-xs transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer ${selected ? "bg-[var(--qio-raised)] text-[var(--qio-text)] font-medium" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {file.truncated && (
+        <div className="rounded-[var(--qio-radius-md)] bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] px-2.5 py-1.5 text-[11px]">
+          {t(
+            "File preview truncated to 128 KB.",
+            "文件内容较大，预览已截断为前 128 KB。"
+          )}
+        </div>
+      )}
+
+      {markdown && !source ? (
+        <MarkdownRenderer markdown={file.content} interactiveLinks={false} className="min-w-0 px-1" />
+      ) : (
+        <ShikiCodeBlock
+          code={file.content}
+          language={markdown ? "markdown" : file.language || "text"}
+          horizontalScroll={sourceScroll}
+        />
+      )}
+    </div>
+  );
+}
+
+export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTabProps) {
   const { t } = useUiPrefs();
 
-  if (dock.openFile) {
-    return (
-      <div className="space-y-2.5 text-[var(--qio-font-xs)]">
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--qio-line-subtle)]">
-          <button
-            type="button"
-            onClick={dock.closeFile}
-            className="h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] cursor-pointer shrink-0"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>{t("Back", "返回")}</span>
-          </button>
-          <span className="font-mono text-[11px] text-[var(--qio-text)] truncate flex-1 text-right">
-            {dock.openFile.rel_path}
-          </span>
-        </div>
+  const [openTabs, setOpenTabs] = useState<FileTab[]>(() =>
+    restoredTabs?.openTabs ?? (dock.openFile ? [{ file: dock.openFile, source: false, sourceScroll: { left: 0 } }] : []),
+  );
+  const [selectedPath, setSelectedPath] = useState<string | null>(() =>
+    restoredTabs ? restoredTabs.selectedPath : dock.openFile?.rel_path ?? null,
+  );
+  // Undefined follows a pre-opened file. Once the user acts, a delayed response
+  // may add its tab, but must not steal selection from a later action.
+  const desiredPath = useRef<string | null | undefined>(restoredTabs?.selectedPath);
+  const activeTab = openTabs.find(({ file }) => file.rel_path === selectedPath);
 
-        {dock.openFile.truncated && (
-          <div className="rounded-[var(--qio-radius-md)] bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] px-2.5 py-1.5 text-[11px]">
-            {t(
-              "File preview truncated to 128 KB.",
-              "文件内容较大，预览已截断为前 128 KB。"
-            )}
-          </div>
-        )}
+  const tabStrip = useRef<HTMLDivElement>(null);
+  const selectedTab = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const strip = tabStrip.current;
+    const tab = selectedTab.current;
+    if (!strip || !tab) return;
+    const viewport = strip.getBoundingClientRect();
+    const bounds = tab.getBoundingClientRect();
+    // Keep the whole selected tab, including its close button, visible without
+    // scrolling the surrounding inspector or cancelling the user's own scroll.
+    if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
+    else if (bounds.right > viewport.right) strip.scrollLeft += bounds.right - viewport.right;
+  }, [selectedPath]);
 
-        <ShikiCodeBlock
-          code={dock.openFile.content}
-          language={dock.openFile.language || "text"}
-        />
-      </div>
-    );
+  useEffect(() => {
+    const file = dock.openFile;
+    if (!file) return;
+    setOpenTabs((tabs) => {
+      const previous = tabs.find((item) => item.file.rel_path === file.rel_path);
+      if (!previous) return [...tabs, { file, source: false, sourceScroll: { left: 0 } }];
+      if (previous.file === file) return tabs;
+      return tabs.map((item) => item === previous ? { ...item, file } : item);
+    });
+    if (desiredPath.current === undefined || desiredPath.current === file.rel_path) {
+      setSelectedPath(file.rel_path);
+    }
+  }, [dock.openFile]);
+
+  useLayoutEffect(() => {
+    onRememberTabs?.({ openTabs, selectedPath });
+  }, [onRememberTabs, openTabs, selectedPath]);
+
+  function chooseFile(path: string) {
+    desiredPath.current = path;
+    if (openTabs.some(({ file }) => file.rel_path === path)) {
+      setSelectedPath(path);
+    } else {
+      void dock.readFile(path);
+    }
+  }
+
+  function browseFiles() {
+    desiredPath.current = null;
+    setSelectedPath(null);
+    if (dock.openFile) dock.closeFile();
+  }
+
+  function closeTab(path: string) {
+    const index = openTabs.findIndex(({ file }) => file.rel_path === path);
+    if (index < 0) return;
+    const remaining = openTabs.filter(({ file }) => file.rel_path !== path);
+    setOpenTabs(remaining);
+    if (selectedPath === path) {
+      const next = remaining[Math.min(index, remaining.length - 1)]?.file.rel_path ?? null;
+      desiredPath.current = next;
+      setSelectedPath(next);
+    }
+    if (dock.openFile?.rel_path === path) dock.closeFile();
   }
 
   const parentDir = dock.currentDir
@@ -58,63 +178,128 @@ export function FilesDockTab({ dock }: FilesDockTabProps) {
     : null;
 
   return (
-    <div className="space-y-2 text-[var(--qio-font-xs)]">
-      <div className="flex items-center justify-between gap-2 px-1">
-        <div className="flex items-center gap-1 min-w-0 font-mono text-[11px] text-[var(--qio-secondary)]">
-          {parentDir !== null && (
-            <button
-              type="button"
-              onClick={() => void dock.listFiles(parentDir || null)}
-              title={t("Parent directory", "上一级目录")}
-              className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] cursor-pointer shrink-0"
-            >
-              <ChevronUp className="w-3.5 h-3.5" />
-            </button>
-          )}
-          <span className="truncate">/{dock.currentDir || ""}</span>
+    <div className="min-w-0 space-y-2 text-[var(--qio-font-xs)]">
+      {openTabs.length > 0 && (
+        <div className="flex min-w-0 items-center gap-1 border-b border-[var(--qio-line-subtle)] pb-1">
+          <div ref={tabStrip} role="group" aria-label={t("Open files", "已打开文件")} className="flex min-w-0 flex-1 gap-1 overflow-x-auto qio-scrollbar">
+            {openTabs.map(({ file }) => {
+              const path = file.rel_path;
+              const active = path === selectedPath;
+              const name = path.split("/").at(-1) || path;
+              return (
+                <div key={path} ref={active ? selectedTab : undefined} className={`inline-flex max-w-44 shrink-0 items-center gap-0.5 rounded-[var(--qio-radius-sm)] ${active ? "bg-[var(--qio-selection)] text-[var(--qio-text)]" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)]"}`}>
+                  <button
+                    type="button"
+                    aria-label={path}
+                    aria-pressed={active}
+                    title={path}
+                    onClick={() => chooseFile(path)}
+                    onAuxClick={(event) => {
+                      if (event.button === 1) {
+                        event.preventDefault();
+                        closeTab(path);
+                      }
+                    }}
+                    className="min-w-0 truncate rounded-[var(--qio-radius-sm)] py-1 pl-2 pr-0.5 [@media(pointer:coarse)]:min-h-11 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                  >
+                    {name}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t(`Close ${path}`, `关闭 ${path}`)}
+                    onClick={() => closeTab(path)}
+                    className="mr-0.5 inline-flex h-5 w-5 shrink-0 [@media(pointer:coarse)]:size-11 [@media(pointer:coarse)]:m-0 active:bg-[var(--qio-action-hover)] items-center justify-center rounded-[var(--qio-radius-sm)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            aria-label={t("Browse files", "浏览文件")}
+            title={t("Browse files", "浏览文件")}
+            onClick={browseFiles}
+            className="inline-flex h-6 w-6 shrink-0 [@media(pointer:coarse)]:size-11 active:bg-[var(--qio-action-hover)] items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => void dock.listFiles(dock.currentDir || null)}
-          aria-label={t("Refresh files", "刷新文件列表")}
-          className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] cursor-pointer shrink-0"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-        </button>
-      </div>
-
-      {dock.files.length === 0 ? (
-        <div className="py-10 text-center text-[var(--qio-muted)]">
-          {t("No files listed (or non-local workspace).", "暂无可浏览的工作区文件。")}
-        </div>
+      )}
+      {activeTab ? (
+        <FilePreview
+          key={activeTab.file.rel_path}
+          file={activeTab.file}
+          onBack={browseFiles}
+          source={activeTab.source}
+          sourceScroll={activeTab.sourceScroll}
+          onSourceChange={(source) =>
+            setOpenTabs((tabs) => tabs.map((tab) =>
+              tab.file.rel_path === activeTab.file.rel_path ? { ...tab, source } : tab,
+            ))
+          }
+        />
       ) : (
-        <div className="space-y-0.5">
-          {dock.files.map((entry) => (
-            <button
-              key={entry.rel_path}
-              type="button"
-              onClick={() =>
-                entry.is_dir
-                  ? void dock.listFiles(entry.rel_path)
-                  : void dock.readFile(entry.rel_path)
-              }
-              className="w-full px-2.5 py-1.5 rounded-[var(--qio-radius-md)] hover:bg-[var(--qio-hover)] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
-            >
-              <span className="inline-flex items-center gap-2 min-w-0">
-                {entry.is_dir ? (
-                  <Folder className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
-                ) : (
-                  <FileCode2 className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
-                )}
-                <span className="font-mono text-[var(--qio-text)] truncate">{entry.name}</span>
-              </span>
-              {!entry.is_dir && (
-                <span className="font-mono text-[10.5px] text-[var(--qio-muted)] shrink-0">
-                  {formatBytes(entry.size_bytes)}
-                </span>
+        <div aria-label={t("File browser", "文件浏览")} role="group" className="space-y-2">
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="flex items-center gap-1 min-w-0 font-mono text-[11px] text-[var(--qio-secondary)]">
+              {parentDir !== null && (
+                <button
+                  type="button"
+                  onClick={() => void dock.listFiles(parentDir || null)}
+                  title={t("Parent directory", "上一级目录")}
+                  className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] cursor-pointer shrink-0"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
               )}
+              <span className="truncate">/{dock.currentDir || ""}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void dock.listFiles(dock.currentDir || null)}
+              aria-label={t("Refresh files", "刷新文件列表")}
+              className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
             </button>
-          ))}
+          </div>
+
+          {dock.files.length === 0 ? (
+            <div className="py-10 text-center text-[var(--qio-muted)]">
+              {t("No files listed (or non-local workspace).", "暂无可浏览的工作区文件。")}
+            </div>
+          ) : (
+            <div className="space-y-0.5">
+              {dock.files.map((entry) => (
+                <button
+                  key={entry.rel_path}
+                  type="button"
+                  onClick={() =>
+                    entry.is_dir
+                      ? void dock.listFiles(entry.rel_path)
+                      : chooseFile(entry.rel_path)
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-[var(--qio-radius-md)] hover:bg-[var(--qio-hover)] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    {entry.is_dir ? (
+                      <Folder className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
+                    ) : (
+                      <FileCode2 className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
+                    )}
+                    <span className="font-mono text-[var(--qio-text)] truncate">{entry.name}</span>
+                  </span>
+                  {!entry.is_dir && (
+                    <span className="font-mono text-[10.5px] text-[var(--qio-muted)] shrink-0">
+                      {formatBytes(entry.size_bytes)}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>

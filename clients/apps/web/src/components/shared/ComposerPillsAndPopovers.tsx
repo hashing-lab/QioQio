@@ -73,90 +73,87 @@ export function PastePillsRow({ pills, onRemovePill }: PastePillsRowProps) {
   );
 }
 
-export interface TriggerPopoverProps {
-  trigger: ComposerTrigger | null;
-  searchEntries: RemoteWorkspaceEntry[];
-  slashCommands: readonly SlashCommandDef[];
-  onSelectMention: (name: string, entry?: RemoteWorkspaceEntry) => void;
-  onSelectSlash: (commandName: string) => void;
+export type ComposerCandidate =
+  | { key: string; kind: "mention"; entry: RemoteWorkspaceEntry }
+  | { key: string; kind: "slash"; command: SlashCommandDef };
+
+export function getComposerCandidates(
+  trigger: ComposerTrigger,
+  entries: readonly RemoteWorkspaceEntry[],
+  commands: readonly SlashCommandDef[],
+): ComposerCandidate[] {
+  if (trigger.kind === "slash") {
+    return filterSlashCommands(commands, trigger.query).map((command) => ({
+      key: command.name, kind: "slash", command,
+    }));
+  }
+  const query = trigger.query.trim().toLowerCase();
+  return entries
+    .filter((entry) =>
+      !query || entry.name.toLowerCase().includes(query) ||
+      (entry.description ?? "").toLowerCase().includes(query),
+    )
+    .slice(0, 20)
+    .map((entry, i) => ({ key: `${entry.kind}:${entry.name}:${i}`, kind: "mention", entry }));
+}
+
+interface TriggerPopoverProps {
+  kind: ComposerTrigger["kind"];
+  listId: string;
+  candidates: readonly ComposerCandidate[];
+  activeIndex: number;
+  onChoose: (candidate: ComposerCandidate) => void;
+  emptyMessage: string;
+  label: string;
 }
 
 export function TriggerPopover({
-  trigger,
-  searchEntries,
-  slashCommands,
-  onSelectMention,
-  onSelectSlash,
+  kind, listId, candidates, activeIndex, onChoose, emptyMessage, label,
 }: TriggerPopoverProps) {
-  if (!trigger) return null;
-
-  if (trigger.kind === "mention") {
-    const q = trigger.query.trim().toLowerCase();
-    const filtered = q
-      ? searchEntries.filter(
-          (e) =>
-            e.name.toLowerCase().includes(q) || (e.description ?? "").toLowerCase().includes(q)
-        )
-      : searchEntries.slice(0, 20);
-
-    return (
-      <div className="absolute bottom-full left-0 right-0 mb-2 max-h-56 overflow-y-auto qio-scrollbar rounded-xl border border-[var(--qio-line)] bg-[var(--qio-raised)] shadow-lg p-1.5 z-30">
-        <div className="px-2 py-1 text-[11px] font-medium text-[var(--qio-muted)]">
-          Files & Skills ({filtered.length})
-        </div>
-        {filtered.length === 0 ? (
-          <div className="px-2 py-2 text-xs text-[var(--qio-muted)]">No matching entries</div>
-        ) : (
-          filtered.slice(0, 20).map((entry) => (
+  return (
+    <div className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-56 overflow-y-auto qio-scrollbar rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-raised)] shadow-lg p-1.5">
+      <div className="px-2 py-1 text-[11px] font-medium text-[var(--qio-muted)]">
+        {label}{kind === "mention" ? ` (${candidates.length})` : ""}
+      </div>
+      <div id={listId} role="listbox" aria-label={label}>
+        {candidates.map((candidate, index) => {
+          const entry = candidate.kind === "mention" ? candidate.entry : undefined;
+          const active = index === activeIndex;
+          return (
             <button
-              key={`${entry.kind}:${entry.name}`}
+              key={candidate.key}
+              id={`${listId}-${index}`}
+              role="option"
+              aria-selected={active}
               type="button"
-              onClick={() => onSelectMention(entry.name, entry)}
-              className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs hover:bg-[var(--qio-hover)] cursor-pointer"
+              tabIndex={-1}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onChoose(candidate)}
+              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--qio-radius-md)] text-left text-xs hover:bg-[var(--qio-hover)] cursor-pointer ${active ? "bg-[var(--qio-selection)]" : ""}`}
             >
-              <span className="inline-flex items-center gap-1.5 min-w-0">
-                {entry.kind === "skill" ? (
+              <span className="inline-flex items-center gap-1.5 min-w-0 font-mono text-[var(--qio-text)]">
+                {candidate.kind === "slash" ? (
+                  <Terminal className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
+                ) : entry?.kind === "skill" ? (
                   <Sparkles className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
                 ) : (
                   <FileText className="w-3.5 h-3.5 text-[var(--qio-secondary)] shrink-0" />
                 )}
-                <span className="font-mono text-[var(--qio-text)] truncate">{entry.name}</span>
-              </span>
-              {entry.source && (
-                <span className="text-[10px] font-mono text-[var(--qio-muted)] shrink-0">
-                  {entry.source}
+                <span className="truncate">
+                  {candidate.kind === "slash" ? `/${candidate.command.name}` : candidate.entry.name}
                 </span>
-              )}
+              </span>
+              {candidate.kind === "slash" ? (
+                <span className="text-[var(--qio-secondary)] truncate">{candidate.command.description}</span>
+              ) : entry?.source ? (
+                <span className="text-[10px] font-mono text-[var(--qio-muted)] shrink-0">{entry.source}</span>
+              ) : null}
             </button>
-          ))
-        )}
+          );
+        })}
       </div>
-    );
-  }
-
-  const matchedSlash = filterSlashCommands(slashCommands, trigger.query);
-  return (
-    <div className="absolute bottom-full left-0 right-0 mb-2 max-h-56 overflow-y-auto qio-scrollbar rounded-xl border border-[var(--qio-line)] bg-[var(--qio-raised)] shadow-lg p-1.5 z-30">
-      <div className="px-2 py-1 text-[11px] font-medium text-[var(--qio-muted)]">
-        Slash Commands
-      </div>
-      {matchedSlash.length === 0 ? (
-        <div className="px-2 py-2 text-xs text-[var(--qio-muted)]">No matching commands</div>
-      ) : (
-        matchedSlash.map((cmd) => (
-          <button
-            key={cmd.name}
-            type="button"
-            onClick={() => onSelectSlash(cmd.name)}
-            className="w-full flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg text-left text-xs hover:bg-[var(--qio-hover)] cursor-pointer"
-          >
-            <span className="inline-flex items-center gap-1.5 font-mono font-medium text-[var(--qio-text)]">
-              <Terminal className="w-3.5 h-3.5 text-[var(--qio-accent)]" />
-              <span>/{cmd.name}</span>
-            </span>
-            <span className="text-[var(--qio-secondary)] truncate">{cmd.description}</span>
-          </button>
-        ))
+      {candidates.length === 0 && (
+        <div role="status" className="px-2 py-2 text-xs text-[var(--qio-muted)]">{emptyMessage}</div>
       )}
     </div>
   );

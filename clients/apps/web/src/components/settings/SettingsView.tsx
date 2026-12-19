@@ -3,6 +3,7 @@ import type { DeviceRole } from "@qioqio/protocol";
 import {
   ArrowLeft,
   Bot,
+  Check,
   Cpu,
   Globe,
   Monitor,
@@ -11,8 +12,9 @@ import {
   RefreshCw,
   Search,
   Server,
+  X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useUiPrefs, WEB_THEME_OPTIONS } from "../../hooks/useThemeAndLocale";
 import {
   ExtensionsSettingsSection,
@@ -43,6 +45,14 @@ export function SettingsView({
   const { theme, setTheme, locale, toggleLocale, t } = useUiPrefs();
   const [tab, setTab] = useState<WebSettingsTab>("preferences");
   const [navQuery, setNavQuery] = useState("");
+  const themeLabelId = useId();
+  const navSearch = useRef<HTMLInputElement>(null);
+
+  function clearNavSearch() {
+    setNavQuery("");
+    navSearch.current?.focus({ preventScroll: true });
+  }
+
   const isAdmin = role === "admin";
 
   useEffect(() => {
@@ -77,19 +87,43 @@ export function SettingsView({
               <span>{t("Back", "返回对话")}</span>
             </button>
           </div>
-          <div className="px-3 pb-2">
-            <div className="h-8 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] flex items-center gap-1.5">
+          <div className="shrink-0 px-3 pb-2">
+            <div className="h-8 px-2 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] flex items-center gap-1.5 focus-within:border-[var(--qio-focus)]">
               <Search className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
               <input
+                ref={navSearch}
                 type="search"
+                aria-label={t("Search settings", "搜索设置项")}
                 value={navQuery}
                 onChange={(e) => setNavQuery(e.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && navQuery && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    clearNavSearch();
+                  }
+                }}
                 placeholder={t("Search settings…", "搜索设置项…")}
-                className="w-full bg-transparent text-[var(--qio-font-xs)] text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[length:var(--qio-font-xs)] text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none [&::-webkit-search-cancel-button]:hidden"
               />
+              {navQuery && (
+                <button
+                  type="button"
+                  aria-label={t("Clear search", "清除搜索")}
+                  onClick={clearNavSearch}
+                  className="h-6 w-6 shrink-0 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
-          <nav className="flex-1 overflow-y-auto qio-scrollbar px-2 py-1 space-y-0.5">
+          <nav aria-label={t("Settings sections", "设置分类")} className="min-h-0 flex-1 overflow-y-auto qio-scrollbar px-2 py-1 space-y-0.5">
+            {filteredNav.length === 0 && (
+              <p role="status" className="px-2.5 py-2 text-[length:var(--qio-font-xs)] text-[var(--qio-secondary)]">
+                {t("No matching settings.", "没有匹配的设置项")}
+              </p>
+            )}
             {filteredNav.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;
@@ -98,6 +132,7 @@ export function SettingsView({
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
+                  aria-current={active ? "page" : undefined}
                   className={`w-full h-8 px-2.5 rounded-[var(--qio-radius-md)] flex items-center gap-2 text-[var(--qio-font-sm)] transition-colors cursor-pointer ${
                     active
                       ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
@@ -173,16 +208,17 @@ export function SettingsView({
             {tab === "preferences" && (
               <div className="space-y-5 text-[var(--qio-font-xs)]">
                 <section className="space-y-2.5">
-                  <div className="font-semibold text-[var(--qio-text)]">
+                  <div id={themeLabelId} className="font-semibold text-[var(--qio-text)]">
                     {t("Brand Theme", "主题配色")}
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <div role="group" aria-labelledby={themeLabelId} className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                     {WEB_THEME_OPTIONS.map((opt) => (
                       <button
                         key={opt.id}
                         type="button"
+                        aria-pressed={theme === opt.id}
                         onClick={() => setTheme(opt.id)}
-                        className={`rounded-[12px] border p-3 text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
+                        className={`rounded-[var(--qio-radius-lg)] border p-2.5 text-left flex items-center gap-2 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
                           theme === opt.id
                             ? "border-[var(--qio-accent)] bg-[var(--qio-selection)] font-medium"
                             : "border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)]"
@@ -192,7 +228,10 @@ export function SettingsView({
                           className="w-5 h-5 rounded-full border border-[var(--qio-line)] shrink-0"
                           style={{ background: opt.swatch }}
                         />
-                        <span className="truncate">{t(opt.labelEn, opt.labelZh)}</span>
+                        <span className="min-w-0 flex-1 break-words">{t(opt.labelEn, opt.labelZh)}</span>
+                        <span aria-hidden="true" className="inline-flex h-4 w-4 shrink-0 text-[var(--qio-accent)]">
+                          {theme === opt.id && <Check className="h-4 w-4" />}
+                        </span>
                       </button>
                     ))}
                   </div>

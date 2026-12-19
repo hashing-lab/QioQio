@@ -3,8 +3,10 @@ import {
   Archive, ArrowUpDown, CalendarClock, Check, ChevronDown, ChevronRight, Folder, Globe,
   Layers, Palette, PanelLeftClose, Pin, Search, Settings, ShieldAlert, SquarePen, X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useUiPrefs, WEB_THEME_OPTIONS } from "../../hooks/useThemeAndLocale";
+import { ConversationConfirmation } from "../shared/ConversationConfirmation";
 import { ThreadRowMenu } from "../shared/ThreadRowMenu";
 import { QioQioWordmark } from "../ui/BrandMark";
 import { BubbleDivider, BubbleMenuRow, BubbleSectionLabel, FloatingPopover } from "../ui/FloatingMenu";
@@ -23,7 +25,7 @@ export interface DesktopSidebarProps {
   onUpdateThreadMeta?: (
     threadId: string,
     update: { title?: string | null; pinned?: boolean | null; archived?: boolean | null }
-  ) => void;
+  ) => Promise<boolean>;
   onDeleteThread?: (threadId: string) => void;
 }
 
@@ -48,6 +50,16 @@ export function DesktopSidebar({
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [range, setRange] = useState<{ anchor: string; end: string; scope: string } | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const archiveTrigger = useRef<HTMLButtonElement>(null);
+  const archiveMenuItem = useRef<HTMLButtonElement>(null);
+  const batchInProgress = useRef(false);
+  const [archiveConfirmation, setArchiveConfirmation] = useState<{ scope: string; ids: string[]; opener: HTMLButtonElement | null } | null>(null);
+  const [archiveMenu, setArchiveMenu] = useState<{
+    scope: string; x: number; y: number; opener: HTMLButtonElement;
+  } | null>(null);
+  const [archiveResult, setArchiveResult] = useState<"sending" | { sent: number; failed: number } | null>(null);
 
   const activeThreads = useMemo(() => threads.filter((th) => !th.archived), [threads]);
   const archivedThreads = useMemo(() => threads.filter((th) => Boolean(th.archived)), [threads]);
@@ -86,18 +98,104 @@ export function DesktopSidebar({
     return { pinnedList: pinned, grouped: Array.from(map.entries()) };
   }, [activeThreads, onlyPending, selectedProject, sortBy, t]);
 
+  // Use the rendered order, not the server collection order: pinned rows
+  // appear first and project groups can reorder otherwise adjacent rows.
+  const visibleThreadIds = pinnedList.concat(grouped.flatMap(([, items]) => items)).map(({ id }) => id);
+  const selectionScope = JSON.stringify([canInteract, activeThreadId, visibleThreadIds]);
+  const currentRange = range?.scope === selectionScope ? range : null;
+  useEffect(() => {
+    setRange((previous) => previous?.scope === selectionScope ? previous : null);
+    setArchiveConfirmation((previous) => previous?.scope === selectionScope ? previous : null);
+    setArchiveMenu((previous) => previous?.scope === selectionScope ? previous : null);
+  }, [selectionScope]);
+  const rangeStart = currentRange ? visibleThreadIds.indexOf(currentRange.anchor) : -1;
+  const rangeEnd = currentRange ? visibleThreadIds.indexOf(currentRange.end) : -1;
+  const selectedIds = new Set(
+    rangeStart < 0 || rangeEnd < 0 ? [] :
+      visibleThreadIds.slice(Math.min(rangeStart, rangeEnd), Math.max(rangeStart, rangeEnd) + 1),
+  );
+
+  function selectRange(threadId: string) {
+    const anchor = currentRange?.anchor ??
+      (activeThreadId !== null && visibleThreadIds.includes(activeThreadId) ? activeThreadId : threadId);
+    setRange({ anchor, end: threadId, scope: selectionScope });
+  }
+
+  function clearRange(restoreFocus = false) {
+    setArchiveMenu(null);
+    if (restoreFocus && currentRange) {
+      Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("[data-thread-target]") ?? [])
+        .find((button) => button.dataset.threadTarget === currentRange.end)
+        ?.focus({ preventScroll: true });
+    }
+    setRange(null);
+  }
+
+  const pendingArchive = canInteract && onUpdateThreadMeta && archiveConfirmation?.scope === selectionScope
+    ? archiveConfirmation : null;
+
+  const canArchiveRange = Boolean(onUpdateThreadMeta) && selectedIds.size > 1 && archiveResult !== "sending";
+  const menu = canArchiveRange && archiveMenu?.scope === selectionScope ? archiveMenu : null;
+
+  useEffect(() => {
+    if (!menu) return;
+    archiveMenuItem.current?.focus({ preventScroll: true });
+    function closeOutside(event: PointerEvent) {
+      if (!archiveMenuItem.current?.contains(event.target as Node)) setArchiveMenu(null);
+    }
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [menu]);
+
+  function showArchiveMenu(opener: HTMLButtonElement, x: number, y: number) {
+    setArchiveMenu({
+      scope: selectionScope,
+      x: Math.max(8, Math.min(x, window.innerWidth - 184)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 48)),
+      opener,
+    });
+  }
+
+  function confirmRange(opener: HTMLButtonElement | null) {
+    setArchiveMenu(null);
+    setArchiveConfirmation({ scope: selectionScope, ids: [...selectedIds], opener });
+  }
+
+  async function archiveSelected() {
+    if (!pendingArchive || !onUpdateThreadMeta || batchInProgress.current) return;
+    batchInProgress.current = true;
+    setArchiveConfirmation(null);
+    clearRange();
+    setArchiveResult("sending");
+    let sent = 0;
+    let failed = 0;
+    for (const id of pendingArchive.ids) {
+      try {
+        if (await onUpdateThreadMeta(id, { archived: true })) sent += 1;
+        else failed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    batchInProgress.current = false;
+    // The existing action reports transport submission, not a server acknowledgement.
+    setArchiveResult({ sent, failed });
+  }
+
   const totalPending = activeThreads.reduce((acc, th) => acc + th.pending_approval_count, 0);
 
   const commitRename = (threadId: string) => {
     const trimmed = renameDraft.trim();
     if (trimmed && onUpdateThreadMeta) {
-      onUpdateThreadMeta(threadId, { title: trimmed });
+      void onUpdateThreadMeta(threadId, { title: trimmed });
     }
     setRenamingId(null);
   };
 
   const renderRow = (thread: RemoteThreadSummary) => {
     const active = thread.id === activeThreadId;
+    const canRangeSelect = canInteract && !thread.archived;
+    const rangeSelected = selectedIds.has(thread.id);
     const hasPending = thread.pending_approval_count > 0;
     const isRenaming = renamingId === thread.id;
 
@@ -142,15 +240,43 @@ export function DesktopSidebar({
       <div
         key={thread.id}
         className={`group/row w-full rounded-[var(--qio-radius-md)] px-2 py-[6px] transition-colors flex items-center justify-between gap-1 ${
-          active
-            ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
+          active || rangeSelected
+            ? `bg-[var(--qio-selection)] text-[var(--qio-text)] ${active ? "font-medium" : ""}`
             : "text-[var(--qio-text)] hover:bg-[var(--qio-hover)]"
         }`}
       >
         <button
           type="button"
-          onClick={() => onSelectThread(thread.id)}
-          className="min-w-0 flex-1 text-left flex items-center gap-2 cursor-pointer"
+          data-thread-target={thread.id}
+          aria-current={active ? "true" : undefined}
+          aria-pressed={canRangeSelect && selectedIds.size > 0 ? rangeSelected : undefined}
+          onClick={(event) => {
+            if (canRangeSelect && event.shiftKey) {
+              selectRange(thread.id);
+              return;
+            }
+            clearRange();
+            onSelectThread(thread.id);
+          }}
+          onContextMenu={(event) => {
+            if (!canArchiveRange || !rangeSelected) return;
+            event.preventDefault();
+            showArchiveMenu(event.currentTarget, event.clientX, event.clientY);
+          }}
+          onKeyDown={(event) => {
+            if (canArchiveRange && rangeSelected &&
+                (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) {
+              event.preventDefault();
+              const rect = event.currentTarget.getBoundingClientRect();
+              showArchiveMenu(event.currentTarget, rect.left + 8, rect.bottom + 2);
+              return;
+            }
+            if (canRangeSelect && event.shiftKey && (event.key === "Enter" || event.key === " ")) {
+              event.preventDefault();
+              selectRange(thread.id);
+            }
+          }}
+          className="min-w-0 flex-1 text-left flex items-center gap-2 rounded-[var(--qio-radius-sm)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
         >
           {hasPending ? (
             <span
@@ -174,6 +300,7 @@ export function DesktopSidebar({
         </button>
 
         <div className="flex items-center gap-0.5 shrink-0">
+          {rangeSelected && <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--qio-accent)]" />}
           {hasPending ? (
             <span className="px-1.5 py-0.5 rounded-full bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] text-[10.5px] font-mono">
               {thread.pending_approval_count}
@@ -183,19 +310,22 @@ export function DesktopSidebar({
               {thread.updated_at}
             </span>
           )}
-          <ThreadRowMenu
-            thread={thread}
-            canInteract={canInteract && Boolean(onUpdateThreadMeta)}
-            onStartRename={() => {
-              setRenameDraft(thread.title);
-              setRenamingId(thread.id);
-            }}
-            onTogglePin={() => onUpdateThreadMeta?.(thread.id, { pinned: !thread.pinned })}
-            onToggleArchive={() =>
-              onUpdateThreadMeta?.(thread.id, { archived: !thread.archived })
-            }
-            onDelete={() => onDeleteThread?.(thread.id)}
-          />
+          {selectedIds.size === 0 && (
+            <ThreadRowMenu
+              thread={thread}
+              canInteract={canInteract && Boolean(onUpdateThreadMeta)}
+              onStartRename={() => {
+                clearRange();
+                setRenameDraft(thread.title);
+                setRenamingId(thread.id);
+              }}
+              onTogglePin={() => void onUpdateThreadMeta?.(thread.id, { pinned: !thread.pinned })}
+              onToggleArchive={() =>
+                void onUpdateThreadMeta?.(thread.id, { archived: !thread.archived })
+              }
+              onDelete={() => onDeleteThread?.(thread.id)}
+            />
+          )}
         </div>
       </div>
     );
@@ -356,8 +486,104 @@ export function DesktopSidebar({
         </div>
       </div>
 
+      {selectedIds.size > 0 && (
+        <div className="mx-2 mb-1 flex shrink-0 items-center justify-between gap-2 rounded-[var(--qio-radius-md)] bg-[var(--qio-sunken)] px-2 py-1 text-[var(--qio-font-xs)] text-[var(--qio-secondary)]">
+          <span role="status">{t(`${selectedIds.size} selected`, `已选 ${selectedIds.size} 条`)}</span>
+          <div className="flex flex-wrap items-center justify-end gap-1">
+            <button
+              type="button"
+              onClick={() => clearRange(true)}
+              className="rounded-[var(--qio-radius-sm)] px-1.5 py-1 text-[var(--qio-text)] hover:bg-[var(--qio-hover)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+            >
+              {t("Clear selection", "清除选择")}
+            </button>
+            {onUpdateThreadMeta && selectedIds.size > 1 && (
+              <button
+                ref={archiveTrigger}
+                type="button"
+                disabled={archiveResult === "sending"}
+                onClick={() => confirmRange(archiveTrigger.current)}
+                className="inline-flex items-center gap-1 rounded-[var(--qio-radius-sm)] bg-[var(--qio-raised)] px-1.5 py-1 text-[var(--qio-text)] hover:bg-[var(--qio-hover)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] disabled:opacity-50 cursor-pointer"
+              >
+                <Archive className="h-3 w-3" />
+                {t("Archive selected", "归档所选")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {menu && createPortal(
+        <div
+          role="menu"
+          aria-label={t("Selected conversation actions", "所选会话操作")}
+          style={{ left: menu.x, top: menu.y }}
+          className="fixed z-50 w-44 rounded-[var(--qio-radius-bubble)] border border-[var(--qio-line)] bg-[var(--qio-raised)] p-1 shadow-[var(--qio-shadow-bubble)]"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setArchiveMenu(null);
+              menu.opener.focus({ preventScroll: true });
+            } else if (event.key === "Tab") {
+              event.preventDefault();
+              setArchiveMenu(null);
+              menu.opener.focus({ preventScroll: true });
+            }
+          }}
+        >
+          <button
+            ref={archiveMenuItem}
+            type="button"
+            role="menuitem"
+            onClick={() => confirmRange(menu.opener)}
+            className="flex min-h-7 w-full items-center gap-2 rounded-[var(--qio-radius-bubble-row)] px-2.5 py-1 text-left text-[var(--qio-font-xs)] text-[var(--qio-text)] hover:bg-[var(--qio-action-hover)] focus-visible:bg-[var(--qio-selection)] focus-visible:outline-none cursor-pointer"
+          >
+            <Archive className="h-3.5 w-3.5" />
+            {t("Archive selected", "归档所选")}
+          </button>
+        </div>,
+        document.body,
+      )}
+      {pendingArchive && (
+        <ConversationConfirmation
+          headline={t(`Archive ${pendingArchive.ids.length} conversations?`, `归档 ${pendingArchive.ids.length} 条会话？`)}
+          description={t("These conversations will move to Archived. You can restore them later.", "这些会话将移到「已归档」，之后可恢复。")}
+          confirmLabel={t(`Archive ${pendingArchive.ids.length} conversations`, `归档 ${pendingArchive.ids.length} 条会话`)}
+          opener={pendingArchive.opener}
+          onClose={() => setArchiveConfirmation(null)}
+          onConfirm={() => void archiveSelected()}
+        />
+      )}
+      {archiveResult && (
+        <div role="status" className="mx-2 mb-1 rounded-[var(--qio-radius-md)] bg-[var(--qio-sunken)] px-2 py-1.5 text-[var(--qio-font-xs)] text-[var(--qio-secondary)]">
+          {archiveResult === "sending" ? (
+            <span>{t("Sending archive requests…", "正在发送归档请求…")}</span>
+          ) : (
+            <>
+              {archiveResult.sent > 0 && (
+                <p>{t(`Archive requests sent: ${archiveResult.sent}. Archiving is not yet confirmed.`, `已发送 ${archiveResult.sent} 条归档请求，尚未确认完成。`)}</p>
+              )}
+              {archiveResult.failed > 0 && (
+                <p className="text-[var(--qio-warning)]">{t(`Could not send ${archiveResult.failed} archive requests.`, `${archiveResult.failed} 条归档请求未能发送。`)}</p>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {/* Scrollable Thread List */}
-      <div className="flex-1 min-h-0 overflow-y-auto qio-scrollbar px-2 py-1 space-y-3">
+      <div
+        ref={listRef}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && selectedIds.size > 0 && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            event.stopPropagation();
+            clearRange();
+          }
+        }}
+        className="flex-1 min-h-0 overflow-y-auto qio-scrollbar px-2 py-1 space-y-3"
+      >
         {pinnedList.length > 0 && (
           <div className="space-y-0.5">
             <div className="px-2 py-1 flex items-center gap-1.5 text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)]">

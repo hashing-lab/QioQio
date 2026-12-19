@@ -1,13 +1,15 @@
-import { Check, Copy } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Check, CircleAlert, Copy } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ThemedToken } from "shiki/core";
 import { normalizeShikiLanguage, tokenizeWithShiki } from "./shikiHighlighter";
+import { useClipboardFeedback } from "./useClipboardFeedback";
 
 export interface ShikiCodeBlockProps {
   code: string;
   language?: string;
   showLineNumbers?: boolean;
   maxHeightPx?: number;
+  horizontalScroll?: { left: number };
 }
 
 function readResolvedDark(): boolean {
@@ -57,10 +59,16 @@ export function ShikiCodeBlock({
   language,
   showLineNumbers = true,
   maxHeightPx,
+  horizontalScroll,
 }: ShikiCodeBlockProps) {
   const isDark = usePrefersDark();
   const [tokens, setTokens] = useState<ThemedToken[][] | null>(null);
-  const [copied, setCopied] = useState(false);
+  const { feedback, copy } = useClipboardFeedback();
+  const result = feedback?.result;
+  const viewport = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (horizontalScroll && viewport.current) viewport.current.scrollLeft = horizontalScroll.left;
+  }, [horizontalScroll]);
   const normalizedLang = normalizeShikiLanguage(language);
 
   useEffect(() => {
@@ -75,36 +83,42 @@ export function ShikiCodeBlock({
     };
   }, [code, normalizedLang, isDark]);
 
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard?.writeText(code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Ignore clipboard failures in restricted contexts.
-    }
-  };
-
   const lines = code.split(/\r?\n/);
 
   return (
-    <div className="rounded-[var(--qio-radius-lg)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] overflow-hidden my-3">
+    <div className="min-w-0 rounded-[var(--qio-radius-lg)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] overflow-hidden my-3">
       <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] text-xs text-[var(--qio-secondary)]">
         <span className="font-mono uppercase tracking-wide text-[11px]">
           {language?.trim() || "text"}
         </span>
         <button
           type="button"
-          onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded hover:bg-[var(--qio-hover)] text-[var(--qio-text)] transition-colors cursor-pointer"
-          aria-label="Copy code"
+          onClick={() => void copy("code", code)}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--qio-radius-sm)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] hover:bg-[var(--qio-hover)] text-[var(--qio-text)] transition-colors cursor-pointer"
+          aria-label={result === "failed" ? "Retry copying code" : "Copy code"}
         >
-          {copied ? <Check className="w-3.5 h-3.5 text-[var(--qio-success)]" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copied ? "Copied" : "Copy"}</span>
+          {result === "copied" ? (
+            <Check className="w-3.5 h-3.5 text-[var(--qio-success)]" />
+          ) : result === "failed" ? (
+            <CircleAlert className="w-3.5 h-3.5 text-[var(--qio-danger)]" />
+          ) : (
+            <Copy className="w-3.5 h-3.5" />
+          )}
+          <span>{result === "copied" ? "Copied" : result === "failed" ? "Retry" : "Copy"}</span>
         </button>
+        <span role="status" className="sr-only">
+          {result === "copied" ? "Code copied." : result === "failed" ? "Copy failed. Try again." : ""}
+        </span>
       </div>
       <div
-        className="overflow-auto qio-scrollbar p-3 font-mono text-xs leading-relaxed"
+        ref={viewport}
+        onScroll={horizontalScroll ? (event) => {
+          horizontalScroll.left = event.currentTarget.scrollLeft;
+        } : undefined}
+        role="region"
+        aria-label={language?.trim() ? `${language.trim()} code` : "Code excerpt"}
+        tabIndex={0}
+        className="min-w-0 overflow-auto qio-scrollbar p-3 font-mono text-xs leading-relaxed focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
         style={maxHeightPx ? { maxHeight: `${maxHeightPx}px` } : undefined}
       >
         <table className="w-full border-collapse">

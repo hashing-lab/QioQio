@@ -9,15 +9,18 @@ import {
   Layers,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { BlackboardDockTab } from "./BlackboardDockTab";
-import { FilesDockTab } from "./FilesDockTab";
+import { FilesDockTab, type FileTabSnapshot } from "./FilesDockTab";
 import { GitDiffDockTab } from "./GitDiffDockTab";
 import { SessionTreeDockTab } from "./SessionTreeDockTab";
 import { TasksDockTab } from "./TasksDockTab";
 
 export type DockTabId = "diff" | "files" | "blackboard" | "tasks" | "tree" | "activity";
+
+// The inspector remembers only a small set of recent conversations in memory.
+const REMEMBERED_FILE_DOCKS = 8;
 
 export interface ThreadDockPanelProps {
   snapshot: RemoteThreadSnapshot | null;
@@ -37,6 +40,18 @@ export function ThreadDockPanel({
   const { t } = useUiPrefs();
   const [tab, setTab] = useState<DockTabId>("diff");
   const threadId = snapshot?.thread.id ?? null;
+
+  const fileTabs = useRef(new Map<string, FileTabSnapshot>());
+  const rememberTabs = useCallback((tabs: FileTabSnapshot) => {
+    if (!threadId) return;
+    const cache = fileTabs.current;
+    cache.delete(threadId);
+    cache.set(threadId, tabs);
+    if (cache.size > REMEMBERED_FILE_DOCKS) {
+      const leastRecent = cache.keys().next();
+      if (!leastRecent.done) cache.delete(leastRecent.value);
+    }
+  }, [threadId]);
 
   useEffect(() => {
     if (!threadId) return;
@@ -110,15 +125,23 @@ export function ThreadDockPanel({
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto qio-scrollbar p-3.5">
+        {threadId && (
+          <div hidden={tab !== "files"}>
+            <FilesDockTab
+              key={threadId}
+              dock={dock}
+              restoredTabs={fileTabs.current.get(threadId)}
+              onRememberTabs={rememberTabs}
+            />
+          </div>
+        )}
         {!snapshot ? (
           <div className="text-[var(--qio-font-xs)] text-[var(--qio-muted)] text-center py-10">
             {t("Select a thread to inspect workspace details.", "选择一个会话以查看工作区详情。")}
           </div>
         ) : tab === "diff" ? (
           <GitDiffDockTab diffs={snapshot.diffs} dock={dock} role={role} compact={compact} />
-        ) : tab === "files" ? (
-          <FilesDockTab dock={dock} />
-        ) : tab === "blackboard" ? (
+        ) : tab === "files" ? null : tab === "blackboard" ? (
           <BlackboardDockTab dock={dock} />
         ) : tab === "tasks" ? (
           <TasksDockTab dock={dock} role={role} />

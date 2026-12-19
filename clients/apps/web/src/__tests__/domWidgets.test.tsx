@@ -1,8 +1,9 @@
 import type { RemoteDiffFile } from "@qioqio/protocol";
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { DiffViewer } from "../dom-widgets/DiffViewer";
 import { MarkdownRenderer } from "../dom-widgets/MarkdownRenderer";
+import { ShikiCodeBlock } from "../dom-widgets/ShikiCodeBlock";
 
 const SAMPLE_DIFF: RemoteDiffFile[] = [
   {
@@ -29,7 +30,13 @@ describe("dom-widgets pure serializable components", () => {
     expect(screen.getByText("src/main.rs")).toBeInTheDocument();
     expect(screen.getByText("let x = 2;")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Side-by-Side" }));
+    const unified = screen.getByRole("button", { name: "Unified" });
+    const split = screen.getByRole("button", { name: "Side-by-Side" });
+    expect(unified).toHaveAttribute("aria-pressed", "true");
+    expect(split).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(split);
+    expect(unified).toHaveAttribute("aria-pressed", "false");
+    expect(split).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("let x = 1;")).toBeInTheDocument();
     expect(screen.getByText("let x = 2;")).toBeInTheDocument();
   });
@@ -44,4 +51,54 @@ describe("dom-widgets pure serializable components", () => {
     expect(link).toHaveAttribute("href", "https://qioqio.dev");
     expect(screen.getByText("fn main() {}")).toBeInTheDocument();
   });
+});
+
+describe("clipboard feedback for preview widgets", () => {
+  it.each(["diff", "code"] as const)("reports a failed %s copy and lets the user retry", async (kind) => {
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const setClipboard = (clipboard: Pick<Clipboard, "writeText"> | undefined) =>
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+    try {
+      setClipboard(undefined);
+      const code = "let label = '样例';";
+      if (kind === "diff") render(<DiffViewer files={SAMPLE_DIFF} />);
+      else render(<ShikiCodeBlock code={code} />);
+      const copy = screen.getByRole("button", { name: /^Copy (code|diff for)/ });
+
+      await act(async () => { fireEvent.click(copy); });
+      expect(await screen.findByText("Copy failed. Try again.")).toBeInTheDocument();
+      expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+
+      const writeText = vi.fn()
+        .mockRejectedValueOnce(new Error("clipboard denied"))
+        .mockResolvedValueOnce(undefined);
+      setClipboard({ writeText });
+      await act(async () => { fireEvent.click(copy); });
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("status")).toHaveTextContent("Copy failed. Try again.");
+      expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+      await act(async () => { fireEvent.click(copy); });
+      expect(screen.getByText("Copied")).toBeInTheDocument();
+      expect(writeText).toHaveBeenLastCalledWith(kind === "diff"
+        ? "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-let x = 1;\n+let x = 2;"
+        : code);
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+});
+
+it("exposes named, keyboard-reachable code and diff viewports", () => {
+  render(<>
+    <DiffViewer files={SAMPLE_DIFF} defaultViewMode="side-by-side" />
+    <ShikiCodeBlock code={"let column = 'end';"} language="rust" />
+  </>);
+  const diff = screen.getByRole("region", { name: "Diff for src/main.rs" });
+  const code = screen.getByRole("region", { name: "rust code" });
+  for (const viewport of [diff, code]) {
+    expect(viewport).toHaveAttribute("tabindex", "0");
+    viewport.focus();
+    expect(viewport).toHaveFocus();
+  }
 });

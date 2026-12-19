@@ -1,0 +1,70 @@
+import type { ComponentProps } from "react";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { SettingsView } from "../components/settings/SettingsView";
+
+vi.mock("../hooks/useThemeAndLocale", () => ({
+  useUiPrefs: () => ({
+    t: (_en: string, zh: string) => zh, theme: "light", locale: "zh-CN",
+    setTheme: vi.fn(), toggleLocale: vi.fn(),
+  }),
+  WEB_THEME_OPTIONS: [],
+}));
+vi.mock("../components/settings/SettingsSections", () => ({
+  ExtensionsSettingsSection: () => null,
+  ModelsSettingsSection: () => null,
+  ModulesSettingsSection: () => null,
+  SystemDevicesSection: () => null,
+}));
+
+type Props = ComponentProps<typeof SettingsView>;
+function fixture(compact = false) {
+  const onBack = vi.fn();
+  const refreshSettings = vi.fn();
+  render(<SettingsView compact={compact} role="operator" currentDeviceId={null}
+    state={{ refreshSettings } as unknown as Props["state"]} onBack={onBack} onCycleLayout={vi.fn()} />);
+  return { onBack, refreshSettings };
+}
+
+it("shows empty localized feedback and restores search focus after explicitly clearing it", () => {
+  const { onBack, refreshSettings } = fixture();
+  const search = screen.getByRole("searchbox", { name: "搜索设置项" });
+  search.focus();
+  fireEvent.change(search, { target: { value: "不存在的设置🙂" } });
+  expect(screen.getByRole("status")).toHaveTextContent("没有匹配的设置项");
+  expect(screen.queryByRole("button", { name: "模型" })).not.toBeInTheDocument();
+  const clear = screen.getByRole("button", { name: "清除搜索" });
+  clear.focus();
+  fireEvent.click(clear);
+  expect(search).toHaveFocus();
+  expect(search).toHaveValue("");
+  expect(screen.queryByText("没有匹配的设置项")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "模型" })).toBeVisible();
+  fireEvent.change(search, { target: { value: "模型" } });
+  expect(screen.queryByRole("button", { name: "扩展" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "模型" }));
+  expect(screen.getByRole("heading", { name: "模型" })).toBeVisible();
+  expect(onBack).not.toHaveBeenCalled();
+  expect(refreshSettings).toHaveBeenCalledTimes(1);
+});
+
+it("clears a query with Escape without taking over IME or handling an empty Escape", () => {
+  const { onBack } = fixture();
+  const search = screen.getByRole("searchbox", { name: "搜索设置项" });
+  search.focus();
+  fireEvent.change(search, { target: { value: "输入中🙂" } });
+  expect(fireEvent.keyDown(search, { key: "Escape", isComposing: true })).toBe(true);
+  expect(search).toHaveValue("输入中🙂");
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(search).toHaveValue("");
+  expect(search).toHaveFocus();
+  expect(fireEvent.keyDown(search, { key: "Escape" })).toBe(true);
+  expect(onBack).not.toHaveBeenCalled();
+});
+
+it("keeps the existing compact tab navigation and back button", () => {
+  const { onBack } = fixture(true);
+  expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "返回" }));
+  expect(onBack).toHaveBeenCalledTimes(1);
+});

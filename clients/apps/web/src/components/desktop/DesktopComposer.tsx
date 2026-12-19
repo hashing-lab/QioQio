@@ -17,11 +17,13 @@ import {
   Sparkles,
   Square,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { DEFAULT_SLASH_COMMANDS } from "../../adapters/createBrowserClient";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import {
+  type ComposerCandidate,
   ContextChipsRow,
+  getComposerCandidates,
   PastePillsRow,
   TriggerPopover,
 } from "../shared/ComposerPillsAndPopovers";
@@ -79,8 +81,72 @@ export function DesktopComposer({
       item.kind === "user_message"
   );
 
+  const listId = useId();
+  const [dismissed, setDismissed] = useState<string>();
+  const [highlighted, setHighlighted] = useState<{ context: string; key: string }>();
+  const acceptedEnter = useRef(false);
+  const composing = useRef(false);
+  const trigger = composer.trigger;
+  const context = trigger
+    ? JSON.stringify([threadId, composer.text, trigger.kind, trigger.startOffset, trigger.endOffset])
+    : "";
+  const openTrigger = canInteract && context !== dismissed ? trigger : null;
+  const candidates = openTrigger
+    ? getComposerCandidates(openTrigger, workspace.searchEntries, DEFAULT_SLASH_COMMANDS)
+    : [];
+  const highlightIndex = highlighted?.context === context
+    ? candidates.findIndex((candidate) => candidate.key === highlighted.key)
+    : -1;
+  const activeIndex = candidates.length ? Math.max(0, highlightIndex) : -1;
+
+  const chooseCandidate = (candidate: ComposerCandidate) => {
+    setDismissed(context);
+    if (candidate.kind === "slash") {
+      composer.applySlashCommand(candidate.command.name);
+    } else {
+      const { entry } = candidate;
+      composer.applyMention(entry.name);
+      composer.addChip({ kind: entry.kind, label: entry.name, detail: entry.description ?? "" });
+    }
+    textareaRef.current?.focus();
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // The input method owns arrow, Enter and Escape while a marked string is active.
+    if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") {
+      if (e.repeat && acceptedEnter.current) {
+        e.preventDefault();
+        return;
+      }
+      acceptedEnter.current = false;
+    }
+    if (openTrigger && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setDismissed(context);
+        return;
+      }
+      const selected = candidates[activeIndex];
+      if (selected && e.key === "Enter") {
+        e.preventDefault();
+        acceptedEnter.current = true;
+        chooseCandidate(selected);
+        return;
+      }
+      if (selected && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        const next = (activeIndex + (e.key === "ArrowDown" ? 1 : -1) + candidates.length) % candidates.length;
+        const nextCandidate = candidates[next];
+        if (nextCandidate) {
+          setHighlighted({ context, key: nextCandidate.key });
+          document.getElementById(`${listId}-${next}`)?.scrollIntoView?.({ block: "nearest" });
+        }
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (canInteract) {
         void composer.submit();
@@ -163,22 +229,17 @@ export function DesktopComposer({
           onAction={(action, msgId) => void activeThread.manageQueue(action, msgId)}
         />
 
-        <TriggerPopover
-          trigger={composer.trigger}
-          searchEntries={workspace.searchEntries}
-          slashCommands={DEFAULT_SLASH_COMMANDS}
-          onSelectMention={(name, entry) => {
-            composer.applyMention(name);
-            if (entry) {
-              composer.addChip({
-                kind: entry.kind,
-                label: entry.name,
-                detail: entry.description ?? "",
-              });
-            }
-          }}
-          onSelectSlash={(cmd) => composer.applySlashCommand(cmd)}
-        />
+        {openTrigger && (
+          <TriggerPopover
+            kind={openTrigger.kind}
+            listId={listId}
+            candidates={candidates}
+            activeIndex={activeIndex}
+            onChoose={chooseCandidate}
+            label={openTrigger.kind === "mention" ? t("Files & Skills", "文件和技能") : t("Slash Commands", "斜杠命令")}
+            emptyMessage={openTrigger.kind === "mention" ? t("No matching entries", "没有匹配的条目") : t("No matching commands", "没有匹配的命令")}
+          />
+        )}
 
         <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
         <ContextChipsRow chips={composer.chips} onRemoveChip={composer.removeChip} />
@@ -227,8 +288,16 @@ export function DesktopComposer({
               rows={centered ? 3 : 2}
               disabled={!canInteract}
               value={composer.text}
-              onChange={(e) => composer.setText(e.target.value, e.target.selectionStart ?? undefined)}
+              aria-controls={openTrigger ? listId : undefined}
+              aria-activedescendant={activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
+              onChange={(e) => {
+                setDismissed(undefined);
+                setHighlighted(undefined);
+                composer.setText(e.target.value, e.target.selectionStart ?? undefined);
+              }}
               onSelect={(e) => composer.updateCursor(e.currentTarget.selectionStart ?? 0)}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               placeholder={

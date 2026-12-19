@@ -150,7 +150,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
           onOpenSchedules={() => setPrimaryView("schedules")}
           onOpenSettings={() => setPrimaryView("settings")}
           onCollapse={() => setSidebarOpen(false)}
-          onUpdateThreadMeta={(tid, upd) => void workspace.updateThreadMeta(tid, upd)}
+          onUpdateThreadMeta={workspace.updateThreadMeta}
           onDeleteThread={(tid) => void workspace.deleteThread(tid)}
         />
       )}

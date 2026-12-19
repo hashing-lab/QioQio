@@ -4,6 +4,7 @@ import { ShikiCodeBlock } from "./ShikiCodeBlock";
 export interface MarkdownRendererProps {
   markdown: string;
   className?: string;
+  interactiveLinks?: boolean;
 }
 
 type Block =
@@ -26,7 +27,7 @@ function parseBlocks(markdown: string): Block[] {
       continue;
     }
 
-    const fenceMatch = line.match(/^```([A-Za-z0-9_+-]*)\s*$/);
+    const fenceMatch = line.match(/^```([A-Za-z0-9_+-]*)(?:[ \t]+.*)?$/);
     if (fenceMatch) {
       const lang = fenceMatch[1] ?? "";
       const codeLines: string[] = [];
@@ -100,6 +101,11 @@ function parseBlocks(markdown: string): Block[] {
       paraLines.push(lines[i]!);
       i += 1;
     }
+    // A fence with unsupported info text is still literal content.
+    if (paraLines.length === 0) {
+      paraLines.push(line);
+      i += 1;
+    }
     blocks.push({ type: "paragraph", text: paraLines.join("\n") });
   }
 
@@ -115,7 +121,7 @@ function isSafeHref(url: string): boolean {
   );
 }
 
-function renderInline(text: string): ReactNode[] {
+function renderInline(text: string, interactiveLinks: boolean): ReactNode[] {
   const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/g;
   const parts: ReactNode[] = [];
   let lastIdx = 0;
@@ -146,7 +152,7 @@ function renderInline(text: string): ReactNode[] {
       const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       if (linkMatch) {
         const [, label, href] = linkMatch;
-        if (href && isSafeHref(href)) {
+        if (interactiveLinks && href && isSafeHref(href)) {
           parts.push(
             <a
               key={key++}
@@ -174,7 +180,9 @@ function renderInline(text: string): ReactNode[] {
   return parts;
 }
 
-export function MarkdownRenderer({ markdown, className = "" }: MarkdownRendererProps) {
+export function MarkdownRenderer({
+  markdown, className = "", interactiveLinks = true,
+}: MarkdownRendererProps) {
   const blocks = parseBlocks(markdown);
 
   return (
@@ -194,7 +202,7 @@ export function MarkdownRenderer({ markdown, className = "" }: MarkdownRendererP
                   : "text-[var(--qio-font-body)] font-semibold mt-2";
             return (
               <div key={idx} className={cls}>
-                {renderInline(block.text)}
+                {renderInline(block.text, interactiveLinks)}
               </div>
             );
           }
@@ -205,7 +213,7 @@ export function MarkdownRenderer({ markdown, className = "" }: MarkdownRendererP
                 className="border-l-2 border-[var(--qio-accent)] pl-3 text-[var(--qio-secondary)] italic"
               >
                 {block.lines.map((l, i) => (
-                  <div key={i}>{renderInline(l)}</div>
+                  <div key={i}>{renderInline(l, interactiveLinks)}</div>
                 ))}
               </blockquote>
             );
@@ -213,13 +221,13 @@ export function MarkdownRenderer({ markdown, className = "" }: MarkdownRendererP
             return block.ordered ? (
               <ol key={idx} className="list-decimal pl-5 space-y-1">
                 {block.items.map((item, i) => (
-                  <li key={i}>{renderInline(item)}</li>
+                  <li key={i}>{renderInline(item, interactiveLinks)}</li>
                 ))}
               </ol>
             ) : (
               <ul key={idx} className="list-disc pl-5 space-y-1">
                 {block.items.map((item, i) => (
-                  <li key={i}>{renderInline(item)}</li>
+                  <li key={i}>{renderInline(item, interactiveLinks)}</li>
                 ))}
               </ul>
             );
@@ -228,7 +236,7 @@ export function MarkdownRenderer({ markdown, className = "" }: MarkdownRendererP
           case "paragraph":
             return (
               <p key={idx} className="whitespace-pre-wrap break-words">
-                {renderInline(block.text)}
+                {renderInline(block.text, interactiveLinks)}
               </p>
             );
         }

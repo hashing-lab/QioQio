@@ -1,5 +1,6 @@
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import { Command } from "cmdk";
+import { useLayoutEffect, useRef } from "react";
 import { Archive, Columns2, MessageSquare, Plus, RefreshCw, Smartphone, Wrench } from "lucide-react";
 
 export interface CommandPaletteProps {
@@ -15,8 +16,11 @@ export interface CommandPaletteProps {
   onCycleLayout: () => void;
 }
 
-export function CommandPalette({
-  open,
+export function CommandPalette(props: CommandPaletteProps) {
+  return props.open ? <OpenCommandPalette {...props} /> : null;
+}
+
+function OpenCommandPalette({
   onOpenChange,
   threads,
   onSelectThread,
@@ -27,7 +31,45 @@ export function CommandPalette({
   onCompactThread,
   onCycleLayout,
 }: CommandPaletteProps) {
-  if (!open) return null;
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const previousFocus = document.activeElement;
+    const previousInput = previousFocus instanceof HTMLTextAreaElement || previousFocus instanceof HTMLInputElement
+      ? previousFocus : null;
+    const selection = previousInput && previousInput.selectionStart !== null && previousInput.selectionEnd !== null
+      ? {
+          value: previousInput.value,
+          start: previousInput.selectionStart,
+          end: previousInput.selectionEnd,
+          direction: previousInput.selectionDirection ?? undefined,
+        }
+      : null;
+    // A native modal makes the background inert but doesn't lock viewport wheel scrolling.
+    function stopBackdropWheel(event: WheelEvent) {
+      if (!event.ctrlKey && !listRef.current?.contains(event.target as Node)) event.preventDefault();
+    }
+    dialog.addEventListener("wheel", stopBackdropWheel, { passive: false });
+    dialog.showModal();
+    searchRef.current?.focus({ preventScroll: true });
+    return () => {
+      // Closing during a command may deliberately move focus to another surface.
+      const currentlyFocused = document.activeElement;
+      const restore = currentlyFocused === document.body || dialog.contains(currentlyFocused);
+      dialog.removeEventListener("wheel", stopBackdropWheel);
+      dialog.close();
+      if (restore && previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+        previousFocus.focus({ preventScroll: true });
+        if (selection && previousInput?.value === selection.value) {
+          previousInput.setSelectionRange(selection.start, selection.end, selection.direction);
+        }
+      }
+    };
+  }, []);
 
   const runAndClose = (fn: () => void) => {
     fn();
@@ -35,23 +77,37 @@ export function CommandPalette({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/45 flex items-start justify-center pt-20 px-4"
-      onClick={() => onOpenChange(false)}
+    <dialog
+      ref={dialogRef}
+      aria-label="QioQio Command Palette"
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-start justify-center border-0 bg-black/45 px-4 pt-20 open:flex"
+      onClick={(event) => { if (event.target === event.currentTarget) onOpenChange(false); }}
+      onCancel={(event) => {
+        event.preventDefault();
+        onOpenChange(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Tab") event.stopPropagation();
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+          event.preventDefault();
+          event.stopPropagation();
+          onOpenChange(false);
+        }
+      }}
     >
       <div
-        className="w-full max-w-lg rounded-2xl border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-2xl overflow-hidden"
+        className="w-full max-w-lg rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <Command label="QioQio Command Palette" className="w-full">
           <div className="border-b border-[var(--qio-line)] px-3 py-2.5">
             <Command.Input
-              autoFocus
+              ref={searchRef}
               placeholder="Type a command or search threads…"
               className="w-full bg-transparent text-sm text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
             />
           </div>
-          <Command.List className="max-h-80 overflow-y-auto qio-scrollbar p-2 text-xs">
+          <Command.List ref={listRef} className="max-h-80 overflow-y-auto overscroll-y-contain qio-scrollbar p-2 text-xs">
             <Command.Empty className="py-6 text-center text-[var(--qio-muted)]">
               No matching commands.
             </Command.Empty>
@@ -130,6 +186,6 @@ export function CommandPalette({
           </Command.List>
         </Command>
       </div>
-    </div>
+    </dialog>
   );
 }
