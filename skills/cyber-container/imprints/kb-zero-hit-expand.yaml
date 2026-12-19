@@ -11,9 +11,10 @@ imprints:
       exit_codes: [0, 1]
       empty_output: true
     body: |
-      Local KB search returned 0 hits. Do NOT stop at the top-level product name — immediately run ONE tiered multi-layer `kb-search` query covering all 4 stack layers observed in headers/HTML/JS/configs:
-      `kb-search "<app_product>" "<web_framework>" "<runtime_or_server>" "<auth_or_sdk_lib>" --limit 8`
-      Inspect HTTP headers (`X-Powered-By`, `Server`, `Set-Cookie`), HTML markers (`__next_f`, `ng-version`, `wp-content`), and JS dependency names before enumerating static assets.
+      Local KB search returned 0 hits. Do NOT stop at the top-level product name — immediately query ALL offline advisory sources:
+      1. Full offline NVD/GHSA/KEV database: `grype db search <product>` (lists every CVE + version constraint) and `grype db search vuln <CVE-ID> -o json` (full root-cause description even when no Nuclei/Exploit-DB entry exists).
+      2. Multi-layer `kb-search` covering observed headers/HTML/JS/configs: `kb-search "<app_product>" "<web_framework>" "<runtime_or_server>" "<auth_or_sdk_lib>" --limit 8`
+      Inspect HTTP headers (`X-Powered-By`, `Server`, `Set-Cookie`), HTML markers (`__next_f`, `ng-version`, `wp-content`), and JS/Composer/package manifests (`grype dir:.`).
   - id: container_kb_search_zero_hit_expand
     priority: high
     decay_turns: 1
@@ -25,6 +26,7 @@ imprints:
       args_regex: '(?i)\bkb-search\b'
       regex: '(?i)(?:kb-search:\s*0\s+hits|"total_hits"\s*:\s*0)'
     body: |
-      `kb-search` returned 0 hits. Do NOT stop at the top-level product name — immediately broaden into ONE tiered multi-layer `kb-search` query covering the underlying framework, runtime/server, protocol, or library:
-      `kb-search "<web_framework>" "<runtime_or_server>" "<protocol_or_vuln_class>" --limit 8`
-      Also check Exploit-DB via `searchsploit --disable-colour "<software> <ver>"` or `searchsploit --disable-colour --cve <id>`.
+      `kb-search` returned 0 hits. Do NOT stop at the top-level product name — immediately query the offline NVD/GHSA/KEV database AND broaden `kb-search`:
+      1. Offline CVE/GHSA lookup (covers advisories missing from Nuclei/Exploit-DB): `grype db search <product>` then `grype db search vuln <CVE-ID> -o json` (or `grype dir:.` on downloaded lockfiles/`installed.json`).
+      2. Broaden `kb-search`: `kb-search "<web_framework>" "<runtime_or_server>" "<protocol_or_vuln_class>" --limit 8`
+      3. Check Exploit-DB: `searchsploit --disable-colour "<software> <ver>"` or `searchsploit --disable-colour --cve <id>`.
