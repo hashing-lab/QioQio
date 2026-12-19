@@ -238,7 +238,7 @@ impl Tool for WaitSubagentTool {
             json!({
                 "subagent_id": {
                     "type": "string",
-                    "description": "Optional subagent_id or role to wait on; omit to monitor all active subagents."
+                    "description": "Optional subagent_id or role to wait on; MUST be omitted when wait_any=true so sibling completions are never missed."
                 },
                 "timeout_secs": {
                     "type": "integer",
@@ -255,7 +255,7 @@ impl Tool for WaitSubagentTool {
                 "wait_any": {
                     "type": "boolean",
                     "default": false,
-                    "description": "When true, wake up as soon as any single matching subagent reaches a terminal state instead of waiting for all."
+                    "description": "When true, wake up as soon as ANY active subagent reaches a terminal state instead of waiting for all. Cannot be combined with subagent_id (omit subagent_id whenever wait_any=true)."
                 },
                 "after_seq": {
                     "type": "integer",
@@ -278,7 +278,11 @@ impl Tool for WaitSubagentTool {
     }
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        let target = args.get("subagent_id").and_then(Value::as_str);
+        let target = args
+            .get("subagent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let timeout_secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
@@ -292,6 +296,12 @@ impl Tool for WaitSubagentTool {
             .get("wait_any")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if wait_any && target.is_some() {
+            return Err(CoreError::tool(
+                "wait_subagent",
+                "invalid arguments: wait_any=true cannot be combined with subagent_id; omit subagent_id to wake on any active subagent completion, or omit/disable wait_any to wait for one specific subagent",
+            ));
+        }
         let after_seq = args.get("after_seq").and_then(Value::as_u64);
         let mut res = self
             .comm_hub

@@ -1169,3 +1169,41 @@ async fn subagent_preserves_live_mux_processes_and_reports_handoff_manifest_on_e
         .args(["-f", "/dev/null", "-S", sock_path, "kill-server"])
         .status();
 }
+
+#[tokio::test]
+async fn wait_subagent_rejects_wait_any_combined_with_subagent_id() {
+    let dir = TempDir::new().unwrap();
+    let plugin = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig::default(),
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(
+        OrchestratorRuntimeOptions::default().with_expose_spawn_subagent_tool(true),
+    );
+    let tctx = make_tool_ctx(dir.path());
+    let wait_tool = find_plugin_tool(&plugin, "wait_subagent");
+
+    let err = wait_tool
+        .execute(
+            json!({
+                "subagent_id": "sub-worker-1",
+                "wait_any": true,
+                "timeout_secs": 30
+            }),
+            &tctx,
+        )
+        .await
+        .expect_err("combining subagent_id with wait_any=true must fail fast");
+    assert!(
+        err.to_string().contains("wait_any=true cannot be combined with subagent_id"),
+        "unexpected error message: {err}"
+    );
+
+    // Omitting subagent_id with wait_any=true succeeds cleanly (returns immediately when 0 active).
+    let ok = wait_tool
+        .execute(json!({ "wait_any": true, "timeout_secs": 1 }), &tctx)
+        .await
+        .unwrap();
+    assert!(!ok.is_error);
+}
