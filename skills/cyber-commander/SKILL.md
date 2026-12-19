@@ -84,6 +84,7 @@ Every `spawn_subagent` `task` MUST include these crisp sections:
 3. **Scope & Safety Contract**:
    - Engage ONLY assigned target IP/ports and handouts; NEVER scan unrelated subnet IPs or platform infrastructure; NEVER run destructive commands on target services.
    - Keep all files inside `.` (`$QIOQIO_SHARED_WORKSPACE`) or `$TMPDIR`; NEVER write to shared `/tmp/`.
+   - **Shared-Runner Isolation**: NEVER run blanket `pkill -f` or `killall` against shared tool names (terminate only your own PIDs or `mux_session` IDs), and allocate unique non-colliding local tunnel/listener ports so sibling Workers are never disrupted.
 4. **Submission, Lease & Reporting Contract**:
    - Upon finding ANY verified real flag, IMMEDIATELY run `tsec-submit '<exact_flag>'` in `bash_pty` (never guess/placeholder). Check `correct_flag_count/total_flag_count` and `all_solved`; stop immediately only when `all_solved: true`.
    - For `data_plane=true`: you may run `tsec-env status`, `tsec-env acquire --wait 30 --reason "..."`, `tsec-env release --reason "..."` (if doing >3m pure local analysis), `tsec-env renew`, or `tsec-env reset --reason "<concrete_failure>"`.
