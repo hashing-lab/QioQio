@@ -365,12 +365,27 @@ pub enum RemoteSubcommand {
         /// Immediately generate and print a 180s QR/6-digit pairing challenge on startup
         #[arg(long)]
         pair: bool,
+        /// Optional runtime static Web/SPA distribution directory (overrides built-in PWA shell)
+        #[arg(long = "web-dist", env = "QIOQIO_WEB_DIST")]
+        web_dist: Option<PathBuf>,
     },
     /// Start a standalone zero-knowledge E2EE WebSocket Relay server (`qioqio-relay`)
     Relay {
         /// Bind address (e.g. 0.0.0.0:9443 or 127.0.0.1:9443)
         #[arg(long, default_value = "127.0.0.1:9443")]
         bind: String,
+        /// Disable serving the static Web/Mobile Companion PWA shell on HTTP GET routes
+        #[arg(long)]
+        no_pwa: bool,
+        /// Optional runtime static Web/SPA distribution directory (overrides built-in PWA shell)
+        #[arg(long = "web-dist", env = "QIOQIO_WEB_DIST")]
+        web_dist: Option<PathBuf>,
+        /// Maximum concurrent host rooms (default 512)
+        #[arg(long, default_value_t = 512)]
+        max_rooms: usize,
+        /// Maximum concurrent client devices per host room (default 16)
+        #[arg(long, default_value_t = 16)]
+        max_clients_per_room: usize,
     },
     /// Probe an SSH target host across Linux, macOS, and Windows for qioqio-remote-server readiness
     Probe {

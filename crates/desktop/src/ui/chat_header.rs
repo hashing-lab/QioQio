@@ -84,6 +84,28 @@ pub fn render_chat_header(
     let summary_tip = tr(locale, "Summary Panel · right-click for modes", "摘要面板 · 右键切换模式");
     let pending_approvals = store.pending_approvals_count();
     let approvals_open = store.approvals_drawer_open;
+    let remote_hub_badge = store.desktop_remote_hub.as_ref().map(|hub| {
+        let pending_pairings = hub
+            .pending_pairings()
+            .into_iter()
+            .filter(|c| c.status == qioqio_daemon::PairChallengeStatus::PendingApproval)
+            .count();
+        let relay_online = matches!(
+            hub.relay_status,
+            qioqio_daemon::RelayConnectionStatus::Connected { .. }
+        );
+        let label = if pending_pairings > 0 {
+            match locale {
+                crate::i18n::Locale::ZhCn => format!("待审批 {pending_pairings}"),
+                crate::i18n::Locale::EnUs => format!("Pending {pending_pairings}"),
+            }
+        } else if relay_online {
+            "Remote · E2EE".to_owned()
+        } else {
+            tr(locale, "Remote · LAN", "远程 · 局域网").to_owned()
+        };
+        (label, pending_pairings > 0, relay_online)
+    });
     let in_settings_shell = matches!(
         primary_mode,
         PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations
@@ -94,7 +116,7 @@ pub fn render_chat_header(
         primary_mode.label_for(locale)
     };
     let sub_title: Option<String> = match primary_mode {
-        PrimaryMode::Workspace | PrimaryMode::Schedules => None,
+        PrimaryMode::Workspace | PrimaryMode::Schedules | PrimaryMode::RemoteAccess => None,
         PrimaryMode::Resources => Some(format!(
             "{} / {}",
             t(locale, UiText::SidebarNavProviders),
@@ -147,6 +169,7 @@ pub fn render_chat_header(
     let st_new_in_proj = app_state.clone();
     let new_thread_tip = t(locale, UiText::HeaderNewThread);
     let st_appr = app_state.clone();
+    let st_remote_hub = app_state.clone();
     let st_summary = app_state.clone();
     let st_summary_ctx = app_state.clone();
     let st_term = app_state.clone();
@@ -462,6 +485,58 @@ pub fn render_chat_header(
                                     .when(approx_bar_w >= 780.0, |this| {
                                         this.child(inline_label(description, palette.fonts.xs, palette))
                                     })
+                                    .test_support(),
+                            )
+                        })
+                        .when_some(remote_hub_badge, |actions, (label, has_pending, relay_online)| {
+                            let (bg, fg) = if has_pending {
+                                (palette.warning_soft, palette.warning)
+                            } else if relay_online {
+                                (palette.success_soft, palette.success)
+                            } else {
+                                (palette.accent_soft, palette.accent)
+                            };
+                            let tip = tr(
+                                locale,
+                                "Remote Access · Click to open pairing & device console",
+                                "远程访问 · 点击打开配对与设备管理页",
+                            );
+                            actions.child(
+                                h_flex()
+                                    .id("hdr-remote-hub-status")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(fg.opacity(0.28))
+                                    .hover(|s| s.opacity(0.88))
+                                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        st_remote_hub.update(cx, |s, cx| {
+                                            if s.store.primary_mode != PrimaryMode::RemoteAccess {
+                                                s.store.navigate_to_mode(
+                                                    PrimaryMode::RemoteAccess,
+                                                    0.0,
+                                                    false,
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .child(div().size(px(6.0)).rounded_full().bg(fg))
+                                    .child(
+                                        inline_label(label, palette.fonts.xs, palette)
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(fg),
+                                    )
                                     .test_support(),
                             )
                         })

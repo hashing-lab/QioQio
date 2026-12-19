@@ -1,0 +1,11 @@
+{
+  "name": "qioqio-clients",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@11.28.4",
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build"
+  }
+}

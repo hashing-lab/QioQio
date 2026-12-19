@@ -533,3 +533,47 @@ fn qa_nav_component_preview_dev_only_and_interactive(cx: &mut gpui_kit::TestAppC
     ui.click(cx, "hdr-toggle-right-dock");
     ui.assert_visible(cx, "cmp-card");
 }
+
+#[gpui_kit::test]
+fn qa_nav_sidebar_more_popover_pops_right_and_opens_remote_access(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let qa = QaCase::start("qa_nav_sidebar_more_popover_pops_right_and_opens_remote_access");
+    let ui = launch_en(cx);
+
+    ui.assert_visible(cx, "sb-schedules");
+    ui.assert_visible(cx, "sb-more");
+    let sched_bounds = ui.bounds(cx, "sb-schedules");
+    let more_bounds = ui.bounds(cx, "sb-more");
+    assert!(
+        f32::from(more_bounds.top()) >= f32::from(sched_bounds.bottom()),
+        "More row ({more_bounds:?}) must sit directly below Schedules ({sched_bounds:?})"
+    );
+    assert!(
+        (f32::from(more_bounds.size.width) - f32::from(sched_bounds.size.width)).abs() < 2.0,
+        "More row width should match full-width Schedules button"
+    );
+
+    // Click More -> secondary bubble pops to the right with Remote Access item.
+    ui.click(cx, "sb-more");
+    ui.assert_visible(cx, "sb-more-menu");
+    ui.assert_visible(cx, "sb-more-remote-access");
+    let menu_bounds = ui.bounds(cx, "sb-more-menu");
+    assert!(
+        f32::from(menu_bounds.left()) >= f32::from(more_bounds.right()),
+        "More secondary popover ({menu_bounds:?}) must open to the right of More button ({more_bounds:?})"
+    );
+    assert_in_viewport(&ui, cx, "sb-more-menu", VP, "more secondary popover");
+
+    // Click Remote Access -> opens dedicated Remote Access page, closes popover, keeps sidebar open.
+    ui.click(cx, "sb-more-remote-access");
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::RemoteAccess
+    );
+    ui.assert_absent(cx, "sb-more-menu");
+    ui.assert_visible(cx, "sb-more");
+    ui.assert_visible(cx, "set-remote-hub-start");
+
+    qa.pass();
+}

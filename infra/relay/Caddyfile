@@ -1,0 +1,11 @@
+# Automatic HTTPS / WSS reverse proxy for QioQio Zero-Knowledge E2EE Relay.
+# Replace `relay.example.com` with your own domain pointing to this server.
+
+relay.example.com {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:9443 {
+        # Keep long-lived WebSocket tunnels responsive across NAT / mobile networks.
+        flush_interval -1
+    }
+}

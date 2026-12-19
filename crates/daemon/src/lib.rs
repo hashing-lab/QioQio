@@ -14,6 +14,7 @@ pub mod multi_session;
 pub mod mux;
 pub mod protocol;
 pub mod relay;
+pub mod relay_transport;
 pub mod remote_hub;
 pub mod remote_ipc;
 pub mod remote_protocol;
@@ -30,13 +31,14 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+pub use async_trait::async_trait;
 pub use backend::{
     BackendNotification, DaemonSessionBackend, HitlResolution, MockSessionBackend, PendingHitlItem,
     RecordedFollowUp, RecordedRewind, RecordedSteer,
 };
 pub use client::{AttachedSession, DaemonClient, DetachReceipt, WelcomeInfo};
 pub use cold_replay::{count_events_jsonl, count_events_jsonl_sync, read_events_jsonl_range};
-pub use e2ee::{E2EE_VERSION, E2eeChannel, E2eeEnvelope, E2eeKeypair, E2eeRole};
+pub use e2ee::{E2EE_VERSION, E2eeChannel, E2eeEnvelope, E2eeKeypair, E2eeRole, decode_hex_32};
 pub use error::{DaemonError, DaemonResult};
 pub use framing::{FrameReader, FrameWriter, NdjsonFrameReader, NdjsonFrameWriter};
 pub use ipc::{IpcEndpoint, IpcListener, connect_ipc, format_windows_pipe_name, resolve_unix_socket_path};
@@ -60,11 +62,23 @@ pub use protocol::{
     encode_client_frame, encode_server_frame, encode_server_frame_inline, is_valid_explicit_secret,
     read_ndjson_line,
 };
-pub use relay::{E2eeRelayPeer, RelayServer};
+pub use relay::{E2eeRelayPeer, RelayServer, RelayServerConfig, RelayV2Wire};
+pub use relay_transport::{
+    RelayClientStream, RelayWsClient, connect_ws_auto_tls, normalize_relay_http_base,
+    normalize_relay_ws_base,
+};
 pub use remote_hub::{
-    DeviceRole, MAX_PENDING_PAIRINGS, PairChallengeStatus, PairChallengeView, PairPollOutcome,
-    PairedDeviceView, REMOTE_PAIRING_TTL_MS, RemoteHubConfig, RemoteHubServer,
-    RemoteHubSessionView, RemoteHubState, RemotePairingStore, WS_TICKET_TTL_MS,
+    DeviceRole, HostDirListing, MAX_PENDING_PAIRINGS, PairChallengeStatus, PairChallengeView,
+    PairPollOutcome, PairedDeviceView, REMOTE_PAIRING_TTL_MS, RelayConnectionStatus,
+    RelayHandshakeMsg, RelayHostConfig, RelayHostHandle, RemoteAgentOption,
+    RemoteApprovalDecision, RemoteBridgeEvent, RemoteBrowseDirEntry, RemoteCreateThreadRequest,
+    RemoteDiffFile, RemoteDiffHunk, RemoteDiffLine, RemoteHostCatalog, RemoteHubConfig,
+    RemoteHubServer, RemoteHubSessionView, RemoteHubState, RemoteModelOption,
+    RemoteMuxClientMsg, RemoteMuxServerMsg, RemotePairingStore, RemoteProjectSummary,
+    RemoteQuestionOption, RemoteScenarioOption, RemoteSearchKind, RemoteThreadSnapshot,
+    RemoteThreadSummary, RemoteTimelineItem, RemoteWorkLogEntry, RemoteWorkspaceBridge,
+    RemoteWorkspaceEntry, RemoteWorkspaceEntryKind, WS_TICKET_TTL_MS, default_host_catalog,
+    encode_redacted_mux_msg, fs_browse, spawn_relay_host_connector, static_web,
 };
 pub use remote_ipc::{
     RawIpcListener, RawIpcStream, RemoteServerPaths, cleanup_old_server_versions, connect_raw_ipc,

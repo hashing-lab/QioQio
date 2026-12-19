@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#FAF7F2" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#15181D" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <title>QioQio Companion</title>
   <style>
@@ -53,93 +54,376 @@
       }
     }
     /* END QIOQIO SHARED TOKENS */
-    :root {
-      --bg:var(--qio-canvas); --panel:var(--qio-surface); --card:var(--qio-raised);
-      --border:var(--qio-line); --ink:var(--qio-text); --muted:var(--qio-muted);
-      --accent:var(--qio-accent); --warn:var(--qio-warning); --err:var(--qio-danger);
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+      background: var(--qio-canvas);
+      color: var(--qio-text);
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      -webkit-font-smoothing: antialiased;
     }
-    * { box-sizing:border-box; }
-    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); min-height:100dvh; display:flex; flex-direction:column; }
-    header { display:flex; align-items:center; justify-content:space-between; padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--border); position:sticky; top:0; z-index:10; }
-    header h1 { margin:0; font-size:15px; font-weight:600; display:flex; align-items:center; gap:8px; }
-    .pill { font-size:11px; padding:2px 8px; border-radius:999px; background:var(--card); color:var(--accent); border:1px solid var(--border); }
-    main { flex:1; display:flex; flex-direction:column; max-width:960px; width:100%; margin:0 auto; padding:16px; gap:14px; }
-    .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
-    input, button { font:inherit; border-radius:8px; }
-    input { background:var(--card); color:var(--ink); border:1px solid var(--border); padding:10px 12px; width:100%; }
-    button { background:var(--accent); color:var(--qio-on-accent); border:none; padding:9px 14px; font-weight:600; cursor:pointer; }
-    button.sec { background:var(--card); color:var(--ink); border:1px solid var(--border); }
-    button.danger { background:var(--qio-danger-soft); color:var(--err); border:1px solid var(--err); }
-    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-    .session-item { width:100%; text-align:start; color:var(--ink); padding:10px 12px; border-radius:10px; background:var(--card); border:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; cursor:pointer; }
-    .session-meta { display:block; }
-    .session-item:hover { border-color:var(--accent); }
-    #timeline { display:flex; flex-direction:column; gap:10px; max-height:56dvh; overflow-y:auto; padding-right:4px; }
-    .msg { padding:10px 12px; border-radius:10px; background:var(--card); border:1px solid var(--border); white-space:pre-wrap; word-break:break-word; font-size:13.5px; line-height:1.5; }
-    .msg.user { background:var(--qio-selection); }
-    .msg.hitl { border-color:var(--warn); background:var(--qio-warning-soft); }
-    .muted { color:var(--muted); font-size:12px; }
-    :where(button,input):focus-visible { outline:2px solid var(--qio-focus); outline-offset:2px; }
-    button:disabled { opacity:.55; cursor:default; }
-    .hidden { display:none !important; }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: calc(10px + env(safe-area-inset-top)) 14px 10px;
+      background: var(--qio-surface);
+      border-bottom: 1px solid var(--qio-line);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .brand h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--qio-raised);
+      color: var(--qio-secondary);
+      border: 1px solid var(--qio-line);
+      white-space: nowrap;
+    }
+    .pill.ok { color: var(--qio-success); border-color: var(--qio-success); }
+    .pill.accent { color: var(--qio-accent); border-color: var(--qio-accent); background: var(--qio-selection); }
+    .pill.warn { color: var(--qio-warning); border-color: var(--qio-warning); background: var(--qio-warning-soft); }
+    .pill.danger { color: var(--qio-danger); border-color: var(--qio-danger); background: var(--qio-danger-soft); }
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      max-width: 920px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 14px 14px calc(16px + env(safe-area-inset-bottom));
+      gap: 12px;
+      min-height: 0;
+    }
+    .card {
+      background: var(--qio-surface);
+      border: 1px solid var(--qio-line);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .row-between { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+    .col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .grow { flex: 1; min-width: 0; }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--qio-secondary); }
+    input, select, textarea, button { font: inherit; border-radius: 10px; }
+    input, select, textarea {
+      background: var(--qio-raised);
+      color: var(--qio-text);
+      border: 1px solid var(--qio-line);
+      padding: 10px 12px;
+      width: 100%;
+      font-size: 14px;
+    }
+    textarea { resize: none; min-height: 44px; max-height: 140px; line-height: 1.45; }
+    button {
+      background: var(--qio-accent);
+      color: var(--qio-on-accent);
+      border: 1px solid transparent;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button.sec { background: var(--qio-raised); color: var(--qio-text); border-color: var(--qio-line); }
+    button.ghost { background: transparent; color: var(--qio-secondary); border-color: transparent; padding: 6px 10px; }
+    button.danger { background: var(--qio-danger-soft); color: var(--qio-danger); border-color: var(--qio-danger); }
+    button.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    :where(button, input, select, textarea):focus-visible { outline: 2px solid var(--qio-focus); outline-offset: 2px; }
+    .muted { color: var(--qio-muted); font-size: 12px; line-height: 1.45; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .hidden { display: none !important; }
+    .segmented {
+      display: inline-flex;
+      background: var(--qio-sunken);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 2px;
+    }
+    .segmented button {
+      background: transparent;
+      color: var(--qio-secondary);
+      padding: 6px 12px;
+      font-size: 12px;
+      border-radius: 7px;
+    }
+    .segmented button.active {
+      background: var(--qio-raised);
+      color: var(--qio-text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .banner {
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      background: var(--qio-warning-soft);
+      color: var(--qio-warning);
+      border: 1px solid var(--qio-warning);
+    }
+    .banner.danger { background: var(--qio-danger-soft); color: var(--qio-danger); border-color: var(--qio-danger); }
+    .banner.info { background: var(--qio-selection); color: var(--qio-accent); border-color: var(--qio-accent); }
+    .thread-list { display: flex; flex-direction: column; gap: 8px; }
+    .thread-item {
+      width: 100%;
+      text-align: start;
+      color: var(--qio-text);
+      padding: 12px;
+      border-radius: 12px;
+      background: var(--qio-raised);
+      border: 1px solid var(--qio-line);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .thread-item:hover { border-color: var(--qio-accent); }
+    .thread-title { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-shell { flex: 1; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+    #timeline, #diff-pane {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow-y: auto;
+      padding-right: 2px;
+      min-height: 220px;
+    }
+    .msg {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--qio-raised);
+      border: 1px solid var(--qio-line);
+      font-size: 14px;
+      line-height: 1.55;
+      word-break: break-word;
+    }
+    .msg.user { background: var(--qio-selection); border-color: transparent; align-self: flex-end; max-width: 92%; }
+    .msg.assistant { background: var(--qio-surface); }
+    .msg.approval { border-color: var(--qio-warning); background: var(--qio-warning-soft); }
+    .msg.approval.high-risk { border-color: var(--qio-danger); background: var(--qio-danger-soft); }
+    .msg.error { border-color: var(--qio-danger); background: var(--qio-danger-soft); }
+    .msg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 11.5px; color: var(--qio-muted); }
+    .md p { margin: 0 0 8px; }
+    .md p:last-child { margin-bottom: 0; }
+    .md h1, .md h2, .md h3 { margin: 10px 0 6px; font-size: 15px; line-height: 1.3; }
+    .md ul, .md ol { margin: 4px 0 8px; padding-left: 20px; }
+    .md code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; background: var(--qio-sunken); padding: 1px 5px; border-radius: 5px; }
+    .code-wrap { margin: 8px 0; border-radius: 10px; overflow: hidden; border: 1px solid var(--qio-line); background: var(--qio-canvas); }
+    .code-bar { display: flex; justify-content: space-between; align-items: center; padding: 4px 10px; background: var(--qio-sunken); font-size: 11px; color: var(--qio-muted); }
+    .code-wrap pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.45; }
+    details.disclosure {
+      margin: 6px 0;
+      border: 1px solid var(--qio-line);
+      border-radius: 10px;
+      background: var(--qio-canvas);
+      padding: 7px 10px;
+    }
+    details.disclosure summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--qio-secondary); }
+    .disclosure-body { margin-top: 6px; font-size: 12px; color: var(--qio-secondary); white-space: pre-wrap; max-height: 240px; overflow: auto; }
+    .tool-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0; border-top: 1px solid var(--qio-line); }
+    .tool-row:first-child { border-top: none; }
+    .diff-file { border: 1px solid var(--qio-line); border-radius: 12px; overflow: hidden; background: var(--qio-raised); }
+    .diff-file summary { padding: 10px 12px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; background: var(--qio-surface); }
+    .diff-lines { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; overflow-x: auto; }
+    .diff-hunk { padding: 4px 10px; background: var(--qio-sunken); color: var(--qio-muted); font-size: 11px; }
+    .diff-line { padding: 1px 10px; white-space: pre; }
+    .diff-line.add { background: rgba(38, 115, 79, 0.14); color: var(--qio-success); }
+    .diff-line.del { background: rgba(179, 62, 69, 0.14); color: var(--qio-danger); }
+    .composer {
+      position: sticky;
+      bottom: 0;
+      background: var(--qio-surface);
+      border: 1px solid var(--qio-line);
+      border-radius: 14px;
+      padding: 8px;
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+    }
+    .composer textarea { border: none; background: transparent; padding: 6px 8px; }
+    .composer textarea:focus { outline: none; }
+    .confirm-box {
+      font-size: 24px;
+      letter-spacing: 4px;
+      font-weight: 700;
+      color: var(--qio-accent);
+      padding: 8px 14px;
+      border-radius: 10px;
+      background: var(--qio-selection);
+      text-align: center;
+    }
+    .option-chip {
+      padding: 7px 11px;
+      border-radius: 9px;
+      background: var(--qio-raised);
+      color: var(--qio-text);
+      border: 1px solid var(--qio-line);
+      font-size: 12.5px;
+    }
+    .option-chip.selected { background: var(--qio-selection); border-color: var(--qio-accent); color: var(--qio-accent); }
     @media (prefers-reduced-motion: no-preference) {
-      @keyframes view-enter {
-        from { opacity: .55; }
-        to { opacity: 1; }
-      }
-      :is(#pair-view, #sessions-view, #chat-view):not(.hidden) {
-        animation: view-enter 260ms cubic-bezier(.333, 1, .667, 1);
-      }
+      @keyframes view-enter { from { opacity: 0.6; } to { opacity: 1; } }
+      :is(#pair-view, #threads-view, #chat-view):not(.hidden) { animation: view-enter 220ms ease-out; }
     }
   </style>
 </head>
 <body>
   <header>
-    <h1>QioQio Companion <span id="conn-pill" class="pill">未配对</span></h1>
+    <div class="brand">
+      <h1>QioQio</h1>
+      <span id="conn-pill" class="pill">未连接</span>
+      <span id="e2ee-pill" class="pill accent hidden">E2EE</span>
+    </div>
     <div class="row">
-      <button id="btn-refresh" class="sec hidden">刷新会话</button>
-      <button id="btn-logout" class="sec hidden">断开</button>
+      <button id="btn-notify" class="sec sm hidden" type="button">开启提醒</button>
+      <button id="btn-refresh" class="sec sm hidden" type="button">刷新</button>
+      <button id="btn-logout" class="sec sm hidden" type="button">断开</button>
     </div>
   </header>
+
   <main>
+    <div id="global-banner" class="banner hidden"></div>
+
+    <!-- 1. Pair / Connect View -->
     <section id="pair-view" class="card">
-      <strong>配对连接到 Desktop / CLI (qioqiod)</strong>
-      <div class="muted">扫描终端/桌面端配对二维码或输入配对 ID，批准后将获取仅限本设备的短期票据会话。</div>
-      <input id="in-pair-id" placeholder="配对 ID (例如 pair-a1b2c3d4e5f6)" />
-      <input id="in-device-name" placeholder="设备名称 (例如 iPhone / iPad Safari)" />
+      <div class="row-between">
+        <strong>连接你的 QioQio Desktop</strong>
+        <div class="segmented" role="tablist">
+          <button id="tab-mode-relay" type="button" class="active">E2EE 中继</button>
+          <button id="tab-mode-direct" type="button">局域网直连</button>
+        </div>
+      </div>
+      <div class="muted" id="pair-hint">
+        使用手机扫描 Desktop「设置 → 网络」中的二维码即可自动填入参数并建立端到端加密通道（中继服务器无法解密任何内容）。
+      </div>
+
+      <div id="relay-fields" class="col">
+        <label class="field">
+          Host ID（宿主房间标识）
+          <input id="in-host-id" class="mono" placeholder="host-a1b2c3d4e5f67890" autocomplete="off" />
+        </label>
+        <label class="field">
+          配对 ID（Pair ID）
+          <input id="in-relay-pair-id" class="mono" placeholder="pair-a1b2c3d4e5f6" autocomplete="off" />
+        </label>
+        <label class="field">
+          一次性引导密钥（QR 自动填入，不发往中继）
+          <input id="in-bootstrap-secret" class="mono" type="password" placeholder="64 位十六进制密钥" autocomplete="off" />
+        </label>
+      </div>
+
+      <div id="direct-fields" class="col hidden">
+        <label class="field">
+          配对 ID（Pair ID）
+          <input id="in-direct-pair-id" class="mono" placeholder="pair-a1b2c3d4e5f6" autocomplete="off" />
+        </label>
+      </div>
+
       <div class="row">
-        <button id="btn-pair">发起配对</button>
+        <label class="field grow">
+          设备名称
+          <input id="in-device-name" placeholder="例如 iPhone / Android / Pad" />
+        </label>
+        <label class="field" style="min-width: 140px;">
+          申请角色
+          <select id="in-role">
+            <option value="admin">Admin（含高危审批）</option>
+            <option value="operator" selected>Operator（对话+常规审批）</option>
+            <option value="viewer">Viewer（仅只读查看）</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="pair-confirm-wrap" class="col hidden">
+        <div class="muted">请在 Desktop 桌面端核对下方 6 位确认码并点击批准：</div>
+        <div id="pair-confirm-code" class="confirm-box mono">------</div>
+      </div>
+
+      <div class="row">
+        <button id="btn-pair" type="button">发起安全配对</button>
         <span id="pair-status" class="muted"></span>
       </div>
     </section>
 
-    <section id="sessions-view" class="card hidden">
-      <div class="row" style="justify-content:space-between;">
-        <strong>在线会话（Desktop + CLI + SSH）</strong>
-        <span id="role-pill" class="pill"></span>
+    <!-- 2. Threads List View -->
+    <section id="threads-view" class="col hidden">
+      <div class="card">
+        <div class="row-between">
+          <div class="col" style="gap: 2px;">
+            <strong id="host-title">Desktop 对话线程</strong>
+            <span id="role-meta" class="muted"></span>
+          </div>
+          <button id="btn-toggle-new" class="sm" type="button">+ 新建对话</button>
+        </div>
+
+        <div id="new-thread-box" class="col hidden" style="border-top: 1px solid var(--qio-line); padding-top: 10px;">
+          <label class="field">
+            所属项目
+            <select id="in-new-project"></select>
+          </label>
+          <label class="field">
+            首条指令（可选，留空仅创建空线程）
+            <textarea id="in-new-prompt" rows="2" placeholder="例如：帮我检查当前分支的未提交修改"></textarea>
+          </label>
+          <div class="row">
+            <button id="btn-create-thread" class="sm" type="button">创建并进入</button>
+            <button id="btn-cancel-new" class="sec sm" type="button">取消</button>
+          </div>
+        </div>
       </div>
-      <div id="sessions-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+
+      <div id="threads-list" class="thread-list"></div>
     </section>
 
-    <section id="chat-view" class="card hidden">
-      <div class="row" style="justify-content:space-between;">
-        <div class="row">
-          <button id="btn-back" class="sec">← 返回</button>
-          <strong id="active-session-title"></strong>
-        </div>
-        <div class="row">
-          <button id="btn-compact" class="sec">压缩上下文</button>
-          <button id="btn-cancel" class="danger">中止回合</button>
+    <!-- 3. Thread Detail View -->
+    <section id="chat-view" class="chat-shell hidden">
+      <div class="card" style="padding: 10px 12px;">
+        <div class="row-between">
+          <div class="row" style="min-width: 0; flex: 1;">
+            <button id="btn-back" class="sec sm" type="button">← 返回</button>
+            <div class="col grow" style="gap: 1px;">
+              <strong id="chat-title" class="thread-title">对话</strong>
+              <span id="chat-subtitle" class="muted"></span>
+            </div>
+          </div>
+          <div class="row">
+            <div class="segmented">
+              <button id="tab-chat-timeline" type="button" class="active">对话</button>
+              <button id="tab-chat-diff" type="button">Diff</button>
+            </div>
+            <button id="btn-compact" class="sec sm" type="button">压缩</button>
+            <button id="btn-cancel-turn" class="danger sm hidden" type="button">停止</button>
+          </div>
         </div>
       </div>
+
       <div id="timeline"></div>
-      <div id="hitl-slot"></div>
-      <div class="row">
-        <input id="in-prompt" placeholder="发送追问或纠偏指令..." style="flex:1;" />
-        <button id="btn-send">发送</button>
+      <div id="diff-pane" class="hidden"></div>
+
+      <div id="composer-bar" class="composer">
+        <textarea id="in-prompt" rows="1" placeholder="发送追问到 Desktop 线程…"></textarea>
+        <button id="btn-send" type="button">发送</button>
       </div>
     </section>
   </main>
+
+  <script src="/e2ee.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

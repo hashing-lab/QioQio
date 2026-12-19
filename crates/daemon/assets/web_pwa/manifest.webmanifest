@@ -1,9 +1,10 @@
 {
   "name": "QioQio Companion",
   "short_name": "QioQio",
+  "description": "Zero-knowledge E2EE Mobile & Web Companion for QioQio Desktop sessions, diffs, and HITL approvals.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#15181D",
-  "theme_color": "#15181D",
-  "description": "Mobile & Browser Companion for QioQio Desktop, CLI, and Remote SSH Sessions"
+  "background_color": "#FAF7F2",
+  "theme_color": "#326DA0"
 }

@@ -19,6 +19,7 @@ TARGETS = [
     ("gateway/extension/popup.css", ":root", 0),
     ("gateway/extension/content.js", ":host", 6),
     ("crates/plugins/src/m04_state_blackboard/dag_html.rs", ":root", 2),
+    ("clients/apps/web/src/styles/tokens.css", ":root", 0),
 ]
 START = "/* BEGIN QIOQIO SHARED TOKENS */"
 END = "/* END QIOQIO SHARED TOKENS */"

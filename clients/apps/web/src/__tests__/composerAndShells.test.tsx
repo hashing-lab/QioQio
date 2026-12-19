@@ -1,0 +1,118 @@
+import {
+  MemoryStorageAdapter,
+  QioClient,
+  type TransportAdapter,
+  noopNotificationAdapter,
+} from "@qioqio/client-core";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { DesktopComposer } from "../components/desktop/DesktopComposer";
+import { MobileComposerDock } from "../components/mobile/MobileComposerDock";
+import { useActiveThread, useComposer, useWorkspace } from "@qioqio/client-core";
+
+function makeTestClient() {
+  const sendMock = vi.fn();
+  const transport: TransportAdapter = {
+    connectSocket: () => ({
+      readyState: 1,
+      send: sendMock,
+      close: () => {},
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+    }),
+    fetchHttp: async () => ({
+      status: 200,
+      ok: true,
+      json: async () => ({}),
+      text: async () => "",
+    }),
+  };
+  const client = new QioClient({
+    transport,
+    crypto: {
+      getRandomValues: (t) => t,
+      sha256: async (d) => d,
+      hkdfSha256: async (_i, _s, _n, l) => new Uint8Array(l),
+      aesGcmEncrypt: async (_k, _iv, _a, p) => p,
+      aesGcmDecrypt: async (_k, _iv, _a, c) => c,
+    },
+    storage: new MemoryStorageAdapter(),
+    notifications: noopNotificationAdapter,
+  });
+  return client;
+}
+
+function DesktopHarness({ client }: { client: QioClient }) {
+  const workspace = useWorkspace(client);
+  const activeThread = useActiveThread(client, "t-1");
+  const composer = useComposer(client, "t-1");
+  return (
+    <DesktopComposer
+      threadId="t-1"
+      role="operator"
+      activeThread={activeThread}
+      workspace={workspace}
+      composer={composer}
+    />
+  );
+}
+
+function MobileHarness({ client }: { client: QioClient }) {
+  const activeThread = useActiveThread(client, "t-1");
+  const composer = useComposer(client, "t-1");
+  return (
+    <MobileComposerDock
+      role="operator"
+      activeThread={activeThread}
+      composer={composer}
+      onOpenQuickDrawer={() => {}}
+    />
+  );
+}
+
+describe("Desktop vs Mobile Composer Enter behavior & Paste Pill", () => {
+  it("Desktop submits on Enter, keeps newline on Shift+Enter, and folds >=5-line paste", () => {
+    const client = makeTestClient();
+    const sendSpy = vi.spyOn(client, "sendPrompt").mockResolvedValue(true);
+
+    render(<DesktopHarness client={client} />);
+    const textarea = screen.getByPlaceholderText(/Enter sends/i);
+
+    fireEvent.change(textarea, { target: { value: "hello world" } });
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: false });
+    expect(sendSpy).toHaveBeenCalledWith("t-1", "hello world");
+
+    const bigPaste = "line1\nline2\nline3\nline4\nline5";
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        getData: () => bigPaste,
+      },
+    });
+    expect(screen.getByText("[Pasted 5 lines]")).toBeInTheDocument();
+
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: false });
+    expect(sendSpy).toHaveBeenLastCalledWith("t-1", bigPaste);
+  });
+
+  it("Mobile inserts newline on Enter and requires clicking explicit Send button", () => {
+    const client = makeTestClient();
+    const sendSpy = vi.spyOn(client, "sendPrompt").mockResolvedValue(true);
+
+    render(<MobileHarness client={client} />);
+    const textarea = screen.getByPlaceholderText(/Enter inserts newline/i);
+
+    fireEvent.change(textarea, { target: { value: "mobile prompt" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    const sendBtn = screen.getByRole("button", { name: "Send message" });
+    expect(sendBtn.className).toContain("min-h-[44px]");
+    fireEvent.click(sendBtn);
+    expect(sendSpy).toHaveBeenCalledWith("t-1", "mobile prompt");
+  });
+});

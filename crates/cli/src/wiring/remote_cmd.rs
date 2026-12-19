@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use qioqio_daemon::{
-    DeviceRole, MultiSessionManager, RelayServer, RemoteHubConfig, RemoteHubServer, RemoteHubState,
-    SshBootstrapConfig, SshHostSpec, default_session_registry_path, probe_remote_host,
+    DeviceRole, MultiSessionManager, RelayServer, RelayServerConfig, RemoteHubConfig,
+    RemoteHubServer, RemoteHubState, SshBootstrapConfig, SshHostSpec,
+    default_session_registry_path, probe_remote_host,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -47,20 +48,58 @@ pub async fn exec_remote(args: RemoteArgs) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        RemoteSubcommand::Relay { bind } => {
+        RemoteSubcommand::Relay {
+            bind,
+            no_pwa,
+            web_dist,
+            max_rooms,
+            max_clients_per_room,
+        } => {
             let addr: SocketAddr = bind.parse()?;
-            let server = RelayServer::bind(addr).await?;
+            let web_dist_dir = web_dist
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| qioqio_daemon::static_web::validate_web_dist_dir(&p))
+                .transpose()?;
+            let cfg = RelayServerConfig {
+                serve_pwa: !no_pwa,
+                web_dist_dir: web_dist_dir.clone(),
+                max_rooms: max_rooms.max(1),
+                max_clients_per_room: max_clients_per_room.max(1),
+                ..RelayServerConfig::default()
+            };
+            let server = RelayServer::bind_with_config(addr, cfg).await?;
             let bound = server.local_addr();
             let shutdown = server.shutdown_handle();
-            println!("qioqio-relay (zero-knowledge E2EE) listening on ws://{bound}/relay/<room_id>?role=host|client");
+            let shell_desc = if no_pwa {
+                "disabled".to_owned()
+            } else if let Some(ref dir) = web_dist_dir {
+                format!("enabled (web-dist: {})", dir.display())
+            } else {
+                "enabled (built-in fallback)".to_owned()
+            };
+            println!(
+                "qioqio-relay (zero-knowledge E2EE v2) listening on http://{bound}\n\
+                 - Static PWA shell : {shell_desc} (GET /)\n\
+                 - Health endpoint  : http://{bound}/api/relay/health\n\
+                 - Relay v2 WS      : ws://{bound}/relay/v2/<host_id>?role=host|client\n\
+                 - Tip              : Terminate HTTPS/WSS in front with Caddy or Nginx for public mobile access."
+            );
             let task = tokio::spawn(async move { server.serve().await });
             let _ = tokio::signal::ctrl_c().await;
             let _ = shutdown.send(true);
             let _ = task.await;
             Ok(())
         }
-        RemoteSubcommand::Hub { bind, pair } => {
+        RemoteSubcommand::Hub {
+            bind,
+            pair,
+            web_dist,
+        } => {
             let addr: SocketAddr = bind.parse()?;
+            let web_dist_dir = web_dist
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| qioqio_daemon::static_web::validate_web_dist_dir(&p))
+                .transpose()?;
             let registry_path = default_session_registry_path(
                 std::env::var("QIOQIO_HOME").ok().as_deref(),
                 std::env::var("HOME").ok().as_deref(),
@@ -68,6 +107,7 @@ pub async fn exec_remote(args: RemoteArgs) -> anyhow::Result<()> {
             let mut cfg = RemoteHubConfig::loopback(addr.port());
             cfg.bind_addr = addr;
             cfg.session_registry_path = Some(registry_path);
+            cfg.web_dist_dir = web_dist_dir;
 
             let state = RemoteHubState::new(Arc::new(MultiSessionManager::new()), cfg, None);
             let server = RemoteHubServer::bind(Arc::clone(&state)).await?;

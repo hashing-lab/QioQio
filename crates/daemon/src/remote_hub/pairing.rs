@@ -10,13 +10,15 @@
 //!   for a single-use 30-second ticket burned atomically on upgrade.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::e2ee::E2eeChannel;
+use crate::e2ee::{E2eeChannel, decode_hex_32};
 use crate::error::{DaemonError, DaemonResult};
 use crate::protocol::constant_time_eq;
 use crate::remote_protocol::sha256_hex;
@@ -121,6 +123,7 @@ pub enum PairPollOutcome {
 struct StoredChallenge {
     pair_id: String,
     confirm_code: String,
+    bootstrap_secret: String,
     poll_secret: Option<String>,
     device_name: Option<String>,
     requested_role: DeviceRole,
@@ -146,7 +149,7 @@ impl StoredChallenge {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredDevice {
     device_id: String,
     name: String,
@@ -155,6 +158,12 @@ struct StoredDevice {
     created_at_ms: u64,
     last_seen_ms: u64,
     revoked: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedDevicesFile {
+    version: u32,
+    devices: Vec<StoredDevice>,
 }
 
 impl StoredDevice {
@@ -184,16 +193,101 @@ struct StoreInner {
     ws_tickets: HashMap<String, StoredWsTicket>,
 }
 
-/// Thread-safe in-memory device pairing, RBAC, and WebSocket ticket store.
-#[derive(Default)]
+/// Thread-safe device pairing, RBAC, and WebSocket ticket store with optional `0600` persistence.
 pub struct RemotePairingStore {
     inner: Mutex<StoreInner>,
+    persist_path: Option<PathBuf>,
+    change_tx: watch::Sender<u64>,
+}
+
+impl Default for RemotePairingStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RemotePairingStore {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let (change_tx, _) = watch::channel(0u64);
+        Self {
+            inner: Mutex::new(StoreInner::default()),
+            persist_path: None,
+            change_tx,
+        }
+    }
+
+    /// Creates a pairing store backed by an atomic `0600` JSON file storing only SHA-256 device
+    /// digests and RBAC metadata (never plaintext device tokens).
+    pub fn with_persistence(path: PathBuf) -> DaemonResult<Self> {
+        let mut inner = StoreInner::default();
+        if path.is_file() {
+            match std::fs::read_to_string(&path) {
+                Ok(raw) => {
+                    if let Ok(doc) = serde_json::from_str::<PersistedDevicesFile>(&raw) {
+                        for dev in doc.devices {
+                            if !dev.revoked {
+                                inner.devices.insert(dev.device_id.clone(), dev);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "failed reading persisted remote devices");
+                }
+            }
+        }
+        let (change_tx, _) = watch::channel(0u64);
+        Ok(Self {
+            inner: Mutex::new(inner),
+            persist_path: Some(path),
+            change_tx,
+        })
+    }
+
+    /// Subscribes to live notifications whenever pairing challenges or paired devices change.
+    #[must_use]
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.change_tx.subscribe()
+    }
+
+    fn notify_change(&self) {
+        let next = self.change_tx.borrow().saturating_add(1);
+        let _ = self.change_tx.send(next);
+    }
+
+    fn persist_devices_locked(&self, inner: &StoreInner) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let mut devices: Vec<StoredDevice> = inner
+            .devices
+            .values()
+            .filter(|d| !d.revoked)
+            .cloned()
+            .collect();
+        devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let doc = PersistedDevicesFile { version: 1, devices };
+        let Ok(payload) = serde_json::to_vec_pretty(&doc) else {
+            return;
+        };
+        let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, &payload).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
 
     fn now_ms() -> u64 {
@@ -238,9 +332,11 @@ impl RemotePairingStore {
         let pair_id = format!("pair-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let numeric = (Uuid::new_v4().as_u128() % 1_000_000) as u32;
         let confirm_code = format!("{numeric:06}");
+        let bootstrap_secret = E2eeChannel::random_hex_token()?;
         let challenge = StoredChallenge {
             pair_id: pair_id.clone(),
             confirm_code,
+            bootstrap_secret,
             poll_secret: None,
             device_name: None,
             requested_role: DeviceRole::Operator,
@@ -253,7 +349,34 @@ impl RemotePairingStore {
         };
         let view = challenge.to_view();
         guard.challenges.insert(pair_id, challenge);
+        drop(guard);
+        self.notify_change();
         Ok(view)
+    }
+
+    /// Returns the ephemeral 64-hex bootstrap PSK for an active pairing challenge so the host
+    /// can embed it in the local QR code `#fragment` and bind the initial E2EE Relay handshake.
+    #[must_use]
+    pub fn challenge_bootstrap_secret(&self, pair_id: &str) -> Option<String> {
+        let now = Self::now_ms();
+        let guard = self.inner.lock().ok()?;
+        let ch = guard.challenges.get(pair_id)?;
+        if ch.expires_at_ms <= now {
+            return None;
+        }
+        Some(ch.bootstrap_secret.clone())
+    }
+
+    /// Returns the 32-byte E2EE PSK (`SHA-256(device_token)`) for an active, unrevoked device so
+    /// the host can complete an anti-MITM E2EE v2 reconnect handshake without storing plaintext tokens.
+    #[must_use]
+    pub fn device_psk_bytes(&self, device_id: &str) -> Option<[u8; 32]> {
+        let guard = self.inner.lock().ok()?;
+        let dev = guard.devices.get(device_id)?;
+        if dev.revoked {
+            return None;
+        }
+        decode_hex_32(&dev.token_sha256).ok()
     }
 
     /// Claimed by a mobile/browser client scanning the QR code or entering `pair_id`.
@@ -295,7 +418,10 @@ impl RemotePairingStore {
         challenge.requested_role = requested_role;
         challenge.poll_secret = Some(poll_secret.clone());
         challenge.status = PairChallengeStatus::PendingApproval;
-        Ok((poll_secret, challenge.confirm_code.clone()))
+        let confirm = challenge.confirm_code.clone();
+        drop(guard);
+        self.notify_change();
+        Ok((poll_secret, confirm))
     }
 
     /// Approved by the local host owner (Desktop UI or CLI), minting a scoped one-time device token.
@@ -350,6 +476,9 @@ impl RemotePairingStore {
         challenge.one_time_token = Some(device_token);
 
         guard.devices.insert(device_id, device);
+        self.persist_devices_locked(&guard);
+        drop(guard);
+        self.notify_change();
         Ok(view)
     }
 
@@ -361,6 +490,8 @@ impl RemotePairingStore {
         if let Some(ch) = guard.challenges.get_mut(pair_id) {
             ch.status = PairChallengeStatus::Rejected;
             ch.one_time_token = None;
+            drop(guard);
+            self.notify_change();
             return true;
         }
         false
@@ -436,7 +567,27 @@ impl RemotePairingStore {
         };
         let view = device.to_view();
         guard.devices.insert(device_id, device);
+        self.persist_devices_locked(&guard);
+        drop(guard);
+        self.notify_change();
         Ok((view, token))
+    }
+
+    /// Updates the RBAC role of an active paired device.
+    pub fn update_device_role(&self, device_id: &str, role: DeviceRole) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if let Some(dev) = guard.devices.get_mut(device_id)
+            && !dev.revoked
+        {
+            dev.role = role;
+            self.persist_devices_locked(&guard);
+            drop(guard);
+            self.notify_change();
+            return true;
+        }
+        false
     }
 
     /// Verifies a Bearer `device_token` and updates `last_seen_ms`.
@@ -541,6 +692,9 @@ impl RemotePairingStore {
         guard.ws_tickets.retain(|_, t| t.device_id != device_id);
         if let Some(dev) = guard.devices.get_mut(device_id) {
             dev.revoked = true;
+            self.persist_devices_locked(&guard);
+            drop(guard);
+            self.notify_change();
             return true;
         }
         false
@@ -560,6 +714,9 @@ impl RemotePairingStore {
         }
         guard.ws_tickets.clear();
         guard.challenges.clear();
+        self.persist_devices_locked(&guard);
+        drop(guard);
+        self.notify_change();
         count
     }
 }

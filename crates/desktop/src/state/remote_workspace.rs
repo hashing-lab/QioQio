@@ -6,11 +6,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use qioqio_daemon::{
-    PairChallengeView, PairedDeviceView, RemoteDirEntry, RemoteGitStatus, RemoteHostClient,
-    RemoteHubState, RemoteOsKind, RemoteServerInfo,
+    PairChallengeView, PairedDeviceView, RelayConnectionStatus, RelayHostHandle, RemoteDirEntry,
+    RemoteGitStatus, RemoteHostClient, RemoteHubState, RemoteOsKind, RemoteServerInfo,
 };
 
 use crate::infra::git::{WorkspaceGitSnapshot, parse_unified_diff};
+use crate::state::remote_bridge::DesktopRemoteBridge;
 
 /// Connection lifecycle of a persistent `qioqio-remote-server` host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,17 +42,34 @@ pub struct RemoteSshModalState {
     pub path_sync_rev: u64,
 }
 
-/// Live handle to an optional Desktop-hosted Mobile/Browser [`RemoteHubServer`].
+/// Live handle to an optional Desktop-hosted Mobile/Browser [`RemoteHubServer`] + optional
+/// outbound E2EE [`RelayHostHandle`] and [`DesktopRemoteBridge`].
 #[derive(Clone)]
 pub struct DesktopRemoteHubHandle {
     pub listen_addr: SocketAddr,
     pub state: Arc<RemoteHubState>,
+    pub bridge: Arc<DesktopRemoteBridge>,
+    pub relay_handle: Option<Arc<RelayHostHandle>>,
+    pub relay_status: RelayConnectionStatus,
 }
 
 impl DesktopRemoteHubHandle {
     #[must_use]
     pub fn base_http_url(&self) -> String {
         format!("http://{}", self.listen_addr)
+    }
+
+    /// Returns the public Relay pairing URL (with `#fragment` bootstrap secret) when an E2EE Relay
+    /// is attached, otherwise falls back to the local loopback/LAN URL.
+    #[must_use]
+    pub fn pairing_url_for(&self, pair_id: &str) -> String {
+        if let Some(ref relay) = self.relay_handle
+            && let Some(bs) = self.state.pairing.challenge_bootstrap_secret(pair_id)
+            && let Ok(url) = relay.config.build_qr_pairing_url(pair_id, &bs)
+        {
+            return url;
+        }
+        format!("{}/?pair={pair_id}", self.base_http_url())
     }
 
     #[must_use]

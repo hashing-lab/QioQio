@@ -185,6 +185,7 @@ pub enum PrimaryMode {
     Settings,
     CallTrace,
     Schedules,
+    RemoteAccess,
     FactCloud,
 }
 
@@ -200,6 +201,7 @@ impl PrimaryMode {
             Self::Integrations => t(locale, UiText::ModeIntegrations),
             Self::Settings => t(locale, UiText::ModeSettings),
             Self::Schedules => tr(locale, "Schedules", "定时计划"),
+            Self::RemoteAccess => tr(locale, "Remote Access", "远程访问"),
             Self::CallTrace => crate::i18n::tr(locale, "Call Trace", "调用轨迹"),
             Self::FactCloud => tr(locale, "Fact Cloud", "事实云"),
         }
@@ -847,6 +849,7 @@ mod local_session;
 mod next_suggestion;
 mod oauth_and_env;
 mod presets;
+mod remote_hub_commands;
 mod remote_ssh_and_hub;
 mod research;
 mod summary_and_schedule;
@@ -864,6 +867,11 @@ pub use fact_cloud::{
 };
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
+pub(crate) use remote_hub_commands::{
+    build_remote_host_catalog, local_project_roots, resolve_thread_workdir,
+};
+#[cfg(test)]
+pub(crate) use remote_hub_commands::resolve_agent_backend_input;
 pub use research::{ResearchChannelReadiness, ResearchUiState};
 mod schedule_review;
 mod schedule_notices;

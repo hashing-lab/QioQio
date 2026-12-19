@@ -19,8 +19,8 @@ use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
-    bubble_divider, icon_button, inline_label, optical_text_align, row_icon_button, select_menu_row,
-    style_floating_bubble, toolbar_select_trigger,
+    bubble_divider, bubble_menu_row, icon_button, inline_label, optical_text_align,
+    row_icon_button, select_menu_row, style_floating_bubble, toolbar_select_trigger,
 };
 use crate::ui::motion;
 use crate::ui::brand_icons::render_brand_wordmark;
@@ -81,11 +81,19 @@ pub fn render_sidebar(
     let expanded_project_lists = store.expanded_project_lists.clone();
     let pinned_open = store.pinned_group_open;
     let archived_open = store.archived_group_open;
-    let active_thread_id = if active_mode == PrimaryMode::Schedules {
-        None
-    } else {
-        store.active_thread_id.clone()
-    };
+    let active_thread_id =
+        if matches!(active_mode, PrimaryMode::Schedules | PrimaryMode::RemoteAccess) {
+            None
+        } else {
+            store.active_thread_id.clone()
+        };
+    let remote_hub_live = store.desktop_remote_hub.is_some();
+    let remote_hub_pending = store.desktop_remote_hub.as_ref().map_or(0, |hub| {
+        hub.pending_pairings()
+            .into_iter()
+            .filter(|c| c.status == qioqio_daemon::PairChallengeStatus::PendingApproval)
+            .count()
+    });
     let quick_search_open = store.command_palette_open;
     let can_back = store.can_navigate_back() || !store.page_nav_stack.is_empty();
     let can_fwd = store.can_navigate_forward();
@@ -428,7 +436,140 @@ pub fn render_sidebar(
                             }
                         });
                     }),
-                ),
+                )
+                .child({
+                    let pal_pop = *palette;
+                    let st_more_remote = app_state.clone();
+                    let remote_active = active_mode == PrimaryMode::RemoteAccess;
+                    let remote_trailing: Option<SharedString> = if remote_hub_pending > 0 {
+                        Some(
+                            match locale {
+                                Locale::ZhCn => format!("待审批 {remote_hub_pending}"),
+                                Locale::EnUs => format!("Pending {remote_hub_pending}"),
+                            }
+                            .into(),
+                        )
+                    } else if remote_hub_live {
+                        Some(tr(locale, "Running", "运行中").into())
+                    } else {
+                        None
+                    };
+                    FloatingPopover::new("sb-more-popover")
+                        .full_width()
+                        .placement(Placement::Right)
+                        .align(Align::Start)
+                        .offset(px(8.0))
+                        .trigger(
+                            crate::ui::controls::control_button(
+                                "sb-more",
+                                ControlTone::Ghost,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .w_full()
+                            .accessibility_label(tr(locale, "More", "更多"))
+                            .selected(remote_active)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                Icon::new(LucideIcon::Ellipsis)
+                                                    .size(palette.icon(15.5)),
+                                            )
+                                            .child(inline_label(
+                                                tr(locale, "More", "更多"),
+                                                palette.fonts.sm,
+                                                palette,
+                                            )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(
+                                                remote_hub_pending > 0 || remote_hub_live,
+                                                |row| {
+                                                    let dot_color = if remote_hub_pending > 0 {
+                                                        palette.warning
+                                                    } else {
+                                                        palette.success
+                                                    };
+                                                    row.child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(dot_color),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                Icon::new(LucideIcon::ChevronRight)
+                                                    .size(palette.controls.icon_sm)
+                                                    .text_color(palette.text_muted),
+                                            ),
+                                    ),
+                            ),
+                        )
+                        .content(move |_, _, cx| {
+                            let pop = cx.entity();
+                            let st_remote = st_more_remote.clone();
+                            let trailing = remote_trailing.clone();
+                            motion::animate_popover_for(
+                                style_floating_bubble(
+                                    v_flex()
+                                        .id("sb-more-menu")
+                                        .w(px(220.0))
+                                        .p(px(FLOATING_BUBBLE_PADDING))
+                                        .gap(px(2.0))
+                                        .child(bubble_menu_row(
+                                            "sb-more-remote-access",
+                                            Some(
+                                                Icon::new(LucideIcon::Smartphone)
+                                                    .size(pal_pop.controls.icon_sm)
+                                                    .text_color(if remote_active {
+                                                        pal_pop.accent
+                                                    } else {
+                                                        pal_pop.text_secondary
+                                                    })
+                                                    .into_any_element(),
+                                            ),
+                                            tr(locale, "Remote Access", "远程访问"),
+                                            trailing,
+                                            None,
+                                            remote_active,
+                                            None,
+                                            &pal_pop,
+                                            move |window, cx| {
+                                                st_remote.update(cx, |s, cx| {
+                                                    if s.store.primary_mode
+                                                        != PrimaryMode::RemoteAccess
+                                                    {
+                                                        s.store.navigate_to_mode(
+                                                            PrimaryMode::RemoteAccess,
+                                                            timeline_scroll_y,
+                                                            false,
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                });
+                                                pop.update(cx, |p, cx| p.dismiss(window, cx));
+                                            },
+                                        ))
+                                        .test_support(),
+                                    &pal_pop,
+                                ),
+                                "anim-pop-sb-more",
+                                Placement::Right,
+                            )
+                        })
+                }),
         )
         // Main Scrollable Sidebar Content: Live sessions -> Pinned -> Projects Header + Grouped List
         .child(

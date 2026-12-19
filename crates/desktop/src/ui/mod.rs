@@ -22,6 +22,7 @@ pub mod new_project_modal;
 pub mod popover;
 mod preview_scroll;
 pub mod provider_modal;
+pub mod qr_code;
 pub mod rail;
 pub mod remote_ssh_modal;
 pub mod research_panel;

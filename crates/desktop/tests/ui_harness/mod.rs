@@ -514,6 +514,12 @@ impl UiDriver {
             self.click(cx, "sb-schedules");
             return;
         }
+        if mode == PrimaryMode::RemoteAccess {
+            self.navigate_rail(cx, PrimaryMode::Workspace);
+            self.click(cx, "sb-more");
+            self.click(cx, "sb-more-remote-access");
+            return;
+        }
         if !self.store_read(cx, in_settings_shell) {
             self.click(cx, "rail-mode-Settings");
         }
@@ -542,6 +548,7 @@ impl UiDriver {
             PrimaryMode::Workspace
             | PrimaryMode::CallTrace
             | PrimaryMode::Schedules
+            | PrimaryMode::RemoteAccess
             | PrimaryMode::FactCloud => {}
         }
     }

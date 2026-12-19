@@ -77,6 +77,7 @@ pub struct WorkspaceViewInputs<'a> {
     pub dry_run_model: &'a Entity<InputState>,
     pub remote_ws_url: &'a Entity<InputState>,
     pub remote_ws_token: &'a Entity<InputState>,
+    pub remote_relay_url: Option<&'a Entity<InputState>>,
     pub font_stepper_focus: Option<&'a FocusHandle>,
     pub code_font_stepper_focus: Option<&'a FocusHandle>,
     pub ui_font_search: Option<&'a Entity<InputState>>,
@@ -206,7 +207,7 @@ use resources_providers::render_providers_tab;
 pub use integrations::{render_integrations_view, render_integrations_view_with_inputs};
 pub use resources::render_resources_view;
 pub use fact_cloud::render_fact_cloud_explorer_view;
-pub use settings::render_settings_view;
+pub use settings::{render_remote_access_view, render_settings_view};
 pub(crate) use settings::modules_row::render_module_row;
 
 fn detail_kv(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {

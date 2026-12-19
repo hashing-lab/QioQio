@@ -39,6 +39,7 @@ pub struct FloatingPopover {
     placement: Placement,
     align: Align,
     offset: Pixels,
+    full_width: bool,
     default_open: bool,
     open: Option<bool>,
     tracked_focus_handle: Option<FocusHandle>,
@@ -57,6 +58,7 @@ impl FloatingPopover {
             placement: Placement::Bottom,
             align: Align::Start,
             offset: px(6.0),
+            full_width: false,
             default_open: false,
             open: None,
             tracked_focus_handle: None,
@@ -87,6 +89,14 @@ impl FloatingPopover {
     #[must_use]
     pub fn offset(mut self, offset: Pixels) -> Self {
         self.offset = offset;
+        self
+    }
+
+    /// Stretch the popover wrapper to fill its parent width (`w_full`), so full-width sidebar rows
+    /// anchor side popovers flush with the row's outer edge.
+    #[must_use]
+    pub fn full_width(mut self) -> Self {
+        self.full_width = true;
         self
     }
 
@@ -160,6 +170,7 @@ impl RenderOnce for FloatingPopover {
 
         let root = div()
             .id(self.id.clone())
+            .when(self.full_width, gpui_kit::Styled::w_full)
             .child(trigger(open, window, cx))
             .child(
                 canvas(
