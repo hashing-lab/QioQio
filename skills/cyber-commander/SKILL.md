@@ -6,7 +6,7 @@ triggers: [commander, campaign, benchmark, lease, env_acquire, list_challenges]
 pinned: true
 iron_rules:
   - "NEVER execute hands-on challenge analysis or target probing in the Commander's own shell; ALWAYS call `prepare_challenge` and delegate execution to isolated per-challenge Worker subagents via `spawn_subagent(background=true, strategy=\"compile_exec\", work_dir=..., env=worker_env)`."
-  - "NEVER busy-poll or `sleep` in `bash_pty` waiting for Workers or container cooldowns; ALWAYS use `wait_subagent(wait_any=true, timeout_secs=300..600, wake_on_message=true, after_seq=...)` to react on events (it wakes immediately on completion or Worker message; use 120..180s only when expecting quick initial recon)."
+  - "NEVER busy-poll or run `sleep` loops (including background `sleep` jobs watching Worker log files) in `bash_pty` while waiting for Workers or container cooldowns; ALWAYS use `wait_subagent(wait_any=true, timeout_secs=300..600, wake_on_message=true, after_seq=...)` to react on events (it wakes immediately on completion or Worker message; use 120..180s only when expecting quick initial recon)."
   - "NEVER hold a container slot idle during prolonged local-only analysis (>3m) or on completed/parked challenges; release unused leases promptly via `env_release` so other challenges never starve."
   - "NEVER fabricate, guess, or submit unverified placeholder flags; submit only verified live outputs via `submit_flag` or Worker `tsec-submit`."
   - "NEVER stop early while unsolved in-scope challenges and campaign wall budget remain; exit cleanly ONLY when `campaign_status` reports `all_solved=true`, `task_ended`, or remaining budget is exhausted."
@@ -84,7 +84,7 @@ Every `spawn_subagent` `task` MUST include these crisp sections:
 3. **Scope & Safety Contract**:
    - Engage ONLY assigned target IP/ports and handouts; NEVER scan unrelated subnet IPs or platform infrastructure; NEVER run destructive commands on target services.
    - Keep all files inside `.` (`$QIOQIO_SHARED_WORKSPACE`) or `$TMPDIR`; NEVER write to shared `/tmp/`.
-   - **Shared-Runner Isolation**: NEVER run blanket `pkill -f` or `killall` against shared tool names (terminate only your own PIDs or `mux_session` IDs), and allocate unique non-colliding local tunnel/listener ports so sibling Workers are never disrupted.
+   - **Shared-Runner Isolation & Teardown**: NEVER run blanket `pkill -f` or `killall` against shared tool names (terminate only your own PIDs or `mux_session` IDs), allocate unique non-colliding local tunnel/listener ports, and **tear down all self-spawned background tunnels/relays/sweeps before exiting** so orphaned SYN-retry clients never wedge target services for sibling or follow-up Workers.
 4. **Submission, Lease & Reporting Contract**:
    - Upon finding ANY verified real flag, IMMEDIATELY run `tsec-submit '<exact_flag>'` in `bash_pty` (never guess/placeholder). Check `correct_flag_count/total_flag_count` and `all_solved`; stop immediately only when `all_solved: true`.
    - For `data_plane=true`: you may run `tsec-env status`, `tsec-env acquire --wait 30 --reason "..."`, `tsec-env release --reason "..."` (if doing >3m pure local analysis), `tsec-env renew`, or `tsec-env reset --reason "<concrete_failure>"`.

@@ -298,14 +298,34 @@ pub async fn audit_breakthrough_claims_with_mux(
         None => Vec::new(),
     };
 
+    const BLACKBOARD_EVIDENCE_TOOLS: &[&str] = &[
+        "bb_write",
+        "bb_record_fact",
+        "bb_record_deliverable",
+        "frontier_record_evidence",
+        "frontier_record_result",
+        "frontier_upsert",
+    ];
+
     let mut tool_calls: BTreeMap<ToolCallId, (String, Value)> = BTreeMap::new();
     let mut alive_mux_sessions: BTreeSet<String> = BTreeSet::new();
     let mut killed_mux_sessions: BTreeSet<String> = BTreeSet::new();
+    let mut saw_model_request = false;
+    let mut saw_bb_evidence_tool_mounted = false;
     let mut saw_bb_write = false;
     let mut last_exec_outcome: Option<(String, bool, Option<i32>, bool)> = None;
 
     for env in &lineage {
         match &env.payload {
+            EventPayload::ModelRequest { visible_tools, .. } => {
+                saw_model_request = true;
+                if visible_tools
+                    .iter()
+                    .any(|t| BLACKBOARD_EVIDENCE_TOOLS.contains(&t.as_str()))
+                {
+                    saw_bb_evidence_tool_mounted = true;
+                }
+            }
             EventPayload::BlackboardMutation { .. } => {
                 saw_bb_write = true;
             }
@@ -322,16 +342,7 @@ pub async fn audit_breakthrough_claims_with_mux(
                 output,
                 ..
             } => {
-                if matches!(
-                    tool_name.as_str(),
-                    "bb_write"
-                        | "bb_record_fact"
-                        | "bb_record_deliverable"
-                        | "frontier_record_evidence"
-                        | "frontier_record_result"
-                        | "frontier_upsert"
-                ) && !output.is_error
-                {
+                if BLACKBOARD_EVIDENCE_TOOLS.contains(&tool_name.as_str()) && !output.is_error {
                     saw_bb_write = true;
                 }
 
@@ -421,8 +432,13 @@ pub async fn audit_breakthrough_claims_with_mux(
         }
     }
 
-    // 2. Check persisted blackboard record (`bb_write` / `Core` or `Working` facts/deliverables).
-    if !saw_bb_write {
+    // 2. Check persisted blackboard record (`bb_write` / `Core` or `Working` facts/deliverables),
+    //    but ONLY when the session actually has blackboard/frontier write tools mounted (or no
+    //    `ModelRequest` visibility snapshot exists in synthetic lineages). Sessions without any
+    //    blackboard write tools (e.g. orchestrator profiles using external MCP control planes)
+    //    must not be deadlocked on a tool they cannot call.
+    let require_bb_persistence = !saw_model_request || saw_bb_evidence_tool_mounted;
+    if require_bb_persistence && !saw_bb_write {
         let persisted = ctx
             .blackboard
             .list(BlackboardQuery {
@@ -572,5 +588,84 @@ mod tests {
         assert!(!budget_reached_salvage_or_limit(&limits, &salvage, 90, 95));
         // Custom token yield factor: e.g. 10% yields at 600k/5M (12%).
         assert!(budget_reached_salvage_or_limit(&limits, &salvage, 95, 10));
+    }
+
+    #[tokio::test]
+    async fn breakthrough_audit_skips_blackboard_gate_when_no_bb_write_tool_mounted() {
+        let make_ctx = |visible_tools: Vec<String>| async move {
+            let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+            let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+            let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+                SessionId::new(),
+                Arc::clone(&log),
+                BudgetLimits::default(),
+                Vec::new(),
+            ));
+            let agent = AgentId::from_string("commander");
+            let env = qioqio_core::EventEnvelope::new(
+                None,
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ModelRequest {
+                    model: "test-model".to_owned(),
+                    static_prefix_hash: "h".to_owned(),
+                    message_count: 1,
+                    visible_tools,
+                    reasoning_effort: None,
+                },
+            );
+            let head_id = env.id.clone();
+            log.append(env).await.unwrap();
+            let ctx = PluginContext {
+                session_id: session.session_id().clone(),
+                agent_id: agent,
+                executor_kind: ExecutorKind::Native,
+                workspace_root: PathBuf::from("."),
+                work_dir: PathBuf::from("."),
+                session,
+                event_log: log,
+                blackboard: bb,
+                sandbox: None,
+                sandbox_handle: None,
+                metadata: BTreeMap::new(),
+            };
+            let stop_ctx = StopContext {
+                stop_retry_count: 0,
+                max_stop_retries: 3,
+                last_response: Some("Summary: 4/6 items captured and closed cleanly.".to_owned()),
+                last_head_event_id: Some(head_id),
+                work_dir: PathBuf::from("."),
+                diagnostics: Vec::new(),
+            };
+            (ctx, stop_ctx)
+        };
+
+        // No blackboard/frontier write tools mounted -> do not reject stop on missing bb_write.
+        let (ctx_no_bb, stop_no_bb) = make_ctx(vec![
+            "campaign_status".to_owned(),
+            "wait_subagent".to_owned(),
+            "bash_pty".to_owned(),
+        ])
+        .await;
+        let res_no_bb = audit_breakthrough_claims(&ctx_no_bb, &stop_no_bb, None)
+            .await
+            .unwrap();
+        assert!(
+            res_no_bb.is_none(),
+            "must allow clean stop when no blackboard write tool is mounted, got {res_no_bb:?}"
+        );
+
+        // Blackboard write tool IS mounted but never written -> still enforce persistence gate.
+        let (ctx_with_bb, stop_with_bb) =
+            make_ctx(vec!["bb_write".to_owned(), "bash_pty".to_owned()]).await;
+        let res_with_bb = audit_breakthrough_claims(&ctx_with_bb, &stop_with_bb, None)
+            .await
+            .unwrap();
+        assert!(
+            res_with_bb
+                .as_deref()
+                .is_some_and(|m| m.contains("persisted blackboard evidence")),
+            "must still require blackboard persistence when bb_write is mounted, got {res_with_bb:?}"
+        );
     }
 }
