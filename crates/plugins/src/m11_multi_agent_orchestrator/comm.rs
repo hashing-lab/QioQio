@@ -147,6 +147,9 @@ pub struct SubagentSnapshot {
     /// Seconds elapsed since the most recent lifecycle, tool, steering, or message event.
     #[serde(default)]
     pub last_event_age_secs: u64,
+    /// Monotonic lifecycle sequence number recorded when this subagent reached a terminal state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +157,11 @@ pub struct SteerDeliveryResult {
     pub subagent_id: String,
     pub role: String,
     pub mode: String,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if requires &T
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +182,9 @@ pub struct WaitSubagentResult {
     /// `true` when the requested `after_seq` was evicted from the bounded ring or post-dates a restart.
     #[serde(default)]
     pub events_reset: bool,
+    /// Count of previously settled historical subagents omitted from compacted incremental tool output.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_historical_subagents: usize,
 }
 
 pub enum LiveSubagentTransport {
@@ -234,6 +245,7 @@ impl SubagentEntry {
             tool_calls: self.tool_calls,
             last_tool: self.last_tool.clone(),
             last_event_age_secs,
+            completed_seq: self.completed_seq,
         }
     }
 
@@ -1153,6 +1165,7 @@ impl SubagentCommHub {
                 events,
                 latest_seq,
                 events_reset,
+                omitted_historical_subagents: 0,
             }
         };
 

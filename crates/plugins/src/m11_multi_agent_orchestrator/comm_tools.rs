@@ -3,7 +3,7 @@
 //! - `steer_subagent` (mounted on the leader when `leader_to_subagent_steering` is on)
 //! - `wait_subagent` (mounted on the leader to collect background subagent results / messages)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +11,69 @@ use async_trait::async_trait;
 use qioqio_core::{CoreError, CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
-use super::comm::{SubagentCommHub, SubagentMessageKind};
+use super::comm::{
+    SubagentCommHub, SubagentLifecycleEventKind, SubagentMessageKind, SubagentStatus,
+    WaitSubagentResult,
+};
+
+/// Upper bound on `wait_subagent(timeout_secs=...)` to let leaders sleep cleanly through
+/// long-running background work while still waking immediately on completions or messages.
+const MAX_WAIT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
+
+/// Maximum number of trailing `evidence_event_ids` retained per subagent outcome in the
+/// LLM-facing `wait_subagent` payload (full event logs remain persisted on disk).
+const MAX_WAIT_TOOL_EVIDENCE_IDS: usize = 3;
+
+/// Compacts a [`WaitSubagentResult`] for LLM consumption without mutating hub state:
+/// - Drops noisy per-call `ToolCall` lifecycle heartbeats (`tool_calls`/`last_tool`/
+///   `last_event_age_secs` are already summarized on each snapshot, and `latest_seq` stays exact).
+/// - When monitoring all subagents incrementally (`target.is_none()` and `after_seq.is_some()`
+///   without a ring reset), omits historical terminal subagents that already settled at or before
+///   `after_seq` (unless they delivered a fresh message in this call).
+/// - Sorts active (`Running`) subagents ahead of terminal ones so live workers stay at the top.
+/// - Caps `outcome.evidence_event_ids` to at most [`MAX_WAIT_TOOL_EVIDENCE_IDS`] trailing entries.
+fn compact_wait_result_for_tool(
+    res: &mut WaitSubagentResult,
+    target: Option<&str>,
+    after_seq: Option<u64>,
+) {
+    res.events
+        .retain(|e| e.kind != SubagentLifecycleEventKind::ToolCall);
+
+    let normalized_target = target.map(str::trim).filter(|s| !s.is_empty());
+    if normalized_target.is_none()
+        && !res.events_reset
+        && let Some(cursor) = after_seq
+    {
+        let msg_senders: HashSet<&str> = res
+            .messages
+            .iter()
+            .map(|m| m.from_subagent_id.as_str())
+            .collect();
+        let before = res.subagents.len();
+        res.subagents.retain(|s| {
+            let is_stale_historical = s.status.is_terminal()
+                && s.completed_seq.is_some_and(|seq| seq <= cursor)
+                && !msg_senders.contains(s.subagent_id.as_str());
+            !is_stale_historical
+        });
+        res.omitted_historical_subagents = before.saturating_sub(res.subagents.len());
+    }
+
+    res.subagents.sort_by_key(|s| match s.status {
+        SubagentStatus::Running => 0u8,
+        SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Aborted => 1u8,
+    });
+
+    for snap in &mut res.subagents {
+        if let Some(outcome) = snap.outcome.as_mut()
+            && outcome.evidence_event_ids.len() > MAX_WAIT_TOOL_EVIDENCE_IDS
+        {
+            let drain_len = outcome.evidence_event_ids.len() - MAX_WAIT_TOOL_EVIDENCE_IDS;
+            outcome.evidence_event_ids.drain(..drain_len);
+        }
+    }
+}
 
 /// Tool mounted exclusively inside native subagents to proactively message the leader.
 pub(crate) struct MessageLeaderTool {
@@ -181,9 +243,9 @@ impl Tool for WaitSubagentTool {
                 "timeout_secs": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 300,
+                    "maximum": 600,
                     "default": 60,
-                    "description": "Maximum seconds to wait before returning current status and messages."
+                    "description": "Maximum seconds to wait before returning current status and messages (wakes immediately on completion/message when wait_any or wake_on_message is enabled; 300-600 is recommended for long background tasks)."
                 },
                 "wake_on_message": {
                     "type": "boolean",
@@ -221,7 +283,7 @@ impl Tool for WaitSubagentTool {
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .unwrap_or(60)
-            .clamp(1, 300);
+            .clamp(1, MAX_WAIT_SUBAGENT_TIMEOUT_SECS);
         let wake_on_message = args
             .get("wake_on_message")
             .and_then(Value::as_bool)
@@ -231,7 +293,7 @@ impl Tool for WaitSubagentTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let after_seq = args.get("after_seq").and_then(Value::as_u64);
-        let res = self
+        let mut res = self
             .comm_hub
             .wait_for_with_options(
                 target,
@@ -241,12 +303,17 @@ impl Tool for WaitSubagentTool {
                 after_seq,
             )
             .await?;
+        compact_wait_result_for_tool(&mut res, target, after_seq);
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&res)?)
             .with_metadata("completed", json!(res.completed))
             .with_metadata("any_completed", json!(res.any_completed))
             .with_metadata("timed_out", json!(res.timed_out))
             .with_metadata("message_count", json!(res.messages.len()))
             .with_metadata("latest_seq", json!(res.latest_seq))
-            .with_metadata("events_reset", json!(res.events_reset)))
+            .with_metadata("events_reset", json!(res.events_reset))
+            .with_metadata(
+                "omitted_historical_subagents",
+                json!(res.omitted_historical_subagents),
+            ))
     }
 }

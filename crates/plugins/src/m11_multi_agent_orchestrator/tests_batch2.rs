@@ -583,3 +583,157 @@ async fn comm_hub_health_telemetry_snapshot_and_scope_plugin_wiring() {
     assert_eq!(legacy.last_tool, None);
     assert_eq!(legacy.last_event_age_secs, 0);
 }
+
+#[tokio::test]
+async fn wait_subagent_tool_compacts_historical_subagents_tool_calls_and_evidence_ids() {
+    let hub = Arc::new(SubagentCommHub::new(true, true, None));
+    let wait_tool = WaitSubagentTool {
+        comm_hub: Arc::clone(&hub),
+    };
+    let spec_max = wait_tool.spec().parameters_schema["properties"]["timeout_secs"]["maximum"]
+        .as_u64()
+        .expect("timeout_secs maximum schema field");
+    assert_eq!(spec_max, 600);
+
+    let old_id = hub.allocate_id("old-done");
+    let active_id = hub.allocate_id("active");
+    let fresh_id = hub.allocate_id("fresh-done");
+    for (id, role) in [
+        (&old_id, "old-done"),
+        (&active_id, "active"),
+        (&fresh_id, "fresh-done"),
+    ] {
+        hub.pre_register_pending(
+            id.clone(),
+            role.to_owned(),
+            "native".to_owned(),
+            format!("task for {role}"),
+        );
+    }
+
+    // Settle `old_id` with a bloated 40-item evidence_event_ids list before taking cursor.
+    let old_eids: Vec<String> = (0..40).map(|i| format!("old-ev-{i}")).collect();
+    hub.finish(
+        &old_id,
+        SubagentStatus::Completed,
+        Some(SubagentOutcome {
+            summary: "old historical summary".to_owned(),
+            evidence_event_ids: old_eids,
+            file_line_refs: Vec::new(),
+            used_steps: 20,
+            used_tokens: 1000,
+            serialized_due_to_429: false,
+            aborted: false,
+        }),
+    );
+    let cursor = hub.latest_event_seq();
+
+    // Emit noisy ToolCall heartbeats on `active_id` and finish `fresh_id` after `cursor`.
+    for _ in 0..8 {
+        hub.record_tool_activity(&active_id, "bash_pty", None);
+    }
+    let fresh_eids: Vec<String> = (0..15).map(|i| format!("fresh-ev-{i}")).collect();
+    hub.finish(
+        &fresh_id,
+        SubagentStatus::Completed,
+        Some(SubagentOutcome {
+            summary: "fresh completion".to_owned(),
+            evidence_event_ids: fresh_eids,
+            file_line_refs: Vec::new(),
+            used_steps: 5,
+            used_tokens: 200,
+            serialized_due_to_429: false,
+            aborted: false,
+        }),
+    );
+
+    let tctx = ToolContext::new(
+        SessionId::new(),
+        AgentId::from_string("leader"),
+        std::env::temp_dir(),
+    );
+    let out = wait_tool
+        .execute(
+            json!({
+                "timeout_secs": 600,
+                "wake_on_message": true,
+                "wait_any": true,
+                "after_seq": cursor
+            }),
+            &tctx,
+        )
+        .await
+        .expect("compacted wait_subagent succeeds");
+    let parsed: WaitSubagentResult = serde_json::from_str(&out.content).unwrap();
+
+    // `old_id` completed at/before `cursor` and must be omitted from the incremental snapshot.
+    assert_eq!(parsed.omitted_historical_subagents, 1);
+    assert_eq!(out.metadata["omitted_historical_subagents"], json!(1));
+    assert_eq!(parsed.subagents.len(), 2);
+    // Active (Running) subagent must be sorted ahead of terminal subagents.
+    assert_eq!(parsed.subagents[0].subagent_id, active_id);
+    assert_eq!(parsed.subagents[0].status, SubagentStatus::Running);
+    assert_eq!(parsed.subagents[0].tool_calls, 8);
+    assert_eq!(parsed.subagents[1].subagent_id, fresh_id);
+    assert_eq!(parsed.subagents[1].status, SubagentStatus::Completed);
+    // Trailing evidence_event_ids capped at 3.
+    let fresh_outcome = parsed.subagents[1].outcome.as_ref().expect("fresh outcome");
+    assert_eq!(
+        fresh_outcome.evidence_event_ids,
+        vec![
+            "fresh-ev-12".to_owned(),
+            "fresh-ev-13".to_owned(),
+            "fresh-ev-14".to_owned()
+        ]
+    );
+    // Noisy ToolCall heartbeats filtered from tool-facing events while preserving Completed,
+    // and raw hub ring still retains ToolCall events for internal consumers.
+    assert!(
+        parsed
+            .events
+            .iter()
+            .all(|e| e.kind != SubagentLifecycleEventKind::ToolCall)
+    );
+    assert!(
+        parsed
+            .events
+            .iter()
+            .any(|e| e.subagent_id == fresh_id && e.kind == SubagentLifecycleEventKind::Completed)
+    );
+    assert!(
+        hub.events_since(cursor)
+            .events
+            .iter()
+            .any(|e| e.kind == SubagentLifecycleEventKind::ToolCall)
+    );
+
+    // Explicitly querying an older terminal subagent by `subagent_id` still returns it
+    // (with capped evidence_event_ids).
+    let targeted_out = wait_tool
+        .execute(
+            json!({
+                "subagent_id": old_id,
+                "timeout_secs": 5,
+                "after_seq": cursor
+            }),
+            &tctx,
+        )
+        .await
+        .expect("targeted wait_subagent succeeds");
+    let targeted: WaitSubagentResult = serde_json::from_str(&targeted_out.content).unwrap();
+    assert_eq!(targeted.omitted_historical_subagents, 0);
+    assert_eq!(targeted.subagents.len(), 1);
+    assert_eq!(targeted.subagents[0].subagent_id, old_id);
+    assert_eq!(
+        targeted.subagents[0]
+            .outcome
+            .as_ref()
+            .expect("old outcome")
+            .evidence_event_ids,
+        vec![
+            "old-ev-37".to_owned(),
+            "old-ev-38".to_owned(),
+            "old-ev-39".to_owned()
+        ]
+    );
+}
