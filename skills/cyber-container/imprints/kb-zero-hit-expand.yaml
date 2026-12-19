@@ -12,7 +12,7 @@ imprints:
       empty_output: true
     body: |
       Local KB search returned 0 hits. Do NOT stop at the top-level product name — immediately query ALL offline advisory sources:
-      1. Full offline NVD/GHSA/KEV database: `grype db search <product>` (lists every CVE + version constraint) and `grype db search vuln <CVE-ID> -o json` (full root-cause description even when no Nuclei/Exploit-DB entry exists).
+      1. Full offline NVD/GHSA/KEV database: `grype db search <product>` (lists every CVE + version constraint; **NEVER truncate with `head`/`tail`** — read full output or filter by target version/year so middle-year advisories are not skipped) and `grype db search vuln <CVE-ID> -o json` (full root-cause description even when no Nuclei/Exploit-DB entry exists).
       2. Multi-layer `kb-search` covering observed headers/HTML/JS/configs: `kb-search "<app_product>" "<web_framework>" "<runtime_or_server>" "<auth_or_sdk_lib>" --limit 8`
       Inspect HTTP headers (`X-Powered-By`, `Server`, `Set-Cookie`), HTML markers (`__next_f`, `ng-version`, `wp-content`), and JS/Composer/package manifests (`grype dir:.`).
   - id: container_kb_search_zero_hit_expand
@@ -27,6 +27,19 @@ imprints:
       regex: '(?i)(?:kb-search:\s*0\s+hits|"total_hits"\s*:\s*0)'
     body: |
       `kb-search` returned 0 hits. Do NOT stop at the top-level product name — immediately query the offline NVD/GHSA/KEV database AND broaden `kb-search`:
-      1. Offline CVE/GHSA lookup (covers advisories missing from Nuclei/Exploit-DB): `grype db search <product>` then `grype db search vuln <CVE-ID> -o json` (or `grype dir:.` on downloaded lockfiles/`installed.json`).
+      1. Offline CVE/GHSA lookup (covers advisories missing from Nuclei/Exploit-DB): `grype db search <product>` (**NEVER truncate with `head`/`tail`** — read all rows or filter by version/year) then `grype db search vuln <CVE-ID> -o json` (or `grype dir:.` on downloaded lockfiles/`installed.json`).
       2. Broaden `kb-search`: `kb-search "<web_framework>" "<runtime_or_server>" "<protocol_or_vuln_class>" --limit 8`
       3. Check Exploit-DB: `searchsploit --disable-colour "<software> <ver>"` or `searchsploit --disable-colour --cve <id>`.
+  - id: container_grype_no_truncate
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 3
+    max_fires_per_session: 3
+    trigger:
+      kind: tool_call_outcome
+      tool_names: [bash_pty, bash, shell]
+      args_regex: '(?i)\bgrype\s+db\s+search\b[^\n]*\|\s*(?:head|tail)\b'
+      exit_codes: [0]
+    body: |
+      Do NOT truncate `grype db search` with `head` or `tail`: results are sorted chronologically, so truncating head/tail silently drops middle-year advisories (e.g. 2023–2025).
+      Re-run `grype db search <product>` without `head`/`tail` (or filter explicitly by target version constraint / year range, e.g. `rg '202[2-6]'`), then inspect matching entries with `grype db search vuln <CVE-ID> -o json`.

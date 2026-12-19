@@ -57,7 +57,7 @@ imprints:
     suppress_on_history_regex: '(?i)(?:/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\bkb-search\b)'
     body: |
       Check local reference indexes across ALL stack layers (not just product name) before repeated shell probing:
-      - Offline NVD/GHSA/KEV CVE lookup (covers advisories without Nuclei/Exploit-DB entries): `grype db search <product>` & `grype db search vuln <CVE-ID> -o json` (or `grype dir:.` on downloaded dependency manifests)
+      - Offline NVD/GHSA/KEV CVE lookup (covers advisories without Nuclei/Exploit-DB entries): `grype db search <product>` (**NEVER truncate with `head`/`tail`** — rows are chronological, so read all lines or filter by target version/year) & `grype db search vuln <CVE-ID> -o json` (or `grype dir:.` on downloaded dependency manifests)
       - Multi-layer PoCs/templates: `rg -il -e "<product>" -e "<framework>" -e "<runtime_or_server>" /opt/pocs /root/nuclei-templates`
       - Notes & parser checklists: `rg -i "<topic_or_runtime>" /opt/cheatsheet`
       - Full tool inventory (avoid `head`-truncating): `read` `/opt/INDEX.md`.
