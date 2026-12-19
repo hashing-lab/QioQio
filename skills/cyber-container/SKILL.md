@@ -40,6 +40,7 @@ imprint_files:
   - imprints/signed-url-object-store-triage.yaml
   - imprints/reverse-proxy-routing-triage.yaml
   - imprints/js-ssr-bundle-and-serialization-triage.yaml
+  - imprints/wordpress-cms-triage.yaml
 imprints:
   - id: container_arsenal_rg_lookup
     priority: normal
