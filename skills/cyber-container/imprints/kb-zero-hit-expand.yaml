@@ -14,6 +14,7 @@ imprints:
       Local KB search returned 0 hits. Do NOT stop at the top-level product name — immediately query ALL offline advisory sources:
       1. Full offline NVD/GHSA/KEV database: `grype db search <product>` (lists every CVE + version constraint; **NEVER truncate with `head`/`tail`** — read full output or filter by target version/year so middle-year advisories are not skipped), `grype db search vuln <CVE-ID> -o json`, and `kb-search --show <CVE-ID>` (prints full maintainer-written GHSA technical advisory when reviewed).
       2. Multi-layer `kb-search` covering observed headers/HTML/JS/configs: `kb-search "<app_product>" "<web_framework>" "<runtime_or_server>" "<auth_or_sdk_lib>" --limit 8`
+      3. Connectivity-gated online lookup (ONLY if offline sources lack details): run a 3s probe first (`curl -fsSI --connect-timeout 2 -m 3 https://github.com >/dev/null`); ONLY when confirmed reachable, fetch official OSV/GHSA advisories (`https://api.osv.dev/v1/vulns/<CVE>`), upstream patch commits (`.../commit/<sha>.patch`), or public CVE reference JSON (`https://raw.githubusercontent.com/nomi-sec/PoC-in-GitHub/master/<YYYY>/<CVE>.json`) — never fetch benchmark repos/writeups, and fall back to offline immediately if unreachable.
       Inspect HTTP headers (`X-Powered-By`, `Server`, `Set-Cookie`), HTML markers (`__next_f`, `ng-version`, `wp-content`), and JS/Composer/package manifests (`grype dir:.`).
   - id: container_kb_search_zero_hit_expand
     priority: high
@@ -30,6 +31,7 @@ imprints:
       1. Offline CVE/GHSA lookup (covers advisories missing from Nuclei/Exploit-DB): `grype db search <product>` (**NEVER truncate with `head`/`tail`** — read all rows or filter by version/year) then `grype db search vuln <CVE-ID> -o json` and `kb-search --show <CVE-ID>` for full maintainer-written GHSA advisory text (or `grype dir:.` on downloaded lockfiles/`installed.json`).
       2. Broaden `kb-search`: `kb-search "<web_framework>" "<runtime_or_server>" "<protocol_or_vuln_class>" --limit 8`
       3. Check Exploit-DB: `searchsploit --disable-colour "<software> <ver>"` or `searchsploit --disable-colour --cve <id>`.
+      4. If offline sources still miss the CVE or technical root cause, run a 3s outbound connectivity probe FIRST (`curl -fsSI --connect-timeout 2 -m 3 https://github.com >/dev/null`); ONLY when smooth online access is confirmed, query `https://api.osv.dev/v1/vulns/<CVE>`, upstream fix commit `.patch`, or `https://raw.githubusercontent.com/nomi-sec/PoC-in-GitHub/master/<YYYY>/<CVE>.json` (never benchmark repos/writeups).
   - id: container_grype_no_truncate
     priority: high
     decay_turns: 1
