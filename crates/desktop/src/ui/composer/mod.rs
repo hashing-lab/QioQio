@@ -3,13 +3,13 @@ use gpui_kit::base::input::{InputContent, Position};
 use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::input::{Input, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::progress::ProgressCircle;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, ScrollHandle, StatefulInteractiveElement as _,
+    ParentElement as _, PathPromptOptions, RenderOnce, ScrollHandle, StatefulInteractiveElement as _,
     Styled as _, Window, div, px, rgb,
 };
 
@@ -487,9 +487,15 @@ pub fn render_composer(
                         .gap_2()
                         .test_support()
                         .when(research_tier.is_active() || !skills.is_empty(), |this| {
-                            this.child(render_capability_blocks(
-                                app_state, composer_input, research_tier, skills, project_root.as_deref(), palette, locale,
-                            ))
+                            this.child(CapabilityBlocks {
+                                app: app_state.clone(),
+                                input: composer_input.clone(),
+                                research: research_tier,
+                                skills,
+                                project_root: project_root.clone(),
+                                palette: *palette,
+                                locale,
+                            })
                         })
                         // Inline attachment thumbnails & file/context chips (click to preview)
                         .when(!chips.is_empty(), |this| {
@@ -951,6 +957,34 @@ fn set_textarea_history_end(
 }
 
 
+#[derive(IntoElement)]
+struct CapabilityBlocks {
+    app: Entity<AppState>,
+    input: Entity<TextareaState>,
+    research: crate::domain::ResearchTier,
+    skills: Vec<crate::domain::ContextChip>,
+    project_root: Option<String>,
+    palette: DesktopPalette,
+    locale: Locale,
+}
+
+impl RenderOnce for CapabilityBlocks {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        render_capability_blocks(
+            &self.app,
+            &self.input,
+            self.research,
+            self.skills,
+            self.project_root.as_deref(),
+            &self.palette,
+            self.locale,
+            window,
+            cx,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_capability_blocks(
     app: &Entity<AppState>,
     input: &Entity<TextareaState>,
@@ -959,11 +993,41 @@ fn render_capability_blocks(
     project_root: Option<&str>,
     palette: &DesktopPalette,
     locale: Locale,
-) -> impl IntoElement {
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
     use crate::domain::ResearchTier;
+    use gpui_kit::base::{InteractiveElementExt as _, ScrollBounce};
+
+    let count = skills.len() + usize::from(research.is_active());
+    // The convenience scrollbar owns a private handle. Share a native handle
+    // with the buttons here so they can reveal themselves on keyboard focus.
+    let scroll = (count > 4).then(|| {
+        window
+            .use_keyed_state("cmp-capability-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone()
+    });
+    let mut row_index = 0;
     type CapabilityAction = Box<dyn Fn(&mut App)>;
-    let row = |id: ElementId, remove_id: ElementId, icon, label: String,
+    let mut row = |id: ElementId, remove_id: ElementId, icon, label: String,
                preview: Option<(ElementId, CapabilityAction)>, remove: CapabilityAction| {
+        let index = row_index;
+        row_index += 1;
+        let focus = scroll.as_ref().map(|scroll| {
+            let state = window.use_keyed_state((remove_id.clone(), "focus"), cx, |_, cx| {
+                (cx.focus_handle(), std::cell::Cell::new(false))
+            });
+            let (handle, was_focused) = state.read(cx);
+            let is_focused = handle.is_focused(window);
+            // Do not re-center on every frame; wheel scrolling remains independent.
+            if is_focused && !was_focused.replace(true) {
+                scroll.scroll_to_item(index);
+            } else if !is_focused {
+                was_focused.set(false);
+            }
+            handle.clone()
+        });
         let input = input.clone();
         let remove_label = match locale {
             Locale::ZhCn => format!("移除{label}"),
@@ -993,6 +1057,7 @@ fn render_capability_blocks(
                     }),
             )
             .child(icon_button(remove_id, LucideIcon::X, ControlSize::Compact, palette)
+                .when_some(focus, |button, handle| button.track_focus(&handle))
                 .flex_shrink_0()
                 .accessibility_label(remove_label.clone())
                 .tooltip(remove_label)
@@ -1002,7 +1067,6 @@ fn render_capability_blocks(
                 }))
             .test_support()
     };
-    let count = skills.len() + usize::from(research.is_active());
     let mut blocks = v_flex().w_full().gap_1();
     let name = match research {
         ResearchTier::Off => None,
@@ -1048,11 +1112,24 @@ fn render_capability_blocks(
     v_flex()
         .id("cmp-capability-blocks")
         .w_full()
-        .child(if count > 4 {
-            blocks
-                .max_h(palette.controls.compact_h * 4. + px(12.))
-                .overflow_y_scrollbar()
+        .child(if let Some(scroll) = scroll {
+            let area = blocks
                 .id("cmp-capability-scroll")
+                .max_h(palette.controls.compact_h * 4. + px(12.))
+                .overflow_y_scroll()
+                .lock_scroll_axis()
+                .track_scroll(&scroll);
+            div()
+                .relative()
+                .w_full()
+                .child(ScrollBounce::new("cmp-capability-bounce", &scroll, area))
+                .when(!window.is_inspector_picking(cx), |viewport| {
+                    viewport.child(div().absolute().inset_0().child(
+                        Scrollbar::vertical(&scroll)
+                            .id("cmp-capability-scrollbar")
+                            .viewport_from_layout(),
+                    ))
+                })
                 .into_any_element()
         } else {
             blocks.into_any_element()

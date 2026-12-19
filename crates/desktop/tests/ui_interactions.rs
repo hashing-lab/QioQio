@@ -670,7 +670,11 @@ fn ui_shortcut_hints_follow_modifier_press_release_and_focus(cx: &mut TestAppCon
 
     set_modifiers(cx, Modifiers { shift: true, ..Modifiers::default() });
     ui.assert_absent(cx, "sb-shortcut-new-thread");
+    let new_thread_bounds = ui.bounds(cx, "sb-new-thread");
+    let settings_bounds = ui.bounds(cx, "rail-mode-Settings");
     set_modifiers(cx, held);
+    assert_eq!(ui.bounds(cx, "sb-new-thread"), new_thread_bounds);
+    assert_eq!(ui.bounds(cx, "rail-mode-Settings"), settings_bounds);
     ui.assert_visible(cx, "sb-shortcut-new-thread");
     ui.assert_visible(cx, "sb-shortcut-settings");
     let settings_right = ui.bounds(cx, "sb-shortcut-settings").right();
@@ -683,13 +687,18 @@ fn ui_shortcut_hints_follow_modifier_press_release_and_focus(cx: &mut TestAppCon
     set_modifiers(cx, Modifiers::default());
     ui.assert_absent(cx, "sb-shortcut-new-thread");
     ui.assert_absent(cx, "sb-shortcut-settings");
+    assert_eq!(ui.bounds(cx, "sb-new-thread"), new_thread_bounds);
+    assert_eq!(ui.bounds(cx, "rail-mode-Settings"), settings_bounds);
 
     ui.click(cx, "sb-search-toggle");
     ui.assert_absent(cx, "quick-search-shortcut-0");
+    let first_action_bounds = ui.bounds(cx, "act-new-thread");
     set_modifiers(cx, held);
     ui.assert_visible(cx, "quick-search-shortcut-0");
+    assert_eq!(ui.bounds(cx, "act-new-thread"), first_action_bounds);
     set_modifiers(cx, Modifiers::default());
     ui.assert_absent(cx, "quick-search-shortcut-0");
+    assert_eq!(ui.bounds(cx, "act-new-thread"), first_action_bounds);
     ui.press(cx, "escape");
 
     // Dismiss the search while the primary modifier is still held, then
@@ -2974,6 +2983,36 @@ fn ui_page_zoom_shortcuts_resize_controls_without_losing_draft(cx: &mut TestAppC
     assert_eq!(ui.composer_text(cx), "保留这一行 draft 继续🙂");
 }
 
+#[gpui_kit::test]
+fn ui_composer_selection_survives_theme_change_and_narrow_resize(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ThemePreference;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1360.), px(880.)));
+    ui.store_update(cx, |s| {
+        s.set_theme_mode(ThemePreference::Light);
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+        s.create_thread(None, Some("Composer selection fixture".into()));
+    });
+    ui.click(cx, "hdr-toggle-right-dock");
+    ui.focus_composer(cx);
+    ui.input(cx, "前缀🙂TEMP");
+    for _ in 0..4 {
+        ui.press(cx, "shift-left");
+    }
+    let before = ui.bounds(cx, "cmp-card").size.width;
+
+    ui.store_update(cx, |s| s.set_theme_mode(ThemePreference::Dark));
+    cx.simulate_window_resize(ui.handle.into(), size(px(1024.), px(680.)));
+    ui.render(cx);
+    ui.render(cx);
+    assert!(ui.bounds(cx, "cmp-card").size.width < before);
+    assert_eq!(ui.composer_text(cx), "前缀🙂TEMP");
+    ui.input(cx, "替换");
+    assert_eq!(ui.composer_text(cx), "前缀🙂替换");
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
 /// Verifies that the right sidebar is closed by default on startup (with `Files` as default tab)
 /// and that both the right-sidebar (`PanelRight`) and left-sidebar (`PanelLeft`) toggles work cleanly.
 #[gpui_kit::test]
@@ -3852,6 +3891,42 @@ fn ui_settings_sidebar_search_does_not_leak_across_return_routes(cx: &mut TestAp
 
     ui.click(cx, "rail-mode-Settings");
     ui.assert_visible(cx, "subnav-Settings-General");
+    ui.assert_absent(cx, "clean");
+}
+
+#[gpui_kit::test]
+fn ui_settings_keyboard_back_from_empty_search_restores_conversation_draft(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::ZhCn));
+    ui.store_update(cx, |s| s.create_thread(None, Some("Settings search fixture".into())));
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone()).expect("active test thread");
+    let draft = "未发草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.focus_composer(cx);
+    ui.press(cx, "end");
+
+    ui.click(cx, "rail-mode-Settings");
+    ui.assert_visible(cx, "subnav-设置-通用");
+    ui.click(cx, "settings-nav-search");
+    ui.input(cx, "不匹配的设置项zzq");
+    assert_eq!(
+        ui.store_read(cx, |s| s.settings_search_query.clone()),
+        "不匹配的设置项zzq"
+    );
+    ui.assert_absent(cx, "subnav-设置-通用");
+    ui.assert_visible(cx, "clean");
+
+    let back = if cfg!(target_os = "macos") { "cmd-[" } else { "alt-left" };
+    ui.press(cx, back);
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), Some(thread));
+    assert_eq!(ui.composer_text(cx), draft);
+    assert!(ui.store_read(cx, |s| s.settings_search_query.is_empty()));
+    ui.press(cx, "x");
+    assert_eq!(ui.composer_text(cx), format!("{draft}x"));
+
+    ui.click(cx, "rail-mode-Settings");
+    ui.assert_visible(cx, "subnav-设置-通用");
     ui.assert_absent(cx, "clean");
 }
 
@@ -6022,9 +6097,14 @@ fn ui_quick_search_enter_with_no_results_does_not_navigate(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn ui_quick_search_escape_resumes_composer_draft(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_empty_thread(cx);
-    ui.set_composer_text(cx, "Draft");
+    let original = ui.store_read(cx, |s| s.active_thread_id.clone());
+    assert!(original.is_some());
+    let draft = "前缀🙂后缀";
+    ui.set_composer_text(cx, draft);
     ui.focus_composer(cx);
-    ui.set_composer_cursor(cx, 0, 5);
+    ui.press(cx, "end");
+    ui.press(cx, "left");
+    ui.press(cx, "left");
     let open_search = if cfg!(target_os = "macos") {
         "cmd-k"
     } else {
@@ -6032,12 +6112,15 @@ fn ui_quick_search_escape_resumes_composer_draft(cx: &mut TestAppContext) {
     };
     ui.press(cx, open_search);
     ui.assert_visible(cx, "cmd-palette-card");
-    ui.input(cx, "project");
-    assert_eq!(ui.composer_text(cx), "Draft");
+    ui.input(cx, "没有匹配的会话zz0192");
+    ui.assert_absent(cx, "act-new-thread");
+    ui.assert_absent(cx, "cp-th-th-daemon-ws");
+    assert_eq!(ui.composer_text(cx), draft);
     ui.press(cx, "escape");
     ui.assert_absent(cx, "cmd-palette-card");
-    ui.input(cx, " continued");
-    assert_eq!(ui.composer_text(cx), "Draft continued");
+    ui.input(cx, "续");
+    assert_eq!(ui.composer_text(cx), "前缀🙂续后缀");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), original);
 }
 
 #[gpui_kit::test]
@@ -6456,6 +6539,19 @@ fn ui_escape_cancels_shift_batch_archive_without_hiding_threads(cx: &mut TestApp
     ui.set_composer_text(cx, draft);
     let count = ui.store_read(cx, |s| s.threads.len());
 
+    // Dismissing the batch menu itself is separate from cancelling confirmation.
+    let bulk_delete = "ctx-item-thread-batch-delete";
+    mouse(cx, last, MouseButton::Right, false);
+    ui.assert_visible(cx, bulk_archive);
+    ui.assert_visible(cx, bulk_delete);
+    ui.press(cx, "down");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, bulk_archive);
+    ui.assert_absent(cx, bulk_delete);
+    ui.assert_absent(cx, "thread-action-dialog");
+    ui.assert_visible(cx, "wb-multi-selected-recent-th-daemon-ws");
+    ui.assert_visible(cx, "wb-multi-selected-recent-th-hitl-guard");
+
     mouse(cx, last, MouseButton::Right, false);
     ui.click(cx, bulk_archive);
     ui.assert_visible(cx, "thread-action-dialog");
@@ -6472,6 +6568,16 @@ fn ui_escape_cancels_shift_batch_archive_without_hiding_threads(cx: &mut TestApp
     assert_eq!(is_archived(cx, secondary), Some(false));
     assert_eq!(ui.store_read(cx, |s| s.threads.len()), count);
     assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(), Some(primary));
+    assert_eq!(ui.composer_text(cx), draft);
+
+    // A normal click after cancellation must not leave a stale batch armed.
+    ui.click(cx, first);
+    ui.assert_absent(cx, "wb-multi-selected-recent-th-daemon-ws");
+    ui.assert_absent(cx, "wb-multi-selected-recent-th-hitl-guard");
+    mouse(cx, first, MouseButton::Right, false);
+    ui.assert_visible(cx, "ctx-item-thread-delete");
+    ui.assert_absent(cx, bulk_delete);
+    ui.press(cx, "escape");
     assert_eq!(ui.composer_text(cx), draft);
 }
 
@@ -7653,6 +7759,56 @@ fn ui_remove_dropped_attachment_preserves_other_file_and_draft(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn ui_same_name_dropped_attachments_preview_independently(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, ExternalPaths, FileDropEvent, InputEvent as _};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = ["first", "second"].map(|folder| {
+        let dir = tmp.path().join(folder);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("笔记.rs");
+        std::fs::write(&path, format!("// {folder} synthetic notes")).unwrap();
+        path
+    });
+    let draft = "未发送的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    let position = ui.bounds(cx, "cmp-card").center();
+    let dropped = ExternalPaths(paths.iter().cloned().collect());
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered { position, paths: dropped }.to_platform_input(), cx,
+        );
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    })
+    .expect("drop two same-name synthetic files");
+    cx.run_until_parked();
+    ui.render(cx);
+
+    let chips = ui.store_read(cx, |s| s.composer_chips.clone());
+    assert_eq!(chips.len(), 2);
+    assert_ne!(chips[0].id, chips[1].id);
+    for path in &paths {
+        let chip = chips.iter().find(|chip| chip.detail == path.to_string_lossy())
+            .expect("each distinct file path remains attached");
+        assert_eq!(chip.label, "笔记.rs");
+        ui.click(cx, ElementId::Name(format!("cmp-att-{}", chip.id).into()));
+        ui.assert_visible(cx, "att-preview-code");
+        ui.store_read(cx, |s| {
+            let preview = s.attachment_preview.as_ref().expect("preview target");
+            assert_eq!(preview.chip.detail, chip.detail);
+            assert_eq!(preview.removable_composer_chip_id.as_deref(), Some(chip.id.as_str()));
+        });
+        ui.press(cx, "escape");
+        ui.assert_absent(cx, "att-preview-modal");
+    }
+    assert_eq!(ui.composer_text(cx), draft);
+    assert_eq!(ui.store_read(cx, |s| s.composer_chips.clone()), chips);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
 fn ui_dropped_attachment_stays_with_its_research_draft(cx: &mut TestAppContext) {
     use gpui_kit::{AppContext as _, ExternalPaths, FileDropEvent, InputEvent as _};
 
@@ -7810,4 +7966,754 @@ fn ui_quick_search_keyboard_switch_keeps_two_session_drafts_separate(cx: &mut Te
     assert_eq!(ui.composer_text(cx), "会话 A🙂\n草稿");
     open(cx, "draft-fixture-beta", "cp-th-th-acme-stripe", second);
     assert_eq!(ui.composer_text(cx), "会话 B🌿\n草稿");
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_resize_while_typing_at_max_scale_keeps_focus_and_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let wide = size(px(1360.), px(880.));
+    let narrow = size(px(1024.), px(680.));
+    let ui = UiDriver::launch_with_size(cx, wide);
+    let (target, original) = ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+        s.sidebar_open = true;
+        let target = s.create_thread(None, Some("温标查找回归示例".into()));
+        let original = s.create_thread(None, Some("原始草稿夹具".into()));
+        (target, original)
+    });
+    let draft = "原始草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.set_composer_cursor(cx, 0, draft.encode_utf16().count() as u32);
+    ui.focus_composer(cx);
+    let shortcut = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
+    ui.press(cx, shortcut);
+    ui.input(cx, "温标");
+    let result = ElementId::Name(format!("cp-th-{target}").into());
+    ui.assert_visible(cx, result.clone());
+    let original_card = ui.bounds(cx, "cmd-palette-card");
+
+    cx.simulate_window_resize(ui.handle.into(), narrow);
+    ui.render(cx);
+    ui.render(cx);
+    let card = ui.bounds(cx, "cmd-palette-card");
+    assert!(
+        card.left() < original_card.left() - px(100.),
+        "test must resize the dialog"
+    );
+    let close = ui.bounds(cx, "cmd-pal-back");
+    assert!(
+        close.left() >= card.left()
+            && close.right() <= card.right()
+            && close.top() >= card.top()
+            && close.bottom() <= card.bottom()
+            && card.right() <= narrow.width
+            && card.bottom() <= narrow.height,
+        "dialog close should remain reachable at max scale: {close:?} in {card:?}"
+    );
+    ui.input(cx, "查找");
+    assert_eq!(
+        ui.store_read(cx, |s| s.command_palette_query.clone()),
+        "温标查找"
+    );
+    ui.assert_visible(cx, result);
+    assert_eq!(ui.composer_text(cx), draft);
+
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()),
+        Some(original)
+    );
+    ui.input(cx, "续写");
+    assert_eq!(ui.composer_text(cx), "原始草稿🙂续写");
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn ui_input_edit_menu_shortcuts_only_show_while_modifier_held(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Capslock, Modifiers, ModifiersChangedEvent, PlatformInput};
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    let draft = "不改动的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.focus_composer(cx);
+    cx.update_window(ui.handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.right_click("cmp-textarea-wrap", cx);
+    }).unwrap();
+    cx.run_until_parked();
+    ui.render(cx);
+    ui.assert_visible(cx, "ctx-item-edit-copy");
+
+    let set_modifiers = |cx: &mut TestAppContext, modifiers| {
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            assert!(window.is_window_active());
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers,
+                    capslock: Capslock { on: false },
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    };
+    let hints = [
+        "ctx-shortcut-edit-cut",
+        "ctx-shortcut-edit-copy",
+        "ctx-shortcut-edit-paste",
+        "ctx-shortcut-edit-select-all",
+    ];
+    for id in hints {
+        ui.assert_absent(cx, id);
+    }
+    let copy = ui.bounds(cx, "ctx-item-edit-copy");
+    let held = if cfg!(target_os = "macos") {
+        Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        }
+    } else {
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        }
+    };
+    set_modifiers(cx, held);
+    let column_right = ui.bounds(cx, "ctx-shortcut-edit-copy").right();
+    for id in hints {
+        ui.assert_visible(cx, id);
+        assert!((ui.bounds(cx, id).right() - column_right).abs() < px(1.));
+    }
+    assert_eq!(
+        ui.bounds(cx, "ctx-item-edit-copy"),
+        copy,
+        "hint reveal must not move an open row"
+    );
+    set_modifiers(cx, Modifiers::default());
+    for id in hints {
+        ui.assert_absent(cx, id);
+    }
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "qioqio-context-menu");
+    assert_eq!(ui.composer_text(cx), draft);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn ui_composer_edit_menu_escape_restores_selection_and_typing(cx: &mut TestAppContext) {
+    use gpui_kit::test::{ClickOptions, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, MouseButton, point};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    cx.update_window(ui.handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let draft = "选中的中文草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.focus_composer(cx);
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    ui.press(cx, select_all);
+    let selected = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            ui.shell
+                .read(cx)
+                .composer_input()
+                .read(cx)
+                .selected_text()
+                .to_string()
+        })
+    };
+    assert_eq!(selected(cx), draft);
+
+    // Open from inside the selected first line, not its trailing whitespace.
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.click_with_options(
+            "cmp-textarea-wrap",
+            ClickOptions::new()
+                .with_button(MouseButton::Right)
+                .with_offset(point(px(20.), px(12.))),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    ui.render(cx);
+    ui.assert_visible(cx, "ctx-item-edit-copy");
+    assert_eq!(selected(cx), draft);
+    ui.press(cx, "down");
+    assert!(ui.store_read(cx, |s| {
+        s.active_context_menu
+            .as_ref()
+            .unwrap()
+            .selected_index
+            .is_some()
+    }));
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "qioqio-context-menu");
+    assert_eq!(selected(cx), draft);
+    assert_eq!(ui.composer_text(cx), draft);
+
+    // No manual refocus: if focus or selection was lost, this cannot be a
+    // full replacement of the original draft.
+    ui.input(cx, "替换后的草稿✨");
+    assert_eq!(ui.composer_text(cx), "替换后的草稿✨");
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn ui_composer_undo_redo_does_not_cross_conversations(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    let a = ui.store_read(cx, |s| s.active_thread_id.clone()).expect("first test conversation");
+    let b = ui.store_update(cx, |s| s.create_thread(None, Some("Second undo fixture".into())));
+    ui.store_update(cx, |s| s.select_thread(&a));
+    ui.focus_composer(cx);
+    let old_draft = "第一条草稿🙂";
+    ui.set_composer_text(cx, old_draft);
+    let (select_all, undo, redo) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-z", "cmd-shift-z")
+    } else {
+        ("ctrl-a", "ctrl-z", "ctrl-y")
+    };
+    let new_draft = "🐈";
+    ui.press(cx, select_all);
+    ui.input(cx, new_draft);
+    assert_eq!(ui.composer_text(cx), new_draft);
+    ui.press(cx, undo);
+    assert_eq!(ui.composer_text(cx), old_draft);
+    ui.press(cx, redo);
+    assert_eq!(ui.composer_text(cx), new_draft);
+    ui.press(cx, undo);
+    assert_eq!(ui.composer_text(cx), old_draft);
+
+    ui.store_update(cx, |s| s.select_thread(&b));
+    ui.focus_composer(cx);
+    for key in [undo, redo] {
+        ui.press(cx, key);
+        assert!(ui.composer_text(cx).is_empty(), "{key} restored text from another chat");
+    }
+    ui.input(cx, "🙂");
+    ui.press(cx, undo);
+    assert!(ui.composer_text(cx).is_empty());
+    ui.press(cx, redo);
+    assert_eq!(ui.composer_text(cx), "🙂");
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+
+    ui.store_update(cx, |s| s.select_thread(&a));
+    assert_eq!(ui.composer_text(cx), old_draft);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_settings_roundtrip_restores_scrolled_conversation(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1040.), px(560.)));
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    let thread = ui.store_update(cx, |s| s.create_thread(None, Some("Scroll fixture".into())));
+    let mut last_user = String::new();
+    for turn in 0..10 {
+        (last_user, _) = ui.seed_completed_turn(
+            cx,
+            &format!("Review item {turn}"),
+            "First line.\n\nSecond paragraph for the offline fixture.",
+        );
+    }
+    let marker = ElementId::Name(format!("usr-bubble-{last_user}").into());
+    if ui.exists(cx, "tl-scroll-bottom") {
+        ui.click(cx, "tl-scroll-bottom");
+    }
+    let bottom = ui.bounds(cx, marker.clone()).top();
+    ui.scroll(cx, marker.clone(), 55.);
+    let original = ui.bounds(cx, marker.clone()).top();
+    assert!(original > bottom, "fixture must scroll away from the bottom");
+    let draft = "保留草稿🙂";
+    ui.set_composer_text(cx, draft);
+
+    let (search, back) = if cfg!(target_os = "macos") {
+        ("cmd-k", "cmd-[")
+    } else {
+        ("ctrl-k", "alt-left")
+    };
+    ui.press(cx, search);
+    ui.input(cx, "settings");
+    ui.assert_visible(cx, "act-settings");
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    ui.press(cx, back);
+    ui.render(cx);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), Some(thread));
+    assert_eq!(ui.composer_text(cx), draft);
+    let returned = ui.bounds(cx, marker).top();
+    assert!((returned - original).abs() <= px(2.), "expected {original:?}, got {returned:?}");
+}
+
+#[gpui_kit::test]
+fn ui_copy_long_reply_keeps_full_markdown_and_unsent_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    let reply = format!(
+        "# 回复开头🙂\n\n{}\n```text\n  缩进示例\n```\n\n回复结尾🐈",
+        (0..26).map(|i| format!("段落 {i}  \n第二行\n\n")).collect::<String>(),
+    );
+    let (_, turn) = ui.seed_completed_turn(cx, "Synthetic long reply", &reply);
+    let draft = "未发送草稿🙂";
+    ui.set_composer_text(cx, draft);
+
+    if ui.exists(cx, "tl-scroll-bottom") {
+        ui.click(cx, "tl-scroll-bottom");
+    }
+    ui.hover(cx, ElementId::Name(format!("turn-meta-{turn}").into()));
+    let copy = ElementId::Name(format!("copy-turn-{turn}").into());
+    ui.assert_visible(cx, copy.clone());
+    ui.click(cx, copy);
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(reply.as_str()));
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_file_dock_search_mode_switch_reuses_query_without_stale_results(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().expect("isolated workspace");
+    std::fs::write(root.path().join("marker-name.md"), "Unrelated file body").unwrap();
+    std::fs::write(root.path().join("other.md"), "A marker in the file body").unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    ui.store_update(cx, |s| {
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+        s.workspace_files = vec!["marker-name.md".into(), "other.md".into()];
+    });
+    let draft = "不要改这条草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.click(cx, "ft-search-wrap");
+    ui.input(cx, "marker");
+
+    for (mode, expected) in [
+        ("ft-mode-name", "marker-name.md"),
+        ("ft-mode-content", "other.md"),
+        ("ft-mode-name", "marker-name.md"),
+    ] {
+        ui.click(cx, mode);
+        assert_eq!(ui.store_read(cx, |s| s.file_tree_search.clone()), "marker");
+        ui.assert_visible(cx, "ft-file-0");
+        ui.assert_absent(cx, "ft-file-1");
+        ui.click(cx, "ft-file-0");
+        assert_eq!(ui.find(cx, ElementId::Name(format!("dock-tab-file-{expected}").into())).selected(), Some(true));
+        ui.click(cx, ElementId::Name(format!("dock-tab-close-file-{expected}").into()));
+        assert_eq!(ui.find(cx, "dock-tab-files").selected(), Some(true));
+    }
+    ui.click(cx, "clean");
+    ui.assert_visible(cx, "ft-file-1");
+    ui.input(cx, "nothing-matches");
+    ui.assert_visible(cx, "ft-no-matches");
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_sidebar_wait_and_error_badges_stay_with_their_conversations(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::SessionStatus;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.threads.iter_mut().find(|t| t.id == "th-daemon-ws").unwrap().status =
+            SessionStatus::WaitingUserInput;
+        s.threads.iter_mut().find(|t| t.id == "th-hitl-guard").unwrap().status =
+            SessionStatus::Error;
+    });
+    let wait_row = "wb-card-recent-th-daemon-ws";
+    let error_row = "wb-card-recent-th-hitl-guard";
+    let assert_badges = |cx: &mut TestAppContext| {
+        ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-waiting");
+        ui.assert_visible(cx, "wb-status-recent-th-hitl-guard-error");
+        ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-error");
+        ui.assert_absent(cx, "wb-status-recent-th-hitl-guard-waiting");
+        assert!(ui.find(cx, wait_row).description().is_some_and(|s| s.ends_with("正在等你输入")));
+        assert!(ui.find(cx, error_row).description().is_some_and(|s| s.ends_with("执行失败")));
+    };
+    ui.click(cx, wait_row);
+    assert_badges(cx);
+    let draft = "等待中的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.click(cx, error_row);
+    assert_badges(cx);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(), Some("th-hitl-guard"));
+    ui.click(cx, wait_row);
+    assert_badges(cx);
+    assert_eq!(ui.composer_text(cx), draft);
+
+    ui.store_update(cx, |s| {
+        s.threads.iter_mut().find(|t| t.id == "th-hitl-guard").unwrap().status =
+            SessionStatus::Completed;
+    });
+    ui.assert_absent(cx, "wb-status-recent-th-hitl-guard-error");
+    ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-waiting");
+    assert!(ui.find(cx, error_row).description().is_some_and(|s| s.ends_with("已完成")));
+}
+
+#[gpui_kit::test]
+fn ui_settings_overflow_scroll_keeps_back_and_search_reachable(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(465.)));
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+    });
+    let draft = "查看关于时保留🙂";
+    ui.set_composer_text(cx, draft);
+    ui.click(cx, "rail-mode-Settings");
+    let about = "subnav-设置-关于";
+    let search = ui.bounds(cx, "settings-nav-search");
+    let back = ui.bounds(cx, "rail-mode-Workspace");
+    assert!(ui.bounds(cx, about).bottom() > px(465.), "fixture must overflow");
+
+    ui.scroll(cx, "subnav-设置-通用", -1400.);
+    let about_bounds = ui.bounds(cx, about);
+    assert!(about_bounds.top() > search.bottom() && about_bounds.bottom() <= px(465.), "{about_bounds:?}");
+    assert_eq!(ui.bounds(cx, "settings-nav-search"), search);
+    assert_eq!(ui.bounds(cx, "rail-mode-Workspace"), back);
+    ui.click(cx, about);
+    ui.assert_visible(cx, "set-about-version");
+    ui.click(cx, "rail-mode-Workspace");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_missing_pending_attachment_recovers_without_losing_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("moved.md");
+    let kept = root.path().join("kept.md");
+    for path in [&missing, &kept] {
+        std::fs::write(path, "# Synthetic attachment").unwrap();
+    }
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| assert_eq!(s.add_composer_files(&[missing.clone(), kept]), 2));
+    let target = ui.store_read(cx, |s| s.composer_chips[0].id.clone());
+    let chip = ElementId::Name(format!("cmp-att-{target}").into());
+    let draft = "原草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.focus_composer(cx);
+    ui.press(cx, "end");
+    std::fs::remove_file(missing).unwrap();
+
+    ui.click(cx, chip.clone());
+    ui.assert_visible(cx, "att-preview-missing");
+    ui.assert_absent(cx, "att-preview-document");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "att-preview-modal");
+    ui.input(cx, "继续");
+    assert_eq!(ui.composer_text(cx), "原草稿🙂继续");
+    assert_eq!(ui.store_read(cx, |s| s.composer_chips.len()), 2);
+
+    ui.click(cx, chip.clone());
+    ui.click(cx, "att-preview-remove");
+    ui.assert_absent(cx, "att-preview-modal");
+    ui.assert_absent(cx, chip);
+    ui.store_read(cx, |s| {
+        assert_eq!(s.composer_chips.len(), 1);
+        assert_eq!(s.composer_chips[0].label, "kept.md");
+        assert!(s.active_timeline().is_empty());
+    });
+    assert_eq!(ui.composer_text(cx), "原草稿🙂继续");
+}
+
+#[gpui_kit::test]
+fn ui_composer_suggestion_wheel_does_not_scroll_the_conversation(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, InputEvent as _, ScrollDelta, ScrollEvent, point};
+    use gpui_kit::test::TestWindowExt as _;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1040.), px(560.)));
+    let mut last_user = String::new();
+    for turn in 0..10 {
+        (last_user, _) = ui.seed_completed_turn(
+            cx, &format!("Review note {turn}"), "First paragraph.\n\nSecond paragraph.",
+        );
+    }
+    let marker = ElementId::Name(format!("usr-bubble-{last_user}").into());
+    if ui.exists(cx, "tl-scroll-bottom") {
+        ui.click(cx, "tl-scroll-bottom");
+    }
+    let bottom = ui.bounds(cx, marker.clone()).top();
+    ui.scroll(cx, marker.clone(), 80.);
+    assert!(ui.bounds(cx, marker.clone()).top() > bottom);
+    ui.store_update(cx, |s| {
+        s.workspace_files = (0..24).map(|n| format!("fixture-notes-{n:02}.md")).collect();
+    });
+    ui.focus_composer(cx);
+    let draft = "检查🙂 @fixture-notes";
+    ui.input(cx, draft);
+    let popup = "composer-autocomplete-popup";
+    let first = "mf-fixture-notes-00.md";
+    let last = "mf-fixture-notes-23.md";
+    let original = ui.bounds(cx, marker.clone()).top();
+    ui.assert_visible(cx, first);
+    ui.scroll(cx, popup, 200.);
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original, "top edge wheel leaked");
+    let first_top = ui.bounds(cx, first).top();
+    ui.scroll(cx, popup, -70.);
+    assert!(ui.bounds(cx, first).top() < first_top, "the popup must scroll before its edge");
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original);
+    ui.scroll(cx, popup, -1600.);
+    ui.assert_visible(cx, last);
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original, "popup scrolling leaked");
+    ui.scroll(cx, popup, -200.);
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original, "bottom edge wheel leaked");
+    let bounds = ui.bounds(cx, popup);
+    let outside = point(bounds.center().x, bounds.top() - px(20.));
+    assert!(outside.y > px(45.) && !bounds.contains(&outside));
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.dispatch_event(ScrollEvent {
+            position: outside,
+            delta: ScrollDelta::Pixels(point(px(0.), px(45.))),
+            ..Default::default()
+        }.to_platform_input(), cx);
+        window.render_frame(cx);
+    }).expect("wheel on the timeline above the popup");
+    assert!(ui.bounds(cx, marker).top() > original, "wheel outside popup must reach timeline");
+    ui.assert_visible(cx, last);
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, popup);
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_long_composer_draft_wheel_keeps_conversation_position(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1040.), px(680.)));
+    let mut user = String::new();
+    for turn in 0..10 {
+        (user, _) = ui.seed_completed_turn(
+            cx, &format!("Synthetic note {turn}"), "First paragraph.\n\nSecond paragraph.",
+        );
+    }
+    let draft = (0..38).map(|i| format!("草稿第 {i} 行🙂")).collect::<Vec<_>>().join("\n");
+    ui.set_composer_text(cx, &draft);
+    let marker = ElementId::Name(format!("usr-bubble-{user}").into());
+    if ui.exists(cx, "tl-scroll-bottom") {
+        ui.click(cx, "tl-scroll-bottom");
+    }
+    let end = ui.bounds(cx, marker.clone()).top();
+    ui.scroll(cx, marker.clone(), 65.);
+    let original = ui.bounds(cx, marker.clone()).top();
+    assert!(original > end, "fixture must leave the timeline bottom");
+    let editor = "cmp-textarea-wrap";
+    let offset = |cx: &mut TestAppContext| {
+        cx.update_window(ui.handle.into(), |_, _, cx| {
+            ui.shell.read(cx).composer_input().read(cx).scroll_offset().y
+        }).expect("read draft scroll position")
+    };
+    ui.scroll(cx, editor, 1600.);
+    let top = offset(cx);
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original);
+    ui.scroll(cx, editor, -120.);
+    assert_ne!(offset(cx), top, "the long draft itself must scroll");
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original);
+    ui.scroll(cx, editor, -1600.);
+    let bottom = offset(cx);
+    ui.scroll(cx, editor, -200.);
+    assert_eq!(offset(cx), bottom);
+    assert_eq!(ui.bounds(cx, marker).top(), original);
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_escape_from_quick_search_allows_resuming_a_file_reference(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| s.workspace_files = vec!["notes.md".into(), "notes-long.md".into()]);
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone());
+    let draft = "继续检查🙂 @notes";
+    ui.focus_composer(cx);
+    ui.input(cx, draft);
+    ui.assert_visible(cx, "mf-notes.md");
+    let shortcut = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
+    ui.press(cx, shortcut);
+    ui.input(cx, "no-result-test-495");
+    ui.assert_visible(cx, "cmd-palette-card");
+    assert_eq!(ui.composer_text(cx), draft);
+
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmd-palette-card");
+    ui.input(cx, "-long");
+    ui.assert_visible(cx, "mf-notes-long.md");
+    ui.assert_absent(cx, "mf-notes.md");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), thread);
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "composer-autocomplete-popup");
+    assert_eq!(ui.composer_text(cx), format!("{draft}-long"));
+    assert!(ui.store_read(cx, |s| s.composer_chips.is_empty() && s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn ui_narrow_sidebar_copy_submenu_keyboard_dismissal_keeps_conversation(cx: &mut TestAppContext) {
+    check_narrow_sidebar_copy_submenu(cx, false);
+}
+
+#[gpui_kit::test]
+fn ui_narrow_sidebar_copy_submenu_bottom_item_is_clickable(cx: &mut TestAppContext) {
+    check_narrow_sidebar_copy_submenu(cx, true);
+}
+
+fn check_narrow_sidebar_copy_submenu(cx: &mut TestAppContext, copy: bool) {
+    use gpui_kit::{AppContext as _, test::TestWindowExt as _};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let size = size(px(1024.), px(680.));
+    let ui = UiDriver::launch_with_size(cx, size);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::ZhCn));
+    let active = ui.store_read(cx, |s| s.active_thread_id.clone());
+    let draft = "右键菜单旁的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    let target = "wb-card-recent-th-hitl-guard";
+    assert_ne!(active.as_deref(), Some("th-hitl-guard"));
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.right_click(target, cx);
+        window.render_frame(cx);
+    }).expect("open inactive conversation's context menu");
+    let menu = "qioqio-context-menu";
+    let submenu = "qioqio-context-submenu";
+    ui.click(cx, "ctx-sub-thread-copy");
+    ui.assert_visible(cx, "ctx-item-thread-copy-session-id");
+    for id in [menu, submenu] {
+        let b = ui.bounds(cx, id);
+        assert!(b.left() >= px(0.) && b.top() >= px(0.) && b.right() <= size.width && b.bottom() <= size.height, "{id}: {b:?}");
+    }
+    if copy {
+        let item = "ctx-item-thread-copy-trace-path";
+        ui.assert_visible(cx, item);
+        let expected = ui.store_read(cx, |s| {
+            s.thread_copy_targets("th-hitl-guard").trace_path.display().to_string()
+        });
+        ui.click(cx, item);
+        let copied = cx.read_from_clipboard().and_then(|value| value.text());
+        assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    } else {
+        ui.press(cx, "left");
+        ui.assert_absent(cx, submenu);
+        ui.assert_visible(cx, menu);
+        ui.press(cx, "escape");
+    }
+    ui.assert_absent(cx, menu);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), active);
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_sidebar_hover_details_require_fresh_dwell_on_another_row(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let tip = "sidebar-thread-hover-details";
+    let first = "wb-card-recent-th-daemon-ws";
+    let second = "wb-card-recent-th-hitl-guard";
+    let wait = |cx: &mut TestAppContext, ms| {
+        cx.background_executor.advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        ui.render(cx);
+    };
+    let active = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.hover(cx, first);
+    wait(cx, 650);
+    ui.assert_absent(cx, tip);
+    ui.hover(cx, second);
+    wait(cx, 450);
+    ui.assert_absent(cx, tip);
+    wait(cx, 650);
+    ui.assert_visible(cx, tip);
+    ui.hover(cx, "sb-new-thread");
+    wait(cx, 300);
+    ui.assert_absent(cx, tip);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), active);
+}
+
+#[gpui_kit::test]
+fn ui_quick_search_keyboard_reopen_resets_query_and_selection(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone()).expect("initial chat");
+    assert_ne!(thread, "th-acme-stripe");
+    let draft = "未发草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.focus_composer(cx);
+    let open = if cfg!(target_os = "macos") { "cmd-k" } else { "ctrl-k" };
+    ui.press(cx, open);
+    ui.input(cx, "acme");
+    ui.assert_visible(cx, "cp-th-th-acme-stripe");
+    ui.press(cx, "down");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 1);
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(ui.composer_text(cx), draft);
+
+    ui.press(cx, open);
+    ui.assert_visible(cx, "act-new-thread");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 0);
+    assert!(ui.store_read(cx, |s| s.command_palette_query.is_empty()));
+    cx.update_window(ui.handle.into(), |_, _, cx| {
+        let input = ui.shell.read(cx).quick_search_input();
+        assert!(input.read(cx).value().is_empty());
+    }).expect("reopen with clean search field");
+    ui.input(cx, "acme");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_query.clone()), "acme");
+    assert_eq!(ui.store_read(cx, |s| s.command_palette_selected), 0);
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "cmd-palette-card");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()).as_deref(), Some("th-acme-stripe"));
+
+    ui.store_update(cx, |s| s.select_thread(&thread));
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_settings_search_clear_is_reachable_at_max_font_in_short_window(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(465.)));
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+    });
+    let draft = "设置旁的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.click(cx, "rail-mode-Settings");
+    let search = "settings-nav-search";
+    let back = ui.bounds(cx, "rail-mode-Workspace");
+    ui.click(cx, search);
+    ui.input(cx, "不会命中这个设置的特别长中文查询条目0123456789");
+    ui.assert_absent(cx, "subnav-设置-通用");
+    let box_bounds = ui.bounds(cx, search);
+    let clear = ui.bounds(cx, "clean");
+    assert!(box_bounds.contains(&clear.origin) && clear.right() <= box_bounds.right());
+    assert!(clear.top() >= back.bottom());
+    ui.click(cx, "clean");
+    ui.assert_absent(cx, "clean");
+    ui.assert_visible(cx, "subnav-设置-通用");
+    assert_eq!(ui.bounds(cx, "rail-mode-Workspace"), back);
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+
+    ui.input(cx, "版本");
+    ui.assert_visible(cx, "subnav-设置-关于");
+    ui.press(cx, "tab");
+    ui.press(cx, "enter");
+    ui.assert_visible(cx, "set-about-version");
+    ui.click(cx, "rail-mode-Workspace");
+    assert_eq!(ui.composer_text(cx), draft);
 }

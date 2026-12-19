@@ -97,6 +97,7 @@ impl DesktopShell {
                     &self.palette_input,
                     &self.palette_focus_scope,
                     &self.palette_scroll,
+                    timeline_scroll_y,
                     palette,
                     window,
                     cx,

@@ -18,20 +18,14 @@ pub(super) fn close_button(
     cx: &App,
 ) -> Button {
     let metrics = palette.controls;
-    let light_surface = matches!(palette.theme, ResolvedTheme::Light | ResolvedTheme::QioQioCream);
-    let close = icon_button(id, IconName::X, ControlSize::Compact, palette);
     // Keep the close target visible against both the selected tab and the strip.
-    let close = if light_surface {
-        close.custom(
+    icon_button(id, IconName::X, ControlSize::Compact, palette)
+        .custom(
             ButtonCustomVariant::new(cx)
                 .foreground(palette.text_secondary)
                 .hover(palette.text_primary.opacity(0.18))
                 .active(palette.text_primary.opacity(0.25)),
         )
-    } else {
-        close
-    };
-    close
         .rounded(ButtonRounded::Size(metrics.radius_sm))
         .w(px(18.))
         .h(px(22.))

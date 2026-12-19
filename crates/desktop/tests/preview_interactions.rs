@@ -232,6 +232,15 @@ fn preview_middle_click_closes_only_its_target(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn preview_keyboard_closes_last_tab_and_focuses_dock_toggle(cx: &mut TestAppContext) {
+    check_preview_keyboard_closes_last_tab(cx, false);
+}
+
+#[gpui_kit::test]
+fn preview_keyboard_closes_last_expanded_tab_and_focuses_dock_toggle(cx: &mut TestAppContext) {
+    check_preview_keyboard_closes_last_tab(cx, true);
+}
+
+fn check_preview_keyboard_closes_last_tab(cx: &mut TestAppContext, expanded: bool) {
     use gpui_kit::{AppContext as _, KeyDownEvent, KeyUpEvent, Keystroke, PlatformInput};
 
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -240,6 +249,10 @@ fn preview_keyboard_closes_last_tab_and_focuses_dock_toggle(cx: &mut TestAppCont
     let ui = UiDriver::launch_live_workdir(cx, dir.path());
     ui.store_update(cx, |s| s.open_file_tree_preview("notes.txt"));
     ui.set_composer_text(cx, "键盘草稿🙂");
+    if expanded {
+        ui.click(cx, "dock-file-preview-toggle");
+        ui.assert_absent(cx, "cmp-send-circle");
+    }
     let close = "dock-tab-close-file-notes.txt";
     for _ in 0..150 {
         if ui.find(cx, close).focused() == Some(true) {
@@ -265,8 +278,10 @@ fn preview_keyboard_closes_last_tab_and_focuses_dock_toggle(cx: &mut TestAppCont
     enter(cx);
     ui.assert_absent(cx, "ws-right-dock");
     assert_eq!(ui.find(cx, "hdr-toggle-right-dock").focused(), Some(true));
+    ui.assert_visible(cx, "cmp-send-circle");
     enter(cx);
     ui.assert_visible(cx, "ws-right-dock");
     ui.assert_absent(cx, "dock-tab-file-notes.txt");
+    ui.assert_visible(cx, "cmp-send-circle");
     assert_eq!(ui.composer_text(cx), "键盘草稿🙂");
 }

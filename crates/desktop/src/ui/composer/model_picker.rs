@@ -537,7 +537,31 @@ pub(super) fn build_model_popover(
                                         cx.stop_propagation();
                                         let id = mid_fav.clone();
                                         st_fav.update(cx, |s, cx| {
-                                            s.store.toggle_favorite_model(&id);
+                                            let store = &mut s.store;
+                                            let in_favorites = store.model_picker_provider.as_deref()
+                                                == Some(FAVORITES_PROVIDER_KEY);
+                                            // Unstarring can remove a row from this view. A
+                                            // numeric focus index must not silently change which
+                                            // model Enter would choose.
+                                            let focused_model = if in_favorites {
+                                                store.model_picker_focus_index.and_then(|index| {
+                                                    filtered_model_picker_rows(store)
+                                                        .into_iter()
+                                                        .nth(index)
+                                                        .map(|row| row.id)
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            store.toggle_favorite_model(&id);
+                                            if in_favorites {
+                                                store.model_picker_focus_index = focused_model
+                                                    .and_then(|model| {
+                                                        filtered_model_picker_rows(store)
+                                                            .iter()
+                                                            .position(|row| row.id == model)
+                                                    });
+                                            }
                                             cx.notify();
                                         });
                                     })

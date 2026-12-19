@@ -49,6 +49,7 @@ fn render_leaf_item_row(
     label: &gpui_kit::SharedString,
     icon: Option<LucideIcon>,
     shortcut: Option<&gpui_kit::SharedString>,
+    show_shortcut: bool,
     tone: ContextMenuTone,
     disabled: bool,
     checked: bool,
@@ -101,6 +102,7 @@ fn render_leaf_item_row(
     let st_hover = app_state.clone();
     let cb = Rc::clone(on_select);
     let shortcut_owned = shortcut.cloned();
+    let shortcut_id = ElementId::Name(format!("ctx-shortcut-{id}").into());
 
     h_flex()
         .id(row_id)
@@ -197,15 +199,21 @@ fn render_leaf_item_row(
                 .text_color(text_color),
         )
         .when_some(shortcut_owned, |el, sc| {
-            el.child(
-                div()
-                    .ml_4()
-                    .flex_shrink_0()
-                    .text_size(pal.fonts.micro)
-                    .font_family(pal.mono_font_family)
-                    .text_color(shortcut_color)
-                    .child(sc),
-            )
+            let mut key = div()
+                .ml_4()
+                .flex_shrink_0()
+                .text_size(pal.fonts.micro)
+                .font_family(pal.mono_font_family)
+                .text_color(shortcut_color)
+                .child(sc);
+            // The edit menu keeps this measured slot while shortcuts are
+            // hidden, so a modifier never moves its hit targets.
+            if show_shortcut {
+                el.child(key.id(shortcut_id).test_support())
+            } else {
+                key.style().visibility = Some(gpui_kit::Visibility::Hidden);
+                el.child(key)
+            }
         })
         .test_support()
         .into_any_element()
@@ -254,6 +262,7 @@ fn render_submenu_bubble(
                     label,
                     *icon,
                     shortcut.as_ref().filter(|_| show_shortcuts),
+                    show_shortcuts,
                     *tone,
                     *disabled,
                     *checked,
@@ -347,7 +356,8 @@ pub fn render_active_context_menu_overlay(
                     id,
                     label,
                     *icon,
-                    shortcut.as_ref().filter(|_| show_shortcuts),
+                    shortcut.as_ref().filter(|_| show_shortcuts || menu_id == "input-edit-menu"),
+                    show_shortcuts,
                     *tone,
                     *disabled,
                     *checked,
@@ -395,6 +405,11 @@ pub fn render_active_context_menu_overlay(
                         show_shortcuts,
                         pal,
                     );
+                    // Snap the measured submenu too; a low parent row can run off the
+                    // bottom even when the parent menu itself fits.
+                    let bubble = anchored()
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(bubble);
                     if flip_submenu_left {
                         div()
                             .absolute()
@@ -533,6 +548,13 @@ pub fn render_active_context_menu_overlay(
             .gap(px(2.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            // The flat dock switcher can contain more entries than fit in a short window.
+            // Do not clip cascading submenus in other context menus.
+            .when_some(menu.scroll.as_ref(), |panel, scroll| {
+                panel.max_h((win_size.height - px(16.0)).max(px(1.0)))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+            })
             .children(rows)
             .test_support(),
         &pal,

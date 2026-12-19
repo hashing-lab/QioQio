@@ -1578,7 +1578,12 @@ fn capture_headless_showcase_screenshots() {
 
     if should_run(&filter, "right_dock_white_contrast") {
         let viewport = size(px(1120.0), px(720.0));
-        for (name, theme) in [("white", ThemePreference::Light), ("cream", ThemePreference::QioQioCream)] {
+        for (name, theme) in [
+            ("white", ThemePreference::Light),
+            ("cream", ThemePreference::QioQioCream),
+            ("dark", ThemePreference::Dark),
+            ("midnight", ThemePreference::QioQioMidnight),
+        ] {
             let mut h = HeadlessHarness::launch(
                 viewport,
                 theme,

@@ -216,6 +216,11 @@ pub(super) fn subscribe_pickers(
             }
             InputEvent::PressEnter { .. } => {
                 st_mdl_search.update(cx, |s, cx| {
+                    // The popover's keyboard handler may already have chosen
+                    // a model and dismissed it before the input event arrives.
+                    if !s.store.model_picker_open {
+                        return;
+                    }
                     let rows = crate::ui::composer::filtered_model_picker_rows(&s.store);
                     let picked = s
                         .store

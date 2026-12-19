@@ -683,3 +683,187 @@ fn qa_composer_long_attachment_controls_fit_narrow_zh_at_large_font(
     );
     assert_eq!(ui.composer_text(cx), draft);
 }
+
+#[gpui_kit::test]
+fn qa_composer_model_favorites_removal_keeps_keyboard_highlight_on_same_model(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use qioqio_desktop::infra::http_client::GatewayProviderSummary;
+    use qioqio_desktop::ui::composer::filtered_model_picker_rows;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = launch_en_empty(cx);
+    let models = [
+        "claude-fixture-a",
+        "claude-fixture-b",
+        "claude-fixture-c",
+        "claude-fixture-d",
+    ];
+    ui.store_update(cx, |s| {
+        s.live_providers.push(GatewayProviderSummary {
+            id: "offline-favorite-fixture".into(),
+            name: "Offline fixture".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            protocol: "anthropic".into(),
+            key_stored: true,
+            local: Some(true),
+            enabled: true,
+            health: "healthy".into(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(models.iter().map(|id| (*id).to_owned()).collect()),
+            auth_type: Some("api_key".into()),
+        });
+        for id in models {
+            s.toggle_favorite_model(id);
+        }
+    });
+    let draft = "选择模型时保留草稿🙂";
+    ui.set_composer_text(cx, draft);
+    let original = ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone());
+    ui.open_model_picker(cx);
+    ui.click(cx, "mdl-rail-favorites");
+    let rows = ui.store_read(cx, |s| {
+        filtered_model_picker_rows(s)
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert!(models.contains(&row.as_str()));
+    }
+    ui.click(cx, "cmp-model-panel");
+    ui.press(cx, "down");
+    ui.press(cx, "down");
+    ui.press(cx, "down");
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_focus_index), Some(2));
+
+    ui.click(cx, "mdl-fav-pop-cat-mdl-0");
+    ui.assert_visible(cx, "cmp-model-panel");
+    assert!(!ui.store_read(cx, |s| s.is_favorite_model(&rows[0])));
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        original
+    );
+    assert_eq!(ui.composer_text(cx), draft);
+    let highlighted = ui.store_read(cx, |s| {
+        s.model_picker_focus_index.and_then(|index| {
+            filtered_model_picker_rows(s)
+                .into_iter()
+                .nth(index)
+                .map(|row| row.id)
+        })
+    });
+    assert_eq!(
+        highlighted.as_deref(),
+        Some(rows[2].as_str()),
+        "removing a favorite before the keyboard highlight must retain its model identity"
+    );
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, "cmp-model-panel");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()),
+        rows[2],
+        "removing the previous favorite must not change which model Enter selects",
+    );
+    assert_eq!(ui.composer_text(cx), draft);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+
+#[gpui_kit::test]
+fn qa_model_picker_wheel_stays_local_at_scroll_edges(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::ElementId;
+    use qioqio_desktop::infra::http_client::GatewayProviderSummary;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = launch_en_empty(cx);
+    ui.store_update(cx, |s| {
+        s.live_providers.push(GatewayProviderSummary {
+            id: "offline-fixture".into(),
+            name: "Offline fixture".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            protocol: "anthropic".into(),
+            key_stored: true,
+            local: Some(true),
+            enabled: true,
+            health: "healthy".into(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some((0..12).map(|i| format!("claude-demo-{i:02}")).collect()),
+            auth_type: Some("api_key".into()),
+        });
+    });
+    let mut user = String::new();
+    for i in 0..14 {
+        (user, _) = ui.seed_completed_turn(cx, &format!("Synthetic note {i}"), "Body.\n\nMore.");
+    }
+    let marker = ElementId::Name(format!("usr-bubble-{user}").into());
+    if ui.exists(cx, "tl-scroll-bottom") {
+        ui.click(cx, "tl-scroll-bottom");
+    }
+    let end = ui.bounds(cx, marker.clone()).top();
+    ui.scroll(cx, marker.clone(), 75.);
+    let original = ui.bounds(cx, marker.clone()).top();
+    assert!(original > end, "fixture must leave the timeline bottom");
+    let draft = "模型旁的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    let model = ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone());
+    ui.open_model_picker(cx);
+    let viewport = "mdl-picker-list-viewport";
+    let first = "pop-cat-mdl-0";
+    let last = "pop-cat-mdl-11";
+    let first_y = ui.bounds(cx, first).top();
+    assert!(ui.bounds(cx, last).bottom() > ui.bounds(cx, viewport).bottom());
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original);
+
+    ui.scroll(cx, viewport, 200.);
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original, "top wheel leaked");
+    ui.scroll(cx, viewport, -75.);
+    assert!(ui.bounds(cx, first).top() < first_y);
+    assert_eq!(ui.bounds(cx, marker.clone()).top(), original, "internal wheel leaked");
+    ui.scroll(cx, viewport, -1600.);
+    ui.assert_visible(cx, last);
+    ui.scroll(cx, viewport, -200.);
+    assert_eq!(ui.bounds(cx, marker).top(), original, "bottom wheel leaked");
+    ui.close_model_picker(cx);
+    assert_eq!(ui.composer_text(cx), draft);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()), model);
+}
+
+#[gpui_kit::test]
+fn qa_model_picker_search_controls_survive_compact_resize(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{px, size};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1360.), px(880.)));
+    seed_provider(&ui, cx);
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+    });
+    ui.focus_composer(cx);
+    let draft = "保留模型旁的草稿🙂";
+    ui.input(cx, draft);
+    ui.open_model_picker(cx);
+    ui.input(cx, "zzzz-not-a-model");
+    let original = ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone());
+    let narrow = size(px(1024.), px(465.));
+    cx.simulate_window_resize(ui.handle.into(), narrow);
+    ui.render(cx);
+    ui.render(cx);
+    let clear = ui.bounds(cx, "mdl-search-clear");
+    assert!(clear.left() >= px(0.) && clear.right() <= narrow.width
+        && clear.top() >= px(0.) && clear.bottom() <= narrow.height, "{clear:?}");
+    ui.click(cx, "mdl-search-clear");
+    ui.assert_visible(cx, "pop-cat-mdl-0");
+    ui.input(cx, "still-no-matching-model");
+    assert_eq!(ui.store_read(cx, |s| s.model_picker_query.clone()), "still-no-matching-model");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-model-panel");
+    assert_eq!(ui.composer_text(cx), draft);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread().unwrap().model_id.clone()), original);
+}

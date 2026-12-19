@@ -155,3 +155,119 @@ fn preview_documents_classify_bytes_bound_content_and_confine_paths(cx: &mut Tes
         65536 / 3
     );
 }
+
+#[gpui_kit::test]
+fn preview_copy_tracks_active_markdown_and_code_without_touching_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let workspace = tempfile::tempdir().unwrap();
+    let markdown = "# 摘要🙂\n\n第一行  \n第二行\n\n```text\n  示例\n```\n";
+    let code = "// 本地夹具\nfn main() {\n    let label = \"样例\";\n}\n";
+    fs::write(workspace.path().join("notes.md"), markdown).unwrap();
+    fs::write(workspace.path().join("example.rs"), code).unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, workspace.path());
+    ui.store_update(cx, |s| {
+        s.open_file_tree_preview("example.rs");
+        s.open_file_tree_preview("notes.md");
+    });
+    let draft = "未发送草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.assert_visible(cx, "ft-preview-document");
+    let copied = |cx: &mut TestAppContext| cx.read_from_clipboard().and_then(|item| item.text());
+
+    ui.click(cx, "ft-preview-copy");
+    assert_eq!(copied(cx).as_deref(), Some(markdown));
+    ui.click(cx, "dock-tab-file-example.rs");
+    ui.click(cx, "ft-preview-copy");
+    assert_eq!(copied(cx).as_deref(), Some(code));
+    ui.click(cx, "dock-tab-file-notes.md");
+    ui.click(cx, "ft-preview-source");
+    ui.assert_visible(cx, "ft-preview-source-body");
+    ui.click(cx, "ft-preview-copy");
+    assert_eq!(copied(cx).as_deref(), Some(markdown));
+    assert_eq!(ui.composer_text(cx), draft);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn preview_toolbar_controls_fit_narrow_dock_at_max_font(cx: &mut TestAppContext) {
+    use gpui_kit::size;
+    use qioqio_desktop::i18n::LanguagePreference;
+    use qioqio_desktop::infra::config::UI_FONT_SIZE_MAX;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let workspace = tempfile::tempdir().unwrap();
+    let name = "非常长的文件名称-Long-static-html-preview-toolbar-fixture.html";
+    let html = "<h1>静态预览🙂</h1>\n<p>Local test fixture</p>";
+    fs::write(workspace.path().join(name), html).unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, workspace.path());
+    cx.simulate_window_resize(ui.handle.into(), size(px(1024.), px(680.)));
+    ui.store_update(cx, |s| {
+        s.sidebar_open = true;
+        s.set_ui_font_size(UI_FONT_SIZE_MAX);
+        s.open_file_tree_preview(name);
+    });
+    let draft = "保留预览旁的草稿🙂";
+    ui.set_composer_text(cx, draft);
+
+    for locale in [LanguagePreference::EnUs, LanguagePreference::ZhCn] {
+        ui.store_update(cx, |s| s.set_language(locale));
+        for (button, body) in [
+            ("ft-preview-source", "ft-preview-source-body"),
+            ("ft-preview-rendered", "ft-preview-document"),
+        ] {
+            let toolbar = ui.bounds(cx, "ft-preview-toolbar");
+            let dock = ui.bounds(cx, "ws-right-dock");
+            assert!(toolbar.left() >= dock.left() && toolbar.right() <= dock.right());
+            let mut previous = toolbar.left();
+            for id in ["ft-preview-rendered", "ft-preview-source", "ft-mention-file", "ft-preview-copy"] {
+                let control = ui.bounds(cx, id);
+                assert!(control.left() >= previous && control.right() <= toolbar.right(), "{id}: {control:?} outside {toolbar:?}");
+                previous = control.right();
+            }
+            ui.click(cx, button);
+            ui.assert_visible(cx, body);
+        }
+    }
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn preview_attachment_source_modal_fits_short_window(cx: &mut TestAppContext) {
+    use gpui_kit::size;
+    use qioqio_desktop::i18n::LanguagePreference;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join("guide.md");
+    let source = (0..100)
+        .map(|n| format!("Line {n}: Synthetic desktop preview sample"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&path, source).unwrap();
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(465.)));
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+        s.add_composer_chip(ContextChipKind::File, "guide.md", path.to_str().unwrap());
+    });
+    let draft = "短窗口中的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    let chip_id = ui.store_read(cx, |s| s.composer_chips[0].id.clone());
+    ui.click(
+        cx,
+        gpui_kit::ElementId::Name(format!("cmp-att-{chip_id}").into()),
+    );
+    ui.click(cx, "att-preview-source");
+
+    let card = ui.bounds(cx, "att-preview-modal");
+    let code = ui.bounds(cx, "att-preview-code");
+    assert!(ui.exists(cx, "att-preview-source-body"));
+    assert!(card.top() >= px(0.) && card.bottom() <= px(465.), "{card:?}");
+    assert!(code.top() > card.top() && code.bottom() < card.bottom(), "{code:?} in {card:?}");
+
+    let close = ui.bounds(cx, "att-preview-close");
+    assert!(close.top() >= card.top() && close.bottom() <= code.top());
+    ui.click(cx, "att-preview-close");
+    ui.assert_absent(cx, "att-preview-modal");
+    assert_eq!(ui.composer_text(cx), draft);
+}

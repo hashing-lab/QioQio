@@ -194,18 +194,29 @@ pub(super) fn with_shell_actions(
             let store = &this.app_state.read(cx).store;
             let in_schedule_editor = store.primary_mode == PrimaryMode::Schedules
                 && store.schedule_page == SchedulePage::Editor;
-            this.app_state.update(cx, |s, cx| {
+            let from_settings_search = store.primary_mode == PrimaryMode::Settings
+                && this.settings_search_input.read(cx).focus_handle(cx).is_focused(window);
+            let resume_composer = this.app_state.update(cx, |s, cx| {
                 if in_schedule_editor {
                     // Follow the editor's visible Back button before leaving Schedules.
                     s.store.open_schedules_page();
                     cx.notify();
                 } else if s.store.navigate_page_back().is_some() {
                     cx.notify();
+                    let store = &s.store;
+                    return from_settings_search
+                        && store.primary_mode == PrimaryMode::Workspace
+                        && !store.model_picker_open
+                        && super::expanded_workspace_dock(store, store.file_preview_expansion()).is_none();
                 }
+                false
             });
             if in_schedule_editor {
                 // The editor's focused control disappears; keep Back reachable on the list.
                 this.focus_handle.focus(window, cx);
+            } else if resume_composer {
+                // Keyboard Back removed the focused search field; resume typing in the restored chat.
+                this.composer_input.update(cx, |input, cx| input.focus(window, cx));
             }
         }))
         .on_action(cx.listener(|this, _: &FindInView, window, cx| {
@@ -494,7 +505,8 @@ pub(super) fn with_shell_actions(
                         return;
                     }
                     "enter" if unmodified && query_focused => {
-                        if activate_selected_quick_search_item(&this.app_state, cx) {
+                        let timeline_scroll_y = f32::from(this.timeline_scroll.offset().y);
+                        if activate_selected_quick_search_item(&this.app_state, timeline_scroll_y, cx) {
                             cx.stop_propagation();
                         }
                         return;

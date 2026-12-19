@@ -17,7 +17,7 @@ use gpui_kit::component::input::{
     SelectAll as InputSelectAll, Textarea, TextareaState,
 };
 use gpui_kit::component::native_menu::NativeMenu;
-use gpui_kit::{App, Entity, FocusHandle, Focusable as _, Pixels, Point, SharedString, Window};
+use gpui_kit::{App, Entity, FocusHandle, Focusable as _, Pixels, Point, ScrollHandle, SharedString, Window};
 
 use crate::i18n::tr;
 use crate::state::AppState;
@@ -86,6 +86,7 @@ pub struct ActiveContextMenu {
     pub submenu_selected_index: Option<usize>,
     pub focus_handle: FocusHandle,
     pub restore_focus: Option<FocusHandle>,
+    scroll: Option<ScrollHandle>,
 }
 
 /// Ergonomic builder for constructing unified QioQio context menus.
@@ -275,8 +276,10 @@ pub fn open_context_menu(
             .active_context_menu
             .as_ref()
             .map_or(1, |m| m.generation.wrapping_add(1));
+        let scroll = (menu_id.as_ref() == "dock-add").then(ScrollHandle::new);
         s.store.active_context_menu = Some(ActiveContextMenu {
             menu_id,
+            scroll,
             generation: next_gen,
             position,
             entries,
@@ -361,6 +364,9 @@ pub fn move_context_menu_selection(
         }
         if let Some(next) = next_selectable_index(&menu.entries, menu.selected_index, delta) {
             menu.selected_index = Some(next);
+            if let Some(scroll) = &menu.scroll {
+                scroll.scroll_to_item(next);
+            }
             if menu.open_submenu_index != Some(next) {
                 menu.open_submenu_index = None;
                 menu.submenu_selected_index = None;
@@ -517,7 +523,7 @@ fn open_edit_menu_for_input(
             "edit-cut",
             tr(locale, "Cut", "剪切"),
             Some(LucideIcon::Scissors),
-            None,
+            Some(platform_shortcut("⌘X", "Ctrl+X")),
             ContextMenuTone::Default,
             !(editable && copyable),
             false,
@@ -530,7 +536,7 @@ fn open_edit_menu_for_input(
             "edit-copy",
             tr(locale, "Copy", "复制"),
             Some(LucideIcon::Copy),
-            None,
+            Some(platform_shortcut("⌘C", "Ctrl+C")),
             ContextMenuTone::Default,
             !copyable,
             false,
@@ -543,7 +549,7 @@ fn open_edit_menu_for_input(
             "edit-paste",
             tr(locale, "Paste", "粘贴"),
             Some(LucideIcon::ClipboardPaste),
-            None,
+            Some(platform_shortcut("⌘V", "Ctrl+V")),
             ContextMenuTone::Default,
             !editable,
             false,
@@ -557,7 +563,7 @@ fn open_edit_menu_for_input(
             "edit-select-all",
             tr(locale, "Select all", "全选"),
             Some(LucideIcon::Check),
-            None,
+            Some(platform_shortcut("⌘A", "Ctrl+A")),
             ContextMenuTone::Default,
             !has_text,
             false,

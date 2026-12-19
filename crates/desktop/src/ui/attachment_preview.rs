@@ -89,7 +89,9 @@ pub fn render_attachment_preview_modal(
         .into_any_element();
     }
 
-    render_file_preview_modal(app_state, target, data, palette, locale, restore_focus).into_any_element()
+    let max_card_height = (window.viewport_size().height - px(48.0)).clamp(px(0.0), px(620.0));
+    render_file_preview_modal(app_state, target, data, palette, locale, restore_focus, max_card_height)
+        .into_any_element()
 }
 
 fn dismiss_preview(
@@ -242,6 +244,7 @@ fn render_file_preview_modal(
     palette: &DesktopPalette,
     locale: Locale,
     restore_focus: Option<FocusHandle>,
+    max_card_height: gpui_kit::Pixels,
 ) -> impl IntoElement {
     let (resolved_path_opt, meta_badge, copy_text_opt, display_path) = match &data {
         AttachmentPreviewData::Text {
@@ -325,6 +328,7 @@ fn render_file_preview_modal(
     let body: AnyElement = match data {
         AttachmentPreviewData::Text { path, ext, content, truncated, .. } => v_flex()
             .id("att-preview-code")
+            .min_h_0()
             .w_full()
             .min_w_0()
             .h(px(440.0))
@@ -342,6 +346,7 @@ fn render_file_preview_modal(
             ..
         } => v_flex()
             .id("att-preview-dir")
+            .min_h_0()
             .w_full()
             .h(px(360.0))
             .bg(palette.bg_surface)
@@ -496,7 +501,7 @@ fn render_file_preview_modal(
                 .id("att-preview-modal")
                 .w(px(760.0))
                 .max_w_full()
-                .max_h(px(620.0))
+                .max_h(max_card_height)
                 .rounded_2xl()
                 .bg(palette.bg_surface_elevated)
                 .border_1()
@@ -508,6 +513,7 @@ fn render_file_preview_modal(
                 })
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .px_4()
                         .py_3()
                         .gap_3()
@@ -650,6 +656,7 @@ fn render_file_preview_modal(
                 .child(body)
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .px_4()
                         .py_2()
                         .gap_3()

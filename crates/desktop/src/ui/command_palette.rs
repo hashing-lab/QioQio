@@ -603,6 +603,7 @@ fn execute_quick_search_action(
         }
         QuickSearchAction::OpenFolder => {
             let locale = app_state.read(cx).store.active_locale();
+    timeline_scroll_y: f32,
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 cx.notify();
@@ -664,7 +665,7 @@ fn execute_quick_search_action(
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 s.store.settings_tab = SettingsTab::Modules;
-                s.store.navigate_to_mode(PrimaryMode::Settings, 0.0, false);
+                s.store.navigate_to_mode(PrimaryMode::Settings, timeline_scroll_y, false);
                 cx.notify();
             });
         }
@@ -848,7 +849,11 @@ pub fn move_quick_search_selection(
 }
 
 /// Activates the currently keyboard-highlighted Quick Search row (`Enter`).
-pub fn activate_selected_quick_search_item(app_state: &Entity<AppState>, cx: &mut App) -> bool {
+pub fn activate_selected_quick_search_item(
+    app_state: &Entity<AppState>,
+    timeline_scroll_y: f32,
+    cx: &mut App,
+) -> bool {
     let entries = build_quick_search_entries(&app_state.read(cx).store);
     if entries.is_empty() {
         return false;
@@ -859,7 +864,7 @@ pub fn activate_selected_quick_search_item(app_state: &Entity<AppState>, cx: &mu
         .command_palette_selected
         .min(entries.len() - 1);
     let action = entries[idx].action.clone();
-    execute_quick_search_action(app_state, action, cx);
+    execute_quick_search_action(app_state, action, timeline_scroll_y, cx);
     true
 }
 
@@ -890,6 +895,7 @@ pub fn render_command_palette(
     let mut results = Vec::with_capacity(entries.len() + 3);
     let mut section = None;
     let show_shortcuts = crate::ui::shortcut_hints::ShortcutHints::for_window(window).primary();
+    timeline_scroll_y: f32,
     for (idx, entry) in entries.into_iter().enumerate() {
         if section != Some(entry.section) {
             let title = match entry.section {
@@ -901,7 +907,7 @@ pub fn render_command_palette(
             section = Some(entry.section);
         }
         results.push(render_quick_search_row(
-            app_state, entry, idx, idx == selected_idx, show_shortcuts, palette,
+            app_state, entry, idx, idx == selected_idx, show_shortcuts, timeline_scroll_y, palette,
         ));
     }
     let is_empty = results.is_empty();
@@ -1083,6 +1089,7 @@ fn render_quick_search_row(
                 SessionDotKind::from_status(status),
                 palette.session_dot_color(status),
             ) {
+    timeline_scroll_y: f32,
                 motion::render_session_status_dot(kind, color).into_any_element()
             } else if unread {
                 div()
@@ -1131,7 +1138,7 @@ fn render_quick_search_row(
             }
         })
         .on_click(move |_, _, cx| {
-            execute_quick_search_action(&st_click, action.clone(), cx);
+            execute_quick_search_action(&st_click, action.clone(), timeline_scroll_y, cx);
         })
         .child(
             div()

@@ -269,6 +269,29 @@ impl Focusable for DesktopShell {
 
 impl Render for DesktopShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+/// Right-dock content that replaces the conversation and therefore hides its composer.
+fn expanded_workspace_dock(
+    store: &crate::state::DesktopStore,
+    file_preview: Option<bool>,
+) -> Option<RightDockTab> {
+    if store.primary_mode != PrimaryMode::Workspace
+        || !store.right_dock_open
+        || store.approvals_drawer_open
+    {
+        return None;
+    }
+    let tab = store.right_dock_tab;
+    let expanded = match tab {
+        RightDockTab::Files => file_preview == Some(true),
+        RightDockTab::Diff => store.diff_review_expanded,
+        RightDockTab::Blackboard => store.blackboard_expanded,
+        RightDockTab::Research => store.research_expanded,
+        RightDockTab::ChildConversation => store.child_review_expanded,
+        _ => false,
+    };
+    expanded.then_some(tab)
+}
+
         let PreparedFrame {
             system_is_dark,
             resolved_ui_typography,
@@ -288,33 +311,13 @@ impl Render for DesktopShell {
             RightDockTab::DevPanel if !show_dev_tools => RightDockTab::SurfacePicker,
             tab => tab,
         };
-        let diff_review_expanded = primary_mode == PrimaryMode::Workspace
-            && right_dock_open
-            && right_dock_tab == RightDockTab::Diff
-            && !store.approvals_drawer_open
-            && store.diff_review_expanded;
-        let blackboard_expanded = primary_mode == PrimaryMode::Workspace
-            && right_dock_open
-            && right_dock_tab == RightDockTab::Blackboard
-            && !store.approvals_drawer_open
-            && store.blackboard_expanded;
-        let research_expanded = primary_mode == PrimaryMode::Workspace
-            && right_dock_open
-            && right_dock_tab == RightDockTab::Research
-            && !store.approvals_drawer_open
-            && store.research_expanded;
-        let child_review_expanded = primary_mode == PrimaryMode::Workspace
-            && right_dock_open
-            && right_dock_tab == RightDockTab::ChildConversation
-            && !store.approvals_drawer_open
-            && store.child_review_expanded;
         let file_preview = store.file_preview_expansion();
-        let file_expanded = primary_mode == PrimaryMode::Workspace
-            && right_dock_open
-            && !store.approvals_drawer_open
-            && file_preview == Some(true);
-        let dock_review_expanded =
-            file_expanded || diff_review_expanded || blackboard_expanded || child_review_expanded || research_expanded;
+        let expanded_dock = expanded_workspace_dock(store, file_preview);
+        let diff_review_expanded = expanded_dock == Some(RightDockTab::Diff);
+        let blackboard_expanded = expanded_dock == Some(RightDockTab::Blackboard);
+        let research_expanded = expanded_dock == Some(RightDockTab::Research);
+        let child_review_expanded = expanded_dock == Some(RightDockTab::ChildConversation);
+        let dock_review_expanded = expanded_dock.is_some();
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
         let is_empty_thread = store.active_timeline().is_empty();

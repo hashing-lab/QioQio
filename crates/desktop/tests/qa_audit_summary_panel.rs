@@ -77,9 +77,12 @@ fn ui_summary_quick_add_opens_inline_editor_in_narrow_layout(cx: &mut TestAppCon
 
     let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(680.)));
     ui.seed_completed_turn(cx, "Organize release notes", "Draft is ready.");
-    for (menu_id, title) in [
-        ("ctx-item-sum-menu-add-task", "Polish examples"),
-        ("ctx-item-sum-menu-add-milestone", "Publish notes"),
+    let draft = "保留摘要旁的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    for (menu_id, title, cancel) in [
+        ("ctx-item-sum-menu-add-task", "Do not add this item", true),
+        ("ctx-item-sum-menu-add-task", "Polish examples", false),
+        ("ctx-item-sum-menu-add-milestone", "Publish notes", false),
     ] {
         ui.assert_visible(cx, "thread-summary-pill");
         let at = ui.bounds(cx, "thread-summary-pill").center();
@@ -101,15 +104,21 @@ fn ui_summary_quick_add_opens_inline_editor_in_narrow_layout(cx: &mut TestAppCon
         ui.assert_visible(cx, "thread-summary-card");
         ui.assert_visible(cx, "summary-quick-add-confirm");
         ui.input(cx, title);
-        ui.press(cx, "enter");
+        ui.press(cx, if cancel { "escape" } else { "enter" });
+        assert_eq!(ui.composer_text(cx), draft);
         ui.assert_absent(cx, "summary-quick-add-confirm");
-        ui.click(cx, "summary-fold-pill");
+        if cancel {
+            ui.assert_visible(cx, "thread-summary-pill");
+        } else {
+            ui.click(cx, "summary-fold-pill");
+        }
         assert_eq!(
             ui.store_read(cx, |s| s.config.summary_panel_mode),
             SummaryPanelMode::Expanded
         );
     }
     let snap = ui.store_read(cx, |s| s.active_thread_summary().unwrap());
+    assert!(!snap.next_steps.iter().any(|step| step.title.contains("Do not add this item")));
     assert!(snap.next_steps.iter().any(|step| step.title == "Polish examples"));
     assert!(snap.milestones.iter().any(|milestone| milestone.title == "Publish notes"));
 }
@@ -1490,4 +1499,48 @@ fn ui_schedule_editor_keyboard_back_matches_visible_parent(cx: &mut TestAppConte
         )),
         (thread, schedules),
     );
+}
+
+#[gpui_kit::test]
+fn ui_schedule_cancel_drops_unsaved_fields_and_keeps_chat_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone());
+    let count = ui.store_read(cx, |s| s.scheduled_tasks.len());
+    let draft = "不影响会话草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.click(cx, "sb-schedules");
+    ui.click(cx, "sched-new");
+    let fields = |cx: &mut TestAppContext| {
+        cx.update_window(ui.handle.into(), |_, _, cx| {
+            let shell = ui.shell.read(cx);
+            (
+                shell.schedule_title_input().read(cx).value().to_string(),
+                shell.schedule_prompt_input().read(cx).value().to_string(),
+            )
+        }).expect("read plan editor fields")
+    };
+    let initial = fields(cx);
+    let title = "不保存的测试计划";
+    let prompt = "仅用于验证取消界面";
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let input = ui.shell.read(cx).schedule_prompt_input();
+        let title_input = ui.shell.read(cx).schedule_title_input();
+        input.update(cx, |i, cx| i.set_value(prompt, window, cx));
+        title_input.update(cx, |i, cx| i.set_value(title, window, cx));
+        window.render_frame(cx);
+    }).expect("edit synthetic plan without submitting");
+    assert_eq!(fields(cx), (title.into(), prompt.into()));
+
+    ui.click(cx, "sched-cancel-edit");
+    ui.assert_visible(cx, "schedule-plans");
+    ui.assert_absent(cx, "schedule-editor");
+    assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.len()), count);
+    ui.click(cx, "sched-new");
+    assert_eq!(fields(cx), initial);
+    ui.click(cx, "sched-cancel-edit");
+    ui.click(cx, "hdr-page-back");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), thread);
+    assert_eq!(ui.composer_text(cx), draft);
+    assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.len()), count);
 }

@@ -555,26 +555,19 @@ fn render_file_document(
                     == Some(true);
                 cmp_mention.update(cx, |input, cx| {
                     let existing = input.value();
-                    if return_to_chat {
-                        // Append instead of replacing the draft, preserving inline tokens and undo.
-                        let end = existing.len();
-                        let gap = if end == 0 || existing.ends_with(char::is_whitespace) {
-                            ""
-                        } else {
-                            " "
-                        };
-                        input.set_selected_range(end..end, cx);
-                        input.insert(format!("{gap}@{mention_path} "), window, cx);
-                        input.focus(window, cx);
+                    // Edit in place so an existing paste capsule keeps its token and undo data.
+                    let end = existing.len();
+                    let clear_blank = !return_to_chat && existing.trim().is_empty();
+                    let gap = if clear_blank || end == 0 || existing.ends_with(char::is_whitespace) {
+                        ""
                     } else {
-                        let next = if existing.trim().is_empty() {
-                            format!("@{mention_path} ")
-                        } else if existing.ends_with(char::is_whitespace) {
-                            format!("{existing}@{mention_path} ")
-                        } else {
-                            format!("{existing} @{mention_path} ")
-                        };
-                        input.set_value(next, window, cx);
+                        " "
+                    };
+                    let start = if clear_blank { 0 } else { end };
+                    input.set_selected_range(start..end, cx);
+                    input.insert(format!("{gap}@{mention_path} "), window, cx);
+                    if return_to_chat {
+                        input.focus(window, cx);
                     }
                 });
                 let basename = Path::new(&mention_path)

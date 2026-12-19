@@ -92,6 +92,20 @@ fn terminal_drawer_strip_and_prompt(cx: &mut gpui_kit::TestAppContext) {
         );
         assert!(window.find("term-tab-0").visible());
         assert!(window.find("term-tab-close-0").visible());
+        let close_bounds = window.find("term-tab-close-0").bounds();
+        let tab_bounds = window.find("term-tab-0").bounds();
+        for target in ["term-tab-close-0", "term-drawer-hide"] {
+            window.hover(target, cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("term-tab-close-0").bounds(), close_bounds);
+            assert_eq!(window.find("term-tab-0").bounds(), tab_bounds);
+            let store = &state.read(cx).store;
+            assert!(store.terminal_open);
+            assert_eq!(store.active_terminal_idx, 0);
+            let snap = store.terminals[0].snapshot_viewport(0);
+            assert_eq!(line_plain_text(&snap.lines[0]).trim_end(), "$ prompt");
+            assert_eq!(store.terminals[0].cursor_position(), (2, 2));
+        }
         let original = state.read(cx).store.terminals[0].id.clone();
         window.click("term-drawer-hide", cx);
         assert!(!state.read(cx).store.terminal_open);

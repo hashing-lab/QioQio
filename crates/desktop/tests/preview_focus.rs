@@ -851,3 +851,366 @@ fn check_dock_menu_reveal(cx: &mut TestAppContext, keyboard: bool) {
     ui.assert_absent(cx, tab);
     assert_eq!(ui.find(cx, "dock-tab-file-long-preview-3.txt").selected(), Some(true));
 }
+
+#[gpui_kit::test]
+fn preview_split_resize_roundtrip_preserves_document_scroll_and_draft(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, InputEvent as _, ScrollDelta, ScrollEvent, point};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let root = tempfile::tempdir().unwrap();
+    let long = (0..80)
+        .map(|i| format!("Example paragraph {i}\n\n"))
+        .collect::<String>();
+    std::fs::write(root.path().join("design-notes.md"), long).unwrap();
+    std::fs::write(root.path().join("other.md"), "# Other sample").unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    let wide = size(px(1450.), px(900.));
+    let narrow = size(px(1024.), px(680.));
+    cx.simulate_window_resize(ui.handle.into(), wide);
+    ui.render(cx);
+    ui.store_update(cx, |s| {
+        s.sidebar_open = true;
+        s.open_file_tree_preview("other.md");
+        s.open_file_tree_preview("design-notes.md");
+    });
+    let draft = "未发送的设计草稿🙂\n保留原文";
+    ui.set_composer_text(cx, draft);
+    let initial = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    let offset = |cx: &mut TestAppContext| {
+        ui.bounds(cx, "ft-preview-document").top() - ui.bounds(cx, "ft-preview-card").top()
+    };
+    let start = offset(cx);
+    let doc = ui.bounds(cx, "ft-preview-document");
+    let pos = point(
+        ui.bounds(cx, "ft-preview-card").center().x,
+        doc.top() + px(30.),
+    );
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            ScrollEvent {
+                position: pos,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-620.))),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    ui.render(cx);
+    let scrolled = offset(cx);
+    assert!(
+        scrolled < start - px(100.),
+        "the document must actually scroll"
+    );
+    let initial_dock_right = ui.bounds(cx, "ws-right-dock").right();
+
+    for viewport in [narrow, wide] {
+        cx.simulate_window_resize(ui.handle.into(), viewport);
+        ui.render(cx);
+        ui.render(cx);
+        let actual = ui.bounds(cx, "ws-right-dock");
+        if viewport == narrow {
+            assert!(actual.right() < initial_dock_right - px(200.));
+        } else {
+            assert_eq!(actual.right(), initial_dock_right);
+        }
+        assert_eq!(
+            offset(cx),
+            scrolled,
+            "the same paragraph should stay in view"
+        );
+        assert_eq!(
+            ui.find(cx, "dock-tab-file-design-notes.md").selected(),
+            Some(true),
+        );
+        assert_eq!(
+            ui.store_read(cx, |s| s.active_thread_id.clone()),
+            Some(initial.clone())
+        );
+        assert_eq!(ui.composer_text(cx), draft);
+        let send = ui.bounds(cx, "cmp-send-circle");
+        assert!(send.bottom() <= viewport.height && send.right() <= actual.left());
+    }
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn preview_closing_background_tab_keeps_expanded_source_and_draft(cx: &mut TestAppContext) {
+    check_closing_background_tab_keeps_expanded_source_and_draft(cx, false);
+}
+
+#[gpui_kit::test]
+fn preview_middle_click_background_tab_keeps_expanded_source_and_draft(cx: &mut TestAppContext) {
+    check_closing_background_tab_keeps_expanded_source_and_draft(cx, true);
+}
+
+fn check_closing_background_tab_keeps_expanded_source_and_draft(
+    cx: &mut TestAppContext, middle: bool,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, InputEvent as _, ScrollDelta, ScrollEvent, point};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("aside.md"), "# Other preview").unwrap();
+    std::fs::write(
+        dir.path().join("wide.html"),
+        format!("<p>{} 结尾</p>\n", "W".repeat(260)),
+    )
+    .unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, dir.path());
+    ui.store_update(cx, |s| {
+        s.sidebar_open = true;
+        s.open_file_tree_preview("aside.md");
+        s.open_file_tree_preview("wide.html");
+    });
+    let draft = "预览时保留的草稿🙂";
+    ui.set_composer_text(cx, draft);
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    ui.click(cx, EXPAND);
+    ui.click(cx, "ft-preview-source");
+    ui.assert_absent(cx, "cmp-send-circle");
+    let card = ui.bounds(cx, "ft-preview-card");
+    let source = ui.bounds(cx, "ft-preview-source-body");
+    assert!(source.right() > card.right() + px(180.));
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(card.left() + px(66.), source.top() + px(12.)),
+                delta: ScrollDelta::Pixels(point(px(-420.), px(0.))),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    ui.render(cx);
+    let scrolled = ui.bounds(cx, "ft-preview-source-body");
+    assert!(scrolled.left() < source.left() - px(160.));
+
+    if middle {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+        let tab = "dock-tab-file-aside.md";
+        ui.assert_visible(cx, tab);
+        let position = ui.bounds(cx, tab).center();
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Middle, position, modifiers: Default::default(),
+                click_count: 1, first_mouse: false,
+            }), cx);
+            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Middle, position, modifiers: Default::default(),
+                click_count: 1,
+            }), cx);
+        }).expect("middle-click the background preview tab");
+        ui.render(cx);
+    } else {
+        ui.assert_visible(cx, "dock-tab-close-file-aside.md");
+        ui.click(cx, "dock-tab-close-file-aside.md");
+    }
+    ui.assert_absent(cx, "dock-tab-file-aside.md");
+    ui.assert_absent(cx, "cmp-send-circle");
+    assert_eq!(
+        ui.find(cx, "dock-tab-file-wide.html").selected(),
+        Some(true)
+    );
+    assert_eq!(ui.bounds(cx, "ft-preview-card"), card);
+    assert_eq!(ui.bounds(cx, "ft-preview-source-body"), scrolled);
+    assert_eq!(ui.composer_text(cx), draft);
+
+    ui.press(cx, "escape");
+    ui.assert_visible(cx, "cmp-send-circle");
+    ui.assert_visible(cx, "ft-preview-source-body");
+    assert_eq!(
+        ui.find(cx, "dock-tab-file-wide.html").selected(),
+        Some(true)
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()),
+        Some(thread)
+    );
+    assert_eq!(ui.composer_text(cx), draft);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn preview_overflow_expand_and_split_are_keyboard_reachable(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap();
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(680.)));
+    ui.store_update(cx, |s| {
+        s.add_project_from_path(dir.path());
+        s.create_thread(None, Some("Keyboard preview fixture".into()));
+        s.sidebar_open = true;
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+        for i in 0..8 {
+            let name = format!("keyboard-long-document-{i}.md");
+            std::fs::write(dir.path().join(&name), "# Offline preview").unwrap();
+            s.open_file_tree_preview(&name);
+        }
+    });
+    let selected = "dock-tab-file-keyboard-long-document-7.md";
+    let draft = "保留分栏草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.focus_composer(cx);
+    for expanded in [false, true] {
+        for _ in 0..150 {
+            if ui.find(cx, EXPAND).focused() == Some(true) {
+                break;
+            }
+            cx.update_window(ui.handle.into(), |_, window, cx| window.focus_next(cx))
+                .expect("advance native keyboard focus");
+            ui.render(cx);
+        }
+        assert_eq!(ui.find(cx, EXPAND).focused(), Some(true));
+        ui.press(cx, "enter");
+        assert_eq!(ui.exists(cx, "cmp-send-circle"), expanded);
+        ui.assert_visible(cx, "ft-preview-document");
+        assert_eq!(ui.find(cx, selected).selected(), Some(true));
+    }
+    assert_eq!(ui.composer_text(cx), draft);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn preview_split_mention_preserves_pasted_multiline_draft_token(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, ClipboardItem};
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap();
+    let name = "很长的中文文件名-长标题与引用路径测试-fixture.md";
+    std::fs::write(dir.path().join(name), "# Local fixture").unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, dir.path());
+    ui.store_update(cx, |s| s.open_file_tree_preview(name));
+    ui.focus_composer(cx);
+    let text = "第一行\n第二行\n第三行🙂\n第四行\n第五行";
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text.into())));
+    ui.press(cx, if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
+    let content = |cx: &mut TestAppContext| {
+        cx.update_window(ui.handle.into(), |_, _, cx| {
+            ui.shell.read(cx).composer_input().read(cx).content()
+        }).expect("read test composer content")
+    };
+    let before = content(cx);
+    assert_eq!(before.tokens().len(), 1, "fixture must create a paste token");
+    assert!(before.tokens()[0].token().id().starts_with("composer-paste-"));
+
+    ui.click(cx, "ft-mention-file");
+    ui.assert_visible(cx, "ft-preview-document");
+    let after = content(cx);
+    assert_eq!(after.text().as_ref(), format!("{} @{name} ", before.text()));
+    assert_eq!(after.tokens().len(), 1, "mention must retain the pasted draft token");
+    assert_eq!(after.tokens()[0].token().id(), before.tokens()[0].token().id());
+    assert_eq!(after.tokens()[0].range(), before.tokens()[0].range());
+    assert_eq!(after.tokens()[0].token().text(), before.tokens()[0].token().text());
+    assert!(ui.store_read(cx, |s| s.composer_chips.iter().any(|chip| chip.detail == name)));
+    // Text history restores the exact capsule; the separately attached reference
+    // remains an independent, explicitly removable composer chip.
+    ui.focus_composer(cx);
+    let (undo, redo) = if cfg!(target_os = "macos") {
+        ("cmd-z", "cmd-shift-z")
+    } else {
+        ("ctrl-z", "ctrl-y")
+    };
+    ui.press(cx, undo);
+    assert_eq!(content(cx), before);
+    ui.press(cx, redo);
+    assert_eq!(content(cx), after);
+    let chip = ui.store_read(cx, |s| {
+        assert_eq!(s.composer_chips.len(), 1);
+        s.composer_chips[0].id.clone()
+    });
+    ui.click(cx, gpui_kit::ElementId::Name(format!("chip-rm-{chip}").into()));
+    assert!(ui.store_read(cx, |s| s.composer_chips.is_empty()));
+    assert_eq!(content(cx), after);
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
+fn preview_dock_add_long_menu_fits_short_window_and_reaches_last_file(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap();
+    let viewport = size(px(1024.), px(465.));
+    let ui = UiDriver::launch_with_size(cx, viewport);
+    ui.store_update(cx, |s| {
+        s.add_project_from_path(dir.path());
+        s.create_thread(None, Some("Menu overflow fixture".into()));
+        s.sidebar_open = true;
+        for i in 0..16 {
+            let name = format!("local-notes-{i:02}.md");
+            std::fs::write(dir.path().join(&name), format!("# Local note {i}")).unwrap();
+            s.open_file_tree_preview(&name);
+        }
+    });
+    ui.store_update(cx, |s| s.open_file_tree_preview("local-notes-00.md"));
+    let draft = "保留草稿🙂";
+    ui.set_composer_text(cx, draft);
+    ui.click(cx, "dock-add-tab");
+    let menu = "qioqio-context-menu";
+    let bounds = ui.bounds(cx, menu);
+    assert!(bounds.top() >= px(0.) && bounds.bottom() <= viewport.height, "{bounds:?}");
+    let last = "ctx-item-dock-add-file-local-notes-15.md";
+    ui.scroll(cx, menu, -1500.);
+    ui.assert_visible(cx, last);
+    ui.click(cx, last);
+    ui.assert_absent(cx, menu);
+    assert_eq!(ui.find(cx, "dock-tab-file-local-notes-15.md").selected(), Some(true));
+    ui.store_update(cx, |s| s.open_file_tree_preview("local-notes-00.md"));
+    ui.click(cx, "dock-add-tab");
+    ui.press(cx, "up");
+    ui.assert_visible(cx, last);
+    ui.press(cx, "enter");
+    ui.assert_absent(cx, menu);
+    assert_eq!(ui.find(cx, "dock-tab-file-local-notes-15.md").selected(), Some(true));
+    assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn preview_closing_active_overflow_tab_reveals_its_next_neighbor(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap();
+    let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(680.)));
+    ui.store_update(cx, |s| {
+        s.add_project_from_path(dir.path());
+        s.create_thread(None, Some("Overflow close fixture".into()));
+        s.sidebar_open = true;
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+        for i in 0..8 {
+            let name = format!("long-tab-title-{i}.md");
+            std::fs::write(dir.path().join(&name), format!("# Document {i}")).unwrap();
+            s.open_file_tree_preview(&name);
+        }
+        s.open_file_tree_preview("long-tab-title-5.md");
+    });
+    let draft = "切换预览时保留草稿🙂";
+    ui.set_composer_text(cx, draft);
+    assert_eq!(ui.find(cx, "dock-tab-file-long-tab-title-5.md").selected(), Some(true));
+    let strip = ui.bounds(cx, "ws-right-dock");
+    assert!(ui.bounds(cx, "dock-tab-close-file-long-tab-title-0.md").right() <= strip.left(),
+        "the start of the strip must be clipped in this fixture");
+
+    for (closed, neighbor) in [(5, 6), (6, 7)] {
+        let close = gpui_kit::ElementId::Name(format!("dock-tab-close-file-long-tab-title-{closed}.md").into());
+        ui.assert_visible(cx, close.clone());
+        ui.click(cx, close);
+        ui.render(cx);
+        ui.assert_absent(cx, gpui_kit::ElementId::Name(format!("dock-tab-file-long-tab-title-{closed}.md").into()));
+        let next = gpui_kit::ElementId::Name(format!("dock-tab-file-long-tab-title-{neighbor}.md").into());
+        assert_eq!(ui.find(cx, next).selected(), Some(true));
+        let close = gpui_kit::ElementId::Name(format!("dock-tab-close-file-long-tab-title-{neighbor}.md").into());
+        let bounds = ui.bounds(cx, close.clone());
+        assert!(bounds.left() >= strip.left() && bounds.right() <= ui.bounds(cx, "dock-add-tab").left(),
+            "selected neighbor close clipped: {bounds:?}");
+        ui.assert_visible(cx, close);
+        assert_eq!(ui.store_read(cx, |s| s.file_tree_preview_content.clone()),
+            Some(format!("# Document {neighbor}")));
+    }
+    assert_eq!(ui.composer_text(cx), draft);
+}

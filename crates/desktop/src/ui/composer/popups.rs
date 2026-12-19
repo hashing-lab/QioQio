@@ -592,6 +592,8 @@ pub(super) fn render_composer_popup(
     let container = style_floating_bubble(
         v_flex()
             .id("composer-autocomplete-popup")
+            // Keep wheel events inside suggestions, including at either scroll edge.
+            .occlude()
             .w_full()
             .max_h(px(COMPOSER_POPUP_MAX_HEIGHT))
             .overflow_hidden()
