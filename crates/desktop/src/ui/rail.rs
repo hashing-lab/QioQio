@@ -93,6 +93,7 @@ pub fn render_primary_rail(
                             PrimaryMode::Workspace
                             | PrimaryMode::CallTrace
                             | PrimaryMode::Schedules
+                            | PrimaryMode::RemoteAccess
                             | PrimaryMode::FactCloud => {}
                         }
                     }

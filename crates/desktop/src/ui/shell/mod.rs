@@ -33,8 +33,8 @@ use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::window_drag::use_unified_top_titlebar;
 use crate::ui::workspace_views::{
-    WorkspaceViewInputs, render_fact_cloud_explorer_view, render_resources_view,
-    render_settings_view,
+    WorkspaceViewInputs, render_fact_cloud_explorer_view, render_remote_access_view,
+    render_resources_view, render_settings_view,
 };
 
 mod bindings;
@@ -121,6 +121,7 @@ pub struct DesktopShell {
     dry_run_model_input: Entity<InputState>,
     remote_ws_url_input: Entity<InputState>,
     remote_ws_token_input: Entity<InputState>,
+    remote_relay_url_input: Entity<InputState>,
     blackboard_note_input: Entity<InputState>,
     blackboard_value_input: Entity<InputState>,
     blackboard_search_input: Entity<InputState>,
@@ -558,6 +559,13 @@ impl Render for DesktopShell {
                 cx,
             )
             .into_any_element(),
+            PrimaryMode::RemoteAccess => render_remote_access_view(
+                &self.app_state,
+                Some(&self.remote_relay_url_input),
+                &palette,
+                window,
+                cx,
+            ),
             PrimaryMode::Resources => render_resources_view(
                 &self.app_state,
                 WorkspaceViewInputs {
@@ -571,6 +579,7 @@ impl Render for DesktopShell {
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,
                     remote_ws_token: &self.remote_ws_token_input,
+                    remote_relay_url: None,
                     font_stepper_focus: None,
                     code_font_stepper_focus: None,
                     ui_font_search: None,
@@ -600,6 +609,7 @@ impl Render for DesktopShell {
                         dry_run_model: &self.dry_run_model_input,
                         remote_ws_url: &self.remote_ws_url_input,
                         remote_ws_token: &self.remote_ws_token_input,
+                        remote_relay_url: None,
                         font_stepper_focus: None,
                         code_font_stepper_focus: None,
                         ui_font_search: None,
@@ -628,6 +638,7 @@ impl Render for DesktopShell {
                     dry_run_model: &self.dry_run_model_input,
                     remote_ws_url: &self.remote_ws_url_input,
                     remote_ws_token: &self.remote_ws_token_input,
+                    remote_relay_url: Some(&self.remote_relay_url_input),
                     font_stepper_focus: Some(&self.font_stepper_focus),
                     code_font_stepper_focus: Some(&self.code_font_stepper_focus),
                     ui_font_search: Some(&self.ui_font_search_input),

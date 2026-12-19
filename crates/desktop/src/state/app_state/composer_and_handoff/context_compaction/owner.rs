@@ -9,14 +9,31 @@ impl DesktopStore {
     /// execution path, and lifecycle state (never inferred solely from backend enum).
     #[must_use]
     pub fn active_compaction_capability(&self) -> SessionCompactionCapability {
+        let Some(tid) = self.active_thread_id.as_deref() else {
+            let locale = self.active_locale();
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unsupported,
+                reason: tr(locale, "No active thread.", "当前没有活动会话。").to_owned(),
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        };
+        self.compaction_capability_for_thread(tid)
+    }
+
+    /// Discovers context compaction capability for a specific `thread_id` without requiring it
+    /// to be Desktop's currently focused `active_thread_id`.
+    #[must_use]
+    pub fn compaction_capability_for_thread(&self, thread_id: &str) -> SessionCompactionCapability {
         let locale = self.active_locale();
-        let active_th = self.active_thread();
+        let target_th = self.threads.iter().find(|t| t.id == thread_id);
+        let is_active = self.active_thread_id.as_deref() == Some(thread_id);
         let in_flight = self.compaction_in_flight.is_some();
-        let is_streaming = active_th.is_some_and(|t| {
+        let is_streaming = target_th.is_some_and(|t| {
             t.status.is_active_work() || self.is_local_session_busy(&t.id)
         });
 
-        if let Some(bridge) = &self.active_harness_bridge {
+        if is_active && let Some(bridge) = &self.active_harness_bridge {
             return match bridge.compaction_capability() {
                 qioqio_daemon::SessionCapability::Supported => {
                     let blocked_reason = if is_streaming {
@@ -77,36 +94,37 @@ impl DesktopStore {
             };
         }
 
-        if self.active_agent_backend != AgentBackend::Native {
-            let discovered = self.acp_config_options.contains_key(&self.active_agent_backend);
+        let backend = self.thread_agent_backend(thread_id);
+        if backend != AgentBackend::Native {
+            let discovered = self.acp_config_options.contains_key(&backend);
             if discovered {
                 return SessionCompactionCapability {
                     support: CompactionSupport::Unsupported,
                     reason: match locale {
                         Locale::EnUs => format!(
                             "{} ACP runtime manages its context window remotely and does not expose compaction.",
-                            self.active_agent_backend.display_name()
+                            backend.display_name()
                         ),
                         Locale::ZhCn => format!(
                             "{} ACP 运行时远程管理上下文窗口，未暴露本地压缩命令。",
-                            self.active_agent_backend.display_name()
+                            backend.display_name()
                         ),
                     },
                     can_run_now: false,
                     blocked_reason: None,
                 };
             }
-            if let Some(probe_err) = self.acp_probe_errors.get(&self.active_agent_backend) {
+            if let Some(probe_err) = self.acp_probe_errors.get(&backend) {
                 return SessionCompactionCapability {
                     support: CompactionSupport::ProbeFailed,
                     reason: match locale {
                         Locale::EnUs => format!(
                             "{} capability probe failed ({probe_err}); compaction support is unverified.",
-                            self.active_agent_backend.display_name()
+                            backend.display_name()
                         ),
                         Locale::ZhCn => format!(
                             "{} 能力探测失败（{probe_err}），暂无法确认是否支持压缩。",
-                            self.active_agent_backend.display_name()
+                            backend.display_name()
                         ),
                     },
                     can_run_now: false,
@@ -118,11 +136,11 @@ impl DesktopStore {
                 reason: match locale {
                     Locale::EnUs => format!(
                         "{} ACP session capabilities are not yet discovered.",
-                        self.active_agent_backend.display_name()
+                        backend.display_name()
                     ),
                     Locale::ZhCn => format!(
                         "尚未探测 {} ACP 会话能力，暂不可执行本地压缩。",
-                        self.active_agent_backend.display_name()
+                        backend.display_name()
                     ),
                 },
                 can_run_now: false,
@@ -151,14 +169,15 @@ impl DesktopStore {
             };
         }
 
-        let Some(sdir) = self.active_thread_session_dir() else {
+        if target_th.is_none() {
             return SessionCompactionCapability {
                 support: CompactionSupport::Unsupported,
                 reason: tr(locale, "No active thread.", "当前没有活动会话。").to_owned(),
                 can_run_now: false,
                 blocked_reason: None,
             };
-        };
+        }
+        let sdir = self.thread_session_dir(thread_id);
 
         let blocked_reason = if is_streaming {
             Some(
@@ -211,8 +230,27 @@ impl AppState {
         target_tokens: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            let locale = self.store.active_locale();
+            let cap = self.store.active_compaction_capability();
+            let msg = cap.blocked_reason.unwrap_or(cap.reason);
+            let _ = locale;
+            self.store.push_toast(ToastLevel::Warning, msg, None);
+            cx.notify();
+            return;
+        };
+        self.request_context_compaction_for_thread(tid, target_tokens, cx);
+    }
+
+    /// Invokes context compaction strictly on `tid` without changing Desktop's focused thread.
+    pub fn request_context_compaction_for_thread(
+        &mut self,
+        tid: String,
+        target_tokens: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let locale = self.store.active_locale();
-        let cap = self.store.active_compaction_capability();
+        let cap = self.store.compaction_capability_for_thread(&tid);
         if cap.support != CompactionSupport::Supported || !cap.can_run_now {
             let msg = cap.blocked_reason.unwrap_or(cap.reason);
             self.store.push_toast(ToastLevel::Warning, msg, None);
@@ -220,9 +258,7 @@ impl AppState {
             return;
         }
 
-        let Some(tid) = self.store.active_thread_id.clone() else {
-            return;
-        };
+        let is_active = self.store.active_thread_id.as_deref() == Some(tid.as_str());
         let existing_pending = self
             .store
             .threads
@@ -230,7 +266,7 @@ impl AppState {
             .find(|t| t.id == tid)
             .and_then(|t| t.pending_compaction_request_id.clone());
 
-        if let Some(bridge) = self.store.active_harness_bridge.clone() {
+        if is_active && let Some(bridge) = self.store.active_harness_bridge.clone() {
             let request_id = existing_pending
                 .clone()
                 .unwrap_or_else(|| format!("compact-req-{}", Uuid::new_v4()));
@@ -263,9 +299,7 @@ impl AppState {
             return;
         }
 
-        let Some(session_dir) = self.store.active_thread_session_dir() else {
-            return;
-        };
+        let session_dir = self.store.thread_session_dir(&tid);
         if let Some(ref pending_req) = existing_pending
             && let Some(proj) =
                 read_session_lineage_projection(&self.store.runtime, &session_dir)
@@ -335,11 +369,17 @@ impl AppState {
             cx.notify();
             return;
         };
-        let workdir = self.store.active_workdir().unwrap_or_else(|| {
-            let scratch = DesktopConfig::desktop_home_dir().join("scratch");
-            let _ = std::fs::create_dir_all(&scratch);
-            scratch
-        });
+        let workdir = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| super::super::super::resolve_thread_workdir(&self.store, t))
+            .unwrap_or_else(|| {
+                let scratch = DesktopConfig::desktop_home_dir().join("scratch");
+                let _ = std::fs::create_dir_all(&scratch);
+                scratch
+            });
 
         let request_id =
             existing_pending.unwrap_or_else(|| format!("compact-req-{}", Uuid::new_v4()));
@@ -374,10 +414,7 @@ impl AppState {
             };
             let _ = weak.update(cx, |this, cx| {
                 this.store.apply_compaction_outcome(&tid, res);
-                if this.store.active_thread_id.as_deref() == Some(tid.as_str())
-                    && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
-                {
-                    this.submit_prompt_and_stream(next_prompt, cx);
+                if this.drain_next_queued_for_thread(&tid, cx) {
                     return;
                 }
                 cx.notify();

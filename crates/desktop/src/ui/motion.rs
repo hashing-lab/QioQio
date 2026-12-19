@@ -128,10 +128,11 @@ pub fn animate_popover_for(
     anim_id: impl Into<ElementId>,
     placement: gpui_kit::base::Placement,
 ) -> impl IntoElement {
-    let travel_px = match placement {
-        gpui_kit::base::Placement::Bottom => -3.5,
-        gpui_kit::base::Placement::Top => 3.5,
-        gpui_kit::base::Placement::Left | gpui_kit::base::Placement::Right => 0.0,
+    let (dx, dy) = match placement {
+        gpui_kit::base::Placement::Bottom => (0.0, -3.5),
+        gpui_kit::base::Placement::Top => (0.0, 3.5),
+        gpui_kit::base::Placement::Right => (-4.0, 0.0),
+        gpui_kit::base::Placement::Left => (4.0, 0.0),
     };
     let inner: AnyElement = el.into_any_element();
     div().relative().child(inner).with_animation(
@@ -139,7 +140,8 @@ pub fn animate_popover_for(
         Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
         move |this, delta| {
             this.opacity(0.25 + 0.75 * delta)
-                .top(px(travel_px * (1.0 - delta)))
+                .left(px(dx * (1.0 - delta)))
+                .top(px(dy * (1.0 - delta)))
         },
     )
 }
@@ -200,7 +202,10 @@ impl PageMotion {
             ),
             PrimaryMode::Resources => Section::Resources(store.resources_tab),
             PrimaryMode::Integrations => Section::Integrations(store.integrations_tab),
-            PrimaryMode::Workspace | PrimaryMode::CallTrace | PrimaryMode::FactCloud => {
+            PrimaryMode::Workspace
+            | PrimaryMode::CallTrace
+            | PrimaryMode::FactCloud
+            | PrimaryMode::RemoteAccess => {
                 Section::Root
             }
         };

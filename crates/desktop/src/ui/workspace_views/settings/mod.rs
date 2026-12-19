@@ -10,6 +10,8 @@ mod modules_inspector;
 mod modules_pickers;
 pub(crate) mod modules_row;
 mod remote_hub_panel;
+pub use remote_hub_panel::render_remote_access_modal;
+mod remote_hub_sections;
 mod typography_panel;
 mod workspace_and_storage;
 
@@ -102,6 +104,7 @@ pub fn render_settings_view(
                         app_state,
                         remote_url_in,
                         remote_tok_in,
+                        inputs.remote_relay_url,
                         palette,
                         cx,
                     ),
@@ -115,6 +118,55 @@ pub fn render_settings_view(
                         render_settings_about_tab(app_state, palette, cx)
                     }
                 }),
+        )
+        .into_any_element()
+}
+
+/// Standalone full-page Remote Access console opened from the main sidebar's `More → Remote Access`.
+pub fn render_remote_access_view(
+    app_state: &Entity<AppState>,
+    remote_relay_url_in: Option<&Entity<InputState>>,
+    palette: &DesktopPalette,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    let locale = app_state.read(cx).store.active_locale();
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .px(px(if f32::from(window.viewport_size().width) < 1050.0 {
+            24.0
+        } else {
+            40.0
+        }))
+        .py_8()
+        .overflow_y_scrollbar()
+        .id("remote-access-main-scroll")
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .max_w(px(940.0))
+                .mx_auto()
+                .pb_16()
+                .gap_6()
+                .child(flat_section_heading(
+                    tr(locale, "Remote Access", "远程访问"),
+                    Some(tr(
+                        locale,
+                        "Continue from your phone or browser anytime, privately encrypted with automatic fastest route.",
+                        "用手机或浏览器随时继续你的工作，全程加密，自动选择最快线路。",
+                    )),
+                    palette,
+                ))
+                .child(remote_hub_panel::render_remote_hub_settings_section(
+                    app_state,
+                    remote_relay_url_in,
+                    palette,
+                    cx,
+                )),
         )
         .into_any_element()
 }

@@ -1,62 +1,84 @@
 //! Unified Multi-Session HTTP + Browser WebSocket Remote Hub for Mobile & Browser clients.
 //!
 //! Serves on a single TCP port (loopback only; use an authenticated encrypted tunnel or reverse proxy for remote clients):
-//! - Embedded responsive Web / PWA companion UI (`GET /`, `/app.js`, `/manifest.webmanifest`, `/sw.js`)
+//! - Runtime `--web-dist` / `$QIOQIO_WEB_DIST` SPA or embedded fallback Web/PWA companion UI
 //! - QR/code device pairing (`POST /api/remote/pair/claim`, `GET /api/remote/pair/poll`)
-//! - Browser-safe short-lived WS ticket exchange (`POST /api/remote/ws-ticket`)
+//! - Browser-safe short-lived WS ticket exchange (`POST /api/remote/ws-ticket` with `Origin` check)
 //! - Unified Desktop + CLI session discovery (`GET /api/remote/sessions`)
 //! - Authenticated, Origin-validated, RBAC-enforced session WebSocket (`GET /api/remote/sessions/{id}/ws?ticket=...`)
 //! - Instant Kill Switch disconnecting all active remote WS connections on `revoke_all_devices()`.
 
+pub mod bridge;
+pub mod bridge_dock;
+pub mod bridge_ext;
+pub mod bridge_settings;
+pub mod fs_browse;
+pub mod fs_thread;
+pub mod http_routes;
+pub mod mux_dispatch;
+pub mod mux_dispatch_dock;
+pub mod mux_dispatch_settings;
+pub mod mux_dispatch_terminal;
+pub mod mux_messages;
 pub mod pairing;
+pub mod relay_host;
+pub mod static_web;
+pub mod webrtc_peer;
+pub mod ws_bridge;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::{SinkExt, StreamExt};
 use qioqio_core::SessionId;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio_tungstenite::accept_hdr_async;
-use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::{StatusCode, header};
-use tokio_tungstenite::tungstenite::protocol::Message;
 
 use crate::error::{DaemonError, DaemonResult};
 use crate::ipc::IpcEndpoint;
 use crate::multi_session::{HostedSessionsSnapshot, MultiSessionManager};
-use crate::protocol::{
-    ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, OutboundRedactor, ServerFrame,
-    decode_client_frame, encode_client_frame, encode_server_frame_inline,
-};
-use crate::remote_ipc::connect_raw_ipc;
-use crate::server::{DaemonSessionHost, FrameReader, FrameWriter, serve_frame_session};
+use crate::protocol::{DefaultSecretRedactor, OutboundRedactor};
+use crate::server::DaemonSessionHost;
 
+pub use bridge::{
+    HostDirListing, RemoteAgentOption, RemoteApprovalDecision, RemoteBlackboardEntry,
+    RemoteBridgeEvent, RemoteBrowseDirEntry, RemoteContextChip, RemoteCreateThreadRequest,
+    RemoteDeviceAdminAction, RemoteDiffFile, RemoteDiffHunk, RemoteDiffLine, RemoteEnvCheckItem,
+    RemoteGitAction, RemoteGitCommitSummary, RemoteHostCatalog, RemoteMilestoneItem,
+    RemoteModelOption, RemoteModuleSummary, RemoteMuxClientMsg, RemoteMuxServerMsg,
+    RemotePendingApprovalSummary, RemotePlanStep, RemoteProjectSummary, RemoteProviderSummary,
+    RemoteQuestionOption, RemoteQueueAction, RemoteQueuedMessage, RemoteScenarioOption,
+    RemoteScheduleAction, RemoteScheduleItem, RemoteScheduleRunItem, RemoteSearchKind,
+    RemoteSessionEventNode, RemoteSettingsOverview, RemoteSkillSummary, RemoteTaskAction,
+    RemoteTaskItem, RemoteThreadFileContent, RemoteThreadFileEntry, RemoteThreadGitStatus,
+    RemoteThreadMetaUpdate, RemoteThreadSnapshot, RemoteThreadSummary, RemoteTimelineItem,
+    RemoteUpsertScheduleRequest, RemoteWorkLogEntry, RemoteWorkspaceBridge, RemoteWorkspaceEntry,
+    RemoteWorkspaceEntryKind, default_host_catalog, encode_redacted_mux_msg,
+};
 pub use pairing::{
     DeviceRole, MAX_PENDING_PAIRINGS, PairChallengeStatus, PairChallengeView, PairPollOutcome,
     PairedDeviceView, REMOTE_PAIRING_TTL_MS, RemotePairingStore, WS_TICKET_TTL_MS,
 };
-
-const PWA_INDEX_HTML: &str = include_str!("../../assets/web_pwa/index.html");
-const PWA_APP_JS: &str = include_str!("../../assets/web_pwa/app.js");
-const PWA_MANIFEST_JSON: &str = include_str!("../../assets/web_pwa/manifest.webmanifest");
-const PWA_SW_JS: &str = include_str!("../../assets/web_pwa/sw.js");
+pub use relay_host::{
+    RelayConnectionStatus, RelayHandshakeMsg, RelayHostConfig, RelayHostHandle,
+    spawn_relay_host_connector,
+};
 
 /// Configuration for [`RemoteHubServer`].
 #[derive(Clone, Debug)]
 pub struct RemoteHubConfig {
     pub bind_addr: SocketAddr,
-    /// Optional explicit Origin allowlist for browser WebSocket upgrades.
+    /// Optional explicit Origin allowlist for browser WebSocket upgrades and ticket exchanges.
     /// When empty, same-origin (`http://<Host>` / `https://<Host>`) and localhost origins are allowed.
     pub allowed_origins: HashSet<String>,
     /// Optional path to `qioqiod-sessions.json` so standalone CLI `chat --expose` sessions
     /// also appear in `GET /api/remote/sessions` and can be bridged over WebSocket.
     pub session_registry_path: Option<PathBuf>,
     pub serve_pwa: bool,
+    /// Optional runtime static SPA bundle directory (`--web-dist` / `$QIOQIO_WEB_DIST`).
+    pub web_dist_dir: Option<PathBuf>,
 }
 
 impl RemoteHubConfig {
@@ -67,6 +89,7 @@ impl RemoteHubConfig {
             allowed_origins: HashSet::new(),
             session_registry_path: None,
             serve_pwa: true,
+            web_dist_dir: None,
         }
     }
 }
@@ -88,6 +111,8 @@ pub struct RemoteHubState {
     pub pairing: Arc<RemotePairingStore>,
     pub redactor: Arc<dyn OutboundRedactor>,
     pub config: RemoteHubConfig,
+    resolved_web_dist: Option<PathBuf>,
+    workspace_bridge: Option<Arc<dyn RemoteWorkspaceBridge>>,
     revoke_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -99,16 +124,58 @@ impl RemoteHubState {
         config: RemoteHubConfig,
         redactor: Option<Arc<dyn OutboundRedactor>>,
     ) -> Arc<Self> {
+        Self::with_components(
+            sessions,
+            Arc::new(RemotePairingStore::new()),
+            config,
+            redactor,
+            None,
+        )
+    }
+
+    /// Creates a [`RemoteHubState`] with a custom (e.g., persisted) pairing store and an optional
+    /// Desktop [`RemoteWorkspaceBridge`] for live thread streaming and approvals.
+    #[must_use]
+    pub fn with_components(
+        sessions: Arc<MultiSessionManager>,
+        pairing: Arc<RemotePairingStore>,
+        config: RemoteHubConfig,
+        redactor: Option<Arc<dyn OutboundRedactor>>,
+        workspace_bridge: Option<Arc<dyn RemoteWorkspaceBridge>>,
+    ) -> Arc<Self> {
         let (revoke_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
+        let resolved_web_dist = static_web::resolve_web_dist_dir(config.web_dist_dir.as_deref());
         Arc::new(Self {
             sessions,
-            pairing: Arc::new(RemotePairingStore::new()),
+            pairing,
             redactor: redactor.unwrap_or_else(|| Arc::new(DefaultSecretRedactor::new())),
             config,
+            resolved_web_dist,
+            workspace_bridge,
             revoke_tx,
             shutdown_tx,
         })
+    }
+
+    #[must_use]
+    pub fn workspace_bridge(&self) -> Option<&Arc<dyn RemoteWorkspaceBridge>> {
+        self.workspace_bridge.as_ref()
+    }
+
+    #[must_use]
+    pub(super) fn resolved_web_dist(&self) -> Option<&Path> {
+        self.resolved_web_dist.as_deref()
+    }
+
+    #[must_use]
+    pub fn subscribe_revoke(&self) -> watch::Receiver<u64> {
+        self.revoke_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Emergency Kill Switch: revokes every paired device and immediately disconnects all active
@@ -175,7 +242,7 @@ impl RemoteHubState {
         by_id.into_values().collect()
     }
 
-    async fn resolve_session_target(&self, session_id: &str) -> Option<HubSessionTarget> {
+    pub(super) async fn resolve_session_target(&self, session_id: &str) -> Option<HubSessionTarget> {
         let sid = SessionId::from_string(session_id);
         if let Some(host) = self.sessions.get(&sid).await {
             return Some(HubSessionTarget::InProcess(host));
@@ -192,7 +259,7 @@ impl RemoteHubState {
         None
     }
 
-    fn is_origin_allowed(&self, origin: Option<&str>, host_header: Option<&str>) -> bool {
+    pub(super) fn is_origin_allowed(&self, origin: Option<&str>, host_header: Option<&str>) -> bool {
         let Some(orig) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
             // Non-browser native clients omit Origin.
             return true;
@@ -212,7 +279,7 @@ impl RemoteHubState {
     }
 }
 
-enum HubSessionTarget {
+pub(super) enum HubSessionTarget {
     InProcess(Arc<DaemonSessionHost>),
     ExternalIpc(IpcEndpoint),
 }
@@ -296,17 +363,7 @@ impl RemoteHubServer {
     }
 }
 
-#[derive(Deserialize)]
-struct ClaimRequest {
-    pair_id: String,
-    #[serde(default)]
-    device_name: String,
-    #[serde(default)]
-    requested_role: DeviceRole,
-}
-
 async fn handle_connection(state: Arc<RemoteHubState>, stream: TcpStream) -> DaemonResult<()> {
-    // Peek request headers to decide between WebSocket Upgrade vs standard HTTP REST / PWA.
     let mut peek_buf = vec![0u8; 8192];
     let n = stream.peek(&mut peek_buf).await?;
     if n == 0 {
@@ -314,463 +371,13 @@ async fn handle_connection(state: Arc<RemoteHubState>, stream: TcpStream) -> Dae
     }
     let header_preview = String::from_utf8_lossy(&peek_buf[..n]);
     let first_line = header_preview.lines().next().unwrap_or("");
-    let is_ws_upgrade = header_preview
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("upgrade:") && l.to_ascii_lowercase().contains("websocket"));
+    let is_ws_upgrade = header_preview.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("upgrade:") && lower.contains("websocket")
+    });
 
     if is_ws_upgrade {
-        return handle_browser_ws(state, stream, first_line).await;
+        return ws_bridge::handle_browser_ws(state, stream, first_line).await;
     }
-    handle_http_request(state, stream).await
-}
-
-async fn handle_http_request(state: Arc<RemoteHubState>, mut stream: TcpStream) -> DaemonResult<()> {
-    let mut reader = BufReader::new(&mut stream);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return write_http_json(reader.into_inner(), 400, r#"{"error":"bad_request"}"#).await;
-    }
-    let method = parts[0];
-    let target = parts[1];
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-
-    let mut content_len: usize = 0;
-    let mut auth_bearer: Option<String> = None;
-    loop {
-        let mut hline = String::new();
-        let bytes = reader.read_line(&mut hline).await?;
-        if bytes == 0 || hline == "\r\n" || hline == "\n" {
-            break;
-        }
-        if let Some((k, v)) = hline.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let vt = v.trim();
-            if kl == "content-length" {
-                content_len = vt.parse().unwrap_or(0).min(256 * 1024);
-            } else if kl == "authorization"
-                && let Some(tok) = vt.strip_prefix("Bearer ").or_else(|| vt.strip_prefix("bearer "))
-            {
-                auth_bearer = Some(tok.trim().to_owned());
-            }
-        }
-    }
-
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).await?;
-    }
-    let sock = reader.into_inner();
-
-    match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") if state.config.serve_pwa => {
-            write_http_static(sock, 200, "text/html; charset=utf-8", PWA_INDEX_HTML).await
-        }
-        ("GET", "/app.js") if state.config.serve_pwa => {
-            write_http_static(sock, 200, "application/javascript; charset=utf-8", PWA_APP_JS).await
-        }
-        ("GET", "/manifest.webmanifest") if state.config.serve_pwa => {
-            write_http_static(
-                sock,
-                200,
-                "application/manifest+json; charset=utf-8",
-                PWA_MANIFEST_JSON,
-            )
-            .await
-        }
-        ("GET", "/sw.js") if state.config.serve_pwa => {
-            write_http_static(sock, 200, "application/javascript; charset=utf-8", PWA_SW_JS).await
-        }
-        ("GET", "/api/remote/health") => {
-            let sessions = state.list_all_sessions().await.len();
-            let devices = state.pairing.list_devices().len();
-            let payload = serde_json::json!({
-                "ok": true,
-                "protocol_version": crate::protocol::PROTOCOL_VERSION,
-                "sessions": sessions,
-                "paired_devices": devices,
-            });
-            write_http_json(sock, 200, &payload.to_string()).await
-        }
-        ("POST", "/api/remote/pair/claim") => {
-            let Ok(req) = serde_json::from_slice::<ClaimRequest>(&body) else {
-                return write_http_json(sock, 400, r#"{"error":"invalid_json"}"#).await;
-            };
-            match state
-                .pairing
-                .claim_pairing(&req.pair_id, req.device_name, req.requested_role)
-            {
-                Ok((poll_secret, confirm_code)) => {
-                    let payload = serde_json::json!({
-                        "pair_id": req.pair_id,
-                        "poll_secret": poll_secret,
-                        "confirm_code": confirm_code,
-                    });
-                    write_http_json(sock, 200, &payload.to_string()).await
-                }
-                Err(err) => {
-                    let payload = serde_json::json!({ "error": err.to_string() });
-                    write_http_json(sock, 400, &payload.to_string()).await
-                }
-            }
-        }
-        ("GET", "/api/remote/pair/poll") => {
-            let pair_id = extract_query_param(query, "pair_id").unwrap_or_default();
-            let poll_secret = extract_query_param(query, "poll_secret").unwrap_or_default();
-            let outcome = state.pairing.poll_pairing(&pair_id, &poll_secret);
-            let payload = serde_json::to_string(&outcome)?;
-            write_http_json(sock, 200, &payload).await
-        }
-        ("POST", "/api/remote/ws-ticket") => {
-            let Some(bearer) = auth_bearer.as_deref() else {
-                return write_http_json(sock, 401, r#"{"error":"missing_bearer_token"}"#).await;
-            };
-            match state.pairing.mint_ws_ticket(bearer) {
-                Ok((ticket, dev)) => {
-                    let payload = serde_json::json!({
-                        "ticket": ticket,
-                        "expires_in_secs": WS_TICKET_TTL_MS / 1000,
-                        "device_id": dev.device_id,
-                        "role": dev.role,
-                    });
-                    write_http_json(sock, 200, &payload.to_string()).await
-                }
-                Err(_) => write_http_json(sock, 401, r#"{"error":"unauthorized"}"#).await,
-            }
-        }
-        ("GET", "/api/remote/sessions") => {
-            let Some(bearer) = auth_bearer.as_deref() else {
-                return write_http_json(sock, 401, r#"{"error":"missing_bearer_token"}"#).await;
-            };
-            if state.pairing.verify_device_token(bearer).is_none() {
-                return write_http_json(sock, 401, r#"{"error":"unauthorized"}"#).await;
-            }
-            let sessions = state.list_all_sessions().await;
-            let payload = serde_json::json!({ "sessions": sessions });
-            write_http_json(sock, 200, &payload.to_string()).await
-        }
-        _ => write_http_json(sock, 404, r#"{"error":"not_found"}"#).await,
-    }
-}
-
-fn ws_err_resp(status: StatusCode, msg: &str) -> ErrorResponse {
-    tokio_tungstenite::tungstenite::http::Response::builder()
-        .status(status)
-        .body(Some(msg.to_owned()))
-        .unwrap_or_else(|_| {
-            tokio_tungstenite::tungstenite::http::Response::new(Some(msg.to_owned()))
-        })
-}
-
-#[allow(clippy::result_large_err)]
-async fn handle_browser_ws(
-    state: Arc<RemoteHubState>,
-    stream: TcpStream,
-    _first_line: &str,
-) -> DaemonResult<()> {
-    let state_cb = Arc::clone(&state);
-    let mut auth_info: Option<(String, DeviceRole, String)> = None;
-    let auth_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let auth_slot_cb = Arc::clone(&auth_slot);
-
-    let ws_stream = accept_hdr_async(stream, move |req: &Request, resp: Response| {
-        let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
-        if !state_cb.is_origin_allowed(origin, host) {
-            return Err(ws_err_resp(StatusCode::FORBIDDEN, "origin not allowed"));
-        }
-
-        let uri = req.uri();
-        let path = uri.path();
-        let query = uri.query().unwrap_or("");
-        let Some(rest) = path.strip_prefix("/api/remote/sessions/") else {
-            return Err(ws_err_resp(StatusCode::NOT_FOUND, "unknown websocket path"));
-        };
-        let Some(session_id) = rest.strip_suffix("/ws") else {
-            return Err(ws_err_resp(StatusCode::NOT_FOUND, "unknown websocket path"));
-        };
-        if session_id.is_empty() || session_id.contains('/') {
-            return Err(ws_err_resp(StatusCode::BAD_REQUEST, "invalid session id"));
-        }
-
-        let Some(ticket) = extract_query_param(query, "ticket") else {
-            return Err(ws_err_resp(StatusCode::UNAUTHORIZED, "missing ws ticket"));
-        };
-        let Some((device_id, role)) = state_cb.pairing.consume_ws_ticket(&ticket) else {
-            return Err(ws_err_resp(
-                StatusCode::UNAUTHORIZED,
-                "invalid, expired, or already-used ws ticket",
-            ));
-        };
-        if let Ok(mut guard) = auth_slot_cb.lock() {
-            *guard = Some((device_id, role, session_id.to_owned()));
-        }
-        Ok(resp)
-    })
-    .await
-    .map_err(|e| DaemonError::Unauthorized(format!("remote hub WS handshake rejected: {e}")))?;
-
-    if let Ok(mut guard) = auth_slot.lock() {
-        auth_info = guard.take();
-    }
-    let Some((device_id, role, session_id)) = auth_info else {
-        return Err(DaemonError::Unauthorized("missing ws auth context".to_owned()));
-    };
-
-    let Some(target) = state.resolve_session_target(&session_id).await else {
-        let (mut sink, _) = ws_stream.split();
-        let err_frame = encode_server_frame_inline(
-            &ServerFrame::Error {
-                code: "session_not_found".to_owned(),
-                message: format!("session '{session_id}' not found"),
-            },
-            state.redactor.as_ref(),
-        )?;
-        let _ = sink.send(Message::Text(err_frame.into())).await;
-        let _ = sink.close().await;
-        return Ok(());
-    };
-
-    let mut revoke_rx = state.revoke_tx.subscribe();
-    let pairing = Arc::clone(&state.pairing);
-    let dev_id_check = device_id.clone();
-
-    match target {
-        HubSessionTarget::InProcess(host) => {
-            let (sink, stream) = ws_stream.split();
-            let shared_sink = Arc::new(tokio::sync::Mutex::new(sink));
-            let reader = RbacWsFrameReader {
-                stream,
-                sink: Arc::clone(&shared_sink),
-                redactor: Arc::clone(&state.redactor),
-                role,
-                revoke_rx: revoke_rx.clone(),
-                pairing,
-                device_id: dev_id_check,
-            };
-            let writer = RbacWsFrameWriter { sink: shared_sink };
-            serve_frame_session(host, reader, writer).await
-        }
-        HubSessionTarget::ExternalIpc(endpoint) => {
-            let ipc = connect_raw_ipc(&endpoint).await?;
-            let (ipc_rd, mut ipc_wr) = tokio::io::split(ipc);
-            let mut ipc_lines = BufReader::new(ipc_rd).lines();
-            let (mut ws_sink, mut ws_stream) = ws_stream.split();
-            let redactor = Arc::clone(&state.redactor);
-
-            loop {
-                tokio::select! {
-                    changed = revoke_rx.changed() => {
-                        if changed.is_err() || !is_device_still_active(&pairing, &dev_id_check) {
-                            let _ = ws_sink.close().await;
-                            break;
-                        }
-                    }
-                    maybe_line = ipc_lines.next_line() => {
-                        match maybe_line {
-                            Ok(Some(line)) => {
-                                let scrubbed = redactor.redact_text(&line);
-                                if ws_sink.send(Message::Text(scrubbed.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    maybe_msg = ws_stream.next() => {
-                        match maybe_msg {
-                            Some(Ok(Message::Text(text))) => {
-                                let Ok(frame) = decode_client_frame(text.as_str()) else {
-                                    continue;
-                                };
-                                if let Err(reason) = enforce_client_frame_rbac(&frame, role) {
-                                    let err = encode_server_frame_inline(
-                                        &ServerFrame::Error {
-                                            code: "forbidden".to_owned(),
-                                            message: reason,
-                                        },
-                                        redactor.as_ref(),
-                                    )?;
-                                    let _ = ws_sink.send(Message::Text(err.into())).await;
-                                    continue;
-                                }
-                                let encoded = encode_client_frame(&frame)?;
-                                if ipc_wr.write_all(encoded.as_bytes()).await.is_err()
-                                    || ipc_wr.flush().await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Some(Ok(Message::Close(_))) | None => break,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-fn is_device_still_active(pairing: &RemotePairingStore, device_id: &str) -> bool {
-    pairing
-        .list_devices()
-        .iter()
-        .any(|d| d.device_id == device_id && !d.revoked)
-}
-
-fn enforce_client_frame_rbac(frame: &ClientFrame, role: DeviceRole) -> Result<(), String> {
-    match frame {
-        ClientFrame::Hello { .. } | ClientFrame::Detach | ClientFrame::Ping { .. } => Ok(()),
-        ClientFrame::FollowUp { .. }
-        | ClientFrame::Steer { .. }
-        | ClientFrame::HitlDecision { .. }
-        | ClientFrame::CancelCurrentTurn { .. }
-        | ClientFrame::Rewind { .. }
-        | ClientFrame::Compact { .. } => {
-            if role.can_interact() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "device role '{}' is read-only; mutation frames require operator or admin role",
-                    role.as_str()
-                ))
-            }
-        }
-        ClientFrame::ShutdownDaemon => {
-            if role.can_admin() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "device role '{}' cannot shut down daemon (admin role required)",
-                    role.as_str()
-                ))
-            }
-        }
-    }
-}
-
-type SharedWsSink =
-    Arc<tokio::sync::Mutex<futures::stream::SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, Message>>>;
-
-struct RbacWsFrameReader {
-    stream: futures::stream::SplitStream<tokio_tungstenite::WebSocketStream<TcpStream>>,
-    sink: SharedWsSink,
-    redactor: Arc<dyn OutboundRedactor>,
-    role: DeviceRole,
-    revoke_rx: watch::Receiver<u64>,
-    pairing: Arc<RemotePairingStore>,
-    device_id: String,
-}
-
-#[async_trait::async_trait]
-impl FrameReader for RbacWsFrameReader {
-    async fn recv_frame(&mut self) -> DaemonResult<Option<ClientFrame>> {
-        loop {
-            tokio::select! {
-                changed = self.revoke_rx.changed() => {
-                    if changed.is_err() || !is_device_still_active(&self.pairing, &self.device_id) {
-                        let _ = self.sink.lock().await.close().await;
-                        return Ok(None);
-                    }
-                }
-                item = self.stream.next() => {
-                    let Some(res) = item else { return Ok(None) };
-                    let msg = res.map_err(|e| DaemonError::Protocol(format!("remote hub ws read: {e}")))?;
-                    match msg {
-                        Message::Text(text) => {
-                            if text.len() > MAX_FRAME_BYTES {
-                                return Err(DaemonError::Protocol("frame exceeds max size".to_owned()));
-                            }
-                            let frame = decode_client_frame(text.as_str())?;
-                            if let Err(reason) = enforce_client_frame_rbac(&frame, self.role) {
-                                let err_frame = ServerFrame::Error {
-                                    code: "forbidden".to_owned(),
-                                    message: reason,
-                                };
-                                let err_json = encode_server_frame_inline(&err_frame, self.redactor.as_ref())?;
-                                let _ = self.sink.lock().await.send(Message::Text(err_json.into())).await;
-                                continue;
-                            }
-                            return Ok(Some(frame));
-                        }
-                        Message::Close(_) => return Ok(None),
-                        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
-                        Message::Binary(_) => {
-                            return Err(DaemonError::Protocol("binary frames unsupported".to_owned()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct RbacWsFrameWriter {
-    sink: SharedWsSink,
-}
-
-#[async_trait::async_trait]
-impl FrameWriter for RbacWsFrameWriter {
-    async fn send_frame(
-        &mut self,
-        frame: &ServerFrame,
-        redactor: &dyn OutboundRedactor,
-    ) -> DaemonResult<()> {
-        let json = encode_server_frame_inline(frame, redactor)?;
-        self.sink
-            .lock()
-            .await
-            .send(Message::Text(json.into()))
-            .await
-            .map_err(|e| DaemonError::Protocol(format!("remote hub ws write: {e}")))?;
-        Ok(())
-    }
-}
-
-fn extract_query_param(query: &str, key: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return Some(v.to_owned());
-        }
-    }
-    None
-}
-
-async fn write_http_json(stream: &mut TcpStream, status: u16, json_body: &str) -> DaemonResult<()> {
-    write_http_static(stream, status, "application/json; charset=utf-8", json_body).await
-}
-
-async fn write_http_static(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &str,
-) -> DaemonResult<()> {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        _ => "Error",
-    };
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Cache-Control: no-store\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
+    http_routes::handle_http_request(state, stream).await
 }

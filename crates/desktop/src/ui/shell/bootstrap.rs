@@ -115,6 +115,18 @@ impl DesktopShell {
                 "会话令牌（仅保留在内存中）",
             ))
         });
+        let saved_relay_url = app_state
+            .read(cx)
+            .store
+            .config
+            .remote_hub
+            .effective_relay_url();
+        let remote_relay_url_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder(crate::infra::config::DEFAULT_PUBLIC_REMOTE_URL);
+            st.set_value(saved_relay_url, window, cx);
+            st
+        });
         let blackboard_note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -643,6 +655,7 @@ impl DesktopShell {
             dry_run_model_input,
             remote_ws_url_input,
             remote_ws_token_input,
+            remote_relay_url_input,
             blackboard_note_input,
             blackboard_value_input,
             blackboard_search_input,

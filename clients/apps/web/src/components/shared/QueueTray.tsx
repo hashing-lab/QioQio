@@ -1,0 +1,74 @@
+import type { RemoteQueueAction, RemoteQueuedMessage } from "@qioqio/protocol";
+import { Clock, Play, Trash2, X } from "lucide-react";
+import { useUiPrefs } from "../../hooks/useThemeAndLocale";
+
+export interface QueueTrayProps {
+  messages: RemoteQueuedMessage[];
+  canInteract: boolean;
+  onAction: (action: RemoteQueueAction, msgId?: string | null) => void;
+}
+
+export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
+  const { t } = useUiPrefs();
+  if (messages.length === 0) return null;
+
+  return (
+    <div className="mb-2 rounded-[12px] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-3 py-2 space-y-1.5">
+      <div className="flex items-center justify-between gap-2 text-[var(--qio-font-micro)]">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--qio-secondary)]">
+          <Clock className="w-3.5 h-3.5 text-[var(--qio-accent)]" />
+          <span>{t(`Queued (${messages.length})`, `排队中 (${messages.length})`)}</span>
+        </span>
+        {canInteract && (
+          <button
+            type="button"
+            onClick={() => onAction("clear", null)}
+            className="inline-flex items-center gap-1 text-[var(--qio-muted)] hover:text-[var(--qio-danger)] cursor-pointer"
+          >
+            <Trash2 className="w-3 h-3" />
+            <span>{t("Clear", "清空")}</span>
+          </button>
+        )}
+      </div>
+
+      <div className="space-y-1">
+        {messages.map((qm) => (
+          <div
+            key={qm.id}
+            className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 py-1.5 flex items-center justify-between gap-2 text-[var(--qio-font-xs)]"
+          >
+            <div className="min-w-0 flex-1 truncate text-[var(--qio-text)]">
+              <span>{qm.text}</span>
+              {(qm.chip_count ?? 0) > 0 && (
+                <span className="ml-1.5 font-mono text-[10.5px] text-[var(--qio-muted)]">
+                  +{qm.chip_count} {t("chips", "附件")}
+                </span>
+              )}
+            </div>
+            {canInteract && (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onAction("send_now", qm.id)}
+                  title={t("Interrupt & send now", "立即发送")}
+                  className="h-6 px-2 rounded-[var(--qio-radius-sm)] bg-[var(--qio-accent-soft)] text-[var(--qio-accent)] hover:opacity-85 inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer"
+                >
+                  <Play className="w-2.5 h-2.5 fill-current" />
+                  <span>{t("Now", "插队")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAction("remove", qm.id)}
+                  aria-label={t("Remove queued message", "移除排队消息")}
+                  className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-muted)] hover:text-[var(--qio-danger)] hover:bg-[var(--qio-action-hover)] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

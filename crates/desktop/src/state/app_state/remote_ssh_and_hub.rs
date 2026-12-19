@@ -2,17 +2,21 @@
 //! Mobile / Browser Remote Hub (`RemoteHubServer` + QR device pairing + Kill Switch).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::Context;
 use qioqio_daemon::{
-    DeviceRole, MultiSessionManager, RemoteControlRequest, RemoteControlResponse, RemoteHostClient,
-    RemoteHubConfig, RemoteHubServer, RemoteHubState, RemoteInstallStrategy, RemotePath,
-    SshBootstrapConfig, SshHostSpec,
+    DeviceRole, MultiSessionManager, PairChallengeStatus, RelayConnectionStatus, RelayHostConfig,
+    RemoteControlRequest, RemoteControlResponse, RemoteHostClient, RemoteHubConfig,
+    RemoteHubServer, RemoteHubState, RemoteInstallStrategy, RemotePairingStore, RemotePath,
+    SshBootstrapConfig, SshHostSpec, spawn_relay_host_connector,
 };
 use uuid::Uuid;
 
 use crate::domain::{Project, ToastLevel, WorkspaceStrategy};
+use crate::infra::config::DesktopConfig;
+use crate::state::remote_bridge::{DesktopRemoteBridge, DesktopRemoteCommand};
 use crate::state::remote_workspace::{
     DesktopRemoteHubHandle, RemoteHostStatus, remote_git_to_snapshot, remote_project_display_name,
 };
@@ -267,29 +271,71 @@ impl AppState {
         }
     }
 
-    /// Starts the opt-in Mobile/Browser [`RemoteHubServer`] (off by default) bound to `bind_addr`.
+    /// Returns the local loopback bind address (`127.0.0.1:<bind_port>`). Remote traffic flows
+    /// through the unified public service (with automatic P2P / encrypted relay selection).
+    #[must_use]
+    pub fn configured_remote_hub_bind_addr(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.store.config.remote_hub.bind_port))
+    }
+
+    /// Starts Remote Access (off by default) and automatically connects to the unified public
+    /// remote service so phones and browsers can scan the QR code or open the link immediately.
     pub fn start_desktop_remote_hub(&mut self, bind_addr: SocketAddr, cx: &mut Context<Self>) {
         if self.store.desktop_remote_hub.is_some() {
             return;
         }
         let rt = self.store.runtime.clone();
         let registry_path = self.store.config.resolve_session_registry_path();
+        let use_in_memory = self.store.config.use_in_memory_db;
+        let effective_relay_url = self.store.config.remote_hub.effective_relay_url();
+        let (bridge, mut cmd_rx) = DesktopRemoteBridge::new();
+        bridge.sync_from_store(&self.store);
+        let bridge_for_server = Arc::clone(&bridge);
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
             let mut cfg = RemoteHubConfig::loopback(bind_addr.port());
             cfg.bind_addr = bind_addr;
             cfg.session_registry_path = Some(registry_path);
+            cfg.web_dist_dir = resolve_desktop_web_dist_dir();
+            if let Some(ref dist) = cfg.web_dist_dir {
+                tracing::info!(
+                    web_dist = %dist.display(),
+                    "desktop remote hub serving web dist bundle"
+                );
+            } else {
+                tracing::warn!(
+                    "QIOQIO_WEB_DIST not set and no clients/apps/web/dist found; desktop remote hub falling back to minimal built-in PWA shell"
+                );
+            }
+            let pairing = if use_in_memory {
+                Arc::new(RemotePairingStore::new())
+            } else {
+                Arc::new(
+                    RemotePairingStore::with_persistence(DesktopConfig::remote_devices_path())
+                        .unwrap_or_else(|_| RemotePairingStore::new()),
+                )
+            };
             let mgr = Arc::new(MultiSessionManager::new());
-            let state = RemoteHubState::new(mgr, cfg, None);
+            let state = RemoteHubState::with_components(
+                mgr,
+                pairing,
+                cfg,
+                None,
+                Some(bridge_for_server.clone()),
+            );
             match RemoteHubServer::bind(Arc::clone(&state)).await {
                 Ok(server) => {
                     let actual_addr = server.local_addr();
+                    let _ = state.pairing.start_or_refresh_pairing();
                     tokio::spawn(async move {
                         let _ = server.serve().await;
                     });
                     let _ = tx.send(Ok(DesktopRemoteHubHandle {
                         listen_addr: actual_addr,
                         state,
+                        bridge: bridge_for_server,
+                        relay_handle: None,
+                        relay_status: RelayConnectionStatus::Disconnected,
                     }));
                 }
                 Err(err) => {
@@ -300,62 +346,252 @@ impl AppState {
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let Ok(res) = rx.await else { return };
-            let _ = weak.update(cx, |this, cx| {
-                match res {
-                    Ok(handle) => {
-                        let url = handle.base_http_url();
-                        this.store.desktop_remote_hub = Some(handle);
-                        this.store.push_toast(
-                            ToastLevel::Success,
-                            "Mobile/Browser Remote Hub Started",
-                            Some(url),
-                        );
+            let maybe_state = weak
+                .update(cx, |this, cx| {
+                    match res {
+                        Ok(handle) => {
+                            let state_arc = Arc::clone(&handle.state);
+                            this.store.desktop_remote_hub = Some(handle);
+                            this.connect_desktop_relay(effective_relay_url, cx);
+                            cx.notify();
+                            Some(state_arc)
+                        }
+                        Err(err) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                crate::i18n::tr(
+                                    locale,
+                                    "Could not enable Remote Access",
+                                    "开启远程访问失败",
+                                ),
+                                Some(err),
+                            );
+                            cx.notify();
+                            None
+                        }
                     }
-                    Err(err) => {
-                        this.store.push_toast(
-                            ToastLevel::Error,
-                            "Failed Starting Remote Hub",
-                            Some(err),
-                        );
+                })
+                .ok()
+                .flatten();
+
+            let Some(hub_state) = maybe_state else {
+                return;
+            };
+            let mut pairing_rx = hub_state.pairing.subscribe_changes();
+            let mut shutdown_rx = hub_state.subscribe_shutdown();
+            let mut last_pending_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            // Drive inbound mobile commands, pairing-approval notifications, and live thread sync
+            // on the GPUI foreground actor so Desktop remains the single authoritative owner.
+            loop {
+                let tick = cx.background_executor().timer(std::time::Duration::from_millis(350));
+                enum HubWake {
+                    Cmd(Option<Box<DesktopRemoteCommand>>),
+                    PairingChanged,
+                    Shutdown,
+                    Tick,
+                }
+                let wake = futures::select_biased! {
+                    _ = futures::FutureExt::fuse(shutdown_rx.changed()) => HubWake::Shutdown,
+                    cmd = futures::FutureExt::fuse(cmd_rx.recv()) => HubWake::Cmd(cmd.map(Box::new)),
+                    _ = futures::FutureExt::fuse(pairing_rx.changed()) => HubWake::PairingChanged,
+                    _ = futures::FutureExt::fuse(tick) => HubWake::Tick,
+                };
+                match wake {
+                    HubWake::Shutdown => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    HubWake::Cmd(None) => break,
+                    HubWake::Cmd(Some(cmd)) => {
+                        let alive = weak
+                            .update(cx, |this, cx| {
+                                this.handle_remote_bridge_command(*cmd, cx);
+                                if let Some(ref hub) = this.store.desktop_remote_hub {
+                                    hub.bridge.sync_from_store(&this.store);
+                                }
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                    HubWake::PairingChanged => {
+                        let pending_now = hub_state.pairing.list_pending_pairings();
+                        let mut newly_claimed = Vec::new();
+                        for ch in &pending_now {
+                            if ch.status == PairChallengeStatus::PendingApproval
+                                && last_pending_ids.insert(ch.pair_id.clone())
+                            {
+                                newly_claimed.push(ch.clone());
+                            }
+                        }
+                        last_pending_ids.retain(|id| {
+                            pending_now
+                                .iter()
+                                .any(|c| &c.pair_id == id && c.status == PairChallengeStatus::PendingApproval)
+                        });
+                        let alive = weak
+                            .update(cx, |this, cx| {
+                                for ch in newly_claimed {
+                                    let locale = this.store.active_locale();
+                                    let name = ch.device_name.as_deref().unwrap_or(
+                                        crate::i18n::tr(locale, "New Device", "新设备"),
+                                    );
+                                    this.store.push_toast(
+                                        ToastLevel::Info,
+                                        match locale {
+                                            crate::i18n::Locale::ZhCn => {
+                                                format!("「{name}」请求连接")
+                                            }
+                                            crate::i18n::Locale::EnUs => {
+                                                format!("“{name}” wants to connect")
+                                            }
+                                        },
+                                        Some(match locale {
+                                            crate::i18n::Locale::ZhCn => format!(
+                                                "核对数字 {} · 点击右上角浮层即可允许",
+                                                ch.confirm_code
+                                            ),
+                                            crate::i18n::Locale::EnUs => format!(
+                                                "Code {} · Click Allow at top-right",
+                                                ch.confirm_code
+                                            ),
+                                        }),
+                                    );
+                                }
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
+                        }
+                    }
+                    HubWake::Tick => {
+                        let alive = weak
+                            .update(cx, |this, _cx| {
+                                if let Some(ref hub) = this.store.desktop_remote_hub {
+                                    hub.bridge.sync_from_store(&this.store);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !alive {
+                            break;
+                        }
                     }
                 }
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
 
-    /// Stops the Desktop-hosted Mobile/Browser Remote Hub and disconnects all remote clients.
-    pub fn stop_desktop_remote_hub(&mut self, cx: &mut Context<Self>) {
-        if let Some(hub) = self.store.desktop_remote_hub.take() {
-            hub.state.trigger_kill_switch();
-            hub.state.trigger_shutdown();
-            self.store.push_toast(
-                ToastLevel::Info,
-                "Mobile/Browser Remote Hub Stopped",
-                None,
-            );
-            cx.notify();
-        }
-    }
-
-    /// Generates a fresh 180s QR/6-digit code pairing challenge on the active Remote Hub.
-    pub fn start_mobile_pairing(&mut self, cx: &mut Context<Self>) {
-        let Some(hub) = &self.store.desktop_remote_hub else {
+    /// Connects (or reconnects) the outbound public remote channel. Passing an empty URL
+    /// restores the built-in default public server (`DEFAULT_PUBLIC_REMOTE_URL`).
+    pub fn connect_desktop_relay(&mut self, raw_relay_url: String, cx: &mut Context<Self>) {
+        let locale = self.store.active_locale();
+        let trimmed = raw_relay_url.trim().to_owned();
+        let target_url = if trimmed.is_empty() {
+            self.store.config.remote_hub.relay_url = None;
+            crate::infra::config::DEFAULT_PUBLIC_REMOTE_URL.to_owned()
+        } else {
+            self.store.config.remote_hub.relay_url = Some(trimmed.clone());
+            trimmed
+        };
+        let Some(hub) = self.store.desktop_remote_hub.as_mut() else {
+            let _ = self.store.config.save(&self.store.config_path);
+            let addr = self.configured_remote_hub_bind_addr();
+            self.start_desktop_remote_hub(addr, cx);
             return;
         };
-        match hub.state.pairing.start_pairing() {
-            Ok(ch) => {
-                self.store.push_toast(
-                    ToastLevel::Info,
-                    "Pairing Challenge Ready",
-                    Some(format!("{} · Code {}", ch.pair_id, ch.confirm_code)),
-                );
+        if let Some(prev) = hub.relay_handle.take() {
+            prev.stop();
+        }
+        let host_id = self
+            .store
+            .config
+            .remote_hub
+            .host_id
+            .get_or_insert_with(|| format!("host-{}", &Uuid::new_v4().simple().to_string()[..16]))
+            .clone();
+        let _ = self.store.config.save(&self.store.config_path);
+
+        let host_secret = if self.store.config.use_in_memory_db {
+            qioqio_daemon::E2eeChannel::random_hex_token().unwrap_or_else(|_| {
+                format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+            })
+        } else {
+            match DesktopConfig::ensure_remote_host_secret() {
+                Ok(s) => s,
+                Err(err) => {
+                    self.store.push_toast(
+                        ToastLevel::Error,
+                        crate::i18n::tr(locale, "Remote setup failed", "远程访问初始化失败"),
+                        Some(err.to_string()),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let state_arc = Arc::clone(&hub.state);
+        let cfg = RelayHostConfig {
+            relay_url: target_url,
+            host_id,
+            host_secret,
+        };
+        let rt_guard = self.store.runtime.enter();
+        let spawn_res = spawn_relay_host_connector(state_arc, cfg);
+        drop(rt_guard);
+
+        match spawn_res {
+            Ok(relay_handle) => {
+                let mut status_rx = relay_handle.subscribe_status();
+                let relay_arc = Arc::new(relay_handle);
+                hub.relay_status = relay_arc.status();
+                hub.relay_handle = Some(Arc::clone(&relay_arc));
+                let _ = hub.state.pairing.start_or_refresh_pairing();
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    while status_rx.changed().await.is_ok() {
+                        let next_status = status_rx.borrow().clone();
+                        let keep_watching = weak
+                            .update(cx, |this, cx| {
+                                if let Some(ref mut cur_hub) = this.store.desktop_remote_hub
+                                    && cur_hub
+                                        .relay_handle
+                                        .as_ref()
+                                        .is_some_and(|h| Arc::ptr_eq(h, &relay_arc))
+                                {
+                                    cur_hub.relay_status = next_status;
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_watching {
+                            break;
+                        }
+                    }
+                })
+                .detach();
             }
             Err(err) => {
+                hub.relay_status = RelayConnectionStatus::Error {
+                    message: err.to_string(),
+                };
                 self.store.push_toast(
-                    ToastLevel::Warning,
-                    "Pairing Unavailable",
+                    ToastLevel::Error,
+                    crate::i18n::tr(locale, "Invalid Server Address", "服务器地址无效"),
                     Some(err.to_string()),
                 );
             }
@@ -363,7 +599,43 @@ impl AppState {
         cx.notify();
     }
 
-    /// Approves a pending Mobile/Browser pairing challenge with `role`.
+    /// Stops Remote Access and disconnects all remote clients.
+    pub fn stop_desktop_remote_hub(&mut self, cx: &mut Context<Self>) {
+        if let Some(hub) = self.store.desktop_remote_hub.take() {
+            if let Some(relay) = hub.relay_handle {
+                relay.stop();
+            }
+            hub.state.trigger_shutdown();
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(locale, "Remote Access Turned Off", "已关闭远程访问"),
+                None,
+            );
+            cx.notify();
+        }
+    }
+
+    /// Generates (or refreshes) the active pairing QR code.
+    pub fn start_mobile_pairing(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = &self.store.desktop_remote_hub else {
+            return;
+        };
+        match hub.state.pairing.start_or_refresh_pairing() {
+            Ok(_) => {}
+            Err(err) => {
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    crate::i18n::tr(locale, "Unable to refresh QR", "暂时无法刷新二维码"),
+                    Some(err.to_string()),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Approves a pending device connection request.
     pub fn approve_mobile_pairing(
         &mut self,
         pair_id: &str,
@@ -371,18 +643,19 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         if let Some(hub) = &self.store.desktop_remote_hub {
+            let locale = self.store.active_locale();
             match hub.state.pairing.approve_pairing(pair_id, role) {
                 Ok(dev) => {
                     self.store.push_toast(
                         ToastLevel::Success,
-                        "Paired Remote Device",
-                        Some(format!("{} ({})", dev.name, dev.role.as_str())),
+                        crate::i18n::tr(locale, "Device Connected", "设备已连接"),
+                        Some(dev.name),
                     );
                 }
                 Err(err) => {
                     self.store.push_toast(
                         ToastLevel::Warning,
-                        "Approval Failed",
+                        crate::i18n::tr(locale, "Approval Failed", "确认失败"),
                         Some(err.to_string()),
                     );
                 }
@@ -391,7 +664,7 @@ impl AppState {
         }
     }
 
-    /// Rejects a pending Mobile/Browser pairing challenge.
+    /// Rejects a pending device connection request.
     pub fn reject_mobile_pairing(&mut self, pair_id: &str, cx: &mut Context<Self>) {
         if let Some(hub) = &self.store.desktop_remote_hub {
             let _ = hub.state.pairing.reject_pairing(pair_id);
@@ -399,7 +672,7 @@ impl AppState {
         }
     }
 
-    /// Revokes one paired Mobile/Browser device immediately.
+    /// Removes one paired device immediately.
     pub fn revoke_mobile_device(&mut self, device_id: &str, cx: &mut Context<Self>) {
         if let Some(hub) = &self.store.desktop_remote_hub {
             let _ = hub.state.revoke_device(device_id);
@@ -407,16 +680,58 @@ impl AppState {
         }
     }
 
-    /// Emergency Kill Switch: revokes ALL paired Mobile/Browser devices and drops active sockets.
+    /// Removes ALL connected devices and drops active connections.
     pub fn revoke_all_mobile_devices(&mut self, cx: &mut Context<Self>) {
         if let Some(hub) = &self.store.desktop_remote_hub {
             let count = hub.state.trigger_kill_switch();
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Warning,
-                "All Remote Devices Revoked",
-                Some(format!("{count} device(s) disconnected")),
+                crate::i18n::tr(locale, "All Devices Removed", "已移除全部设备"),
+                Some(match locale {
+                    crate::i18n::Locale::ZhCn => format!("已断开 {count} 台设备"),
+                    crate::i18n::Locale::EnUs => format!("{count} device(s) disconnected"),
+                }),
             );
             cx.notify();
         }
     }
+}
+
+/// Resolves the runtime Web SPA `dist` directory for Desktop's embedded [`RemoteHubServer`].
+///
+/// Priority:
+/// 1. Explicit `$QIOQIO_WEB_DIST` environment variable (validated to contain `index.html`).
+/// 2. Workspace-relative `clients/apps/web/dist` under current working directory or binary ancestors.
+/// 3. User-level `$QIOQIO_HOME/web-dist` bundle directory.
+fn resolve_desktop_web_dist_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("QIOQIO_WEB_DIST") {
+        let p = PathBuf::from(env_dir);
+        if let Ok(canon) = qioqio_daemon::static_web::validate_web_dist_dir(&p) {
+            return Some(canon);
+        }
+        tracing::warn!(
+            path = %p.display(),
+            "QIOQIO_WEB_DIST is invalid or missing index.html; checking fallback paths"
+        );
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("clients/apps/web/dist"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().take(5) {
+            candidates.push(ancestor.join("clients/apps/web/dist"));
+            candidates.push(ancestor.join("web-dist"));
+        }
+    }
+    candidates.push(DesktopConfig::qioqio_home_dir().join("web-dist"));
+
+    for candidate in candidates {
+        if let Ok(canon) = qioqio_daemon::static_web::validate_web_dist_dir(&candidate) {
+            return Some(canon);
+        }
+    }
+    None
 }

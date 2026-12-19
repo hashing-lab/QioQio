@@ -651,6 +651,7 @@ pub(super) fn render_settings_models_tab(
     app_state: &Entity<AppState>,
     remote_url_in: &Entity<InputState>,
     remote_tok_in: &Entity<InputState>,
+    remote_relay_url_in: Option<&Entity<InputState>>,
     palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
@@ -1257,7 +1258,10 @@ pub(super) fn render_settings_models_tab(
                 })
         })
         .child(super::remote_hub_panel::render_remote_hub_settings_section(
-            app_state, palette, cx,
+            app_state,
+            remote_relay_url_in,
+            palette,
+            cx,
         ))
         .into_any_element()
 

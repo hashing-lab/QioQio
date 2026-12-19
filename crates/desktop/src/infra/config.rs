@@ -296,6 +296,57 @@ pub struct DesktopConfig {
     /// Web search API and browser-extension research assist settings.
     #[serde(default)]
     pub web_research: WebResearchDesktopSettings,
+    /// Opt-in Mobile/Browser Companion Hub & E2EE Relay settings (secrets live in `0600` files, never TOML).
+    #[serde(default)]
+    pub remote_hub: RemoteHubDesktopSettings,
+}
+
+/// Default hosted public remote service URL used when no custom server is configured.
+pub const DEFAULT_PUBLIC_REMOTE_URL: &str = "https://qioqio-remote.hashing.cn";
+
+/// Persistent non-secret configuration for Desktop Remote Access.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteHubDesktopSettings {
+    /// Local loopback HTTP/WS bind port (default `8788`).
+    pub bind_port: u16,
+    /// Legacy LAN toggle (kept for backwards-compatible config deserialization).
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// Optional custom remote service URL (defaults to [`DEFAULT_PUBLIC_REMOTE_URL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Stable public host room identifier (auto-generated once; never secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// Explicit local directories remote clients are allowed to browse (empty by default).
+    #[serde(default)]
+    pub allowed_browse_roots: Vec<String>,
+}
+
+impl RemoteHubDesktopSettings {
+    /// Returns the configured custom server URL, or [`DEFAULT_PUBLIC_REMOTE_URL`] if unset.
+    #[must_use]
+    pub fn effective_relay_url(&self) -> String {
+        self.relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PUBLIC_REMOTE_URL)
+            .to_owned()
+    }
+}
+
+impl Default for RemoteHubDesktopSettings {
+    fn default() -> Self {
+        Self {
+            bind_port: 8788,
+            allow_lan: false,
+            relay_url: None,
+            host_id: None,
+            allowed_browse_roots: Vec::new(),
+        }
+    }
 }
 
 impl Default for DesktopConfig {
@@ -346,6 +397,7 @@ impl Default for DesktopConfig {
             summary_panel_mode: SummaryPanelMode::Expanded,
             summary_sections: SummarySectionVisibility::default(),
             web_research: WebResearchDesktopSettings::default(),
+            remote_hub: RemoteHubDesktopSettings::default(),
         }
     }
 }
@@ -365,6 +417,42 @@ impl DesktopConfig {
             return PathBuf::from(home).join(".qioqio");
         }
         std::env::temp_dir().join("qioqio")
+    }
+
+    /// Persistent `0600` paired-devices digest store (`$QIOQIO_HOME/remote/devices.json`).
+    #[must_use]
+    pub fn remote_devices_path() -> PathBuf {
+        Self::qioqio_home_dir().join("remote").join("devices.json")
+    }
+
+    /// Loads or creates the persistent `0600` host ownership secret for Relay v2
+    /// (`$QIOQIO_HOME/remote/host-secret`, never serialized into `config.toml`).
+    pub fn ensure_remote_host_secret() -> std::io::Result<String> {
+        let dir = Self::qioqio_home_dir().join("remote");
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = dir.join("host-secret");
+        if path.is_file()
+            && let Ok(existing) = std::fs::read_to_string(&path)
+        {
+            let trimmed = existing.trim();
+            if trimmed.len() >= 32 {
+                return Ok(trimmed.to_owned());
+            }
+        }
+        let secret = qioqio_daemon::E2eeChannel::random_hex_token()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        std::fs::write(&path, format!("{secret}\n"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(secret)
     }
 
     /// Default canonical root directory for isolated Git worktrees:
@@ -887,6 +975,24 @@ blocked_domains = ["internal.corp", "  mail.example.com "]
         assert_eq!(
             parsed.web_research.blocked_domains,
             vec!["internal.corp".to_owned(), "mail.example.com".to_owned()]
+        );
+    }
+
+    #[test]
+    fn remote_hub_allowed_browse_roots_defaults_empty_and_roundtrips() {
+        let legacy = DesktopConfig::from_toml_str("theme_mode = \"light\"\n").expect("legacy");
+        assert!(legacy.remote_hub.allowed_browse_roots.is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("remote_hub_roots.toml");
+        let mut cfg = DesktopConfig::default();
+        cfg.remote_hub.allowed_browse_roots =
+            vec!["/tmp/work".to_owned(), "/tmp/repos".to_owned()];
+        cfg.save(&path).expect("save");
+        let loaded = DesktopConfig::load_or_default(&path).expect("load");
+        assert_eq!(
+            loaded.remote_hub.allowed_browse_roots,
+            vec!["/tmp/work".to_owned(), "/tmp/repos".to_owned()]
         );
     }
 }

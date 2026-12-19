@@ -365,12 +365,42 @@ pub enum RemoteSubcommand {
         /// Immediately generate and print a 180s QR/6-digit pairing challenge on startup
         #[arg(long)]
         pair: bool,
+        /// Optional runtime static Web/SPA distribution directory (overrides built-in PWA shell)
+        #[arg(long = "web-dist", env = "QIOQIO_WEB_DIST")]
+        web_dist: Option<PathBuf>,
     },
     /// Start a standalone zero-knowledge E2EE WebSocket Relay server (`qioqio-relay`)
     Relay {
         /// Bind address (e.g. 0.0.0.0:9443 or 127.0.0.1:9443)
         #[arg(long, default_value = "127.0.0.1:9443")]
         bind: String,
+        /// Disable serving the static Web/Mobile Companion PWA shell on HTTP GET routes
+        #[arg(long)]
+        no_pwa: bool,
+        /// Optional runtime static Web/SPA distribution directory (overrides built-in PWA shell)
+        #[arg(long = "web-dist", env = "QIOQIO_WEB_DIST")]
+        web_dist: Option<PathBuf>,
+        /// Maximum concurrent host rooms (default 512)
+        #[arg(long, default_value_t = 512)]
+        max_rooms: usize,
+        /// Maximum concurrent client devices per host room (default 16)
+        #[arg(long, default_value_t = 16)]
+        max_clients_per_room: usize,
+        /// Optional coturn STUN/TURN domain for WebRTC NAT hole-punching
+        #[arg(long = "turn-domain", env = "QIOQIO_TURN_DOMAIN")]
+        turn_domain: Option<String>,
+        /// Optional shared coturn static-auth-secret for ephemeral HMAC-SHA1 TURN credentials
+        #[arg(long = "turn-secret", env = "QIOQIO_TURN_SECRET")]
+        turn_secret: Option<String>,
+        /// coturn STUN/TURN UDP+TCP port (default 3479)
+        #[arg(long = "turn-stun-port", env = "QIOQIO_TURN_STUN_PORT", default_value_t = 3479)]
+        turn_stun_port: u16,
+        /// coturn TURNS TLS TCP+UDP port (default 5349)
+        #[arg(long = "turn-tls-port", env = "QIOQIO_TURN_TLS_PORT", default_value_t = 5349)]
+        turn_tls_port: u16,
+        /// Ephemeral TURN credential TTL in seconds (default 600)
+        #[arg(long = "turn-ttl-secs", env = "QIOQIO_TURN_TTL_SECS", default_value_t = 600)]
+        turn_ttl_secs: u64,
     },
     /// Probe an SSH target host across Linux, macOS, and Windows for qioqio-remote-server readiness
     Probe {

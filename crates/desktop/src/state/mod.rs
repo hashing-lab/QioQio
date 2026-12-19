@@ -3,6 +3,7 @@ pub mod blackboard;
 pub mod harness_bridge;
 pub mod live_turn;
 pub mod mock_engine;
+pub mod remote_bridge;
 pub mod remote_workspace;
 pub mod research;
 pub(crate) mod sidebar_selection;

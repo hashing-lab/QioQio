@@ -19,6 +19,7 @@ use crate::ui::provider_modal::{
 use crate::ui::remote_ssh_modal::render_remote_ssh_modal;
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::welcome_view::render_welcome_view;
+use crate::ui::workspace_views::render_remote_access_modal;
 
 use super::DesktopShell;
 use super::consistency_banner::render_runtime_consistency_modal;
@@ -29,6 +30,7 @@ pub(super) struct OverlayState {
     settings_open: bool,
     git_modal_open: bool,
     remote_ssh_modal_open: bool,
+    remote_access_modal_open: bool,
     new_project_modal_open: bool,
     onboarding_open: bool,
     add_provider_open: bool,
@@ -47,6 +49,7 @@ impl OverlayState {
             settings_open: store.settings_open,
             git_modal_open: store.git_modal_open,
             remote_ssh_modal_open: store.remote_ssh_modal.open,
+            remote_access_modal_open: store.remote_access_modal_open,
             new_project_modal_open: store.new_project_modal.open,
             onboarding_open: store.onboarding_open,
             add_provider_open: store.add_provider_open,
@@ -75,6 +78,7 @@ impl DesktopShell {
             settings_open,
             git_modal_open,
             remote_ssh_modal_open,
+            remote_access_modal_open,
             new_project_modal_open,
             onboarding_open,
             add_provider_open,
@@ -139,6 +143,14 @@ impl DesktopShell {
                     cx,
                 ))
             })
+            .when(remote_access_modal_open, |this| {
+                this.child(render_remote_access_modal(
+                    &self.app_state,
+                    Some(&self.remote_relay_url_input),
+                    palette,
+                    cx,
+                ))
+            })
             .when(new_project_modal_open, |this| {
                 this.child(render_new_project_modal(
                     &self.app_state,
@@ -200,6 +212,15 @@ impl DesktopShell {
                     cx,
                 ))
             })
+            // Global top-right remote pairing approval card (visible from Workspace / any non-RemoteAccess view)
+            .when_some(
+                crate::ui::pairing_approval_overlay::render_pairing_approval_overlay(
+                    &self.app_state,
+                    palette,
+                    cx,
+                ),
+                gpui_kit::ParentElement::child,
+            )
             // Unified floating right-click context menu overlay (topmost deferred layer)
             .when_some(
                 crate::ui::context_menu::render_active_context_menu_overlay(

@@ -113,30 +113,79 @@ impl E2eeKeypair {
         room_id: impl Into<String>,
         role: E2eeRole,
     ) -> DaemonResult<E2eeChannel> {
+        let (channel, _) = self.derive_channel_with_psk(peer_public, None, room_id, role)?;
+        Ok(channel)
+    }
+
+    /// Completes X25519 ECDH with base64 peer public key and optional 32-byte PSK
+    /// (bootstrap secret during QR pairing, or `SHA-256(device_token)` on reconnect),
+    /// returning `(E2eeChannel, sas_6digit_code)`.
+    pub fn derive_channel_from_b64_with_psk(
+        self,
+        peer_public_b64: &str,
+        psk: Option<&[u8]>,
+        room_id: impl Into<String>,
+        role: E2eeRole,
+    ) -> DaemonResult<(E2eeChannel, String)> {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(peer_public_b64.trim())
+            .map_err(|e| DaemonError::Protocol(format!("invalid peer X25519 base64: {e}")))?;
+        let peer_bytes: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| DaemonError::Protocol("peer X25519 public key must be 32 bytes".to_owned()))?;
+        self.derive_channel_with_psk(&peer_bytes, psk, room_id, role)
+    }
+
+    /// Completes X25519 ECDH with raw 32-byte peer public key and optional PSK mixed into the
+    /// HKDF-SHA256 salt (`room_id` when `psk` is `None`, or `room_id || ":" || psk` when `Some`).
+    ///
+    /// Mixing the out-of-band PSK prevents an untrusted Relay from performing a MITM attack on
+    /// ephemeral X25519 exchanges during initial pairing or reconnects.
+    pub fn derive_channel_with_psk(
+        self,
+        peer_public: &[u8; 32],
+        psk: Option<&[u8]>,
+        room_id: impl Into<String>,
+        role: E2eeRole,
+    ) -> DaemonResult<(E2eeChannel, String)> {
         let room_id = room_id.into();
         if room_id.trim().is_empty() {
             return Err(DaemonError::InvalidTarget("E2EE room_id must not be empty".to_owned()));
         }
+        let salt_bytes: Vec<u8> = match psk {
+            Some(secret) if !secret.is_empty() => {
+                let mut buf = Vec::with_capacity(room_id.len() + 1 + secret.len());
+                buf.extend_from_slice(room_id.as_bytes());
+                buf.push(b':');
+                buf.extend_from_slice(secret);
+                buf
+            }
+            _ => room_id.as_bytes().to_vec(),
+        };
         let peer = UnparsedPublicKey::new(&X25519, peer_public);
         agreement::agree_ephemeral(self.private, &peer, |shared_secret| {
-            let salt = Salt::new(HKDF_SHA256, room_id.as_bytes());
+            let salt = Salt::new(HKDF_SHA256, &salt_bytes);
             let prk = salt.extract(shared_secret);
 
             let h2c = derive_aes_key(&prk, b"qioqio-e2ee-v1-host-to-client")?;
             let c2h = derive_aes_key(&prk, b"qioqio-e2ee-v1-client-to-host")?;
+            let sas = derive_sas_code(&prk)?;
 
             let (tx_key, rx_key) = match role {
                 E2eeRole::Host => (h2c, c2h),
                 E2eeRole::Client => (c2h, h2c),
             };
-            Ok(E2eeChannel {
-                room_id: room_id.clone(),
-                role,
-                tx_key,
-                rx_key,
-                next_tx_seq: AtomicU64::new(1),
-                last_rx_seq: AtomicU64::new(0),
-            })
+            Ok((
+                E2eeChannel {
+                    room_id: room_id.clone(),
+                    role,
+                    tx_key,
+                    rx_key,
+                    next_tx_seq: AtomicU64::new(1),
+                    last_rx_seq: AtomicU64::new(0),
+                },
+                sas,
+            ))
         })
         .map_err(|_| DaemonError::Unauthorized("X25519 key agreement failed".to_owned()))?
     }
@@ -146,6 +195,13 @@ struct KeyLen32;
 impl KeyType for KeyLen32 {
     fn len(&self) -> usize {
         32
+    }
+}
+
+struct KeyLen4;
+impl KeyType for KeyLen4 {
+    fn len(&self) -> usize {
+        4
     }
 }
 
@@ -160,6 +216,46 @@ fn derive_aes_key(prk: &ring::hkdf::Prk, info: &[u8]) -> DaemonResult<LessSafeKe
     let unbound = UnboundKey::new(&AES_256_GCM, &raw)
         .map_err(|_| DaemonError::Backend("AES-256-GCM key init failed".to_owned()))?;
     Ok(LessSafeKey::new(unbound))
+}
+
+fn derive_sas_code(prk: &ring::hkdf::Prk) -> DaemonResult<String> {
+    let info_slices = [b"qioqio-e2ee-v2-sas".as_slice()];
+    let okm = prk
+        .expand(&info_slices, KeyLen4)
+        .map_err(|_| DaemonError::Backend("HKDF SAS expansion failed".to_owned()))?;
+    let mut raw = [0u8; 4];
+    okm.fill(&mut raw)
+        .map_err(|_| DaemonError::Backend("HKDF SAS fill failed".to_owned()))?;
+    let code = u32::from_be_bytes(raw) % 1_000_000;
+    Ok(format!("{code:06}"))
+}
+
+/// Decodes a 64-character lowercase/uppercase hex string into a 32-byte key/digest.
+pub fn decode_hex_32(hex_str: &str) -> DaemonResult<[u8; 32]> {
+    let s = hex_str.trim();
+    if s.len() != 64 {
+        return Err(DaemonError::Protocol(format!(
+            "expected 64-char hex string, got {} chars",
+            s.len()
+        )));
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[idx * 2])?;
+        let lo = hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> DaemonResult<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(DaemonError::Protocol("invalid hex character".to_owned())),
+    }
 }
 
 fn build_nonce(sender: E2eeRole, seq: u64) -> Nonce {

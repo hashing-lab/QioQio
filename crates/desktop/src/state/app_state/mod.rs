@@ -185,6 +185,7 @@ pub enum PrimaryMode {
     Settings,
     CallTrace,
     Schedules,
+    RemoteAccess,
     FactCloud,
 }
 
@@ -200,6 +201,7 @@ impl PrimaryMode {
             Self::Integrations => t(locale, UiText::ModeIntegrations),
             Self::Settings => t(locale, UiText::ModeSettings),
             Self::Schedules => tr(locale, "Schedules", "定时计划"),
+            Self::RemoteAccess => tr(locale, "Remote Access", "远程访问"),
             Self::CallTrace => crate::i18n::tr(locale, "Call Trace", "调用轨迹"),
             Self::FactCloud => tr(locale, "Fact Cloud", "事实云"),
         }
@@ -717,6 +719,10 @@ pub struct DesktopStore {
     pub remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool,
     pub remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState,
     pub desktop_remote_hub: Option<crate::state::remote_workspace::DesktopRemoteHubHandle>,
+    /// Whether the floating Remote Access modal dialog is currently open.
+    pub remote_access_modal_open: bool,
+    /// Whether the collapsed "Advanced Settings" accordion is open in Remote Access.
+    pub remote_hub_advanced_open: bool,
     /// In-memory wall-clock timers + raw thinking buffers keyed by active `turn_id`.
     pub(crate) active_turn_timings: HashMap<String, ActiveTurnTiming>,
     pub compaction_in_flight: Option<ThreadId>,
@@ -847,6 +853,11 @@ mod local_session;
 mod next_suggestion;
 mod oauth_and_env;
 mod presets;
+mod remote_hub_catalog;
+mod remote_hub_commands;
+mod remote_hub_dock_ops;
+mod remote_hub_settings_ops;
+mod remote_hub_thread_ops;
 mod remote_ssh_and_hub;
 mod research;
 mod summary_and_schedule;
@@ -864,6 +875,14 @@ pub use fact_cloud::{
 };
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;
+pub(crate) use remote_hub_catalog::{
+    build_remote_host_catalog, local_project_roots, resolve_thread_workdir,
+};
+pub(crate) use remote_hub_settings_ops::{
+    project_schedules_snapshot, project_settings_overview,
+};
+#[cfg(test)]
+pub(crate) use remote_hub_catalog::resolve_agent_backend_input;
 pub use research::{ResearchChannelReadiness, ResearchUiState};
 mod schedule_review;
 mod schedule_notices;
