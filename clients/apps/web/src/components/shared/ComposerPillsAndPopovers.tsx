@@ -4,8 +4,43 @@ import {
   type SlashCommandDef,
   filterSlashCommands,
 } from "@qioqio/client-core";
-import type { RemoteWorkspaceEntry } from "@qioqio/protocol";
+import type { RemoteContextChip, RemoteWorkspaceEntry } from "@qioqio/protocol";
 import { FileText, Sparkles, Terminal, X } from "lucide-react";
+
+export interface ContextChipsRowProps {
+  chips: RemoteContextChip[];
+  onRemoveChip: (chipId: string) => void;
+}
+
+export function ContextChipsRow({ chips, onRemoveChip }: ContextChipsRowProps) {
+  if (chips.length === 0) return null;
+  return (
+    <div className="flex flex-wrap gap-1.5 pb-1.5">
+      {chips.map((chip) => (
+        <span
+          key={chip.id}
+          title={chip.detail || chip.label}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-raised)] px-2 py-0.5 text-xs font-mono text-[var(--qio-text)]"
+        >
+          {chip.kind === "skill" ? (
+            <Sparkles className="w-3 h-3 text-[var(--qio-accent)] shrink-0" />
+          ) : (
+            <FileText className="w-3 h-3 text-[var(--qio-secondary)] shrink-0" />
+          )}
+          <span className="truncate max-w-[200px]">{chip.label}</span>
+          <button
+            type="button"
+            onClick={() => onRemoveChip(chip.id)}
+            className="p-0.5 rounded hover:bg-black/10 cursor-pointer"
+            aria-label={`Remove ${chip.label}`}
+          >
+            <X className="w-3 h-3" />
+          </button>
+        </span>
+      ))}
+    </div>
+  );
+}
 
 export interface PastePillsRowProps {
   pills: PastePill[];
@@ -42,7 +77,7 @@ export interface TriggerPopoverProps {
   trigger: ComposerTrigger | null;
   searchEntries: RemoteWorkspaceEntry[];
   slashCommands: readonly SlashCommandDef[];
-  onSelectMention: (name: string) => void;
+  onSelectMention: (name: string, entry?: RemoteWorkspaceEntry) => void;
   onSelectSlash: (commandName: string) => void;
 }
 
@@ -76,7 +111,7 @@ export function TriggerPopover({
             <button
               key={`${entry.kind}:${entry.name}`}
               type="button"
-              onClick={() => onSelectMention(entry.name)}
+              onClick={() => onSelectMention(entry.name, entry)}
               className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-xs hover:bg-[var(--qio-hover)] cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 min-w-0">

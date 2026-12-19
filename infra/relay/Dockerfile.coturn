@@ -1,0 +1,9 @@
+FROM alpine:3.20
+
+RUN apk add --no-cache coturn ca-certificates
+
+COPY coturn/turnserver.conf.tmpl /etc/qioqio-coturn/turnserver.conf.tmpl
+COPY coturn/entrypoint.sh /etc/qioqio-coturn/entrypoint.sh
+RUN chmod 755 /etc/qioqio-coturn/entrypoint.sh
+
+ENTRYPOINT ["/etc/qioqio-coturn/entrypoint.sh"]

@@ -326,7 +326,11 @@ impl AppState {
         }
     }
 
-    pub(super) fn dispatch_turn_job(&mut self, job: (String, String, String), cx: &mut Context<Self>) {
+    pub(in crate::state::app_state) fn dispatch_turn_job(
+        &mut self,
+        job: (String, String, String),
+        cx: &mut Context<Self>,
+    ) {
         self.dispatch_turn_job_with_mode(job, None, cx);
     }
 
@@ -704,7 +708,11 @@ impl AppState {
     /// Drains the next queued message for `thread_id`:
     /// - Queued scheduled tasks run in background on their own thread without stealing focus;
     /// - Normal user follow-ups run when `thread_id` is the active thread.
-    fn drain_next_queued_for_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) -> bool {
+    pub(in crate::state::app_state) fn drain_next_queued_for_thread(
+        &mut self,
+        thread_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let next_is_schedule = self
             .store
             .queued_messages
@@ -722,6 +730,19 @@ impl AppState {
             && let Some(next_prompt) = self.store.pop_next_queued_message(thread_id)
         {
             self.submit_prompt_and_stream(next_prompt, cx);
+            return true;
+        }
+        let next_bg_plain = self
+            .store
+            .queued_messages
+            .get(thread_id)
+            .and_then(|q| q.first())
+            .is_some_and(|m| m.schedule_id.is_none() && m.chips.is_empty());
+        if next_bg_plain
+            && let Some(item) = self.store.pop_next_queued_item(thread_id)
+            && let Ok(Some(job)) = self.store.prepare_turn_for_thread(thread_id, &item.text)
+        {
+            self.dispatch_turn_job(job, cx);
             return true;
         }
         false

@@ -1,11 +1,37 @@
 import { z } from "zod";
 import {
+  RemoteBlackboardEntrySchema,
+  RemoteGitActionSchema,
+  RemoteMilestoneItemSchema,
+  RemoteSessionEventNodeSchema,
+  RemoteTaskActionSchema,
+  RemoteTaskItemSchema,
+  RemoteThreadFileContentSchema,
+  RemoteThreadFileEntrySchema,
+  RemoteThreadGitStatusSchema,
+} from "./dock.js";
+import {
   DeviceRoleSchema,
   PairPollOutcomeSchema,
   RemoteApprovalDecisionSchema,
+  RemoteQueueActionSchema,
   RemoteSearchKindSchema,
 } from "./enums.js";
-import { RemoteThreadSnapshotSchema, RemoteThreadSummarySchema } from "./thread.js";
+import {
+  RemoteDeviceAdminActionSchema,
+  RemoteScheduleActionSchema,
+  RemoteScheduleItemSchema,
+  RemoteScheduleRunItemSchema,
+  RemoteSettingsOverviewSchema,
+  RemoteUpsertScheduleRequestSchema,
+} from "./settings.js";
+import { TerminalAndRtcClientVariants, TerminalAndRtcServerVariants } from "./terminal_rtc.js";
+import {
+  RemoteContextChipSchema,
+  RemotePendingApprovalSummarySchema,
+  RemoteThreadSnapshotSchema,
+  RemoteThreadSummarySchema,
+} from "./thread.js";
 import {
   RemoteBrowseDirEntrySchema,
   RemoteHostCatalogSchema,
@@ -85,6 +111,7 @@ export const RemoteMuxClientMsgSchema = z.discriminatedUnion("type", [
     req_id: z.string().optional(),
     thread_id: z.string(),
     prompt: z.string(),
+    chips: z.array(RemoteContextChipSchema).optional(),
   }),
   z.object({
     type: z.literal("set_thread_config"),
@@ -94,6 +121,37 @@ export const RemoteMuxClientMsgSchema = z.discriminatedUnion("type", [
     work_mode: z.string().nullish(),
     model_id: z.string().nullish(),
     agent_backend: z.string().nullish(),
+    reasoning_effort: z.string().nullish(),
+  }),
+  z.object({
+    type: z.literal("update_thread_meta"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    title: z.string().nullish(),
+    pinned: z.boolean().nullish(),
+    archived: z.boolean().nullish(),
+  }),
+  z.object({
+    type: z.literal("delete_thread"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+  }),
+  z.object({
+    type: z.literal("manage_queue"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    action: RemoteQueueActionSchema,
+    msg_id: z.string().nullish(),
+  }),
+  z.object({
+    type: z.literal("dismiss_error_banner"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    banner_id: z.string(),
+  }),
+  z.object({
+    type: z.literal("list_pending_approvals"),
+    req_id: z.string().optional(),
   }),
   z.object({
     type: z.literal("resolve_approval"),
@@ -134,6 +192,97 @@ export const RemoteMuxClientMsgSchema = z.discriminatedUnion("type", [
     req_id: z.string().optional(),
     thread_id: z.string(),
   }),
+  z.object({
+    type: z.literal("list_thread_files"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    rel_dir: z.string().nullish(),
+  }),
+  z.object({
+    type: z.literal("read_thread_file"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    rel_path: z.string(),
+  }),
+  z.object({
+    type: z.literal("get_thread_git_status"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+  }),
+  z.object({
+    type: z.literal("git_thread_action"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    action: RemoteGitActionSchema,
+    path: z.string().nullish(),
+    message: z.string().nullish(),
+    branch: z.string().nullish(),
+    stage_all_if_none: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("get_thread_blackboard"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+  }),
+  z.object({
+    type: z.literal("get_thread_tasks"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+  }),
+  z.object({
+    type: z.literal("mutate_thread_task"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    action: RemoteTaskActionSchema,
+    item_id: z.string().nullish(),
+    title: z.string().nullish(),
+  }),
+  z.object({
+    type: z.literal("get_thread_session_tree"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+  }),
+  z.object({
+    type: z.literal("rewind_session_event"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    event_id: z.string(),
+  }),
+  z.object({
+    type: z.literal("list_schedules"),
+    req_id: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("upsert_schedule"),
+    req_id: z.string().optional(),
+    schedule: RemoteUpsertScheduleRequestSchema,
+  }),
+  z.object({
+    type: z.literal("schedule_action"),
+    req_id: z.string().optional(),
+    schedule_id: z.string(),
+    action: RemoteScheduleActionSchema,
+  }),
+  z.object({
+    type: z.literal("get_settings_overview"),
+    req_id: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("toggle_module"),
+    req_id: z.string().optional(),
+    module_id: z.string(),
+    scope: z.string().nullish(),
+    project_id: z.string().nullish(),
+    thread_id: z.string().nullish(),
+  }),
+  z.object({
+    type: z.literal("manage_paired_device"),
+    req_id: z.string().optional(),
+    action: RemoteDeviceAdminActionSchema,
+    target_id: z.string(),
+    role: DeviceRoleSchema.nullish(),
+  }),
+  ...TerminalAndRtcClientVariants,
   z.object({
     type: z.literal("ping"),
     ts_ms: z.number().int().nonnegative(),
@@ -202,6 +351,61 @@ export const RemoteMuxServerMsgSchema = z.discriminatedUnion("type", [
     req_id: z.string().optional(),
     thread: RemoteThreadSummarySchema,
   }),
+  z.object({
+    type: z.literal("pending_approvals"),
+    req_id: z.string().optional(),
+    approvals: z.array(RemotePendingApprovalSummarySchema),
+  }),
+  z.object({
+    type: z.literal("thread_files"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    current_dir: z.string(),
+    entries: z.array(RemoteThreadFileEntrySchema),
+  }),
+  z.object({
+    type: z.literal("thread_file_content"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    file: RemoteThreadFileContentSchema,
+  }),
+  z.object({
+    type: z.literal("thread_git_status"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    status: RemoteThreadGitStatusSchema,
+  }),
+  z.object({
+    type: z.literal("thread_blackboard"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    entries: z.array(RemoteBlackboardEntrySchema),
+  }),
+  z.object({
+    type: z.literal("thread_tasks"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    tasks: z.array(RemoteTaskItemSchema),
+    milestones: z.array(RemoteMilestoneItemSchema),
+  }),
+  z.object({
+    type: z.literal("thread_session_tree"),
+    req_id: z.string().optional(),
+    thread_id: z.string(),
+    events: z.array(RemoteSessionEventNodeSchema),
+  }),
+  z.object({
+    type: z.literal("schedules_snapshot"),
+    req_id: z.string().optional(),
+    schedules: z.array(RemoteScheduleItemSchema),
+    recent_runs: z.array(RemoteScheduleRunItemSchema),
+  }),
+  z.object({
+    type: z.literal("settings_overview"),
+    req_id: z.string().optional(),
+    overview: RemoteSettingsOverviewSchema,
+  }),
+  ...TerminalAndRtcServerVariants,
   z.object({
     type: z.literal("ack"),
     req_id: z.string().optional(),

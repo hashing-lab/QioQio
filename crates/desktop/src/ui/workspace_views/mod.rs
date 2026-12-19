@@ -207,7 +207,9 @@ use resources_providers::render_providers_tab;
 pub use integrations::{render_integrations_view, render_integrations_view_with_inputs};
 pub use resources::render_resources_view;
 pub use fact_cloud::render_fact_cloud_explorer_view;
-pub use settings::{render_remote_access_view, render_settings_view};
+pub use settings::{
+    render_remote_access_modal, render_remote_access_view, render_settings_view,
+};
 pub(crate) use settings::modules_row::render_module_row;
 
 fn detail_kv(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {

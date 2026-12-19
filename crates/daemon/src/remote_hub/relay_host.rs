@@ -12,19 +12,21 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 use crate::e2ee::{E2eeChannel, E2eeEnvelope, E2eeKeypair, E2eeRole, decode_hex_32};
 use crate::error::DaemonResult;
 use crate::relay::RelayV2Wire;
 use crate::relay_transport::{connect_ws_auto_tls, normalize_relay_http_base, normalize_relay_ws_base};
+use crate::turn_creds::IceServerConfig;
 
 use super::RemoteHubState;
 use super::bridge::{
     RemoteBridgeEvent, RemoteMuxClientMsg, RemoteMuxServerMsg, encode_redacted_mux_msg,
 };
 use super::mux_dispatch::{MuxPeerSession, dispatch_mux_message};
+use super::webrtc_peer::{HostRtcEvent, HostRtcPeer};
 
 /// Outbound connection configuration for the host-side Relay v2 bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +116,8 @@ pub enum RelayHandshakeMsg {
 struct PeerContext {
     channel: Option<E2eeChannel>,
     session: MuxPeerSession,
+    ice_servers: Vec<IceServerConfig>,
+    rtc: Option<HostRtcPeer>,
 }
 
 /// Handle controlling a background outbound [`RelayHostRunner`].
@@ -249,26 +253,27 @@ async fn serve_connected_relay_host(
     let mut revoke_rx = state.subscribe_revoke();
     let mut bridge_rx: Option<broadcast::Receiver<RemoteBridgeEvent>> =
         state.workspace_bridge().map(|b| b.subscribe_events());
+    let (rtc_event_tx, mut rtc_event_rx) = mpsc::unbounded_channel::<HostRtcEvent>();
 
     publish_connected(status_tx, config, 0);
 
-    loop {
+    let outcome: DaemonResult<()> = loop {
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
                     let _ = sink.close().await;
-                    return Ok(());
+                    break Ok(());
                 }
             }
             changed = hub_shutdown_rx.changed() => {
                 if changed.is_err() || *hub_shutdown_rx.borrow() {
                     let _ = sink.close().await;
-                    return Ok(());
+                    break Ok(());
                 }
             }
             changed = revoke_rx.changed() => {
                 if changed.is_err() {
-                    return Ok(());
+                    break Ok(());
                 }
                 let active_devices = state.pairing.list_devices();
                 let mut revoked_peers = Vec::new();
@@ -280,12 +285,23 @@ async fn serve_connected_relay_host(
                     }
                 }
                 for pid in revoked_peers {
-                    peers.remove(&pid);
+                    if let Some(mut ctx) = peers.remove(&pid) {
+                        if let Some(rtc) = ctx.rtc.take() {
+                            rtc.close().await;
+                        }
+                        super::mux_dispatch_terminal::cleanup_peer_terminals(state, &mut ctx.session)
+                            .await;
+                    }
                     if let Ok(kick) = serde_json::to_string(&RelayV2Wire::Kick { peer_id: pid }) {
                         let _ = sink.send(Message::Text(kick.into())).await;
                     }
                 }
                 publish_connected(status_tx, config, peers.len());
+            }
+            maybe_rtc = rtc_event_rx.recv() => {
+                if let Some(rtc_ev) = maybe_rtc {
+                    handle_rtc_event(state, config, &mut peers, &mut sink, &rtc_event_tx, rtc_ev).await;
+                }
             }
             ev = async {
                 match bridge_rx.as_mut() {
@@ -312,23 +328,47 @@ async fn serve_connected_relay_host(
                 }
             }
             item = stream.next() => {
-                let Some(res) = item else { return Ok(()) };
-                let msg = res.map_err(|e| crate::error::DaemonError::Protocol(format!("relay host read: {e}")))?;
+                let Some(res) = item else { break Ok(()) };
+                let msg = match res {
+                    Ok(msg) => msg,
+                    Err(e) => {
+                        break Err(crate::error::DaemonError::Protocol(format!(
+                            "relay host read: {e}"
+                        )));
+                    }
+                };
                 match msg {
                     Message::Text(text) => {
                         let Ok(wire) = serde_json::from_str::<RelayV2Wire>(text.as_str()) else {
                             continue;
                         };
                         match wire {
-                            RelayV2Wire::PeerJoined { peer_id } => {
-                                peers.insert(peer_id, PeerContext {
-                                    channel: None,
-                                    session: MuxPeerSession::default(),
-                                });
+                            RelayV2Wire::PeerJoined { peer_id, ice_servers } => {
+                                if let Some(mut old) = peers.insert(
+                                    peer_id,
+                                    PeerContext {
+                                        channel: None,
+                                        session: MuxPeerSession::default(),
+                                        ice_servers,
+                                        rtc: None,
+                                    },
+                                ) && let Some(rtc) = old.rtc.take()
+                                {
+                                    rtc.close().await;
+                                }
                                 publish_connected(status_tx, config, peers.len());
                             }
                             RelayV2Wire::PeerLeft { peer_id } => {
-                                peers.remove(&peer_id);
+                                if let Some(mut ctx) = peers.remove(&peer_id) {
+                                    if let Some(rtc) = ctx.rtc.take() {
+                                        rtc.close().await;
+                                    }
+                                    super::mux_dispatch_terminal::cleanup_peer_terminals(
+                                        state,
+                                        &mut ctx.session,
+                                    )
+                                    .await;
+                                }
                                 publish_connected(status_tx, config, peers.len());
                             }
                             RelayV2Wire::Forward { peer_id, payload } => {
@@ -337,13 +377,14 @@ async fn serve_connected_relay_host(
                                     config,
                                     &mut peers,
                                     &mut sink,
+                                    &rtc_event_tx,
                                     peer_id,
                                     payload,
                                 )
                                 .await;
                             }
                             RelayV2Wire::Error { code, message } => {
-                                return Err(crate::error::DaemonError::Protocol(format!(
+                                break Err(crate::error::DaemonError::Protocol(format!(
                                     "relay rejected host ({code}): {message}"
                                 )));
                             }
@@ -353,10 +394,56 @@ async fn serve_connected_relay_host(
                     Message::Ping(data) => {
                         let _ = sink.send(Message::Pong(data)).await;
                     }
-                    Message::Close(_) => return Ok(()),
+                    Message::Close(_) => break Ok(()),
                     _ => {}
                 }
             }
+        }
+    };
+
+    for (_, mut ctx) in peers.drain() {
+        if let Some(rtc) = ctx.rtc.take() {
+            rtc.close().await;
+        }
+        super::mux_dispatch_terminal::cleanup_peer_terminals(state, &mut ctx.session).await;
+    }
+    outcome
+}
+
+async fn handle_rtc_event(
+    state: &Arc<RemoteHubState>,
+    config: &RelayHostConfig,
+    peers: &mut HashMap<String, PeerContext>,
+    sink: &mut futures::stream::SplitSink<crate::relay_transport::RelayWsClient, Message>,
+    rtc_event_tx: &mpsc::UnboundedSender<HostRtcEvent>,
+    event: HostRtcEvent,
+) {
+    match event {
+        HostRtcEvent::IceCandidate {
+            peer_id,
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            if let Some(ctx) = peers.get(&peer_id)
+                && let Some(ref ch) = ctx.channel
+            {
+                let msg = RemoteMuxServerMsg::RtcIceCandidate {
+                    candidate,
+                    sdp_mid,
+                    sdp_mline_index,
+                };
+                send_encrypted_mux_ws_only(state, sink, &peer_id, ch, &msg).await;
+            }
+        }
+        HostRtcEvent::DataChannelOpen { peer_id } => {
+            tracing::info!(peer_id = %peer_id, "WebRTC P2P/coturn E2EE DataChannel open");
+        }
+        HostRtcEvent::DataChannelMessage { peer_id, payload } => {
+            handle_peer_payload(state, config, peers, sink, rtc_event_tx, peer_id, payload).await;
+        }
+        HostRtcEvent::DataChannelClosed { peer_id } => {
+            tracing::debug!(peer_id = %peer_id, "WebRTC DataChannel closed; falling back to WSS Relay");
         }
     }
 }
@@ -383,7 +470,7 @@ async fn send_wire(
     sink.send(Message::Text(text.into())).await.is_ok()
 }
 
-async fn send_encrypted_mux(
+async fn send_encrypted_mux_ws_only(
     state: &Arc<RemoteHubState>,
     sink: &mut futures::stream::SplitSink<crate::relay_transport::RelayWsClient, Message>,
     peer_id: &str,
@@ -409,11 +496,51 @@ async fn send_encrypted_mux(
     .await;
 }
 
+async fn send_encrypted_mux(
+    state: &Arc<RemoteHubState>,
+    sink: &mut futures::stream::SplitSink<crate::relay_transport::RelayWsClient, Message>,
+    peer_id: &str,
+    ctx: &PeerContext,
+    msg: &RemoteMuxServerMsg,
+) {
+    let Some(ref channel) = ctx.channel else {
+        return;
+    };
+    let Ok(plain_json) = encode_redacted_mux_msg(msg, state.redactor.as_ref()) else {
+        return;
+    };
+    let Ok(envelope) = channel.encrypt(plain_json.as_bytes()) else {
+        return;
+    };
+    // Prefer direct P2P/coturn WebRTC DataChannel when open (never for RTC signaling frames).
+    if !matches!(
+        msg,
+        RemoteMuxServerMsg::RtcAnswer { .. } | RemoteMuxServerMsg::RtcIceCandidate { .. }
+    ) && let Some(ref rtc) = ctx.rtc
+        && let Ok(env_text) = serde_json::to_string(&envelope)
+        && rtc.try_send_text(&env_text).await
+    {
+        return;
+    }
+    let Ok(payload) = serde_json::to_value(&envelope) else {
+        return;
+    };
+    let _ = send_wire(
+        sink,
+        &RelayV2Wire::Forward {
+            peer_id: peer_id.to_owned(),
+            payload,
+        },
+    )
+    .await;
+}
+
 async fn handle_peer_payload(
     state: &Arc<RemoteHubState>,
     config: &RelayHostConfig,
     peers: &mut HashMap<String, PeerContext>,
     sink: &mut futures::stream::SplitSink<crate::relay_transport::RelayWsClient, Message>,
+    rtc_event_tx: &mpsc::UnboundedSender<HostRtcEvent>,
     peer_id: String,
     payload: Value,
 ) {
@@ -475,11 +602,17 @@ async fn handle_peer_payload(
             return;
         };
 
+        let preserved_ice = peers
+            .remove(&peer_id)
+            .map(|old| old.ice_servers)
+            .unwrap_or_default();
         peers.insert(
             peer_id.clone(),
             PeerContext {
                 channel: Some(channel),
                 session: MuxPeerSession::default(),
+                ice_servers: preserved_ice,
+                rtc: None,
             },
         );
         if let Ok(val) = serde_json::to_value(RelayHandshakeMsg::HostHello {
@@ -526,19 +659,85 @@ async fn handle_peer_payload(
         {
             ctx.session.role = Some(dev.role);
         } else {
-            // Device was revoked; drop peer immediately.
-            peers.remove(&peer_id);
+            // Device was revoked; drop peer immediately and terminate any open host PTYs.
+            if let Some(mut removed) = peers.remove(&peer_id) {
+                super::mux_dispatch_terminal::cleanup_peer_terminals(state, &mut removed.session)
+                    .await;
+            }
             let _ = send_wire(sink, &RelayV2Wire::Kick { peer_id }).await;
             return;
         }
     }
 
+    // Handle E2EE-wrapped WebRTC NAT hole-punching signaling (authenticated devices only).
+    match &client_msg {
+        RemoteMuxClientMsg::RtcOffer { req_id, sdp } => {
+            if !ctx.session.is_authenticated() {
+                let err = RemoteMuxServerMsg::Error {
+                    req_id: req_id.clone(),
+                    code: "unauthorized".to_owned(),
+                    message: "authenticate before establishing WebRTC channel".to_owned(),
+                };
+                if let Some(ref ch) = ctx.channel {
+                    send_encrypted_mux_ws_only(state, sink, &peer_id, ch, &err).await;
+                }
+                return;
+            }
+            if let Some(prev) = ctx.rtc.take() {
+                prev.close().await;
+            }
+            let ice_servers = ctx.ice_servers.clone();
+            let offer_sdp = sdp.clone();
+            let req_id_owned = req_id.clone();
+            match HostRtcPeer::accept_offer(
+                peer_id.clone(),
+                &ice_servers,
+                offer_sdp,
+                rtc_event_tx.clone(),
+            )
+            .await
+            {
+                Ok((rtc_peer, answer_sdp)) => {
+                    ctx.rtc = Some(rtc_peer);
+                    let resp = RemoteMuxServerMsg::RtcAnswer {
+                        req_id: req_id_owned,
+                        sdp: answer_sdp,
+                    };
+                    if let Some(ref ch) = ctx.channel {
+                        send_encrypted_mux_ws_only(state, sink, &peer_id, ch, &resp).await;
+                    }
+                }
+                Err(err) => {
+                    let resp = RemoteMuxServerMsg::Error {
+                        req_id: req_id_owned,
+                        code: "rtc_offer_failed".to_owned(),
+                        message: err.to_string(),
+                    };
+                    if let Some(ref ch) = ctx.channel {
+                        send_encrypted_mux_ws_only(state, sink, &peer_id, ch, &resp).await;
+                    }
+                }
+            }
+            return;
+        }
+        RemoteMuxClientMsg::RtcIceCandidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            if let Some(ref rtc) = ctx.rtc {
+                rtc.add_ice_candidate(candidate.clone(), sdp_mid.clone(), *sdp_mline_index)
+                    .await;
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let responses = dispatch_mux_message(state, &mut ctx.session, client_msg).await;
-    if let Some(ctx_after) = peers.get(&peer_id)
-        && let Some(ref ch) = ctx_after.channel
-    {
+    if let Some(ctx_after) = peers.get(&peer_id) {
         for resp in &responses {
-            send_encrypted_mux(state, sink, &peer_id, ch, resp).await;
+            send_encrypted_mux(state, sink, &peer_id, ctx_after, resp).await;
         }
     }
 }
@@ -560,10 +759,8 @@ async fn forward_bridge_event(
                 threads,
             };
             for (peer_id, ctx) in peers.iter() {
-                if ctx.session.is_authenticated()
-                    && let Some(ref ch) = ctx.channel
-                {
-                    send_encrypted_mux(state, sink, peer_id, ch, &msg).await;
+                if ctx.session.is_authenticated() {
+                    send_encrypted_mux(state, sink, peer_id, ctx, &msg).await;
                 }
             }
         }
@@ -582,9 +779,6 @@ async fn forward_bridge_event(
                 if !ctx.session.is_authenticated() {
                     continue;
                 }
-                let Some(ref ch) = ctx.channel else {
-                    continue;
-                };
                 if ctx.session.subscribed_thread_id.as_deref() == Some(thread_id.as_str())
                     && let Some(ref snap) = snapshot
                 {
@@ -592,16 +786,44 @@ async fn forward_bridge_event(
                         req_id: String::new(),
                         snapshot: snap.clone(),
                     };
-                    send_encrypted_mux(state, sink, peer_id, ch, &snap_msg).await;
+                    send_encrypted_mux(state, sink, peer_id, ctx, &snap_msg).await;
                 }
-                send_encrypted_mux(state, sink, peer_id, ch, &threads_msg).await;
+                send_encrypted_mux(state, sink, peer_id, ctx, &threads_msg).await;
                 if has_pending_approval {
                     let notice = RemoteMuxServerMsg::Notice {
                         kind: "approval_needed".to_owned(),
                         message: "Pending approval on host thread".to_owned(),
                         thread_id: Some(thread_id.clone()),
                     };
-                    send_encrypted_mux(state, sink, peer_id, ch, &notice).await;
+                    send_encrypted_mux(state, sink, peer_id, ctx, &notice).await;
+                }
+            }
+        }
+        RemoteBridgeEvent::TerminalOutput { terminal_id, data } => {
+            for (peer_id, ctx) in peers.iter() {
+                if ctx.session.is_authenticated() && ctx.session.terminal_ids.contains(&terminal_id)
+                {
+                    let msg = RemoteMuxServerMsg::TerminalOutput {
+                        terminal_id: terminal_id.clone(),
+                        data: data.clone(),
+                    };
+                    send_encrypted_mux(state, sink, peer_id, ctx, &msg).await;
+                }
+            }
+        }
+        RemoteBridgeEvent::TerminalExited {
+            terminal_id,
+            exit_code,
+            reason,
+        } => {
+            for (peer_id, ctx) in peers.iter_mut() {
+                if ctx.session.is_authenticated() && ctx.session.terminal_ids.remove(&terminal_id) {
+                    let msg = RemoteMuxServerMsg::TerminalExited {
+                        terminal_id: terminal_id.clone(),
+                        exit_code,
+                        reason: reason.clone(),
+                    };
+                    send_encrypted_mux(state, sink, peer_id, ctx, &msg).await;
                 }
             }
         }

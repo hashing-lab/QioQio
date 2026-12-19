@@ -31,6 +31,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 tracing = { workspace = true }
 url = "2.5"
 uuid = { workspace = true }
+webrtc = "0.14"
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseAndScrubPairingUrl } from "../adapters/hashFragment";
+import { parseAndScrubPairingUrl, parsePairingInput } from "../adapters/hashFragment";
 
 describe("hashFragment pairing & security scrubbing", () => {
   it("parses #v=2 relay fragment and immediately scrubs hash via history.replaceState", () => {
@@ -54,5 +54,39 @@ describe("hashFragment pairing & security scrubbing", () => {
 
     expect(parsed.mode).toBeNull();
     expect(replaceState).not.toHaveBeenCalled();
+  });
+
+  it("parses pasted 6-digit codes, direct #p= links, and full relay links", () => {
+    const code = parsePairingInput("482 910", "http://192.168.1.10:8788");
+    expect(code).toEqual({
+      mode: "direct",
+      hostId: "",
+      pairId: "482910",
+      bootstrapSecretHex: "",
+      baseUrl: "http://192.168.1.10:8788",
+    });
+
+    const directLink = parsePairingInput(
+      "http://192.168.1.10:8788/#p=pair-abc123",
+      "http://localhost:8788"
+    );
+    expect(directLink).toEqual({
+      mode: "direct",
+      hostId: "",
+      pairId: "pair-abc123",
+      bootstrapSecretHex: "",
+      baseUrl: "http://192.168.1.10:8788",
+    });
+
+    const bs = "f".repeat(64);
+    const relayLink = parsePairingInput(
+      `https://qioqio-remote.hashing.cn/#v=2&h=host-01&p=pair-01&bs=${bs}`,
+      "http://localhost:8788"
+    );
+    expect(relayLink?.mode).toBe("relay");
+    expect(relayLink?.baseUrl).toBe("https://qioqio-remote.hashing.cn");
+    expect(relayLink?.hostId).toBe("host-01");
+    expect(relayLink?.pairId).toBe("pair-01");
+    expect(relayLink?.bootstrapSecretHex).toBe(bs);
   });
 });

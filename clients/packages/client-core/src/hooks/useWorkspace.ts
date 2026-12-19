@@ -1,4 +1,8 @@
-import type { RemoteCreateThreadRequest, RemoteSearchKind } from "@qioqio/protocol";
+import type {
+  RemoteApprovalDecision,
+  RemoteCreateThreadRequest,
+  RemoteSearchKind,
+} from "@qioqio/protocol";
 import { useCallback, useSyncExternalStore } from "react";
 import type { QioClient } from "../client/QioClient.js";
 import type { WorkspaceState } from "../stores/workspaceStore.js";
@@ -14,6 +18,17 @@ export interface UseWorkspaceResult extends WorkspaceState {
   ) => Promise<boolean>;
   createThread: (req: RemoteCreateThreadRequest) => Promise<boolean>;
   selectThread: (threadId: string | null) => Promise<void>;
+  updateThreadMeta: (
+    threadId: string,
+    update: { title?: string | null; pinned?: boolean | null; archived?: boolean | null }
+  ) => Promise<boolean>;
+  deleteThread: (threadId: string) => Promise<boolean>;
+  refreshPendingApprovals: () => Promise<boolean>;
+  resolveApprovalForThread: (
+    threadId: string,
+    cardId: string,
+    decision: RemoteApprovalDecision
+  ) => Promise<boolean>;
 }
 
 export function useWorkspace(client: QioClient): UseWorkspaceResult {
@@ -41,6 +56,26 @@ export function useWorkspace(client: QioClient): UseWorkspaceResult {
     (threadId: string | null) => client.selectThread(threadId),
     [client]
   );
+  const updateThreadMeta = useCallback(
+    (
+      threadId: string,
+      update: { title?: string | null; pinned?: boolean | null; archived?: boolean | null }
+    ) => client.updateThreadMeta(threadId, update),
+    [client]
+  );
+  const deleteThread = useCallback(
+    (threadId: string) => client.deleteThread(threadId),
+    [client]
+  );
+  const refreshPendingApprovals = useCallback(
+    () => client.refreshPendingApprovals(),
+    [client]
+  );
+  const resolveApprovalForThread = useCallback(
+    (threadId: string, cardId: string, decision: RemoteApprovalDecision) =>
+      client.resolveApproval(threadId, cardId, decision),
+    [client]
+  );
 
   return {
     ...state,
@@ -49,5 +84,9 @@ export function useWorkspace(client: QioClient): UseWorkspaceResult {
     searchWorkspaceEntries,
     createThread,
     selectThread,
+    updateThreadMeta,
+    deleteThread,
+    refreshPendingApprovals,
+    resolveApprovalForThread,
   };
 }

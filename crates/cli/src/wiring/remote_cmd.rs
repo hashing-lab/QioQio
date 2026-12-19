@@ -54,17 +54,37 @@ pub async fn exec_remote(args: RemoteArgs) -> anyhow::Result<()> {
             web_dist,
             max_rooms,
             max_clients_per_room,
+            turn_domain,
+            turn_secret,
+            turn_stun_port,
+            turn_tls_port,
+            turn_ttl_secs,
         } => {
             let addr: SocketAddr = bind.parse()?;
             let web_dist_dir = web_dist
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| qioqio_daemon::static_web::validate_web_dist_dir(&p))
                 .transpose()?;
+            let turn_config = match (turn_domain, turn_secret) {
+                (Some(domain), Some(secret)) => qioqio_daemon::TurnRestConfig::new(
+                    domain,
+                    secret,
+                    turn_stun_port,
+                    turn_tls_port,
+                    turn_ttl_secs,
+                ),
+                _ => None,
+            };
+            let turn_desc = turn_config.as_ref().map_or_else(
+                || "disabled".to_owned(),
+                |t| format!("enabled (stun:{}:{} / turns:{}:{})", t.domain, t.stun_port, t.domain, t.turns_port),
+            );
             let cfg = RelayServerConfig {
                 serve_pwa: !no_pwa,
                 web_dist_dir: web_dist_dir.clone(),
                 max_rooms: max_rooms.max(1),
                 max_clients_per_room: max_clients_per_room.max(1),
+                turn_config,
                 ..RelayServerConfig::default()
             };
             let server = RelayServer::bind_with_config(addr, cfg).await?;
@@ -82,7 +102,8 @@ pub async fn exec_remote(args: RemoteArgs) -> anyhow::Result<()> {
                  - Static PWA shell : {shell_desc} (GET /)\n\
                  - Health endpoint  : http://{bound}/api/relay/health\n\
                  - Relay v2 WS      : ws://{bound}/relay/v2/<host_id>?role=host|client\n\
-                 - Tip              : Terminate HTTPS/WSS in front with Caddy or Nginx for public mobile access."
+                 - NAT coturn ICE   : {turn_desc}\n\
+                 - Tip              : Terminate HTTPS/WSS in front with Caddy, HAProxy, or Nginx for public mobile access."
             );
             let task = tokio::spawn(async move { server.serve().await });
             let _ = tokio::signal::ctrl_c().await;

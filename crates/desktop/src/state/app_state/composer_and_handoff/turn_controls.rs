@@ -213,7 +213,9 @@ impl DesktopStore {
             handle.cancel();
             self.disconnect_children(thread_id, &turn_id);
         }
-        if let Some(bridge) = &self.active_harness_bridge {
+        if self.active_thread_id.as_deref() == Some(thread_id)
+            && let Some(bridge) = &self.active_harness_bridge
+        {
             let _ = bridge.cancel_current_turn(None);
         }
         if let Some(items) = self.timelines.get_mut(thread_id) {

@@ -7,15 +7,18 @@ import {
 } from "@qioqio/protocol";
 import {
   type CryptoAdapter,
+  type RtcIceServerInit,
   SOCKET_OPEN,
   type SocketHandle,
   type TimerAdapter,
   type TransportAdapter,
+  type WebRtcAdapter,
   defaultTimerAdapter,
 } from "../adapters/types.js";
 import { E2eeChannel, deriveChannel, generateKeypair, randomPeerId } from "../crypto/e2ee.js";
 import { hexToBytes, utf8Encode } from "../crypto/encoding.js";
 import { computeBackoffDelayMs, normalizeWsBaseUrl } from "./backoff.js";
+import { RelayRtcUpgrade } from "./relayRtcUpgrade.js";
 import type { MuxTransportCallbacks, MuxTransportHandle, RelayPairCallbacks } from "./types.js";
 
 export interface RelayDeviceTransportOptions {
@@ -25,6 +28,7 @@ export interface RelayDeviceTransportOptions {
   deviceToken: string;
   transport: TransportAdapter;
   crypto: CryptoAdapter;
+  webrtc?: WebRtcAdapter;
   timers?: TimerAdapter;
   callbacks: MuxTransportCallbacks;
   random?: () => number;
@@ -48,6 +52,8 @@ export class RelayE2eeTransport implements MuxTransportHandle {
   private readonly timers: TimerAdapter;
   private socket: SocketHandle | null = null;
   private channel: E2eeChannel | null = null;
+  private rtcUpgrade: RelayRtcUpgrade | null = null;
+  private latestIceServers: RtcIceServerInit[] = [];
   private reconnectTimer: unknown = null;
   private attempt = 0;
   private closed = false;
@@ -83,6 +89,23 @@ export class RelayE2eeTransport implements MuxTransportHandle {
   }
 
   async sendMux(msg: RemoteMuxClientMsg): Promise<boolean> {
+    if (!this.channel) return false;
+    const envelope = await this.channel.encryptJson(msg);
+    if (
+      msg.type !== "rtc_offer" &&
+      msg.type !== "rtc_ice_candidate" &&
+      this.rtcUpgrade?.trySendEncrypted(JSON.stringify(envelope))
+    ) {
+      return true;
+    }
+    if (!this.socket || this.socket.readyState !== SOCKET_OPEN) {
+      return false;
+    }
+    this.socket.send(JSON.stringify({ relay: "forward", payload: envelope }));
+    return true;
+  }
+
+  private async sendMuxWsOnly(msg: RemoteMuxClientMsg): Promise<boolean> {
     if (!this.socket || this.socket.readyState !== SOCKET_OPEN || !this.channel) {
       return false;
     }
@@ -99,6 +122,10 @@ export class RelayE2eeTransport implements MuxTransportHandle {
   }
 
   private tearDownSocket(): void {
+    if (this.rtcUpgrade) {
+      this.rtcUpgrade.close();
+      this.rtcUpgrade = null;
+    }
     if (this.socket) {
       this.socket.onopen = null;
       this.socket.onmessage = null;
@@ -152,6 +179,7 @@ export class RelayE2eeTransport implements MuxTransportHandle {
       const wire = parsedWire.data;
 
       if (wire.relay === "host_online") {
+        this.latestIceServers = wire.ice_servers ?? [];
         this.opts.callbacks.onHostOnline?.();
         this.opts.callbacks.onHandshaking?.();
         keypair = generateKeypair(this.opts.crypto);
@@ -169,6 +197,10 @@ export class RelayE2eeTransport implements MuxTransportHandle {
         return;
       }
       if (wire.relay === "host_offline") {
+        if (this.rtcUpgrade) {
+          this.rtcUpgrade.close();
+          this.rtcUpgrade = null;
+        }
         this.channel = null;
         this.connected = false;
         this.opts.callbacks.onHostOffline?.();
@@ -218,19 +250,7 @@ export class RelayE2eeTransport implements MuxTransportHandle {
         return;
       }
 
-      if (!this.channel) return;
-      try {
-        const plain = await this.channel.decryptJson(wire.payload);
-        const parsedMux = parseServerMuxMsg(plain);
-        if (parsedMux.ok) {
-          this.opts.callbacks.onServerMsg(parsedMux.data);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.opts.callbacks.onError?.(`E2EE frame verification failed: ${msg}`);
-        this.tearDownSocket();
-        this.scheduleReconnect(msg);
-      }
+      await this.handleEncryptedEnvelope(wire.payload);
     };
 
     sock.onerror = () => {
@@ -238,6 +258,10 @@ export class RelayE2eeTransport implements MuxTransportHandle {
     };
 
     sock.onclose = (ev) => {
+      if (this.rtcUpgrade) {
+        this.rtcUpgrade.close();
+        this.rtcUpgrade = null;
+      }
       this.channel = null;
       this.connected = false;
       this.socket = null;
@@ -245,6 +269,33 @@ export class RelayE2eeTransport implements MuxTransportHandle {
         this.scheduleReconnect(ev.reason || "socket_closed");
       }
     };
+  }
+
+  private async handleEncryptedEnvelope(payload: unknown): Promise<void> {
+    if (!this.channel) return;
+    try {
+      const plain = await this.channel.decryptJson(payload);
+      const parsedMux = parseServerMuxMsg(plain);
+      if (!parsedMux.ok) return;
+      if (this.rtcUpgrade && (await this.rtcUpgrade.handleSignal(parsedMux.data))) {
+        return;
+      }
+      if (parsedMux.data.type === "auth_ok" && this.opts.webrtc && !this.rtcUpgrade) {
+        this.rtcUpgrade = new RelayRtcUpgrade({
+          adapter: this.opts.webrtc,
+          sendSignal: (m) => this.sendMuxWsOnly(m),
+          onEncryptedFrame: (env) => this.handleEncryptedEnvelope(env),
+          onPathChange: (path) => this.opts.callbacks.onTransportPath?.(path),
+        });
+        void this.rtcUpgrade.start(this.latestIceServers);
+      }
+      this.opts.callbacks.onServerMsg(parsedMux.data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.opts.callbacks.onError?.(`E2EE frame verification failed: ${msg}`);
+      this.tearDownSocket();
+      this.scheduleReconnect(msg);
+    }
   }
 }
 

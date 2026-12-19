@@ -440,25 +440,23 @@ pub fn render_sidebar(
                 .child({
                     let pal_pop = *palette;
                     let st_more_remote = app_state.clone();
-                    let remote_active = active_mode == PrimaryMode::RemoteAccess;
+                    let remote_modal_open = store.remote_access_modal_open;
                     let remote_trailing: Option<SharedString> = if remote_hub_pending > 0 {
                         Some(
                             match locale {
-                                Locale::ZhCn => format!("待审批 {remote_hub_pending}"),
+                                Locale::ZhCn => format!("新设备 {remote_hub_pending}"),
                                 Locale::EnUs => format!("Pending {remote_hub_pending}"),
                             }
                             .into(),
                         )
-                    } else if remote_hub_live {
-                        Some(tr(locale, "Running", "运行中").into())
                     } else {
                         None
                     };
                     FloatingPopover::new("sb-more-popover")
                         .full_width()
                         .placement(Placement::Right)
-                        .align(Align::Start)
-                        .offset(px(8.0))
+                        .align(Align::Center)
+                        .offset(px(16.0))
                         .trigger(
                             crate::ui::controls::control_button(
                                 "sb-more",
@@ -468,7 +466,7 @@ pub fn render_sidebar(
                             )
                             .w_full()
                             .accessibility_label(tr(locale, "More", "更多"))
-                            .selected(remote_active)
+                            .selected(remote_modal_open)
                             .child(
                                 h_flex()
                                     .w_full()
@@ -525,7 +523,7 @@ pub fn render_sidebar(
                                 style_floating_bubble(
                                     v_flex()
                                         .id("sb-more-menu")
-                                        .w(px(220.0))
+                                        .w(px(168.0))
                                         .p(px(FLOATING_BUBBLE_PADDING))
                                         .gap(px(2.0))
                                         .child(bubble_menu_row(
@@ -533,31 +531,19 @@ pub fn render_sidebar(
                                             Some(
                                                 Icon::new(LucideIcon::Smartphone)
                                                     .size(pal_pop.controls.icon_sm)
-                                                    .text_color(if remote_active {
-                                                        pal_pop.accent
-                                                    } else {
-                                                        pal_pop.text_secondary
-                                                    })
+                                                    .text_color(pal_pop.text_secondary)
                                                     .into_any_element(),
                                             ),
                                             tr(locale, "Remote Access", "远程访问"),
                                             trailing,
                                             None,
-                                            remote_active,
+                                            false,
                                             None,
                                             &pal_pop,
                                             move |window, cx| {
                                                 st_remote.update(cx, |s, cx| {
-                                                    if s.store.primary_mode
-                                                        != PrimaryMode::RemoteAccess
-                                                    {
-                                                        s.store.navigate_to_mode(
-                                                            PrimaryMode::RemoteAccess,
-                                                            timeline_scroll_y,
-                                                            false,
-                                                        );
-                                                        cx.notify();
-                                                    }
+                                                    s.store.remote_access_modal_open = true;
+                                                    cx.notify();
                                                 });
                                                 pop.update(cx, |p, cx| p.dismiss(window, cx));
                                             },

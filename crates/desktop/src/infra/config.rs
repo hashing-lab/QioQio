@@ -301,27 +301,47 @@ pub struct DesktopConfig {
     pub remote_hub: RemoteHubDesktopSettings,
 }
 
-/// Persistent non-secret configuration for the Desktop Mobile/Browser Companion Hub & E2EE Relay.
+/// Default hosted public remote service URL used when no custom server is configured.
+pub const DEFAULT_PUBLIC_REMOTE_URL: &str = "https://qioqio-remote.hashing.cn";
+
+/// Persistent non-secret configuration for Desktop Remote Access.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteHubDesktopSettings {
     /// Local loopback HTTP/WS bind port (default `8788`).
     pub bind_port: u16,
-    /// Optional public or self-hosted `qioqio-relay` base URL (e.g. `https://relay.example.com`).
+    /// Legacy LAN toggle (kept for backwards-compatible config deserialization).
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// Optional custom remote service URL (defaults to [`DEFAULT_PUBLIC_REMOTE_URL`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
-    /// Stable public host room identifier for Relay v2 (auto-generated once; never secret).
+    /// Stable public host room identifier (auto-generated once; never secret).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<String>,
-    /// Explicit local directories remote companion clients are allowed to browse (empty by default).
+    /// Explicit local directories remote clients are allowed to browse (empty by default).
     #[serde(default)]
     pub allowed_browse_roots: Vec<String>,
+}
+
+impl RemoteHubDesktopSettings {
+    /// Returns the configured custom server URL, or [`DEFAULT_PUBLIC_REMOTE_URL`] if unset.
+    #[must_use]
+    pub fn effective_relay_url(&self) -> String {
+        self.relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PUBLIC_REMOTE_URL)
+            .to_owned()
+    }
 }
 
 impl Default for RemoteHubDesktopSettings {
     fn default() -> Self {
         Self {
             bind_port: 8788,
+            allow_lan: false,
             relay_url: None,
             host_id: None,
             allowed_browse_roots: Vec::new(),

@@ -4,10 +4,31 @@ import {
   type UseWorkspaceResult,
 } from "@qioqio/client-core";
 import type { DeviceRole } from "@qioqio/protocol";
-import { Archive, RotateCcw, Send, Square } from "lucide-react";
+import {
+  ArrowUp,
+  Bot,
+  CheckSquare,
+  Compass,
+  FolderGit2,
+  Gauge,
+  GitBranch,
+  RotateCcw,
+  Shield,
+  Sparkles,
+  Square,
+} from "lucide-react";
 import { useEffect, useRef } from "react";
 import { DEFAULT_SLASH_COMMANDS } from "../../adapters/createBrowserClient";
-import { PastePillsRow, TriggerPopover } from "../shared/ComposerPillsAndPopovers";
+import { useUiPrefs } from "../../hooks/useThemeAndLocale";
+import {
+  ContextChipsRow,
+  PastePillsRow,
+  TriggerPopover,
+} from "../shared/ComposerPillsAndPopovers";
+import { ContextRingPopover } from "../shared/ContextRingPopover";
+import { ModelPickerPopover } from "../shared/ModelPickerPopover";
+import { QueueTray } from "../shared/QueueTray";
+import { FloatingSelect } from "../ui/FloatingMenu";
 
 export interface DesktopComposerProps {
   threadId: string;
@@ -15,6 +36,19 @@ export interface DesktopComposerProps {
   activeThread: UseActiveThreadResult;
   workspace: UseWorkspaceResult;
   composer: UseComposerResult;
+  centered?: boolean;
+  onOpenRewind?: () => void;
+}
+
+function normalizeAgentValue(agentBackend: string | undefined): string {
+  const lower = (agentBackend ?? "").trim().toLowerCase();
+  if (!lower || lower === "qioqio" || lower === "native") return "native";
+  if (lower.includes("claude")) return "claude_code";
+  if (lower.includes("codex")) return "codex";
+  if (lower.includes("antigravity")) return "antigravity";
+  if (lower.includes("zcode")) return "zcode";
+  if (lower === "pi" || lower === "pi_agent") return "pi_agent";
+  return lower;
 }
 
 export function DesktopComposer({
@@ -23,11 +57,16 @@ export function DesktopComposer({
   activeThread,
   workspace,
   composer,
+  centered = false,
+  onOpenRewind,
 }: DesktopComposerProps) {
+  const { t } = useUiPrefs();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const canInteract = role === "operator" || role === "admin";
   const summary = activeThread.snapshot?.thread;
   const catalog = workspace.catalog;
+  const queuedMessages = activeThread.snapshot?.queued_messages ?? [];
+  const nextSuggestion = activeThread.snapshot?.next_suggestion ?? null;
 
   useEffect(() => {
     if (composer.trigger?.kind === "mention") {
@@ -39,7 +78,6 @@ export function DesktopComposer({
     (item): item is Extract<typeof item, { kind: "user_message" }> =>
       item.kind === "user_message"
   );
-  const lastUserMsg = userMessages[userMessages.length - 1];
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -76,147 +114,230 @@ export function DesktopComposer({
   };
 
   const workModes = catalog?.work_modes?.length ? catalog.work_modes : ["act", "plan", "auto"];
+  const scenarioOptions = (
+    catalog?.scenarios?.length ? catalog.scenarios : [{ id: "minimal", label: "Minimal" }]
+  ).map((s) => ({ value: s.id, label: s.label }));
+  const modeOptions = workModes.map((m) => ({
+    value: m,
+    label: m === "act" ? "Act" : m === "plan" ? "Plan" : m === "auto" ? "Auto" : m,
+  }));
+  const agentOptions = (catalog?.agents ?? [])
+    .filter((a) => a.available)
+    .map((a) => ({ value: a.id, label: a.label }));
+  const effortOptions = (
+    catalog?.reasoning_efforts?.length
+      ? catalog.reasoning_efforts
+      : ["low", "medium", "high", "max"]
+  ).map((e) => ({
+    value: e,
+    label: e.charAt(0).toUpperCase() + e.slice(1),
+  }));
+
+  const hasText =
+    composer.text.trim().length > 0 || composer.pills.length > 0 || composer.chips.length > 0;
+  const activeBranch = summary?.worktree_branch || summary?.project_branch || "";
+  const isWorktree = summary?.workspace_strategy === "worktree";
 
   return (
-    <div className="border-t border-[var(--qio-line)] bg-[var(--qio-surface)] px-4 py-3">
-      <div className="max-w-3xl mx-auto relative">
+    <div className={centered ? "w-full max-w-[740px] mx-auto px-4" : "px-4 sm:px-8 pb-4 pt-1"}>
+      <div className={centered ? "relative" : "max-w-[780px] mx-auto relative"}>
+        {nextSuggestion && canInteract && !summary?.is_streaming && (
+          <div className="mb-2 flex justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                composer.setText(nextSuggestion);
+                textareaRef.current?.focus();
+              }}
+              className="max-w-full rounded-full border border-[var(--qio-line)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)] px-3 py-1 text-[var(--qio-font-xs)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1.5 shadow-[var(--qio-shadow-card)] cursor-pointer transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
+              <span className="truncate">{nextSuggestion}</span>
+            </button>
+          </div>
+        )}
+
+        <QueueTray
+          messages={queuedMessages}
+          canInteract={canInteract}
+          onAction={(action, msgId) => void activeThread.manageQueue(action, msgId)}
+        />
+
         <TriggerPopover
           trigger={composer.trigger}
           searchEntries={workspace.searchEntries}
           slashCommands={DEFAULT_SLASH_COMMANDS}
-          onSelectMention={(name) => composer.applyMention(name)}
+          onSelectMention={(name, entry) => {
+            composer.applyMention(name);
+            if (entry) {
+              composer.addChip({
+                kind: entry.kind,
+                label: entry.name,
+                detail: entry.description ?? "",
+              });
+            }
+          }}
           onSelectSlash={(cmd) => composer.applySlashCommand(cmd)}
         />
 
         <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
+        <ContextChipsRow chips={composer.chips} onRemoveChip={composer.removeChip} />
 
-        <div className="rounded-2xl border border-[var(--qio-line)] bg-[var(--qio-raised)] p-2.5 focus-within:border-[var(--qio-focus)] transition-colors">
-          <textarea
-            ref={textareaRef}
-            rows={2}
-            disabled={!canInteract}
-            value={composer.text}
-            onChange={(e) => composer.setText(e.target.value, e.target.selectionStart ?? undefined)}
-            onSelect={(e) => composer.updateCursor(e.currentTarget.selectionStart ?? 0)}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={
-              canInteract
-                ? "Message QioQio… (Enter sends, Shift+Enter newline, @ file/skill, / command)"
-                : "Read-only viewer role cannot send prompts"
-            }
-            className="w-full resize-none bg-transparent text-sm text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none max-h-48 qio-scrollbar"
-          />
-
-          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--qio-line)]/60 flex-wrap">
-            <div className="flex items-center gap-1.5 flex-wrap text-xs">
-              <select
-                aria-label="Scenario"
-                disabled={!canInteract}
-                value={summary?.scenario ?? catalog?.default_scenario ?? "minimal"}
-                onChange={(e) => void activeThread.setThreadConfig({ scenario: e.target.value })}
-                className="rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)] px-2 py-1 text-xs text-[var(--qio-text)]"
-              >
-                {(catalog?.scenarios?.length
-                  ? catalog.scenarios
-                  : [{ id: "minimal", label: "minimal" }]
-                ).map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Work Mode"
-                disabled={!canInteract}
-                value={summary?.work_mode ?? "act"}
-                onChange={(e) => void activeThread.setThreadConfig({ work_mode: e.target.value })}
-                className="rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)] px-2 py-1 text-xs text-[var(--qio-text)] font-mono"
-              >
-                {workModes.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-
-              {catalog && catalog.models.length > 0 && (
-                <select
-                  aria-label="Model"
-                  disabled={!canInteract}
-                  value={summary?.model_id ?? ""}
-                  onChange={(e) => void activeThread.setThreadConfig({ model_id: e.target.value })}
-                  className="rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)] px-2 py-1 text-xs text-[var(--qio-text)] max-w-[160px]"
+        <div className="rounded-[16px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] overflow-hidden focus-within:border-[var(--qio-focus)] transition-colors">
+          {/* Top Workspace Shelf */}
+          {summary && (summary.project_name || activeBranch || (summary.task_total ?? 0) > 0) && (
+            <div className="px-3.5 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-raised)]/55 flex items-center justify-between gap-2 text-[var(--qio-font-micro)] text-[var(--qio-secondary)] flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                {summary.project_name && (
+                  <span className="inline-flex items-center gap-1 font-medium text-[var(--qio-text)] truncate">
+                    <FolderGit2 className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
+                    <span className="truncate">{summary.project_name}</span>
+                  </span>
+                )}
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono ${
+                    isWorktree
+                      ? "bg-[var(--qio-accent-soft)] text-[var(--qio-accent)]"
+                      : "bg-[var(--qio-sunken)] text-[var(--qio-secondary)]"
+                  }`}
                 >
-                  {catalog.models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              )}
-
-              {catalog && catalog.agents.length > 0 && (
-                <select
-                  aria-label="Agent"
-                  disabled={!canInteract}
-                  value={summary?.agent_backend ?? "native"}
-                  onChange={(e) =>
-                    void activeThread.setThreadConfig({ agent_backend: e.target.value })
-                  }
-                  className="rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)] px-2 py-1 text-xs text-[var(--qio-text)]"
-                >
-                  {catalog.agents.map((a) => (
-                    <option key={a.id} value={a.id} disabled={!a.available}>
-                      {a.label}
-                    </option>
-                  ))}
-                </select>
+                  {isWorktree ? t("Worktree", "独立分支") : t("Local", "本地")}
+                </span>
+                {activeBranch && (
+                  <span className="inline-flex items-center gap-1 font-mono text-[var(--qio-muted)] truncate">
+                    <GitBranch className="w-3 h-3 shrink-0" />
+                    <span className="truncate max-w-[160px]">{activeBranch}</span>
+                  </span>
+                )}
+              </div>
+              {(summary.task_total ?? 0) > 0 && (
+                <span className="inline-flex items-center gap-1 font-mono text-[var(--qio-secondary)] shrink-0">
+                  <CheckSquare className="w-3 h-3 text-[var(--qio-accent)]" />
+                  <span>
+                    {summary.task_done ?? 0}/{summary.task_total}
+                  </span>
+                </span>
               )}
             </div>
+          )}
 
-            <div className="flex items-center gap-1.5">
-              {canInteract && lastUserMsg && (
+          <div className="px-3.5 pt-3 pb-2.5">
+            <textarea
+              ref={textareaRef}
+              rows={centered ? 3 : 2}
+              disabled={!canInteract}
+              value={composer.text}
+              onChange={(e) => composer.setText(e.target.value, e.target.selectionStart ?? undefined)}
+              onSelect={(e) => composer.updateCursor(e.currentTarget.selectionStart ?? 0)}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder={
+                canInteract
+                  ? t(
+                      "Message QioQio… (Enter sends, Shift+Enter newline, @ file/skill, / command)",
+                      "给 QioQio 发消息…（Enter 发送，Shift+Enter 换行，@ 引用文件/技能，/ 斜杠命令）"
+                    )
+                  : t("Read-only viewer role cannot send prompts", "只读查看者角色无法发送消息")
+              }
+              className="w-full resize-none bg-transparent text-[var(--qio-font-body)] leading-relaxed text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none max-h-52 qio-scrollbar"
+            />
+
+            <div className="flex items-center justify-between gap-2 pt-2 mt-1 border-t border-[var(--qio-line-subtle)] flex-wrap">
+              <div className="flex items-center gap-0.5 flex-wrap">
+                {agentOptions.length > 1 && (
+                  <FloatingSelect
+                    ariaLabel={t("Agent Runtime", "代理运行时")}
+                    disabled={!canInteract}
+                    value={normalizeAgentValue(summary?.agent_backend)}
+                    options={agentOptions}
+                    leading={<Bot className="w-3.5 h-3.5" />}
+                    onChange={(v) => void activeThread.setThreadConfig({ agent_backend: v })}
+                  />
+                )}
+
+                <ModelPickerPopover
+                  models={catalog?.models ?? []}
+                  value={summary?.model_id ?? ""}
+                  disabled={!canInteract}
+                  onChange={(v) => void activeThread.setThreadConfig({ model_id: v })}
+                />
+
+                <FloatingSelect
+                  ariaLabel={t("Reasoning Effort", "推理强度")}
+                  disabled={!canInteract}
+                  value={summary?.reasoning_effort ?? "high"}
+                  options={effortOptions}
+                  leading={<Gauge className="w-3.5 h-3.5" />}
+                  onChange={(v) => void activeThread.setThreadConfig({ reasoning_effort: v })}
+                />
+
+                <FloatingSelect
+                  ariaLabel={t("Scenario", "场景")}
+                  disabled={!canInteract}
+                  value={summary?.scenario ?? catalog?.default_scenario ?? "minimal"}
+                  options={scenarioOptions}
+                  leading={<Compass className="w-3.5 h-3.5" />}
+                  onChange={(v) => void activeThread.setThreadConfig({ scenario: v })}
+                />
+
+                <FloatingSelect
+                  ariaLabel={t("Work Mode", "执行挡位")}
+                  disabled={!canInteract}
+                  value={summary?.work_mode ?? "act"}
+                  options={modeOptions}
+                  leading={<Shield className="w-3.5 h-3.5" />}
+                  onChange={(v) => void activeThread.setThreadConfig({ work_mode: v })}
+                />
+              </div>
+
+              <div className="flex items-center gap-1">
+                <ContextRingPopover
+                  summary={summary}
+                  canInteract={canInteract}
+                  onCompact={() => void activeThread.compactThread()}
+                />
+
+                {userMessages.length > 0 && canInteract && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenRewind
+                        ? onOpenRewind()
+                        : void activeThread.rewindThread(
+                            userMessages[userMessages.length - 1]!.id,
+                            false
+                          )
+                    }
+                    title={t("Time-Machine Rewind", "时间机器回退")}
+                    aria-label={t("Rewind", "回退")}
+                    className="h-[var(--qio-control-compact-h)] px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-font-xs)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {summary?.is_streaming && canInteract && (
+                  <button
+                    type="button"
+                    onClick={() => void activeThread.cancelTurn()}
+                    aria-label={t("Stop turn", "停止生成")}
+                    title={t("Stop generation", "停止生成")}
+                    className="w-8 h-8 rounded-full bg-[var(--qio-danger)] text-white inline-flex items-center justify-center hover:opacity-90 transition-opacity cursor-pointer"
+                  >
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => void activeThread.rewindThread(lastUserMsg.id, false)}
-                  title="Rewind to last user message"
-                  className="px-2 py-1 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)] text-xs text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1 cursor-pointer"
+                  disabled={!canInteract || !hasText}
+                  onClick={() => void composer.submit()}
+                  aria-label={t("Send message", "发送消息")}
+                  title={t("Send (Enter)", "发送 (Enter)")}
+                  className="w-8 h-8 rounded-full bg-[var(--qio-accent)] text-[var(--qio-on-accent)] inline-flex items-center justify-center hover:opacity-90 disabled:opacity-35 transition-opacity cursor-pointer"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Rewind</span>
+                  <ArrowUp className="w-4 h-4 stroke-[2.25]" />
                 </button>
-              )}
-              {canInteract && (
-                <button
-                  type="button"
-                  onClick={() => void activeThread.compactThread()}
-                  className="px-2 py-1 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)] text-xs text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Archive className="w-3.5 h-3.5" />
-                  <span>Compact</span>
-                </button>
-              )}
-              {summary?.is_streaming && canInteract && (
-                <button
-                  type="button"
-                  onClick={() => void activeThread.cancelTurn()}
-                  className="px-2.5 py-1 rounded-lg bg-[var(--qio-danger)] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Square className="w-3 h-3 fill-current" />
-                  <span>Stop</span>
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={!canInteract}
-                onClick={() => void composer.submit()}
-                className="px-3 py-1 rounded-lg bg-[var(--qio-accent)] text-[var(--qio-on-accent)] text-xs font-medium inline-flex items-center gap-1 hover:opacity-90 disabled:opacity-45 cursor-pointer"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>Send</span>
-              </button>
+              </div>
             </div>
           </div>
         </div>

@@ -120,18 +120,11 @@ impl DesktopShell {
             .store
             .config
             .remote_hub
-            .relay_url
-            .clone()
-            .unwrap_or_default();
+            .effective_relay_url();
         let remote_relay_url_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder(tr(
-                initial_locale,
-                "https://relay.example.com (zero-knowledge E2EE Relay)",
-                "https://relay.example.com（零知识 E2EE 中继地址）",
-            ));
-            if !saved_relay_url.is_empty() {
-                st.set_value(saved_relay_url, window, cx);
-            }
+            let mut st = InputState::new(window, cx)
+                .placeholder(crate::infra::config::DEFAULT_PUBLIC_REMOTE_URL);
+            st.set_value(saved_relay_url, window, cx);
             st
         });
         let blackboard_note_input = cx.new(|cx| {

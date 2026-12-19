@@ -3,6 +3,7 @@ import { createBrowserCrypto } from "./browserCrypto";
 import { createBrowserNotifications } from "./browserNotifications";
 import { createBrowserStorage } from "./browserStorage";
 import { createBrowserTransport } from "./browserTransport";
+import { createBrowserWebRtc } from "./browserWebRtc";
 
 export const DEFAULT_SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { name: "plan", description: "Switch thread to Plan mode or draft a plan" },
@@ -19,6 +20,7 @@ export function createBrowserQioClient(): QioClient {
     transport: createBrowserTransport(),
     crypto: createBrowserCrypto(),
     storage: createBrowserStorage(),
+    webrtc: createBrowserWebRtc(),
     notifications: createBrowserNotifications((threadId) => {
       void clientRef?.selectThread(threadId);
     }),

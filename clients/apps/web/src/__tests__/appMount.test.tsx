@@ -62,10 +62,11 @@ describe("App mount #fragment security scrubbing", () => {
         hostId: "host-qr1",
         pairId: "pair-qr1",
         bootstrapSecretHex: secret,
+        requestedRole: "admin",
       })
     );
     expect(connectUrls.length).toBe(1);
     expect(connectUrls[0]).not.toContain(secret);
-    expect(screen.getByText(/Establishing E2EE/i)).toBeInTheDocument();
+    expect(screen.getByText(/Connecting to QioQio Desktop/i)).toBeInTheDocument();
   });
 });

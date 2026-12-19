@@ -19,6 +19,9 @@ export const RemoteApprovalDecisionSchema = z.enum([
 ]);
 export type RemoteApprovalDecision = z.infer<typeof RemoteApprovalDecisionSchema>;
 
+export const RemoteQueueActionSchema = z.enum(["remove", "send_now", "clear"]);
+export type RemoteQueueAction = z.infer<typeof RemoteQueueActionSchema>;
+
 export const RemoteSearchKindSchema = z.enum(["file", "skill", "all"]);
 export type RemoteSearchKind = z.infer<typeof RemoteSearchKindSchema>;
 

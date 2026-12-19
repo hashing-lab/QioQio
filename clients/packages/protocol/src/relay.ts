@@ -12,6 +12,13 @@ export const E2eeEnvelopeSchema = z.object({
 });
 export type E2eeEnvelope = z.infer<typeof E2eeEnvelopeSchema>;
 
+export const IceServerConfigSchema = z.object({
+  urls: z.array(z.string()),
+  username: z.string().nullish(),
+  credential: z.string().nullish(),
+});
+export type IceServerConfig = z.infer<typeof IceServerConfigSchema>;
+
 export const RelayV2WireSchema = z.discriminatedUnion("relay", [
   z.object({
     relay: z.literal("forward"),
@@ -25,6 +32,7 @@ export const RelayV2WireSchema = z.discriminatedUnion("relay", [
   z.object({
     relay: z.literal("peer_joined"),
     peer_id: z.string(),
+    ice_servers: z.array(IceServerConfigSchema).optional(),
   }),
   z.object({
     relay: z.literal("peer_left"),
@@ -33,6 +41,7 @@ export const RelayV2WireSchema = z.discriminatedUnion("relay", [
   z.object({
     relay: z.literal("host_online"),
     host_id: z.string(),
+    ice_servers: z.array(IceServerConfigSchema).optional(),
   }),
   z.object({
     relay: z.literal("host_offline"),

@@ -1,3 +1,4 @@
+import type { RemoteContextChip } from "@qioqio/protocol";
 import { type ExternalStore, createExternalStore } from "./createStore.js";
 
 export const PASTE_FOLD_LINE_THRESHOLD = 5;
@@ -27,6 +28,7 @@ export interface SlashCommandDef {
 export interface ThreadComposerDraft {
   text: string;
   pills: PastePill[];
+  chips: RemoteContextChip[];
   history: string[];
   historyIndex: number;
   draftStash: string | null;
@@ -40,6 +42,7 @@ export interface ComposerState {
 const EMPTY_DRAFT: ThreadComposerDraft = {
   text: "",
   pills: [],
+  chips: [],
   history: [],
   historyIndex: -1,
   draftStash: null,
@@ -121,10 +124,13 @@ export interface ComposerStore extends ExternalStore<ComposerState> {
     selectionEnd?: number
   ): PasteOutcome;
   removePill(threadId: string, pillId: string): void;
+  addChip(threadId: string, chip: Omit<RemoteContextChip, "id"> & { id?: string }): void;
+  removeChip(threadId: string, chipId: string): void;
   applyMention(threadId: string, entryName: string): void;
   applySlashCommand(threadId: string, commandName: string): void;
   navigateHistory(threadId: string, direction: "up" | "down"): void;
   submitDraft(threadId: string): string | null;
+  submitDraftWithChips(threadId: string): { text: string; chips: RemoteContextChip[] } | null;
   clearDraft(threadId: string): void;
   reset(): void;
 }
@@ -209,6 +215,29 @@ export function createComposerStore(): ComposerStore {
         pills: cur.pills.filter((p) => p.id !== pillId),
       }));
     },
+    addChip(threadId, chip): void {
+      updateDraft(threadId, (cur) => {
+        if (cur.chips.some((c) => c.kind === chip.kind && c.label === chip.label)) {
+          return cur;
+        }
+        const nextChip: RemoteContextChip = {
+          id: chip.id ?? `chip-${nextPillSeq++}`,
+          kind: chip.kind,
+          label: chip.label,
+          detail: chip.detail ?? "",
+        };
+        return {
+          ...cur,
+          chips: [...cur.chips, nextChip],
+        };
+      });
+    },
+    removeChip(threadId, chipId): void {
+      updateDraft(threadId, (cur) => ({
+        ...cur,
+        chips: cur.chips.filter((c) => c.id !== chipId),
+      }));
+    },
     applyMention(threadId, entryName): void {
       updateDraft(threadId, (cur) => {
         if (!cur.trigger || cur.trigger.kind !== "mention") return cur;
@@ -290,11 +319,16 @@ export function createComposerStore(): ComposerStore {
       });
     },
     submitDraft(threadId): string | null {
+      const payload = this.submitDraftWithChips(threadId);
+      return payload ? payload.text : null;
+    },
+    submitDraftWithChips(threadId): { text: string; chips: RemoteContextChip[] } | null {
       const current = getDraft(threadId);
       const expanded = expandDraftText(current);
       if (expanded.trim().length === 0) {
         return null;
       }
+      const chips = [...current.chips];
       updateDraft(threadId, (cur) => {
         const last = cur.history[cur.history.length - 1];
         const nextHistory =
@@ -304,19 +338,21 @@ export function createComposerStore(): ComposerStore {
         return {
           text: "",
           pills: [],
+          chips: [],
           history: nextHistory,
           historyIndex: -1,
           draftStash: null,
           trigger: null,
         };
       });
-      return expanded;
+      return { text: expanded, chips };
     },
     clearDraft(threadId): void {
       updateDraft(threadId, (cur) => ({
         ...cur,
         text: "",
         pills: [],
+        chips: [],
         historyIndex: -1,
         draftStash: null,
         trigger: null,

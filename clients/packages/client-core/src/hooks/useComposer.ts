@@ -1,3 +1,4 @@
+import type { RemoteContextChip } from "@qioqio/protocol";
 import { useCallback, useSyncExternalStore } from "react";
 import type { QioClient } from "../client/QioClient.js";
 import type { PasteOutcome, ThreadComposerDraft } from "../stores/composerStore.js";
@@ -11,6 +12,8 @@ export interface UseComposerResult extends ThreadComposerDraft {
     selectionEnd?: number
   ) => PasteOutcome;
   removePill: (pillId: string) => void;
+  addChip: (chip: Omit<RemoteContextChip, "id"> & { id?: string }) => void;
+  removeChip: (chipId: string) => void;
   applyMention: (entryName: string) => void;
   applySlashCommand: (commandName: string) => void;
   navigateHistory: (direction: "up" | "down") => void;
@@ -43,6 +46,15 @@ export function useComposer(client: QioClient, threadId: string): UseComposerRes
     (pillId: string) => client.composer.removePill(threadId, pillId),
     [client, threadId]
   );
+  const addChip = useCallback(
+    (chip: Omit<RemoteContextChip, "id"> & { id?: string }) =>
+      client.composer.addChip(threadId, chip),
+    [client, threadId]
+  );
+  const removeChip = useCallback(
+    (chipId: string) => client.composer.removeChip(threadId, chipId),
+    [client, threadId]
+  );
   const applyMention = useCallback(
     (entryName: string) => client.composer.applyMention(threadId, entryName),
     [client, threadId]
@@ -64,6 +76,8 @@ export function useComposer(client: QioClient, threadId: string): UseComposerRes
     updateCursor,
     handlePaste,
     removePill,
+    addChip,
+    removeChip,
     applyMention,
     applySlashCommand,
     navigateHistory,

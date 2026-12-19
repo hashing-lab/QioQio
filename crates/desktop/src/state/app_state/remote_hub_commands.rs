@@ -1,392 +1,43 @@
-//! Command handlers and capability catalog builders for Mobile & Browser Remote Hub RPCs.
+//! Non-intrusive background RPC command handlers for Mobile & Browser Remote Hub.
+//!
+//! Every remote command mutates and dispatches strictly against its target `thread_id` without
+//! changing Desktop's `active_thread_id`, `primary_mode`, navigation stack, composer chips, or
+//! embedded terminal focus.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use chrono::Utc;
 use gpui_kit::Context;
 use qioqio_daemon::{
-    DaemonError, DaemonResult, RemoteAgentOption, RemoteApprovalDecision, RemoteHostCatalog,
-    RemoteModelOption, RemoteScenarioOption, RemoteThreadSummary, fs_browse,
+    DaemonError, DaemonResult, RemoteApprovalDecision, RemoteContextChip, RemoteThreadSummary,
+    fs_browse,
 };
+use uuid::Uuid;
 
 use crate::domain::{
-    ApprovalDecision, CANONICAL_DESKTOP_SCENARIOS, DEFAULT_DESKTOP_SCENARIO_ID, NO_PROJECT_ID,
-    Thread, TimelineItem, ToastLevel, WorkMode, WorkspaceStrategy, scenario_description,
-    scenario_display_label,
+    ApprovalDecision, DEFAULT_DESKTOP_SCENARIO_ID, NO_PROJECT_ID, PlanStatus, Project,
+    SessionStatus, Thread, TimelineItem, WorkMode, WorkspaceStrategy,
+    normalize_desktop_scenario_id, read_project_profile_module_option_overrides,
+    read_project_profile_module_overrides,
 };
-use crate::i18n::tr;
 use crate::infra::config::DesktopConfig;
 use crate::infra::env_check::is_forbidden_abuse_provider_id;
 use crate::infra::git::{
-    compute_canonical_worktree_path, detect_git_branch, git_restore_checkpoint, git_worktree_add,
+    compute_canonical_worktree_path, detect_git_branch, git_worktree_add, inspect_workspace_git,
     resolve_existing_dir,
 };
 use crate::infra::service::AgentBackend;
 use crate::state::remote_bridge::DesktopRemoteCommand;
 
-use super::{AppState, DesktopStore};
-
-/// Returns the canonical wire slug for an [`AgentBackend`].
-#[must_use]
-pub(crate) fn agent_backend_slug(backend: AgentBackend) -> &'static str {
-    match backend {
-        AgentBackend::Native => "native",
-        AgentBackend::AcpClaudeCode => "claude_code",
-        AgentBackend::AcpCodex => "codex",
-        AgentBackend::AcpAntigravity => "antigravity",
-        AgentBackend::AcpZcode => "zcode",
-        AgentBackend::AcpPi => "pi_agent",
-    }
-}
-
-/// Resolves an incoming remote `agent_backend` identifier accepting both canonical slugs
-/// (`"native"`, `"claude_code"`, `"codex"`, `"antigravity"`, `"zcode"`, `"pi_agent"`) and
-/// human-readable `display_name()` labels (`"QioQio"`, `"Claude Code"`, etc.) case-insensitively.
-#[must_use]
-pub(crate) fn resolve_agent_backend_input(raw: &str) -> Option<AgentBackend> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(backend) = AgentBackend::from_alias(trimmed) {
-        return Some(backend);
-    }
-    AgentBackend::ALL
-        .into_iter()
-        .find(|b| b.display_name().eq_ignore_ascii_case(trimmed))
-}
-
-fn parse_work_mode_input(raw: &str) -> DaemonResult<WorkMode> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "act" => Ok(WorkMode::Act),
-        "plan" => Ok(WorkMode::Plan),
-        "auto" => Ok(WorkMode::Auto),
-        other => Err(DaemonError::InvalidTarget(format!(
-            "unsupported work_mode '{other}'"
-        ))),
-    }
-}
-
-/// Collects local (non-remote, non-sentinel) Desktop project root paths.
-#[must_use]
-pub(crate) fn local_project_roots(store: &DesktopStore) -> Vec<String> {
-    store
-        .projects
-        .iter()
-        .filter(|p| !p.is_no_project_sentinel() && !p.is_remote())
-        .map(|p| p.root_path.clone())
-        .collect()
-}
-
-/// Resolves the effective local on-disk working directory for `thread`, if any.
-#[must_use]
-pub(crate) fn resolve_thread_workdir(store: &DesktopStore, thread: &Thread) -> Option<PathBuf> {
-    if thread.project_id == NO_PROJECT_ID {
-        let dir = DesktopConfig::session_scratch_dir(&thread.id);
-        return dir.is_dir().then_some(dir);
-    }
-    let project = store.projects.iter().find(|p| p.id == thread.project_id)?;
-    if project.is_remote() {
-        return None;
-    }
-    let project_root = resolve_existing_dir(&project.root_path);
-    if let WorkspaceStrategy::Worktree { path, .. } = &thread.workspace_strategy {
-        if let Some(abs) = resolve_existing_dir(path) {
-            return Some(abs);
-        }
-        if let Some(ref root) = project_root {
-            let joined = root.join(path);
-            if joined.is_dir() {
-                return Some(joined);
-            }
-        }
-    }
-    project_root
-}
-
-/// Builds the live [`RemoteHostCatalog`] from `DesktopStore`'s real providers, subscriptions,
-/// model catalog, ACP config options, local ACP probe statuses, and canonical scenarios.
-#[must_use]
-pub(crate) fn build_remote_host_catalog(store: &DesktopStore) -> RemoteHostCatalog {
-    let locale = store.active_locale();
-
-    let scenarios = CANONICAL_DESKTOP_SCENARIOS
-        .iter()
-        .map(|&id| RemoteScenarioOption {
-            id: id.to_owned(),
-            label: scenario_display_label(id, locale),
-            description: scenario_description(id, locale).to_owned(),
-        })
-        .collect();
-
-    let agents = AgentBackend::ALL
-        .into_iter()
-        .map(|backend| {
-            let available = if backend == AgentBackend::Native {
-                true
-            } else {
-                store
-                    .local_acp_backends
-                    .iter()
-                    .any(|s| s.backend == backend && (s.installed || s.via_npx_fallback))
-            };
-            RemoteAgentOption {
-                id: agent_backend_slug(backend).to_owned(),
-                label: backend.display_name().to_owned(),
-                available,
-            }
-        })
-        .collect();
-
-    let mut ready_provider_ids: HashSet<&str> = HashSet::new();
-    for prov in &store.live_providers {
-        if prov.enabled
-            && (prov.key_stored || prov.is_local())
-            && !is_forbidden_abuse_provider_id(&prov.id)
-            && !is_forbidden_abuse_provider_id(&prov.name)
-        {
-            ready_provider_ids.insert(prov.id.as_str());
-        }
-    }
-    for sub in &store.live_subscriptions {
-        if sub.enabled
-            && sub.token_stored
-            && !is_forbidden_abuse_provider_id(&sub.id)
-            && !is_forbidden_abuse_provider_id(&sub.adapter_id)
-        {
-            ready_provider_ids.insert(sub.id.as_str());
-            ready_provider_ids.insert(sub.adapter_id.as_str());
-        }
-    }
-
-    let mut models: Vec<RemoteModelOption> = Vec::new();
-    let mut seen_gateway_models: HashSet<String> = HashSet::new();
-
-    for m in &store.live_model_catalog {
-        if !m.enabled || ready_provider_ids.is_empty() || is_forbidden_abuse_provider_id(&m.id) {
-            continue;
-        }
-        let matching_provider = if m.providers.is_empty() {
-            Some("Gateway".to_owned())
-        } else {
-            m.providers
-                .iter()
-                .find(|pid| ready_provider_ids.contains(pid.as_str()))
-                .cloned()
-        };
-        let Some(provider) = matching_provider else {
-            continue;
-        };
-        if seen_gateway_models.insert(m.id.clone()) {
-            let label = if m.label.trim().is_empty() {
-                m.id.clone()
-            } else {
-                m.label.trim().to_owned()
-            };
-            models.push(RemoteModelOption {
-                id: m.id.clone(),
-                label,
-                provider,
-                agent_backend: None,
-            });
-        }
-    }
-
-    for sub in &store.live_subscriptions {
-        if !sub.enabled
-            || !sub.token_stored
-            || is_forbidden_abuse_provider_id(&sub.id)
-            || is_forbidden_abuse_provider_id(&sub.adapter_id)
-        {
-            continue;
-        }
-        let provider_label = if sub.label.trim().is_empty() {
-            sub.adapter_id.clone()
-        } else {
-            sub.label.trim().to_owned()
-        };
-        let sub_models = sub.available_models.iter().cloned().chain(
-            sub.discovered_models
-                .iter()
-                .filter(|m| m.available)
-                .map(|m| m.id.clone()),
-        );
-        for mid in sub_models {
-            if is_forbidden_abuse_provider_id(&mid) {
-                continue;
-            }
-            if seen_gateway_models.insert(mid.clone()) {
-                models.push(RemoteModelOption {
-                    id: mid.clone(),
-                    label: mid,
-                    provider: provider_label.clone(),
-                    agent_backend: None,
-                });
-            }
-        }
-    }
-
-    for prov in &store.live_providers {
-        if !prov.enabled
-            || (!prov.key_stored && !prov.is_local())
-            || is_forbidden_abuse_provider_id(&prov.id)
-            || is_forbidden_abuse_provider_id(&prov.name)
-        {
-            continue;
-        }
-        let provider_label = prov.display_name().trim().to_owned();
-        if let Some(ref discovered) = prov.discovered_models {
-            for mid in discovered {
-                if is_forbidden_abuse_provider_id(mid) {
-                    continue;
-                }
-                if seen_gateway_models.insert(mid.clone()) {
-                    models.push(RemoteModelOption {
-                        id: mid.clone(),
-                        label: mid.clone(),
-                        provider: provider_label.clone(),
-                        agent_backend: None,
-                    });
-                }
-            }
-        }
-    }
-
-    let mut seen_acp_models: HashSet<(String, &'static str)> = HashSet::new();
-    for backend in AgentBackend::ALL {
-        if backend == AgentBackend::Native {
-            continue;
-        }
-        let slug = agent_backend_slug(backend);
-        for choice in store.dynamic_acp_models_for_backend(backend) {
-            if backend != AgentBackend::AcpAntigravity
-                && is_forbidden_abuse_provider_id(&choice.value)
-            {
-                continue;
-            }
-            if seen_acp_models.insert((choice.value.clone(), slug)) {
-                let label = if choice.label.trim().is_empty() {
-                    choice.value.clone()
-                } else {
-                    choice.label.trim().to_owned()
-                };
-                let provider = choice
-                    .group
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| backend.display_name())
-                    .to_owned();
-                models.push(RemoteModelOption {
-                    id: choice.value,
-                    label,
-                    provider,
-                    agent_backend: Some(slug.to_owned()),
-                });
-            }
-        }
-    }
-
-    RemoteHostCatalog {
-        models,
-        agents,
-        scenarios,
-        work_modes: vec!["act".to_owned(), "plan".to_owned(), "auto".to_owned()],
-        default_scenario: DEFAULT_DESKTOP_SCENARIO_ID.to_owned(),
-    }
-}
+use super::remote_hub_catalog::{
+    local_project_roots, parse_reasoning_effort_input, parse_work_mode_input,
+    resolve_agent_backend_input,
+};
+use super::remote_hub_thread_ops::convert_remote_chips;
+use super::{AppState, local_hhmm_now};
 
 impl AppState {
-    /// Adds a local directory to `RemoteHubDesktopSettings.allowed_browse_roots`, saves
-    /// `desktop.toml`, and refreshes the active `DesktopRemoteBridge` snapshot.
-    pub fn add_remote_browse_root(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let locale = self.store.active_locale();
-        let Ok(canon) = std::fs::canonicalize(path) else {
-            self.store.push_toast(
-                ToastLevel::Warning,
-                tr(locale, "Invalid Directory", "目录无效"),
-                Some(path.display().to_string()),
-            );
-            cx.notify();
-            return;
-        };
-        if !canon.is_dir() {
-            self.store.push_toast(
-                ToastLevel::Warning,
-                tr(locale, "Path Is Not a Directory", "所选路径不是目录"),
-                Some(canon.display().to_string()),
-            );
-            cx.notify();
-            return;
-        }
-        if canon.components().any(|c| match c {
-            std::path::Component::Normal(s) => s.to_str().is_some_and(fs_browse::is_sensitive_name),
-            _ => false,
-        }) {
-            self.store.push_toast(
-                ToastLevel::Warning,
-                tr(
-                    locale,
-                    "Sensitive Directory Blocked",
-                    "禁止添加敏感目录",
-                ),
-                Some(canon.display().to_string()),
-            );
-            cx.notify();
-            return;
-        }
-        let canon_str = canon.to_string_lossy().into_owned();
-        if !self
-            .store
-            .config
-            .remote_hub
-            .allowed_browse_roots
-            .iter()
-            .any(|existing| existing == &canon_str)
-        {
-            self.store
-                .config
-                .remote_hub
-                .allowed_browse_roots
-                .push(canon_str.clone());
-            let _ = self.store.config.save(&self.store.config_path);
-            if let Some(ref hub) = self.store.desktop_remote_hub {
-                hub.bridge.sync_from_store(&self.store);
-            }
-            self.store.push_toast(
-                ToastLevel::Success,
-                tr(locale, "Added Browse Root", "已添加远程浏览根目录"),
-                Some(canon_str),
-            );
-        }
-        cx.notify();
-    }
-
-    /// Removes a configured directory from `RemoteHubDesktopSettings.allowed_browse_roots`, saves
-    /// `desktop.toml`, and refreshes the active `DesktopRemoteBridge` snapshot.
-    pub fn remove_remote_browse_root(&mut self, root: &str, cx: &mut Context<Self>) {
-        let before = self.store.config.remote_hub.allowed_browse_roots.len();
-        self.store
-            .config
-            .remote_hub
-            .allowed_browse_roots
-            .retain(|entry| entry != root);
-        if self.store.config.remote_hub.allowed_browse_roots.len() != before {
-            let _ = self.store.config.save(&self.store.config_path);
-            if let Some(ref hub) = self.store.desktop_remote_hub {
-                hub.bridge.sync_from_store(&self.store);
-            }
-            let locale = self.store.active_locale();
-            self.store.push_toast(
-                ToastLevel::Info,
-                tr(locale, "Removed Browse Root", "已移除远程浏览根目录"),
-                Some(root.to_owned()),
-            );
-        }
-        cx.notify();
-    }
-
-    pub(super) fn handle_remote_bridge_command(
+    pub(crate) fn handle_remote_bridge_command(
         &mut self,
         cmd: DesktopRemoteCommand,
         cx: &mut Context<Self>,
@@ -402,6 +53,7 @@ impl AppState {
                 work_mode,
                 model_id,
                 agent_backend,
+                reasoning_effort,
                 reply,
             } => {
                 let res = self.execute_remote_set_thread_config(
@@ -410,32 +62,47 @@ impl AppState {
                     work_mode,
                     model_id,
                     agent_backend,
+                    reasoning_effort,
                 );
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::UpdateThreadMeta {
+                thread_id,
+                update,
+                reply,
+            } => {
+                let res = self.execute_remote_update_thread_meta(&thread_id, update, cx);
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::DeleteThread { thread_id, reply } => {
+                let res = self.execute_remote_delete_thread(&thread_id, cx);
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::ManageQueue {
+                thread_id,
+                action,
+                msg_id,
+                reply,
+            } => {
+                let res = self.execute_remote_manage_queue(&thread_id, action, msg_id, cx);
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::DismissErrorBanner {
+                thread_id,
+                banner_id,
+                reply,
+            } => {
+                let res = self.execute_remote_dismiss_error_banner(&thread_id, &banner_id, cx);
                 let _ = reply.send(res);
             }
             DesktopRemoteCommand::SendPrompt {
                 thread_id,
                 prompt,
+                chips,
                 reply,
             } => {
-                if !self.store.threads.iter().any(|t| t.id == thread_id) {
-                    let _ = reply.send(Err(DaemonError::InvalidTarget(format!(
-                        "thread '{thread_id}' not found"
-                    ))));
-                    return;
-                }
-                let clean = prompt.trim().to_owned();
-                if clean.is_empty() {
-                    let _ = reply.send(Err(DaemonError::InvalidTarget(
-                        "prompt must not be empty".to_owned(),
-                    )));
-                    return;
-                }
-                if self.store.active_thread_id.as_deref() != Some(thread_id.as_str()) {
-                    self.store.select_thread(&thread_id);
-                }
-                self.submit_prompt_and_stream(clean, cx);
-                let _ = reply.send(Ok(()));
+                let res = self.execute_remote_send_prompt(&thread_id, &prompt, chips, cx);
+                let _ = reply.send(res);
             }
             DesktopRemoteCommand::ResolveApproval {
                 thread_id,
@@ -443,24 +110,8 @@ impl AppState {
                 decision,
                 reply,
             } => {
-                if !self.store.threads.iter().any(|t| t.id == thread_id) {
-                    let _ = reply.send(Err(DaemonError::InvalidTarget(format!(
-                        "thread '{thread_id}' not found"
-                    ))));
-                    return;
-                }
-                if !card_id.starts_with("local-hitl-")
-                    && self.store.active_thread_id.as_deref() != Some(thread_id.as_str())
-                {
-                    self.store.select_thread(&thread_id);
-                }
-                let mapped = match decision {
-                    RemoteApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
-                    RemoteApprovalDecision::AllowSession => ApprovalDecision::AllowSession,
-                    RemoteApprovalDecision::Deny => ApprovalDecision::Deny,
-                };
-                self.store.resolve_approval(&card_id, mapped);
-                let _ = reply.send(Ok(()));
+                let res = self.execute_remote_resolve_approval(&thread_id, &card_id, decision);
+                let _ = reply.send(res);
             }
             DesktopRemoteCommand::AnswerQuestion {
                 thread_id,
@@ -469,30 +120,13 @@ impl AppState {
                 custom_note,
                 reply,
             } => {
-                if let Some(items) = self.store.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut() {
-                        if let TimelineItem::AskUserCard {
-                            id,
-                            selected_ids: cur_sel,
-                            custom_note: cur_note,
-                            submitted,
-                            ..
-                        } = item
-                            && id == &card_id
-                            && !*submitted
-                        {
-                            *cur_sel = selected_ids.clone();
-                            *cur_note = custom_note.clone();
-                        }
-                    }
-                }
-                if !card_id.starts_with("local-hitl-")
-                    && self.store.active_thread_id.as_deref() != Some(thread_id.as_str())
-                {
-                    self.store.select_thread(&thread_id);
-                }
-                self.store.submit_ask_user(&card_id);
-                let _ = reply.send(Ok(()));
+                let res = self.execute_remote_answer_question(
+                    &thread_id,
+                    &card_id,
+                    selected_ids,
+                    custom_note,
+                );
+                let _ = reply.send(res);
             }
             DesktopRemoteCommand::ResolvePlan {
                 thread_id,
@@ -534,13 +168,331 @@ impl AppState {
                     ))));
                     return;
                 }
-                if self.store.active_thread_id.as_deref() != Some(thread_id.as_str()) {
-                    self.store.select_thread(&thread_id);
-                }
-                self.request_context_compaction(None, cx);
+                self.request_context_compaction_for_thread(thread_id, None, cx);
                 let _ = reply.send(Ok(()));
             }
+            DesktopRemoteCommand::GitThreadAction {
+                thread_id,
+                action,
+                path,
+                message,
+                branch,
+                stage_all_if_none,
+                reply,
+            } => {
+                let res = self.execute_remote_git_action(
+                    &thread_id,
+                    action,
+                    path,
+                    message,
+                    branch,
+                    stage_all_if_none,
+                    cx,
+                );
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::MutateThreadTask {
+                thread_id,
+                action,
+                item_id,
+                title,
+                reply,
+            } => {
+                let res =
+                    self.execute_remote_mutate_task(&thread_id, action, item_id, title, cx);
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::RewindSessionEvent {
+                thread_id,
+                event_id,
+                reply,
+            } => {
+                let res = self.execute_remote_rewind_session_event(&thread_id, &event_id, cx);
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::UpsertSchedule { schedule, reply } => {
+                let res = self.execute_remote_upsert_schedule(schedule, cx);
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::ScheduleAction {
+                schedule_id,
+                action,
+                reply,
+            } => {
+                let res = self.execute_remote_schedule_action(&schedule_id, action, cx);
+                let _ = reply.send(res);
+            }
+            DesktopRemoteCommand::ToggleModule {
+                module_id,
+                scope,
+                project_id,
+                thread_id,
+                reply,
+            } => {
+                let res = self.execute_remote_toggle_module(
+                    &module_id,
+                    scope,
+                    project_id,
+                    thread_id,
+                    cx,
+                );
+                let _ = reply.send(res);
+            }
         }
+    }
+
+    fn execute_remote_send_prompt(
+        &mut self,
+        thread_id: &str,
+        raw_prompt: &str,
+        remote_chips: Vec<RemoteContextChip>,
+        cx: &mut Context<Self>,
+    ) -> DaemonResult<()> {
+        if !self.store.threads.iter().any(|t| t.id == thread_id) {
+            return Err(DaemonError::InvalidTarget(format!(
+                "thread '{thread_id}' not found"
+            )));
+        }
+        let clean = raw_prompt.trim().to_owned();
+        let chips = convert_remote_chips(remote_chips);
+        if clean.is_empty() && chips.is_empty() {
+            return Err(DaemonError::InvalidTarget(
+                "prompt must not be empty".to_owned(),
+            ));
+        }
+        if let Some(detail) = self.store.workspace_storage_error.clone() {
+            return Err(DaemonError::Backend(format!(
+                "workspace storage unavailable: {detail}"
+            )));
+        }
+        self.store.invalidate_composer_suggestion(thread_id);
+
+        if chips.is_empty()
+            && let Some(cmd) = clean.split_whitespace().next()
+            && cmd.starts_with('/')
+            && let Some(handled) = self.try_handle_remote_slash(thread_id, cmd, &clean, cx)
+        {
+            return handled;
+        }
+
+        let thread_backend = self.store.thread_agent_backend(thread_id);
+        if !clean.starts_with('/') && thread_backend == AgentBackend::Native {
+            let model_id = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map(|t| t.model_id.clone())
+                .unwrap_or_else(|| self.store.config.default_model_id.clone());
+            if !self.store.has_gateway_pool_model(&model_id)
+                && let Some(owner_acp) = self.store.find_cross_acp_model_owner(&model_id)
+            {
+                return Err(DaemonError::InvalidTarget(format!(
+                    "model '{model_id}' requires the {} agent",
+                    owner_acp.short_label()
+                )));
+            }
+        }
+
+        let maybe_job = self
+            .store
+            .prepare_turn_for_thread_with_chips(thread_id, &clean, chips)
+            .map_err(DaemonError::Backend)?;
+        cx.notify();
+        if let Some(job) = maybe_job {
+            self.dispatch_turn_job(job, cx);
+        }
+        Ok(())
+    }
+
+    fn try_handle_remote_slash(
+        &mut self,
+        thread_id: &str,
+        cmd: &str,
+        trimmed: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<DaemonResult<()>> {
+        match cmd {
+            "/plan" | "/act" | "/auto" => {
+                let mode = match cmd {
+                    "/plan" => WorkMode::Plan,
+                    "/act" => WorkMode::Act,
+                    _ => WorkMode::Auto,
+                };
+                self.set_thread_work_mode_by_id(thread_id, mode);
+                cx.notify();
+                Some(Ok(()))
+            }
+            "/mode" => {
+                let arg = trimmed.strip_prefix("/mode").unwrap_or("").trim();
+                let current = self
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .map(|t| t.work_mode)
+                    .unwrap_or(self.store.config.default_work_mode);
+                let next = match arg.to_ascii_lowercase().as_str() {
+                    "act" => Ok(WorkMode::Act),
+                    "plan" => Ok(WorkMode::Plan),
+                    "auto" => Ok(WorkMode::Auto),
+                    "next" => Ok(current.next()),
+                    other => Err(DaemonError::InvalidTarget(format!(
+                        "unsupported /mode argument '{other}'"
+                    ))),
+                };
+                match next {
+                    Ok(mode) => {
+                        self.set_thread_work_mode_by_id(thread_id, mode);
+                        cx.notify();
+                        Some(Ok(()))
+                    }
+                    Err(err) => Some(Err(err)),
+                }
+            }
+            "/scenario" => {
+                let target = trimmed.strip_prefix("/scenario").unwrap_or("").trim();
+                if target.is_empty() {
+                    return Some(Err(DaemonError::InvalidTarget(
+                        "usage: /scenario <id>".to_owned(),
+                    )));
+                }
+                self.store.set_thread_scenario(thread_id, target);
+                cx.notify();
+                Some(Ok(()))
+            }
+            "/compact" => {
+                let arg = trimmed.strip_prefix("/compact").unwrap_or("").trim();
+                let target_tokens = if arg.is_empty() {
+                    None
+                } else {
+                    match arg.parse::<usize>().ok().filter(|n| *n > 0) {
+                        Some(n) => Some(n),
+                        None => {
+                            return Some(Err(DaemonError::InvalidTarget(
+                                "invalid /compact token budget".to_owned(),
+                            )));
+                        }
+                    }
+                };
+                self.request_context_compaction_for_thread(
+                    thread_id.to_owned(),
+                    target_tokens,
+                    cx,
+                );
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
+    fn set_thread_work_mode_by_id(&mut self, thread_id: &str, mode: WorkMode) {
+        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.work_mode = mode;
+            let _ = self.store.db.upsert_thread(t);
+            self.store.refresh_db_stats();
+        }
+    }
+
+    fn set_thread_status_by_id(&mut self, thread_id: &str, status: SessionStatus) {
+        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.status = status;
+            t.updated_at = local_hhmm_now();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            let _ = self.store.db.upsert_thread(t);
+            self.store.refresh_db_stats();
+        }
+    }
+
+    fn execute_remote_resolve_approval(
+        &mut self,
+        thread_id: &str,
+        card_id: &str,
+        decision: RemoteApprovalDecision,
+    ) -> DaemonResult<()> {
+        if !self.store.threads.iter().any(|t| t.id == thread_id) {
+            return Err(DaemonError::InvalidTarget(format!(
+                "thread '{thread_id}' not found"
+            )));
+        }
+        let mapped = match decision {
+            RemoteApprovalDecision::AllowOnce => ApprovalDecision::AllowOnce,
+            RemoteApprovalDecision::AllowSession => ApprovalDecision::AllowSession,
+            RemoteApprovalDecision::Deny => ApprovalDecision::Deny,
+        };
+        if card_id.starts_with("local-hitl-") {
+            self.store.resolve_local_approval(card_id, mapped);
+            return Ok(());
+        }
+        if let Some(items) = self.store.timelines.get_mut(thread_id) {
+            for item in items {
+                if let TimelineItem::ApprovalCard { id, resolution, .. } = item
+                    && id == card_id
+                {
+                    *resolution = Some(mapped);
+                }
+            }
+        }
+        if self.store.active_thread_id.as_deref() == Some(thread_id)
+            && let Some(bridge) = &self.store.active_harness_bridge
+        {
+            let approved = !matches!(mapped, ApprovalDecision::Deny);
+            let _ = bridge.resolve_hitl(card_id, approved, Some(mapped.label().to_owned()));
+        }
+        let next_status = match mapped {
+            ApprovalDecision::Deny => SessionStatus::Idle,
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
+                SessionStatus::Completed
+            }
+        };
+        self.set_thread_status_by_id(thread_id, next_status);
+        Ok(())
+    }
+
+    fn execute_remote_answer_question(
+        &mut self,
+        thread_id: &str,
+        card_id: &str,
+        selected_ids: Vec<String>,
+        custom_note: String,
+    ) -> DaemonResult<()> {
+        if !self.store.threads.iter().any(|t| t.id == thread_id) {
+            return Err(DaemonError::InvalidTarget(format!(
+                "thread '{thread_id}' not found"
+            )));
+        }
+        if let Some(items) = self.store.timelines.get_mut(thread_id) {
+            for item in items.iter_mut() {
+                if let TimelineItem::AskUserCard {
+                    id,
+                    selected_ids: cur_sel,
+                    custom_note: cur_note,
+                    submitted,
+                    ..
+                } = item
+                    && id == card_id
+                    && !*submitted
+                {
+                    *cur_sel = selected_ids.clone();
+                    *cur_note = custom_note.clone();
+                }
+            }
+        }
+        if card_id.starts_with("local-hitl-") {
+            self.store.submit_local_answer(card_id);
+            return Ok(());
+        }
+        if let Some(items) = self.store.timelines.get_mut(thread_id) {
+            for item in items.iter_mut() {
+                if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                    && id == card_id
+                {
+                    *submitted = true;
+                }
+            }
+        }
+        self.set_thread_status_by_id(thread_id, SessionStatus::Completed);
+        Ok(())
     }
 
     fn execute_remote_create_thread(
@@ -589,80 +541,77 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let tid = if let Some(raw_dir) = workdir_override {
+        let (proj_id, canonical_override_dir) = if let Some(raw_dir) = workdir_override {
             let proj_roots = local_project_roots(&self.store);
             let allowed_roots = fs_browse::resolve_allowed_roots(
                 &self.store.config.remote_hub.allowed_browse_roots,
                 &proj_roots,
             );
-            let canonical_dir = fs_browse::validate_contained_path(Path::new(raw_dir), &allowed_roots)?;
-            // `add_project_from_path` already creates and selects a new `"New thread"`.
-            self.store.add_project_from_path(&canonical_dir);
-            let created_tid = self.store.active_thread_id.clone().ok_or_else(|| {
-                DaemonError::Backend("failed creating thread for workspace directory".to_owned())
-            })?;
-            if let Some(title) = req
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Some(t) = self.store.threads.iter_mut().find(|t| t.id == created_tid)
-            {
-                t.title = title.to_owned();
-                let _ = self.store.db.upsert_thread(t);
-            }
-            created_tid
-        } else {
-            if let Some(ref pid) = req.project_id
-                && pid != NO_PROJECT_ID
-                && !self.store.projects.iter().any(|p| &p.id == pid)
-            {
+            let canonical_dir =
+                fs_browse::validate_contained_path(Path::new(raw_dir), &allowed_roots)?;
+            let pid = self.ensure_local_project_without_focus(&canonical_dir);
+            (pid, Some(canonical_dir))
+        } else if let Some(ref pid) = req.project_id {
+            if pid == NO_PROJECT_ID {
+                self.store.ensure_no_project_sentinel();
+                (NO_PROJECT_ID.to_owned(), None)
+            } else if self.store.projects.iter().any(|p| &p.id == pid) {
+                (pid.clone(), None)
+            } else {
                 return Err(DaemonError::InvalidTarget(format!(
                     "project '{pid}' not found"
                 )));
             }
-            let clean_title = req
-                .title
+        } else {
+            let pid = self
+                .store
+                .active_thread()
+                .map(|t| t.project_id.clone())
+                .or_else(|| self.store.user_projects().next().map(|p| p.id.clone()))
+                .unwrap_or_else(|| {
+                    self.store.ensure_no_project_sentinel();
+                    NO_PROJECT_ID.to_owned()
+                });
+            (pid, None)
+        };
+
+        let tid = format!("th-{}", &Uuid::new_v4().to_string()[..8]);
+        if proj_id == NO_PROJECT_ID {
+            let _ = DesktopConfig::ensure_session_scratch_dir(&tid);
+        }
+
+        let backend = requested_agent.unwrap_or(AgentBackend::Native);
+        let model_id = requested_model.unwrap_or_else(|| {
+            if backend == AgentBackend::Native {
+                self.store.config.default_model_id.clone()
+            } else {
+                self.store.effective_turn_model_id(&tid, backend)
+            }
+        });
+        let context_limit_tokens = self.store.known_model_context_limit(&model_id);
+        let scenario = normalize_desktop_scenario_id(
+            req.scenario
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            self.store.create_thread(req.project_id.clone(), clean_title)
-        };
-
-        if self.store.active_thread_id.as_deref() != Some(tid.as_str()) {
-            self.store.select_thread(&tid);
-        }
-
-        let scenario = req
-            .scenario
+                .unwrap_or(DEFAULT_DESKTOP_SCENARIO_ID),
+        );
+        let title = req
+            .title
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_DESKTOP_SCENARIO_ID);
-        self.store.set_thread_scenario(&tid, scenario);
+            .unwrap_or("New thread")
+            .to_owned();
+        let now_ms = Utc::now().timestamp_millis();
 
-        if let Some(mode) = requested_mode {
-            self.store.set_active_work_mode(mode);
-        }
-        if let Some(backend) = requested_agent
-            && !self.store.request_agent_backend_switch(backend)
-        {
-            return Err(DaemonError::InvalidTarget(
-                "cannot switch agent on non-empty thread".to_owned(),
-            ));
-        }
-        if let Some(ref model) = requested_model {
-            self.store.set_active_model(model);
-        }
-
+        let mut workspace_strategy = WorkspaceStrategy::Local;
         if req.use_git_worktree
             && let Some(repo_dir) = self
                 .store
-                .threads
+                .projects
                 .iter()
-                .find(|t| t.id == tid)
-                .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
+                .find(|p| p.id == proj_id)
                 .filter(|p| !p.is_no_project_sentinel() && !p.is_remote())
                 .and_then(|p| resolve_existing_dir(&p.root_path))
                 .filter(|dir| detect_git_branch(dir).is_some())
@@ -675,15 +624,55 @@ impl AppState {
             let created_wt = git_worktree_add(&repo_dir, &branch, &wt_path).map_err(|err| {
                 DaemonError::Backend(format!("git worktree setup failed: {err}"))
             })?;
-            if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid) {
-                t.workspace_strategy = WorkspaceStrategy::Worktree {
-                    branch,
-                    path: created_wt.display().to_string(),
-                };
-                let _ = self.store.db.upsert_thread(t);
-            }
-            self.store.sync_terminal_cwd_to_active_project();
+            workspace_strategy = WorkspaceStrategy::Worktree {
+                branch,
+                path: created_wt.display().to_string(),
+            };
         }
+
+        let thread = Thread {
+            id: tid.clone(),
+            project_id: proj_id.clone(),
+            title,
+            pinned: false,
+            status: SessionStatus::Idle,
+            work_mode: requested_mode.unwrap_or(self.store.config.default_work_mode),
+            workspace_strategy,
+            model_id,
+            agent_backend: backend,
+            reasoning_effort: self.store.config.default_reasoning_effort,
+            context_used_tokens: 0,
+            context_limit_tokens,
+            last_input_tokens: None,
+            last_turn_input_tokens: None,
+            active_context_tokens_est: None,
+            pending_compaction_request_id: None,
+            diff_added: 0,
+            diff_removed: 0,
+            updated_at: "just now".to_string(),
+            created_at_ms: now_ms,
+            last_activity_ms: now_ms,
+            pinned_at_ms: 0,
+            archived: false,
+            archived_at_ms: 0,
+            unread: true,
+            module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
+            scenario_id: Some(scenario),
+        };
+        let _ = self.store.db.upsert_thread(&thread);
+        if let Some(proj) = self.store.projects.iter_mut().find(|p| p.id == proj_id) {
+            proj.collapsed = false;
+        }
+        self.store.threads.insert(0, thread);
+        self.store.timelines.insert(tid.clone(), Vec::new());
+        self.store.diffs.insert(tid.clone(), Vec::new());
+        self.store.thread_backends.insert(tid.clone(), backend);
+        if let Some(ref canonical_dir) = canonical_override_dir {
+            let snap = inspect_workspace_git(canonical_dir);
+            self.store.apply_git_snapshot(&tid, snap);
+        }
+        self.store.refresh_db_stats();
 
         if let Some(prompt) = req
             .initial_prompt
@@ -692,11 +681,50 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         {
-            self.store.select_thread(&tid);
-            self.submit_prompt_and_stream(prompt, cx);
+            self.execute_remote_send_prompt(&tid, &prompt, Vec::new(), cx)?;
         }
 
         self.project_remote_thread_summary(&tid)
+    }
+
+    fn ensure_local_project_without_focus(&mut self, canonical: &Path) -> String {
+        let root_str = canonical.display().to_string();
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("local-project")
+            .to_string();
+        let detected_branch = detect_git_branch(canonical).unwrap_or_else(|| "main".into());
+
+        if let Some(existing) = self
+            .store
+            .projects
+            .iter_mut()
+            .find(|p| p.root_path == root_str)
+        {
+            existing.default_branch = detected_branch;
+            existing.collapsed = false;
+            if existing.module_overrides.is_empty() {
+                existing.module_overrides = read_project_profile_module_overrides(canonical);
+            }
+            return existing.id.clone();
+        }
+
+        let id = format!("proj-{}", &Uuid::new_v4().to_string()[..8]);
+        let proj = Project {
+            id: id.clone(),
+            name,
+            root_path: root_str,
+            default_branch: detected_branch.clone(),
+            git_remote: format!("origin/{detected_branch}"),
+            collapsed: false,
+            module_overrides: read_project_profile_module_overrides(canonical),
+            module_option_overrides: read_project_profile_module_option_overrides(canonical),
+            remote_host_id: None,
+        };
+        let _ = self.store.db.upsert_project(&proj);
+        self.store.projects.push(proj);
+        id
     }
 
     fn execute_remote_set_thread_config(
@@ -706,6 +734,7 @@ impl AppState {
         work_mode: Option<String>,
         model_id: Option<String>,
         agent_backend: Option<String>,
+        reasoning_effort: Option<String>,
     ) -> DaemonResult<RemoteThreadSummary> {
         let Some(current_backend) = self
             .store
@@ -724,6 +753,13 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(parse_work_mode_input)
+            .transpose()?;
+
+        let parsed_effort = reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_reasoning_effort_input)
             .transpose()?;
 
         let parsed_agent = agent_backend
@@ -776,26 +812,45 @@ impl AppState {
             ));
         }
 
-        if self.store.active_thread_id.as_deref() != Some(thread_id) {
-            self.store.select_thread(thread_id);
-        }
-
         if let Some(sc) = scenario.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             self.store.set_thread_scenario(thread_id, sc);
         }
-        if let Some(mode) = parsed_mode {
-            self.store.set_active_work_mode(mode);
+
+        let is_active = self.store.active_thread_id.as_deref() == Some(thread_id);
+        let next_limit = clean_model
+            .as_deref()
+            .map(|m| self.store.known_model_context_limit(m));
+
+        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+            if let Some(mode) = parsed_mode {
+                t.work_mode = mode;
+            }
+            if let Some(effort) = parsed_effort {
+                t.reasoning_effort = effort;
+            }
+            if let Some(backend) = parsed_agent {
+                t.agent_backend = backend;
+            }
+            if let Some(ref model) = clean_model {
+                t.model_id = model.clone();
+                if let Some(limit) = next_limit {
+                    t.context_limit_tokens = limit;
+                }
+            }
+            let _ = self.store.db.upsert_thread(t);
         }
-        if let Some(backend) = parsed_agent
-            && !self.store.request_agent_backend_switch(backend)
-        {
-            return Err(DaemonError::InvalidTarget(
-                "cannot switch agent on non-empty thread".to_owned(),
-            ));
+        if let Some(backend) = parsed_agent {
+            self.store
+                .thread_backends
+                .insert(thread_id.to_owned(), backend);
+            if is_active {
+                self.store.active_agent_backend = backend;
+            }
         }
-        if let Some(ref model) = clean_model {
-            self.store.set_active_model(model);
+        if is_active && clean_model.is_some() {
+            self.store.reconcile_active_reasoning_effort();
         }
+        self.store.refresh_db_stats();
 
         self.project_remote_thread_summary(thread_id)
     }
@@ -806,108 +861,40 @@ impl AppState {
         card_id: &str,
         approve: bool,
     ) -> DaemonResult<()> {
-        let Some(items) = self.store.timelines.get(thread_id) else {
+        let Some(items) = self.store.timelines.get_mut(thread_id) else {
             return Err(DaemonError::InvalidTarget(format!(
                 "thread '{thread_id}' not found"
             )));
         };
-        let has_plan_card = items.iter().any(|item| {
-            matches!(item, TimelineItem::ProposedPlanCard { id, .. } if id == card_id)
-        });
-        if !has_plan_card {
+        let mut found = false;
+        for item in items.iter_mut() {
+            if let TimelineItem::ProposedPlanCard {
+                id, status, steps, ..
+            } = item
+                && id == card_id
+            {
+                found = true;
+                if approve {
+                    *status = PlanStatus::Approved;
+                    for step in steps {
+                        step.completed = true;
+                    }
+                } else {
+                    *status = PlanStatus::Rejected;
+                }
+            }
+        }
+        if !found {
             return Err(DaemonError::InvalidTarget(format!(
                 "plan card '{card_id}' not found in thread '{thread_id}'"
             )));
         }
-        if self.store.active_thread_id.as_deref() != Some(thread_id) {
-            self.store.select_thread(thread_id);
-        }
-        self.store.resolve_plan(card_id, approve);
-        Ok(())
-    }
-
-    fn execute_remote_rewind_thread(
-        &mut self,
-        thread_id: &str,
-        target_message_id: &str,
-        revert_files: bool,
-        cx: &mut Context<Self>,
-    ) -> DaemonResult<()> {
-        let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id) else {
-            return Err(DaemonError::InvalidTarget(format!(
-                "thread '{thread_id}' not found"
-            )));
-        };
-        let Some(items) = self.store.timelines.get(thread_id) else {
-            return Err(DaemonError::InvalidTarget(format!(
-                "thread '{thread_id}' not found"
-            )));
-        };
-        let Some(msg_idx) = items.iter().position(|item| {
-            matches!(item, TimelineItem::UserMessage { id, .. } if id == target_message_id)
-        }) else {
-            return Err(DaemonError::InvalidTarget(format!(
-                "user message '{target_message_id}' not found in thread '{thread_id}'"
-            )));
-        };
-
-        let checkpoint_git_ref = if revert_files {
-            items[..msg_idx].iter().rev().find_map(|item| match item {
-                TimelineItem::CheckpointMarker { git_ref, .. } => Some(git_ref.clone()),
-                _ => None,
-            })
+        if approve {
+            self.set_thread_work_mode_by_id(thread_id, WorkMode::Act);
+            self.set_thread_status_by_id(thread_id, SessionStatus::Completed);
         } else {
-            None
-        };
-        let workdir = if revert_files && checkpoint_git_ref.is_some() {
-            resolve_thread_workdir(&self.store, thread)
-        } else {
-            None
-        };
-
-        if self.store.active_thread_id.as_deref() != Some(thread_id) {
-            self.store.select_thread(thread_id);
+            self.set_thread_status_by_id(thread_id, SessionStatus::Idle);
         }
-        if self
-            .store
-            .revert_thread_to_user_message(target_message_id)
-            .is_none()
-        {
-            return Err(DaemonError::InvalidTarget(format!(
-                "failed reverting thread '{thread_id}' to '{target_message_id}'"
-            )));
-        }
-
-        if revert_files
-            && let (Some(wd), Some(gref)) = (workdir, checkpoint_git_ref)
-        {
-            let rt = self.store.runtime.clone();
-            let restore_res = rt
-                .block_on(rt.spawn_blocking(move || git_restore_checkpoint(&wd, &gref)))
-                .map_err(|err| DaemonError::Backend(format!("git restore task failed: {err}")))?;
-            if let Err(err) = restore_res {
-                return Err(DaemonError::Backend(format!(
-                    "failed restoring git checkpoint: {err}"
-                )));
-            }
-            self.refresh_live_git_diff(cx);
-        }
-
         Ok(())
-    }
-
-    fn project_remote_thread_summary(
-        &self,
-        thread_id: &str,
-    ) -> DaemonResult<RemoteThreadSummary> {
-        let Some(ref hub) = self.store.desktop_remote_hub else {
-            return Err(DaemonError::Backend(
-                "desktop remote hub is not running".to_owned(),
-            ));
-        };
-        hub.bridge.sync_from_store(&self.store);
-        hub.bridge
-            .thread_summary_sync(thread_id)
-            .ok_or_else(|| DaemonError::Backend(format!("failed projecting thread '{thread_id}'")))
     }
 }

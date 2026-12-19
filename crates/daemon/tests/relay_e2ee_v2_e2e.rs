@@ -71,11 +71,13 @@ impl MockDesktopBridge {
                 is_streaming: false,
                 revision: 1,
                 scenario: "minimal".to_owned(),
+                ..RemoteThreadSummary::default()
             },
             timeline: vec![
                 RemoteTimelineItem::UserMessage {
                     id: "u1".to_owned(),
                     text: "Check API key sk-proj-SecretTokenValue1234567890".to_owned(),
+                    chips: Vec::new(),
                     timestamp: "12:00".to_owned(),
                 },
                 RemoteTimelineItem::ApprovalCard {
@@ -100,6 +102,8 @@ impl MockDesktopBridge {
                 },
             ],
             diffs: Vec::new(),
+            queued_messages: Vec::new(),
+            next_suggestion: None,
         };
         Arc::new(Self {
             threads: Mutex::new(vec![snap]),
@@ -169,11 +173,14 @@ impl RemoteWorkspaceBridge for MockDesktopBridge {
             is_streaming: false,
             revision: 1,
             scenario: req.scenario.unwrap_or_else(|| "minimal".to_owned()),
+            ..RemoteThreadSummary::default()
         };
         self.threads.lock().unwrap().push(RemoteThreadSnapshot {
             thread: summary.clone(),
             timeline: Vec::new(),
             diffs: Vec::new(),
+            queued_messages: Vec::new(),
+            next_suggestion: None,
         });
         Ok(summary)
     }
@@ -592,6 +599,7 @@ async fn relay_v2_e2ee_pairing_persistence_multi_device_unicast_rbac_and_kick() 
             req_id: "r-vb".to_owned(),
             thread_id: "thread-alpha".to_owned(),
             prompt: "mutate".to_owned(),
+            chips: Vec::new(),
         },
     )
     .await;
@@ -608,6 +616,7 @@ async fn relay_v2_e2ee_pairing_persistence_multi_device_unicast_rbac_and_kick() 
             req_id: "r-pa".to_owned(),
             thread_id: "thread-alpha".to_owned(),
             prompt: "deploy fix".to_owned(),
+            chips: Vec::new(),
         },
     )
     .await;

@@ -1,0 +1,241 @@
+import type { UseSchedulesAndSettingsResult } from "@qioqio/client-core";
+import type { DeviceRole } from "@qioqio/protocol";
+import {
+  ArrowLeft,
+  Bot,
+  Cpu,
+  Globe,
+  Monitor,
+  Palette,
+  Puzzle,
+  RefreshCw,
+  Search,
+  Server,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { useUiPrefs, WEB_THEME_OPTIONS } from "../../hooks/useThemeAndLocale";
+import {
+  ExtensionsSettingsSection,
+  ModelsSettingsSection,
+  ModulesSettingsSection,
+  SystemDevicesSection,
+} from "./SettingsSections";
+
+export type WebSettingsTab = "preferences" | "models" | "extensions" | "modules" | "system";
+
+export interface SettingsViewProps {
+  role: DeviceRole | null;
+  currentDeviceId: string | null;
+  state: UseSchedulesAndSettingsResult;
+  compact?: boolean;
+  onBack: () => void;
+  onCycleLayout: () => void;
+}
+
+export function SettingsView({
+  role,
+  currentDeviceId,
+  state,
+  compact = false,
+  onBack,
+  onCycleLayout,
+}: SettingsViewProps) {
+  const { theme, setTheme, locale, toggleLocale, t } = useUiPrefs();
+  const [tab, setTab] = useState<WebSettingsTab>("preferences");
+  const [navQuery, setNavQuery] = useState("");
+  const isAdmin = role === "admin";
+
+  useEffect(() => {
+    void state.refreshSettings();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const navItems: Array<{ id: WebSettingsTab; label: string; icon: typeof Palette }> = [
+    { id: "preferences", label: t("Preferences", "偏好设置"), icon: Palette },
+    { id: "models", label: t("Models", "模型"), icon: Cpu },
+    { id: "extensions", label: t("Extensions", "扩展"), icon: Bot },
+    { id: "modules", label: t("Modules", "模块"), icon: Puzzle },
+    { id: "system", label: t("System", "系统与设备"), icon: Server },
+  ];
+
+  const filteredNav = navQuery.trim()
+    ? navItems.filter((i) => i.label.toLowerCase().includes(navQuery.trim().toLowerCase()))
+    : navItems;
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col sm:flex-row bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
+      {/* Reused 264px Left Sidebar on Desktop, compact header strip on Mobile */}
+      {!compact ? (
+        <aside className="w-[264px] shrink-0 border-r border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] flex flex-col min-h-0 select-none">
+          <div className="h-12 shrink-0 px-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onBack}
+              className="h-8 px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-sm)] font-medium text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] cursor-pointer transition-colors"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>{t("Back", "返回对话")}</span>
+            </button>
+          </div>
+          <div className="px-3 pb-2">
+            <div className="h-8 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] flex items-center gap-1.5">
+              <Search className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
+              <input
+                type="search"
+                value={navQuery}
+                onChange={(e) => setNavQuery(e.target.value)}
+                placeholder={t("Search settings…", "搜索设置项…")}
+                className="w-full bg-transparent text-[var(--qio-font-xs)] text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
+              />
+            </div>
+          </div>
+          <nav className="flex-1 overflow-y-auto qio-scrollbar px-2 py-1 space-y-0.5">
+            {filteredNav.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`w-full h-8 px-2.5 rounded-[var(--qio-radius-md)] flex items-center gap-2 text-[var(--qio-font-sm)] transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
+                      : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </aside>
+      ) : (
+        <div className="shrink-0 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-3 py-2 space-y-2">
+          <div className="flex items-center justify-between">
+            <button
+              type="button"
+              onClick={onBack}
+              className="h-8 px-2 rounded-lg inline-flex items-center gap-1 text-xs text-[var(--qio-secondary)] cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>{t("Back", "返回")}</span>
+            </button>
+            <span className="text-sm font-semibold">{t("Settings", "设置")}</span>
+            <button
+              type="button"
+              onClick={() => void state.refreshSettings()}
+              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-[var(--qio-secondary)] cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex items-center gap-1 overflow-x-auto qio-scrollbar pb-0.5">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`shrink-0 h-8 px-3 rounded-full text-xs cursor-pointer ${
+                  tab === item.id
+                    ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
+                    : "text-[var(--qio-secondary)]"
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="flex-1 min-w-0 min-h-0 flex flex-col">
+        {!compact && (
+          <header className="h-12 shrink-0 px-6 border-b border-[var(--qio-line-subtle)] flex items-center justify-between">
+            <h1 className="text-[var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
+              {navItems.find((n) => n.id === tab)?.label}
+            </h1>
+            <button
+              type="button"
+              onClick={() => void state.refreshSettings()}
+              title={t("Refresh settings", "刷新配置")}
+              className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+          </header>
+        )}
+
+        <div className="flex-1 min-h-0 overflow-y-auto qio-scrollbar p-4 sm:p-6">
+          <div className="max-w-[740px] mx-auto">
+            {tab === "preferences" && (
+              <div className="space-y-5 text-[var(--qio-font-xs)]">
+                <section className="space-y-2.5">
+                  <div className="font-semibold text-[var(--qio-text)]">
+                    {t("Brand Theme", "主题配色")}
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {WEB_THEME_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setTheme(opt.id)}
+                        className={`rounded-[12px] border p-3 text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
+                          theme === opt.id
+                            ? "border-[var(--qio-accent)] bg-[var(--qio-selection)] font-medium"
+                            : "border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)]"
+                        }`}
+                      >
+                        <span
+                          className="w-5 h-5 rounded-full border border-[var(--qio-line)] shrink-0"
+                          style={{ background: opt.swatch }}
+                        />
+                        <span className="truncate">{t(opt.labelEn, opt.labelZh)}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="space-y-2 pt-3 border-t border-[var(--qio-line-subtle)]">
+                  <div className="font-semibold text-[var(--qio-text)]">
+                    {t("Language & Layout", "语言与视口形态")}
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={toggleLocale}
+                      className="h-9 px-3.5 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)] inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      <Globe className="w-4 h-4 text-[var(--qio-accent)]" />
+                      <span>{locale === "zh-CN" ? "简体中文 (切换 English)" : "English (切换中文)"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onCycleLayout}
+                      className="h-9 px-3.5 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)] inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      <Monitor className="w-4 h-4 text-[var(--qio-accent)]" />
+                      <span>{t("Toggle Desktop / Mobile View", "切换桌面 / 移动视图")}</span>
+                    </button>
+                  </div>
+                </section>
+              </div>
+            )}
+            {tab === "models" && <ModelsSettingsSection state={state} />}
+            {tab === "extensions" && <ExtensionsSettingsSection state={state} />}
+            {tab === "modules" && <ModulesSettingsSection state={state} isAdmin={isAdmin} />}
+            {tab === "system" && (
+              <SystemDevicesSection
+                state={state}
+                isAdmin={isAdmin}
+                currentDeviceId={currentDeviceId}
+              />
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

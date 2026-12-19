@@ -3,14 +3,25 @@ import {
   useActiveThread,
   useComposer,
   useQioConnection,
+  useRemoteTerminal,
+  useSchedulesAndSettings,
+  useThreadDock,
   useWorkspace,
 } from "@qioqio/client-core";
-import { Command as CommandIcon, Columns2, Lock, LogOut, RefreshCw, Smartphone } from "lucide-react";
+import { SquarePen } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { useUiPrefs } from "../../hooks/useThemeAndLocale";
+import { SchedulesView } from "../schedules/SchedulesView";
+import { SettingsView } from "../settings/SettingsView";
+import { ApprovalsDrawer } from "../shared/ApprovalsDrawer";
 import { BannerBar } from "../shared/BannerBar";
+import { RewindDialog } from "../shared/RewindDialog";
 import { TimelineList } from "../shared/TimelineList";
+import { WebTerminalDrawer } from "../terminal/WebTerminalDrawer";
+import { QioQioCatIcon } from "../ui/BrandMark";
 import { CommandPalette } from "./CommandPalette";
 import { DesktopComposer } from "./DesktopComposer";
+import { DesktopHeader } from "./DesktopHeader";
 import { DesktopInspector } from "./DesktopInspector";
 import { DesktopSidebar } from "./DesktopSidebar";
 import { NewThreadDialog } from "./NewThreadDialog";
@@ -20,19 +31,43 @@ export interface DesktopShellProps {
   onCycleLayout: () => void;
 }
 
+/**
+ * Mirrors QioQio Desktop's pure workspace shell:
+ * - Full-height collapsible `264px` left sidebar (`--qio-sidebar`)
+ * - Calm right main column on `--qio-canvas` with minimalist `48px` breadcrumb bar
+ * - Collapsible 6-tab Right Dock + Admin-only bottom E2EE Web Terminal drawer
+ */
 export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
+  const { applyHostDefaults, t } = useUiPrefs();
   const connection = useQioConnection(client);
   const workspace = useWorkspace(client);
   const activeThread = useActiveThread(client);
   const threadId = activeThread.activeThreadId ?? "";
   const composer = useComposer(client, threadId);
+  const dock = useThreadDock(client, activeThread.activeThreadId);
+  const terminal = useRemoteTerminal(client, activeThread.activeThreadId);
+  const schedAndSettings = useSchedulesAndSettings(client);
 
-  const [showInspector, setShowInspector] = useState(true);
+  const [primaryView, setPrimaryView] = useState<"workspace" | "schedules" | "settings">(
+    "workspace"
+  );
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [showInspector, setShowInspector] = useState(false);
+  const [showTerminal, setShowTerminal] = useState(false);
   const [showToolLogsExpanded, setShowToolLogsExpanded] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newThreadOpen, setNewThreadOpen] = useState(false);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  const [rewindTargetId, setRewindTargetId] = useState<string | null>(null);
+  const [rewindOpen, setRewindOpen] = useState(false);
 
   const canInteract = connection.role === "operator" || connection.role === "admin";
+
+  useEffect(() => {
+    if (workspace.catalog) {
+      applyHostDefaults(workspace.catalog.desktop_theme, workspace.catalog.desktop_locale);
+    }
+  }, [applyHostDefaults, workspace.catalog]);
 
   const cycleWorkMode = useCallback(() => {
     if (!canInteract || !activeThread.activeThreadId) return;
@@ -47,7 +82,8 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
 
   useEffect(() => {
     if (!activeThread.activeThreadId && workspace.threads.length > 0) {
-      void workspace.selectThread(workspace.threads[0]!.id);
+      const firstActive = workspace.threads.find((th) => !th.archived) ?? workspace.threads[0]!;
+      void workspace.selectThread(firstActive.id);
     }
   }, [activeThread.activeThreadId, workspace]);
 
@@ -66,6 +102,11 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
       if (e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         setShowToolLogsExpanded((p) => !p);
+        return;
+      }
+      if (e.ctrlKey && !e.metaKey && e.key === "`") {
+        e.preventDefault();
+        setShowTerminal((p) => !p);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -73,146 +114,184 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
   }, [cycleWorkMode]);
 
   const summary = activeThread.snapshot?.thread;
+  const timeline = activeThread.snapshot?.timeline ?? [];
+  const diffCount = activeThread.snapshot?.diffs.length ?? 0;
+  const isEmptyThread =
+    Boolean(activeThread.activeThreadId) && !activeThread.isLoading && timeline.length === 0;
+
+  if (primaryView === "settings") {
+    return (
+      <div className="h-[100dvh] flex bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
+        <SettingsView
+          role={connection.role}
+          currentDeviceId={connection.deviceId}
+          state={schedAndSettings}
+          onBack={() => setPrimaryView("workspace")}
+          onCycleLayout={onCycleLayout}
+        />
+      </div>
+    );
+  }
 
   return (
-    <div className="h-[100dvh] flex flex-col bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
-      <header className="h-12 shrink-0 border-b border-[var(--qio-line)] bg-[var(--qio-surface)] px-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="font-semibold text-sm tracking-tight">QioQio</span>
-          <span className="text-xs text-[var(--qio-secondary)] truncate">
-            {summary?.title ?? connection.hostName}
-          </span>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--qio-line)] bg-[var(--qio-sunken)] text-[11px] font-mono text-[var(--qio-accent)]">
-            <Lock className="w-3 h-3" />
-            <span>
-              {connection.mode === "relay" ? "E2EE" : "Direct"} · {connection.status}
-            </span>
-          </span>
-          {connection.sasCode && (
-            <span className="hidden md:inline-block px-2 py-0.5 rounded-full border border-[var(--qio-line)] text-[11px] font-mono text-[var(--qio-secondary)]">
-              SAS {connection.sasCode}
-            </span>
-          )}
-          {connection.role && (
-            <span className="px-2 py-0.5 rounded-full bg-[var(--qio-selection)] text-[11px] font-mono text-[var(--qio-text)]">
-              {connection.role}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            className="px-2.5 py-1 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-raised)] text-xs text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1 cursor-pointer"
-          >
-            <CommandIcon className="w-3.5 h-3.5" />
-            <span>Cmd+K</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void workspace.refreshWorkspace()}
-            className="p-1.5 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-raised)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)] cursor-pointer"
-            aria-label="Refresh workspace"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowInspector((s) => !s)}
-            className={`px-2.5 py-1 rounded-lg border text-xs inline-flex items-center gap-1 cursor-pointer ${
-              showInspector
-                ? "border-[var(--qio-accent)] bg-[var(--qio-selection)] text-[var(--qio-text)]"
-                : "border-[var(--qio-line)] bg-[var(--qio-raised)] text-[var(--qio-secondary)]"
-            }`}
-          >
-            <Columns2 className="w-3.5 h-3.5" />
-            <span>Inspector</span>
-          </button>
-          <button
-            type="button"
-            onClick={onCycleLayout}
-            title="Switch to Mobile Layout"
-            className="p-1.5 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-raised)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)] cursor-pointer"
-            aria-label="Switch layout"
-          >
-            <Smartphone className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void connection.logout()}
-            title="Disconnect & Forget Device"
-            className="p-1.5 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-raised)] text-[var(--qio-danger)] hover:bg-[var(--qio-danger-soft)] cursor-pointer"
-            aria-label="Logout"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </header>
-
-      <BannerBar banner={connection.banner} onDismiss={connection.clearBanner} />
-
-      <div className="flex-1 flex min-h-0">
+    <div className="h-[100dvh] flex bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
+      {sidebarOpen && (
         <DesktopSidebar
           threads={workspace.threads}
           activeThreadId={activeThread.activeThreadId}
+          activeView={primaryView}
           canInteract={canInteract}
-          onSelectThread={(tid) => void workspace.selectThread(tid)}
+          onSelectThread={(tid) => {
+            setPrimaryView("workspace");
+            void workspace.selectThread(tid);
+          }}
           onOpenNewThread={() => setNewThreadOpen(true)}
+          onOpenSearch={() => setPaletteOpen(true)}
+          onOpenSchedules={() => setPrimaryView("schedules")}
+          onOpenSettings={() => setPrimaryView("settings")}
+          onCollapse={() => setSidebarOpen(false)}
+          onUpdateThreadMeta={(tid, upd) => void workspace.updateThreadMeta(tid, upd)}
+          onDeleteThread={(tid) => void workspace.deleteThread(tid)}
         />
+      )}
 
-        <main className="flex-1 flex flex-col min-w-0 min-h-0">
-          {!activeThread.activeThreadId ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3">
-              <div className="text-sm font-medium text-[var(--qio-text)]">
-                No active thread selected
-              </div>
-              <p className="text-xs text-[var(--qio-secondary)] max-w-sm">
-                Pick a thread from the left sidebar or create a new remote thread.
-              </p>
-              {canInteract && (
-                <button
-                  type="button"
-                  onClick={() => setNewThreadOpen(true)}
-                  className="px-4 py-2 rounded-xl bg-[var(--qio-accent)] text-[var(--qio-on-accent)] text-xs font-medium cursor-pointer"
-                >
-                  New Thread
-                </button>
-              )}
-            </div>
-          ) : (
-            <>
-              <TimelineList
-                items={activeThread.snapshot?.timeline ?? []}
-                isLoading={activeThread.isLoading}
-                role={connection.role}
-                isMobile={false}
-                showToolLogsExpanded={showToolLogsExpanded}
-                onResolveApproval={(cid, dec) => void activeThread.resolveApproval(cid, dec)}
-                onAnswerQuestion={(cid, ids, note) =>
-                  void activeThread.answerQuestion(cid, ids, note)
-                }
-                onResolvePlan={(cid, ok) => void activeThread.resolvePlan(cid, ok)}
-                onRewind={(mid, revert) => void activeThread.rewindThread(mid, revert)}
-              />
-              <DesktopComposer
-                threadId={activeThread.activeThreadId}
-                role={connection.role}
-                activeThread={activeThread}
-                workspace={workspace}
-                composer={composer}
-              />
-            </>
-          )}
-        </main>
-
-        {showInspector && (
-          <DesktopInspector
-            snapshot={activeThread.snapshot}
-            onClose={() => setShowInspector(false)}
+      {primaryView === "schedules" ? (
+        <SchedulesView
+          role={connection.role}
+          state={schedAndSettings}
+          workspace={workspace}
+          activeThreadId={activeThread.activeThreadId}
+          onBack={() => setPrimaryView("workspace")}
+        />
+      ) : (
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+          <DesktopHeader
+            connection={connection}
+            summary={summary}
+            sidebarOpen={sidebarOpen}
+            canInteract={canInteract}
+            pendingApprovalCount={workspace.pendingApprovals.length}
+            diffCount={diffCount}
+            showInspector={showInspector}
+            showTerminal={showTerminal}
+            terminalActive={terminal.session.status === "open"}
+            onShowSidebar={() => setSidebarOpen(true)}
+            onOpenNewThread={() => setNewThreadOpen(true)}
+            onRefreshWorkspace={() => void workspace.refreshWorkspace()}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onCycleLayout={onCycleLayout}
+            onOpenApprovals={() => {
+              void workspace.refreshPendingApprovals();
+              setApprovalsOpen(true);
+            }}
+            onToggleTerminal={() => setShowTerminal((s) => !s)}
+            onToggleInspector={() => setShowInspector((s) => !s)}
           />
-        )}
-      </div>
+
+          <BannerBar banner={connection.banner} onDismiss={connection.clearBanner} />
+
+          <div className="flex-1 flex min-h-0">
+            <main className="flex-1 flex flex-col min-w-0 min-h-0">
+              {!activeThread.activeThreadId ? (
+                <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-[var(--qio-accent-soft)] text-[var(--qio-accent)] inline-flex items-center justify-center">
+                    <QioQioCatIcon className="w-7 h-7" />
+                  </div>
+                  <div className="space-y-1">
+                    <h2 className="text-[var(--qio-font-lg)] font-semibold text-[var(--qio-text)]">
+                      {t("Start a conversation", "开始一段新对话")}
+                    </h2>
+                    <p className="text-[var(--qio-font-xs)] text-[var(--qio-muted)] max-w-sm">
+                      {t(
+                        "Select a thread from the sidebar or create a new remote thread.",
+                        "从左侧选择一个已有会话，或新建远程对话。"
+                      )}
+                    </p>
+                  </div>
+                  {canInteract && (
+                    <button
+                      type="button"
+                      onClick={() => setNewThreadOpen(true)}
+                      className="h-9 px-4 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] hover:bg-[var(--qio-hover)] text-[var(--qio-font-sm)] font-medium text-[var(--qio-text)] inline-flex items-center gap-2 cursor-pointer transition-colors"
+                    >
+                      <SquarePen className="w-4 h-4 text-[var(--qio-accent)]" />
+                      <span>{t("New Thread", "新对话")}</span>
+                    </button>
+                  )}
+                </div>
+              ) : isEmptyThread ? (
+                <div className="flex-1 flex flex-col items-center justify-center px-4 pb-12 gap-6 min-h-0 overflow-y-auto">
+                  <div className="flex flex-col items-center text-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-[var(--qio-accent-soft)] text-[var(--qio-accent)] inline-flex items-center justify-center">
+                      <QioQioCatIcon className="w-6 h-6" />
+                    </div>
+                    <h1 className="text-[var(--qio-font-hero)] font-semibold tracking-tight text-[var(--qio-text)]">
+                      {t("What can I help you build?", "有什么可以帮你？")}
+                    </h1>
+                  </div>
+                  <DesktopComposer
+                    threadId={activeThread.activeThreadId}
+                    role={connection.role}
+                    activeThread={activeThread}
+                    workspace={workspace}
+                    composer={composer}
+                    centered
+                  />
+                </div>
+              ) : (
+                <>
+                  <TimelineList
+                    items={timeline}
+                    isLoading={activeThread.isLoading}
+                    role={connection.role}
+                    isMobile={false}
+                    showToolLogsExpanded={showToolLogsExpanded}
+                    onResolveApproval={(cid, dec) => void activeThread.resolveApproval(cid, dec)}
+                    onAnswerQuestion={(cid, ids, note) =>
+                      void activeThread.answerQuestion(cid, ids, note)
+                    }
+                    onResolvePlan={(cid, ok) => void activeThread.resolvePlan(cid, ok)}
+                    onRewind={(mid, revert) => void activeThread.rewindThread(mid, revert)}
+                    onOpenRewindDialog={(mid) => {
+                      setRewindTargetId(mid ?? null);
+                      setRewindOpen(true);
+                    }}
+                    onDismissErrorBanner={(bid) => void activeThread.dismissErrorBanner(bid)}
+                  />
+                  <DesktopComposer
+                    threadId={activeThread.activeThreadId}
+                    role={connection.role}
+                    activeThread={activeThread}
+                    workspace={workspace}
+                    composer={composer}
+                    onOpenRewind={() => {
+                      setRewindTargetId(null);
+                      setRewindOpen(true);
+                    }}
+                  />
+                </>
+              )}
+
+              <WebTerminalDrawer
+                open={showTerminal}
+                role={connection.role}
+                threadId={activeThread.activeThreadId}
+                terminal={terminal}
+                onClose={() => setShowTerminal(false)}
+              />
+            </main>
+
+            {showInspector && (
+              <DesktopInspector
+                snapshot={activeThread.snapshot}
+                dock={dock}
+                role={connection.role}
+                onClose={() => setShowInspector(false)}
+              />
+            )}
+          </div>
+        </div>
+      )}
 
       <CommandPalette
         open={paletteOpen}
@@ -231,6 +310,23 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
         open={newThreadOpen}
         workspace={workspace}
         onClose={() => setNewThreadOpen(false)}
+      />
+
+      <ApprovalsDrawer
+        open={approvalsOpen}
+        onClose={() => setApprovalsOpen(false)}
+        approvals={workspace.pendingApprovals}
+        role={connection.role}
+        onJumpToThread={(tid) => void workspace.selectThread(tid)}
+        onResolve={(tid, cid, dec) => void workspace.resolveApprovalForThread(tid, cid, dec)}
+      />
+
+      <RewindDialog
+        open={rewindOpen}
+        onClose={() => setRewindOpen(false)}
+        timeline={timeline}
+        initialTargetId={rewindTargetId}
+        onConfirmRewind={(mid, revert) => void activeThread.rewindThread(mid, revert)}
       />
     </div>
   );

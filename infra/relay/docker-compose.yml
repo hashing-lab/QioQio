@@ -1,0 +1,51 @@
+services:
+  qioqio-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile.prebuilt
+    image: qioqio-relay:local
+    container_name: qioqio-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${RELAY_PORT:-9443}:9443"
+    environment:
+      QIOQIO_WEB_DIST: /srv/web-dist
+      QIOQIO_TURN_DOMAIN: ${DOMAIN}
+      QIOQIO_TURN_SECRET: ${COTURN_AUTH_SECRET}
+      QIOQIO_TURN_STUN_PORT: ${PUBLIC_STUN_PORT:-3478}
+      QIOQIO_TURN_TLS_PORT: ${TURNS_PORT:-5349}
+      QIOQIO_TURN_PLAIN_ENABLED: ${TURN_PLAIN_ENABLED:-false}
+      QIOQIO_TURN_TTL_SECS: ${TURN_TTL_SECS:-600}
+    volumes:
+      - ./web-dist:/srv/web-dist:ro
+    command:
+      - "--bind"
+      - "0.0.0.0:9443"
+      - "--max-rooms"
+      - "512"
+      - "--max-clients-per-room"
+      - "16"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9443/api/relay/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  qioqio-coturn:
+    build:
+      context: .
+      dockerfile: Dockerfile.coturn
+    image: qioqio-coturn:local
+    container_name: qioqio-coturn
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      DOMAIN: ${DOMAIN}
+      EXTERNAL_IP: ${EXTERNAL_IP}
+      COTURN_AUTH_SECRET: ${COTURN_AUTH_SECRET}
+      STUN_PORT: ${STUN_PORT:-3479}
+      TURNS_PORT: ${TURNS_PORT:-5349}
+      MIN_PORT: ${MIN_PORT:-49250}
+      MAX_PORT: ${MAX_PORT:-49350}
+    volumes:
+      - ./certs:/certs:ro

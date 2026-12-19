@@ -131,7 +131,7 @@ function renderInline(text: string): ReactNode[] {
       parts.push(
         <code
           key={key++}
-          className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] font-mono text-[0.9em] text-[var(--qio-text)]"
+          className="px-1.5 py-[1px] rounded-[5px] bg-[var(--qio-code-inline)] font-mono text-[0.88em] text-[var(--qio-text)]"
         >
           {token.slice(1, -1)}
         </code>
@@ -178,7 +178,9 @@ export function MarkdownRenderer({ markdown, className = "" }: MarkdownRendererP
   const blocks = parseBlocks(markdown);
 
   return (
-    <div className={`text-sm leading-relaxed text-[var(--qio-text)] space-y-2.5 ${className}`}>
+    <div
+      className={`text-[var(--qio-font-body)] leading-[1.68] text-[var(--qio-text)] space-y-3 ${className}`}
+    >
       {blocks.map((block, idx) => {
         switch (block.type) {
           case "code":
@@ -186,10 +188,10 @@ export function MarkdownRenderer({ markdown, className = "" }: MarkdownRendererP
           case "heading": {
             const cls =
               block.level === 1
-                ? "text-base font-bold mt-2"
+                ? "text-[var(--qio-font-lg)] font-semibold tracking-tight mt-3"
                 : block.level === 2
-                  ? "text-sm font-bold mt-2"
-                  : "text-sm font-semibold mt-1";
+                  ? "text-[16px] font-semibold tracking-tight mt-2.5"
+                  : "text-[var(--qio-font-body)] font-semibold mt-2";
             return (
               <div key={idx} className={cls}>
                 {renderInline(block.text)}

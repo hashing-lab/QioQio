@@ -53,14 +53,37 @@ pub struct DesktopRemoteHubHandle {
     pub relay_status: RelayConnectionStatus,
 }
 
+/// Detects the host's primary non-loopback LAN IPv4 address using the OS routing table
+/// (no external network packets are sent).
+#[must_use]
+pub fn detect_lan_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
 impl DesktopRemoteHubHandle {
     #[must_use]
+    pub fn is_lan_exposed(&self) -> bool {
+        self.listen_addr.ip().is_unspecified() || !self.listen_addr.ip().is_loopback()
+    }
+
+    #[must_use]
     pub fn base_http_url(&self) -> String {
+        if self.listen_addr.ip().is_unspecified() {
+            let host_ip = detect_lan_ipv4()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+            return format!("http://{host_ip}:{}", self.listen_addr.port());
+        }
         format!("http://{}", self.listen_addr)
     }
 
     /// Returns the public Relay pairing URL (with `#fragment` bootstrap secret) when an E2EE Relay
-    /// is attached, otherwise falls back to the local loopback/LAN URL.
+    /// is attached, otherwise returns the local/LAN `#p=` pairing link.
     #[must_use]
     pub fn pairing_url_for(&self, pair_id: &str) -> String {
         if let Some(ref relay) = self.relay_handle
@@ -69,7 +92,7 @@ impl DesktopRemoteHubHandle {
         {
             return url;
         }
-        format!("{}/?pair={pair_id}", self.base_http_url())
+        format!("{}/#p={pair_id}", self.base_http_url())
     }
 
     #[must_use]

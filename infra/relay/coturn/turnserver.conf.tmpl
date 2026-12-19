@@ -1,0 +1,42 @@
+# QioQio Dedicated coturn STUN/TURNS NAT Hole-Punching Configuration
+# Rendered at container start by /etc/qioqio-coturn/entrypoint.sh
+
+realm=__DOMAIN__
+server-name=__DOMAIN__
+listening-port=__STUN_PORT__
+tls-listening-port=__TURNS_PORT__
+min-port=__MIN_PORT__
+max-port=__MAX_PORT__
+external-ip=__EXTERNAL_IP__
+
+# Ephemeral HMAC-SHA1 TURN REST API (no static password exposure)
+use-auth-secret
+static-auth-secret=__COTURN_AUTH_SECRET__
+fingerprint
+
+# TLS (Let's Encrypt fullchain + privkey, modern TLS 1.2/1.3 only)
+cert=/run/coturn-certs/fullchain.pem
+pkey=/run/coturn-certs/privkey.pem
+no-tlsv1
+no-tlsv1_1
+no-cli
+
+# Strict anti-SSRF peer filtering (never allow TURN relaying into host/private networks)
+no-multicast-peers
+no-loopback-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=::1
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+
+user-quota=16
+total-quota=200
+stale-nonce=600
+simple-log
+log-file=stdout

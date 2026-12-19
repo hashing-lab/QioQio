@@ -22,6 +22,7 @@ pub mod server;
 pub mod server_loop;
 pub mod ssh_bootstrap;
 pub mod ssh_tunnel;
+pub mod turn_creds;
 pub mod webhook;
 pub mod ws_transport;
 
@@ -63,6 +64,10 @@ pub use protocol::{
     read_ndjson_line,
 };
 pub use relay::{E2eeRelayPeer, RelayServer, RelayServerConfig, RelayV2Wire};
+pub use turn_creds::{
+    DEFAULT_TURN_STUN_PORT, DEFAULT_TURN_TLS_PORT, DEFAULT_TURN_TTL_SECS, IceServerConfig,
+    TurnRestConfig,
+};
 pub use relay_transport::{
     RelayClientStream, RelayWsClient, connect_ws_auto_tls, normalize_relay_http_base,
     normalize_relay_ws_base,
@@ -71,14 +76,21 @@ pub use remote_hub::{
     DeviceRole, HostDirListing, MAX_PENDING_PAIRINGS, PairChallengeStatus, PairChallengeView,
     PairPollOutcome, PairedDeviceView, REMOTE_PAIRING_TTL_MS, RelayConnectionStatus,
     RelayHandshakeMsg, RelayHostConfig, RelayHostHandle, RemoteAgentOption,
-    RemoteApprovalDecision, RemoteBridgeEvent, RemoteBrowseDirEntry, RemoteCreateThreadRequest,
-    RemoteDiffFile, RemoteDiffHunk, RemoteDiffLine, RemoteHostCatalog, RemoteHubConfig,
-    RemoteHubServer, RemoteHubSessionView, RemoteHubState, RemoteModelOption,
-    RemoteMuxClientMsg, RemoteMuxServerMsg, RemotePairingStore, RemoteProjectSummary,
-    RemoteQuestionOption, RemoteScenarioOption, RemoteSearchKind, RemoteThreadSnapshot,
-    RemoteThreadSummary, RemoteTimelineItem, RemoteWorkLogEntry, RemoteWorkspaceBridge,
-    RemoteWorkspaceEntry, RemoteWorkspaceEntryKind, WS_TICKET_TTL_MS, default_host_catalog,
-    encode_redacted_mux_msg, fs_browse, spawn_relay_host_connector, static_web,
+    RemoteApprovalDecision, RemoteBlackboardEntry, RemoteBridgeEvent, RemoteBrowseDirEntry,
+    RemoteContextChip, RemoteCreateThreadRequest, RemoteDeviceAdminAction, RemoteDiffFile,
+    RemoteDiffHunk, RemoteDiffLine, RemoteEnvCheckItem, RemoteGitAction, RemoteGitCommitSummary,
+    RemoteHostCatalog, RemoteHubConfig, RemoteHubServer, RemoteHubSessionView, RemoteHubState,
+    RemoteMilestoneItem, RemoteModelOption, RemoteModuleSummary, RemoteMuxClientMsg,
+    RemoteMuxServerMsg, RemotePairingStore, RemotePendingApprovalSummary, RemotePlanStep,
+    RemoteProjectSummary, RemoteProviderSummary, RemoteQuestionOption, RemoteQueueAction,
+    RemoteQueuedMessage, RemoteScenarioOption, RemoteScheduleAction, RemoteScheduleItem,
+    RemoteScheduleRunItem, RemoteSearchKind, RemoteSessionEventNode, RemoteSettingsOverview,
+    RemoteSkillSummary, RemoteTaskAction, RemoteTaskItem, RemoteThreadFileContent,
+    RemoteThreadFileEntry, RemoteThreadGitStatus, RemoteThreadMetaUpdate, RemoteThreadSnapshot,
+    RemoteThreadSummary, RemoteTimelineItem, RemoteUpsertScheduleRequest, RemoteWorkLogEntry,
+    RemoteWorkspaceBridge, RemoteWorkspaceEntry, RemoteWorkspaceEntryKind, WS_TICKET_TTL_MS,
+    default_host_catalog, encode_redacted_mux_msg, fs_browse, fs_thread,
+    spawn_relay_host_connector, static_web,
 };
 pub use remote_ipc::{
     RawIpcListener, RawIpcStream, RemoteServerPaths, cleanup_old_server_versions, connect_raw_ipc,

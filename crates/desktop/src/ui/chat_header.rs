@@ -96,13 +96,27 @@ pub fn render_chat_header(
         );
         let label = if pending_pairings > 0 {
             match locale {
-                crate::i18n::Locale::ZhCn => format!("待审批 {pending_pairings}"),
-                crate::i18n::Locale::EnUs => format!("Pending {pending_pairings}"),
+                crate::i18n::Locale::ZhCn => format!("新设备请求 ({pending_pairings})"),
+                crate::i18n::Locale::EnUs => format!("Pending ({pending_pairings})"),
             }
-        } else if relay_online {
-            "Remote · E2EE".to_owned()
         } else {
-            tr(locale, "Remote · LAN", "远程 · 局域网").to_owned()
+            match &hub.relay_status {
+                qioqio_daemon::RelayConnectionStatus::Connected { online_peers, .. }
+                    if *online_peers > 0 =>
+                {
+                    match locale {
+                        crate::i18n::Locale::ZhCn => format!("远程 · {online_peers} 台"),
+                        crate::i18n::Locale::EnUs => format!("Remote · {online_peers}"),
+                    }
+                }
+                qioqio_daemon::RelayConnectionStatus::Connected { .. } => {
+                    tr(locale, "Remote On", "远程已开启").to_owned()
+                }
+                qioqio_daemon::RelayConnectionStatus::Error { .. } => {
+                    tr(locale, "Remote Offline", "远程异常").to_owned()
+                }
+                _ => tr(locale, "Connecting…", "远程连接中…").to_owned(),
+            }
         };
         (label, pending_pairings > 0, relay_online)
     });
@@ -498,8 +512,8 @@ pub fn render_chat_header(
                             };
                             let tip = tr(
                                 locale,
-                                "Remote Access · Click to open pairing & device console",
-                                "远程访问 · 点击打开配对与设备管理页",
+                                "Remote Access · Click to connect or manage devices",
+                                "远程访问 · 点击扫码连接或管理设备",
                             );
                             actions.child(
                                 h_flex()
@@ -521,14 +535,8 @@ pub fn render_chat_header(
                                     })
                                     .on_click(move |_, _, cx| {
                                         st_remote_hub.update(cx, |s, cx| {
-                                            if s.store.primary_mode != PrimaryMode::RemoteAccess {
-                                                s.store.navigate_to_mode(
-                                                    PrimaryMode::RemoteAccess,
-                                                    0.0,
-                                                    false,
-                                                );
-                                                cx.notify();
-                                            }
+                                            s.store.remote_access_modal_open = true;
+                                            cx.notify();
                                         });
                                     })
                                     .child(div().size(px(6.0)).rounded_full().bg(fg))

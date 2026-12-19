@@ -19,6 +19,7 @@ pub mod messages_timeline;
 pub mod modules_popup;
 pub mod motion;
 pub mod new_project_modal;
+pub mod pairing_approval_overlay;
 pub mod popover;
 mod preview_scroll;
 pub mod provider_modal;

@@ -434,6 +434,8 @@ impl DesktopStore {
             remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool::default(),
             remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState::default(),
             desktop_remote_hub: None,
+            remote_access_modal_open: false,
+            remote_hub_advanced_open: false,
             active_turn_timings: HashMap::new(),
             compaction_in_flight: None,
             unpersisted_compaction_projections: HashMap::new(),

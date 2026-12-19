@@ -1,141 +1,480 @@
 import type { RemoteThreadSummary } from "@qioqio/protocol";
-import { AlertCircle, FolderGit2, Plus, Search, ShieldAlert } from "lucide-react";
+import {
+  Archive, ArrowUpDown, CalendarClock, Check, ChevronDown, ChevronRight, Folder, Globe,
+  Layers, Palette, PanelLeftClose, Pin, Search, Settings, ShieldAlert, SquarePen, X,
+} from "lucide-react";
 import { useMemo, useState } from "react";
+import { useUiPrefs, WEB_THEME_OPTIONS } from "../../hooks/useThemeAndLocale";
+import { ThreadRowMenu } from "../shared/ThreadRowMenu";
+import { QioQioWordmark } from "../ui/BrandMark";
+import { BubbleDivider, BubbleMenuRow, BubbleSectionLabel, FloatingPopover } from "../ui/FloatingMenu";
 
 export interface DesktopSidebarProps {
   threads: RemoteThreadSummary[];
   activeThreadId: string | null;
+  activeView?: "workspace" | "schedules" | "settings";
   canInteract: boolean;
   onSelectThread: (threadId: string) => void;
   onOpenNewThread: () => void;
+  onOpenSearch: () => void;
+  onOpenSchedules?: () => void;
+  onOpenSettings?: () => void;
+  onCollapse: () => void;
+  onUpdateThreadMeta?: (
+    threadId: string,
+    update: { title?: string | null; pinned?: boolean | null; archived?: boolean | null }
+  ) => void;
+  onDeleteThread?: (threadId: string) => void;
 }
 
 export function DesktopSidebar({
   threads,
   activeThreadId,
+  activeView = "workspace",
   canInteract,
   onSelectThread,
   onOpenNewThread,
+  onOpenSearch,
+  onOpenSchedules,
+  onOpenSettings,
+  onCollapse,
+  onUpdateThreadMeta,
+  onDeleteThread,
 }: DesktopSidebarProps) {
-  const [query, setQuery] = useState("");
+  const { theme, setTheme, locale, toggleLocale, t } = useUiPrefs();
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [onlyPending, setOnlyPending] = useState(false);
+  const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
 
-  const grouped = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const filtered = threads.filter((t) => {
-      if (onlyPending && t.pending_approval_count === 0) return false;
-      if (!q) return true;
-      return (
-        t.title.toLowerCase().includes(q) ||
-        t.project_name.toLowerCase().includes(q) ||
-        t.model_id.toLowerCase().includes(q)
-      );
-    });
-    const map = new Map<string, RemoteThreadSummary[]>();
-    for (const t of filtered) {
-      const key = t.project_name || "Default";
-      const list = map.get(key) ?? [];
-      list.push(t);
-      map.set(key, list);
+  const activeThreads = useMemo(() => threads.filter((th) => !th.archived), [threads]);
+  const archivedThreads = useMemo(() => threads.filter((th) => Boolean(th.archived)), [threads]);
+
+  const projectCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const th of activeThreads) {
+      const name = th.project_name || t("No Project", "无项目");
+      map.set(name, (map.get(name) ?? 0) + 1);
     }
     return Array.from(map.entries());
-  }, [onlyPending, query, threads]);
+  }, [activeThreads, t]);
 
-  const totalPending = threads.reduce((acc, t) => acc + t.pending_approval_count, 0);
+  const { pinnedList, grouped } = useMemo(() => {
+    const filtered = activeThreads.filter((th) => {
+      if (onlyPending && th.pending_approval_count === 0) return false;
+      const pname = th.project_name || t("No Project", "无项目");
+      if (selectedProject && pname !== selectedProject) return false;
+      return true;
+    });
+    const sortFn = (a: RemoteThreadSummary, b: RemoteThreadSummary) =>
+      sortBy === "title"
+        ? a.title.localeCompare(b.title)
+        : b.last_activity_ms - a.last_activity_ms;
+
+    const pinned = filtered.filter((th) => Boolean(th.pinned)).sort(sortFn);
+    const unpinned = filtered.filter((th) => !th.pinned).sort(sortFn);
+
+    const map = new Map<string, RemoteThreadSummary[]>();
+    for (const th of unpinned) {
+      const key = th.project_name || t("No Project", "无项目");
+      const list = map.get(key) ?? [];
+      list.push(th);
+      map.set(key, list);
+    }
+    return { pinnedList: pinned, grouped: Array.from(map.entries()) };
+  }, [activeThreads, onlyPending, selectedProject, sortBy, t]);
+
+  const totalPending = activeThreads.reduce((acc, th) => acc + th.pending_approval_count, 0);
+
+  const commitRename = (threadId: string) => {
+    const trimmed = renameDraft.trim();
+    if (trimmed && onUpdateThreadMeta) {
+      onUpdateThreadMeta(threadId, { title: trimmed });
+    }
+    setRenamingId(null);
+  };
+
+  const renderRow = (thread: RemoteThreadSummary) => {
+    const active = thread.id === activeThreadId;
+    const hasPending = thread.pending_approval_count > 0;
+    const isRenaming = renamingId === thread.id;
+
+    if (isRenaming) {
+      return (
+        <div
+          key={thread.id}
+          className="rounded-[var(--qio-radius-md)] px-2 py-1 bg-[var(--qio-surface)] border border-[var(--qio-focus)] flex items-center gap-1"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={renameDraft}
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitRename(thread.id);
+              if (e.key === "Escape") setRenamingId(null);
+            }}
+            className="flex-1 min-w-0 bg-transparent text-[var(--qio-font-xs)] text-[var(--qio-text)] focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => commitRename(thread.id)}
+            aria-label={t("Save title", "保存名称")}
+            className="w-5 h-5 rounded inline-flex items-center justify-center text-[var(--qio-accent)] hover:bg-[var(--qio-action-hover)] cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setRenamingId(null)}
+            aria-label={t("Cancel rename", "取消重命名")}
+            className="w-5 h-5 rounded inline-flex items-center justify-center text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={thread.id}
+        className={`group/row w-full rounded-[var(--qio-radius-md)] px-2 py-[6px] transition-colors flex items-center justify-between gap-1 ${
+          active
+            ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
+            : "text-[var(--qio-text)] hover:bg-[var(--qio-hover)]"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => onSelectThread(thread.id)}
+          className="min-w-0 flex-1 text-left flex items-center gap-2 cursor-pointer"
+        >
+          {hasPending ? (
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-[var(--qio-warning)] shrink-0"
+              title={t("Pending approval", "待审批")}
+            />
+          ) : thread.is_streaming ? (
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-[var(--qio-accent)] animate-pulse shrink-0"
+              title={t("Running", "运行中")}
+            />
+          ) : thread.unread && !active ? (
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-[var(--qio-accent)] shrink-0"
+              title={t("Unread update", "有新动态")}
+            />
+          ) : null}
+          <span className="text-[var(--qio-font-sm)] truncate">
+            {thread.title || t("Untitled thread", "未命名对话")}
+          </span>
+        </button>
+
+        <div className="flex items-center gap-0.5 shrink-0">
+          {hasPending ? (
+            <span className="px-1.5 py-0.5 rounded-full bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] text-[10.5px] font-mono">
+              {thread.pending_approval_count}
+            </span>
+          ) : (
+            <span className="text-[var(--qio-font-micro)] text-[var(--qio-muted)] group-hover/row:hidden">
+              {thread.updated_at}
+            </span>
+          )}
+          <ThreadRowMenu
+            thread={thread}
+            canInteract={canInteract && Boolean(onUpdateThreadMeta)}
+            onStartRename={() => {
+              setRenameDraft(thread.title);
+              setRenamingId(thread.id);
+            }}
+            onTogglePin={() => onUpdateThreadMeta?.(thread.id, { pinned: !thread.pinned })}
+            onToggleArchive={() =>
+              onUpdateThreadMeta?.(thread.id, { archived: !thread.archived })
+            }
+            onDelete={() => onDeleteThread?.(thread.id)}
+          />
+        </div>
+      </div>
+    );
+  };
 
   return (
-    <aside className="w-[268px] shrink-0 border-r border-[var(--qio-line)] bg-[var(--qio-sunken)]/55 flex flex-col min-h-0">
-      <div className="p-3 space-y-2 border-b border-[var(--qio-line)]">
+    <aside className="w-[264px] shrink-0 border-r border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] flex flex-col min-h-0 select-none">
+      {/* Top 48px Brand Header */}
+      <div className="h-12 shrink-0 px-3.5 flex items-center justify-between gap-2">
+        <div className="inline-flex items-center px-1 text-[var(--qio-text)]">
+          <QioQioWordmark className="h-[20px] w-auto" />
+        </div>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            title={t("Search QioQio (Ctrl+K)", "搜索 QioQio (Ctrl+K)")}
+            aria-label={t("Search", "搜索")}
+            className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+          >
+            <Search className="w-[15px] h-[15px]" />
+          </button>
+          <button
+            type="button"
+            onClick={onCollapse}
+            title={t("Hide Sidebar", "隐藏侧边栏")}
+            aria-label={t("Hide Sidebar", "隐藏侧边栏")}
+            className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+          >
+            <PanelLeftClose className="w-[15px] h-[15px]" />
+          </button>
+        </div>
+      </div>
+
+      {/* Primary Action: SurfaceCard New Thread + Schedules nav */}
+      <div className="px-3 pt-1 pb-2 space-y-1.5">
         <button
           type="button"
           disabled={!canInteract}
           onClick={onOpenNewThread}
-          className="w-full min-h-[36px] rounded-xl bg-[var(--qio-accent)] text-[var(--qio-on-accent)] text-xs font-medium px-3 py-1.5 inline-flex items-center justify-center gap-1.5 hover:opacity-90 disabled:opacity-45 cursor-pointer"
+          className="w-full h-9 px-3 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] hover:bg-[var(--qio-hover)] disabled:opacity-45 transition-colors flex items-center justify-between cursor-pointer"
         >
-          <Plus className="w-4 h-4" />
-          <span>New Thread</span>
-        </button>
-
-        <div className="relative">
-          <Search className="w-3.5 h-3.5 text-[var(--qio-muted)] absolute left-2.5 top-2.5" />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter threads…"
-            className="w-full rounded-lg border border-[var(--qio-line)] bg-[var(--qio-raised)] pl-8 pr-2.5 py-1.5 text-xs text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
-          />
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setOnlyPending((p) => !p)}
-          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
-            onlyPending
-              ? "border-[var(--qio-warning)] bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] font-medium"
-              : "border-[var(--qio-line)] bg-[var(--qio-surface)] text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)]"
-          }`}
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Pending Approvals</span>
+          <span className="inline-flex items-center gap-2.5 min-w-0">
+            <SquarePen className="w-[15px] h-[15px] text-[var(--qio-accent)] shrink-0" />
+            <span className="text-[var(--qio-font-sm)] font-semibold text-[var(--qio-text)] truncate">
+              {t("New Thread", "新对话")}
+            </span>
           </span>
-          <span className="font-mono text-[11px]">{totalPending}</span>
+          <span className="text-[var(--qio-font-micro)] font-mono text-[var(--qio-muted)]">
+            ⌘K
+          </span>
         </button>
+
+        {onOpenSchedules && (
+          <button
+            type="button"
+            onClick={onOpenSchedules}
+            className={`w-full h-8 px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-2 text-[var(--qio-font-sm)] transition-colors cursor-pointer ${
+              activeView === "schedules"
+                ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
+                : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"
+            }`}
+          >
+            <CalendarClock className="w-4 h-4 shrink-0" />
+            <span className="truncate">{t("Schedules", "定时计划")}</span>
+          </button>
+        )}
       </div>
 
-      <div className="flex-1 overflow-y-auto qio-scrollbar p-2 space-y-3">
-        {grouped.length === 0 ? (
-          <div className="px-2 py-6 text-center text-xs text-[var(--qio-muted)]">
-            No matching threads.
+      {/* Projects Filter & Sort Bar */}
+      <div className="px-3 pb-1.5 flex items-center justify-between gap-1">
+        <FloatingPopover
+          placement="bottom"
+          align="start"
+          widthClass="w-[228px]"
+          trigger={({ open, toggle }) => (
+            <button
+              type="button"
+              onClick={toggle}
+              className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer max-w-[160px] ${
+                open
+                  ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
+                  : selectedProject
+                    ? "text-[var(--qio-text)] hover:bg-[var(--qio-action-hover)]"
+                    : "text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
+              }`}
+            >
+              {selectedProject && (
+                <Folder className="w-3.5 h-3.5 shrink-0 text-[var(--qio-secondary)]" />
+              )}
+              <span className="truncate font-medium">
+                {selectedProject ?? t("Projects", "项目")}
+              </span>
+              <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
+            </button>
+          )}
+        >
+          {({ close }) => (
+            <>
+              <BubbleMenuRow
+                label={t("All Projects", "所有项目")}
+                meta={String(activeThreads.length)}
+                leading={<Layers className="w-3.5 h-3.5 text-[var(--qio-secondary)]" />}
+                selected={selectedProject === null}
+                onClick={() => {
+                  setSelectedProject(null);
+                  close();
+                }}
+              />
+              {projectCounts.length > 0 && <BubbleDivider />}
+              {projectCounts.map(([name, count]) => (
+                <BubbleMenuRow
+                  key={name}
+                  label={name}
+                  meta={String(count)}
+                  leading={<Folder className="w-3.5 h-3.5 text-[var(--qio-secondary)]" />}
+                  selected={selectedProject === name}
+                  onClick={() => {
+                    setSelectedProject(name);
+                    close();
+                  }}
+                />
+              ))}
+            </>
+          )}
+        </FloatingPopover>
+
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setSortBy((s) => (s === "recent" ? "title" : "recent"))}
+            title={
+              sortBy === "recent"
+                ? t("Sorted by recent activity (click for A-Z)", "按最近活跃排序（点击切换名称排序）")
+                : t("Sorted by title A-Z (click for recent)", "按标题排序（点击切换最近活跃）")
+            }
+            aria-label={t("Toggle sort order", "切换排序方式")}
+            className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+          >
+            <ArrowUpDown className="w-3.5 h-3.5" />
+          </button>
+
+          {(totalPending > 0 || onlyPending) && (
+            <button
+              type="button"
+              onClick={() => setOnlyPending((p) => !p)}
+              title={t("Filter pending approvals", "仅看待审批会话")}
+              className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-font-micro)] font-medium transition-colors cursor-pointer ${
+                onlyPending
+                  ? "bg-[var(--qio-warning-soft)] text-[var(--qio-warning)]"
+                  : "text-[var(--qio-warning)] hover:bg-[var(--qio-action-hover)]"
+              }`}
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span className="font-mono">{totalPending}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Scrollable Thread List */}
+      <div className="flex-1 min-h-0 overflow-y-auto qio-scrollbar px-2 py-1 space-y-3">
+        {pinnedList.length > 0 && (
+          <div className="space-y-0.5">
+            <div className="px-2 py-1 flex items-center gap-1.5 text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)]">
+              <Pin className="w-3 h-3 shrink-0 opacity-80" />
+              <span>{t("Pinned", "已置顶")}</span>
+            </div>
+            {pinnedList.map(renderRow)}
+          </div>
+        )}
+
+        {pinnedList.length === 0 && grouped.length === 0 ? (
+          <div className="px-3 py-8 text-center text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
+            {t("No matching threads", "暂无匹配的对话")}
           </div>
         ) : (
           grouped.map(([projectName, items]) => (
-            <div key={projectName} className="space-y-1">
-              <div className="px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--qio-muted)] flex items-center gap-1.5">
-                <FolderGit2 className="w-3 h-3 shrink-0" />
+            <div key={projectName} className="space-y-0.5">
+              <div className="px-2 py-1 flex items-center gap-1.5 text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)]">
+                <Folder className="w-3 h-3 shrink-0 opacity-80" />
                 <span className="truncate">{projectName}</span>
               </div>
-              {items.map((thread) => {
-                const active = thread.id === activeThreadId;
-                return (
-                  <button
-                    key={thread.id}
-                    type="button"
-                    onClick={() => onSelectThread(thread.id)}
-                    className={`w-full text-left rounded-xl px-2.5 py-2 transition-colors cursor-pointer space-y-1 ${
-                      active
-                        ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
-                        : "hover:bg-[var(--qio-hover)] text-[var(--qio-text)]"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium truncate">
-                        {thread.title || "Untitled thread"}
-                      </span>
-                      {thread.pending_approval_count > 0 && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] text-[10px] font-mono shrink-0">
-                          <AlertCircle className="w-2.5 h-2.5" />
-                          {thread.pending_approval_count}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--qio-muted)] font-mono">
-                      <span className="truncate">
-                        {thread.work_mode} · {thread.scenario ?? "minimal"}
-                      </span>
-                      {thread.is_streaming ? (
-                        <span className="text-[var(--qio-accent)] font-sans">live</span>
-                      ) : (
-                        <span className="shrink-0">{thread.updated_at}</span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
+              {items.map(renderRow)}
             </div>
           ))
         )}
+
+        {archivedThreads.length > 0 && (
+          <div className="pt-1 border-t border-[var(--qio-line-subtle)] space-y-0.5">
+            <button
+              type="button"
+              onClick={() => setArchivedOpen((o) => !o)}
+              className="w-full px-2 py-1.5 rounded-[var(--qio-radius-md)] flex items-center justify-between text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {archivedOpen ? (
+                  <ChevronDown className="w-3 h-3" />
+                ) : (
+                  <ChevronRight className="w-3 h-3" />
+                )}
+                <Archive className="w-3 h-3 opacity-80" />
+                <span>{t("Archived", "已归档")}</span>
+              </span>
+              <span className="font-mono">{archivedThreads.length}</span>
+            </button>
+            {archivedOpen && archivedThreads.map(renderRow)}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Settings & Theme Footer */}
+      <div className="shrink-0 p-2 border-t border-[var(--qio-line-subtle)] flex items-center justify-between gap-1">
+        {onOpenSettings && (
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="flex-1 h-8 px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-2 text-[var(--qio-font-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+          >
+            <Settings className="w-4 h-4 shrink-0" />
+            <span className="truncate font-medium">{t("Settings", "设置")}</span>
+          </button>
+        )}
+        <FloatingPopover
+          placement="top"
+          align="end"
+          widthClass="w-[228px]"
+          trigger={({ open, toggle }) => (
+            <button
+              type="button"
+              onClick={toggle}
+              title={t("Appearance", "外观与主题")}
+              aria-label={t("Appearance", "外观与主题")}
+              className={`h-8 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer ${
+                open
+                  ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
+                  : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"
+              }`}
+            >
+              <Palette className="w-4 h-4 shrink-0" />
+              {!onOpenSettings && (
+                <span className="truncate font-medium">{t("Appearance", "外观与主题")}</span>
+              )}
+            </button>
+          )}
+        >
+          {({ close }) => (
+            <>
+              <BubbleSectionLabel>{t("Theme", "主题")}</BubbleSectionLabel>
+              {WEB_THEME_OPTIONS.map((opt) => (
+                <BubbleMenuRow
+                  key={opt.id}
+                  label={t(opt.labelEn, opt.labelZh)}
+                  leading={
+                    <span
+                      className="w-3.5 h-3.5 rounded-full border border-[var(--qio-line)] shrink-0"
+                      style={{ background: opt.swatch }}
+                    />
+                  }
+                  selected={theme === opt.id}
+                  onClick={() => {
+                    setTheme(opt.id);
+                    close();
+                  }}
+                />
+              ))}
+              <BubbleDivider />
+              <BubbleMenuRow
+                label={t("Switch to 中文", "Switch to English")}
+                meta={locale === "zh-CN" ? "中文" : "EN"}
+                leading={<Globe className="w-3.5 h-3.5 text-[var(--qio-secondary)]" />}
+                onClick={() => {
+                  toggleLocale();
+                  close();
+                }}
+              />
+            </>
+          )}
+        </FloatingPopover>
       </div>
     </aside>
   );

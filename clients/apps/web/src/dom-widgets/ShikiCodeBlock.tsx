@@ -10,18 +10,43 @@ export interface ShikiCodeBlockProps {
   maxHeightPx?: number;
 }
 
+function readResolvedDark(): boolean {
+  if (typeof document !== "undefined") {
+    const resolved = document.documentElement.dataset.resolvedDark;
+    if (resolved === "true") return true;
+    if (resolved === "false") return false;
+    const explicit = document.documentElement.dataset.theme;
+    if (explicit === "midnight" || explicit === "night") return true;
+    if (explicit === "cream" || explicit === "light") return false;
+  }
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
 function usePrefersDark(): boolean {
-  const [dark, setDark] = useState<boolean>(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-    return window.matchMedia("(prefers-color-scheme: dark)").matches;
-  });
+  const [dark, setDark] = useState<boolean>(readResolvedDark);
 
   useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => setDark(mq.matches);
-    mq.addEventListener?.("change", onChange);
-    return () => mq.removeEventListener?.("change", onChange);
+    const sync = () => setDark(readResolvedDark());
+    const mq =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+    mq?.addEventListener?.("change", sync);
+    const observer =
+      typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+        ? new MutationObserver(sync)
+        : null;
+    if (observer && typeof document !== "undefined") {
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme", "data-resolved-dark"],
+      });
+    }
+    return () => {
+      mq?.removeEventListener?.("change", sync);
+      observer?.disconnect();
+    };
   }, []);
 
   return dark;
@@ -63,8 +88,8 @@ export function ShikiCodeBlock({
   const lines = code.split(/\r?\n/);
 
   return (
-    <div className="rounded-lg border border-[var(--qio-line)] bg-[var(--qio-surface)] overflow-hidden my-2">
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--qio-line)] bg-[var(--qio-sunken)] text-xs text-[var(--qio-secondary)]">
+    <div className="rounded-[var(--qio-radius-lg)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] overflow-hidden my-3">
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] text-xs text-[var(--qio-secondary)]">
         <span className="font-mono uppercase tracking-wide text-[11px]">
           {language?.trim() || "text"}
         </span>

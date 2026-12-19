@@ -32,6 +32,10 @@ pub const WS_TICKET_TTL_MS: u64 = 30_000;
 /// Maximum concurrent active pairing challenges.
 pub const MAX_PENDING_PAIRINGS: usize = 16;
 
+/// Rolling window (`60s`) and max failed 6-digit/ID claim attempts before rate limiting.
+const CLAIM_FAILURE_WINDOW_MS: u64 = 60_000;
+const MAX_CLAIM_FAILURES_PER_WINDOW: usize = 8;
+
 /// Scoped RBAC role assigned to a paired Mobile / Browser device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,6 +195,7 @@ struct StoreInner {
     challenges: HashMap<String, StoredChallenge>,
     devices: HashMap<String, StoredDevice>,
     ws_tickets: HashMap<String, StoredWsTicket>,
+    claim_failures_ms: Vec<u64>,
 }
 
 /// Thread-safe device pairing, RBAC, and WebSocket ticket store with optional `0600` persistence.
@@ -306,12 +311,27 @@ impl RemotePairingStore {
 
     /// Creates a new short-lived QR/code pairing challenge (shown on Desktop or CLI).
     pub fn start_pairing(&self) -> DaemonResult<PairChallengeView> {
+        self.start_pairing_internal(false)
+    }
+
+    /// Replaces any older unclaimed (`WaitingForClaim`) challenges while preserving any
+    /// `PendingApproval` challenges, keeping exactly one fresh QR/6-digit code active on screen.
+    pub fn start_or_refresh_pairing(&self) -> DaemonResult<PairChallengeView> {
+        self.start_pairing_internal(true)
+    }
+
+    fn start_pairing_internal(&self, replace_unclaimed: bool) -> DaemonResult<PairChallengeView> {
         let now = Self::now_ms();
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| DaemonError::Backend("pairing store lock poisoned".to_owned()))?;
         Self::prune(&mut guard, now);
+        if replace_unclaimed {
+            guard
+                .challenges
+                .retain(|_, c| c.status != PairChallengeStatus::WaitingForClaim);
+        }
 
         let active_count = guard
             .challenges
@@ -387,22 +407,73 @@ impl RemotePairingStore {
         device_name: String,
         requested_role: DeviceRole,
     ) -> DaemonResult<(String, String)> {
+        let (_, poll_secret, confirm) =
+            self.claim_pairing_by_code_or_id(pair_id, device_name, requested_role)?;
+        Ok((poll_secret, confirm))
+    }
+
+    /// Claims an active pairing challenge by either its exact `pair_id` (`pair-...`) or its
+    /// human-readable 6-digit numeric code (spaces/hyphens ignored, e.g. `"482 910"`).
+    /// Enforces a rolling 60-second brute-force rate limit on failed claim attempts.
+    pub fn claim_pairing_by_code_or_id(
+        &self,
+        code_or_id: &str,
+        device_name: String,
+        requested_role: DeviceRole,
+    ) -> DaemonResult<(String, String, String)> {
         let now = Self::now_ms();
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| DaemonError::Backend("pairing store lock poisoned".to_owned()))?;
         Self::prune(&mut guard, now);
+        guard
+            .claim_failures_ms
+            .retain(|&ts| now.saturating_sub(ts) < CLAIM_FAILURE_WINDOW_MS);
+        if guard.claim_failures_ms.len() >= MAX_CLAIM_FAILURES_PER_WINDOW {
+            return Err(DaemonError::RateLimited(
+                "too many failed pairing attempts; please wait 60 seconds and refresh the code"
+                    .to_owned(),
+            ));
+        }
+
+        let trimmed = code_or_id.trim();
+        let digits_only: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+        let resolved_id = if guard.challenges.contains_key(trimmed) {
+            Some(trimmed.to_owned())
+        } else if digits_only.len() == 6 {
+            guard
+                .challenges
+                .values()
+                .filter(|c| {
+                    c.status == PairChallengeStatus::WaitingForClaim
+                        && c.expires_at_ms > now
+                        && constant_time_eq(c.confirm_code.as_bytes(), digits_only.as_bytes())
+                })
+                .max_by_key(|c| c.created_at_ms)
+                .map(|c| c.pair_id.clone())
+        } else {
+            None
+        };
+
+        let Some(target_pair_id) = resolved_id else {
+            guard.claim_failures_ms.push(now);
+            return Err(DaemonError::InvalidTarget(
+                "unknown or expired pairing code".to_owned(),
+            ));
+        };
 
         let challenge = guard
             .challenges
-            .get_mut(pair_id)
+            .get_mut(&target_pair_id)
             .ok_or_else(|| DaemonError::InvalidTarget("unknown or expired pair_id".to_owned()))?;
         if challenge.expires_at_ms <= now {
             challenge.status = PairChallengeStatus::Expired;
+            guard.claim_failures_ms.push(now);
             return Err(DaemonError::Timeout("pairing challenge expired".to_owned()));
         }
         if challenge.status != PairChallengeStatus::WaitingForClaim {
+            guard.claim_failures_ms.push(now);
             return Err(DaemonError::Unauthorized(
                 "pairing challenge already claimed".to_owned(),
             ));
@@ -419,9 +490,10 @@ impl RemotePairingStore {
         challenge.poll_secret = Some(poll_secret.clone());
         challenge.status = PairChallengeStatus::PendingApproval;
         let confirm = challenge.confirm_code.clone();
+        guard.claim_failures_ms.clear();
         drop(guard);
         self.notify_change();
-        Ok((poll_secret, confirm))
+        Ok((target_pair_id, poll_secret, confirm))
     }
 
     /// Approved by the local host owner (Desktop UI or CLI), minting a scoped one-time device token.
@@ -718,5 +790,48 @@ impl RemotePairingStore {
         drop(guard);
         self.notify_change();
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claims_by_six_digit_code_with_spaces_and_refreshes_unclaimed() {
+        let store = RemotePairingStore::new();
+        let first = store.start_or_refresh_pairing().unwrap();
+        let second = store.start_or_refresh_pairing().unwrap();
+        assert_ne!(first.pair_id, second.pair_id);
+        assert_eq!(store.list_pending_pairings().len(), 1);
+
+        let spaced = format!("{} {}", &second.confirm_code[..3], &second.confirm_code[3..]);
+        let (resolved_id, poll_secret, confirm) = store
+            .claim_pairing_by_code_or_id(&spaced, "Chrome Linux".to_owned(), DeviceRole::Admin)
+            .unwrap();
+        assert_eq!(resolved_id, second.pair_id);
+        assert_eq!(confirm, second.confirm_code);
+        assert!(!poll_secret.is_empty());
+
+        // Refreshing again keeps the PendingApproval challenge while creating one fresh QR challenge.
+        let third = store.start_or_refresh_pairing().unwrap();
+        assert_ne!(third.pair_id, second.pair_id);
+        assert_eq!(store.list_pending_pairings().len(), 2);
+    }
+
+    #[test]
+    fn rate_limits_repeated_invalid_code_claims() {
+        let store = RemotePairingStore::new();
+        let _ = store.start_or_refresh_pairing().unwrap();
+        for _ in 0..MAX_CLAIM_FAILURES_PER_WINDOW {
+            let err = store
+                .claim_pairing_by_code_or_id("999999", "Bad".to_owned(), DeviceRole::Admin)
+                .unwrap_err();
+            assert!(matches!(err, DaemonError::InvalidTarget(_)));
+        }
+        let blocked = store
+            .claim_pairing_by_code_or_id("000000", "Bad".to_owned(), DeviceRole::Admin)
+            .unwrap_err();
+        assert!(matches!(blocked, DaemonError::RateLimited(_)));
     }
 }

@@ -297,6 +297,34 @@ async fn handle_direct_mux_v2_ws(
                             }
                         }
                     }
+                    Ok(RemoteBridgeEvent::TerminalOutput { terminal_id, data }) => {
+                        if peer.terminal_ids.contains(&terminal_id) {
+                            let msg = RemoteMuxServerMsg::TerminalOutput { terminal_id, data };
+                            if let Ok(json) = encode_redacted_mux_msg(&msg, state.redactor.as_ref())
+                                && sink.send(Message::Text(json.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(RemoteBridgeEvent::TerminalExited {
+                        terminal_id,
+                        exit_code,
+                        reason,
+                    }) => {
+                        if peer.terminal_ids.remove(&terminal_id) {
+                            let msg = RemoteMuxServerMsg::TerminalExited {
+                                terminal_id,
+                                exit_code,
+                                reason,
+                            };
+                            if let Ok(json) = encode_redacted_mux_msg(&msg, state.redactor.as_ref())
+                                && sink.send(Message::Text(json.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         bridge_rx = None;
                     }
@@ -333,6 +361,7 @@ async fn handle_direct_mux_v2_ws(
             }
         }
     }
+    super::mux_dispatch_terminal::cleanup_peer_terminals(&state, &mut peer).await;
     Ok(())
 }
 

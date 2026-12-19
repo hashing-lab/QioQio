@@ -1,340 +1,37 @@
 import type {
+  DeviceRole,
   RemoteApprovalDecision,
+  RemoteContextChip,
   RemoteCreateThreadRequest,
-  RemoteMuxClientMsg,
-  RemoteMuxServerMsg,
+  RemoteDeviceAdminAction,
+  RemoteGitAction,
+  RemoteQueueAction,
+  RemoteScheduleAction,
   RemoteSearchKind,
+  RemoteTaskAction,
+  RemoteUpsertScheduleRequest,
 } from "@qioqio/protocol";
-import {
-  type CryptoAdapter,
-  type NotificationAdapter,
-  type StorageAdapter,
-  type TimerAdapter,
-  type TransportAdapter,
-  defaultTimerAdapter,
-  noopNotificationAdapter,
-} from "../adapters/types.js";
-import { type ComposerStore, createComposerStore } from "../stores/composerStore.js";
-import { type ConnectionStore, createConnectionStore } from "../stores/connectionStore.js";
-import { type ThreadStore, createThreadStore } from "../stores/threadStore.js";
-import { type WorkspaceStore, createWorkspaceStore } from "../stores/workspaceStore.js";
-import { DirectWsTicketTransport } from "../transport/directWsTicketTransport.js";
-import { RelayE2eeTransport } from "../transport/relayE2eeTransport.js";
-import type { MuxTransportHandle, SavedSession } from "../transport/types.js";
-import {
-  type DirectPairRequest,
-  type RelayPairRequest,
-  launchDirectPairing,
-  launchRelayPairing,
-} from "./pairingController.js";
-import { handleServerMuxMessage } from "./serverMessageHandler.js";
+import { QioClientBase } from "./QioClientBase.js";
 
-export type { DirectPairRequest, RelayPairRequest } from "./pairingController.js";
+export type { DirectPairRequest, QioClientOptions, RelayPairRequest } from "./QioClientBase.js";
 
-const DEFAULT_STORAGE_KEY = "qioqio_companion_session_v2";
-
-export interface QioClientOptions {
-  transport: TransportAdapter;
-  crypto: CryptoAdapter;
-  storage: StorageAdapter;
-  notifications?: NotificationAdapter;
-  timers?: TimerAdapter;
-  storageKey?: string;
-  random?: () => number;
-}
-
-export class QioClient {
-  readonly connection: ConnectionStore;
-  readonly workspace: WorkspaceStore;
-  readonly thread: ThreadStore;
-  readonly composer: ComposerStore;
-
-  private readonly transportAdapter: TransportAdapter;
-  private readonly cryptoAdapter: CryptoAdapter;
-  private readonly storageAdapter: StorageAdapter;
-  private readonly notifications: NotificationAdapter;
-  private readonly timers: TimerAdapter;
-  private readonly storageKey: string;
-  private readonly random?: () => number;
-
-  private activeTransport: MuxTransportHandle | null = null;
-  private activeSession: SavedSession | null = null;
-  private cancelPairingFn: (() => void) | null = null;
-  private reqSeq = 1;
-  private readonly pendingSubReqs = new Map<string, string>();
-  private readonly pendingBrowseReqs = new Set<string>();
-
-  constructor(options: QioClientOptions) {
-    this.transportAdapter = options.transport;
-    this.cryptoAdapter = options.crypto;
-    this.storageAdapter = options.storage;
-    this.notifications = options.notifications ?? noopNotificationAdapter;
-    this.timers = options.timers ?? defaultTimerAdapter;
-    this.storageKey = options.storageKey ?? DEFAULT_STORAGE_KEY;
-    this.random = options.random;
-
-    this.connection = createConnectionStore();
-    this.workspace = createWorkspaceStore();
-    this.thread = createThreadStore();
-    this.composer = createComposerStore();
-  }
-
-  private nextReqId(): string {
-    return `r-${this.reqSeq++}`;
-  }
-
-  async restoreSession(): Promise<boolean> {
-    try {
-      const raw = await this.storageAdapter.getItem(this.storageKey);
-      if (!raw) return false;
-      const parsed = JSON.parse(raw) as Partial<SavedSession>;
-      if (
-        (parsed.mode !== "relay" && parsed.mode !== "direct") ||
-        !parsed.baseUrl ||
-        !parsed.deviceId ||
-        !parsed.deviceToken ||
-        !parsed.role
-      ) {
-        return false;
-      }
-      await this.connectWithSession(parsed as SavedSession);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private async saveSession(session: SavedSession | null): Promise<void> {
-    this.activeSession = session;
-    if (!session) {
-      await this.storageAdapter.removeItem(this.storageKey);
-    } else {
-      await this.storageAdapter.setItem(this.storageKey, JSON.stringify(session));
-    }
-  }
-
-  cancelPairing(): void {
-    if (this.cancelPairingFn) {
-      this.cancelPairingFn();
-      this.cancelPairingFn = null;
-    }
-  }
-
-  pairWithRelay(req: RelayPairRequest): void {
-    this.cancelPairing();
-    this.stopTransport();
-    this.cancelPairingFn = launchRelayPairing(
-      {
-        connection: this.connection,
-        transport: this.transportAdapter,
-        crypto: this.cryptoAdapter,
-        timers: this.timers,
-        onApproved: async (session) => {
-          this.cancelPairingFn = null;
-          await this.connectWithSession(session);
-        },
-      },
-      req
-    );
-  }
-
-  async pairWithDirect(req: DirectPairRequest): Promise<void> {
-    this.cancelPairing();
-    this.stopTransport();
-    this.cancelPairingFn = await launchDirectPairing(
-      {
-        connection: this.connection,
-        transport: this.transportAdapter,
-        crypto: this.cryptoAdapter,
-        timers: this.timers,
-        onApproved: async (session) => {
-          this.cancelPairingFn = null;
-          await this.connectWithSession(session);
-        },
-      },
-      req
-    );
-  }
-
-  async connectWithSession(session: SavedSession): Promise<void> {
-    this.cancelPairing();
-    this.stopTransport();
-    await this.saveSession(session);
-
-    this.connection.setState((prev) => ({
-      ...prev,
-      status: "connecting",
-      mode: session.mode,
-      baseUrl: session.baseUrl,
-      hostId: session.hostId ?? null,
-      hostName: session.hostName ?? prev.hostName,
-      deviceId: session.deviceId,
-      role: session.role,
-      authenticated: false,
-      reconnectAttempt: 0,
-      reconnectDelayMs: null,
-      banner: null,
-    }));
-
-    const callbacks = {
-      onConnecting: () => {
-        this.connection.setState((prev) => ({
-          ...prev,
-          status: "connecting",
-          authenticated: false,
-        }));
-      },
-      onHandshaking: () => {
-        this.connection.setState((prev) => ({ ...prev, status: "handshaking" }));
-      },
-      onConnected: () => {
-        this.connection.setState((prev) => ({
-          ...prev,
-          status: session.mode === "relay" ? "handshaking" : "connected",
-          reconnectAttempt: 0,
-          reconnectDelayMs: null,
-        }));
-      },
-      onHostOnline: () => {
-        this.connection.setState((prev) => ({ ...prev, hostOnline: true, banner: null }));
-      },
-      onHostOffline: () => {
-        this.connection.setState((prev) => ({
-          ...prev,
-          hostOnline: false,
-          authenticated: false,
-          status: "host_offline",
-          banner: {
-            kind: "info",
-            message: "Host is offline on Relay; session will resume automatically when online.",
-          },
-        }));
-      },
-      onSasCode: (sasCode: string) => {
-        this.connection.setState((prev) => ({ ...prev, sasCode }));
-      },
-      onReconnecting: (attempt: number, delayMs: number, reason: string) => {
-        this.connection.setState((prev) => ({
-          ...prev,
-          status: "reconnecting",
-          authenticated: false,
-          reconnectAttempt: attempt,
-          reconnectDelayMs: delayMs,
-          banner: { kind: "warn", message: `Reconnecting (${attempt}): ${reason}` },
-        }));
-      },
-      onAuthRevoked: (reason: string) => {
-        void this.logout(reason);
-      },
-      onError: (message: string) => {
-        this.connection.setState((prev) => ({
-          ...prev,
-          banner: { kind: "danger", message },
-        }));
-      },
-      onServerMsg: (msg: RemoteMuxServerMsg) => {
-        handleServerMuxMessage(
-          {
-            connection: this.connection,
-            workspace: this.workspace,
-            thread: this.thread,
-            notifications: this.notifications,
-            pendingSubReqs: this.pendingSubReqs,
-            pendingBrowseReqs: this.pendingBrowseReqs,
-            getActiveSession: () => this.activeSession,
-            saveSession: (s) => this.saveSession(s),
-            refreshWorkspace: () => this.refreshWorkspace(),
-            logout: (r) => this.logout(r),
-          },
-          msg
-        );
-      },
-    };
-
-    if (session.mode === "relay") {
-      if (!session.hostId) {
-        throw new Error("Relay session requires hostId");
-      }
-      const relayTransport = new RelayE2eeTransport({
-        baseUrl: session.baseUrl,
-        hostId: session.hostId,
-        deviceId: session.deviceId,
-        deviceToken: session.deviceToken,
-        transport: this.transportAdapter,
-        crypto: this.cryptoAdapter,
-        timers: this.timers,
-        random: this.random,
-        callbacks,
-      });
-      this.activeTransport = relayTransport;
-      relayTransport.start();
-    } else {
-      const directTransport = new DirectWsTicketTransport({
-        baseUrl: session.baseUrl,
-        deviceToken: session.deviceToken,
-        transport: this.transportAdapter,
-        timers: this.timers,
-        random: this.random,
-        callbacks,
-      });
-      this.activeTransport = directTransport;
-      directTransport.start();
-    }
-  }
-
-  private stopTransport(): void {
-    if (this.activeTransport) {
-      this.activeTransport.close();
-      this.activeTransport = null;
-    }
-    this.pendingSubReqs.clear();
-    this.pendingBrowseReqs.clear();
-  }
-
-  disconnect(): void {
-    this.cancelPairing();
-    this.stopTransport();
-    this.connection.setState((prev) => ({
-      ...prev,
-      status: "disconnected",
-      authenticated: false,
-    }));
-  }
-
-  async logout(reason?: string): Promise<void> {
-    this.cancelPairing();
-    this.stopTransport();
-    await this.saveSession(null);
-    this.workspace.reset();
-    this.thread.reset();
-    this.connection.reset();
-    if (reason) {
-      this.connection.setBanner({ kind: "danger", message: reason });
-    }
-  }
-
-  visibilityRestore(): void {
-    if (this.activeSession && this.activeTransport && !this.activeTransport.isConnected()) {
-      this.activeTransport.reconnectNow();
-    }
-  }
-
-  async sendMux(msg: RemoteMuxClientMsg): Promise<boolean> {
-    if (!this.activeTransport) return false;
-    return this.activeTransport.sendMux(msg);
-  }
-
+export class QioClient extends QioClientBase {
   async refreshWorkspace(): Promise<void> {
     await Promise.all([
       this.sendMux({ type: "list_projects", req_id: this.nextReqId() }),
       this.sendMux({ type: "list_workspaces", req_id: this.nextReqId() }),
       this.sendMux({ type: "list_threads", req_id: this.nextReqId() }),
       this.sendMux({ type: "get_host_catalog", req_id: this.nextReqId() }),
+      this.sendMux({ type: "list_pending_approvals", req_id: this.nextReqId() }),
     ]);
     const activeId = this.thread.getState().activeThreadId;
     if (activeId) {
       await this.subscribeThread(activeId);
     }
+  }
+
+  async refreshPendingApprovals(): Promise<boolean> {
+    return this.sendMux({ type: "list_pending_approvals", req_id: this.nextReqId() });
   }
 
   async browseHostDir(path?: string | null): Promise<boolean> {
@@ -385,14 +82,26 @@ export class QioClient {
     return this.sendMux({ type: "create_thread", req_id: this.nextReqId(), ...req });
   }
 
-  async sendPrompt(threadId: string, prompt: string): Promise<boolean> {
-    return this.sendMux({ type: "send_prompt", req_id: this.nextReqId(), thread_id: threadId, prompt });
+  async sendPrompt(
+    threadId: string,
+    prompt: string,
+    chips?: RemoteContextChip[]
+  ): Promise<boolean> {
+    return this.sendMux({
+      type: "send_prompt",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      prompt,
+      ...(chips && chips.length > 0 ? { chips } : {}),
+    });
   }
 
   async submitComposer(threadId: string): Promise<boolean> {
-    const expanded = this.composer.submitDraft(threadId);
-    if (!expanded) return false;
-    return this.sendPrompt(threadId, expanded);
+    const payload = this.composer.submitDraftWithChips(threadId);
+    if (!payload) return false;
+    return payload.chips.length > 0
+      ? this.sendPrompt(threadId, payload.text, payload.chips)
+      : this.sendPrompt(threadId, payload.text);
   }
 
   async setThreadConfig(
@@ -402,6 +111,7 @@ export class QioClient {
       work_mode?: string | null;
       model_id?: string | null;
       agent_backend?: string | null;
+      reasoning_effort?: string | null;
     }
   ): Promise<boolean> {
     return this.sendMux({
@@ -409,6 +119,56 @@ export class QioClient {
       req_id: this.nextReqId(),
       thread_id: threadId,
       ...config,
+    });
+  }
+
+  async updateThreadMeta(
+    threadId: string,
+    update: { title?: string | null; pinned?: boolean | null; archived?: boolean | null }
+  ): Promise<boolean> {
+    return this.sendMux({
+      type: "update_thread_meta",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      ...update,
+    });
+  }
+
+  async deleteThread(threadId: string): Promise<boolean> {
+    const sent = await this.sendMux({
+      type: "delete_thread",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+    });
+    if (sent) {
+      this.workspace.removeThread(threadId);
+      if (this.thread.getState().activeThreadId === threadId) {
+        this.thread.setActiveThread(null);
+      }
+    }
+    return sent;
+  }
+
+  async manageQueue(
+    threadId: string,
+    action: RemoteQueueAction,
+    msgId?: string | null
+  ): Promise<boolean> {
+    return this.sendMux({
+      type: "manage_queue",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      action,
+      msg_id: msgId ?? null,
+    });
+  }
+
+  async dismissErrorBanner(threadId: string, bannerId: string): Promise<boolean> {
+    return this.sendMux({
+      type: "dismiss_error_banner",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      banner_id: bannerId,
     });
   }
 
@@ -474,8 +234,193 @@ export class QioClient {
     return this.sendMux({ type: "compact_thread", req_id: this.nextReqId(), thread_id: threadId });
   }
 
-  dispose(): void {
-    this.cancelPairing();
-    this.stopTransport();
+  async listThreadFiles(threadId: string, relDir?: string | null): Promise<boolean> {
+    return this.sendMux({
+      type: "list_thread_files",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      rel_dir: relDir ?? null,
+    });
+  }
+
+  async readThreadFile(threadId: string, relPath: string): Promise<boolean> {
+    return this.sendMux({
+      type: "read_thread_file",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      rel_path: relPath,
+    });
+  }
+
+  async getThreadGitStatus(threadId: string): Promise<boolean> {
+    return this.sendMux({
+      type: "get_thread_git_status",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+    });
+  }
+
+  async gitThreadAction(
+    threadId: string,
+    action: RemoteGitAction,
+    opts?: {
+      path?: string | null;
+      message?: string | null;
+      branch?: string | null;
+      stageAllIfNone?: boolean;
+    }
+  ): Promise<boolean> {
+    return this.sendMux({
+      type: "git_thread_action",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      action,
+      path: opts?.path ?? null,
+      message: opts?.message ?? null,
+      branch: opts?.branch ?? null,
+      stage_all_if_none: opts?.stageAllIfNone ?? false,
+    });
+  }
+
+  async getThreadBlackboard(threadId: string): Promise<boolean> {
+    return this.sendMux({
+      type: "get_thread_blackboard",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+    });
+  }
+
+  async getThreadTasks(threadId: string): Promise<boolean> {
+    return this.sendMux({
+      type: "get_thread_tasks",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+    });
+  }
+
+  async mutateThreadTask(
+    threadId: string,
+    action: RemoteTaskAction,
+    opts?: { itemId?: string | null; title?: string | null }
+  ): Promise<boolean> {
+    return this.sendMux({
+      type: "mutate_thread_task",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      action,
+      item_id: opts?.itemId ?? null,
+      title: opts?.title ?? null,
+    });
+  }
+
+  async getThreadSessionTree(threadId: string): Promise<boolean> {
+    return this.sendMux({
+      type: "get_thread_session_tree",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+    });
+  }
+
+  async rewindSessionEvent(threadId: string, eventId: string): Promise<boolean> {
+    return this.sendMux({
+      type: "rewind_session_event",
+      req_id: this.nextReqId(),
+      thread_id: threadId,
+      event_id: eventId,
+    });
+  }
+
+  async listSchedules(): Promise<boolean> {
+    return this.sendMux({ type: "list_schedules", req_id: this.nextReqId() });
+  }
+
+  async upsertSchedule(schedule: RemoteUpsertScheduleRequest): Promise<boolean> {
+    return this.sendMux({ type: "upsert_schedule", req_id: this.nextReqId(), schedule });
+  }
+
+  async scheduleAction(scheduleId: string, action: RemoteScheduleAction): Promise<boolean> {
+    return this.sendMux({
+      type: "schedule_action",
+      req_id: this.nextReqId(),
+      schedule_id: scheduleId,
+      action,
+    });
+  }
+
+  async getSettingsOverview(): Promise<boolean> {
+    return this.sendMux({ type: "get_settings_overview", req_id: this.nextReqId() });
+  }
+
+  async toggleModule(
+    moduleId: string,
+    opts?: { scope?: string | null; projectId?: string | null; threadId?: string | null }
+  ): Promise<boolean> {
+    return this.sendMux({
+      type: "toggle_module",
+      req_id: this.nextReqId(),
+      module_id: moduleId,
+      scope: opts?.scope ?? null,
+      project_id: opts?.projectId ?? null,
+      thread_id: opts?.threadId ?? null,
+    });
+  }
+
+  async managePairedDevice(
+    action: RemoteDeviceAdminAction,
+    targetId: string,
+    role?: DeviceRole | null
+  ): Promise<boolean> {
+    return this.sendMux({
+      type: "manage_paired_device",
+      req_id: this.nextReqId(),
+      action,
+      target_id: targetId,
+      role: role ?? null,
+    });
+  }
+
+  async terminalOpen(threadId: string, cols = 100, rows = 28): Promise<boolean> {
+    const reqId = this.nextReqId();
+    this.pendingTerminalOpenReqs.set(reqId, threadId);
+    this.terminal.markOpening(threadId);
+    const ok = await this.sendMux({
+      type: "terminal_open",
+      req_id: reqId,
+      thread_id: threadId,
+      cols,
+      rows,
+    });
+    if (!ok) {
+      this.pendingTerminalOpenReqs.delete(reqId);
+      this.terminal.setError(threadId, "Transport disconnected");
+    }
+    return ok;
+  }
+
+  async terminalInput(terminalId: string, data: string): Promise<boolean> {
+    return this.sendMux({
+      type: "terminal_input",
+      req_id: this.nextReqId(),
+      terminal_id: terminalId,
+      data,
+    });
+  }
+
+  async terminalResize(terminalId: string, cols: number, rows: number): Promise<boolean> {
+    return this.sendMux({
+      type: "terminal_resize",
+      req_id: this.nextReqId(),
+      terminal_id: terminalId,
+      cols,
+      rows,
+    });
+  }
+
+  async terminalClose(terminalId: string): Promise<boolean> {
+    return this.sendMux({
+      type: "terminal_close",
+      req_id: this.nextReqId(),
+      terminal_id: terminalId,
+    });
   }
 }

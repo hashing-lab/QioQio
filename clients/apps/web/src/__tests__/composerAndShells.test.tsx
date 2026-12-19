@@ -115,4 +115,18 @@ describe("Desktop vs Mobile Composer Enter behavior & Paste Pill", () => {
     fireEvent.click(sendBtn);
     expect(sendSpy).toHaveBeenCalledWith("t-1", "mobile prompt");
   });
+
+  it("DesktopComposer renders Desktop-style FloatingSelect bubbles with zero native <select>", () => {
+    const client = makeTestClient();
+    const setConfigSpy = vi.spyOn(client, "setThreadConfig").mockResolvedValue(true);
+    const { container } = render(<DesktopHarness client={client} />);
+
+    expect(container.querySelectorAll("select").length).toBe(0);
+
+    const modeTrigger = screen.getByRole("button", { name: "Work Mode" });
+    fireEvent.click(modeTrigger);
+    const planItem = screen.getByRole("menuitem", { name: "Plan" });
+    fireEvent.click(planItem);
+    expect(setConfigSpy).toHaveBeenCalledWith("t-1", { work_mode: "plan" });
+  });
 });

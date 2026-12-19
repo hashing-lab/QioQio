@@ -1,5 +1,41 @@
 import { z } from "zod";
 
+export const RemoteContextChipSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  label: z.string(),
+  detail: z.string().optional(),
+});
+export type RemoteContextChip = z.infer<typeof RemoteContextChipSchema>;
+
+export const RemotePlanStepSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  completed: z.boolean().optional(),
+});
+export type RemotePlanStep = z.infer<typeof RemotePlanStepSchema>;
+
+export const RemoteQueuedMessageSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  created_at: z.string().optional(),
+  chip_count: z.number().int().nonnegative().optional(),
+  is_scheduled: z.boolean().optional(),
+});
+export type RemoteQueuedMessage = z.infer<typeof RemoteQueuedMessageSchema>;
+
+export const RemotePendingApprovalSummarySchema = z.object({
+  thread_id: z.string(),
+  thread_title: z.string(),
+  card_id: z.string(),
+  high_risk: z.boolean(),
+  tool_name: z.string(),
+  target: z.string().optional(),
+  reason: z.string().optional(),
+  supports_session: z.boolean().optional(),
+});
+export type RemotePendingApprovalSummary = z.infer<typeof RemotePendingApprovalSummarySchema>;
+
 export const RemoteThreadSummarySchema = z.object({
   id: z.string(),
   project_id: z.string(),
@@ -17,6 +53,22 @@ export const RemoteThreadSummarySchema = z.object({
   is_streaming: z.boolean(),
   revision: z.number().int().nonnegative(),
   scenario: z.string().optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  unread: z.boolean().optional(),
+  reasoning_effort: z.string().optional(),
+  workspace_strategy: z.string().optional(),
+  worktree_branch: z.string().nullish(),
+  project_branch: z.string().optional(),
+  context_used_tokens: z.number().int().nonnegative().optional(),
+  context_limit_tokens: z.number().int().nonnegative().optional(),
+  last_input_tokens: z.number().int().nonnegative().nullish(),
+  active_context_tokens_est: z.number().int().nonnegative().nullish(),
+  compaction_supported: z.boolean().optional(),
+  compaction_in_flight: z.boolean().optional(),
+  queued_count: z.number().int().nonnegative().optional(),
+  task_done: z.number().int().nonnegative().optional(),
+  task_total: z.number().int().nonnegative().optional(),
 });
 export type RemoteThreadSummary = z.infer<typeof RemoteThreadSummarySchema>;
 
@@ -47,6 +99,7 @@ export const RemoteTimelineItemSchema = z.discriminatedUnion("kind", [
     kind: z.literal("user_message"),
     id: z.string(),
     text: z.string(),
+    chips: z.array(RemoteContextChipSchema).optional(),
     timestamp: z.string(),
   }),
   z.object({
@@ -63,6 +116,8 @@ export const RemoteTimelineItemSchema = z.discriminatedUnion("kind", [
     duration_ms: z.number().int().nonnegative(),
     tokens_in: z.number().int().nonnegative(),
     tokens_out: z.number().int().nonnegative(),
+    cached_tokens: z.number().int().nonnegative().optional(),
+    cost_usd: z.number().optional(),
   }),
   z.object({
     kind: z.literal("approval_card"),
@@ -90,7 +145,30 @@ export const RemoteTimelineItemSchema = z.discriminatedUnion("kind", [
     id: z.string(),
     title: z.string(),
     markdown: z.string(),
+    steps: z.array(RemotePlanStepSchema).optional(),
     status: z.string(),
+  }),
+  z.object({
+    kind: z.literal("checkpoint_marker"),
+    id: z.string(),
+    turn_index: z.number().int().nonnegative(),
+    git_ref: z.string(),
+    files_changed: z.number().int().nonnegative(),
+    added: z.number().int().nonnegative(),
+    removed: z.number().int().nonnegative(),
+    summary: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("session_handoff"),
+    id: z.string(),
+    from_backend: z.string(),
+    to_backend: z.string(),
+    source_title: z.string(),
+    message_count: z.number().int().nonnegative().optional(),
+    turn_count: z.number().int().nonnegative().optional(),
+    summary: z.string().optional(),
+    status: z.string().optional(),
+    timestamp: z.string().optional(),
   }),
   z.object({
     kind: z.literal("context_compaction"),
@@ -128,6 +206,7 @@ export const RemoteDiffFileSchema = z.object({
   id: z.string(),
   path: z.string(),
   status: z.string(),
+  staged: z.boolean().optional(),
   added: z.number().int().nonnegative(),
   removed: z.number().int().nonnegative(),
   hunks: z.array(RemoteDiffHunkSchema),
@@ -138,6 +217,8 @@ export const RemoteThreadSnapshotSchema = z.object({
   thread: RemoteThreadSummarySchema,
   timeline: z.array(RemoteTimelineItemSchema),
   diffs: z.array(RemoteDiffFileSchema),
+  queued_messages: z.array(RemoteQueuedMessageSchema).optional(),
+  next_suggestion: z.string().nullish(),
 });
 export type RemoteThreadSnapshot = z.infer<typeof RemoteThreadSnapshotSchema>;
 

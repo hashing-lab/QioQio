@@ -6,6 +6,7 @@ import type {
 } from "@qioqio/protocol";
 
 export type SessionMode = "relay" | "direct";
+export type TransportPath = "lan_direct" | "wss_relay" | "p2p_stun" | "turn_relay";
 
 export interface SavedSession {
   mode: SessionMode;
@@ -24,6 +25,7 @@ export interface MuxTransportCallbacks {
   onHostOnline?: () => void;
   onHostOffline?: () => void;
   onSasCode?: (sasCode: string) => void;
+  onTransportPath?: (path: TransportPath) => void;
   onReconnecting?: (attempt: number, delayMs: number, reason: string) => void;
   onAuthRevoked?: (reason: string) => void;
   onError?: (message: string) => void;

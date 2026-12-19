@@ -8,14 +8,25 @@ import {
 import { DesktopShell } from "./components/desktop/DesktopShell";
 import { MobileShell } from "./components/mobile/MobileShell";
 import { PairingWizard } from "./components/shared/PairingWizard";
+import { QioQioCatIcon } from "./components/ui/BrandMark";
 import { useDeviceLayout } from "./hooks/useDeviceLayout";
+import { UiPrefsProvider, useUiPrefs } from "./hooks/useThemeAndLocale";
 
 export interface AppProps {
   client?: QioClient;
   initialPairingParams?: ScannedPairingParams;
 }
 
-export function App({ client: injectedClient, initialPairingParams }: AppProps) {
+export function App(props: AppProps) {
+  return (
+    <UiPrefsProvider>
+      <AppInner {...props} />
+    </UiPrefsProvider>
+  );
+}
+
+function AppInner({ client: injectedClient, initialPairingParams }: AppProps) {
+  const { t } = useUiPrefs();
   const [scannedParams] = useState<ScannedPairingParams>(
     () => initialPairingParams ?? parseAndScrubPairingUrl()
   );
@@ -58,8 +69,9 @@ export function App({ client: injectedClient, initialPairingParams }: AppProps) 
 
   if (!restoredChecked) {
     return (
-      <div className="min-h-[100dvh] flex items-center justify-center bg-[var(--qio-canvas)] text-sm text-[var(--qio-secondary)]">
-        Restoring QioQio companion session…
+      <div className="min-h-[100dvh] flex flex-col items-center justify-center gap-3 bg-[var(--qio-canvas)] text-[var(--qio-font-sm)] text-[var(--qio-secondary)]">
+        <QioQioCatIcon className="w-7 h-7 text-[var(--qio-accent)] opacity-85 animate-pulse" />
+        <span>{t("Restoring QioQio companion session…", "正在恢复 QioQio 远控会话…")}</span>
       </div>
     );
   }

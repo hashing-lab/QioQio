@@ -5,14 +5,33 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::error::{DaemonError, DaemonResult};
-use crate::protocol::OutboundRedactor;
+
+pub use super::bridge_dock::{
+    RemoteBlackboardEntry, RemoteGitAction, RemoteGitCommitSummary, RemoteMilestoneItem,
+    RemoteSessionEventNode, RemoteTaskAction, RemoteTaskItem, RemoteThreadFileContent,
+    RemoteThreadFileEntry, RemoteThreadGitStatus,
+};
+pub use super::bridge_ext::{
+    RemoteContextChip, RemotePendingApprovalSummary, RemotePlanStep, RemoteQueueAction,
+    RemoteQueuedMessage, RemoteThreadMetaUpdate,
+};
+pub use super::bridge_settings::{
+    RemoteDeviceAdminAction, RemoteEnvCheckItem, RemoteModuleSummary, RemoteProviderSummary,
+    RemoteScheduleAction, RemoteScheduleItem, RemoteScheduleRunItem, RemoteSettingsOverview,
+    RemoteSkillSummary, RemoteUpsertScheduleRequest,
+};
+pub use super::mux_messages::{RemoteMuxClientMsg, RemoteMuxServerMsg, encode_redacted_mux_msg};
 
 fn default_minimal_scenario() -> String {
     "minimal".to_owned()
 }
 
-fn default_search_limit() -> usize {
-    40
+fn default_reasoning_effort() -> String {
+    "high".to_owned()
+}
+
+fn default_workspace_strategy() -> String {
+    "local".to_owned()
 }
 
 /// Project summary exposed to remote mobile/browser clients for thread creation and grouping.
@@ -27,7 +46,7 @@ pub struct RemoteProjectSummary {
 }
 
 /// Summary of one Desktop or hosted workspace thread exposed in the remote session list.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteThreadSummary {
     pub id: String,
     pub project_id: String,
@@ -46,6 +65,38 @@ pub struct RemoteThreadSummary {
     pub revision: u64,
     #[serde(default = "default_minimal_scenario")]
     pub scenario: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
+    #[serde(default = "default_workspace_strategy")]
+    pub workspace_strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub project_branch: String,
+    #[serde(default)]
+    pub context_used_tokens: u64,
+    #[serde(default)]
+    pub context_limit_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context_tokens_est: Option<u64>,
+    #[serde(default)]
+    pub compaction_supported: bool,
+    #[serde(default)]
+    pub compaction_in_flight: bool,
+    #[serde(default)]
+    pub queued_count: usize,
+    #[serde(default)]
+    pub task_done: usize,
+    #[serde(default)]
+    pub task_total: usize,
 }
 
 /// One tool step inside an assistant turn projected for mobile/browser rendering.
@@ -78,6 +129,8 @@ pub enum RemoteTimelineItem {
     UserMessage {
         id: String,
         text: String,
+        #[serde(default)]
+        chips: Vec<RemoteContextChip>,
         timestamp: String,
     },
     AssistantTurn {
@@ -98,6 +151,10 @@ pub enum RemoteTimelineItem {
         duration_ms: u64,
         tokens_in: u64,
         tokens_out: u64,
+        #[serde(default)]
+        cached_tokens: u64,
+        #[serde(default)]
+        cost_usd: f64,
     },
     ApprovalCard {
         id: String,
@@ -123,7 +180,35 @@ pub enum RemoteTimelineItem {
         id: String,
         title: String,
         markdown: String,
+        #[serde(default)]
+        steps: Vec<RemotePlanStep>,
         status: String,
+    },
+    CheckpointMarker {
+        id: String,
+        turn_index: usize,
+        git_ref: String,
+        files_changed: usize,
+        added: usize,
+        removed: usize,
+        #[serde(default)]
+        summary: String,
+    },
+    SessionHandoff {
+        id: String,
+        from_backend: String,
+        to_backend: String,
+        source_title: String,
+        #[serde(default)]
+        message_count: usize,
+        #[serde(default)]
+        turn_count: usize,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default)]
+        timestamp: String,
     },
     ContextCompaction {
         id: String,
@@ -162,17 +247,23 @@ pub struct RemoteDiffFile {
     pub id: String,
     pub path: String,
     pub status: String,
+    #[serde(default)]
+    pub staged: bool,
     pub added: usize,
     pub removed: usize,
     pub hunks: Vec<RemoteDiffHunk>,
 }
 
 /// Full point-in-time snapshot of a Desktop thread (timeline + diff counts + revision).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RemoteThreadSnapshot {
     pub thread: RemoteThreadSummary,
     pub timeline: Vec<RemoteTimelineItem>,
     pub diffs: Vec<RemoteDiffFile>,
+    #[serde(default)]
+    pub queued_messages: Vec<RemoteQueuedMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_suggestion: Option<String>,
 }
 
 /// Parameters for creating a new Desktop thread remotely.
@@ -281,7 +372,7 @@ pub struct RemoteScenarioOption {
 }
 
 /// Host capability catalog returned by `GetHostCatalog`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHostCatalog {
     pub models: Vec<RemoteModelOption>,
     pub agents: Vec<RemoteAgentOption>,
@@ -290,6 +381,16 @@ pub struct RemoteHostCatalog {
     pub work_modes: Vec<String>,
     #[serde(default = "default_minimal_scenario")]
     pub default_scenario: String,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub desktop_theme: String,
+    #[serde(default)]
+    pub desktop_locale: String,
+    #[serde(default)]
+    pub desktop_font_size_ui: u32,
+    #[serde(default)]
+    pub desktop_density: String,
 }
 
 /// Canonical default host catalog aligned with repository `CANONICAL_SCENARIOS`.
@@ -373,6 +474,16 @@ pub fn default_host_catalog() -> RemoteHostCatalog {
         ],
         work_modes: vec!["act".to_owned(), "plan".to_owned(), "auto".to_owned()],
         default_scenario: default_minimal_scenario(),
+        reasoning_efforts: vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "max".to_owned(),
+        ],
+        desktop_theme: "system".to_owned(),
+        desktop_locale: "en-US".to_owned(),
+        desktop_font_size_ui: 16,
+        desktop_density: "comfortable".to_owned(),
     }
 }
 
@@ -396,6 +507,17 @@ pub enum RemoteBridgeEvent {
         #[serde(default)]
         has_pending_approval: bool,
     },
+    TerminalOutput {
+        terminal_id: String,
+        data: String,
+    },
+    TerminalExited {
+        terminal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 /// Host-side bridge implemented by `qioqio-desktop` to expose live local threads to RemoteHub
@@ -410,6 +532,14 @@ pub trait RemoteWorkspaceBridge: Send + Sync + 'static {
         req: RemoteCreateThreadRequest,
     ) -> DaemonResult<RemoteThreadSummary>;
     async fn send_prompt(&self, thread_id: &str, prompt: String) -> DaemonResult<()>;
+    async fn send_prompt_with_chips(
+        &self,
+        thread_id: &str,
+        prompt: String,
+        _chips: Vec<RemoteContextChip>,
+    ) -> DaemonResult<()> {
+        self.send_prompt(thread_id, prompt).await
+    }
     async fn resolve_approval(
         &self,
         thread_id: &str,
@@ -450,8 +580,33 @@ pub trait RemoteWorkspaceBridge: Send + Sync + 'static {
         _work_mode: Option<String>,
         _model_id: Option<String>,
         _agent_backend: Option<String>,
+        _reasoning_effort: Option<String>,
     ) -> DaemonResult<RemoteThreadSummary> {
         Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn update_thread_meta(
+        &self,
+        _thread_id: &str,
+        _update: RemoteThreadMetaUpdate,
+    ) -> DaemonResult<RemoteThreadSummary> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn delete_thread(&self, _thread_id: &str) -> DaemonResult<()> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn manage_queue(
+        &self,
+        _thread_id: &str,
+        _action: RemoteQueueAction,
+        _msg_id: Option<String>,
+    ) -> DaemonResult<()> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn dismiss_error_banner(&self, _thread_id: &str, _banner_id: &str) -> DaemonResult<()> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn list_pending_approvals(&self) -> Vec<RemotePendingApprovalSummary> {
+        Vec::new()
     }
     async fn resolve_plan(
         &self,
@@ -469,256 +624,113 @@ pub trait RemoteWorkspaceBridge: Send + Sync + 'static {
     ) -> DaemonResult<()> {
         Err(DaemonError::Backend("unsupported by bridge".to_owned()))
     }
-    fn subscribe_events(&self) -> broadcast::Receiver<RemoteBridgeEvent>;
-}
-
-/// Multiplexed client-to-host message carried either inside E2EE Relay envelopes or direct WS v2.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RemoteMuxClientMsg {
-    /// Authenticate an already-paired device over E2EE Relay (proves knowledge of `device_token`).
-    AuthVerify {
-        device_token: String,
-    },
-    /// Claim a QR pairing challenge over E2EE Relay (runs inside the bootstrap-PSK E2EE channel).
-    PairClaim {
-        pair_id: String,
-        #[serde(default)]
-        device_name: String,
-        #[serde(default)]
-        requested_role: super::pairing::DeviceRole,
-    },
-    /// Poll a claimed pairing challenge over E2EE Relay until approved/rejected/expired.
-    PairPoll {
-        pair_id: String,
-        poll_secret: String,
-    },
-    ListProjects {
-        #[serde(default)]
-        req_id: String,
-    },
-    ListWorkspaces {
-        #[serde(default)]
-        req_id: String,
-    },
-    BrowseHostDir {
-        #[serde(default)]
-        req_id: String,
-        #[serde(default)]
-        path: Option<String>,
-    },
-    SearchWorkspaceEntries {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        #[serde(default)]
-        query: String,
-        #[serde(default)]
-        kind: RemoteSearchKind,
-        #[serde(default = "default_search_limit")]
-        limit: usize,
-    },
-    GetHostCatalog {
-        #[serde(default)]
-        req_id: String,
-    },
-    ListThreads {
-        #[serde(default)]
-        req_id: String,
-    },
-    SubscribeThread {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        #[serde(default)]
-        last_revision: u64,
-    },
-    UnsubscribeThread,
-    CreateThread {
-        #[serde(default)]
-        req_id: String,
-        #[serde(default)]
-        project_id: Option<String>,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        initial_prompt: Option<String>,
-        #[serde(default)]
-        scenario: Option<String>,
-        #[serde(default)]
-        work_mode: Option<String>,
-        #[serde(default)]
-        model_id: Option<String>,
-        #[serde(default)]
-        agent_backend: Option<String>,
-        #[serde(default)]
-        use_git_worktree: bool,
-        #[serde(default)]
-        workdir_override: Option<String>,
-    },
-    SetThreadConfig {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        #[serde(default)]
-        scenario: Option<String>,
-        #[serde(default)]
-        work_mode: Option<String>,
-        #[serde(default)]
-        model_id: Option<String>,
-        #[serde(default)]
-        agent_backend: Option<String>,
-    },
-    SendPrompt {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        prompt: String,
-    },
-    ResolveApproval {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        card_id: String,
-        decision: RemoteApprovalDecision,
-    },
-    AnswerQuestion {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        card_id: String,
-        #[serde(default)]
-        selected_ids: Vec<String>,
-        #[serde(default)]
-        custom_note: String,
-    },
-    ResolvePlan {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        card_id: String,
-        approve: bool,
-    },
-    RewindThread {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        target_message_id: String,
-        #[serde(default)]
-        revert_files: bool,
-    },
-    CancelTurn {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-    },
-    CompactThread {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-    },
-    Ping {
-        ts_ms: u64,
-    },
-}
-
-/// Multiplexed host-to-client message (always scrubbed by `OutboundRedactor` before leaving host).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum RemoteMuxServerMsg {
-    AuthOk {
-        device_id: String,
-        role: super::pairing::DeviceRole,
-        host_name: String,
-    },
-    PairClaimed {
-        pair_id: String,
-        poll_secret: String,
-        confirm_code: String,
-    },
-    PairPollResult {
-        outcome: super::pairing::PairPollOutcome,
-    },
-    Projects {
-        #[serde(default)]
-        req_id: String,
-        projects: Vec<RemoteProjectSummary>,
-    },
-    Workspaces {
-        #[serde(default)]
-        req_id: String,
-        recent_projects: Vec<RemoteProjectSummary>,
-        allowed_roots: Vec<String>,
-    },
-    HostDirListing {
-        #[serde(default)]
-        req_id: String,
-        current_path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parent_path: Option<String>,
-        entries: Vec<RemoteBrowseDirEntry>,
-    },
-    WorkspaceEntries {
-        #[serde(default)]
-        req_id: String,
-        thread_id: String,
-        entries: Vec<RemoteWorkspaceEntry>,
-    },
-    HostCatalog {
-        #[serde(default)]
-        req_id: String,
-        catalog: RemoteHostCatalog,
-    },
-    Threads {
-        #[serde(default)]
-        req_id: String,
-        threads: Vec<RemoteThreadSummary>,
-    },
-    ThreadSnapshot {
-        #[serde(default)]
-        req_id: String,
-        snapshot: RemoteThreadSnapshot,
-    },
-    ThreadCreated {
-        #[serde(default)]
-        req_id: String,
-        thread: RemoteThreadSummary,
-    },
-    Ack {
-        #[serde(default)]
-        req_id: String,
-        ok: bool,
-    },
-    Notice {
-        kind: String,
-        message: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        thread_id: Option<String>,
-    },
-    Error {
-        #[serde(default)]
-        req_id: String,
-        code: String,
-        message: String,
-    },
-    Pong {
-        ts_ms: u64,
-    },
-}
-
-/// Serializes a [`RemoteMuxServerMsg`] with mandatory [`OutboundRedactor`] scrubbing.
-pub fn encode_redacted_mux_msg(
-    msg: &RemoteMuxServerMsg,
-    redactor: &dyn OutboundRedactor,
-) -> DaemonResult<String> {
-    let mut val = serde_json::to_value(msg)?;
-    // Preserve one-time `device_token` inside `PairPollResult::Approved` (it is only minted once
-    // inside the authenticated E2EE channel) while redacting all workspace/thread content.
-    if !matches!(
-        msg,
-        RemoteMuxServerMsg::PairPollResult { .. } | RemoteMuxServerMsg::PairClaimed { .. }
-    ) {
-        redactor.redact_value(&mut val);
+    async fn list_thread_files(
+        &self,
+        _thread_id: &str,
+        _rel_dir: Option<String>,
+    ) -> DaemonResult<(String, Vec<RemoteThreadFileEntry>)> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
     }
-    Ok(serde_json::to_string(&val)?)
+    async fn read_thread_file(
+        &self,
+        _thread_id: &str,
+        _rel_path: &str,
+    ) -> DaemonResult<RemoteThreadFileContent> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn get_thread_git_status(&self, _thread_id: &str) -> DaemonResult<RemoteThreadGitStatus> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn git_thread_action(
+        &self,
+        _thread_id: &str,
+        _action: RemoteGitAction,
+        _path: Option<String>,
+        _message: Option<String>,
+        _branch: Option<String>,
+        _stage_all_if_none: bool,
+    ) -> DaemonResult<RemoteThreadGitStatus> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn get_thread_blackboard(
+        &self,
+        _thread_id: &str,
+    ) -> DaemonResult<Vec<RemoteBlackboardEntry>> {
+        Ok(Vec::new())
+    }
+    async fn get_thread_tasks(
+        &self,
+        _thread_id: &str,
+    ) -> DaemonResult<(Vec<RemoteTaskItem>, Vec<RemoteMilestoneItem>)> {
+        Ok((Vec::new(), Vec::new()))
+    }
+    async fn mutate_thread_task(
+        &self,
+        _thread_id: &str,
+        _action: RemoteTaskAction,
+        _item_id: Option<String>,
+        _title: Option<String>,
+    ) -> DaemonResult<(Vec<RemoteTaskItem>, Vec<RemoteMilestoneItem>)> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn get_thread_session_tree(
+        &self,
+        _thread_id: &str,
+    ) -> DaemonResult<Vec<RemoteSessionEventNode>> {
+        Ok(Vec::new())
+    }
+    async fn rewind_session_event(&self, _thread_id: &str, _event_id: &str) -> DaemonResult<()> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn list_schedules(&self) -> (Vec<RemoteScheduleItem>, Vec<RemoteScheduleRunItem>) {
+        (Vec::new(), Vec::new())
+    }
+    async fn upsert_schedule(
+        &self,
+        _schedule: RemoteUpsertScheduleRequest,
+    ) -> DaemonResult<(Vec<RemoteScheduleItem>, Vec<RemoteScheduleRunItem>)> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn schedule_action(
+        &self,
+        _schedule_id: &str,
+        _action: RemoteScheduleAction,
+    ) -> DaemonResult<(Vec<RemoteScheduleItem>, Vec<RemoteScheduleRunItem>)> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn get_settings_overview(&self) -> RemoteSettingsOverview {
+        RemoteSettingsOverview::default()
+    }
+    async fn toggle_module(
+        &self,
+        _module_id: &str,
+        _scope: Option<String>,
+        _project_id: Option<String>,
+        _thread_id: Option<String>,
+    ) -> DaemonResult<RemoteSettingsOverview> {
+        Err(DaemonError::Backend("unsupported by bridge".to_owned()))
+    }
+    async fn terminal_open(
+        &self,
+        _thread_id: &str,
+        _cols: u16,
+        _rows: u16,
+    ) -> DaemonResult<(String, String, String)> {
+        Err(DaemonError::Backend("remote terminal unsupported by bridge".to_owned()))
+    }
+    async fn terminal_input(&self, _terminal_id: &str, _data: &str) -> DaemonResult<()> {
+        Err(DaemonError::Backend("remote terminal unsupported by bridge".to_owned()))
+    }
+    async fn terminal_resize(
+        &self,
+        _terminal_id: &str,
+        _cols: u16,
+        _rows: u16,
+    ) -> DaemonResult<()> {
+        Err(DaemonError::Backend("remote terminal unsupported by bridge".to_owned()))
+    }
+    async fn terminal_close(&self, _terminal_id: &str) -> DaemonResult<()> {
+        Ok(())
+    }
+    fn subscribe_events(&self) -> broadcast::Receiver<RemoteBridgeEvent>;
 }

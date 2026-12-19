@@ -61,6 +61,11 @@ export const RemoteHostCatalogSchema = z.object({
   scenarios: z.array(RemoteScenarioOptionSchema),
   work_modes: z.array(z.string()),
   default_scenario: z.string().optional(),
+  reasoning_efforts: z.array(z.string()).optional(),
+  desktop_theme: z.string().optional(),
+  desktop_locale: z.string().optional(),
+  desktop_font_size_ui: z.number().int().nonnegative().optional(),
+  desktop_density: z.string().optional(),
 });
 export type RemoteHostCatalog = z.infer<typeof RemoteHostCatalogSchema>;
 

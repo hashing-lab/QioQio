@@ -10,6 +10,8 @@ mod modules_inspector;
 mod modules_pickers;
 pub(crate) mod modules_row;
 mod remote_hub_panel;
+pub use remote_hub_panel::render_remote_access_modal;
+mod remote_hub_sections;
 mod typography_panel;
 mod workspace_and_storage;
 
@@ -154,8 +156,8 @@ pub fn render_remote_access_view(
                     tr(locale, "Remote Access", "远程访问"),
                     Some(tr(
                         locale,
-                        "Pair phones or desktop browsers over LAN or zero-knowledge E2EE Relay to stream live sessions, review diffs, and approve actions.",
-                        "通过局域网或零知识 E2EE 中继配对手机或桌面浏览器，实时接力会话、审查 Diff 与审批操作。",
+                        "Continue from your phone or browser anytime, privately encrypted with automatic fastest route.",
+                        "用手机或浏览器随时继续你的工作，全程加密，自动选择最快线路。",
                     )),
                     palette,
                 ))

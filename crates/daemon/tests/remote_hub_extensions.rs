@@ -7,341 +7,25 @@
 //! - Runtime `--web-dist` static binary assets, MIME types, CSP `'wasm-unsafe-eval'`, SPA fallback,
 //!   path traversal rejection, and `--no-pwa` behavior.
 
+#[path = "common/ext_mock_bridge.rs"]
+mod ext_mock_bridge;
+
 use std::collections::HashSet;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use ext_mock_bridge::{ExtMockBridge, http_raw, send_ws_mux};
 use futures::{SinkExt, StreamExt};
-use qioqio_daemon::fs_browse::{browse_host_dir, resolve_allowed_roots, search_workspace_entries};
+use qioqio_daemon::fs_browse::resolve_allowed_roots;
 use qioqio_daemon::{
-    DaemonError, DaemonResult, DeviceRole, E2eeChannel, E2eeEnvelope, E2eeKeypair, E2eeRole,
-    HostDirListing, MultiSessionManager, RelayHandshakeMsg, RelayHostConfig, RelayServer,
-    RelayServerConfig, RelayV2Wire, RemoteAgentOption, RemoteApprovalDecision, RemoteBridgeEvent,
-    RemoteCreateThreadRequest, RemoteHostCatalog, RemoteHubConfig, RemoteHubServer, RemoteHubState,
-    RemoteModelOption, RemoteMuxClientMsg, RemoteMuxServerMsg, RemotePairingStore,
-    RemoteProjectSummary, RemoteSearchKind, RemoteThreadSnapshot, RemoteThreadSummary,
-    RemoteTimelineItem, RemoteWorkspaceBridge, RemoteWorkspaceEntry, RemoteWorkspaceEntryKind,
-    connect_ws_auto_tls, decode_hex_32, default_host_catalog, sha256_hex,
-    spawn_relay_host_connector,
+    DeviceRole, E2eeChannel, E2eeEnvelope, E2eeKeypair, E2eeRole, MultiSessionManager,
+    RelayHandshakeMsg, RelayHostConfig, RelayServer, RelayServerConfig, RelayV2Wire,
+    RemoteBridgeEvent, RemoteDeviceAdminAction, RemoteGitAction, RemoteHubConfig, RemoteHubServer,
+    RemoteHubState, RemoteMuxClientMsg, RemoteMuxServerMsg, RemotePairingStore, RemoteQueueAction,
+    RemoteScheduleAction, RemoteSearchKind, RemoteUpsertScheduleRequest, connect_ws_auto_tls,
+    decode_hex_32, sha256_hex, spawn_relay_host_connector,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::protocol::Message;
-
-async fn http_raw(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    extra_headers: &[(&str, &str)],
-    body: &str,
-) -> (u16, String, Vec<u8>) {
-    let mut sock = TcpStream::connect(addr).await.expect("tcp connect");
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
-    for (k, v) in extra_headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if !body.is_empty() {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    req.push_str("\r\n");
-    req.push_str(body);
-    sock.write_all(req.as_bytes()).await.unwrap();
-    sock.flush().await.unwrap();
-
-    let mut raw = Vec::new();
-    sock.read_to_end(&mut raw).await.unwrap();
-    let split_pos = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP header separator");
-    let head = String::from_utf8_lossy(&raw[..split_pos]).into_owned();
-    let body_bytes = raw[split_pos + 4..].to_vec();
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    (status, head, body_bytes)
-}
-
-struct ExtMockBridge {
-    allowed_roots: Vec<PathBuf>,
-    workspace_root: PathBuf,
-    threads: Mutex<Vec<RemoteThreadSnapshot>>,
-    plan_resolutions: Mutex<Vec<(String, String, bool)>>,
-    rewinds: Mutex<Vec<(String, String, bool)>>,
-    events_tx: broadcast::Sender<RemoteBridgeEvent>,
-}
-
-impl ExtMockBridge {
-    fn new(allowed_roots: Vec<PathBuf>, workspace_root: PathBuf) -> Arc<Self> {
-        let (events_tx, _) = broadcast::channel(32);
-        let snap = RemoteThreadSnapshot {
-            thread: RemoteThreadSummary {
-                id: "thread-1".to_owned(),
-                project_id: "proj-1".to_owned(),
-                project_name: "demo".to_owned(),
-                title: "Initial".to_owned(),
-                status: "idle".to_owned(),
-                model_id: "claude-sonnet-4-5".to_owned(),
-                agent_backend: "QioQio".to_owned(),
-                work_mode: "act".to_owned(),
-                updated_at: "12:00".to_owned(),
-                last_activity_ms: 1_700_000_000_000,
-                pending_approval_count: 0,
-                diff_added: 0,
-                diff_removed: 0,
-                is_streaming: false,
-                revision: 7,
-                scenario: "minimal".to_owned(),
-            },
-            timeline: vec![
-                RemoteTimelineItem::UserMessage {
-                    id: "msg-1".to_owned(),
-                    text: "hello".to_owned(),
-                    timestamp: "12:00".to_owned(),
-                },
-                RemoteTimelineItem::ProposedPlanCard {
-                    id: "plan-1".to_owned(),
-                    title: "Refactor".to_owned(),
-                    markdown: "Step 1".to_owned(),
-                    status: "pending".to_owned(),
-                },
-            ],
-            diffs: Vec::new(),
-        };
-        Arc::new(Self {
-            allowed_roots,
-            workspace_root,
-            threads: Mutex::new(vec![snap]),
-            plan_resolutions: Mutex::new(Vec::new()),
-            rewinds: Mutex::new(Vec::new()),
-            events_tx,
-        })
-    }
-}
-
-#[qioqio_daemon::async_trait]
-impl RemoteWorkspaceBridge for ExtMockBridge {
-    async fn list_projects(&self) -> Vec<RemoteProjectSummary> {
-        vec![RemoteProjectSummary {
-            id: "proj-1".to_owned(),
-            name: "demo".to_owned(),
-            root_path: self.workspace_root.to_string_lossy().into_owned(),
-            default_branch: "main".to_owned(),
-            is_remote: false,
-        }]
-    }
-
-    async fn list_threads(&self) -> Vec<RemoteThreadSummary> {
-        self.threads
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|s| s.thread.clone())
-            .collect()
-    }
-
-    async fn get_thread_snapshot(&self, thread_id: &str) -> Option<RemoteThreadSnapshot> {
-        self.threads
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|s| s.thread.id == thread_id)
-            .cloned()
-    }
-
-    async fn create_thread(
-        &self,
-        req: RemoteCreateThreadRequest,
-    ) -> DaemonResult<RemoteThreadSummary> {
-        let summary = RemoteThreadSummary {
-            id: "thread-created".to_owned(),
-            project_id: req.project_id.unwrap_or_else(|| "proj-1".to_owned()),
-            project_name: "demo".to_owned(),
-            title: req.title.unwrap_or_else(|| "New thread".to_owned()),
-            status: "idle".to_owned(),
-            model_id: req.model_id.unwrap_or_else(|| "claude-sonnet-4-5".to_owned()),
-            agent_backend: req.agent_backend.unwrap_or_else(|| "native".to_owned()),
-            work_mode: req.work_mode.unwrap_or_else(|| "act".to_owned()),
-            updated_at: "12:05".to_owned(),
-            last_activity_ms: 1_700_000_000_100,
-            pending_approval_count: 0,
-            diff_added: 0,
-            diff_removed: 0,
-            is_streaming: false,
-            revision: 1,
-            scenario: req.scenario.unwrap_or_else(|| "minimal".to_owned()),
-        };
-        self.threads.lock().unwrap().push(RemoteThreadSnapshot {
-            thread: summary.clone(),
-            timeline: Vec::new(),
-            diffs: Vec::new(),
-        });
-        Ok(summary)
-    }
-
-    async fn send_prompt(&self, _thread_id: &str, _prompt: String) -> DaemonResult<()> {
-        Ok(())
-    }
-
-    async fn resolve_approval(
-        &self,
-        _thread_id: &str,
-        _card_id: &str,
-        _decision: RemoteApprovalDecision,
-    ) -> DaemonResult<()> {
-        Ok(())
-    }
-
-    async fn answer_question(
-        &self,
-        _thread_id: &str,
-        _card_id: &str,
-        _selected_ids: Vec<String>,
-        _custom_note: String,
-    ) -> DaemonResult<()> {
-        Ok(())
-    }
-
-    async fn cancel_turn(&self, _thread_id: &str) -> DaemonResult<()> {
-        Ok(())
-    }
-
-    async fn compact_thread(&self, _thread_id: &str) -> DaemonResult<()> {
-        Ok(())
-    }
-
-    async fn list_workspaces(&self) -> (Vec<RemoteProjectSummary>, Vec<String>) {
-        let projects = self.list_projects().await;
-        let roots = self
-            .allowed_roots
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        (projects, roots)
-    }
-
-    async fn browse_host_dir(&self, path: Option<String>) -> DaemonResult<HostDirListing> {
-        browse_host_dir(path.as_deref(), &self.allowed_roots)
-    }
-
-    async fn search_workspace_entries(
-        &self,
-        thread_id: &str,
-        query: &str,
-        kind: RemoteSearchKind,
-        limit: usize,
-    ) -> DaemonResult<Vec<RemoteWorkspaceEntry>> {
-        if thread_id == "secret-leak-test" {
-            return Ok(vec![RemoteWorkspaceEntry {
-                kind: RemoteWorkspaceEntryKind::File,
-                name: "notes.txt".to_owned(),
-                description: "sk-proj-SecretTokenValue1234567890".to_owned(),
-                source: "txt".to_owned(),
-            }]);
-        }
-        search_workspace_entries(&self.workspace_root, query, kind, limit, None)
-    }
-
-    async fn get_host_catalog(&self) -> RemoteHostCatalog {
-        let mut cat = default_host_catalog();
-        cat.models.push(RemoteModelOption {
-            id: "claude-sonnet-4-5".to_owned(),
-            label: "Claude Sonnet 4.5".to_owned(),
-            provider: "anthropic".to_owned(),
-            agent_backend: Some("native".to_owned()),
-        });
-        cat.agents = vec![RemoteAgentOption {
-            id: "native".to_owned(),
-            label: "QioQio".to_owned(),
-            available: true,
-        }];
-        cat
-    }
-
-    async fn set_thread_config(
-        &self,
-        thread_id: &str,
-        scenario: Option<String>,
-        work_mode: Option<String>,
-        model_id: Option<String>,
-        agent_backend: Option<String>,
-    ) -> DaemonResult<RemoteThreadSummary> {
-        let mut guard = self.threads.lock().unwrap();
-        let snap = guard
-            .iter_mut()
-            .find(|s| s.thread.id == thread_id)
-            .ok_or_else(|| DaemonError::InvalidTarget("thread not found".to_owned()))?;
-        if let Some(sc) = scenario {
-            snap.thread.scenario = sc;
-        }
-        if let Some(wm) = work_mode {
-            snap.thread.work_mode = wm;
-        }
-        if let Some(m) = model_id {
-            snap.thread.model_id = m;
-        }
-        if let Some(ab) = agent_backend {
-            snap.thread.agent_backend = ab;
-        }
-        snap.thread.revision += 1;
-        Ok(snap.thread.clone())
-    }
-
-    async fn resolve_plan(
-        &self,
-        thread_id: &str,
-        card_id: &str,
-        approve: bool,
-    ) -> DaemonResult<()> {
-        self.plan_resolutions
-            .lock()
-            .unwrap()
-            .push((thread_id.to_owned(), card_id.to_owned(), approve));
-        Ok(())
-    }
-
-    async fn rewind_thread(
-        &self,
-        thread_id: &str,
-        target_message_id: &str,
-        revert_files: bool,
-    ) -> DaemonResult<()> {
-        self.rewinds.lock().unwrap().push((
-            thread_id.to_owned(),
-            target_message_id.to_owned(),
-            revert_files,
-        ));
-        Ok(())
-    }
-
-    fn subscribe_events(&self) -> broadcast::Receiver<RemoteBridgeEvent> {
-        self.events_tx.subscribe()
-    }
-}
-
-async fn send_ws_mux(
-    ws: &mut qioqio_daemon::RelayWsClient,
-    msg: &RemoteMuxClientMsg,
-) -> RemoteMuxServerMsg {
-    ws.send(Message::Text(serde_json::to_string(msg).unwrap().into()))
-        .await
-        .unwrap();
-    loop {
-        match ws.next().await.unwrap().unwrap() {
-            Message::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
-            Message::Ping(p) => {
-                let _ = ws.send(Message::Pong(p)).await;
-            }
-            other => panic!("unexpected ws frame: {other:?}"),
-        }
-    }
-}
 
 #[tokio::test]
 async fn ws_ticket_enforces_origin_and_web_dist_serves_binary_and_spa() {
@@ -617,6 +301,7 @@ async fn direct_and_relay_mux_support_catalog_browse_lifecycle_and_last_revision
             work_mode: Some("plan".to_owned()),
             model_id: None,
             agent_backend: None,
+            reasoning_effort: Some("max".to_owned()),
         },
     )
     .await;
@@ -637,6 +322,7 @@ async fn direct_and_relay_mux_support_catalog_browse_lifecycle_and_last_revision
             assert_eq!(snapshot.thread.revision, 8);
             assert_eq!(snapshot.thread.scenario, "code-audit");
             assert_eq!(snapshot.thread.work_mode, "plan");
+            assert_eq!(snapshot.thread.reasoning_effort, "max");
         }
         other => panic!("expected updated ThreadSnapshot, got {other:?}"),
     }
@@ -694,6 +380,332 @@ async fn direct_and_relay_mux_support_catalog_browse_lifecycle_and_last_revision
         RemoteMuxServerMsg::ThreadCreated { ref thread, .. }
             if thread.scenario == "code-audit" && thread.work_mode == "plan"
     ));
+    // Consume the follow-up ThreadSnapshot pushed right after ThreadCreated.
+    let pushed_snap = match ws_op.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str::<RemoteMuxServerMsg>(t.as_str()).unwrap(),
+        other => panic!("expected pushed ThreadSnapshot, got {other:?}"),
+    };
+    assert!(matches!(pushed_snap, RemoteMuxServerMsg::ThreadSnapshot { .. }));
+
+    // Wave 1 RPCs: UpdateThreadMeta, ManageQueue, DismissErrorBanner, ListPendingApprovals (redacted), DeleteThread
+    let meta_ack = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::UpdateThreadMeta {
+            req_id: "meta1".to_owned(),
+            thread_id: "thread-created".to_owned(),
+            title: Some("Renamed Audit".to_owned()),
+            pinned: Some(true),
+            archived: Some(false),
+        },
+    )
+    .await;
+    assert!(matches!(meta_ack, RemoteMuxServerMsg::Ack { ok: true, .. }));
+
+    let q_ack = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::ManageQueue {
+            req_id: "q1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            action: RemoteQueueAction::SendNow,
+            msg_id: Some("qm-1".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(q_ack, RemoteMuxServerMsg::Ack { ok: true, .. }));
+
+    let banner_ack = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::DismissErrorBanner {
+            req_id: "eb1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            banner_id: "err-1".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(banner_ack, RemoteMuxServerMsg::Ack { ok: true, .. }));
+
+    let pending_resp = send_ws_mux(
+        &mut ws_v,
+        &RemoteMuxClientMsg::ListPendingApprovals {
+            req_id: "pa1".to_owned(),
+        },
+    )
+    .await;
+    let pending_serialized = serde_json::to_string(&pending_resp).unwrap();
+    assert!(!pending_serialized.contains("SecretTokenValue1234567890"));
+    assert!(pending_serialized.contains("[REDACTED_KEY]"));
+
+    let del_denied = send_ws_mux(
+        &mut ws_v,
+        &RemoteMuxClientMsg::DeleteThread {
+            req_id: "del0".to_owned(),
+            thread_id: "thread-created".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        del_denied,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
+    ));
+
+    let del_ok = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::DeleteThread {
+            req_id: "del1".to_owned(),
+            thread_id: "thread-created".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(del_ok, RemoteMuxServerMsg::Ack { ok: true, .. }));
+
+    // Wave 2 Right Dock: sandboxed files block .env/traversal, Git Commit is Admin-only
+    let files_resp = send_ws_mux(
+        &mut ws_v,
+        &RemoteMuxClientMsg::ListThreadFiles {
+            req_id: "f1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            rel_dir: None,
+        },
+    )
+    .await;
+    match files_resp {
+        RemoteMuxServerMsg::ThreadFiles { entries, .. } => {
+            assert!(entries.iter().any(|e| e.name == "src" && e.is_dir));
+            assert!(!entries.iter().any(|e| e.name == ".env" || e.name == ".ssh"));
+        }
+        other => panic!("expected ThreadFiles, got {other:?}"),
+    }
+
+    let read_ok = send_ws_mux(
+        &mut ws_v,
+        &RemoteMuxClientMsg::ReadThreadFile {
+            req_id: "rf1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            rel_path: "src/app.rs".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        read_ok,
+        RemoteMuxServerMsg::ThreadFileContent { ref file, .. }
+            if file.language == "rust" && file.content.contains("pub fn run()")
+    ));
+
+    let read_env_blocked = send_ws_mux(
+        &mut ws_v,
+        &RemoteMuxClientMsg::ReadThreadFile {
+            req_id: "rf2".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            rel_path: ".env".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        read_env_blocked,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "unauthorized"
+    ));
+
+    let commit_denied_op = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::GitThreadAction {
+            req_id: "gc1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            action: RemoteGitAction::Commit,
+            path: None,
+            message: Some("test commit".to_owned()),
+            branch: None,
+            stage_all_if_none: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        commit_denied_op,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
+    ));
+
+    let stage_ok_op = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::GitThreadAction {
+            req_id: "gs1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            action: RemoteGitAction::StageFile,
+            path: Some("src/app.rs".to_owned()),
+            message: None,
+            branch: None,
+            stage_all_if_none: false,
+        },
+    )
+    .await;
+    assert!(matches!(stage_ok_op, RemoteMuxServerMsg::ThreadGitStatus { .. }));
+    // Consume pushed ThreadSnapshot after git_thread_action.
+    let _ = ws_op.next().await.unwrap().unwrap();
+
+    // Wave 3 Schedules & Settings: Viewer can read; Operator cannot mutate (Admin-only)
+    let sched_list = send_ws_mux(
+        &mut ws_v,
+        &RemoteMuxClientMsg::ListSchedules {
+            req_id: "sc1".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(sched_list, RemoteMuxServerMsg::SchedulesSnapshot { .. }));
+
+    let settings_view = send_ws_mux(
+        &mut ws_v,
+        &RemoteMuxClientMsg::GetSettingsOverview {
+            req_id: "st1".to_owned(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        settings_view,
+        RemoteMuxServerMsg::SettingsOverview { ref overview, .. }
+            if overview.paired_devices.len() >= 2
+    ));
+
+    let op_upsert_denied = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::UpsertSchedule {
+            req_id: "sc2".to_owned(),
+            schedule: RemoteUpsertScheduleRequest {
+                title: "Blocked".to_owned(),
+                prompt: "echo hi".to_owned(),
+                trigger_kind: "interval".to_owned(),
+                trigger_expr: "30m".to_owned(),
+                enabled: true,
+                ..RemoteUpsertScheduleRequest::default()
+            },
+        },
+    )
+    .await;
+    assert!(matches!(
+        op_upsert_denied,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
+    ));
+
+    let op_toggle_mod_denied = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::ToggleModule {
+            req_id: "tm1".to_owned(),
+            module_id: "m04_state_blackboard".to_owned(),
+            scope: None,
+            project_id: None,
+            thread_id: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        op_toggle_mod_denied,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
+    ));
+
+    let op_sched_act_denied = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::ScheduleAction {
+            req_id: "sa1".to_owned(),
+            schedule_id: "sched-1".to_owned(),
+            action: RemoteScheduleAction::Delete,
+        },
+    )
+    .await;
+    assert!(matches!(
+        op_sched_act_denied,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
+    ));
+
+    let op_revoke_denied = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::ManagePairedDevice {
+            req_id: "md1".to_owned(),
+            action: RemoteDeviceAdminAction::RevokeDevice,
+            target_id: op_view.device_id.clone(),
+            role: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        op_revoke_denied,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
+    ));
+
+    // Wave 4 Web Terminal: strictly Admin ONLY; Operator & Viewer rejected; Admin gets redacted output & disconnect cleanup
+    let op_term_denied = send_ws_mux(
+        &mut ws_op,
+        &RemoteMuxClientMsg::TerminalOpen {
+            req_id: "tm-op".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            cols: 80,
+            rows: 24,
+        },
+    )
+    .await;
+    assert!(matches!(
+        op_term_denied,
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
+    ));
+
+    let (_, admin_tok) = pairing.provision_device("AdminDesk", DeviceRole::Admin).unwrap();
+    let (admin_ticket, _) = pairing.mint_ws_ticket(&admin_tok).unwrap();
+    let mut ws_admin =
+        connect_ws_auto_tls(&format!("ws://{hub_addr}/api/remote/v2/ws?ticket={admin_ticket}"))
+            .await
+            .unwrap();
+    let _ = ws_admin.next().await.unwrap().unwrap(); // AuthOk
+
+    let opened = send_ws_mux(
+        &mut ws_admin,
+        &RemoteMuxClientMsg::TerminalOpen {
+            req_id: "tm-adm".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            cols: 100,
+            rows: 30,
+        },
+    )
+    .await;
+    let term_id = match opened {
+        RemoteMuxServerMsg::TerminalOpened { terminal_id, .. } => terminal_id,
+        other => panic!("expected TerminalOpened, got {other:?}"),
+    };
+    // Initial banner emitted during terminal_open must arrive redacted ONLY on admin socket!
+    let banner_frame = match ws_admin.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str::<RemoteMuxServerMsg>(t.as_str()).unwrap(),
+        other => panic!("expected TerminalOutput banner, got {other:?}"),
+    };
+    let banner_str = serde_json::to_string(&banner_frame).unwrap();
+    assert!(!banner_str.contains("SecretTokenValue1234567890"));
+    assert!(banner_str.contains("[REDACTED_KEY]"));
+
+    let resize_ack = send_ws_mux(
+        &mut ws_admin,
+        &RemoteMuxClientMsg::TerminalResize {
+            req_id: "tm-rs".to_owned(),
+            terminal_id: term_id.clone(),
+            cols: 120,
+            rows: 32,
+        },
+    )
+    .await;
+    assert!(matches!(resize_ack, RemoteMuxServerMsg::Ack { ok: true, .. }));
+    // Subsequent live output containing secret must also arrive redacted!
+    let _ = bridge.events_tx.send(RemoteBridgeEvent::TerminalOutput {
+        terminal_id: term_id.clone(),
+        data: "export KEY=sk-proj-SecretTokenValue1234567890\n".to_owned(),
+    });
+    let out_frame = match ws_admin.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str::<RemoteMuxServerMsg>(t.as_str()).unwrap(),
+        other => panic!("expected TerminalOutput, got {other:?}"),
+    };
+    let out_str = serde_json::to_string(&out_frame).unwrap();
+    assert!(!out_str.contains("SecretTokenValue1234567890"));
+    assert!(out_str.contains("[REDACTED_KEY]"));
+
+    // Closing Admin socket must automatically kill its open PTY!
+    let _ = ws_admin.close(None).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        bridge.closed_terminals.lock().unwrap().iter().any(|id| id == &term_id),
+        "disconnecting admin peer must close its open PTY"
+    );
 
     // Also verify E2EE Relay v2 executes SubscribeThread last_revision=8 dedup identically!
     let relay = RelayServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();

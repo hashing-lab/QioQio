@@ -14,7 +14,10 @@ use super::static_web::{serve_static_asset_or_404, write_http_json};
 
 #[derive(Deserialize)]
 struct ClaimRequest {
+    #[serde(default)]
     pair_id: String,
+    #[serde(default)]
+    code: String,
     #[serde(default)]
     device_name: String,
     #[serde(default)]
@@ -88,8 +91,15 @@ pub(super) async fn handle_http_request(
                 None => 0,
             };
             let devices = state.pairing.list_devices().len();
+            let host_name = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "QioQio Desktop".to_owned());
             let payload = serde_json::json!({
                 "ok": true,
+                "mode": "direct",
+                "host_name": host_name,
                 "protocol_version": crate::protocol::PROTOCOL_VERSION,
                 "sessions": sessions,
                 "threads": threads,
@@ -102,21 +112,32 @@ pub(super) async fn handle_http_request(
             let Ok(req) = serde_json::from_slice::<ClaimRequest>(&body) else {
                 return write_http_json(sock, 400, r#"{"error":"invalid_json"}"#).await;
             };
-            match state
-                .pairing
-                .claim_pairing(&req.pair_id, req.device_name, req.requested_role)
-            {
-                Ok((poll_secret, confirm_code)) => {
+            let lookup = if !req.pair_id.trim().is_empty() {
+                req.pair_id.trim()
+            } else {
+                req.code.trim()
+            };
+            match state.pairing.claim_pairing_by_code_or_id(
+                lookup,
+                req.device_name,
+                req.requested_role,
+            ) {
+                Ok((resolved_pair_id, poll_secret, confirm_code)) => {
                     let payload = serde_json::json!({
-                        "pair_id": req.pair_id,
+                        "pair_id": resolved_pair_id,
                         "poll_secret": poll_secret,
                         "confirm_code": confirm_code,
                     });
                     write_http_json(sock, 200, &payload.to_string()).await
                 }
                 Err(err) => {
+                    let status = if matches!(err, crate::error::DaemonError::RateLimited(_)) {
+                        429
+                    } else {
+                        400
+                    };
                     let payload = serde_json::json!({ "error": err.to_string() });
-                    write_http_json(sock, 400, &payload.to_string()).await
+                    write_http_json(sock, status, &payload.to_string()).await
                 }
             }
         }

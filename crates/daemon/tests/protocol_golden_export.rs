@@ -8,12 +8,19 @@
 use std::path::PathBuf;
 
 use qioqio_daemon::{
-    DeviceRole, E2eeEnvelope, E2eeRole, PairPollOutcome, RelayHandshakeMsg, RelayV2Wire,
-    RemoteAgentOption, RemoteApprovalDecision, RemoteBrowseDirEntry, RemoteDiffFile,
-    RemoteDiffHunk, RemoteDiffLine, RemoteHostCatalog, RemoteModelOption, RemoteMuxClientMsg,
-    RemoteMuxServerMsg, RemoteProjectSummary, RemoteQuestionOption, RemoteScenarioOption,
-    RemoteSearchKind, RemoteThreadSnapshot, RemoteThreadSummary, RemoteTimelineItem,
-    RemoteWorkLogEntry, RemoteWorkspaceEntry, RemoteWorkspaceEntryKind,
+    DeviceRole, E2eeEnvelope, E2eeRole, PairPollOutcome, PairedDeviceView, RelayHandshakeMsg,
+    RelayV2Wire, RemoteAgentOption, RemoteApprovalDecision, RemoteBlackboardEntry,
+    RemoteBrowseDirEntry, RemoteContextChip, RemoteDeviceAdminAction, RemoteDiffFile,
+    RemoteDiffHunk, RemoteDiffLine, RemoteEnvCheckItem, RemoteGitAction, RemoteGitCommitSummary,
+    RemoteHostCatalog, RemoteMilestoneItem, RemoteModelOption, RemoteModuleSummary,
+    RemoteMuxClientMsg, RemoteMuxServerMsg, RemotePendingApprovalSummary, RemotePlanStep,
+    RemoteProjectSummary, RemoteProviderSummary, RemoteQuestionOption, RemoteQueueAction,
+    RemoteQueuedMessage, RemoteScenarioOption, RemoteScheduleAction, RemoteScheduleItem,
+    RemoteScheduleRunItem, RemoteSearchKind, RemoteSessionEventNode, RemoteSettingsOverview,
+    RemoteSkillSummary, RemoteTaskAction, RemoteTaskItem, RemoteThreadFileContent,
+    RemoteThreadFileEntry, RemoteThreadGitStatus, RemoteThreadSnapshot, RemoteThreadSummary,
+    RemoteTimelineItem, RemoteUpsertScheduleRequest, RemoteWorkLogEntry, RemoteWorkspaceEntry,
+    RemoteWorkspaceEntryKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +64,22 @@ fn sample_thread() -> RemoteThreadSummary {
         is_streaming: false,
         revision: 4,
         scenario: "software-dev".to_owned(),
+        pinned: true,
+        archived: false,
+        unread: false,
+        reasoning_effort: "high".to_owned(),
+        workspace_strategy: "local".to_owned(),
+        worktree_branch: None,
+        project_branch: "main".to_owned(),
+        context_used_tokens: 48_000,
+        context_limit_tokens: 200_000,
+        last_input_tokens: Some(46_500),
+        active_context_tokens_est: Some(48_000),
+        compaction_supported: true,
+        compaction_in_flight: false,
+        queued_count: 1,
+        task_done: 2,
+        task_total: 4,
     }
 }
 
@@ -94,6 +117,16 @@ fn sample_catalog() -> RemoteHostCatalog {
         ],
         work_modes: vec!["act".to_owned(), "plan".to_owned(), "auto".to_owned()],
         default_scenario: "minimal".to_owned(),
+        reasoning_efforts: vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "max".to_owned(),
+        ],
+        desktop_theme: "cream".to_owned(),
+        desktop_locale: "zh-CN".to_owned(),
+        desktop_font_size_ui: 16,
+        desktop_density: "comfortable".to_owned(),
     }
 }
 
@@ -104,6 +137,12 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
             RemoteTimelineItem::UserMessage {
                 id: "u-1".to_owned(),
                 text: "Inspect @crates/daemon/src/relay.rs".to_owned(),
+                chips: vec![RemoteContextChip {
+                    id: "chip-1".to_owned(),
+                    kind: "file".to_owned(),
+                    label: "crates/daemon/src/relay.rs".to_owned(),
+                    detail: "Workspace file".to_owned(),
+                }],
                 timestamp: "02:00".to_owned(),
             },
             RemoteTimelineItem::AssistantTurn {
@@ -129,6 +168,8 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                 duration_ms: 1250,
                 tokens_in: 1200,
                 tokens_out: 340,
+                cached_tokens: 600,
+                cost_usd: 0.0042,
             },
             RemoteTimelineItem::ApprovalCard {
                 id: "ap-1".to_owned(),
@@ -157,7 +198,32 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                 id: "plan-1".to_owned(),
                 title: "Add static_web.rs".to_owned(),
                 markdown: "1. Serve assets\n2. Add CSP".to_owned(),
+                steps: vec![RemotePlanStep {
+                    id: "step-1".to_owned(),
+                    title: "Serve assets".to_owned(),
+                    completed: true,
+                }],
                 status: "pending".to_owned(),
+            },
+            RemoteTimelineItem::CheckpointMarker {
+                id: "ckpt-1".to_owned(),
+                turn_index: 1,
+                git_ref: "abc1234".to_owned(),
+                files_changed: 2,
+                added: 14,
+                removed: 3,
+                summary: "Turn 1 snapshot".to_owned(),
+            },
+            RemoteTimelineItem::SessionHandoff {
+                id: "handoff-1".to_owned(),
+                from_backend: "QioQio".to_owned(),
+                to_backend: "Claude Code".to_owned(),
+                source_title: "Initial review".to_owned(),
+                message_count: 6,
+                turn_count: 3,
+                summary: "Handed off active audit".to_owned(),
+                status: "completed".to_owned(),
+                timestamp: "02:03".to_owned(),
             },
             RemoteTimelineItem::ContextCompaction {
                 id: "cmp-1".to_owned(),
@@ -177,6 +243,7 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
             id: "diff-1".to_owned(),
             path: "crates/daemon/src/relay.rs".to_owned(),
             status: "M".to_owned(),
+            staged: true,
             added: 1,
             removed: 1,
             hunks: vec![RemoteDiffHunk {
@@ -203,6 +270,14 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                 ],
             }],
         }],
+        queued_messages: vec![RemoteQueuedMessage {
+            id: "qm-1".to_owned(),
+            text: "Follow up after tests".to_owned(),
+            created_at: "02:05".to_owned(),
+            chip_count: 1,
+            is_scheduled: false,
+        }],
+        next_suggestion: Some("Run clippy on crates/daemon".to_owned()),
     }
 }
 
@@ -283,11 +358,43 @@ fn build_golden_lines() -> Vec<GoldenLine> {
             work_mode: Some("act".to_owned()),
             model_id: Some("claude-sonnet-4-5".to_owned()),
             agent_backend: Some("native".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+        },
+        RemoteMuxClientMsg::UpdateThreadMeta {
+            req_id: "req-9b".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            title: Some("Renamed thread".to_owned()),
+            pinned: Some(true),
+            archived: Some(false),
+        },
+        RemoteMuxClientMsg::DeleteThread {
+            req_id: "req-9c".to_owned(),
+            thread_id: "thread-2".to_owned(),
+        },
+        RemoteMuxClientMsg::ManageQueue {
+            req_id: "req-9d".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            action: RemoteQueueAction::SendNow,
+            msg_id: Some("qm-1".to_owned()),
+        },
+        RemoteMuxClientMsg::DismissErrorBanner {
+            req_id: "req-9e".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            banner_id: "err-1".to_owned(),
+        },
+        RemoteMuxClientMsg::ListPendingApprovals {
+            req_id: "req-9f".to_owned(),
         },
         RemoteMuxClientMsg::SendPrompt {
             req_id: "req-10".to_owned(),
             thread_id: "thread-1".to_owned(),
             prompt: "Run checks".to_owned(),
+            chips: vec![RemoteContextChip {
+                id: "chip-1".to_owned(),
+                kind: "file".to_owned(),
+                label: "crates/daemon/src/relay.rs".to_owned(),
+                detail: "Workspace file".to_owned(),
+            }],
         },
         RemoteMuxClientMsg::ResolveApproval {
             req_id: "req-11".to_owned(),
@@ -321,6 +428,122 @@ fn build_golden_lines() -> Vec<GoldenLine> {
         RemoteMuxClientMsg::CompactThread {
             req_id: "req-16".to_owned(),
             thread_id: "thread-1".to_owned(),
+        },
+        RemoteMuxClientMsg::ListThreadFiles {
+            req_id: "req-17".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            rel_dir: Some("crates/daemon".to_owned()),
+        },
+        RemoteMuxClientMsg::ReadThreadFile {
+            req_id: "req-18".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            rel_path: "crates/daemon/src/lib.rs".to_owned(),
+        },
+        RemoteMuxClientMsg::GetThreadGitStatus {
+            req_id: "req-19".to_owned(),
+            thread_id: "thread-1".to_owned(),
+        },
+        RemoteMuxClientMsg::GitThreadAction {
+            req_id: "req-20".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            action: RemoteGitAction::StageFile,
+            path: Some("crates/daemon/src/relay.rs".to_owned()),
+            message: None,
+            branch: None,
+            stage_all_if_none: false,
+        },
+        RemoteMuxClientMsg::GetThreadBlackboard {
+            req_id: "req-21".to_owned(),
+            thread_id: "thread-1".to_owned(),
+        },
+        RemoteMuxClientMsg::GetThreadTasks {
+            req_id: "req-22".to_owned(),
+            thread_id: "thread-1".to_owned(),
+        },
+        RemoteMuxClientMsg::MutateThreadTask {
+            req_id: "req-23".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            action: RemoteTaskAction::AddTask,
+            item_id: None,
+            title: Some("Verify Wave 2 dock".to_owned()),
+        },
+        RemoteMuxClientMsg::GetThreadSessionTree {
+            req_id: "req-24".to_owned(),
+            thread_id: "thread-1".to_owned(),
+        },
+        RemoteMuxClientMsg::RewindSessionEvent {
+            req_id: "req-25".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            event_id: "ev-01".to_owned(),
+        },
+        RemoteMuxClientMsg::ListSchedules {
+            req_id: "req-26".to_owned(),
+        },
+        RemoteMuxClientMsg::UpsertSchedule {
+            req_id: "req-27".to_owned(),
+            schedule: RemoteUpsertScheduleRequest {
+                id: None,
+                title: "Daily Audit".to_owned(),
+                prompt: "Run security checks".to_owned(),
+                trigger_kind: "cron".to_owned(),
+                trigger_expr: "0 9 * * *".to_owned(),
+                project_id: Some("proj-1".to_owned()),
+                thread_id: None,
+                work_mode: Some("plan".to_owned()),
+                enabled: true,
+                max_runs: None,
+            },
+        },
+        RemoteMuxClientMsg::ScheduleAction {
+            req_id: "req-28".to_owned(),
+            schedule_id: "sched-1".to_owned(),
+            action: RemoteScheduleAction::ToggleEnabled,
+        },
+        RemoteMuxClientMsg::GetSettingsOverview {
+            req_id: "req-29".to_owned(),
+        },
+        RemoteMuxClientMsg::ToggleModule {
+            req_id: "req-30".to_owned(),
+            module_id: "m04_state_blackboard".to_owned(),
+            scope: Some("global".to_owned()),
+            project_id: None,
+            thread_id: None,
+        },
+        RemoteMuxClientMsg::ManagePairedDevice {
+            req_id: "req-31".to_owned(),
+            action: RemoteDeviceAdminAction::RevokeDevice,
+            target_id: "dev-2".to_owned(),
+            role: None,
+        },
+        RemoteMuxClientMsg::TerminalOpen {
+            req_id: "req-32".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            cols: 100,
+            rows: 30,
+        },
+        RemoteMuxClientMsg::TerminalInput {
+            req_id: "req-33".to_owned(),
+            terminal_id: "pty-01".to_owned(),
+            data: "ls -la\n".to_owned(),
+        },
+        RemoteMuxClientMsg::TerminalResize {
+            req_id: "req-34".to_owned(),
+            terminal_id: "pty-01".to_owned(),
+            cols: 120,
+            rows: 36,
+        },
+        RemoteMuxClientMsg::TerminalClose {
+            req_id: "req-35".to_owned(),
+            terminal_id: "pty-01".to_owned(),
+        },
+        RemoteMuxClientMsg::RtcOffer {
+            req_id: "req-36".to_owned(),
+            sdp: "v=0\r\n".to_owned(),
+        },
+        RemoteMuxClientMsg::RtcIceCandidate {
+            candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 50000 typ host".to_owned(),
+            sdp_mid: Some("0".to_owned()),
+            sdp_mline_index: Some(0),
         },
         RemoteMuxClientMsg::Ping {
             ts_ms: 1_797_645_600_000,
@@ -411,6 +634,202 @@ fn build_golden_lines() -> Vec<GoldenLine> {
             req_id: "req-8".to_owned(),
             thread: sample_thread(),
         },
+        RemoteMuxServerMsg::PendingApprovals {
+            req_id: "req-9f".to_owned(),
+            approvals: vec![RemotePendingApprovalSummary {
+                thread_id: "thread-1".to_owned(),
+                thread_title: "Implement E2EE Relay".to_owned(),
+                card_id: "ap-1".to_owned(),
+                high_risk: true,
+                tool_name: "bash_pty".to_owned(),
+                target: "cargo test -p qioqio-daemon".to_owned(),
+                reason: "Command execution".to_owned(),
+                supports_session: false,
+            }],
+        },
+        RemoteMuxServerMsg::ThreadFiles {
+            req_id: "req-17".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            current_dir: "crates/daemon".to_owned(),
+            entries: vec![RemoteThreadFileEntry {
+                name: "Cargo.toml".to_owned(),
+                rel_path: "crates/daemon/Cargo.toml".to_owned(),
+                is_dir: false,
+                size_bytes: 1024,
+            }],
+        },
+        RemoteMuxServerMsg::ThreadFileContent {
+            req_id: "req-18".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            file: RemoteThreadFileContent {
+                rel_path: "crates/daemon/src/lib.rs".to_owned(),
+                content: "pub mod remote_hub;\n".to_owned(),
+                truncated: false,
+                size_bytes: 20,
+                language: "rust".to_owned(),
+            },
+        },
+        RemoteMuxServerMsg::ThreadGitStatus {
+            req_id: "req-19".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            status: RemoteThreadGitStatus {
+                is_git_repo: true,
+                branch: "main".to_owned(),
+                branches: vec!["main".to_owned(), "feat/mobile-e2ee-relay".to_owned()],
+                staged_paths: vec!["crates/daemon/src/relay.rs".to_owned()],
+                recent_commits: vec![RemoteGitCommitSummary {
+                    hash: "1bc0ca3".to_owned(),
+                    subject: "feat(desktop): add remote access".to_owned(),
+                }],
+                total_added: 14,
+                total_removed: 3,
+            },
+        },
+        RemoteMuxServerMsg::ThreadBlackboard {
+            req_id: "req-21".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            entries: vec![RemoteBlackboardEntry {
+                key: "audit.summary".to_owned(),
+                owner: "agent".to_owned(),
+                status: "active".to_owned(),
+                kind: "note".to_owned(),
+                preview: "All checks green".to_owned(),
+            }],
+        },
+        RemoteMuxServerMsg::ThreadTasks {
+            req_id: "req-22".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            tasks: vec![RemoteTaskItem {
+                id: "task-1".to_owned(),
+                title: "Verify Wave 2 dock".to_owned(),
+                status: "in_progress".to_owned(),
+                source: "user".to_owned(),
+                detail: String::new(),
+            }],
+            milestones: vec![RemoteMilestoneItem {
+                id: "ms-1".to_owned(),
+                title: "Wave 2 Complete".to_owned(),
+                status: "active".to_owned(),
+                source: "user".to_owned(),
+                checkpoint_git_ref: Some("abc1234".to_owned()),
+            }],
+        },
+        RemoteMuxServerMsg::ThreadSessionTree {
+            req_id: "req-24".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            events: vec![RemoteSessionEventNode {
+                event_id: "ev-01".to_owned(),
+                parent_id: None,
+                kind: "user_input".to_owned(),
+                preview: "Start Wave 2".to_owned(),
+                is_head: true,
+                depth: 0,
+            }],
+        },
+        RemoteMuxServerMsg::SchedulesSnapshot {
+            req_id: "req-26".to_owned(),
+            schedules: vec![RemoteScheduleItem {
+                id: "sched-1".to_owned(),
+                title: "Daily Audit".to_owned(),
+                prompt: "Run security checks".to_owned(),
+                trigger_kind: "cron".to_owned(),
+                trigger_expr: "0 9 * * *".to_owned(),
+                project_id: "proj-1".to_owned(),
+                thread_id: None,
+                work_mode: "plan".to_owned(),
+                enabled: true,
+                last_status: "idle".to_owned(),
+                last_error: None,
+                run_count: 1,
+                max_runs: None,
+                next_run_at_ms: Some(1_797_700_000_000),
+                last_run_at_ms: Some(1_797_645_000_000),
+            }],
+            recent_runs: vec![RemoteScheduleRunItem {
+                run_id: "run-1".to_owned(),
+                schedule_id: "sched-1".to_owned(),
+                schedule_title: "Daily Audit".to_owned(),
+                status: "succeeded".to_owned(),
+                started_at_ms: 1_797_645_000_000,
+                finished_at_ms: Some(1_797_645_010_000),
+                summary: "All checks passed".to_owned(),
+                error: None,
+            }],
+        },
+        RemoteMuxServerMsg::SettingsOverview {
+            req_id: "req-29".to_owned(),
+            overview: RemoteSettingsOverview {
+                providers: vec![RemoteProviderSummary {
+                    id: "anthropic".to_owned(),
+                    name: "Anthropic".to_owned(),
+                    protocol: "anthropic".to_owned(),
+                    base_url: "https://api.anthropic.com".to_owned(),
+                    enabled: true,
+                    key_stored: true,
+                    health: "ok".to_owned(),
+                    model_count: 3,
+                }],
+                agents: vec![RemoteAgentOption {
+                    id: "native".to_owned(),
+                    label: "QioQio".to_owned(),
+                    available: true,
+                }],
+                skills: vec![RemoteSkillSummary {
+                    name: "smart-contract-audit".to_owned(),
+                    description: "Audit smart contracts".to_owned(),
+                    source: "workspace".to_owned(),
+                }],
+                modules: vec![RemoteModuleSummary {
+                    id: "m04_state_blackboard".to_owned(),
+                    label: "M04 · State Blackboard".to_owned(),
+                    description: "Persistent shared state".to_owned(),
+                    enabled: true,
+                    overridden: false,
+                }],
+                env_checked_at: "2026-12-19 14:00".to_owned(),
+                env_checks: vec![RemoteEnvCheckItem {
+                    id: "git".to_owned(),
+                    category: "toolchain".to_owned(),
+                    title: "Git CLI".to_owned(),
+                    severity: "ready".to_owned(),
+                    detail: "git 2.45".to_owned(),
+                }],
+                paired_devices: vec![PairedDeviceView {
+                    device_id: "dev-1".to_owned(),
+                    name: "Pixel 9".to_owned(),
+                    role: DeviceRole::Admin,
+                    created_at_ms: 1_797_640_000_000,
+                    last_seen_ms: 1_797_645_600_000,
+                    revoked: false,
+                }],
+                pending_pairings: Vec::new(),
+            },
+        },
+        RemoteMuxServerMsg::TerminalOpened {
+            req_id: "req-32".to_owned(),
+            terminal_id: "pty-01".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            cwd: "/workspace/qioqio-harness".to_owned(),
+            shell: "bash".to_owned(),
+        },
+        RemoteMuxServerMsg::TerminalOutput {
+            terminal_id: "pty-01".to_owned(),
+            data: "README.md\r\n".to_owned(),
+        },
+        RemoteMuxServerMsg::TerminalExited {
+            terminal_id: "pty-01".to_owned(),
+            exit_code: Some(0),
+            reason: "shell exited".to_owned(),
+        },
+        RemoteMuxServerMsg::RtcAnswer {
+            req_id: "req-36".to_owned(),
+            sdp: "v=0\r\n".to_owned(),
+        },
+        RemoteMuxServerMsg::RtcIceCandidate {
+            candidate: "candidate:1 1 UDP 2122252543 127.0.0.1 50001 typ host".to_owned(),
+            sdp_mid: Some("0".to_owned()),
+            sdp_mline_index: Some(0),
+        },
         RemoteMuxServerMsg::Ack {
             req_id: "req-9".to_owned(),
             ok: true,
@@ -443,12 +862,14 @@ fn build_golden_lines() -> Vec<GoldenLine> {
         },
         RelayV2Wire::PeerJoined {
             peer_id: "peer-1".to_owned(),
+            ice_servers: Vec::new(),
         },
         RelayV2Wire::PeerLeft {
             peer_id: "peer-1".to_owned(),
         },
         RelayV2Wire::HostOnline {
             host_id: "host-1".to_owned(),
+            ice_servers: Vec::new(),
         },
         RelayV2Wire::HostOffline {
             host_id: "host-1".to_owned(),

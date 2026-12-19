@@ -333,6 +333,156 @@ impl DesktopStore {
         Some((thread_id.to_owned(), turn_id, text.to_owned()))
     }
 
+    /// Prepares or queues a prompt turn for `thread_id` without switching `active_thread_id`,
+    /// `primary_mode`, or mutating Desktop's local `composer_chips`.
+    ///
+    /// Returns:
+    /// - `Ok(Some((thread_id, turn_id, prompt)))` when a live turn should be dispatched now;
+    /// - `Ok(None)` when the thread is busy or compacting and the prompt was safely queued;
+    /// - `Err(reason)` on validation or persistence failure.
+    pub fn prepare_turn_for_thread(
+        &mut self,
+        thread_id: &str,
+        raw_text: &str,
+    ) -> Result<Option<(String, String, String)>, String> {
+        self.prepare_turn_for_thread_with_chips(thread_id, raw_text, Vec::new())
+    }
+
+    /// Prepares or queues a prompt turn with explicit attachment `chips` for `thread_id` without
+    /// modifying Desktop's focused thread, mode, or local composer chips.
+    pub fn prepare_turn_for_thread_with_chips(
+        &mut self,
+        thread_id: &str,
+        raw_text: &str,
+        chips: Vec<ContextChip>,
+    ) -> Result<Option<(String, String, String)>, String> {
+        if let Some(detail) = self.workspace_storage_error.clone() {
+            return Err(format!("workspace storage unavailable: {detail}"));
+        }
+        let text = raw_text.trim();
+        if text.is_empty() && chips.is_empty() {
+            return Err("prompt must not be empty".to_owned());
+        }
+        let Some(target_idx) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return Err(format!("thread '{thread_id}' not found"));
+        };
+
+        let compacting_this_thread =
+            self.compaction_in_flight.as_deref() == Some(thread_id);
+        if self.threads[target_idx].status.is_active_work()
+            || self.is_local_session_busy(thread_id)
+            || compacting_this_thread
+        {
+            self.queued_messages
+                .entry(thread_id.to_owned())
+                .or_default()
+                .push(QueuedMessage {
+                    id: Uuid::new_v4().to_string(),
+                    text: text.to_owned(),
+                    created_at: local_hhmm_now(),
+                    chips,
+                    schedule_id: None,
+                    schedule_run_id: None,
+                    work_mode_override: None,
+                });
+            return Ok(None);
+        }
+
+        let context_header = if chips.is_empty() {
+            String::new()
+        } else {
+            let refs: Vec<String> = chips
+                .iter()
+                .map(|c| match c.kind {
+                    ContextChipKind::Image => {
+                        let clean = c.label.trim_start_matches('@');
+                        if c.detail.is_empty() || c.detail == clean {
+                            format!("Image {clean}")
+                        } else {
+                            format!("Image {clean} ({})", c.detail)
+                        }
+                    }
+                    ContextChipKind::Skill => {
+                        let name = c.label.trim_start_matches('$');
+                        format!("@skill:{name}")
+                    }
+                    _ => {
+                        let clean = c.label.trim_start_matches('@');
+                        if c.detail.is_empty()
+                            || c.detail == clean
+                            || c.detail == "Workspace file"
+                        {
+                            format!("@{clean}")
+                        } else {
+                            format!("@{clean} ({})", c.detail)
+                        }
+                    }
+                })
+                .collect();
+            format!("[Attached context: {}]\n\n", refs.join(", "))
+        };
+        let prompt_for_agent = format!("{context_header}{text}");
+
+        let backend = self.thread_agent_backend(thread_id);
+        let model_id = self.effective_turn_model_id(thread_id, backend);
+        let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+        let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
+        let previous_len = timeline.len();
+        timeline.push(TimelineItem::UserMessage {
+            id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
+            text: text.to_owned(),
+            chips,
+            timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        });
+        timeline.push(TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id,
+            agent_backend: Some(backend),
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            segments: Vec::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        self.active_turn_timings
+            .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+
+        let is_active = self.active_thread_id.as_deref() == Some(thread_id);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            let previous_thread = t.clone();
+            if Self::is_default_draft_title(&t.title) && !text.is_empty() {
+                t.title = text.chars().take(54).collect();
+            }
+            t.status = SessionStatus::Streaming;
+            t.agent_backend = backend;
+            t.updated_at = "now".to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            if !is_active {
+                t.unread = true;
+            }
+            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+                *t = previous_thread;
+                timeline.truncate(previous_len);
+                self.active_turn_timings.remove(&turn_id);
+                return Err(format!("could not save turn: {err}"));
+            }
+        }
+
+        self.thread_backends.insert(thread_id.to_owned(), backend);
+        if is_active {
+            self.pending_scroll_to_bottom = true;
+            self.timeline_scrolled_up = false;
+        }
+        self.sim_generation += 1;
+        Ok(Some((thread_id.to_owned(), turn_id, prompt_for_agent)))
+    }
+
     /// Removes `msg_id` from the active thread's queue and returns it so the caller can restore
     /// its text & attachments back into the composer or dispatch it immediately.
     pub fn take_queued_message(&mut self, msg_id: &str) -> Option<QueuedMessage> {

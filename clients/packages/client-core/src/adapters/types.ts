@@ -40,6 +40,40 @@ export interface TransportAdapter {
   fetchHttp(url: string, init?: HttpRequestInit): Promise<HttpResponse>;
 }
 
+export interface RtcIceServerInit {
+  urls: string[];
+  username?: string | null;
+  credential?: string | null;
+}
+
+export interface RtcCandidatePayload {
+  candidate: string;
+  sdp_mid?: string | null;
+  sdp_mline_index?: number | null;
+}
+
+export type RtcTransportPath = "p2p_stun" | "turn_relay";
+
+export interface WebRtcPeerCallbacks {
+  onIceCandidate(cand: RtcCandidatePayload): void;
+  onOpen(path: RtcTransportPath): void;
+  onMessage(data: string): void;
+  onClose(): void;
+}
+
+export interface WebRtcPeerHandle {
+  createOffer(): Promise<string>;
+  applyAnswer(sdp: string): Promise<void>;
+  addIceCandidate(cand: RtcCandidatePayload): Promise<void>;
+  isOpen(): boolean;
+  send(data: string): boolean;
+  close(): void;
+}
+
+export interface WebRtcAdapter {
+  createPeer(iceServers: RtcIceServerInit[], callbacks: WebRtcPeerCallbacks): WebRtcPeerHandle;
+}
+
 export interface CryptoAdapter {
   getRandomValues(target: Uint8Array): Uint8Array;
   sha256(data: Uint8Array): Promise<Uint8Array>;

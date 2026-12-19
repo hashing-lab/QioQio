@@ -1,13 +1,15 @@
 //! Shared multiplexed RPC/stream dispatcher for Mobile & Browser clients, enforcing RBAC
 //! consistently across both direct WebSocket v2 (`/api/remote/v2/ws`) and E2EE Relay v2.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::DaemonError;
 
 use super::RemoteHubState;
 use super::bridge::{
-    RemoteCreateThreadRequest, RemoteMuxClientMsg, RemoteMuxServerMsg, RemoteTimelineItem,
+    RemoteCreateThreadRequest, RemoteMuxClientMsg, RemoteMuxServerMsg, RemoteThreadMetaUpdate,
+    RemoteTimelineItem,
 };
 use super::pairing::DeviceRole;
 
@@ -17,6 +19,7 @@ pub struct MuxPeerSession {
     pub device_id: Option<String>,
     pub role: Option<DeviceRole>,
     pub subscribed_thread_id: Option<String>,
+    pub terminal_ids: HashSet<String>,
 }
 
 impl MuxPeerSession {
@@ -26,6 +29,7 @@ impl MuxPeerSession {
             device_id: Some(device_id),
             role: Some(role),
             subscribed_thread_id: None,
+            terminal_ids: HashSet::new(),
         }
     }
 
@@ -44,6 +48,12 @@ pub async fn dispatch_mux_message(
 ) -> Vec<RemoteMuxServerMsg> {
     match msg {
         RemoteMuxClientMsg::Ping { ts_ms } => vec![RemoteMuxServerMsg::Pong { ts_ms }],
+        RemoteMuxClientMsg::RtcOffer { req_id, .. } => vec![RemoteMuxServerMsg::Error {
+            req_id,
+            code: "unsupported".to_owned(),
+            message: "WebRTC NAT upgrade is available on Relay sessions only".to_owned(),
+        }],
+        RemoteMuxClientMsg::RtcIceCandidate { .. } => Vec::new(),
         RemoteMuxClientMsg::PairClaim {
             pair_id,
             device_name,
@@ -266,12 +276,20 @@ async fn dispatch_authenticated(
             work_mode,
             model_id,
             agent_backend,
+            reasoning_effort,
         } => {
             if !role.can_interact() {
                 return vec![forbidden(req_id, role, "updating thread configuration")];
             }
             match bridge
-                .set_thread_config(&thread_id, scenario, work_mode, model_id, agent_backend)
+                .set_thread_config(
+                    &thread_id,
+                    scenario,
+                    work_mode,
+                    model_id,
+                    agent_backend,
+                    reasoning_effort,
+                )
                 .await
             {
                 Ok(_) => vec![RemoteMuxServerMsg::Ack { req_id, ok: true }],
@@ -282,15 +300,105 @@ async fn dispatch_authenticated(
                 }],
             }
         }
+        RemoteMuxClientMsg::UpdateThreadMeta {
+            req_id,
+            thread_id,
+            title,
+            pinned,
+            archived,
+        } => {
+            if !role.can_interact() {
+                return vec![forbidden(req_id, role, "updating thread metadata")];
+            }
+            match bridge
+                .update_thread_meta(
+                    &thread_id,
+                    RemoteThreadMetaUpdate {
+                        title,
+                        pinned,
+                        archived,
+                    },
+                )
+                .await
+            {
+                Ok(_) => vec![RemoteMuxServerMsg::Ack { req_id, ok: true }],
+                Err(err) => vec![RemoteMuxServerMsg::Error {
+                    req_id,
+                    code: "update_thread_meta_failed".to_owned(),
+                    message: err.to_string(),
+                }],
+            }
+        }
+        RemoteMuxClientMsg::DeleteThread { req_id, thread_id } => {
+            if !role.can_interact() {
+                return vec![forbidden(req_id, role, "deleting threads")];
+            }
+            match bridge.delete_thread(&thread_id).await {
+                Ok(()) => {
+                    if peer.subscribed_thread_id.as_deref() == Some(thread_id.as_str()) {
+                        peer.subscribed_thread_id = None;
+                    }
+                    vec![RemoteMuxServerMsg::Ack { req_id, ok: true }]
+                }
+                Err(err) => vec![RemoteMuxServerMsg::Error {
+                    req_id,
+                    code: "delete_thread_failed".to_owned(),
+                    message: err.to_string(),
+                }],
+            }
+        }
+        RemoteMuxClientMsg::ManageQueue {
+            req_id,
+            thread_id,
+            action,
+            msg_id,
+        } => {
+            if !role.can_interact() {
+                return vec![forbidden(req_id, role, "managing queued messages")];
+            }
+            match bridge.manage_queue(&thread_id, action, msg_id).await {
+                Ok(()) => vec![RemoteMuxServerMsg::Ack { req_id, ok: true }],
+                Err(err) => vec![RemoteMuxServerMsg::Error {
+                    req_id,
+                    code: "manage_queue_failed".to_owned(),
+                    message: err.to_string(),
+                }],
+            }
+        }
+        RemoteMuxClientMsg::DismissErrorBanner {
+            req_id,
+            thread_id,
+            banner_id,
+        } => {
+            if !role.can_interact() {
+                return vec![forbidden(req_id, role, "dismissing error banners")];
+            }
+            match bridge.dismiss_error_banner(&thread_id, &banner_id).await {
+                Ok(()) => vec![RemoteMuxServerMsg::Ack { req_id, ok: true }],
+                Err(err) => vec![RemoteMuxServerMsg::Error {
+                    req_id,
+                    code: "dismiss_error_banner_failed".to_owned(),
+                    message: err.to_string(),
+                }],
+            }
+        }
+        RemoteMuxClientMsg::ListPendingApprovals { req_id } => {
+            let approvals = bridge.list_pending_approvals().await;
+            vec![RemoteMuxServerMsg::PendingApprovals { req_id, approvals }]
+        }
         RemoteMuxClientMsg::SendPrompt {
             req_id,
             thread_id,
             prompt,
+            chips,
         } => {
             if !role.can_interact() {
                 return vec![forbidden(req_id, role, "sending prompts")];
             }
-            match bridge.send_prompt(&thread_id, prompt).await {
+            match bridge
+                .send_prompt_with_chips(&thread_id, prompt, chips)
+                .await
+            {
                 Ok(()) => vec![RemoteMuxServerMsg::Ack { req_id, ok: true }],
                 Err(err) => vec![RemoteMuxServerMsg::Error {
                     req_id,
@@ -426,9 +534,42 @@ async fn dispatch_authenticated(
                 }],
             }
         }
+        RemoteMuxClientMsg::ListThreadFiles { .. }
+        | RemoteMuxClientMsg::ReadThreadFile { .. }
+        | RemoteMuxClientMsg::GetThreadGitStatus { .. }
+        | RemoteMuxClientMsg::GitThreadAction { .. }
+        | RemoteMuxClientMsg::GetThreadBlackboard { .. }
+        | RemoteMuxClientMsg::GetThreadTasks { .. }
+        | RemoteMuxClientMsg::MutateThreadTask { .. }
+        | RemoteMuxClientMsg::GetThreadSessionTree { .. }
+        | RemoteMuxClientMsg::RewindSessionEvent { .. } => {
+            super::mux_dispatch_dock::dispatch_dock_msg(bridge, role, msg)
+                .await
+                .unwrap_or_default()
+        }
+        RemoteMuxClientMsg::ListSchedules { .. }
+        | RemoteMuxClientMsg::UpsertSchedule { .. }
+        | RemoteMuxClientMsg::ScheduleAction { .. }
+        | RemoteMuxClientMsg::GetSettingsOverview { .. }
+        | RemoteMuxClientMsg::ToggleModule { .. }
+        | RemoteMuxClientMsg::ManagePairedDevice { .. } => {
+            super::mux_dispatch_settings::dispatch_settings_msg(state, bridge, role, msg)
+                .await
+                .unwrap_or_default()
+        }
+        RemoteMuxClientMsg::TerminalOpen { .. }
+        | RemoteMuxClientMsg::TerminalInput { .. }
+        | RemoteMuxClientMsg::TerminalResize { .. }
+        | RemoteMuxClientMsg::TerminalClose { .. } => {
+            super::mux_dispatch_terminal::dispatch_terminal_msg(bridge, peer, role, msg)
+                .await
+                .unwrap_or_default()
+        }
         RemoteMuxClientMsg::AuthVerify { .. }
         | RemoteMuxClientMsg::PairClaim { .. }
         | RemoteMuxClientMsg::PairPoll { .. }
+        | RemoteMuxClientMsg::RtcOffer { .. }
+        | RemoteMuxClientMsg::RtcIceCandidate { .. }
         | RemoteMuxClientMsg::Ping { .. } => Vec::new(),
     }
 }
@@ -455,17 +596,43 @@ fn extract_req_id(msg: &RemoteMuxClientMsg) -> String {
         | RemoteMuxClientMsg::SubscribeThread { req_id, .. }
         | RemoteMuxClientMsg::CreateThread { req_id, .. }
         | RemoteMuxClientMsg::SetThreadConfig { req_id, .. }
+        | RemoteMuxClientMsg::UpdateThreadMeta { req_id, .. }
+        | RemoteMuxClientMsg::DeleteThread { req_id, .. }
+        | RemoteMuxClientMsg::ManageQueue { req_id, .. }
+        | RemoteMuxClientMsg::DismissErrorBanner { req_id, .. }
+        | RemoteMuxClientMsg::ListPendingApprovals { req_id }
         | RemoteMuxClientMsg::SendPrompt { req_id, .. }
         | RemoteMuxClientMsg::ResolveApproval { req_id, .. }
         | RemoteMuxClientMsg::AnswerQuestion { req_id, .. }
         | RemoteMuxClientMsg::ResolvePlan { req_id, .. }
         | RemoteMuxClientMsg::RewindThread { req_id, .. }
         | RemoteMuxClientMsg::CancelTurn { req_id, .. }
-        | RemoteMuxClientMsg::CompactThread { req_id, .. } => req_id.clone(),
+        | RemoteMuxClientMsg::CompactThread { req_id, .. }
+        | RemoteMuxClientMsg::ListThreadFiles { req_id, .. }
+        | RemoteMuxClientMsg::ReadThreadFile { req_id, .. }
+        | RemoteMuxClientMsg::GetThreadGitStatus { req_id, .. }
+        | RemoteMuxClientMsg::GitThreadAction { req_id, .. }
+        | RemoteMuxClientMsg::GetThreadBlackboard { req_id, .. }
+        | RemoteMuxClientMsg::GetThreadTasks { req_id, .. }
+        | RemoteMuxClientMsg::MutateThreadTask { req_id, .. }
+        | RemoteMuxClientMsg::GetThreadSessionTree { req_id, .. }
+        | RemoteMuxClientMsg::RewindSessionEvent { req_id, .. }
+        | RemoteMuxClientMsg::ListSchedules { req_id }
+        | RemoteMuxClientMsg::UpsertSchedule { req_id, .. }
+        | RemoteMuxClientMsg::ScheduleAction { req_id, .. }
+        | RemoteMuxClientMsg::GetSettingsOverview { req_id }
+        | RemoteMuxClientMsg::ToggleModule { req_id, .. }
+        | RemoteMuxClientMsg::ManagePairedDevice { req_id, .. }
+        | RemoteMuxClientMsg::TerminalOpen { req_id, .. }
+        | RemoteMuxClientMsg::TerminalInput { req_id, .. }
+        | RemoteMuxClientMsg::TerminalResize { req_id, .. }
+        | RemoteMuxClientMsg::TerminalClose { req_id, .. }
+        | RemoteMuxClientMsg::RtcOffer { req_id, .. } => req_id.clone(),
         RemoteMuxClientMsg::AuthVerify { .. }
         | RemoteMuxClientMsg::PairClaim { .. }
         | RemoteMuxClientMsg::PairPoll { .. }
         | RemoteMuxClientMsg::UnsubscribeThread
+        | RemoteMuxClientMsg::RtcIceCandidate { .. }
         | RemoteMuxClientMsg::Ping { .. } => String::new(),
     }
 }

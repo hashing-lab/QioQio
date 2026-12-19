@@ -1,6 +1,7 @@
 import type {
   HostDirListing,
   RemoteHostCatalog,
+  RemotePendingApprovalSummary,
   RemoteProjectSummary,
   RemoteThreadSummary,
   RemoteWorkspaceEntry,
@@ -17,6 +18,7 @@ export interface WorkspaceState {
   dirError: string | null;
   searchEntries: RemoteWorkspaceEntry[];
   searchThreadId: string | null;
+  pendingApprovals: RemotePendingApprovalSummary[];
 }
 
 export const INITIAL_WORKSPACE_STATE: WorkspaceState = {
@@ -29,6 +31,7 @@ export const INITIAL_WORKSPACE_STATE: WorkspaceState = {
   dirError: null,
   searchEntries: [],
   searchThreadId: null,
+  pendingApprovals: [],
 };
 
 export interface WorkspaceStore extends ExternalStore<WorkspaceState> {
@@ -37,11 +40,13 @@ export interface WorkspaceStore extends ExternalStore<WorkspaceState> {
   setWorkspaces(recentProjects: RemoteProjectSummary[], allowedRoots: string[]): void;
   setThreads(threads: RemoteThreadSummary[]): void;
   upsertThread(thread: RemoteThreadSummary): void;
+  removeThread(threadId: string): void;
   setCatalog(catalog: RemoteHostCatalog): void;
   setDirLoading(loading: boolean): void;
   setDirListing(listing: HostDirListing): void;
   setDirError(error: string | null): void;
   setSearchEntries(threadId: string, entries: RemoteWorkspaceEntry[]): void;
+  setPendingApprovals(approvals: RemotePendingApprovalSummary[]): void;
 }
 
 export function createWorkspaceStore(): WorkspaceStore {
@@ -74,6 +79,13 @@ export function createWorkspaceStore(): WorkspaceStore {
         return { ...prev, threads: nextThreads };
       });
     },
+    removeThread(threadId): void {
+      store.setState((prev) => ({
+        ...prev,
+        threads: prev.threads.filter((t) => t.id !== threadId),
+        pendingApprovals: prev.pendingApprovals.filter((a) => a.thread_id !== threadId),
+      }));
+    },
     setCatalog(catalog): void {
       store.setState((prev) => ({ ...prev, catalog }));
     },
@@ -105,6 +117,9 @@ export function createWorkspaceStore(): WorkspaceStore {
         searchThreadId,
         searchEntries,
       }));
+    },
+    setPendingApprovals(pendingApprovals): void {
+      store.setState((prev) => ({ ...prev, pendingApprovals }));
     },
   };
 }

@@ -1,4 +1,9 @@
-import type { RemoteApprovalDecision, RemoteThreadSnapshot } from "@qioqio/protocol";
+import type {
+  RemoteApprovalDecision,
+  RemoteContextChip,
+  RemoteQueueAction,
+  RemoteThreadSnapshot,
+} from "@qioqio/protocol";
 import { useCallback, useSyncExternalStore } from "react";
 import type { QioClient } from "../client/QioClient.js";
 
@@ -6,13 +11,16 @@ export interface UseActiveThreadResult {
   activeThreadId: string | null;
   snapshot: RemoteThreadSnapshot | null;
   isLoading: boolean;
-  sendPrompt: (prompt: string) => Promise<boolean>;
+  sendPrompt: (prompt: string, chips?: RemoteContextChip[]) => Promise<boolean>;
   setThreadConfig: (config: {
     scenario?: string | null;
     work_mode?: string | null;
     model_id?: string | null;
     agent_backend?: string | null;
+    reasoning_effort?: string | null;
   }) => Promise<boolean>;
+  manageQueue: (action: RemoteQueueAction, msgId?: string | null) => Promise<boolean>;
+  dismissErrorBanner: (bannerId: string) => Promise<boolean>;
   resolveApproval: (cardId: string, decision: RemoteApprovalDecision) => Promise<boolean>;
   answerQuestion: (
     cardId: string,
@@ -42,8 +50,8 @@ export function useActiveThread(
   const isLoading = Boolean(targetThreadId && threadState.loadingThreadId === targetThreadId);
 
   const sendPrompt = useCallback(
-    async (prompt: string) =>
-      targetThreadId ? client.sendPrompt(targetThreadId, prompt) : false,
+    async (prompt: string, chips?: RemoteContextChip[]) =>
+      targetThreadId ? client.sendPrompt(targetThreadId, prompt, chips) : false,
     [client, targetThreadId]
   );
 
@@ -53,7 +61,20 @@ export function useActiveThread(
       work_mode?: string | null;
       model_id?: string | null;
       agent_backend?: string | null;
+      reasoning_effort?: string | null;
     }) => (targetThreadId ? client.setThreadConfig(targetThreadId, config) : false),
+    [client, targetThreadId]
+  );
+
+  const manageQueue = useCallback(
+    async (action: RemoteQueueAction, msgId?: string | null) =>
+      targetThreadId ? client.manageQueue(targetThreadId, action, msgId) : false,
+    [client, targetThreadId]
+  );
+
+  const dismissErrorBanner = useCallback(
+    async (bannerId: string) =>
+      targetThreadId ? client.dismissErrorBanner(targetThreadId, bannerId) : false,
     [client, targetThreadId]
   );
 
@@ -104,6 +125,8 @@ export function useActiveThread(
     isLoading,
     sendPrompt,
     setThreadConfig,
+    manageQueue,
+    dismissErrorBanner,
     resolveApproval,
     answerQuestion,
     resolvePlan,

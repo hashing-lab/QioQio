@@ -1,0 +1,16 @@
+FROM mirror.ccs.tencentyun.com/library/ubuntu:24.04
+
+RUN sed -i 's|archive.ubuntu.com|mirrors.tencent.com|g; s|security.ubuntu.com|mirrors.tencent.com|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 -s /usr/sbin/nologin qioqio
+
+COPY bin/qioqio-relay /usr/local/bin/qioqio-relay
+RUN chmod 755 /usr/local/bin/qioqio-relay
+
+USER qioqio
+EXPOSE 9443
+
+ENTRYPOINT ["/usr/local/bin/qioqio-relay"]
+CMD ["--bind", "0.0.0.0:9443"]

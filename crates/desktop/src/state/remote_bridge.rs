@@ -4,83 +4,46 @@
 //! All mutations execute on GPUI's authoritative `AppState` entity via an async command channel,
 //! preserving Desktop's single-owner SQLite persistence invariants.
 
+#[path = "remote_bridge_cmd.rs"]
+mod cmd;
+#[path = "remote_bridge_impl.rs"]
+mod bridge_impl;
+#[path = "remote_bridge_project.rs"]
+mod project;
+#[path = "remote_bridge_pty.rs"]
+mod pty;
+
+pub use cmd::DesktopRemoteCommand;
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use qioqio_daemon::{
-    DaemonError, DaemonResult, HostDirListing, RemoteApprovalDecision, RemoteBridgeEvent,
-    RemoteCreateThreadRequest, RemoteDiffFile, RemoteDiffHunk, RemoteDiffLine, RemoteHostCatalog,
-    RemoteProjectSummary, RemoteQuestionOption, RemoteSearchKind, RemoteThreadSnapshot,
-    RemoteThreadSummary, RemoteTimelineItem, RemoteWorkLogEntry, RemoteWorkspaceBridge,
-    RemoteWorkspaceEntry, default_host_catalog, fs_browse,
+    RemoteBridgeEvent, RemoteDiffFile, RemoteHostCatalog, RemoteMilestoneItem,
+    RemotePendingApprovalSummary, RemoteProjectSummary, RemoteQueuedMessage, RemoteScheduleItem,
+    RemoteScheduleRunItem, RemoteSettingsOverview, RemoteTaskItem, RemoteThreadSnapshot,
+    RemoteThreadSummary, RemoteTimelineItem, default_host_catalog, fs_browse,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::domain::{
-    ApprovalTier, DEFAULT_DESKTOP_SCENARIO_ID, DiffFile, DiffLineKind, SessionStatus, Thread,
-    TimelineItem, WorkMode, normalize_desktop_scenario_id,
+    DEFAULT_DESKTOP_SCENARIO_ID, TaskStepStatus, WorkspaceStrategy, normalize_desktop_scenario_id,
 };
-use crate::infra::config::DesktopConfig;
-use crate::state::DesktopStore;
 use crate::state::app_state::{
-    build_remote_host_catalog, local_project_roots, resolve_thread_workdir,
+    build_remote_host_catalog, local_project_roots, project_schedules_snapshot,
+    project_settings_overview, resolve_thread_workdir,
 };
+use crate::state::{CompactionSupport, DesktopStore};
 
-/// Command dispatched from a remote Mobile/Browser client into Desktop's GPUI `AppState`.
-pub enum DesktopRemoteCommand {
-    CreateThread {
-        req: RemoteCreateThreadRequest,
-        reply: oneshot::Sender<DaemonResult<RemoteThreadSummary>>,
-    },
-    SetThreadConfig {
-        thread_id: String,
-        scenario: Option<String>,
-        work_mode: Option<String>,
-        model_id: Option<String>,
-        agent_backend: Option<String>,
-        reply: oneshot::Sender<DaemonResult<RemoteThreadSummary>>,
-    },
-    SendPrompt {
-        thread_id: String,
-        prompt: String,
-        reply: oneshot::Sender<DaemonResult<()>>,
-    },
-    ResolveApproval {
-        thread_id: String,
-        card_id: String,
-        decision: RemoteApprovalDecision,
-        reply: oneshot::Sender<DaemonResult<()>>,
-    },
-    AnswerQuestion {
-        thread_id: String,
-        card_id: String,
-        selected_ids: Vec<String>,
-        custom_note: String,
-        reply: oneshot::Sender<DaemonResult<()>>,
-    },
-    ResolvePlan {
-        thread_id: String,
-        card_id: String,
-        approve: bool,
-        reply: oneshot::Sender<DaemonResult<()>>,
-    },
-    RewindThread {
-        thread_id: String,
-        target_message_id: String,
-        revert_files: bool,
-        reply: oneshot::Sender<DaemonResult<()>>,
-    },
-    CancelTurn {
-        thread_id: String,
-        reply: oneshot::Sender<DaemonResult<()>>,
-    },
-    CompactThread {
-        thread_id: String,
-        reply: oneshot::Sender<DaemonResult<()>>,
-    },
-}
+pub(crate) use project::{
+    build_git_status_for_dir, project_milestone_item, project_task_item,
+};
+use project::{
+    compute_thread_fingerprint, project_diff_file, project_queued_message, project_timeline_item,
+    reasoning_effort_slug, status_slug, work_mode_slug,
+};
 
 struct BridgeSnapshotStore {
     projects: Vec<RemoteProjectSummary>,
@@ -88,9 +51,16 @@ struct BridgeSnapshotStore {
     resolved_allowed_roots: Vec<PathBuf>,
     allowed_root_strings: Vec<String>,
     thread_workdirs: HashMap<String, PathBuf>,
+    thread_session_dirs: HashMap<String, PathBuf>,
+    thread_tasks: HashMap<String, Vec<RemoteTaskItem>>,
+    thread_milestones: HashMap<String, Vec<RemoteMilestoneItem>>,
+    schedules: Vec<RemoteScheduleItem>,
+    schedule_runs: Vec<RemoteScheduleRunItem>,
+    settings_overview: RemoteSettingsOverview,
     catalog: RemoteHostCatalog,
     threads: Vec<RemoteThreadSummary>,
     snapshots: HashMap<String, RemoteThreadSnapshot>,
+    pending_approvals: Vec<RemotePendingApprovalSummary>,
     thread_hashes: HashMap<String, u64>,
     thread_revisions: HashMap<String, u64>,
     pending_approval_counts: HashMap<String, usize>,
@@ -105,9 +75,16 @@ impl Default for BridgeSnapshotStore {
             resolved_allowed_roots: Vec::new(),
             allowed_root_strings: Vec::new(),
             thread_workdirs: HashMap::new(),
+            thread_session_dirs: HashMap::new(),
+            thread_tasks: HashMap::new(),
+            thread_milestones: HashMap::new(),
+            schedules: Vec::new(),
+            schedule_runs: Vec::new(),
+            settings_overview: RemoteSettingsOverview::default(),
             catalog: default_host_catalog(),
             threads: Vec::new(),
             snapshots: HashMap::new(),
+            pending_approvals: Vec::new(),
             thread_hashes: HashMap::new(),
             thread_revisions: HashMap::new(),
             pending_approval_counts: HashMap::new(),
@@ -121,18 +98,20 @@ pub struct DesktopRemoteBridge {
     inner: RwLock<BridgeSnapshotStore>,
     cmd_tx: mpsc::UnboundedSender<DesktopRemoteCommand>,
     events_tx: broadcast::Sender<RemoteBridgeEvent>,
+    pty_registry: pty::RemotePtyRegistry,
 }
 
 impl DesktopRemoteBridge {
     #[must_use]
     pub fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<DesktopRemoteCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (events_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(256);
         (
             Arc::new(Self {
                 inner: RwLock::new(BridgeSnapshotStore::default()),
                 cmd_tx,
                 events_tx,
+                pty_registry: pty::RemotePtyRegistry::new(),
             }),
             cmd_rx,
         )
@@ -141,8 +120,13 @@ impl DesktopRemoteBridge {
     /// Refreshes only the cached [`RemoteHostCatalog`] from `store` without recomputing timelines.
     pub fn sync_catalog(&self, store: &DesktopStore) {
         let next_catalog = build_remote_host_catalog(store);
+        let (next_schedules, next_schedule_runs) = project_schedules_snapshot(store);
+        let next_settings_overview = project_settings_overview(store);
         if let Ok(mut guard) = self.inner.write() {
             guard.catalog = next_catalog;
+            guard.schedules = next_schedules;
+            guard.schedule_runs = next_schedule_runs;
+            guard.settings_overview = next_settings_overview;
         }
     }
 
@@ -179,11 +163,13 @@ impl DesktopRemoteBridge {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         let next_catalog = build_remote_host_catalog(store);
+        let (next_schedules, next_schedule_runs) = project_schedules_snapshot(store);
+        let next_settings_overview = project_settings_overview(store);
 
-        let project_names: HashMap<&str, &str> = store
+        let project_meta: HashMap<&str, (&str, &str)> = store
             .projects
             .iter()
-            .map(|p| (p.id.as_str(), p.name.as_str()))
+            .map(|p| (p.id.as_str(), (p.name.as_str(), p.default_branch.as_str())))
             .collect();
 
         let mut pending_events = Vec::new();
@@ -194,34 +180,81 @@ impl DesktopRemoteBridge {
         let mut next_threads = Vec::with_capacity(store.threads.len());
         let mut next_snapshots = HashMap::with_capacity(store.threads.len());
         let mut next_workdirs = HashMap::with_capacity(store.threads.len());
+        let mut next_session_dirs = HashMap::with_capacity(store.threads.len());
+        let mut next_tasks = HashMap::with_capacity(store.threads.len());
+        let mut next_milestones = HashMap::with_capacity(store.threads.len());
+        let mut next_pending_approvals = Vec::new();
 
-        for thread in store.threads.iter().filter(|t| !t.archived) {
+        for thread in &store.threads {
             if let Some(wd) = resolve_thread_workdir(store, thread) {
                 next_workdirs.insert(thread.id.clone(), wd);
             }
+            next_session_dirs.insert(thread.id.clone(), store.thread_session_dir(&thread.id));
+            if let Some(tasks) = store.thread_tasks.get(&thread.id) {
+                next_tasks.insert(
+                    thread.id.clone(),
+                    tasks.iter().map(project_task_item).collect(),
+                );
+            }
+            if let Some(ms) = store.thread_milestones.get(&thread.id) {
+                next_milestones.insert(
+                    thread.id.clone(),
+                    ms.iter().map(project_milestone_item).collect(),
+                );
+            }
             let timeline_raw = store.timelines.get(&thread.id).map(Vec::as_slice).unwrap_or(&[]);
             let diffs_raw = store.diffs.get(&thread.id).map(Vec::as_slice).unwrap_or(&[]);
+            let queued_messages: Vec<RemoteQueuedMessage> = store
+                .queued_messages
+                .get(&thread.id)
+                .map(|q| q.iter().map(project_queued_message).collect())
+                .unwrap_or_default();
+            let next_suggestion = store
+                .composer_next_suggestions
+                .get(&thread.id)
+                .filter(|s| !s.dismissed && !s.text.trim().is_empty())
+                .map(|s| s.text.clone());
 
             let timeline: Vec<RemoteTimelineItem> = timeline_raw
                 .iter()
                 .filter_map(|item| project_timeline_item(store, item))
                 .collect();
             let diffs: Vec<RemoteDiffFile> = diffs_raw.iter().map(project_diff_file).collect();
-            let pending_approval_count = timeline
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item,
-                        RemoteTimelineItem::ApprovalCard {
-                            resolution: None,
-                            ..
-                        } | RemoteTimelineItem::AskUserCard {
-                            submitted: false,
-                            ..
+            let mut pending_approval_count = 0usize;
+            for item in &timeline {
+                match item {
+                    RemoteTimelineItem::ApprovalCard {
+                        id,
+                        high_risk,
+                        tool_name,
+                        target,
+                        reason,
+                        supports_session,
+                        resolution: None,
+                        ..
+                    } => {
+                        pending_approval_count += 1;
+                        if !thread.archived {
+                            next_pending_approvals.push(RemotePendingApprovalSummary {
+                                thread_id: thread.id.clone(),
+                                thread_title: thread.title.clone(),
+                                card_id: id.clone(),
+                                high_risk: *high_risk,
+                                tool_name: tool_name.clone(),
+                                target: target.clone(),
+                                reason: reason.clone(),
+                                supports_session: *supports_session,
+                            });
                         }
-                    )
-                })
-                .count();
+                    }
+                    RemoteTimelineItem::AskUserCard {
+                        submitted: false, ..
+                    } => {
+                        pending_approval_count += 1;
+                    }
+                    _ => {}
+                }
+            }
             let is_streaming = timeline.iter().any(|item| {
                 matches!(
                     item,
@@ -232,19 +265,46 @@ impl DesktopRemoteBridge {
                 )
             }) || thread.status.is_active_work();
 
-            let project_name = project_names
+            let (project_name, project_branch) = project_meta
                 .get(thread.project_id.as_str())
                 .copied()
-                .unwrap_or("No Project")
-                .to_owned();
+                .unwrap_or(("No Project", "main"));
             let scenario = normalize_desktop_scenario_id(
                 thread
                     .scenario_id
                     .as_deref()
                     .unwrap_or(DEFAULT_DESKTOP_SCENARIO_ID),
             );
+            let (workspace_strategy, worktree_branch) = match &thread.workspace_strategy {
+                WorkspaceStrategy::Local => ("local".to_owned(), None),
+                WorkspaceStrategy::Worktree { branch, .. } => {
+                    ("worktree".to_owned(), Some(branch.clone()))
+                }
+            };
+            let compaction_cap = store.compaction_capability_for_thread(&thread.id);
+            let compaction_supported = compaction_cap.support == CompactionSupport::Supported;
+            let compaction_in_flight =
+                store.compaction_in_flight.as_deref() == Some(thread.id.as_str());
+            let (task_done, task_total) = store
+                .thread_tasks
+                .get(&thread.id)
+                .map(|tasks| {
+                    let done = tasks
+                        .iter()
+                        .filter(|t| t.status == TaskStepStatus::Completed)
+                        .count();
+                    (done, tasks.len())
+                })
+                .unwrap_or((0, 0));
 
-            let hash = compute_thread_fingerprint(thread, &scenario, &timeline, &diffs);
+            let hash = compute_thread_fingerprint(
+                thread,
+                &scenario,
+                &timeline,
+                &diffs,
+                &queued_messages,
+                next_suggestion.as_deref(),
+            );
             let changed = guard.thread_hashes.get(&thread.id).copied() != Some(hash);
             let rev = if changed {
                 let next_rev = guard
@@ -272,7 +332,7 @@ impl DesktopRemoteBridge {
             let summary = RemoteThreadSummary {
                 id: thread.id.clone(),
                 project_id: thread.project_id.clone(),
-                project_name,
+                project_name: project_name.to_owned(),
                 title: thread.title.clone(),
                 status: status_slug(thread.status).to_owned(),
                 model_id: thread.model_id.clone(),
@@ -286,6 +346,22 @@ impl DesktopRemoteBridge {
                 is_streaming,
                 revision: rev,
                 scenario,
+                pinned: thread.pinned,
+                archived: thread.archived,
+                unread: thread.unread,
+                reasoning_effort: reasoning_effort_slug(thread.reasoning_effort).to_owned(),
+                workspace_strategy,
+                worktree_branch,
+                project_branch: project_branch.to_owned(),
+                context_used_tokens: thread.context_used_tokens,
+                context_limit_tokens: thread.context_limit_tokens,
+                last_input_tokens: thread.last_input_tokens,
+                active_context_tokens_est: thread.active_context_tokens_est,
+                compaction_supported,
+                compaction_in_flight,
+                queued_count: queued_messages.len(),
+                task_done,
+                task_total,
             };
 
             next_snapshots.insert(
@@ -294,24 +370,36 @@ impl DesktopRemoteBridge {
                     thread: summary.clone(),
                     timeline,
                     diffs,
+                    queued_messages,
+                    next_suggestion,
                 },
             );
             next_threads.push(summary);
         }
 
-        next_threads.sort_by_key(|a| std::cmp::Reverse(a.last_activity_ms));
+        next_threads.sort_by(|a, b| {
+            a.archived
+                .cmp(&b.archived)
+                .then_with(|| b.pinned.cmp(&a.pinned))
+                .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+        });
 
         let mut list_hasher = std::collections::hash_map::DefaultHasher::new();
         for t in &next_threads {
             t.id.hash(&mut list_hasher);
             t.title.hash(&mut list_hasher);
+            t.pinned.hash(&mut list_hasher);
+            t.archived.hash(&mut list_hasher);
+            t.unread.hash(&mut list_hasher);
             t.status.hash(&mut list_hasher);
             t.model_id.hash(&mut list_hasher);
             t.agent_backend.hash(&mut list_hasher);
             t.work_mode.hash(&mut list_hasher);
+            t.reasoning_effort.hash(&mut list_hasher);
             t.scenario.hash(&mut list_hasher);
             t.pending_approval_count.hash(&mut list_hasher);
             t.is_streaming.hash(&mut list_hasher);
+            t.queued_count.hash(&mut list_hasher);
             t.diff_added.hash(&mut list_hasher);
             t.diff_removed.hash(&mut list_hasher);
         }
@@ -325,476 +413,22 @@ impl DesktopRemoteBridge {
         guard.resolved_allowed_roots = resolved_allowed_roots;
         guard.allowed_root_strings = allowed_root_strings;
         guard.thread_workdirs = next_workdirs;
+        guard.thread_session_dirs = next_session_dirs;
+        guard.thread_tasks = next_tasks;
+        guard.thread_milestones = next_milestones;
+        guard.schedules = next_schedules;
+        guard.schedule_runs = next_schedule_runs;
+        guard.settings_overview = next_settings_overview;
         guard.catalog = next_catalog;
         guard.threads = next_threads;
         guard.snapshots = next_snapshots;
+        guard.pending_approvals = next_pending_approvals;
         drop(guard);
 
         for ev in pending_events {
             let _ = self.events_tx.send(ev);
         }
     }
-}
-
-#[qioqio_daemon::async_trait]
-impl RemoteWorkspaceBridge for DesktopRemoteBridge {
-    async fn list_projects(&self) -> Vec<RemoteProjectSummary> {
-        self.inner
-            .read()
-            .map(|g| g.projects.clone())
-            .unwrap_or_default()
-    }
-
-    async fn list_threads(&self) -> Vec<RemoteThreadSummary> {
-        self.inner
-            .read()
-            .map(|g| g.threads.clone())
-            .unwrap_or_default()
-    }
-
-    async fn get_thread_snapshot(&self, thread_id: &str) -> Option<RemoteThreadSnapshot> {
-        self.inner
-            .read()
-            .ok()
-            .and_then(|g| g.snapshots.get(thread_id).cloned())
-    }
-
-    async fn create_thread(
-        &self,
-        req: RemoteCreateThreadRequest,
-    ) -> DaemonResult<RemoteThreadSummary> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::CreateThread { req, reply: tx })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn send_prompt(&self, thread_id: &str, prompt: String) -> DaemonResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::SendPrompt {
-                thread_id: thread_id.to_owned(),
-                prompt,
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn resolve_approval(
-        &self,
-        thread_id: &str,
-        card_id: &str,
-        decision: RemoteApprovalDecision,
-    ) -> DaemonResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::ResolveApproval {
-                thread_id: thread_id.to_owned(),
-                card_id: card_id.to_owned(),
-                decision,
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn answer_question(
-        &self,
-        thread_id: &str,
-        card_id: &str,
-        selected_ids: Vec<String>,
-        custom_note: String,
-    ) -> DaemonResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::AnswerQuestion {
-                thread_id: thread_id.to_owned(),
-                card_id: card_id.to_owned(),
-                selected_ids,
-                custom_note,
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn cancel_turn(&self, thread_id: &str) -> DaemonResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::CancelTurn {
-                thread_id: thread_id.to_owned(),
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn compact_thread(&self, thread_id: &str) -> DaemonResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::CompactThread {
-                thread_id: thread_id.to_owned(),
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn list_workspaces(&self) -> (Vec<RemoteProjectSummary>, Vec<String>) {
-        self.inner
-            .read()
-            .map(|g| (g.projects.clone(), g.allowed_root_strings.clone()))
-            .unwrap_or_default()
-    }
-
-    async fn browse_host_dir(&self, path: Option<String>) -> DaemonResult<HostDirListing> {
-        let roots = self
-            .inner
-            .read()
-            .map(|g| g.resolved_allowed_roots.clone())
-            .unwrap_or_default();
-        tokio::task::spawn_blocking(move || fs_browse::browse_host_dir(path.as_deref(), &roots))
-            .await
-            .map_err(|err| DaemonError::Backend(format!("browse task failed: {err}")))?
-    }
-
-    async fn search_workspace_entries(
-        &self,
-        thread_id: &str,
-        query: &str,
-        kind: RemoteSearchKind,
-        limit: usize,
-    ) -> DaemonResult<Vec<RemoteWorkspaceEntry>> {
-        let workdir = self
-            .inner
-            .read()
-            .ok()
-            .and_then(|g| g.thread_workdirs.get(thread_id).cloned())
-            .ok_or_else(|| {
-                DaemonError::InvalidTarget(format!(
-                    "local workspace directory for thread '{thread_id}' is unavailable"
-                ))
-            })?;
-        let query_owned = query.to_owned();
-        let qioqio_home = Some(DesktopConfig::qioqio_home_dir());
-        tokio::task::spawn_blocking(move || {
-            fs_browse::search_workspace_entries(
-                &workdir,
-                &query_owned,
-                kind,
-                limit,
-                qioqio_home.as_deref(),
-            )
-        })
-        .await
-        .map_err(|err| DaemonError::Backend(format!("workspace search task failed: {err}")))?
-    }
-
-    async fn get_host_catalog(&self) -> RemoteHostCatalog {
-        self.inner
-            .read()
-            .map(|g| g.catalog.clone())
-            .unwrap_or_else(|_| default_host_catalog())
-    }
-
-    async fn set_thread_config(
-        &self,
-        thread_id: &str,
-        scenario: Option<String>,
-        work_mode: Option<String>,
-        model_id: Option<String>,
-        agent_backend: Option<String>,
-    ) -> DaemonResult<RemoteThreadSummary> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::SetThreadConfig {
-                thread_id: thread_id.to_owned(),
-                scenario,
-                work_mode,
-                model_id,
-                agent_backend,
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn resolve_plan(
-        &self,
-        thread_id: &str,
-        card_id: &str,
-        approve: bool,
-    ) -> DaemonResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::ResolvePlan {
-                thread_id: thread_id.to_owned(),
-                card_id: card_id.to_owned(),
-                approve,
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    async fn rewind_thread(
-        &self,
-        thread_id: &str,
-        target_message_id: &str,
-        revert_files: bool,
-    ) -> DaemonResult<()> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(DesktopRemoteCommand::RewindThread {
-                thread_id: thread_id.to_owned(),
-                target_message_id: target_message_id.to_owned(),
-                revert_files,
-                reply: tx,
-            })
-            .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
-        rx.await
-            .map_err(|_| DaemonError::Backend("desktop command dropped".to_owned()))?
-    }
-
-    fn subscribe_events(&self) -> broadcast::Receiver<RemoteBridgeEvent> {
-        self.events_tx.subscribe()
-    }
-}
-
-fn status_slug(status: SessionStatus) -> &'static str {
-    match status {
-        SessionStatus::Idle => "idle",
-        SessionStatus::Thinking => "thinking",
-        SessionStatus::Streaming => "streaming",
-        SessionStatus::RunningTools => "running_tools",
-        SessionStatus::PendingApproval => "pending_approval",
-        SessionStatus::WaitingUserInput => "waiting_user_input",
-        SessionStatus::PlanReview => "plan_review",
-        SessionStatus::Error => "error",
-        SessionStatus::Completed => "completed",
-    }
-}
-
-fn work_mode_slug(mode: WorkMode) -> &'static str {
-    match mode {
-        WorkMode::Act => "act",
-        WorkMode::Plan => "plan",
-        WorkMode::Auto => "auto",
-    }
-}
-
-fn project_timeline_item(store: &DesktopStore, item: &TimelineItem) -> Option<RemoteTimelineItem> {
-    match item {
-        TimelineItem::UserMessage {
-            id,
-            text,
-            timestamp,
-            ..
-        } => Some(RemoteTimelineItem::UserMessage {
-            id: id.clone(),
-            text: text.clone(),
-            timestamp: timestamp.clone(),
-        }),
-        TimelineItem::AssistantTurn {
-            id,
-            model_id,
-            agent_backend,
-            thinking,
-            work_log,
-            markdown,
-            is_streaming,
-            duration_ms,
-            tokens_in,
-            tokens_out,
-            ..
-        } => Some(RemoteTimelineItem::AssistantTurn {
-            id: id.clone(),
-            model_id: model_id.clone(),
-            agent_backend: agent_backend.map(|b| b.display_name().to_owned()),
-            thinking_text: thinking.as_ref().map(|t| t.text.clone()),
-            thinking_duration_ms: thinking.as_ref().map_or(0, |t| t.duration_ms),
-            thinking_active: thinking.as_ref().is_some_and(|t| t.is_active),
-            work_log: work_log
-                .iter()
-                .map(|w| RemoteWorkLogEntry {
-                    id: w.id.clone(),
-                    kind: format!("{:?}", w.kind).to_ascii_lowercase(),
-                    title: w.title.clone(),
-                    target: w.target.clone(),
-                    status: format!("{:?}", w.status).to_ascii_lowercase(),
-                    duration_ms: w.duration_ms,
-                    summary: w.summary.clone(),
-                    detail_output: truncate_str(&w.detail_output, 8_192),
-                    diff_stats: w.diff_stats,
-                })
-                .collect(),
-            markdown: markdown.clone(),
-            is_streaming: *is_streaming,
-            duration_ms: *duration_ms,
-            tokens_in: *tokens_in,
-            tokens_out: *tokens_out,
-        }),
-        TimelineItem::ApprovalCard {
-            id,
-            tier,
-            tool_name,
-            target,
-            preview,
-            reason,
-            resolution,
-        } => Some(RemoteTimelineItem::ApprovalCard {
-            id: id.clone(),
-            high_risk: *tier == ApprovalTier::HighRisk,
-            tool_name: tool_name.clone(),
-            target: target.clone(),
-            preview: truncate_str(preview, 2_048),
-            reason: reason.clone(),
-            supports_session: store.supports_session_approval(id),
-            resolution: resolution.map(|r| format!("{r:?}").to_ascii_lowercase()),
-        }),
-        TimelineItem::AskUserCard {
-            id,
-            question,
-            options,
-            multi_select,
-            selected_ids,
-            custom_note,
-            submitted,
-        } => Some(RemoteTimelineItem::AskUserCard {
-            id: id.clone(),
-            question: question.clone(),
-            options: options
-                .iter()
-                .map(|o| RemoteQuestionOption {
-                    id: o.id.clone(),
-                    label: o.label.clone(),
-                    description: o.description.clone(),
-                })
-                .collect(),
-            multi_select: *multi_select,
-            selected_ids: selected_ids.clone(),
-            custom_note: custom_note.clone(),
-            submitted: *submitted,
-        }),
-        TimelineItem::ProposedPlanCard {
-            id,
-            title,
-            markdown,
-            status,
-            ..
-        } => Some(RemoteTimelineItem::ProposedPlanCard {
-            id: id.clone(),
-            title: title.clone(),
-            markdown: markdown.clone(),
-            status: format!("{status:?}").to_ascii_lowercase(),
-        }),
-        TimelineItem::ContextCompaction {
-            id,
-            summary,
-            before_messages,
-            after_messages,
-            timestamp,
-            ..
-        } => Some(RemoteTimelineItem::ContextCompaction {
-            id: id.clone(),
-            summary: summary.clone(),
-            before_messages: *before_messages,
-            after_messages: *after_messages,
-            timestamp: timestamp.clone(),
-        }),
-        TimelineItem::ErrorBanner {
-            id,
-            title,
-            detail,
-            dismissed,
-            ..
-        } => Some(RemoteTimelineItem::ErrorBanner {
-            id: id.clone(),
-            title: title.clone(),
-            detail: detail.clone(),
-            dismissed: *dismissed,
-        }),
-        TimelineItem::SessionHandoff { .. } | TimelineItem::CheckpointMarker { .. } => None,
-    }
-}
-
-fn project_diff_file(file: &DiffFile) -> RemoteDiffFile {
-    RemoteDiffFile {
-        id: file.id.clone(),
-        path: file.path.clone(),
-        status: file.status.badge().to_owned(),
-        added: file.added,
-        removed: file.removed,
-        hunks: file
-            .hunks
-            .iter()
-            .take(32)
-            .map(|h| RemoteDiffHunk {
-                header: h.header.clone(),
-                lines: h
-                    .lines
-                    .iter()
-                    .take(200)
-                    .map(|l| RemoteDiffLine {
-                        kind: match l.kind {
-                            DiffLineKind::Added => "add".to_owned(),
-                            DiffLineKind::Removed => "del".to_owned(),
-                            DiffLineKind::Context => "ctx".to_owned(),
-                        },
-                        old_line: l.old_line,
-                        new_line: l.new_line,
-                        content: l.content.clone(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-    }
-}
-
-fn compute_thread_fingerprint(
-    thread: &Thread,
-    scenario: &str,
-    timeline: &[RemoteTimelineItem],
-    diffs: &[RemoteDiffFile],
-) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    thread.title.hash(&mut h);
-    status_slug(thread.status).hash(&mut h);
-    thread.model_id.hash(&mut h);
-    thread.agent_backend.display_name().hash(&mut h);
-    work_mode_slug(thread.work_mode).hash(&mut h);
-    scenario.hash(&mut h);
-    thread.diff_added.hash(&mut h);
-    thread.diff_removed.hash(&mut h);
-    thread.last_activity_ms.hash(&mut h);
-    if let Ok(tl_bytes) = serde_json::to_vec(timeline) {
-        tl_bytes.hash(&mut h);
-    }
-    if let Ok(diff_bytes) = serde_json::to_vec(diffs) {
-        diff_bytes.hash(&mut h);
-    }
-    h.finish()
-}
-
-fn truncate_str(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n… (truncated)", &s[..end])
 }
 
 #[cfg(test)]

@@ -131,6 +131,7 @@ export async function launchDirectPairing(
     );
     deps.connection.setPairingState({
       pairingPhase: "pending_approval",
+      pairId: claim.pairId,
       confirmCode: claim.confirmCode,
     });
 
@@ -141,7 +142,7 @@ export async function launchDirectPairing(
         const outcome = await pollDirectPairing(
           deps.transport,
           req.baseUrl,
-          req.pairId,
+          claim.pairId,
           claim.pollSecret
         );
         if (stopped) return;

@@ -1,5 +1,5 @@
 import type { DeviceRole } from "@qioqio/protocol";
-import type { SessionMode } from "../transport/types.js";
+import type { SessionMode, TransportPath } from "../transport/types.js";
 import { type ExternalStore, createExternalStore } from "./createStore.js";
 
 export type ConnectionStatus =
@@ -28,6 +28,7 @@ export interface BannerNotice {
 export interface ConnectionState {
   status: ConnectionStatus;
   mode: SessionMode | null;
+  transportPath: TransportPath;
   baseUrl: string | null;
   hostId: string | null;
   hostName: string;
@@ -48,6 +49,7 @@ export interface ConnectionState {
 export const INITIAL_CONNECTION_STATE: ConnectionState = {
   status: "disconnected",
   mode: null,
+  transportPath: "wss_relay",
   baseUrl: null,
   hostId: null,
   hostName: "QioQio Host",

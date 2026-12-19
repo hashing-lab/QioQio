@@ -9,12 +9,21 @@
 //! - Instant Kill Switch disconnecting all active remote WS connections on `revoke_all_devices()`.
 
 pub mod bridge;
+pub mod bridge_dock;
+pub mod bridge_ext;
+pub mod bridge_settings;
 pub mod fs_browse;
+pub mod fs_thread;
 pub mod http_routes;
 pub mod mux_dispatch;
+pub mod mux_dispatch_dock;
+pub mod mux_dispatch_settings;
+pub mod mux_dispatch_terminal;
+pub mod mux_messages;
 pub mod pairing;
 pub mod relay_host;
 pub mod static_web;
+pub mod webrtc_peer;
 pub mod ws_bridge;
 
 use std::collections::HashSet;
@@ -34,13 +43,19 @@ use crate::protocol::{DefaultSecretRedactor, OutboundRedactor};
 use crate::server::DaemonSessionHost;
 
 pub use bridge::{
-    HostDirListing, RemoteAgentOption, RemoteApprovalDecision, RemoteBridgeEvent,
-    RemoteBrowseDirEntry, RemoteCreateThreadRequest, RemoteDiffFile, RemoteDiffHunk,
-    RemoteDiffLine, RemoteHostCatalog, RemoteModelOption, RemoteMuxClientMsg, RemoteMuxServerMsg,
-    RemoteProjectSummary, RemoteQuestionOption, RemoteScenarioOption, RemoteSearchKind,
-    RemoteThreadSnapshot, RemoteThreadSummary, RemoteTimelineItem, RemoteWorkLogEntry,
-    RemoteWorkspaceBridge, RemoteWorkspaceEntry, RemoteWorkspaceEntryKind, default_host_catalog,
-    encode_redacted_mux_msg,
+    HostDirListing, RemoteAgentOption, RemoteApprovalDecision, RemoteBlackboardEntry,
+    RemoteBridgeEvent, RemoteBrowseDirEntry, RemoteContextChip, RemoteCreateThreadRequest,
+    RemoteDeviceAdminAction, RemoteDiffFile, RemoteDiffHunk, RemoteDiffLine, RemoteEnvCheckItem,
+    RemoteGitAction, RemoteGitCommitSummary, RemoteHostCatalog, RemoteMilestoneItem,
+    RemoteModelOption, RemoteModuleSummary, RemoteMuxClientMsg, RemoteMuxServerMsg,
+    RemotePendingApprovalSummary, RemotePlanStep, RemoteProjectSummary, RemoteProviderSummary,
+    RemoteQuestionOption, RemoteQueueAction, RemoteQueuedMessage, RemoteScenarioOption,
+    RemoteScheduleAction, RemoteScheduleItem, RemoteScheduleRunItem, RemoteSearchKind,
+    RemoteSessionEventNode, RemoteSettingsOverview, RemoteSkillSummary, RemoteTaskAction,
+    RemoteTaskItem, RemoteThreadFileContent, RemoteThreadFileEntry, RemoteThreadGitStatus,
+    RemoteThreadMetaUpdate, RemoteThreadSnapshot, RemoteThreadSummary, RemoteTimelineItem,
+    RemoteUpsertScheduleRequest, RemoteWorkLogEntry, RemoteWorkspaceBridge, RemoteWorkspaceEntry,
+    RemoteWorkspaceEntryKind, default_host_catalog, encode_redacted_mux_msg,
 };
 pub use pairing::{
     DeviceRole, MAX_PENDING_PAIRINGS, PairChallengeStatus, PairChallengeView, PairPollOutcome,

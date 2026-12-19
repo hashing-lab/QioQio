@@ -9,6 +9,7 @@ export interface UseQioConnectionResult extends ConnectionState {
   connectWithSession: (session: SavedSession) => Promise<void>;
   restoreSession: () => Promise<boolean>;
   cancelPairing: () => void;
+  resetPairingError: () => void;
   disconnect: () => void;
   logout: (reason?: string) => Promise<void>;
   visibilityRestore: () => void;
@@ -36,6 +37,15 @@ export function useQioConnection(client: QioClient): UseQioConnectionResult {
   );
   const restoreSession = useCallback(() => client.restoreSession(), [client]);
   const cancelPairing = useCallback(() => client.cancelPairing(), [client]);
+  const resetPairingError = useCallback(
+    () =>
+      client.connection.setPairingState({
+        pairingPhase: "idle",
+        confirmCode: null,
+        pairingError: null,
+      }),
+    [client]
+  );
   const disconnect = useCallback(() => client.disconnect(), [client]);
   const logout = useCallback((reason?: string) => client.logout(reason), [client]);
   const visibilityRestore = useCallback(() => client.visibilityRestore(), [client]);
@@ -48,6 +58,7 @@ export function useQioConnection(client: QioClient): UseQioConnectionResult {
     connectWithSession,
     restoreSession,
     cancelPairing,
+    resetPairingError,
     disconnect,
     logout,
     visibilityRestore,

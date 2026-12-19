@@ -1,7 +1,9 @@
 import type { RemoteTimelineItem } from "@qioqio/protocol";
-import { Bot, Brain, Wrench } from "lucide-react";
-import { memo } from "react";
+import { Check, ChevronRight, Copy, Sparkles, Wrench } from "lucide-react";
+import { memo, useState } from "react";
 import { MarkdownRenderer } from "../../dom-widgets/MarkdownRenderer";
+import { useUiPrefs } from "../../hooks/useThemeAndLocale";
+import { QioQioCatIcon } from "../ui/BrandMark";
 
 type AssistantTurnItem = Extract<RemoteTimelineItem, { kind: "assistant_turn" }>;
 
@@ -10,102 +12,166 @@ export interface AssistantTurnCardProps {
   showToolLogExpanded?: boolean;
 }
 
+/**
+ * Editorial borderless prose layout mirroring QioQio Desktop's assistant turns:
+ * no heavy outer card boxes, calm collapsible thinking/tool disclosures, and subtle hover copy.
+ */
 export const AssistantTurnCard = memo(function AssistantTurnCard({
   item,
   showToolLogExpanded = false,
 }: AssistantTurnCardProps) {
+  const { t } = useUiPrefs();
+  const [copied, setCopied] = useState(false);
   const workLog = item.work_log ?? [];
 
+  const handleCopy = async () => {
+    if (!item.markdown) return;
+    try {
+      await navigator.clipboard?.writeText(item.markdown);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Ignore clipboard failures in restricted contexts.
+    }
+  };
+
   return (
-    <div className="rounded-2xl border border-[var(--qio-line)] bg-[var(--qio-surface)] p-3.5 space-y-2.5">
-      <div className="flex items-center justify-between gap-2 text-xs text-[var(--qio-secondary)]">
-        <div className="inline-flex items-center gap-1.5 font-medium text-[var(--qio-text)]">
-          <Bot className="w-3.5 h-3.5 text-[var(--qio-accent)]" />
-          <span>{item.model_id || "Assistant"}</span>
-          {item.agent_backend && (
-            <span className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] text-[10px] font-mono text-[var(--qio-secondary)]">
+    <article className="group py-2 space-y-2.5">
+      <div className="flex items-center justify-between gap-2 text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
+        <div className="inline-flex items-center gap-2 min-w-0">
+          <span className="w-5 h-5 rounded-full bg-[var(--qio-accent-soft)] text-[var(--qio-accent)] inline-flex items-center justify-center shrink-0">
+            <QioQioCatIcon className="w-3.5 h-3.5" />
+          </span>
+          <span className="font-medium text-[var(--qio-text)] truncate">
+            {item.model_id || "QioQio"}
+          </span>
+          {item.agent_backend && item.agent_backend.toLowerCase() !== "qioqio" && (
+            <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--qio-sunken)] text-[11px] font-mono text-[var(--qio-secondary)] shrink-0">
               {item.agent_backend}
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--qio-muted)]">
+
+        <div className="flex items-center gap-2 font-mono text-[var(--qio-font-micro)] text-[var(--qio-muted)] shrink-0">
           {item.is_streaming && (
-            <span className="text-[var(--qio-accent)] font-sans font-medium animate-pulse">
-              Streaming…
+            <span className="inline-flex items-center gap-1.5 text-[var(--qio-accent)] font-sans font-medium">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--qio-accent)] animate-pulse" />
+              <span>{t("Streaming…", "生成中…")}</span>
             </span>
           )}
           {(item.tokens_in > 0 || item.tokens_out > 0) && (
             <span>
               {item.tokens_in}→{item.tokens_out} tok
+              {(item.cached_tokens ?? 0) > 0 ? ` (${item.cached_tokens} cached)` : ""}
             </span>
+          )}
+          {(item.cost_usd ?? 0) > 0 && (
+            <span>${(item.cost_usd ?? 0).toFixed(4)}</span>
           )}
           {item.duration_ms > 0 && <span>{(item.duration_ms / 1000).toFixed(1)}s</span>}
         </div>
       </div>
 
-      {item.thinking_text && (
-        <details className="rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)]/60 px-3 py-2 text-xs">
-          <summary className="cursor-pointer select-none font-medium text-[var(--qio-secondary)] inline-flex items-center gap-1.5">
-            <Brain className="w-3.5 h-3.5 text-[var(--qio-accent)]" />
-            <span>
-              Thinking{" "}
-              {item.thinking_duration_ms
-                ? `(${(item.thinking_duration_ms / 1000).toFixed(1)}s)`
-                : item.thinking_active
-                  ? "(active)"
-                  : ""}
-            </span>
-          </summary>
-          <pre className="mt-2 whitespace-pre-wrap font-mono text-[11px] text-[var(--qio-secondary)] leading-relaxed">
-            {item.thinking_text}
-          </pre>
-        </details>
-      )}
+      <div className="pl-7 space-y-2.5">
+        {item.thinking_text && (
+          <details className="group/think text-[var(--qio-font-xs)]">
+            <summary className="list-none cursor-pointer select-none inline-flex items-center gap-1.5 text-[var(--qio-muted)] hover:text-[var(--qio-secondary)] transition-colors">
+              <ChevronRight className="w-3.5 h-3.5 transition-transform group-open/think:rotate-90" />
+              <Sparkles className="w-3.5 h-3.5 text-[var(--qio-accent)]/80" />
+              <span className="font-medium">
+                {t("Thinking", "思考过程")}
+                {item.thinking_duration_ms
+                  ? ` · ${(item.thinking_duration_ms / 1000).toFixed(1)}s`
+                  : item.thinking_active
+                    ? ` · ${t("active", "进行中")}`
+                    : ""}
+              </span>
+            </summary>
+            <div className="mt-2 ml-1.5 pl-3 border-l-2 border-[var(--qio-line)]">
+              <pre className="whitespace-pre-wrap font-mono text-[var(--qio-font-xs)] text-[var(--qio-secondary)] leading-relaxed">
+                {item.thinking_text}
+              </pre>
+            </div>
+          </details>
+        )}
 
-      {workLog.length > 0 && (
-        <details
-          open={showToolLogExpanded || undefined}
-          className="rounded-lg border border-[var(--qio-line)] bg-[var(--qio-sunken)]/60 px-3 py-2 text-xs"
-        >
-          <summary className="cursor-pointer select-none font-medium text-[var(--qio-secondary)] inline-flex items-center gap-1.5">
-            <Wrench className="w-3.5 h-3.5 text-[var(--qio-secondary)]" />
-            <span>Tools ({workLog.length})</span>
-          </summary>
-          <div className="mt-2 space-y-1.5">
-            {workLog.map((entry) => (
-              <div
-                key={entry.id}
-                className="rounded-md border border-[var(--qio-line)] bg-[var(--qio-raised)] px-2.5 py-1.5 text-[11px]"
-              >
-                <div className="flex items-center justify-between gap-2 font-mono">
-                  <span className="font-semibold text-[var(--qio-text)] truncate">
-                    {entry.title || entry.kind}
-                  </span>
-                  <span className="text-[var(--qio-muted)] shrink-0">
-                    {entry.status} · {entry.duration_ms}ms
-                  </span>
-                </div>
-                {entry.target && (
-                  <div className="font-mono text-[var(--qio-secondary)] truncate mt-0.5">
-                    {entry.target}
+        {workLog.length > 0 && (
+          <details
+            open={showToolLogExpanded || undefined}
+            className="group/tools text-[var(--qio-font-xs)]"
+          >
+            <summary className="list-none cursor-pointer select-none inline-flex items-center gap-1.5 text-[var(--qio-muted)] hover:text-[var(--qio-secondary)] transition-colors">
+              <ChevronRight className="w-3.5 h-3.5 transition-transform group-open/tools:rotate-90" />
+              <Wrench className="w-3.5 h-3.5" />
+              <span className="font-medium">
+                {t(`Tools (${workLog.length})`, `工具调用 (${workLog.length})`)}
+              </span>
+            </summary>
+            <div className="mt-2 ml-1.5 pl-3 border-l border-[var(--qio-line)] space-y-1.5">
+              {workLog.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="rounded-[var(--qio-radius-md)] bg-[var(--qio-surface)] border border-[var(--qio-line-subtle)] px-2.5 py-1.5 text-[var(--qio-font-xs)]"
+                >
+                  <div className="flex items-center justify-between gap-2 font-mono">
+                    <span className="font-medium text-[var(--qio-text)] truncate">
+                      {entry.title || entry.kind}
+                    </span>
+                    <span className="text-[var(--qio-font-micro)] text-[var(--qio-muted)] shrink-0">
+                      {entry.status} · {entry.duration_ms}ms
+                    </span>
                   </div>
-                )}
-                {entry.summary && (
-                  <div className="text-[var(--qio-secondary)] mt-0.5">{entry.summary}</div>
-                )}
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
+                  {entry.target && (
+                    <div className="font-mono text-[var(--qio-font-micro)] text-[var(--qio-secondary)] truncate mt-0.5">
+                      {entry.target}
+                    </div>
+                  )}
+                  {entry.summary && (
+                    <div className="text-[var(--qio-secondary)] mt-0.5">{entry.summary}</div>
+                  )}
+                  {entry.detail_output && (
+                    <details className="mt-1">
+                      <summary className="cursor-pointer select-none text-[11px] text-[var(--qio-muted)] hover:text-[var(--qio-secondary)]">
+                        {t("Output", "输出详情")}
+                      </summary>
+                      <pre className="mt-1 max-h-48 overflow-auto qio-scrollbar rounded bg-[var(--qio-sunken)] p-2 font-mono text-[11px] text-[var(--qio-text)] whitespace-pre-wrap break-all">
+                        {entry.detail_output}
+                      </pre>
+                    </details>
+                  )}
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
 
-      {item.markdown ? (
-        <MarkdownRenderer markdown={item.markdown} />
-      ) : (
-        item.is_streaming && (
-          <div className="text-xs text-[var(--qio-muted)] italic">Generating response…</div>
-        )
-      )}
-    </div>
+        {item.markdown ? (
+          <MarkdownRenderer markdown={item.markdown} />
+        ) : (
+          item.is_streaming && (
+            <div className="text-[var(--qio-font-sm)] text-[var(--qio-muted)] italic">
+              {t("Generating response…", "正在思考与回复…")}
+            </div>
+          )
+        )}
+
+        {item.markdown && !item.is_streaming && (
+          <div className="flex items-center gap-1 pt-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="h-6 px-2 rounded-[var(--qio-radius-sm)] inline-flex items-center gap-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] hover:text-[var(--qio-text)] hover:bg-[var(--qio-action-hover)] cursor-pointer transition-colors"
+            >
+              {copied ? (
+                <Check className="w-3 h-3 text-[var(--qio-success)]" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span>{copied ? t("Copied", "已复制") : t("Copy", "复制")}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </article>
   );
 });

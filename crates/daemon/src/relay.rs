@@ -36,6 +36,7 @@ use crate::remote_hub::static_web::{
     resolve_web_dist_dir, serve_static_asset_or_404, write_http_json,
 };
 use crate::remote_protocol::sha256_hex;
+use crate::turn_creds::{IceServerConfig, TurnRestConfig};
 
 const RELAY_CHANNEL_CAPACITY: usize = 256;
 
@@ -52,6 +53,8 @@ pub struct RelayServerConfig {
     pub max_clients_per_room: usize,
     /// Periodic WebSocket ping interval for NAT/mobile keepalive.
     pub ping_interval: Duration,
+    /// Optional ephemeral `coturn` TURN REST configuration for WebRTC NAT hole-punching.
+    pub turn_config: Option<TurnRestConfig>,
 }
 
 impl Default for RelayServerConfig {
@@ -62,7 +65,17 @@ impl Default for RelayServerConfig {
             max_rooms: 512,
             max_clients_per_room: 16,
             ping_interval: Duration::from_secs(25),
+            turn_config: None,
         }
+    }
+}
+
+impl RelayServerConfig {
+    fn mint_ice_servers(&self, peer_tag: &str) -> Vec<IceServerConfig> {
+        self.turn_config
+            .as_ref()
+            .map(|cfg| cfg.mint_ice_servers(peer_tag))
+            .unwrap_or_default()
     }
 }
 
@@ -79,11 +92,19 @@ pub enum RelayV2Wire {
     /// Host -> Relay: force-disconnect one client `peer_id` (e.g., on device revocation).
     Kick { peer_id: String },
     /// Relay -> Host: a client peer connected to this host's room.
-    PeerJoined { peer_id: String },
+    PeerJoined {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<IceServerConfig>,
+    },
     /// Relay -> Host: a client peer disconnected from this host's room.
     PeerLeft { peer_id: String },
     /// Relay -> Client: the target host is online and ready for E2EE handshake.
-    HostOnline { host_id: String },
+    HostOnline {
+        host_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<IceServerConfig>,
+    },
     /// Relay -> Client: the target host is currently disconnected.
     HostOffline { host_id: String },
     /// Relay -> Peer: framing or routing error notice.
@@ -244,8 +265,10 @@ async fn handle_relay_http(
         let active_clients: usize = guard.v2_rooms.values().map(|r| r.clients.len()).sum();
         let payload = serde_json::json!({
             "ok": true,
+            "mode": "relay",
             "protocol": "relay-v2",
             "serve_pwa": config.serve_pwa,
+            "turn_enabled": config.turn_config.is_some(),
             "active_hosts": active_hosts,
             "active_clients": active_clients,
         });
@@ -500,17 +523,22 @@ async fn serve_v2_host(
         room.host_secret_sha256 = Some(host_secret_sha256);
         room.host_conn_id = conn_id;
         room.host = Some(tx.clone());
-        let online_msg = serde_json::to_string(&RelayV2Wire::HostOnline {
-            host_id: host_id.clone(),
-        })?;
-        for slot in room.clients.values() {
-            let _ = slot.tx.try_send(online_msg.clone());
+        for (client_pid, slot) in &room.clients {
+            if let Ok(online_msg) = serde_json::to_string(&RelayV2Wire::HostOnline {
+                host_id: host_id.clone(),
+                ice_servers: config.mint_ice_servers(client_pid),
+            }) {
+                let _ = slot.tx.try_send(online_msg);
+            }
         }
         existing_peers = room.clients.keys().cloned().collect();
     }
 
     for peer_id in existing_peers {
-        if let Ok(joined) = serde_json::to_string(&RelayV2Wire::PeerJoined { peer_id }) {
+        if let Ok(joined) = serde_json::to_string(&RelayV2Wire::PeerJoined {
+            ice_servers: config.mint_ice_servers(&format!("host-{peer_id}")),
+            peer_id,
+        }) {
             let _ = tx.try_send(joined);
         }
     }
@@ -640,6 +668,7 @@ async fn serve_v2_client(
         host_is_online = room.host.is_some();
         if let Some(ref h_tx) = room.host
             && let Ok(joined) = serde_json::to_string(&RelayV2Wire::PeerJoined {
+                ice_servers: config.mint_ice_servers(&format!("host-{peer_id}")),
                 peer_id: peer_id.clone(),
             })
         {
@@ -650,6 +679,7 @@ async fn serve_v2_client(
     let initial_notice = if host_is_online {
         RelayV2Wire::HostOnline {
             host_id: host_id.clone(),
+            ice_servers: config.mint_ice_servers(&peer_id),
         }
     } else {
         RelayV2Wire::HostOffline {
