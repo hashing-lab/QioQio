@@ -15,7 +15,7 @@ use crate::plugin::{
     AgentStartContext, CompactContext, HookDecision, ModelHookContext, PluginContext,
     PluginManager, StopContext, StopVerdict,
 };
-use crate::session::{SessionState, SessionStatus};
+use crate::session::{SessionState, SessionStatus, SteeringMessage};
 use crate::tool::{
     DefaultToolDispatcher, ToolContext, ToolDispatcher, ToolOutput, ToolRegistry, ToolResult,
     ToolRunner,
@@ -999,64 +999,68 @@ impl HarnessEngine {
                 let truncated = resp.finish_reason == FinishReason::Length;
                 let waves = self.partition_tool_waves(resp.tool_calls)?;
                 let mut steered = false;
+                let mut deferred_steering: Vec<SteeringMessage> = Vec::new();
 
                 for wave_idx in 0..waves.len() {
                     let pending_steering = ctx.session.drain_steering().await?;
                     if !pending_steering.is_empty() {
-                        for skipped_wave in &waves[wave_idx..] {
-                            for call in skipped_wave {
-                                ctx.session
-                                    .append_event(EventEnvelope::new(
-                                        None,
-                                        ctx.agent_id.clone(),
-                                        executor_kind.clone(),
-                                        EventPayload::ToolCall {
-                                            call_id: call.call_id.clone(),
-                                            tool_name: call.name.clone(),
-                                            arguments: call.arguments.clone(),
-                                        },
-                                    ))
-                                    .await?;
-                                let skip_output =
-                                    ToolOutput::ok("Skipped due to steering injection");
-                                ctx.session
-                                    .append_event(EventEnvelope::new(
-                                        None,
-                                        ctx.agent_id.clone(),
-                                        executor_kind.clone(),
-                                        EventPayload::ToolResult {
-                                            call_id: call.call_id.clone(),
-                                            tool_name: call.name.clone(),
-                                            output: skip_output.clone(),
-                                            duration_ms: 0,
-                                        },
-                                    ))
-                                    .await?;
-                                messages.push(ChatMessage::tool_result(
-                                    call.call_id.clone(),
-                                    call.name.clone(),
-                                    skip_output.content,
-                                ));
+                        if pending_steering.iter().any(|s| s.preempt) {
+                            for skipped_wave in &waves[wave_idx..] {
+                                for call in skipped_wave {
+                                    ctx.session
+                                        .append_event(EventEnvelope::new(
+                                            None,
+                                            ctx.agent_id.clone(),
+                                            executor_kind.clone(),
+                                            EventPayload::ToolCall {
+                                                call_id: call.call_id.clone(),
+                                                tool_name: call.name.clone(),
+                                                arguments: call.arguments.clone(),
+                                            },
+                                        ))
+                                        .await?;
+                                    let skip_output =
+                                        ToolOutput::ok("Skipped due to steering injection");
+                                    ctx.session
+                                        .append_event(EventEnvelope::new(
+                                            None,
+                                            ctx.agent_id.clone(),
+                                            executor_kind.clone(),
+                                            EventPayload::ToolResult {
+                                                call_id: call.call_id.clone(),
+                                                tool_name: call.name.clone(),
+                                                output: skip_output.clone(),
+                                                duration_ms: 0,
+                                            },
+                                        ))
+                                        .await?;
+                                    messages.push(ChatMessage::tool_result(
+                                        call.call_id.clone(),
+                                        call.name.clone(),
+                                        skip_output.content,
+                                    ));
+                                }
                             }
-                        }
 
-                        for steer in pending_steering {
-                            ctx.session
-                                .append_event(EventEnvelope::new(
-                                    None,
-                                    ctx.agent_id.clone(),
-                                    executor_kind.clone(),
-                                    EventPayload::SteeringInject {
-                                        content: steer.content.clone(),
-                                        source: steer.source,
-                                    },
-                                ))
-                                .await?;
-                            messages.push(ChatMessage::user(steer.content));
-                        }
+                            for steer in deferred_steering.drain(..).chain(pending_steering) {
+                                ctx.session
+                                    .append_event(EventEnvelope::new(
+                                        None,
+                                        ctx.agent_id.clone(),
+                                        executor_kind.clone(),
+                                        EventPayload::SteeringInject {
+                                            content: steer.content.clone(),
+                                            source: steer.source,
+                                        },
+                                    ))
+                                    .await?;
+                                messages.push(ChatMessage::user(steer.content));
+                            }
 
-                        steered = true;
-                        break;
+                            steered = true;
+                            break;
+                        }
+                        deferred_steering.extend(pending_steering);
                     }
 
                     let wave = waves[wave_idx].clone();
@@ -1111,6 +1115,23 @@ impl HarnessEngine {
                                 },
                             ))
                             .await?;
+                    }
+                }
+
+                if !steered && !deferred_steering.is_empty() {
+                    for steer in deferred_steering {
+                        ctx.session
+                            .append_event(EventEnvelope::new(
+                                None,
+                                ctx.agent_id.clone(),
+                                executor_kind.clone(),
+                                EventPayload::SteeringInject {
+                                    content: steer.content.clone(),
+                                    source: steer.source,
+                                },
+                            ))
+                            .await?;
+                        messages.push(ChatMessage::user(steer.content));
                     }
                 }
 

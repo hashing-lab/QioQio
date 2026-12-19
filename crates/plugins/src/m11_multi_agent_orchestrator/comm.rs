@@ -767,7 +767,7 @@ impl SubagentCommHub {
             );
             let source = format!("subagent:{}->leader", msg.from_subagent_id);
             if parent_session
-                .push_steering(SteeringMessage::new(formatted, source))
+                .push_steering(SteeringMessage::non_preemptive(formatted, source))
                 .await
                 .is_ok()
             {

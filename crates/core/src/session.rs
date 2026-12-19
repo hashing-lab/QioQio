@@ -44,12 +44,22 @@ impl FollowUpTask {
     }
 }
 
+fn default_steering_preempt() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SteeringMessage {
     pub id: TaskId,
     pub content: String,
     pub source: String,
     pub timestamp: DateTime<Utc>,
+    /// When `true` (default), arriving mid-turn preempts remaining tool waves so
+    /// the model immediately re-plans. When `false`, remaining tool waves in the
+    /// current turn execute to completion and this message is delivered right
+    /// afterward before the next model turn.
+    #[serde(default = "default_steering_preempt")]
+    pub preempt: bool,
 }
 
 impl SteeringMessage {
@@ -59,6 +69,17 @@ impl SteeringMessage {
             content: content.into(),
             source: source.into(),
             timestamp: Utc::now(),
+            preempt: true,
+        }
+    }
+
+    pub fn non_preemptive(content: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            id: TaskId::new(),
+            content: content.into(),
+            source: source.into(),
+            timestamp: Utc::now(),
+            preempt: false,
         }
     }
 }

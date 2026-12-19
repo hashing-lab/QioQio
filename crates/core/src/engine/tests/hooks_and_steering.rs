@@ -262,6 +262,7 @@ async fn on_stop_block_aborts_immediately_without_retries() {
 struct SteeringPushingTool {
     name: String,
     session: Arc<dyn SessionState>,
+    preempt: bool,
 }
 
 #[async_trait]
@@ -271,9 +272,12 @@ impl Tool for SteeringPushingTool {
     }
 
     async fn execute(&self, _args: Value, _ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        self.session
-            .push_steering(SteeringMessage::new("change plan", "user"))
-            .await?;
+        let msg = if self.preempt {
+            SteeringMessage::new("change plan", "user")
+        } else {
+            SteeringMessage::non_preemptive("async worker report", "subagent:w1->leader")
+        };
+        self.session.push_steering(msg).await?;
         Ok(ToolOutput::ok("w1-ran"))
     }
 }
@@ -292,6 +296,7 @@ async fn steering_between_tool_calls_skips_remaining_tools_with_valid_pairing() 
     reg.register_builtin(Arc::new(SteeringPushingTool {
         name: "w1".to_owned(),
         session: Arc::clone(&session),
+        preempt: true,
     }))
     .unwrap();
     reg.register_builtin(Arc::new(SimpleTool {
@@ -357,6 +362,93 @@ async fn steering_between_tool_calls_skips_remaining_tools_with_valid_pairing() 
         .messages
         .iter()
         .any(|m| m.role == Role::User && m.content == "change plan"));
+}
+
+#[tokio::test]
+async fn non_preemptive_steering_does_not_skip_remaining_tool_waves() {
+    let log = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(SteeringPushingTool {
+        name: "w1".to_owned(),
+        session: Arc::clone(&session),
+        preempt: false,
+    }))
+    .unwrap();
+    reg.register_builtin(Arc::new(SimpleTool {
+        name: "w2".to_owned(),
+        safe: false,
+    }))
+    .unwrap();
+
+    let c1 = ToolCallId::from_string("call-np-w1");
+    let c2 = ToolCallId::from_string("call-np-w2");
+
+    let llm = Arc::new(ScriptedMockLlm::new(vec![
+        tool_resp(vec![
+            ToolCallSpec::new(c1.clone(), "w1", json!({})),
+            ToolCallSpec::new(c2.clone(), "w2", json!({})),
+        ]),
+        text_resp("both tools ran before reading async report"),
+    ]));
+
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm.clone(),
+        Arc::new(PluginManager::new(2)),
+        Arc::new(RwLock::new(reg)),
+    );
+    let outcome = engine
+        .run(
+            make_task("start", BudgetLimits::default()),
+            &make_ctx(session),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.verified);
+
+    let events = log.all_events().await.unwrap();
+    let w2_executed = events.iter().any(|e| match &e.payload {
+        EventPayload::ToolResult {
+            call_id,
+            tool_name,
+            output,
+            ..
+        } => call_id == &c2 && tool_name == "w2" && output.content == "ran:w2",
+        _ => false,
+    });
+    assert!(w2_executed, "w2 must execute instead of being skipped");
+    assert!(
+        !events.iter().any(|e| match &e.payload {
+            EventPayload::ToolResult { output, .. } => {
+                output.content == "Skipped due to steering injection"
+            }
+            _ => false,
+        }),
+        "non-preemptive steering must not skip remaining tool waves"
+    );
+
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2);
+    let w2_pos = reqs[1]
+        .messages
+        .iter()
+        .position(|m| m.role == Role::Tool && m.tool_call_id.as_ref() == Some(&c2))
+        .expect("w2 tool_result present");
+    let steer_pos = reqs[1]
+        .messages
+        .iter()
+        .position(|m| m.role == Role::User && m.content == "async worker report")
+        .expect("deferred non-preemptive steering present");
+    assert!(
+        steer_pos > w2_pos,
+        "deferred steering must appear after all tool results in the turn"
+    );
 }
 
 struct FollowupPushingTool {
