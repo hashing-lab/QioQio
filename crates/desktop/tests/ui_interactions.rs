@@ -8491,6 +8491,46 @@ fn ui_composer_suggestion_wheel_does_not_scroll_the_conversation(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn ui_long_composer_selection_survives_rapid_short_resize(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1360.), px(880.)));
+    ui.store_update(cx, |s| {
+        s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
+        s.create_thread(None, Some("Long draft resize fixture".into()));
+    });
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone()).unwrap();
+    let prefix = (0..38)
+        .map(|i| format!("草稿第 {i} 行🙂\n"))
+        .collect::<String>();
+    let draft = format!("{prefix}继续🙂TEMP");
+    ui.set_composer_text(cx, &draft);
+    ui.focus_composer(cx);
+    ui.set_composer_cursor(cx, 38, 0);
+    ui.press(cx, "end");
+    assert_eq!(ui.composer_text(cx), draft);
+    for _ in 0..4 {
+        ui.press(cx, "shift-left");
+    }
+
+    for (width, height) in [(1024., 680.), (1360., 880.), (1024., 680.)] {
+        cx.simulate_window_resize(ui.handle.into(), size(px(width), px(height)));
+        ui.render(cx);
+        ui.render(cx);
+        let send = ui.bounds(cx, "cmp-send-circle");
+        assert!(send.left() >= px(0.) && send.right() <= px(width));
+        assert!(send.top() >= px(0.) && send.bottom() <= px(height), "{send:?}");
+        assert_eq!(ui.composer_text(cx), draft);
+    }
+    ui.input(cx, "替换");
+    assert_eq!(ui.composer_text(cx), format!("{prefix}继续🙂替换"));
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()),
+        Some(thread)
+    );
+    assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
+}
+
+#[gpui_kit::test]
 fn ui_long_composer_draft_wheel_keeps_conversation_position(cx: &mut TestAppContext) {
     use gpui_kit::AppContext as _;
 
