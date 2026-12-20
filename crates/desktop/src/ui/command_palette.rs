@@ -589,6 +589,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
 fn execute_quick_search_action(
     app_state: &Entity<AppState>,
     action: QuickSearchAction,
+    timeline_scroll_y: f32,
     cx: &mut App,
 ) {
     match action {
@@ -603,7 +604,6 @@ fn execute_quick_search_action(
         }
         QuickSearchAction::OpenFolder => {
             let locale = app_state.read(cx).store.active_locale();
-    timeline_scroll_y: f32,
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 cx.notify();
@@ -874,6 +874,7 @@ pub fn render_command_palette(
     palette_input: &Entity<InputState>,
     focus_scope: &FocusHandle,
     scroll: &ScrollHandle,
+    timeline_scroll_y: f32,
     palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
@@ -895,7 +896,6 @@ pub fn render_command_palette(
     let mut results = Vec::with_capacity(entries.len() + 3);
     let mut section = None;
     let show_shortcuts = crate::ui::shortcut_hints::ShortcutHints::for_window(window).primary();
-    timeline_scroll_y: f32,
     for (idx, entry) in entries.into_iter().enumerate() {
         if section != Some(entry.section) {
             let title = match entry.section {
@@ -1068,6 +1068,7 @@ fn render_quick_search_row(
     idx: usize,
     selected: bool,
     show_shortcuts: bool,
+    timeline_scroll_y: f32,
     palette: &DesktopPalette,
 ) -> AnyElement {
     let st_click = app_state.clone();
@@ -1089,7 +1090,6 @@ fn render_quick_search_row(
                 SessionDotKind::from_status(status),
                 palette.session_dot_color(status),
             ) {
-    timeline_scroll_y: f32,
                 motion::render_session_status_dot(kind, color).into_any_element()
             } else if unread {
                 div()

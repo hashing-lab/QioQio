@@ -267,10 +267,8 @@ impl Focusable for DesktopShell {
     }
 }
 
-impl Render for DesktopShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 /// Right-dock content that replaces the conversation and therefore hides its composer.
-fn expanded_workspace_dock(
+pub(super) fn expanded_workspace_dock(
     store: &crate::state::DesktopStore,
     file_preview: Option<bool>,
 ) -> Option<RightDockTab> {
@@ -292,6 +290,8 @@ fn expanded_workspace_dock(
     expanded.then_some(tab)
 }
 
+impl Render for DesktopShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let PreparedFrame {
             system_is_dark,
             resolved_ui_typography,
