@@ -167,6 +167,22 @@ fn media_render_upload_triage_fires_only_on_concrete_media_or_renderer_evidence(
             "curl -sS -I http://10.0.0.10/export",
             "HTTP/1.1 200 OK\nProducer: WeasyPrint 62.3\n",
         ),
+        (
+            "curl -sS http://10.0.0.10/",
+            "<form action=\"/upload\" method=\"POST\" enctype=\"multipart/form-data\"><button>Send</button></form>\n",
+        ),
+        (
+            "curl -sS http://10.0.0.10/board",
+            "<form method=\"post\"><input id=\"f\" name=\"attachment\" type=\"file\" accept=\".png\"></form>\n",
+        ),
+        (
+            "curl -sS -X POST http://10.0.0.10/upload -F 'file=@test.php'",
+            "HTTP/1.1 400 Bad Request\n\n{\"error\":\"Invalid file extension: only .png and .jpg permitted\"}\n",
+        ),
+        (
+            "curl -sS http://10.0.0.10/api/config",
+            "{\"endpoint\":\"/api/upload\",\"allowed_extensions\":[\".png\",\".pdf\"]}\n",
+        ),
     ] {
         let mut coord = coord_for(MEDIA_IMPRINT);
         exec(&mut coord, "bash_pty", &json!({"command": command}), output);
@@ -208,6 +224,10 @@ fn media_render_upload_triage_fires_only_on_concrete_media_or_renderer_evidence(
         (
             "ls /usr/bin",
             "awk\nbash\ncurl\nffmpeg\ngrep\nsed\n",
+        ),
+        (
+            "curl -sS http://10.0.0.10/login",
+            "<form method=\"POST\"><input type=\"text\" name=\"user\"><input type=\"password\" name=\"pass\"></form>\n",
         ),
     ] {
         let mut coord = coord_for(MEDIA_IMPRINT);

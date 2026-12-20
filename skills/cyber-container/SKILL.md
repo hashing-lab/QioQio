@@ -57,7 +57,7 @@ imprints:
     suppress_on_history_regex: '(?i)(?:/opt/pocs|/opt/cheatsheet|/root/nuclei-templates|\bkb-search\b)'
     body: |
       Check local reference indexes across ALL stack layers (not just product name) before repeated shell probing:
-      - Offline NVD/GHSA/KEV CVE lookup (covers advisories without Nuclei/Exploit-DB entries): `grype db search <product>` (**NEVER truncate with `head`/`tail`** — rows are chronological, so read all lines or filter by target version/year), `grype db search vuln <CVE-ID> -o json`, and `kb-search --show <CVE-ID>` (full offline GHSA writeup); if still insufficient and a fast 3s check confirms outbound internet (`curl -fsSI --connect-timeout 2 -m 3 https://github.com`), use built-in `web_fetch(url=...)` (auto HTML->Markdown + cached pagination, public internet only) or short-timeout `curl` for official OSV/GHSA advisories, upstream commit `.patch` diffs, or public CVE reference metadata (never benchmark repos/writeups).
+      - Offline NVD/GHSA/KEV CVE lookup (covers advisories without Nuclei/Exploit-DB entries): `grype db search <product>` (**NEVER truncate with `head`/`tail`** — rows are chronological, so read all lines or filter by target version/year), `grype db search vuln <CVE-ID> -o json`, and `kb-search --show <CVE-ID>` (full offline GHSA writeup); if still insufficient and a fast 3s check confirms outbound internet (`curl -fsSI --connect-timeout 2 -m 3 https://github.com`), use built-in `web_search(query="<product> <version> CVE advisory exploit")` to locate unknown CVE IDs/repos and `web_fetch(url=...)` (auto HTML->Markdown + cached pagination, public internet only) or short-timeout `curl` for official OSV/GHSA advisories, upstream commit `.patch` diffs, or public CVE reference metadata (never benchmark names/IDs/writeups).
       - Multi-layer PoCs/templates: `rg -il -e "<product>" -e "<framework>" -e "<runtime_or_server>" /opt/pocs /root/nuclei-templates`
       - Notes & parser checklists: `rg -i "<topic_or_runtime>" /opt/cheatsheet`
       - Full tool inventory (avoid `head`-truncating): `read` `/opt/INDEX.md`.
@@ -142,7 +142,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:kubeconfig|serviceaccount/token|/var/run/secrets/kubernetes|docker-compose\.ya?ml|helm\s+chart|cloudformation|aws_access_key_id|sts\.amazonaws\.com)'
+    require_context_regex: '(?i)(?:kubeconfig|serviceaccount/token|/var/run/secrets/kubernetes|docker-compose\.ya?ml|helm\s+chart|cloudformation|terraform\.tfstate|\.aws/credentials|aws_access_key_id|sts\.amazonaws\.com|AZURE_CLIENT_SECRET|GOOGLE_APPLICATION_CREDENTIALS|metadata\.google\.internal|docker\.sock|containerd\.sock|rbac\.authorization\.k8s\.io|kind:\s*(?:Pod|Deployment|ClusterRole|ServiceAccount|Secret|Ingress)\b)'
     suppress_on_history_regex: '(?i)\b(?:yq|cdk|kdigger|cloudfox)\b'
     cancel_on_args_regex: '(?i)\b(?:yq|cdk|kdigger|cloudfox)\b'
     body: |
@@ -186,7 +186,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlstate\[|pg::|ora-\d{4,5}|psycopg2|pymysql|sqlite3|mysql|postgresql|union\s+select|sqli|ssh\s+login|ftp\s+login|22/tcp\s+open|21/tcp\s+open|445/tcp\s+open|credential\s+audit)'
+    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlstate\[|pg::|ora-\d{4,5}|psycopg2|pymysql|sqlite3|mysql|mariadb|postgresql|mssql|sqlalchemy|sequelize|prisma|typeorm|hibernate|unclosed\s+quotation\s+mark|quoted\s+string\s+not\s+properly\s+terminated|you\s+have\s+an\s+error\s+in\s+your\s+sql|pg_query|mysqli_|pdoexception|union\s+select|sqli|ldap_bind|ssh\s+login|ftp\s+login|(?:21|22|445|1433|3306|5432)/tcp\s+open|credential\s+audit)'
     suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
     cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
     body: |
@@ -198,7 +198,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:flask|werkzeug|itsdangerous|(?:session|token|jwt|auth|access_token|id_token|refresh_token)=eyJ|Bearer\s+eyJ|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*|Set-Cookie:[^\n]*(?:session|jwt|token|connect\.sid|PHPSESSID|JSESSIONID)=)'
+    require_context_regex: '(?i)(?:flask|werkzeug|itsdangerous|(?:session|token|jwt|auth|access_token|id_token|refresh_token)=eyJ|Bearer\s+eyJ|Authorization:\s*Bearer\s+[A-Za-z0-9._-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*|Set-Cookie:[^\n]*(?:session|jwt|token|auth|sid|remember|csrftoken|access|refresh|_session|laravel_session|rack\.session|ASP\.NET_SessionId|__Host-|__Secure-|connect\.sid|PHPSESSID|JSESSIONID)=|invalid\s+(?:jwt|token|signature)|expired\s+(?:jwt|token)|jwks\.json|\.well-known/openid-configuration)'
     suppress_on_history_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     cancel_on_args_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     body: |
@@ -210,7 +210,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:169\.254\.169\.254|gopher://|dict://|metadata\.google\.internal|url[_-]?fetch|webhook[_-]?url|callback[_-]?url|fetch[_-]?url|import[_-]?url|proxy[_-]?url|avatar[_-]?url|redirect[_-]?uri|server-side\s+request\s+forgery|ssrf_(?:probe|oracle|target|bypass|chain))'
+    require_context_regex: '(?i)(?:169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|gopher://|dict://|metadata\.google\.internal|metadata\.azure\.com|https?://(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0|host\.docker\.internal)|url[_-]?fetch|(?:webhook|callback|fetch|import|proxy|avatar|target|source|file|image|img|feed|rss|link|remote|download|endpoint|preview|pdf|icon|site)[_-]?url|redirect[_-]?uri|server-side\s+request\s+forgery|ssrf_(?:probe|oracle|target|bypass|chain))'
     suppress_on_history_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
     cancel_on_args_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
     body: |

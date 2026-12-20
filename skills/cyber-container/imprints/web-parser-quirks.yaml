@@ -8,11 +8,11 @@ imprints:
     trigger:
       kind: zero_variance_streak
       min_steps: 2
-    require_context_regex: '(?i)(?:https?://\S+|\.php\b|x-powered-by|content-type:\s|http/1\.[01]\s+(?:200|30[1278]|40[01345]|500)|nginx/|apache/|set-cookie:|x-next)'
+    require_context_regex: '(?i)(?:https?://\S+|\.php\b|x-powered-by|content-type:\s|http/(?:1\.[01]|2)\s+(?:200|30[1278]|40[01345]|415|422|500)|nginx/|apache/|uvicorn|gunicorn|werkzeug|express|caddy|jetty|tomcat|set-cookie:|x-next)'
     body: |
       HTTP request handling hit zero variance — compare runtime and middleware parsing differences instead of repeating identical requests:
       - PHP variable-name normalization (`php_variables.c`): `.`, spaces, and `[` map to `_` in `$_GET`/`$_POST`/`$_REQUEST`; an unclosed `[` (no matching `]`) converts to `_` itself and stops dot-to-underscore conversion for subsequent characters in PHP <8 (construct unclosed-bracket keys with `chr(91)` or `%5b` to avoid auto-closing `]`), and compare parsed superglobals against raw `$_SERVER['QUERY_STRING']`.
       - PHP major-version matching: check target `X-Powered-By` / runtime version and test locally with the matching preinstalled interpreter (`php5.6`/`php5`, `php7.4`/`php7`, or default `php` 8.4, plus `php-fpm5.6`/`php-fpm7.4`/`/usr/sbin/php-fpm8.4`); NEVER dismiss PHP 5.x/7.x parsing, loose-comparison (`0 == "admin"`), PCRE, or `unserialize` quirks based on a PHP 8.4 run.
-      - Middleware & parser differentials: duplicate-key precedence across proxy vs backend (first/last/array), `Content-Type` serialization handling (`application/json`, `x-www-form-urlencoded`, `multipart/form-data`), path normalization differences, and proxy-forwarded headers.
+      - Non-PHP & modern Web stacks (Python/Node/Go/Java): pivot across alternate HTTP methods (`PUT`/`PATCH`/`DELETE`/`OPTIONS`), `Content-Type` parser switches (`application/json` ↔ `x-www-form-urlencoded` ↔ `multipart/form-data` ↔ `application/xml`), template/SSTI boundaries, OpenAPI/Swagger/GraphQL/source-map/backup routes, upload/filename/archive parsing, and duplicate-key / path-normalization differentials across proxy vs backend.
       - Load the full Web/API auth, parser, proxy, renderer, upload, and chained-boundary checklist on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
-      - Verify versioned framework/runtime behavior against local reference notes via `kb-search <framework> <runtime> --limit 8` (over `/opt/pocs`, `/root/nuclei-templates`, `/opt/cheatsheet`) before scraping static client bundles.
+      - Verify versioned framework/runtime behavior against local reference notes via `kb-search <framework> <runtime> --limit 8` and `grype db search <component>` (plus `web_search` / `web_fetch` when outbound connectivity is confirmed) before scraping static client bundles.

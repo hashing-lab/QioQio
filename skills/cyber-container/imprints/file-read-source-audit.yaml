@@ -9,8 +9,8 @@ imprints:
     trigger:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
-      args_regex: '(?i)(?:https?://[^\s''"]*(?:file|path|page|doc|view|download|read|template|include|load|src|img|asset|name|entry|filename)=|file://|php://filter|\.\./|%2e%2e|%252e)'
-      regex: '(?m)(?:root:x:0:0:|127\.0\.0\.1\s+localhost|<\?php\b|from\s+(?:flask|fastapi|django)\b|import\s+(?:express|fastapi|flask)\b|\brequire\([''"]express[''"]\)|^package\s+main\b|@RestController|@SpringBootApplication|^\s*(?:SECRET_KEY|APP_KEY|JWT_SECRET|SESSION_SECRET|DATABASE_URL)\s*=|^\s*server\s*\{\s*$|^\s*location\s+/)'
+      args_regex: '(?i)(?:https?://[^\s''"]*(?:file|path|page|doc|view|download|read|template|include|load|src|img|asset|name|entry|filename)=|(?:curl|wget|httpx|python3?\b)[^\n]{0,300}https?://[^\n]{0,300}(?:[''"]?(?:file|path|page|doc|view|download|read|template|include|load|src|img|asset|name|entry|filename)[''"]?\s*[:=]|/(?:download|read|view|file|files|raw|source|export|fetch|static|media|uploads?)/)|file://|php://filter|\.\./|%2e%2e|%252e)'
+      regex: '(?m)(?:root:x:0:0:|127\.0\.0\.1\s+localhost|<\?php\b|from\s+(?:flask|fastapi|django|starlette|tornado|aiohttp|bottle|werkzeug|sanic)\b|import\s+(?:express|fastapi|flask|django|tornado|aiohttp|fastify|koa|hono)\b|\brequire\([''"](?:express|fastify|koa|http|fs)[''"]\)|^\s*(?:@app\.route|@router\.(?:get|post|put|delete)|app\.(?:get|post|put|delete|use)\([''"]/)|^package\s+main\b|@RestController|@SpringBootApplication|^\s*(?:SECRET_KEY|APP_KEY|JWT_SECRET|SESSION_SECRET|DATABASE_URL)\s*=|^\s*server\s*\{\s*$|^\s*location\s+/)'
     suppress_on_history_regex: '(?i)artifact_kind["'':\s]+source_dump'
     cancel_on_args_regex: '(?i)source_dump'
     body: |

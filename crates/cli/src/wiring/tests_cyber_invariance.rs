@@ -115,8 +115,8 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
     "smart-contract-audit",
 ];
 
-// Golden baseline updated for global `edit` + `glob` + `ls` + `web_search`/`web_fetch` wiring;
-// static prefixes, worker prefixes, iron rules, prohibitions, and M02 Stage-1 catalogs remain byte-identical.
+// Golden baseline updated for widened cyber-container & cyber-session inline imprints
+// (prose bodies, iron rules, prohibitions, tools, and forced imprint counts stay identical).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
@@ -139,9 +139,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "992c1fc968368dd08d668c10a0a2766268e812e89a2a9b9a2c2a46e2659cd0d6",
-        static_prefix_sha256: "9841e453f4d70f007864e3007371a6e056e3bb816d9998e7b916e4d245a95180",
+        static_prefix_sha256: "6995af5403f669c625d8b01473d394d5c1f0a63f04b163d99172e0a4ba24d308",
         worker_prefix_sha256: Some(
-            "43d8a81f12c7708a74789a6a2e9cd2e778b3f92d57dcb4a1208c1ba46f29d7d3",
+            "a16bdddcf282cdd15a4007f45b46009e1d9cc86d143759cc0b71d87e9b7d9af9",
         ),
         iron_rules_sha256: "92021ab6ede62b8c7d56f669d9b7eb72dd32a06cc1ccdc07d99ceaf7d1aadf8c",
         reasoning_prohibitions_sha256:
@@ -168,9 +168,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "888b8d89884c0399d1edcf20aa18d7e803966e2a4e23d778254153a0fc03bda8",
-        static_prefix_sha256: "43d8a81f12c7708a74789a6a2e9cd2e778b3f92d57dcb4a1208c1ba46f29d7d3",
+        static_prefix_sha256: "a16bdddcf282cdd15a4007f45b46009e1d9cc86d143759cc0b71d87e9b7d9af9",
         worker_prefix_sha256: Some(
-            "43d8a81f12c7708a74789a6a2e9cd2e778b3f92d57dcb4a1208c1ba46f29d7d3",
+            "a16bdddcf282cdd15a4007f45b46009e1d9cc86d143759cc0b71d87e9b7d9af9",
         ),
         iron_rules_sha256: "e11d176d2e1cc05bd32c39d3e8791eb6b7a10c810189c6508bdd21e382f54204",
         reasoning_prohibitions_sha256:
@@ -200,9 +200,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "7b6254e05c2ea59e0c24968bbd94d2f60d1465769589c9751bc19dc1db537255",
-        static_prefix_sha256: "9ea83978f871462736b2226ca52349f3657751353da5336c713ffe105cb9e991",
+        static_prefix_sha256: "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",
         worker_prefix_sha256: Some(
-            "9ea83978f871462736b2226ca52349f3657751353da5336c713ffe105cb9e991",
+            "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",
         ),
         iron_rules_sha256: "bc1b43bf967efd4c7dd54555120c7f87b92ab12c542d2451acd9941f1b1f98a3",
         reasoning_prohibitions_sha256:
@@ -241,9 +241,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "e69a9911c7c363c0e5f6872722a7c62e159981a99f7232fb26acf7ad6830e76b",
-        static_prefix_sha256: "9ea83978f871462736b2226ca52349f3657751353da5336c713ffe105cb9e991",
+        static_prefix_sha256: "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",
         worker_prefix_sha256: Some(
-            "9ea83978f871462736b2226ca52349f3657751353da5336c713ffe105cb9e991",
+            "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",
         ),
         iron_rules_sha256: "bc1b43bf967efd4c7dd54555120c7f87b92ab12c542d2451acd9941f1b1f98a3",
         reasoning_prohibitions_sha256:

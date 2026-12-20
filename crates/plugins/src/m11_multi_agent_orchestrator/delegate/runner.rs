@@ -268,6 +268,7 @@ impl OrchestratorSubagentDelegate {
         ctx: &ToolContext,
         req: &SubagentRequest,
         sub_budget: BudgetLimits,
+        failure_outcome_out: &mut Option<SubagentOutcome>,
     ) -> CoreResult<SubagentOutcome> {
         let Some(rt) = &self.options.native_runtime else {
             return Err(CoreError::plugin(
@@ -454,12 +455,20 @@ impl OrchestratorSubagentDelegate {
         .with_config(rt.engine_config.clone());
 
         let timeout = Duration::from_secs(sub_budget.max_wall_secs.max(1));
+        // For long-running subagents (>= 120s), grant a bounded 30s grace window beyond
+        // `engine.run`'s own `max_wall_secs` check so an in-flight handoff wrap-up response
+        // can finish streaming cleanly instead of being dropped mid-sentence.
+        let hard_timeout = if sub_budget.max_wall_secs >= 120 {
+            timeout + Duration::from_secs(30)
+        } else {
+            timeout
+        };
 
         // Inject a pre-deadline handoff steering nudge so long-running subagents can report
         // current progress, live scripts/sessions, and workspace handoff paths before hitting
         // their wall-clock cap.
         let wrapup_guard = if sub_budget.max_wall_secs >= 120 {
-            let lead_secs = (sub_budget.max_wall_secs / 6).clamp(30, 90);
+            let lead_secs = (sub_budget.max_wall_secs / 5).clamp(60, 150);
             let fire_after = Duration::from_secs(sub_budget.max_wall_secs.saturating_sub(lead_secs));
             let wrapup_session = Arc::clone(&sub_session);
             let keep_note = if preserve_processes {
@@ -471,8 +480,9 @@ impl OrchestratorSubagentDelegate {
                 tokio::time::sleep(fire_after).await;
                 let msg = format!(
                     "[SYSTEM HANDOFF WRAP-UP — ~{lead_secs}s remaining before wall-clock limit] \
-Stop starting new exploratory branches. Immediately emit a concise handoff report (and call `message_leader` if available) covering: \
-(1) current status & verified progress, \
+Stop starting new exploratory branches or tool loops. Immediately emit a concise structured handoff report as your FINAL response \
+(skip extra tool calls so it settles cleanly before the cutoff) covering: \
+(1) current status, verified progress & dead ends, \
 (2) ALL live background scripts/sessions still running (exact mux session IDs, socket paths, PIDs, commands, log/progress file paths), \
 (3) active workspace files/state paths to reuse, and \
 (4) exact next steps for the successor. {keep_note}"
@@ -500,7 +510,7 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
                 }
                 let _ = sub_cancel_rx.changed().await;
             } => SubagentSelectOutcome::Cancelled,
-            _ = tokio::time::sleep(timeout) => SubagentSelectOutcome::TimedOut,
+            _ = tokio::time::sleep(hard_timeout) => SubagentSelectOutcome::TimedOut,
             res = engine.run(task, &exec_ctx) => SubagentSelectOutcome::Finished(Box::new(res)),
         };
         drop(wrapup_guard);
@@ -531,28 +541,36 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
 
         let run_res = match selected {
             SubagentSelectOutcome::Cancelled => {
+                let salvaged = salvage_subagent_log(&log).await;
+                let summary = format_salvaged_summary(
+                    "Subagent cancelled by parent/global cancellation signal.".to_owned(),
+                    &salvaged,
+                );
                 return Ok(SubagentOutcome {
-                    summary: attach_manifest(
-                        "Subagent cancelled by parent/global cancellation signal.".to_owned(),
-                    ),
-                    evidence_event_ids: Vec::new(),
+                    summary: attach_manifest(summary),
+                    evidence_event_ids: salvaged.evidence_event_ids,
                     file_line_refs: Vec::new(),
-                    used_steps: 0,
-                    used_tokens: 0,
+                    used_steps: salvaged.used_steps,
+                    used_tokens: salvaged.used_tokens,
                     serialized_due_to_429: false,
                     aborted: true,
                 });
             }
             SubagentSelectOutcome::TimedOut => {
-                return Ok(SubagentOutcome {
-                    summary: attach_manifest(format!(
+                let salvaged = salvage_subagent_log(&log).await;
+                let summary = format_salvaged_summary(
+                    format!(
                         "Subagent hypothesis timed out after {}s.",
                         sub_budget.max_wall_secs
-                    )),
-                    evidence_event_ids: collect_evidence_ids(&log).await,
+                    ),
+                    &salvaged,
+                );
+                return Ok(SubagentOutcome {
+                    summary: attach_manifest(summary),
+                    evidence_event_ids: salvaged.evidence_event_ids,
                     file_line_refs: Vec::new(),
-                    used_steps: 0,
-                    used_tokens: 0,
+                    used_steps: salvaged.used_steps,
+                    used_tokens: salvaged.used_tokens,
                     serialized_due_to_429: false,
                     aborted: true,
                 });
@@ -569,7 +587,20 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
                         evidence_event_ids.push(s);
                     }
                 }
-                let file_line_refs = CitationVerifier::extract_citations(&outcome.final_output)
+                let final_text = if outcome.final_output.trim().is_empty() {
+                    let salvaged = salvage_subagent_log(&log).await;
+                    let headline = match &outcome.termination {
+                        RunTermination::BudgetExceeded { reason } => {
+                            format!("Subagent stopped on budget limit ({reason}).")
+                        }
+                        RunTermination::Cancelled => "Subagent cancelled.".to_owned(),
+                        _ => "Subagent finished with empty final output.".to_owned(),
+                    };
+                    format_salvaged_summary(headline, &salvaged)
+                } else {
+                    outcome.final_output
+                };
+                let file_line_refs = CitationVerifier::extract_citations(&final_text)
                     .into_iter()
                     .map(|c| c.raw)
                     .collect();
@@ -578,7 +609,7 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
                     RunTermination::Cancelled | RunTermination::BudgetExceeded { .. }
                 );
                 Ok(SubagentOutcome {
-                    summary: attach_manifest(outcome.final_output),
+                    summary: attach_manifest(final_text),
                     evidence_event_ids,
                     file_line_refs,
                     used_steps: u32::try_from(outcome.steps).unwrap_or(u32::MAX),
@@ -587,16 +618,37 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
                     aborted,
                 })
             }
-            Err(CoreError::Cancelled) => Ok(SubagentOutcome {
-                summary: attach_manifest("Subagent cancelled.".to_owned()),
-                evidence_event_ids: collect_evidence_ids(&log).await,
-                file_line_refs: Vec::new(),
-                used_steps: 0,
-                used_tokens: 0,
-                serialized_due_to_429: false,
-                aborted: true,
-            }),
-            Err(err) => Err(err),
+            Err(CoreError::Cancelled) => {
+                let salvaged = salvage_subagent_log(&log).await;
+                let summary =
+                    format_salvaged_summary("Subagent cancelled.".to_owned(), &salvaged);
+                Ok(SubagentOutcome {
+                    summary: attach_manifest(summary),
+                    evidence_event_ids: salvaged.evidence_event_ids,
+                    file_line_refs: Vec::new(),
+                    used_steps: salvaged.used_steps,
+                    used_tokens: salvaged.used_tokens,
+                    serialized_due_to_429: false,
+                    aborted: true,
+                })
+            }
+            Err(err) => {
+                let salvaged = salvage_subagent_log(&log).await;
+                let summary = format_salvaged_summary(
+                    format!("Subagent failed with error: {err}"),
+                    &salvaged,
+                );
+                *failure_outcome_out = Some(SubagentOutcome {
+                    summary: attach_manifest(summary),
+                    evidence_event_ids: salvaged.evidence_event_ids,
+                    file_line_refs: Vec::new(),
+                    used_steps: salvaged.used_steps,
+                    used_tokens: salvaged.used_tokens,
+                    serialized_due_to_429: false,
+                    aborted: true,
+                });
+                Err(err)
+            }
         }
     }
 
@@ -622,14 +674,27 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
             return Ok(outcome);
         }
         if ctx.read_only && req.strategy == SubagentStrategy::CompileExec {
-            finish_guard.settle(SubagentStatus::Failed, None);
-            return Err(CoreError::SafetyViolation(
-                "read-only context forbids compile_exec subagent".to_owned(),
-            ));
+            let err_msg = "read-only context forbids compile_exec subagent";
+            finish_guard.settle(
+                SubagentStatus::Failed,
+                Some(SubagentOutcome {
+                    summary: format!("Subagent failed with error: {err_msg}"),
+                    evidence_event_ids: Vec::new(),
+                    file_line_refs: Vec::new(),
+                    used_steps: 0,
+                    used_tokens: 0,
+                    serialized_due_to_429: false,
+                    aborted: true,
+                }),
+            );
+            return Err(CoreError::SafetyViolation(err_msg.to_owned()));
         }
 
         let sub_budget = self.compute_subagent_budget(&req).await;
         let executor_key = req.executor.trim().to_owned();
+        let failure_outcome_slot: Arc<std::sync::Mutex<Option<SubagentOutcome>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let failure_outcome_writer = Arc::clone(&failure_outcome_slot);
 
         let gated_res = self
             .gate
@@ -650,9 +715,22 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
 
                 if executor_key == "native" {
                     if self.options.native_runtime.is_some() {
-                        return self
-                            .run_native_engine(&subagent_id, ctx, &req, sub_budget)
+                        let mut fail_out = None;
+                        let res = self
+                            .run_native_engine(
+                                &subagent_id,
+                                ctx,
+                                &req,
+                                sub_budget,
+                                &mut fail_out,
+                            )
                             .await;
+                        if let Some(outcome) = fail_out
+                            && let Ok(mut guard) = failure_outcome_writer.lock()
+                        {
+                            *guard = Some(outcome);
+                        }
+                        return res;
                     }
                     if let Some(exec) = self.find_executor_for_target("native") {
                         return self
@@ -688,7 +766,20 @@ Stop starting new exploratory branches. Immediately emit a concise handoff repor
                 Ok(outcome)
             }
             Err(err) => {
-                finish_guard.settle(SubagentStatus::Failed, None);
+                let salvaged = failure_outcome_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .unwrap_or_else(|| SubagentOutcome {
+                        summary: format!("Subagent failed with error: {err}"),
+                        evidence_event_ids: Vec::new(),
+                        file_line_refs: Vec::new(),
+                        used_steps: 0,
+                        used_tokens: 0,
+                        serialized_due_to_429: false,
+                        aborted: true,
+                    });
+                finish_guard.settle(SubagentStatus::Failed, Some(salvaged));
                 Err(err)
             }
         }
@@ -773,6 +864,116 @@ pub(super) async fn collect_evidence_ids(log: &Arc<dyn EventLog>) -> Vec<String>
             .collect(),
         Err(_) => Vec::new(),
     }
+}
+
+struct SalvagedLogProgress {
+    evidence_event_ids: Vec<String>,
+    used_steps: u32,
+    used_tokens: u64,
+    last_assistant_text: Option<String>,
+    recent_tools: Vec<String>,
+}
+
+fn truncate_chars_compact(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push_str("...[truncated]");
+    out
+}
+
+async fn salvage_subagent_log(log: &Arc<dyn EventLog>) -> SalvagedLogProgress {
+    const MAX_RECENT_TOOLS: usize = 4;
+    const MAX_ASSISTANT_CHARS: usize = 1200;
+    const MAX_TOOL_PREVIEW_CHARS: usize = 90;
+
+    let events = match log.all_events().await {
+        Ok(ev) => ev,
+        Err(_) => {
+            return SalvagedLogProgress {
+                evidence_event_ids: Vec::new(),
+                used_steps: 0,
+                used_tokens: 0,
+                last_assistant_text: None,
+                recent_tools: Vec::new(),
+            };
+        }
+    };
+
+    let mut evidence_event_ids = Vec::new();
+    let mut used_steps: u32 = 0;
+    let mut used_tokens: u64 = 0;
+    let mut last_assistant_text: Option<String> = None;
+    let mut recent_tools: Vec<String> = Vec::new();
+
+    for ev in &events {
+        match &ev.payload {
+            EventPayload::ModelResponse { content, usage, .. } => {
+                used_steps = used_steps.saturating_add(1);
+                used_tokens = used_tokens.saturating_add(usage.total_tokens());
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    last_assistant_text = Some(truncate_chars_compact(trimmed, MAX_ASSISTANT_CHARS));
+                }
+            }
+            EventPayload::ToolCall {
+                tool_name,
+                arguments,
+                ..
+            } => {
+                let preview_src = arguments
+                    .get("command")
+                    .or_else(|| arguments.get("path"))
+                    .or_else(|| arguments.get("query"))
+                    .or_else(|| arguments.get("url"))
+                    .or_else(|| arguments.get("message"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.replace('\n', " "))
+                    .unwrap_or_else(|| arguments.to_string());
+                let compact = truncate_chars_compact(&preview_src, MAX_TOOL_PREVIEW_CHARS);
+                if recent_tools.len() >= MAX_RECENT_TOOLS {
+                    recent_tools.remove(0);
+                }
+                recent_tools.push(format!("{tool_name}({compact})"));
+            }
+            EventPayload::ToolResult { .. } | EventPayload::VerificationResult { .. } => {
+                evidence_event_ids.push(ev.id.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    SalvagedLogProgress {
+        evidence_event_ids,
+        used_steps,
+        used_tokens,
+        last_assistant_text,
+        recent_tools,
+    }
+}
+
+fn format_salvaged_summary(headline: String, salvaged: &SalvagedLogProgress) -> String {
+    if salvaged.used_steps == 0
+        && salvaged.last_assistant_text.is_none()
+        && salvaged.recent_tools.is_empty()
+    {
+        return headline;
+    }
+    let mut out = headline;
+    out.push_str("\n\n[Salvaged Partial Progress]\n");
+    out.push_str(&format!(
+        "steps_completed={} tokens_used={}",
+        salvaged.used_steps, salvaged.used_tokens
+    ));
+    if !salvaged.recent_tools.is_empty() {
+        out.push_str(&format!("\nrecent_tools: {}", salvaged.recent_tools.join(" ; ")));
+    }
+    if let Some(note) = &salvaged.last_assistant_text {
+        out.push_str(&format!("\nlast_assistant_note:\n{note}"));
+    }
+    out
 }
 
 #[async_trait]

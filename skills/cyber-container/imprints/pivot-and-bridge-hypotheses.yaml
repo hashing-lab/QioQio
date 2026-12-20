@@ -8,8 +8,9 @@ imprints:
     trigger:
       kind: zero_variance_streak
       min_steps: 3
-    require_context_regex: '(?i)(?:ssrf|url[_-]?fetch|redirect|127\.0\.0\.1|localhost|169\.254|postmessage|js[_-]?bridge|sandbox|prototype|vm2|isolated-vm|eval\(|iframe|electron|ipc)'
+    require_context_regex: '(?i)(?:ssrf|url[_-]?fetch|redirect|127\.0\.0\.1|localhost|169\.254|postmessage|js[_-]?bridge|sandbox|prototype|vm2|isolated-vm|eval\(|iframe|electron|ipc|upload|multipart|403\s+forbidden|401\s+unauthorized|415\s+unsupported|422\s+unprocessable|template|jinja|twig|ssti|deserializ|pickle|graphql|jwt|set-cookie:|x-powered-by:|http/(?:1\.[01]|2)\s+(?:200|30[1278]|40[01345]|415|422|500))'
     body: |
-      High-step zero variance on restricted fetch/sandbox surface — shift methodological dimension immediately:
+      High-step zero variance on restricted fetch, sandbox, or Web/API surface — shift methodological dimension immediately:
       - Restricted one-way GET / closed-port SSRF: test 302 redirect protocol/host switching, DNS/IP representation aliases (`0.0.0.0`, `[::ffff:127.0.0.1]`, octal/hex/decimal IP), CRLF header/request smuggling, alternative schemes (`file://`, `gopher://`, `dict://`, `http+unix://`), container/cloud metadata or local unix sockets & `/proc/self/{environ,cmdline,fd}`.
       - JS runtime / bridge / sandbox boundary: inspect exposed host bindings, prototype chain traversal (`constructor.constructor`, `__proto__`, `Reflect`, `Error.prepareStackTrace`, `Symbol.hasInstance`), serialization/deserialization gadgets, and cross-origin `postMessage`/IPC origin checks.
+      - Restricted Web / upload / auth / API surface: stop tweaking the same blocked payload — pivot across untested HTTP verbs (`PUT`/`PATCH`/`DELETE`/`OPTIONS`), `Content-Type` parser switches (JSON ↔ form ↔ multipart ↔ XML), filename/archive/SSTI/deserialization boundaries, unauth/sibling-role routes, and versioned component CVE lookup (`kb-search` / `grype db search`, plus `web_search` / `web_fetch` when online).

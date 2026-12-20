@@ -76,7 +76,8 @@ imprints:
     body: |
       Stall detected (repeated identical calls or errors). Stop retrying the same command:
       - Step back, verify assumptions against raw responses/source, and batch sweeps or transforms in a concise `python3` script.
-      - If 2-3 mutated hypotheses still produce zero differential signal, pivot immediately to an untested route, role, service, or vulnerability class.
+      - Query component/version CVEs via `kb-search` + `grype db search` (plus `web_search` / `web_fetch` when online connectivity is confirmed), or load the domain Stage-3 checklist via `skill_load(name="cyber-container", section="appendix", appendix_name="<key>")`.
+      - If 2-3 mutated hypotheses still produce zero differential signal, pivot immediately to an untested route, HTTP method/Content-Type, role, service, or vulnerability class.
 ---
 
 # Continuous Single-Session Cyber Operations Playbook

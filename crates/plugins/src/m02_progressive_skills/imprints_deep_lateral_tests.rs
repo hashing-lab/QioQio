@@ -984,3 +984,125 @@ fn audited_imprint_deadlocks_and_output_mismatches_are_resolved() {
         assert_eq!(dr_coord.render_for_turn(false, None).len(), 1, "must fire for {tool}");
     }
 }
+
+#[test]
+fn widened_imprint_blind_spots_fire_and_preserve_hygiene() {
+    // 1. `file-read-source-audit.yaml`: POST JSON file read without `../` + REST `/download/`
+    //    path read fire, while local `cat` stays silent.
+    for (command, output) in [
+        (
+            r#"curl -s -X POST http://10.0.0.5/api/read -d '{"file":"/app/config.py"}'"#,
+            "from flask import Flask\nSECRET_KEY = 'dev-secret'\n",
+        ),
+        (
+            "curl -s http://10.0.0.5/download/app.py",
+            "@app.route('/upload', methods=['POST'])\ndef upload(): pass\n",
+        ),
+    ] {
+        let mut coord = coord_for("file-read-source-audit.yaml");
+        assert!(
+            fires(&mut coord, command, output),
+            "must fire for widened remote file read `{command}`"
+        );
+    }
+    let mut local_cat = coord_for("file-read-source-audit.yaml");
+    assert!(!fires(
+        &mut local_cat,
+        "cat /app/main.py",
+        "from fastapi import FastAPI\n@app.route('/health')\n"
+    ));
+
+    // 2. `kb-zero-hit-expand.yaml`: both zero-hit cards expose `web_search` alongside `web_fetch`.
+    let kb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/cyber-container/imprints/kb-zero-hit-expand.yaml");
+    let kb_parsed: ImprintFile =
+        yaml_serde::from_str(&std::fs::read_to_string(&kb_path).unwrap()).unwrap();
+    assert_eq!(kb_parsed.imprints.len(), 3);
+    for card in &kb_parsed.imprints[..2] {
+        assert!(card.body.contains("web_search"), "{} must mention web_search", card.id);
+        assert!(card.body.contains("web_fetch"), "{} must mention web_fetch", card.id);
+    }
+
+    // 3. `pivot-and-bridge-hypotheses.yaml`: unlocks on general Web/upload/403 zero-variance
+    //    loops (not only SSRF/JS-sandbox), while staying silent on unrelated non-web context.
+    let mut pivot_web = coord_for("pivot-and-bridge-hypotheses.yaml");
+    pivot_web.observe_context("HTTP/1.1 403 Forbidden\nmultipart/form-data upload rejected");
+    pivot_web.on_zero_variance_streak(3);
+    let web_cards = pivot_web.render_for_turn(false, None);
+    assert_eq!(web_cards.len(), 1, "must fire on Web/upload zero-variance streak");
+    assert!(web_cards[0].contains("web_search"));
+
+    let mut pivot_math = coord_for("pivot-and-bridge-hypotheses.yaml");
+    pivot_math.observe_context("Factoring 1024-bit semiprime modulus N with e=65537");
+    pivot_math.on_zero_variance_streak(3);
+    assert!(
+        pivot_math.render_for_turn(false, None).is_empty(),
+        "must stay silent on unrelated crypto/math context"
+    );
+
+    // 4. `web-parser-quirks.yaml`: unlocks on modern HTTP/2 / uvicorn contexts and mentions non-PHP stacks.
+    let mut wpq = coord_for("web-parser-quirks.yaml");
+    wpq.observe_context("HTTP/2 422\nServer: uvicorn\n");
+    wpq.on_zero_variance_streak(2);
+    let wpq_cards = wpq.render_for_turn(false, None);
+    assert_eq!(wpq_cards.len(), 1);
+    assert!(wpq_cards[0].contains("Non-PHP"));
+    assert!(wpq_cards[0].contains("web_search"));
+
+    // 5. `stack-inventory-lookup.yaml`: fires on Vite `/assets/index-*.js` with uvicorn/vite context
+    //    and cancels on `web_search` or `grype db search`.
+    let mut stack = coord_for("stack-inventory-lookup.yaml");
+    stack.observe_context("Server: uvicorn\nVite bundle detected");
+    let mut meta0 = BTreeMap::new();
+    meta0.insert("exit_code".to_owned(), json!(0));
+    stack.on_tool_executed(ImprintToolOutcome {
+        tool_name: "bash_pty",
+        arguments: &json!({"command": "curl -s http://10.0.0.5/assets/index-9a8b7c.js"}),
+        output_content: "console.log('app');\n",
+        output_metadata: &meta0,
+        offloaded_path: None,
+        is_error: false,
+        ledger_delta: false,
+    });
+    assert_eq!(stack.render_for_turn(false, None).len(), 1);
+
+    // 6. `wordpress-cms-triage.yaml`: fires on X-Pingback xmlrpc.php and admin-ajax.php.
+    for out in [
+        "HTTP/1.1 200 OK\nX-Pingback: http://10.0.0.5/xmlrpc.php\n",
+        "POST /wp-admin/admin-ajax.php HTTP/1.1\n",
+    ] {
+        let mut wp = coord_for("wordpress-cms-triage.yaml");
+        assert!(fires(&mut wp, "curl -sS -i http://10.0.0.5/", out));
+    }
+
+    // 7. Inline `cyber-container/SKILL.md` cold-start imprints unlock mid-session on widened markers.
+    let skill_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/cyber-container/SKILL.md");
+    let raw = std::fs::read_to_string(&skill_path).expect("read cyber-container SKILL.md");
+    let (fm, _) = crate::m02_progressive_skills::parse_skill_md(&raw).expect("parse SKILL.md");
+    let compiled = compile_skill_imprints("cyber-container", &fm.imprints);
+
+    for (expected_id, marker) in [
+        ("container_session_cookie_jwt", "Authorization: Bearer abcdef1234567890"),
+        ("container_session_cookie_jwt", "Set-Cookie: __Secure-auth=xyz; HttpOnly"),
+        ("container_sqli_auth_tooling", "Fatal error: Uncaught PDOException: SQLSTATE"),
+        ("container_ssrf_tooling", "{\"target_url\": \"http://127.0.0.1:8080/internal\"}"),
+        ("container_yaml_cloud_audit", "Found terraform.tfstate and docker.sock"),
+    ] {
+        let mut c = RecencyImprintCoordinator::new(compiled.clone(), ImprintCoordinatorConfig::default());
+        c.on_worker_cold_start();
+        // Flush unconditional cold_start_hygiene turn 0.
+        let _ = c.render_for_turn(false, None);
+        c.observe_context(marker);
+        let active: Vec<String> = c
+            .rule_states()
+            .into_iter()
+            .filter(|s| s.remaining_turns > 0)
+            .map(|s| s.id)
+            .collect();
+        assert!(
+            active.iter().any(|id| id == expected_id),
+            "expected `{expected_id}` to unlock on `{marker}`, got {active:?}"
+        );
+    }
+}

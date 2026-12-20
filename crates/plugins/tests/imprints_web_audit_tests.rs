@@ -522,6 +522,14 @@ fn reverse_proxy_routing_triage_fires_only_on_concrete_proxy_or_cache_signals() 
             "curl -sS http://10.0.0.10/admin",
             "<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx/1.25.3</center></body></html>\n",
         ),
+        (
+            "curl -sS -i http://10.0.0.10/admin",
+            "HTTP/1.1 403 Forbidden\nServer: kong/3.6.0\nContent-Length: 0\n",
+        ),
+        (
+            "curl -sS http://10.0.0.10/",
+            "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\"><html><head><title>403 Forbidden</title></head><body><h1>Forbidden</h1><p>You don't have permission to access this resource.</p><hr><address>Apache/2.4.57 (Debian) Server at 10.0.0.10 Port 80</address></body></html>\n",
+        ),
     ] {
         let mut coord = coord_for(PROXY_IMPRINT);
         exec(&mut coord, "bash_pty", &json!({"command": command}), output);
@@ -719,6 +727,22 @@ fn js_ssr_bundle_and_serialization_triage_fires_only_on_concrete_markers() {
         (
             "curl -sS -i http://10.0.0.20/api/state",
             "HTTP/1.1 200 OK\nSet-Cookie: state=rO0ABXNyAA1qYXZhLnV0aWwuTWFwAAAAAAAAAAECAA==; Path=/\n",
+        ),
+        (
+            "curl -sS http://10.0.0.20/",
+            "<script type=\"module\" src=\"/@vite/client\"></script>\n",
+        ),
+        (
+            "curl -sS http://10.0.0.20/",
+            "<script type=\"module\" crossorigin src=\"/assets/index-B7k9Qx21.js\"></script>\n",
+        ),
+        (
+            "curl -sS -i http://10.0.0.20/profile",
+            "HTTP/1.1 200 OK\nSet-Cookie: session=gASVKAAAAAAAAACMBHRlc3SFlC4=; Path=/\n",
+        ),
+        (
+            "curl -sS http://10.0.0.20/api/export",
+            "config: !!python/object/apply:os.system ['id']\n",
         ),
     ] {
         let mut coord = coord_for(JS_SER_IMPRINT);

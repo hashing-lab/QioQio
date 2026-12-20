@@ -1207,3 +1207,293 @@ async fn wait_subagent_rejects_wait_any_combined_with_subagent_id() {
         .unwrap();
     assert!(!ok.is_error);
 }
+
+#[tokio::test]
+async fn failed_native_subagent_salvages_error_progress_and_preserved_mux_manifest() {
+    use qioqio_core::CoreError;
+    use qioqio_plugins::m11_multi_agent_orchestrator::{SubagentMuxTemplate, SubagentStatus};
+    use qioqio_tools::{MuxBackendKind, MuxConfig, MuxSessionManager, MuxSessionTool};
+
+    let has_tmux = qioqio_tools::detect_tmux(std::path::Path::new("tmux"));
+
+    struct FailAfterStep1Llm {
+        step: AtomicUsize,
+        has_tmux: bool,
+    }
+
+    #[async_trait]
+    impl LlmProvider for FailAfterStep1Llm {
+        fn provider_id(&self) -> &str {
+            "scripted-fail-after-step1-llm"
+        }
+
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            let step = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+            let usage = TokenUsage {
+                input_tokens: 15,
+                output_tokens: 9,
+                ..Default::default()
+            };
+            if step == 1 {
+                let args = if self.has_tmux {
+                    json!({
+                        "action": "new_session",
+                        "session_id": "long-err-job",
+                        "command": "sleep 30"
+                    })
+                } else {
+                    json!({ "action": "list_sessions" })
+                };
+                return Ok(LlmResponse {
+                    model: request.model,
+                    content: "Discovered upload endpoint and started background probe.".to_owned(),
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCallSpec::new(
+                        ToolCallId::from("call-mux-1"),
+                        "mux_session",
+                        args,
+                    )],
+                    usage,
+                    finish_reason: FinishReason::ToolCalls,
+                    opaque_state: None,
+                });
+            }
+            Err(CoreError::Model("upstream 429 exhausted".to_owned()))
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("ws_fail_salvage");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mux_cfg = MuxConfig {
+        backend: if has_tmux {
+            MuxBackendKind::Tmux
+        } else {
+            MuxBackendKind::Builtin
+        },
+        ..MuxConfig::default()
+    };
+    let parent_mux = Arc::new(MuxSessionManager::new(mux_cfg.clone(), dir.path()).unwrap());
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&parent_mux))))
+        .unwrap();
+    let reg_arc = Arc::new(std::sync::RwLock::new(reg));
+
+    let plugin = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig {
+            subagent_to_leader_messaging: false,
+            leader_to_subagent_steering: true,
+            ..MultiAgentOrchestratorConfig::default()
+        },
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(
+        OrchestratorRuntimeOptions::default()
+            .with_expose_spawn_subagent_tool(true)
+            .with_native_runtime(
+                NativeSubagentRuntime::new(
+                    Arc::new(FailAfterStep1Llm {
+                        step: AtomicUsize::new(0),
+                        has_tmux,
+                    }),
+                    Arc::clone(&reg_arc),
+                )
+                .with_subagent_mux_template(SubagentMuxTemplate {
+                    mux_config: mux_cfg,
+                    auto_detach: None,
+                    unsandboxed_fallback: true,
+                    preserve_processes_on_exit: true,
+                }),
+            ),
+    );
+
+    let tctx = make_tool_ctx(dir.path());
+    let spawn_tool = find_plugin_tool(&plugin, "spawn_subagent");
+    let wait_tool = find_plugin_tool(&plugin, "wait_subagent");
+
+    let launch = spawn_tool
+        .execute(
+            json!({
+                "task": "Probe upload endpoint",
+                "executor": "native",
+                "strategy": "compile_exec",
+                "work_dir": ws.to_string_lossy(),
+                "background": true
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    let sub_id = serde_json::from_str::<serde_json::Value>(&launch.content).unwrap()["subagent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let wait_out = wait_tool
+        .execute(json!({ "subagent_id": sub_id, "timeout_secs": 10 }), &tctx)
+        .await
+        .unwrap();
+    let res: WaitSubagentResult = serde_json::from_str(&wait_out.content).unwrap();
+    assert!(res.completed);
+    assert_eq!(res.subagents[0].status, SubagentStatus::Failed);
+    let outcome = res.subagents[0]
+        .outcome
+        .as_ref()
+        .expect("Failed subagent must still settle with salvaged SubagentOutcome");
+    assert!(outcome.aborted);
+    assert_eq!(outcome.used_steps, 1);
+    assert_eq!(outcome.used_tokens, 24);
+    assert!(!outcome.evidence_event_ids.is_empty());
+    assert!(
+        outcome.summary.contains("upstream 429 exhausted"),
+        "must preserve failure reason, got: {}",
+        outcome.summary
+    );
+    assert!(
+        outcome.summary.contains("[Salvaged Partial Progress]"),
+        "must include salvaged progress block, got: {}",
+        outcome.summary
+    );
+    assert!(
+        outcome
+            .summary
+            .contains("Discovered upload endpoint and started background probe."),
+        "must salvage last assistant text, got: {}",
+        outcome.summary
+    );
+    if has_tmux {
+        assert!(
+            outcome.summary.contains("[Preserved Live Sessions]"),
+            "failed subagent must still attach preserved mux manifest, got: {}",
+            outcome.summary
+        );
+        assert!(outcome.summary.contains("session_id=long-err-job"));
+        if let Some(sock_line) = outcome.summary.lines().find(|l| l.starts_with("mux_socket: ")) {
+            let sock_path = sock_line.trim_start_matches("mux_socket: ").trim();
+            let _ = std::process::Command::new("tmux")
+                .args(["-f", "/dev/null", "-S", sock_path, "kill-server"])
+                .status();
+        }
+    }
+}
+
+#[tokio::test]
+async fn timed_out_native_subagent_salvages_steps_tokens_and_last_assistant_note() {
+    use qioqio_plugins::m11_multi_agent_orchestrator::SubagentStatus;
+    use qioqio_tools::{MuxBackendKind, MuxConfig, MuxSessionManager, MuxSessionTool};
+
+    struct SlowOnStep2Llm {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for SlowOnStep2Llm {
+        fn provider_id(&self) -> &str {
+            "scripted-slow-step2-llm"
+        }
+
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            let step = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+            let usage = TokenUsage {
+                input_tokens: 20,
+                output_tokens: 10,
+                ..Default::default()
+            };
+            if step == 1 {
+                return Ok(LlmResponse {
+                    model: request.model,
+                    content: "Fingerprinted FastAPI backend on port 8000.".to_owned(),
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCallSpec::new(
+                        ToolCallId::from("call-list-1"),
+                        "mux_session",
+                        json!({ "action": "list_sessions" }),
+                    )],
+                    usage,
+                    finish_reason: FinishReason::ToolCalls,
+                    opaque_state: None,
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            Ok(LlmResponse {
+                model: request.model,
+                content: "too late".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage,
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let mux_cfg = MuxConfig {
+        backend: MuxBackendKind::Builtin,
+        ..MuxConfig::default()
+    };
+    let parent_mux = Arc::new(MuxSessionManager::new(mux_cfg, dir.path()).unwrap());
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&parent_mux))))
+        .unwrap();
+    let reg_arc = Arc::new(std::sync::RwLock::new(reg));
+
+    let plugin = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig {
+            subagent_to_leader_messaging: false,
+            leader_to_subagent_steering: true,
+            ..MultiAgentOrchestratorConfig::default()
+        },
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(
+        OrchestratorRuntimeOptions::default()
+            .with_expose_spawn_subagent_tool(true)
+            .with_native_runtime(NativeSubagentRuntime::new(
+                Arc::new(SlowOnStep2Llm {
+                    step: AtomicUsize::new(0),
+                }),
+                Arc::clone(&reg_arc),
+            )),
+    );
+
+    let tctx = make_tool_ctx(dir.path());
+    let spawn_tool = find_plugin_tool(&plugin, "spawn_subagent");
+    let wait_tool = find_plugin_tool(&plugin, "wait_subagent");
+
+    let launch = spawn_tool
+        .execute(
+            json!({
+                "task": "Fingerprint target quickly",
+                "executor": "native",
+                "strategy": "compile_exec",
+                "max_wall_secs": 1,
+                "background": true
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    let sub_id = serde_json::from_str::<serde_json::Value>(&launch.content).unwrap()["subagent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let wait_out = wait_tool
+        .execute(json!({ "subagent_id": sub_id, "timeout_secs": 10 }), &tctx)
+        .await
+        .unwrap();
+    let res: WaitSubagentResult = serde_json::from_str(&wait_out.content).unwrap();
+    assert!(res.completed);
+    assert_eq!(res.subagents[0].status, SubagentStatus::Aborted);
+    let outcome = res.subagents[0].outcome.as_ref().expect("timeout outcome");
+    assert_eq!(outcome.used_steps, 1);
+    assert_eq!(outcome.used_tokens, 30);
+    assert!(!outcome.evidence_event_ids.is_empty());
+    assert!(outcome.summary.contains("Subagent hypothesis timed out after 1s."));
+    assert!(outcome.summary.contains("[Salvaged Partial Progress]"));
+    assert!(outcome.summary.contains("Fingerprinted FastAPI backend on port 8000."));
+}
