@@ -1,5 +1,5 @@
 import type { UseThreadDockResult } from "@qioqio/client-core";
-import { ArrowLeft, FileText, ChevronUp, FileCode2, Folder, Plus, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, FileText, ChevronUp, FileCode2, Folder, Maximize2, Minimize2, Plus, RefreshCw, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MarkdownRenderer } from "../../dom-widgets/MarkdownRenderer";
 import { ShikiCodeBlock } from "../../dom-widgets/ShikiCodeBlock";
@@ -10,6 +10,8 @@ export interface FilesDockTabProps {
   dock: UseThreadDockResult;
   restoredTabs?: FileTabSnapshot;
   onRememberTabs?: (snapshot: FileTabSnapshot) => void;
+  fileExpanded?: boolean;
+  onFileExpandedChange?: (expanded: boolean) => void;
 }
 
 function formatBytes(n: number | undefined): string {
@@ -54,31 +56,31 @@ function FilePreview({
           <ArrowLeft className="w-3.5 h-3.5" />
           <span>{t("Back", "返回")}</span>
         </button>
-        <span title={file.rel_path} className="font-mono text-[11px] text-[var(--qio-text)] truncate flex-1 text-right">
-          {file.rel_path}
-        </span>
+        {markdown ? (
+          <div
+            role="group"
+            aria-label={t("Markdown view", "Markdown 显示方式")}
+            className="inline-flex min-w-0 shrink-0 items-center gap-0.5"
+          >
+            {[{ selected: !source, label: t("Preview", "预览"), isSource: false },
+              { selected: source, label: t("Source", "源码"), isSource: true }].map(({ selected, label, isSource }) => (
+              <button
+                key={isSource ? "source" : "preview"}
+                type="button"
+                aria-pressed={selected}
+                onClick={() => onSourceChange(isSource)}
+                className={`px-2.5 py-1 rounded-[var(--qio-radius-sm)] text-xs transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer ${selected ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span title={file.rel_path} className="min-w-0 truncate font-mono text-[var(--qio-font-micro)] text-[var(--qio-secondary)]">
+            {sourceLanguage}
+          </span>
+        )}
       </div>
-
-      {markdown && (
-        <div
-          role="group"
-          aria-label={t("Markdown view", "Markdown 显示方式")}
-          className="inline-flex rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-sunken)] p-0.5"
-        >
-          {[{ selected: !source, label: t("Preview", "预览"), isSource: false },
-            { selected: source, label: t("Source", "源码"), isSource: true }].map(({ selected, label, isSource }) => (
-            <button
-              key={isSource ? "source" : "preview"}
-              type="button"
-              aria-pressed={selected}
-              onClick={() => onSourceChange(isSource)}
-              className={`px-2.5 py-1 rounded-[var(--qio-radius-sm)] text-xs transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer ${selected ? "bg-[var(--qio-raised)] text-[var(--qio-text)] font-medium" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"}`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      )}
 
       {file.truncated && (
         <div className="rounded-[var(--qio-radius-md)] bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] px-2.5 py-1.5 text-[11px]">
@@ -102,7 +104,7 @@ function FilePreview({
   );
 }
 
-export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTabProps) {
+export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded, onFileExpandedChange }: FilesDockTabProps) {
   const { t } = useUiPrefs();
 
   const [openTabs, setOpenTabs] = useState<FileTab[]>(() =>
@@ -115,6 +117,10 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
   // may add its tab, but must not steal selection from a later action.
   const desiredPath = useRef<string | null | undefined>(restoredTabs?.selectedPath);
   const activeTab = openTabs.find(({ file }) => file.rel_path === selectedPath);
+  const canExpand = Boolean(activeTab && /\.(?:md|markdown|mdown|txt|text|log)$/i.test(activeTab.file.rel_path));
+  useLayoutEffect(() => {
+    if (fileExpanded && !canExpand) onFileExpandedChange?.(false);
+  }, [fileExpanded, canExpand, onFileExpandedChange]);
 
   const tabStrip = useRef<HTMLDivElement>(null);
   const selectedTab = useRef<HTMLDivElement>(null);
@@ -207,7 +213,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
   return (
     <div className="min-w-0 space-y-2 text-[var(--qio-font-xs)]">
       {openTabs.length > 0 && (
-        <div className="flex min-w-0 items-center gap-1 border-b border-[var(--qio-line-subtle)] pb-1">
+        <div className="sticky top-0 z-10 flex min-w-0 items-center gap-1 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] pb-1">
           <div ref={tabStrip} role="group" aria-label={t("Open files", "已打开文件")} className="flex min-w-0 flex-1 gap-1 overflow-x-auto qio-scrollbar">
             {openTabs.map(({ file }) => {
               const path = file.rel_path;
@@ -259,6 +265,18 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
+          {canExpand && onFileExpandedChange && (
+            <button
+              type="button"
+              aria-expanded={Boolean(fileExpanded)}
+              aria-label={fileExpanded ? t("Return to split view", "返回分栏") : t("Open preview in main area", "在主区展开预览")}
+              onClick={() => onFileExpandedChange(!fileExpanded)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--qio-radius-sm)] px-1.5 text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+            >
+              {fileExpanded ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+              {fileExpanded ? t("Split", "返回分栏") : t("Expand", "展开")}
+            </button>
+          )}
         </div>
       )}
       {activeTab ? (

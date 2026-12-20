@@ -23,6 +23,13 @@ import { AskUserCard } from "./AskUserCard";
 import { AssistantTurnCard } from "./AssistantTurnCard";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 
+function messageClock(timestamp: string) {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(timestamp)) return timestamp;
+  const time = new Date(timestamp);
+  if (!Number.isFinite(time.getTime())) return timestamp;
+  return `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
+}
+
 export interface TimelineItemViewProps {
   item: RemoteTimelineItem;
   role: DeviceRole | null;
@@ -88,20 +95,21 @@ export const TimelineItemView = memo(function TimelineItemView({
           <div className="w-fit min-w-0 max-w-[min(100%,600px)] rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-hover)] px-4 py-3 text-[var(--qio-font-body)] leading-[1.6] text-[var(--qio-text)] whitespace-pre-wrap wrap-anywhere">
             {item.text}
           </div>
-          <div className="flex items-center gap-1.5 px-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] opacity-100 pointer-fine:sm:opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 transition-opacity">
-            {item.timestamp && <span className="font-mono">{item.timestamp}</span>}
+          <div className="flex max-w-full min-w-0 items-center gap-1 px-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] opacity-100 pointer-fine:sm:opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 transition-opacity">
+            {item.timestamp && <span className="min-w-0 truncate tabular-nums" title={item.timestamp}>{messageClock(item.timestamp)}</span>}
             <button
               type="button"
               onClick={() => void handleCopy()}
-              className="h-6 px-1.5 rounded-[var(--qio-radius-sm)] inline-flex items-center gap-1 hover:text-[var(--qio-text)] hover:bg-[var(--qio-action-hover)] cursor-pointer transition-colors"
+              className="h-6 min-w-6 pointer-coarse:min-w-8 shrink-0 justify-center px-1.5 rounded-[var(--qio-radius-sm)] inline-flex items-center gap-1 hover:text-[var(--qio-text)] hover:bg-[var(--qio-action-hover)] cursor-pointer transition-colors"
               title={t("Copy message", "复制消息")}
+              aria-label={copied ? t("Copied", "已复制") : t("Copy message", "复制消息")}
             >
               {copied ? (
                 <Check className="w-3 h-3 text-[var(--qio-success)]" />
               ) : (
                 <Copy className="w-3 h-3" />
               )}
-              <span>{copied ? t("Copied", "已复制") : t("Copy", "复制")}</span>
+              <span className={isMobile ? undefined : "sr-only pointer-coarse:not-sr-only"}>{copied ? t("Copied", "已复制") : t("Copy", "复制")}</span>
             </button>
             {canInteract && (onOpenRewindDialog || onRewind) && (
               <button
@@ -110,10 +118,11 @@ export const TimelineItemView = memo(function TimelineItemView({
                   onOpenRewindDialog ? onOpenRewindDialog(item.id) : onRewind?.(item.id, false)
                 }
                 title={t("Rewind thread to this message", "回退对话到此消息前")}
-                className="h-6 px-1.5 rounded-[var(--qio-radius-sm)] inline-flex items-center gap-1 hover:text-[var(--qio-accent)] hover:bg-[var(--qio-action-hover)] cursor-pointer transition-colors"
+                aria-label={t("Rewind thread to this message", "回退对话到此消息前")}
+                className="h-6 min-w-6 pointer-coarse:min-w-8 shrink-0 justify-center px-1.5 rounded-[var(--qio-radius-sm)] inline-flex items-center gap-1 hover:text-[var(--qio-accent)] hover:bg-[var(--qio-action-hover)] cursor-pointer transition-colors"
               >
                 <RotateCcw className="w-3 h-3" />
-                <span>{t("Rewind", "回退")}</span>
+                <span className={isMobile ? undefined : "sr-only pointer-coarse:not-sr-only"}>{t("Rewind", "回退")}</span>
               </button>
             )}
           </div>

@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { SettingsView } from "../components/settings/SettingsView";
 
@@ -67,4 +67,17 @@ it("keeps the existing compact tab navigation and back button", () => {
   expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "返回" }));
   expect(onBack).toHaveBeenCalledTimes(1);
+});
+
+it("groups existing desktop settings and hides groups without matching entries", () => {
+  fixture();
+  const prefs = screen.getByRole("region", { name: "偏好" });
+  expect(within(prefs).getByRole("button", { name: "通用" })).toBeVisible();
+  const caps = screen.getByRole("region", { name: "能力" });
+  expect(within(caps).getAllByRole("button")).toHaveLength(3);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "环境" } });
+  expect(screen.queryByRole("region", { name: "偏好" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "能力" })).not.toBeInTheDocument();
+  expect(within(screen.getByRole("region", { name: "运行" }))
+    .getByRole("button", { name: "系统与设备" })).toBeVisible();
 });

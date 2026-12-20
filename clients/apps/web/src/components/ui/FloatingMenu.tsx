@@ -167,6 +167,7 @@ export interface FloatingSelectProps {
   placement?: "top" | "bottom";
   align?: "start" | "end";
   maxLabelWidthClass?: string;
+  compactOnNarrow?: boolean;
   mono?: boolean;
   onChange: (value: string) => void;
 }
@@ -184,6 +185,7 @@ export function FloatingSelect({
   placement = "top",
   align = "start",
   maxLabelWidthClass = "max-w-[140px]",
+  compactOnNarrow = false,
   mono = false,
   onChange,
 }: FloatingSelectProps) {
@@ -198,10 +200,11 @@ export function FloatingSelect({
         <button
           type="button"
           aria-label={ariaLabel}
+          title={compactOnNarrow ? displayLabel : undefined}
           aria-expanded={open}
           disabled={disabled}
           onClick={toggle}
-          className={`h-[var(--qio-control-compact-h)] px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+          className={`h-[var(--qio-control-compact-h)] rounded-[var(--qio-radius-md)] inline-flex items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${compactOnNarrow ? "gap-1 px-1.5 text-[length:var(--qio-font-xs)] sm:gap-1.5 sm:px-2" : "gap-1.5 px-2 text-[var(--qio-font-xs)]"} ${
             open
               ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
               : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
@@ -211,7 +214,7 @@ export function FloatingSelect({
           <span className={`truncate ${maxLabelWidthClass} ${mono ? "font-mono" : ""}`}>
             {displayLabel}
           </span>
-          <ChevronDown className="w-3 h-3 shrink-0 opacity-65" />
+          <ChevronDown aria-hidden="true" className={`w-3 h-3 shrink-0 opacity-65 ${compactOnNarrow ? "hidden min-[360px]:block" : ""}`} />
         </button>
       )}
     >

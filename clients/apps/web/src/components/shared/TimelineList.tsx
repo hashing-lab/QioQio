@@ -4,9 +4,35 @@ import type {
   RemoteTimelineItem,
 } from "@qioqio/protocol";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useRef } from "react";
+import { ArrowDown } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { TimelineItemView } from "./TimelineItemView";
+
+const SESSION_GAP_MS = 15 * 60 * 1000;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+const pad = (value: number) => String(value).padStart(2, "0");
+const day = (value: Date) =>
+  `${String(value.getFullYear()).padStart(4, "0")}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+const clock = (value: Date) => `${pad(value.getHours())}:${pad(value.getMinutes())}`;
+
+function messageBoundaries(items: RemoteTimelineItem[]) {
+  const boundaries = new Map<number, Date>();
+  let previous: Date | undefined;
+  for (const [index, item] of items.entries()) {
+    if (item.kind !== "user_message") continue;
+    const ms = RFC3339.test(item.timestamp) ? Date.parse(item.timestamp) : NaN;
+    const current = Number.isFinite(ms) ? new Date(ms) : undefined;
+    if (current && previous && current > previous &&
+        (day(current) !== day(previous) || ms - previous.getTime() >= SESSION_GAP_MS)) {
+      boundaries.set(index, current);
+    }
+    // Historical time-only messages must not be assigned a guessed date.
+    previous = current;
+  }
+  return boundaries;
+}
 
 export interface TimelineListProps {
   items: RemoteTimelineItem[];
@@ -38,25 +64,21 @@ export function TimelineList({
   const { t } = useUiPrefs();
   const scrollRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const boundaries = useMemo(() => messageBoundaries(items), [items]);
+  const now = new Date();
+  const today = day(now);
+  now.setDate(now.getDate() - 1);
+  const yesterday = day(now);
+  const jumpLabel = t("Jump to latest", "回到底部");
 
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 136,
+    estimateSize: (index) => boundaries.has(index) ? 168 : 136,
     overscan: 6,
     getItemKey: (idx) => items[idx]?.id ?? idx,
   });
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const onScroll = () => {
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      nearBottomRef.current = distanceFromBottom < 120;
-    };
-    el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
-  }, []);
 
   useEffect(() => {
     if (items.length > 0 && nearBottomRef.current) {
@@ -83,40 +105,75 @@ export function TimelineList({
   const virtualItems = virtualizer.getVirtualItems();
 
   return (
-    <div
-      ref={scrollRef}
-      className="flex-1 min-h-0 overflow-y-auto qio-scrollbar px-4 sm:px-8 pt-4 pb-6"
-    >
+    <div className="relative flex min-h-0 min-w-0 flex-1">
       <div
-        className="relative w-full max-w-[var(--qio-chat-max-width)] mx-auto"
-        style={{ height: `${virtualizer.getTotalSize()}px` }}
+        ref={scrollRef}
+        tabIndex={-1}
+        onScroll={({ currentTarget: el }) => {
+          const next = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          nearBottomRef.current = next;
+          setScrolledUp(!next);
+        }}
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto qio-scrollbar px-4 pr-[42px] sm:pl-[42px] pt-4 pb-9"
       >
-        {virtualItems.map((vRow) => {
-          const item = items[vRow.index]!;
-          return (
-            <div
-              key={vRow.key}
-              data-index={vRow.index}
-              ref={virtualizer.measureElement}
-              className="absolute top-0 left-0 w-full pb-3"
-              style={{ transform: `translateY(${vRow.start}px)` }}
-            >
-              <TimelineItemView
-                item={item}
-                role={role}
-                isMobile={isMobile}
-                showToolLogsExpanded={showToolLogsExpanded}
-                onResolveApproval={onResolveApproval}
-                onAnswerQuestion={onAnswerQuestion}
-                onResolvePlan={onResolvePlan}
-                onRewind={onRewind}
-                onOpenRewindDialog={onOpenRewindDialog}
-                onDismissErrorBanner={onDismissErrorBanner}
-              />
-            </div>
-          );
-        })}
+        <div
+          className="relative w-full max-w-[var(--qio-chat-max-width)] mx-auto"
+          style={{ height: `${virtualizer.getTotalSize()}px` }}
+        >
+          {virtualItems.map((vRow) => {
+            const item = items[vRow.index]!;
+            const boundary = boundaries.get(vRow.index);
+            const date = boundary && day(boundary);
+            return (
+              <div
+                key={vRow.key}
+                data-index={vRow.index}
+                ref={virtualizer.measureElement}
+                className="absolute top-0 left-0 w-full pb-5"
+                style={{ transform: `translateY(${vRow.start}px)` }}
+              >
+                {boundary && (
+                  <div className="w-full pb-4 text-center text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
+                    <time dateTime={boundary.toISOString()}>
+                      {date === today ? t("Today", "今天") : date === yesterday ? t("Yesterday", "昨天") : date} {clock(boundary)}
+                    </time>
+                  </div>
+                )}
+                <TimelineItemView
+                  item={item}
+                  role={role}
+                  isMobile={isMobile}
+                  showToolLogsExpanded={showToolLogsExpanded}
+                  onResolveApproval={onResolveApproval}
+                  onAnswerQuestion={onAnswerQuestion}
+                  onResolvePlan={onResolvePlan}
+                  onRewind={onRewind}
+                  onOpenRewindDialog={onOpenRewindDialog}
+                  onDismissErrorBanner={onDismissErrorBanner}
+                />
+              </div>
+            );
+          })}
+        </div>
       </div>
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-9 bg-linear-to-b from-transparent to-[var(--qio-canvas)]"
+      />
+      {scrolledUp && items.length > 0 && (
+        <button
+          type="button"
+          title={jumpLabel}
+          aria-label={jumpLabel}
+          className="absolute bottom-2 right-2 z-10 inline-flex size-8 items-center justify-center rounded-full border border-[var(--qio-line)] bg-[var(--qio-surface)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-accent)] sm:bottom-3 sm:right-4 sm:size-6 cursor-pointer"
+          onClick={() => {
+            virtualizer.scrollToIndex(items.length - 1, { align: "end" });
+            scrollRef.current?.focus({ preventScroll: true });
+          }}
+        >
+          <ArrowDown aria-hidden="true" className="size-3.5" />
+        </button>
+      )}
     </div>
   );
 }

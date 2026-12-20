@@ -220,3 +220,16 @@ it("advertises the quick search shortcut on Search, not New Thread", () => {
   fireEvent.click(create);
   expect(onOpenNewThread).toHaveBeenCalledTimes(1);
 });
+
+it("resizes the wide sidebar within the native range by keyboard", () => {
+  const onWidthChange = vi.fn();
+  render(<DesktopSidebar threads={threads} activeThreadId="p" canInteract width={264}
+    onWidthChange={onWidthChange} onSelectThread={vi.fn()}
+    onOpenNewThread={vi.fn()} onOpenSearch={vi.fn()} onCollapse={vi.fn()} />);
+  const handle = screen.getByRole("separator", { name: "Resize session sidebar" });
+  expect(handle.getAttribute("aria-valuenow")).toBe("264");
+  fireEvent.keyDown(handle, { key: "ArrowRight" });
+  fireEvent.keyDown(handle, { key: "Home" });
+  fireEvent.keyDown(handle, { key: "End" });
+  expect(onWidthChange.mock.calls).toEqual([[274], [210], [380]]);
+});

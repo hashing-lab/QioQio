@@ -7,9 +7,10 @@ import {
   FolderOpen,
   GitFork,
   Layers,
+  Plus,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ShellIcon, shellIconFocus } from "../ui/ShellIcon";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { BlackboardDockTab } from "./BlackboardDockTab";
@@ -29,6 +30,10 @@ export interface ThreadDockPanelProps {
   role: DeviceRole | null;
   compact?: boolean;
   onClose?: () => void;
+  visible?: boolean;
+  onEmpty?: () => void;
+  fileExpanded?: boolean;
+  onFileExpandedChange?: (expanded: boolean) => void;
 }
 
 export function ThreadDockPanel({
@@ -37,9 +42,61 @@ export function ThreadDockPanel({
   role,
   compact = false,
   onClose,
+  visible = true,
+  onEmpty,
+  fileExpanded,
+  onFileExpandedChange,
 }: ThreadDockPanelProps) {
   const { t } = useUiPrefs();
-  const [tab, setTab] = useState<DockTabId>("diff");
+  const [tab, setTab] = useState<DockTabId | null>("diff");
+  const [openSections, setOpenSections] = useState<DockTabId[]>(["diff", "files"]);
+  const [addOpen, setAddOpen] = useState(false);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const header = useRef<HTMLDivElement>(null);
+  const tabButtons = useRef(new Map<DockTabId, HTMLButtonElement>());
+  const pendingFocus = useRef<DockTabId | "add" | null>(null);
+  const addOptions = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (addOpen) addOptions.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    if (!pendingFocus.current) return;
+    const next = pendingFocus.current;
+    pendingFocus.current = null;
+    const target = next === "add" ? addButton.current : tabButtons.current.get(next);
+    target?.focus({ preventScroll: true });
+    if (next !== "add") target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [addOpen, openSections]);
+
+  useEffect(() => {
+    if (!addOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!header.current?.contains(event.target as Node)) setAddOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [addOpen]);
+
+  function selectSection(id: DockTabId | null) {
+    if (id !== "files" && fileExpanded) onFileExpandedChange?.(false);
+    setTab(id);
+  }
+
+  function closeSection(id: DockTabId, keyboard = false) {
+    const index = openSections.indexOf(id);
+    const remaining = openSections.filter((entry) => entry !== id);
+    const neighbor = remaining[Math.min(index, remaining.length - 1)] ?? null;
+    if (!remaining.length && onEmpty) {
+      // Retain the last tool as the next launch target; its nested file state stays mounted.
+      setAddOpen(false);
+      if (fileExpanded) onFileExpandedChange?.(false);
+      onEmpty();
+      return;
+    }
+    if (keyboard) pendingFocus.current = neighbor ?? "add";
+    setOpenSections(remaining);
+    setAddOpen(false);
+    if (id === tab) selectSection(neighbor);
+  }
   const threadId = snapshot?.thread.id ?? null;
 
   const fileTabs = useRef(new Map<string, FileTabSnapshot>());
@@ -55,14 +112,14 @@ export function ThreadDockPanel({
   }, [threadId]);
 
   useEffect(() => {
-    if (!threadId) return;
+    if (!visible || !threadId) return;
     if (tab === "diff") void dock.refreshGitStatus();
     else if (tab === "files") void dock.listFiles(dock.currentDir || null);
     else if (tab === "blackboard") void dock.refreshBlackboard();
     else if (tab === "tasks") void dock.refreshTasks();
     else if (tab === "tree") void dock.refreshSessionTree();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, threadId]);
+  }, [tab, threadId, visible]);
 
   const tabs: Array<{
     id: DockTabId;
@@ -85,34 +142,83 @@ export function ThreadDockPanel({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="shrink-0 flex items-center justify-between gap-1.5 px-2.5 py-2 border-b border-[var(--qio-line-subtle)]">
-        <div role="group" aria-label={t("Inspector sections", "检视栏分类")} className="flex min-w-0 items-center gap-0.5 overflow-x-auto qio-scrollbar rounded-[var(--qio-radius-md)] bg-[var(--qio-sunken)] p-0.5 text-[11.5px]">
-          {tabs.map((item) => {
+      <div ref={header} className="relative z-10 shrink-0 flex items-center gap-1.5 px-2.5 py-2 border-b border-[var(--qio-line-subtle)]"
+        onKeyDown={(event) => {
+          if (!addOpen || event.key !== "Escape") return;
+          event.stopPropagation();
+          setAddOpen(false);
+          addButton.current?.focus();
+        }}
+      >
+        <div role="group" aria-label={t("Inspector sections", "检视栏分类")} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto qio-scrollbar text-[11.5px]">
+          {openSections.map((id) => {
+            const item = tabs.find((section) => section.id === id)!;
             const Icon = item.icon;
             const active = tab === item.id;
             return (
-              <button
-                key={item.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setTab(item.id)}
-                className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-[var(--qio-radius-sm)] transition-colors cursor-pointer ${shellIconFocus} ${
-                  active
-                    ? "bg-[var(--qio-raised)] text-[var(--qio-text)] font-medium shadow-xs"
-                    : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
-                }`}
+              <div key={item.id}
+                className={`flex shrink-0 items-center gap-0.5 rounded-[var(--qio-radius-sm)] transition-colors ${active ? "bg-[var(--qio-selection)] text-[var(--qio-text)]" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"}`}
               >
-                {item.id === "diff" || item.id === "files" ? <ShellIcon icon={Icon} /> : <Icon className="w-3.5 h-3.5 shrink-0" />}
-                <span>{item.label}</span>
-                {item.badge !== undefined && item.badge > 0 && (
-                  <span className="font-mono text-[10px] text-[var(--qio-accent)]">
-                    {item.badge}
-                  </span>
-                )}
-              </button>
+                <button
+                  ref={(node) => { if (node) tabButtons.current.set(id, node); else tabButtons.current.delete(id); }}
+                  type="button"
+                  aria-label={item.label}
+                  aria-pressed={active}
+                  onClick={() => { setAddOpen(false); selectSection(item.id); }}
+                  onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+                  onAuxClick={(event) => {
+                    if (event.button !== 1) return;
+                    event.preventDefault();
+                    closeSection(id);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-[var(--qio-radius-sm)] py-1 pl-2 pr-0.5 [@media(pointer:coarse)]:min-h-11 cursor-pointer ${shellIconFocus}`}
+                >
+                  {item.id === "diff" || item.id === "files" ? <ShellIcon icon={Icon} /> : <Icon aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />}
+                  <span>{item.label}</span>
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <span className="font-mono text-[10px] text-[var(--qio-accent)]">{item.badge}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={t(`Close ${item.label} section`, `关闭${item.label}分类`)}
+                  onClick={(event) => closeSection(id, event.detail === 0)}
+                  className={`mr-0.5 inline-flex size-5 shrink-0 [@media(pointer:coarse)]:size-11 items-center justify-center rounded-[var(--qio-radius-sm)] hover:bg-[color-mix(in_srgb,var(--qio-text)_18%,transparent)] cursor-pointer ${shellIconFocus}`}
+                >
+                  <X aria-hidden="true" className="size-3" />
+                </button>
+              </div>
             );
           })}
         </div>
+        <button
+          ref={addButton}
+          type="button"
+          aria-label={t("Open inspector section", "打开右栏项目")}
+          aria-expanded={addOpen}
+          onClick={() => setAddOpen((open) => !open)}
+          className={`inline-flex size-7 shrink-0 [@media(pointer:coarse)]:size-11 items-center justify-center rounded-[var(--qio-radius-sm)] hover:bg-[var(--qio-action-hover)] text-[var(--qio-secondary)] cursor-pointer ${shellIconFocus}`}
+        >
+          <Plus aria-hidden="true" className="size-4" />
+        </button>
+        {addOpen && (
+          <div ref={addOptions} role="group" aria-label={t("Inspector options", "右栏项目")}
+            className="absolute right-2 top-full z-20 mt-1 flex w-40 max-w-[calc(100%-1rem)] flex-col gap-0.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] p-1 shadow-[var(--qio-shadow-card)]"
+          >
+            {tabs.map(({ id, label, icon: Icon }) => (
+              <button key={id} type="button" onClick={() => {
+                pendingFocus.current = id;
+                setOpenSections((opened) => opened.includes(id) ? opened : [...opened, id]);
+                selectSection(id);
+                setAddOpen(false);
+              }}
+                className={`flex items-center gap-1.5 rounded-[var(--qio-radius-sm)] p-1.5 text-left text-[var(--qio-font-xs)] hover:bg-[var(--qio-action-hover)] cursor-pointer ${shellIconFocus}`}
+              >
+                <Icon aria-hidden="true" className="size-3.5" />{label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {onClose && (
           <button
@@ -134,10 +240,14 @@ export function ThreadDockPanel({
               dock={dock}
               restoredTabs={fileTabs.current.get(threadId)}
               onRememberTabs={rememberTabs}
+              fileExpanded={fileExpanded}
+              onFileExpandedChange={onFileExpandedChange}
             />
           </div>
         )}
-        {!snapshot ? (
+        {tab === null ? (
+          <p className="py-10 text-center text-[var(--qio-font-xs)] text-[var(--qio-muted)]">{t("Use + to open an inspector section.", "点击 + 打开右栏项目。")}</p>
+        ) : !snapshot ? (
           <div className="text-[var(--qio-font-xs)] text-[var(--qio-muted)] text-center py-10">
             {t("Select a thread to inspect workspace details.", "选择一个会话以查看工作区详情。")}
           </div>

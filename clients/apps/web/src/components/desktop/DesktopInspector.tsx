@@ -7,12 +7,24 @@ export interface DesktopInspectorProps {
   dock: UseThreadDockResult;
   role: DeviceRole | null;
   onClose: () => void;
+  visible?: boolean;
+  fileExpanded?: boolean;
+  onFileExpandedChange?: (expanded: boolean) => void;
 }
 
-export function DesktopInspector({ snapshot, dock, role, onClose }: DesktopInspectorProps) {
+export function DesktopInspector({ snapshot, dock, role, onClose, visible = true, fileExpanded, onFileExpandedChange }: DesktopInspectorProps) {
   return (
-    <aside className="w-[410px] xl:w-[460px] shrink-0 border-l border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] flex flex-col min-h-0">
-      <ThreadDockPanel snapshot={snapshot} dock={dock} role={role} onClose={onClose} />
+    <aside
+      hidden={!visible}
+      className={visible ? `border-l border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] flex flex-col min-h-0 min-w-0 ${fileExpanded ? "flex-1" : "w-[410px] xl:w-[460px] shrink-0"}` : "hidden"}
+      onKeyDown={(event) => {
+        if (!fileExpanded || event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onFileExpandedChange?.(false);
+      }}
+    >
+      <ThreadDockPanel snapshot={snapshot} dock={dock} role={role} onClose={onClose} onEmpty={onClose} visible={visible} fileExpanded={fileExpanded} onFileExpandedChange={onFileExpandedChange} />
     </aside>
   );
 }

@@ -12,7 +12,14 @@ import { ThreadRowMenu } from "../shared/ThreadRowMenu";
 import { QioQioWordmark } from "../ui/BrandMark";
 import { BubbleDivider, BubbleMenuRow, BubbleSectionLabel, FloatingPopover } from "../ui/FloatingMenu";
 
+export const DEFAULT_SIDEBAR_WIDTH = 264;
+const MIN_SIDEBAR_WIDTH = 210;
+const MAX_SIDEBAR_WIDTH = 380;
+const clampSidebarWidth = (width: number) => Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, width));
+
 export interface DesktopSidebarProps {
+  width?: number;
+  onWidthChange?: (width: number) => void;
   threads: RemoteThreadSummary[];
   activeThreadId: string | null;
   activeView?: "workspace" | "schedules" | "settings";
@@ -31,6 +38,8 @@ export interface DesktopSidebarProps {
 }
 
 export function DesktopSidebar({
+  width = DEFAULT_SIDEBAR_WIDTH,
+  onWidthChange,
   threads,
   activeThreadId,
   activeView = "workspace",
@@ -52,6 +61,8 @@ export function DesktopSidebar({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [range, setRange] = useState<{ anchor: string; end: string; scope: string } | null>(null);
+  const sidebarId = useId();
+  const drag = useRef<{ pointerId: number; x: number; width: number } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const archiveTrigger = useRef<HTMLButtonElement>(null);
   const archiveMenuItem = useRef<HTMLButtonElement>(null);
@@ -335,7 +346,7 @@ export function DesktopSidebar({
   };
 
   return (
-    <aside className="w-[264px] shrink-0 border-r border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] flex flex-col min-h-0 select-none">
+    <aside id={sidebarId} style={{ "--sidebar-width": `${width}px` } as React.CSSProperties} className="relative w-[264px] shrink-0 lg:w-[var(--sidebar-width)] border-r border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] flex flex-col min-h-0 select-none">
       {/* Top 48px Brand Header */}
       <div className="h-12 shrink-0 px-3.5 flex items-center justify-between gap-2">
         <div className="inline-flex items-center px-1 text-[var(--qio-text)]">
@@ -703,6 +714,42 @@ export function DesktopSidebar({
           )}
         </FloatingPopover>
       </div>
+      {onWidthChange && (
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-label={t("Resize session sidebar", "调整会话侧栏宽度")}
+          aria-controls={sidebarId}
+          aria-orientation="vertical"
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={MAX_SIDEBAR_WIDTH}
+          aria-valuenow={width}
+          className="absolute inset-y-0 -right-1 z-10 hidden w-2 cursor-col-resize touch-none hover:bg-[var(--qio-action-hover)] focus-visible:bg-[var(--qio-focus)] focus-visible:outline-none lg:block"
+          onPointerDown={(event) => {
+            if (event.button !== 0 || drag.current) return;
+            event.currentTarget.setPointerCapture(event.pointerId);
+            drag.current = { pointerId: event.pointerId, x: event.clientX, width };
+          }}
+          onPointerMove={(event) => {
+            const start = drag.current;
+            if (start?.pointerId !== event.pointerId) return;
+            onWidthChange(clampSidebarWidth(start.width + event.clientX - start.x));
+          }}
+          onLostPointerCapture={() => { drag.current = null; }}
+          onKeyDown={(event) => {
+            const widths: Partial<Record<string, number>> = {
+              ArrowLeft: width - 10,
+              ArrowRight: width + 10,
+              Home: MIN_SIDEBAR_WIDTH,
+              End: MAX_SIDEBAR_WIDTH,
+            };
+            const next = widths[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            onWidthChange(clampSidebarWidth(next));
+          }}
+        />
+      )}
     </aside>
   );
 }

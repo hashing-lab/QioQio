@@ -115,20 +115,21 @@ export function WebTerminalDrawer({
     >
       <div className="min-h-10 shrink-0 px-2 py-1 border-b border-[var(--qio-line-subtle)] flex items-center justify-between gap-2 bg-[var(--qio-surface)]">
         <div className="flex items-center gap-2 min-w-0">
-          <div className="flex h-7 min-w-0 items-center gap-1.5 rounded-md bg-[var(--qio-hover)] px-2 text-[var(--qio-text)]">
+          <div
+            title={session.cwd || undefined}
+            className="flex h-7 min-w-0 items-center gap-1.5 rounded-[var(--qio-radius-sm)] bg-[var(--qio-selection)] px-2 text-[var(--qio-text)]"
+          >
             <TerminalIcon className="size-3.5 text-[var(--qio-muted)] shrink-0" />
             <span className="truncate text-xs font-medium tracking-tight">
               {t("Host Terminal", "宿主机终端")}
             </span>
           </div>
           {session.shell && (
-            <span className="hidden sm:inline font-mono text-[11px] text-[var(--qio-muted)] shrink-0">
+            <span
+              title={session.shell}
+              className="hidden max-w-[min(12rem,28vw)] truncate font-mono text-[11px] text-[var(--qio-muted)] sm:block"
+            >
               {session.shell}
-            </span>
-          )}
-          {session.cwd && (
-            <span className="hidden sm:block min-w-0 font-mono text-[11px] text-[var(--qio-muted)] truncate" title={session.cwd}>
-              {session.cwd}
             </span>
           )}
           <span className="hidden lg:inline-flex items-center gap-1 text-[var(--qio-muted)] text-[10px] shrink-0">

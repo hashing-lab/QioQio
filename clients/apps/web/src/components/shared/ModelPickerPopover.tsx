@@ -90,18 +90,19 @@ export function ModelPickerPopover({
           disabled={disabled}
           onClick={toggle}
           aria-label={t("Model", "模型")}
+          title={active?.label || undefined}
           aria-expanded={open}
-          className={`h-[var(--qio-control-compact-h)] px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[length:var(--qio-font-xs)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] disabled:opacity-45 ${
+          className={`h-[var(--qio-control-compact-h)] px-1.5 sm:px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 sm:gap-1.5 text-[length:var(--qio-font-xs)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] disabled:opacity-45 ${
             open
               ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
               : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
           }`}
         >
           <Cpu className="w-3.5 h-3.5 shrink-0 opacity-85" />
-          <span className="truncate max-w-[105px] sm:max-w-[160px] font-medium">
+          <span className="truncate max-w-[48px] min-[360px]:max-w-[76px] sm:max-w-[160px] font-medium">
             {active?.label ?? (value || t("Select Model", "选择模型"))}
           </span>
-          <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
+          <ChevronDown aria-hidden="true" className="hidden min-[360px]:block w-3 h-3 shrink-0 opacity-70" />
         </button>
       )}
     >

@@ -61,16 +61,29 @@ export function SettingsView({
   }, []);
 
   const navItems: Array<{ id: WebSettingsTab; label: string; icon: typeof Palette }> = [
-    { id: "preferences", label: t("Preferences", "偏好设置"), icon: Palette },
+    { id: "preferences", label: compact ? t("Preferences", "偏好设置") : t("General", "通用"), icon: Palette },
     { id: "models", label: t("Models", "模型"), icon: Cpu },
     { id: "extensions", label: t("Extensions", "扩展"), icon: Bot },
     { id: "modules", label: t("Modules", "模块"), icon: Puzzle },
     { id: "system", label: t("System", "系统与设备"), icon: Server },
   ];
 
-  const filteredNav = navQuery.trim()
-    ? navItems.filter((i) => i.label.toLowerCase().includes(navQuery.trim().toLowerCase()))
+  const sectionKeywords: Record<WebSettingsTab, string> = {
+    preferences: "general appearance theme language layout 通用 外观 主题 语言 布局",
+    models: "models providers 模型 供应商",
+    extensions: "extensions integrations 扩展 集成",
+    modules: "modules plugins 模块 插件",
+    system: "system runtime devices environment 系统 运行 设备 环境 自检",
+  };
+  const search = navQuery.trim().toLowerCase();
+  const filteredNav = search
+    ? navItems.filter((i) => `${i.label.toLowerCase()} ${sectionKeywords[i.id]}`.includes(search))
     : navItems;
+  const navGroups: Array<{ id: string; label: string; tabs: WebSettingsTab[] }> = [
+    { id: "preferences", label: t("Preferences", "偏好"), tabs: ["preferences"] },
+    { id: "capabilities", label: t("Capabilities", "能力"), tabs: ["models", "extensions", "modules"] },
+    { id: "runtime", label: t("Runtime", "运行"), tabs: ["system"] },
+  ];
 
   return (
     <div className="flex-1 min-h-0 flex flex-col sm:flex-row bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
@@ -124,24 +137,35 @@ export function SettingsView({
                 {t("No matching settings.", "没有匹配的设置项")}
               </p>
             )}
-            {filteredNav.map((item) => {
-              const Icon = item.icon;
-              const active = tab === item.id;
+            {navGroups.map((group) => {
+              const items = filteredNav.filter((item) => group.tabs.includes(item.id));
+              if (!items.length) return null;
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTab(item.id)}
-                  aria-current={active ? "page" : undefined}
-                  className={`w-full h-8 px-2.5 rounded-[var(--qio-radius-md)] flex items-center gap-2 text-[length:var(--qio-font-sm)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
-                    active
-                      ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
-                      : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </button>
+                <section key={group.id} aria-label={group.label} className="space-y-0.5 pb-2">
+                  <h2 className="px-2.5 pb-0.5 pt-1 text-[length:var(--qio-font-micro)] font-medium text-[var(--qio-muted)]">
+                    {group.label}
+                  </h2>
+                  {items.map((item) => {
+                    const Icon = item.icon;
+                    const active = tab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setTab(item.id)}
+                        aria-current={active ? "page" : undefined}
+                        className={`w-full h-8 px-2.5 rounded-[var(--qio-radius-md)] flex items-center gap-2 text-[length:var(--qio-font-sm)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
+                          active
+                            ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
+                            : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </section>
               );
             })}
           </nav>
@@ -205,8 +229,8 @@ export function SettingsView({
           </header>
         )}
 
-        <div className="flex-1 min-h-0 overflow-y-auto qio-scrollbar p-4 sm:p-6">
-          <div className="max-w-[740px] mx-auto">
+        <div className={`flex-1 min-h-0 overflow-y-auto qio-scrollbar ${compact ? "p-4 sm:p-6" : "px-6 py-6 min-[1050px]:px-10"}`}>
+          <div className={compact ? "max-w-[740px] mx-auto" : "max-w-[940px] mx-auto"}>
             {tab === "preferences" && (
               <div className="space-y-5 text-[var(--qio-font-xs)]">
                 <section className="space-y-2.5">

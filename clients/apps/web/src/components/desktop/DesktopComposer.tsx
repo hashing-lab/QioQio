@@ -375,7 +375,8 @@ export function DesktopComposer({
                 {agentOptions.length > 1 && (
                   <FloatingSelect
                     ariaLabel={t("Agent Runtime", "代理运行时")}
-                    maxLabelWidthClass="max-w-[70px] sm:max-w-[140px]"
+                    compactOnNarrow
+                    maxLabelWidthClass="max-w-[48px] min-[360px]:max-w-[62px] sm:max-w-[140px]"
                     disabled={!canInteract}
                     value={normalizeAgentValue(summary?.agent_backend)}
                     options={agentOptions}
@@ -386,7 +387,8 @@ export function DesktopComposer({
 
                 <FloatingSelect
                   ariaLabel={t("Scenario", "场景")}
-                  maxLabelWidthClass="max-w-[68px] sm:max-w-[140px]"
+                  compactOnNarrow
+                  maxLabelWidthClass="max-w-[48px] min-[360px]:max-w-[62px] sm:max-w-[140px]"
                   disabled={!canInteract}
                   value={summary?.scenario ?? catalog?.default_scenario ?? "minimal"}
                   options={scenarioOptions}
@@ -396,6 +398,7 @@ export function DesktopComposer({
 
                 <FloatingSelect
                   ariaLabel={t("Work Mode", "执行挡位")}
+                  compactOnNarrow
                   disabled={!canInteract}
                   value={summary?.work_mode ?? "act"}
                   options={modeOptions}
@@ -414,6 +417,7 @@ export function DesktopComposer({
 
                 <FloatingSelect
                   ariaLabel={t("Reasoning Effort", "推理强度")}
+                  compactOnNarrow
                   disabled={!canInteract}
                   value={summary?.reasoning_effort ?? "high"}
                   options={effortOptions}

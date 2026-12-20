@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import type { UseQioConnectionResult } from "@qioqio/client-core";
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import {
@@ -25,6 +26,7 @@ export interface DesktopHeaderProps {
   pendingApprovalCount: number;
   diffCount: number;
   showInspector: boolean;
+  inspectorToggleRef?: Ref<HTMLButtonElement>;
   showTerminal: boolean;
   terminalActive: boolean;
   onShowSidebar: () => void;
@@ -45,6 +47,7 @@ export function DesktopHeader({
   pendingApprovalCount,
   diffCount,
   showInspector,
+  inspectorToggleRef,
   showTerminal,
   terminalActive,
   onShowSidebar,
@@ -237,6 +240,8 @@ export function DesktopHeader({
 
         <button
           type="button"
+          ref={inspectorToggleRef}
+          aria-expanded={showInspector}
           onClick={onToggleInspector}
           title={t("Toggle Right Sidebar", "切换右侧检视栏")}
           aria-label={t("Toggle Right Sidebar", "切换右侧检视栏")}

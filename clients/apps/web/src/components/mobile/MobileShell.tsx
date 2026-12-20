@@ -341,6 +341,7 @@ export function MobileShell({ client, onCycleLayout }: MobileShellProps) {
       ) : (
         <>
           <TimelineList
+            key={threadId}
             items={activeThread.snapshot?.timeline ?? []}
             isLoading={activeThread.isLoading}
             role={connection.role}

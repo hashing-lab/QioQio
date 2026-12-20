@@ -9,7 +9,7 @@ import {
   useWorkspace,
 } from "@qioqio/client-core";
 import { SquarePen } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { SchedulesView } from "../schedules/SchedulesView";
 import { SettingsView } from "../settings/SettingsView";
@@ -23,7 +23,7 @@ import { CommandPalette } from "./CommandPalette";
 import { DesktopComposer } from "./DesktopComposer";
 import { DesktopHeader } from "./DesktopHeader";
 import { DesktopInspector } from "./DesktopInspector";
-import { DesktopSidebar } from "./DesktopSidebar";
+import { DEFAULT_SIDEBAR_WIDTH, DesktopSidebar } from "./DesktopSidebar";
 import { NewThreadDialog } from "./NewThreadDialog";
 
 export interface DesktopShellProps {
@@ -51,8 +51,19 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
   const [primaryView, setPrimaryView] = useState<"workspace" | "schedules" | "settings">(
     "workspace"
   );
+  const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
+  const inspectorToggle = useRef<HTMLButtonElement>(null);
+  function closeInspector() {
+    setShowInspector(false);
+    inspectorToggle.current?.focus({ preventScroll: true });
+  }
+  const [expandedInspectorThread, setExpandedInspectorThread] = useState<string | null>(null);
+  const inspectorExpanded = Boolean(showInspector && threadId && expandedInspectorThread === threadId);
+  useEffect(() => {
+    setExpandedInspectorThread(null);
+  }, [threadId, showInspector, primaryView]);
   const [showTerminal, setShowTerminal] = useState(false);
   const [showToolLogsExpanded, setShowToolLogsExpanded] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -137,6 +148,8 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
     <div className="h-[100dvh] flex bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
       {sidebarOpen && (
         <DesktopSidebar
+          width={sidebarWidth}
+          onWidthChange={setSidebarWidth}
           threads={workspace.threads}
           activeThreadId={activeThread.activeThreadId}
           activeView={primaryView}
@@ -173,6 +186,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
             pendingApprovalCount={workspace.pendingApprovals.length}
             diffCount={diffCount}
             showInspector={showInspector}
+            inspectorToggleRef={inspectorToggle}
             showTerminal={showTerminal}
             terminalActive={terminal.session.status === "open"}
             onShowSidebar={() => setSidebarOpen(true)}
@@ -191,7 +205,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
           <BannerBar banner={connection.banner} onDismiss={connection.clearBanner} />
 
           <div className="flex-1 flex min-h-0">
-            <main className="flex-1 flex flex-col min-w-0 min-h-0">
+            <main className={inspectorExpanded ? "hidden" : "flex-1 flex flex-col min-w-0 min-h-0"}>
               {!activeThread.activeThreadId ? (
                 <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-4">
                   <div className="w-12 h-12 rounded-2xl bg-[var(--qio-accent-soft)] text-[var(--qio-accent)] inline-flex items-center justify-center">
@@ -241,6 +255,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
               ) : (
                 <>
                   <TimelineList
+                    key={threadId}
                     items={timeline}
                     isLoading={activeThread.isLoading}
                     role={connection.role}
@@ -281,14 +296,15 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
               />
             </main>
 
-            {showInspector && (
-              <DesktopInspector
-                snapshot={activeThread.snapshot}
-                dock={dock}
-                role={connection.role}
-                onClose={() => setShowInspector(false)}
-              />
-            )}
+            <DesktopInspector
+              visible={showInspector}
+              snapshot={activeThread.snapshot}
+              dock={dock}
+              role={connection.role}
+              fileExpanded={inspectorExpanded}
+              onFileExpandedChange={(expanded) => setExpandedInspectorThread(expanded ? threadId : null)}
+              onClose={closeInspector}
+            />
           </div>
         </div>
       )}

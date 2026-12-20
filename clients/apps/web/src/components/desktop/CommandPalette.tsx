@@ -1,6 +1,6 @@
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import { Command } from "cmdk";
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Archive, Columns2, MessageSquare, Plus, RefreshCw, Smartphone, Wrench } from "lucide-react";
 
 export interface CommandPaletteProps {
@@ -34,6 +34,24 @@ function OpenCommandPalette({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+
+  const [modifiers, setModifiers] = useState({ ctrl: false, shift: false });
+  useLayoutEffect(() => {
+    function update(event: KeyboardEvent) {
+      const ctrl = event.ctrlKey && !event.metaKey;
+      const shift = event.shiftKey;
+      setModifiers((previous) => previous.ctrl === ctrl && previous.shift === shift ? previous : { ctrl, shift });
+    }
+    function reset() { setModifiers({ ctrl: false, shift: false }); }
+    window.addEventListener("keydown", update, true);
+    window.addEventListener("keyup", update, true);
+    window.addEventListener("blur", reset);
+    return () => {
+      window.removeEventListener("keydown", update, true);
+      window.removeEventListener("keyup", update, true);
+      window.removeEventListener("blur", reset);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -80,7 +98,7 @@ function OpenCommandPalette({
     <dialog
       ref={dialogRef}
       aria-label="QioQio Command Palette"
-      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-start justify-center border-0 bg-black/45 px-4 pt-20 open:flex"
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-start justify-center border-0 bg-black/45 px-4 py-3 sm:pt-[min(5rem,12dvh)] open:flex"
       onClick={(event) => { if (event.target === event.currentTarget) onOpenChange(false); }}
       onCancel={(event) => {
         event.preventDefault();
@@ -96,18 +114,18 @@ function OpenCommandPalette({
       }}
     >
       <div
-        className="w-full max-w-lg rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-2xl overflow-hidden"
+        className="min-h-0 max-h-full w-full max-w-lg flex flex-col rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <Command label="QioQio Command Palette" className="w-full">
-          <div className="border-b border-[var(--qio-line)] px-3 py-2.5">
+        <Command label="QioQio Command Palette" className="flex min-h-0 w-full flex-col">
+          <div className="shrink-0 border-b border-[var(--qio-line)] px-3 py-2.5">
             <Command.Input
               ref={searchRef}
               placeholder="Type a command or search threads…"
               className="w-full bg-transparent text-sm text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
             />
           </div>
-          <Command.List ref={listRef} className="max-h-80 overflow-y-auto overscroll-y-contain qio-scrollbar p-2 text-xs">
+          <Command.List ref={listRef} className="min-h-0 max-h-80 overflow-y-auto overscroll-y-contain qio-scrollbar p-2 text-xs">
             <Command.Empty className="py-6 text-center text-[var(--qio-muted)]">
               No matching commands.
             </Command.Empty>
@@ -128,7 +146,7 @@ function OpenCommandPalette({
                   <RefreshCw className="w-4 h-4 text-[var(--qio-accent)]" />
                   <span>Cycle Work Mode (act / plan / auto)</span>
                 </span>
-                <kbd className="font-mono text-[10px] text-[var(--qio-muted)]">Shift+Tab</kbd>
+                <kbd aria-hidden={!modifiers.shift} className={`shrink-0 font-mono text-[10px] text-[var(--qio-muted)] ${modifiers.shift ? "" : "invisible"}`}>Shift+Tab</kbd>
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(onToggleToolLogs)}
@@ -138,7 +156,7 @@ function OpenCommandPalette({
                   <Wrench className="w-4 h-4 text-[var(--qio-secondary)]" />
                   <span>Toggle Expanded Tool Logs</span>
                 </span>
-                <kbd className="font-mono text-[10px] text-[var(--qio-muted)]">Ctrl+O</kbd>
+                <kbd aria-hidden={!modifiers.ctrl} className={`shrink-0 font-mono text-[10px] text-[var(--qio-muted)] ${modifiers.ctrl ? "" : "invisible"}`}>Ctrl+O</kbd>
               </Command.Item>
               <Command.Item
                 onSelect={() => runAndClose(onToggleInspector)}
