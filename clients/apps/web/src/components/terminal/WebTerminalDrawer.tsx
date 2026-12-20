@@ -10,7 +10,7 @@ import {
   Power,
   ShieldAlert,
   Terminal as TerminalIcon,
-  X,
+  ChevronDown,
 } from "lucide-react";
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
@@ -105,28 +105,33 @@ export function WebTerminalDrawer({
       ? "h-[380px]"
       : "h-[236px]";
 
+  const focusClass = "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--qio-focus)]";
+  const iconButtonClass = `shrink-0 inline-flex items-center justify-center rounded-[var(--qio-radius-md)] text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] active:bg-[var(--qio-selection)] cursor-pointer ${compact ? "size-11" : "size-7 pointer-coarse:size-11"} ${focusClass}`;
+
   const content = (
     <section
       aria-label={t("Host Terminal", "宿主机终端")}
-      className={`flex flex-col border-t border-[var(--qio-line)] bg-[#111419] text-[#E8ECF2] shrink-0 ${heightClass}`}
+      className={`flex flex-col border-t border-[var(--qio-line)] bg-[var(--qio-canvas)] text-[var(--qio-text)] shrink-0 ${heightClass}`}
     >
-      <div className="h-9 shrink-0 px-3 border-b border-white/10 flex items-center justify-between gap-2 bg-[#161A21]">
+      <div className="min-h-10 shrink-0 px-2 py-1 border-b border-[var(--qio-line-subtle)] flex items-center justify-between gap-2 bg-[var(--qio-surface)]">
         <div className="flex items-center gap-2 min-w-0">
-          <TerminalIcon className="w-3.5 h-3.5 text-[#78B4E5] shrink-0" />
-          <span className="text-[12px] font-semibold tracking-tight shrink-0">
-            {t("Host Terminal", "宿主机终端")}
-          </span>
+          <div className="flex h-7 min-w-0 items-center gap-1.5 rounded-md bg-[var(--qio-hover)] px-2 text-[var(--qio-text)]">
+            <TerminalIcon className="size-3.5 text-[var(--qio-muted)] shrink-0" />
+            <span className="truncate text-xs font-medium tracking-tight">
+              {t("Host Terminal", "宿主机终端")}
+            </span>
+          </div>
           {session.shell && (
-            <span className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[10.5px] text-[#9BC7EC] shrink-0">
+            <span className="hidden sm:inline font-mono text-[11px] text-[var(--qio-muted)] shrink-0">
               {session.shell}
             </span>
           )}
           {session.cwd && (
-            <span className="font-mono text-[11px] text-white/55 truncate" title={session.cwd}>
+            <span className="hidden sm:block min-w-0 font-mono text-[11px] text-[var(--qio-muted)] truncate" title={session.cwd}>
               {session.cwd}
             </span>
           )}
-          <span className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono text-[10px] shrink-0">
+          <span className="hidden lg:inline-flex items-center gap-1 text-[var(--qio-muted)] text-[10px] shrink-0">
             <Lock className="w-2.5 h-2.5" />
             Admin · Redacted
           </span>
@@ -137,7 +142,7 @@ export function WebTerminalDrawer({
             <button
               type="button"
               onClick={() => void terminal.open(compact ? 72 : 108, compact ? 20 : 26)}
-              className="h-6 px-2 rounded bg-[#326DA0] hover:bg-[#3B7DB5] text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
+              className={`h-7 px-2 rounded-md bg-[var(--qio-accent-soft)] text-[var(--qio-text)] hover:bg-[var(--qio-hover)] text-xs inline-flex items-center gap-1 cursor-pointer ${focusClass}`}
             >
               <Play className="w-3 h-3" />
               <span>{t("Start", "启动")}</span>
@@ -149,7 +154,7 @@ export function WebTerminalDrawer({
               onClick={() => void terminal.close()}
               title={t("Terminate shell", "终止终端进程")}
               aria-label={t("Terminate shell", "终止终端进程")}
-              className="h-6 px-2 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+              className={`${iconButtonClass} sm:w-auto sm:px-2 sm:gap-1 text-xs hover:text-[var(--qio-danger)]`}
             >
               <Power className="w-3 h-3" />
               <span className="hidden sm:inline">{t("Kill", "终止")}</span>
@@ -160,7 +165,7 @@ export function WebTerminalDrawer({
             onClick={terminal.clear}
             title={t("Clear output", "清空输出")}
             aria-label={t("Clear output", "清空输出")}
-            className="w-6 h-6 rounded hover:bg-white/10 text-white/70 inline-flex items-center justify-center cursor-pointer"
+            className={iconButtonClass}
           >
             <Eraser className="w-3.5 h-3.5" />
           </button>
@@ -169,8 +174,9 @@ export function WebTerminalDrawer({
               type="button"
               onClick={() => setExpanded((e) => !e)}
               title={expanded ? t("Compact height", "收起高度") : t("Expand height", "展开高度")}
-              aria-label={expanded ? t("Compact height", "收起高度") : t("Expand height", "展开高度")}
-              className="w-6 h-6 rounded hover:bg-white/10 text-white/70 inline-flex items-center justify-center cursor-pointer"
+              aria-label={t("Expand terminal height", "展开终端高度")}
+              aria-pressed={expanded}
+              className={`${iconButtonClass} aria-pressed:bg-[var(--qio-selection)] aria-pressed:text-[var(--qio-text)]`}
             >
               {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
             </button>
@@ -180,20 +186,20 @@ export function WebTerminalDrawer({
             onClick={onClose}
             title={t("Hide Terminal", "隐藏终端")}
             aria-label={t("Hide Terminal", "隐藏终端")}
-            className="w-6 h-6 rounded hover:bg-white/10 text-white/70 inline-flex items-center justify-center cursor-pointer"
+            className={iconButtonClass}
           >
-            <X className="w-3.5 h-3.5" />
+            <ChevronDown aria-hidden="true" className="size-3.5" />
           </button>
         </div>
       </div>
 
       {!isAdmin ? (
         <div className="flex-1 flex flex-col items-center justify-center p-5 text-center gap-2">
-          <ShieldAlert className="w-6 h-6 text-amber-400" />
-          <div className="text-[13px] font-medium text-white">
+          <ShieldAlert className="w-6 h-6 text-[var(--qio-warning)]" />
+          <div className="text-[13px] font-medium">
             {t("Host Terminal requires Admin device role", "宿主机终端仅限 Admin 角色设备使用")}
           </div>
-          <p className="text-[11.5px] text-white/60 max-w-md">
+          <p className="text-xs text-[var(--qio-muted)] max-w-md">
             {t(
               `Current paired role is "${role ?? "viewer"}". Promote this device to Admin in QioQio Desktop or Settings -> Devices to open a controlled workspace shell.`,
               `当前设备角色为「${role ?? "viewer"}」。请在 QioQio 桌面端或「设置 → 已配对设备」中提升为 Admin 角色后启用。`
@@ -201,7 +207,7 @@ export function WebTerminalDrawer({
           </p>
         </div>
       ) : !threadId ? (
-        <div className="flex-1 flex items-center justify-center text-[12px] text-white/55">
+        <div className="flex-1 flex items-center justify-center px-5 text-center text-xs text-[var(--qio-muted)]">
           {t("Select a thread to open a shell in its workspace.", "选择一个会话以在其工作目录打开终端。")}
         </div>
       ) : (
@@ -210,7 +216,7 @@ export function WebTerminalDrawer({
             ref={viewportRef}
             tabIndex={0}
             onKeyDown={handleKeyCapture}
-            className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[12px] leading-[1.45] whitespace-pre-wrap break-all outline-none focus:ring-1 focus:ring-[#78B4E5]/40 select-text"
+            className="min-h-0 flex-1 overflow-y-auto bg-[#111419] text-[#E8ECF2] px-3 py-2 font-mono text-[12px] leading-[1.45] whitespace-pre-wrap break-all outline-none focus:ring-1 focus:ring-[#78B4E5]/40 select-text"
           >
             {session.status === "opening" && !session.output && (
               <span className="text-white/50">{t("Spawning workspace PTY…", "正在工作目录启动受控终端…")}</span>
@@ -237,15 +243,15 @@ export function WebTerminalDrawer({
             )}
           </div>
 
-          <div className="shrink-0 px-2.5 py-1.5 border-t border-white/10 bg-[#161A21] flex flex-wrap items-center gap-1.5">
-            <div className="flex items-center gap-1 overflow-x-auto">
+          <div className="shrink-0 px-2.5 py-1.5 border-t border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] flex flex-wrap items-center gap-1.5">
+            <div className="flex max-w-full items-center gap-1 overflow-x-auto">
               {QUICK_KEYS.map((k) => (
                 <button
                   key={k.label}
                   type="button"
                   disabled={session.status !== "open"}
                   onClick={() => void terminal.sendInput(k.seq)}
-                  className="min-h-[28px] px-2 rounded bg-white/10 hover:bg-white/15 disabled:opacity-40 font-mono text-[11px] text-white/90 cursor-pointer shrink-0"
+                  className={`min-h-7 px-2 rounded-md border border-[var(--qio-line-subtle)] hover:bg-[var(--qio-hover)] disabled:opacity-40 font-mono text-[11px] text-[var(--qio-text)] cursor-pointer shrink-0 ${focusClass}`}
                 >
                   {k.label}
                 </button>
@@ -264,13 +270,13 @@ export function WebTerminalDrawer({
                 disabled={session.status !== "open"}
                 onChange={(e) => setCmdDraft(e.target.value)}
                 placeholder={t("Type command and press Enter…", "输入命令并回车发送…")}
-                className="flex-1 h-7 px-2.5 rounded bg-black/40 border border-white/15 text-[12px] font-mono text-white placeholder:text-white/40 focus:outline-none focus:border-[#78B4E5]"
+                className="min-w-0 flex-1 h-7 px-2.5 rounded-md bg-[var(--qio-canvas)] border border-[var(--qio-line)] text-xs font-mono placeholder:text-[var(--qio-muted)] focus:outline-none focus:border-[var(--qio-accent)]"
               />
               <button
                 type="submit"
                 disabled={session.status !== "open"}
                 aria-label={t("Send line", "发送命令")}
-                className="h-7 px-2.5 rounded bg-[#326DA0] hover:bg-[#3B7DB5] disabled:opacity-40 text-white inline-flex items-center justify-center cursor-pointer"
+                className={`h-7 px-2.5 rounded-md bg-[var(--qio-accent-soft)] hover:bg-[var(--qio-hover)] disabled:opacity-40 inline-flex items-center justify-center cursor-pointer ${focusClass}`}
               >
                 <CornerDownLeft className="w-3.5 h-3.5" />
               </button>
@@ -285,7 +291,7 @@ export function WebTerminalDrawer({
     return (
       <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/50 backdrop-blur-[1px]">
         <div className="flex-1" onClick={onClose} />
-        <div className="rounded-t-2xl overflow-hidden shadow-2xl pb-[env(safe-area-inset-bottom)] bg-[#161A21]">
+        <div className="rounded-t-2xl overflow-hidden shadow-2xl pb-[env(safe-area-inset-bottom)] bg-[var(--qio-surface)]">
           {content}
         </div>
       </div>

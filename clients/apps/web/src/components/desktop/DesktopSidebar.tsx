@@ -1,10 +1,11 @@
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import {
-  Archive, ArrowUpDown, CalendarClock, Check, ChevronDown, ChevronRight, Folder, Globe,
-  Layers, Palette, PanelLeftClose, Pin, Search, Settings, ShieldAlert, SquarePen, X,
+  Activity, Archive, ArrowUpDown, CalendarClock, Check, CircleHelp, ChevronDown, ChevronRight, Folder, Globe,
+  Layers, Palette, PanelLeft, Pin, Search, Settings, ShieldAlert, SquarePen, X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { ShellIcon, shellIconFocus } from "../ui/ShellIcon";
 import { useUiPrefs, WEB_THEME_OPTIONS } from "../../hooks/useThemeAndLocale";
 import { ConversationConfirmation } from "../shared/ConversationConfirmation";
 import { ThreadRowMenu } from "../shared/ThreadRowMenu";
@@ -192,11 +193,21 @@ export function DesktopSidebar({
     setRenamingId(null);
   };
 
+  const statusPrefix = useId();
+
   const renderRow = (thread: RemoteThreadSummary) => {
     const active = thread.id === activeThreadId;
     const canRangeSelect = canInteract && !thread.archived;
     const rangeSelected = selectedIds.has(thread.id);
     const hasPending = thread.pending_approval_count > 0;
+    const status = hasPending
+      ? { icon: CircleHelp, label: t("Pending approval", "待审批"), color: "text-[var(--qio-warning)]" }
+      : thread.is_streaming
+        ? { icon: Activity, label: t("Running", "运行中"), color: "text-[var(--qio-accent)]" }
+        : thread.unread && !active
+          ? { icon: null, label: t("Unread update", "有新动态"), color: "bg-[var(--qio-accent)]" }
+          : null;
+    const statusId = `${statusPrefix}-${thread.id}`;
     const isRenaming = renamingId === thread.id;
 
     if (isRenaming) {
@@ -249,6 +260,7 @@ export function DesktopSidebar({
           type="button"
           data-thread-target={thread.id}
           aria-current={active ? "true" : undefined}
+          aria-describedby={status ? statusId : undefined}
           aria-pressed={canRangeSelect && selectedIds.size > 0 ? rangeSelected : undefined}
           onClick={(event) => {
             if (canRangeSelect && event.shiftKey) {
@@ -278,27 +290,18 @@ export function DesktopSidebar({
           }}
           className="min-w-0 flex-1 text-left flex items-center gap-2 rounded-[var(--qio-radius-sm)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
         >
-          {hasPending ? (
-            <span
-              className="w-1.5 h-1.5 rounded-full bg-[var(--qio-warning)] shrink-0"
-              title={t("Pending approval", "待审批")}
-            />
-          ) : thread.is_streaming ? (
-            <span
-              className="w-1.5 h-1.5 rounded-full bg-[var(--qio-accent)] animate-pulse shrink-0"
-              title={t("Running", "运行中")}
-            />
-          ) : thread.unread && !active ? (
-            <span
-              className="w-1.5 h-1.5 rounded-full bg-[var(--qio-accent)] shrink-0"
-              title={t("Unread update", "有新动态")}
-            />
-          ) : null}
+          {status && (
+            <span className="inline-flex size-3.5 shrink-0 items-center justify-center" title={status.label}>
+              {status.icon ? <ShellIcon icon={status.icon} className={status.color} /> :
+                <span aria-hidden="true" className={`size-1.5 rounded-full ${status.color}`} />}
+            </span>
+          )}
           <span className="text-[var(--qio-font-sm)] truncate">
             {thread.title || t("Untitled thread", "未命名对话")}
           </span>
         </button>
 
+        {status && <span id={statusId} hidden>{status.label}</span>}
         <div className="flex items-center gap-0.5 shrink-0">
           {rangeSelected && <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--qio-accent)]" />}
           {hasPending ? (
@@ -342,20 +345,21 @@ export function DesktopSidebar({
           <button
             type="button"
             onClick={onOpenSearch}
-            title={t("Search QioQio (Ctrl+K)", "搜索 QioQio (Ctrl+K)")}
+            title={t("Search QioQio (Ctrl/⌘+K)", "搜索 QioQio (Ctrl/⌘+K)")}
             aria-label={t("Search", "搜索")}
-            className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+            aria-keyshortcuts="Control+K Meta+K"
+            className={`w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer ${shellIconFocus}`}
           >
-            <Search className="w-[15px] h-[15px]" />
+            <ShellIcon icon={Search} />
           </button>
           <button
             type="button"
             onClick={onCollapse}
             title={t("Hide Sidebar", "隐藏侧边栏")}
             aria-label={t("Hide Sidebar", "隐藏侧边栏")}
-            className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+            className={`w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer ${shellIconFocus}`}
           >
-            <PanelLeftClose className="w-[15px] h-[15px]" />
+            <ShellIcon icon={PanelLeft} />
           </button>
         </div>
       </div>
@@ -366,16 +370,13 @@ export function DesktopSidebar({
           type="button"
           disabled={!canInteract}
           onClick={onOpenNewThread}
-          className="w-full h-9 px-3 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] hover:bg-[var(--qio-hover)] disabled:opacity-45 transition-colors flex items-center justify-between cursor-pointer"
+          className={`w-full h-9 px-3 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] hover:bg-[var(--qio-hover)] disabled:opacity-45 transition-colors flex items-center justify-between cursor-pointer ${shellIconFocus}`}
         >
           <span className="inline-flex items-center gap-2.5 min-w-0">
-            <SquarePen className="w-[15px] h-[15px] text-[var(--qio-accent)] shrink-0" />
+            <ShellIcon icon={SquarePen} className="text-[var(--qio-accent)]" />
             <span className="text-[var(--qio-font-sm)] font-semibold text-[var(--qio-text)] truncate">
               {t("New Thread", "新对话")}
             </span>
-          </span>
-          <span className="text-[var(--qio-font-micro)] font-mono text-[var(--qio-muted)]">
-            ⌘K
           </span>
         </button>
 
@@ -639,9 +640,9 @@ export function DesktopSidebar({
           <button
             type="button"
             onClick={onOpenSettings}
-            className="flex-1 h-8 px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-2 text-[var(--qio-font-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+            className={`flex-1 h-8 px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-2 text-[var(--qio-font-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer ${shellIconFocus}`}
           >
-            <Settings className="w-4 h-4 shrink-0" />
+            <ShellIcon icon={Settings} />
             <span className="truncate font-medium">{t("Settings", "设置")}</span>
           </button>
         )}

@@ -3,13 +3,14 @@ import type { DeviceRole, RemoteThreadSnapshot } from "@qioqio/protocol";
 import {
   Activity,
   CheckSquare,
-  FileDiff,
-  FolderTree,
+  Diff,
+  FolderOpen,
   GitFork,
   Layers,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ShellIcon, shellIconFocus } from "../ui/ShellIcon";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { BlackboardDockTab } from "./BlackboardDockTab";
 import { FilesDockTab, type FileTabSnapshot } from "./FilesDockTab";
@@ -66,11 +67,11 @@ export function ThreadDockPanel({
   const tabs: Array<{
     id: DockTabId;
     label: string;
-    icon: typeof FileDiff;
+    icon: typeof Diff;
     badge?: number;
   }> = [
-    { id: "diff", label: t("Diff", "变更"), icon: FileDiff, badge: snapshot?.diffs.length ?? 0 },
-    { id: "files", label: t("Files", "文件"), icon: FolderTree },
+    { id: "diff", label: t("Diff", "变更"), icon: Diff, badge: snapshot?.diffs.length ?? 0 },
+    { id: "files", label: t("Files", "文件"), icon: FolderOpen },
     { id: "blackboard", label: t("Board", "黑板"), icon: Layers, badge: dock.blackboard.length },
     { id: "tasks", label: t("Tasks", "任务"), icon: CheckSquare, badge: dock.tasks.length },
     { id: "tree", label: t("Tree", "事件树"), icon: GitFork },
@@ -94,13 +95,13 @@ export function ThreadDockPanel({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-[var(--qio-radius-sm)] transition-colors cursor-pointer ${
+                className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-[var(--qio-radius-sm)] transition-colors cursor-pointer ${shellIconFocus} ${
                   active
                     ? "bg-[var(--qio-raised)] text-[var(--qio-text)] font-medium shadow-xs"
-                    : "text-[var(--qio-secondary)] hover:text-[var(--qio-text)]"
+                    : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
                 }`}
               >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
+                {item.id === "diff" || item.id === "files" ? <ShellIcon icon={Icon} /> : <Icon className="w-3.5 h-3.5 shrink-0" />}
                 <span>{item.label}</span>
                 {item.badge !== undefined && item.badge > 0 && (
                   <span className="font-mono text-[10px] text-[var(--qio-accent)]">

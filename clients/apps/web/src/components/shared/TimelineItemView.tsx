@@ -66,9 +66,9 @@ export const TimelineItemView = memo(function TimelineItemView({
       };
 
       return (
-        <div className="group flex flex-col items-end gap-1 py-1">
+        <div className="group/message flex w-full min-w-0 flex-col items-end gap-1 py-1">
           {chips.length > 0 && (
-            <div className="flex flex-wrap justify-end gap-1 max-w-[86%] sm:max-w-[76%]">
+            <div className="flex flex-wrap justify-end gap-1 w-fit max-w-[min(100%,600px)]">
               {chips.map((chip) => (
                 <span
                   key={chip.id}
@@ -85,10 +85,10 @@ export const TimelineItemView = memo(function TimelineItemView({
               ))}
             </div>
           )}
-          <div className="max-w-[86%] sm:max-w-[76%] rounded-[18px] bg-[var(--qio-sunken)] px-4 py-2.5 text-[var(--qio-font-body)] leading-[1.6] text-[var(--qio-text)] whitespace-pre-wrap break-words">
+          <div className="w-fit min-w-0 max-w-[min(100%,600px)] rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-hover)] px-4 py-3 text-[var(--qio-font-body)] leading-[1.6] text-[var(--qio-text)] whitespace-pre-wrap wrap-anywhere">
             {item.text}
           </div>
-          <div className="flex items-center gap-1.5 px-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+          <div className="flex items-center gap-1.5 px-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] opacity-100 pointer-fine:sm:opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 transition-opacity">
             {item.timestamp && <span className="font-mono">{item.timestamp}</span>}
             <button
               type="button"

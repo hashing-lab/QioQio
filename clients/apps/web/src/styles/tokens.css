@@ -204,6 +204,8 @@
   --qio-radius-sm: 6px;
   --qio-radius-md: 8px;
   --qio-radius-lg: 12px;
+  --qio-radius-composer: 16px;
+  --qio-chat-max-width: 800px;
   --qio-radius-bubble: 12px;
   --qio-radius-bubble-row: 7px;
 

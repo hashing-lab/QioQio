@@ -36,3 +36,19 @@ it("announces exactly one selected theme while retaining the keyboard target", (
     expect(options.getAllByRole("button", { pressed: true })).toEqual([button]);
   }
 });
+
+it("names compact navigation and refresh, and exposes the current section", () => {
+  type Props = ComponentProps<typeof SettingsView>;
+  const refreshSettings = vi.fn();
+  render(<SettingsView compact role="operator" currentDeviceId={null}
+    state={{ refreshSettings } as unknown as Props["state"]} onBack={vi.fn()} onCycleLayout={vi.fn()} />);
+  const nav = within(screen.getByRole("navigation", { name: "设置分类" }));
+  expect(nav.getByRole("button", { name: "偏好设置", current: "page" })).toBeVisible();
+  const models = nav.getByRole("button", { name: "模型" });
+  models.focus();
+  fireEvent.click(models);
+  expect(models).toHaveFocus();
+  expect(nav.getAllByRole("button", { current: "page" })).toEqual([models]);
+  fireEvent.click(screen.getByRole("button", { name: "刷新配置" }));
+  expect(refreshSettings).toHaveBeenCalledTimes(2);
+});

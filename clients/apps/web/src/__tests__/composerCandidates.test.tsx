@@ -101,3 +101,11 @@ describe("desktop Web composer candidates", () => {
     expect(applySlashCommand).not.toHaveBeenCalled();
   });
 });
+
+it("opens the existing reference workflow at the cursor without replacing the draft or sending", () => {
+  const { props, input, submit } = fixture(null, "前文后文🙂");
+  input.setSelectionRange(2, 2);
+  fireEvent.click(screen.getByRole("button", { name: "Reference a workspace file or skill" }));
+  expect(props.composer.setText).toHaveBeenCalledExactlyOnceWith("前文 @ 后文🙂", 4);
+  expect(submit).not.toHaveBeenCalled();
+});

@@ -185,3 +185,17 @@ it("remembers horizontal source position per open tab and discards it on close",
   click("Source");
   expect(sourceViewport().scrollLeft).toBe(0);
 });
+
+it("restores focus after a keyboard close to the neighboring tab and then to Refresh files", () => {
+  fixture();
+  click("guide.md");
+  open("faq.md");
+  const closeFaq = screen.getByRole("button", { name: "Close faq.md" });
+  closeFaq.focus();
+  fireEvent.click(closeFaq, { detail: 0 });
+  expect(tabs().getByRole("button", { name: "guide.md", exact: true })).toHaveFocus();
+  const closeGuide = screen.getByRole("button", { name: "Close guide.md" });
+  closeGuide.focus();
+  fireEvent.click(closeGuide, { detail: 0 });
+  expect(screen.getByRole("button", { name: "Refresh files" })).toHaveFocus();
+});

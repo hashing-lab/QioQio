@@ -133,7 +133,7 @@ export function SettingsView({
                   type="button"
                   onClick={() => setTab(item.id)}
                   aria-current={active ? "page" : undefined}
-                  className={`w-full h-8 px-2.5 rounded-[var(--qio-radius-md)] flex items-center gap-2 text-[var(--qio-font-sm)] transition-colors cursor-pointer ${
+                  className={`w-full h-8 px-2.5 rounded-[var(--qio-radius-md)] flex items-center gap-2 text-[length:var(--qio-font-sm)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
                     active
                       ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
                       : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"
@@ -161,18 +161,20 @@ export function SettingsView({
             <button
               type="button"
               onClick={() => void state.refreshSettings()}
-              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-[var(--qio-secondary)] cursor-pointer"
+              aria-label={t("Refresh settings", "刷新配置")}
+              className="size-8 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
             >
               <RefreshCw className="w-4 h-4" />
             </button>
           </div>
-          <div className="flex items-center gap-1 overflow-x-auto qio-scrollbar pb-0.5">
+          <nav aria-label={t("Settings sections", "设置分类")} className="flex items-center gap-1 overflow-x-auto qio-scrollbar pb-0.5">
             {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`shrink-0 h-8 px-3 rounded-full text-xs cursor-pointer ${
+                aria-current={tab === item.id ? "page" : undefined}
+                className={`shrink-0 h-8 px-3 rounded-[var(--qio-radius-md)] text-xs cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
                   tab === item.id
                     ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
                     : "text-[var(--qio-secondary)]"
@@ -181,7 +183,7 @@ export function SettingsView({
                 {item.label}
               </button>
             ))}
-          </div>
+          </nav>
         </div>
       )}
 

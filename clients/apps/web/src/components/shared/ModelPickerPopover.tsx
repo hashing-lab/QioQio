@@ -1,6 +1,6 @@
 import type { RemoteModelOption } from "@qioqio/protocol";
-import { Check, ChevronDown, Cpu, Search, Star } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Check, ChevronDown, Cpu, Search, Star, X } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { BubbleDivider, BubbleSectionLabel, FloatingPopover } from "../ui/FloatingMenu";
 
@@ -39,6 +39,8 @@ export function ModelPickerPopover({
 }: ModelPickerPopoverProps) {
   const { t } = useUiPrefs();
   const [query, setQuery] = useState("");
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [favorites, setFavorites] = useState<string[]>(loadFavoriteModels);
 
   const active = models.find((m) => m.id === value);
@@ -77,23 +79,26 @@ export function ModelPickerPopover({
   return (
     <FloatingPopover
       placement="top"
-      align="start"
-      widthClass="w-[290px]"
+      align="end"
+      fitViewport
+      onEscapeInside={() => triggerRef.current?.focus({ preventScroll: true })}
+      widthClass="w-[min(290px,calc(100vw_-_2rem))]"
       trigger={({ open, toggle }) => (
         <button
           type="button"
+          ref={triggerRef}
           disabled={disabled}
           onClick={toggle}
           aria-label={t("Model", "模型")}
           aria-expanded={open}
-          className={`h-[var(--qio-control-compact-h)] px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer disabled:opacity-45 ${
+          className={`h-[var(--qio-control-compact-h)] px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[length:var(--qio-font-xs)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] disabled:opacity-45 ${
             open
               ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
               : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
           }`}
         >
           <Cpu className="w-3.5 h-3.5 shrink-0 opacity-85" />
-          <span className="truncate max-w-[160px] font-medium">
+          <span className="truncate max-w-[105px] sm:max-w-[160px] font-medium">
             {active?.label ?? (value || t("Select Model", "选择模型"))}
           </span>
           <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
@@ -103,15 +108,31 @@ export function ModelPickerPopover({
       {({ close }) => (
         <div className="space-y-1">
           <div className="px-1.5 pt-1 pb-1">
-            <div className="flex items-center gap-1.5 px-2 h-8 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)]">
+            <div className="flex items-center gap-1.5 pl-2 pr-1 h-8 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] focus-within:border-[var(--qio-focus)]">
               <Search className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
               <input
-                type="search"
+                ref={searchRef}
+                type="text"
+                role="searchbox"
+                aria-label={t("Filter models or providers", "搜索模型或提供商")}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t("Filter models or providers…", "搜索模型或提供商…")}
-                className="w-full bg-transparent text-[var(--qio-font-xs)] text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[length:var(--qio-font-xs)] text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
               />
+              {query ? (
+                <button
+                  type="button"
+                  aria-label={t("Clear model search", "清空模型搜索")}
+                  onClick={() => {
+                    setQuery("");
+                    searchRef.current?.focus();
+                  }}
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                >
+                  <X aria-hidden="true" className="size-3.5" />
+                </button>
+              ) : <span className="size-6 shrink-0" aria-hidden="true" />}
             </div>
           </div>
 

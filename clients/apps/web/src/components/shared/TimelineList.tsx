@@ -88,7 +88,7 @@ export function TimelineList({
       className="flex-1 min-h-0 overflow-y-auto qio-scrollbar px-4 sm:px-8 pt-4 pb-6"
     >
       <div
-        className="relative w-full max-w-[780px] mx-auto"
+        className="relative w-full max-w-[var(--qio-chat-max-width)] mx-auto"
         style={{ height: `${virtualizer.getTotalSize()}px` }}
       >
         {virtualItems.map((vRow) => {

@@ -186,3 +186,37 @@ it("opens the same confirmation from a selected row context menu and restores th
   expect(onUpdateThreadMeta).not.toHaveBeenCalled();
   expect(onDeleteThread).not.toHaveBeenCalled();
 });
+
+it("keeps approval and running states on their own conversation as selection changes", () => {
+  const waiting = {...threads[0]!, pending_approval_count: 2, is_streaming: true};
+  const running = {...threads[1]!, is_streaming: true};
+  const idle = threads[2]!;
+  const props = {threads:[waiting, running, idle], canInteract: true, onSelectThread:vi.fn(), onOpenNewThread:vi.fn(), onOpenSearch:vi.fn(), onCollapse:vi.fn()};
+  const view = render(<DesktopSidebar {...props} activeThreadId={waiting.id} />);
+  expect(row(waiting.title!)).toHaveAccessibleDescription("Pending approval");
+  expect(row(waiting.title!).querySelector(".lucide-circle-help")).not.toBeNull();
+  expect(row(running.title!)).toHaveAccessibleDescription("Running");
+  expect(row(running.title!).querySelector(".lucide-activity")).not.toBeNull();
+  expect(row(idle.title!)).not.toHaveAttribute("aria-describedby");
+  view.rerender(<DesktopSidebar {...props} activeThreadId={idle.id} />);
+  expect(row(idle.title!)).toHaveAttribute("aria-current", "true");
+  expect(row(idle.title!)).not.toHaveAttribute("aria-describedby");
+  expect(row(waiting.title!)).toHaveAccessibleDescription("Pending approval");
+});
+
+it("advertises the quick search shortcut on Search, not New Thread", () => {
+  const onOpenSearch = vi.fn();
+  const onOpenNewThread = vi.fn();
+  render(<DesktopSidebar threads={threads} activeThreadId="p" canInteract
+    onSelectThread={vi.fn()} onOpenSearch={onOpenSearch} onOpenNewThread={onOpenNewThread}
+    onCollapse={vi.fn()} />);
+  const search = screen.getByRole("button", { name: "Search", exact: true });
+  const create = screen.getByRole("button", { name: "New Thread", exact: true });
+  expect(search).toHaveAttribute("aria-keyshortcuts", "Control+K Meta+K");
+  expect(create).not.toHaveAttribute("aria-keyshortcuts");
+  fireEvent.click(search);
+  expect(onOpenSearch).toHaveBeenCalledTimes(1);
+  expect(onOpenNewThread).not.toHaveBeenCalled();
+  fireEvent.click(create);
+  expect(onOpenNewThread).toHaveBeenCalledTimes(1);
+});

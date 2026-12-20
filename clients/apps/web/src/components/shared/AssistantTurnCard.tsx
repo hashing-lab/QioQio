@@ -1,6 +1,7 @@
 import type { RemoteTimelineItem } from "@qioqio/protocol";
 import { Check, ChevronRight, Copy, Sparkles, Wrench } from "lucide-react";
-import { memo, useState } from "react";
+import { memo } from "react";
+import { useClipboardFeedback } from "../../dom-widgets/useClipboardFeedback";
 import { MarkdownRenderer } from "../../dom-widgets/MarkdownRenderer";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { QioQioCatIcon } from "../ui/BrandMark";
@@ -21,22 +22,13 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
   showToolLogExpanded = false,
 }: AssistantTurnCardProps) {
   const { t } = useUiPrefs();
-  const [copied, setCopied] = useState(false);
+  const { copy, feedback } = useClipboardFeedback();
+  const copyKey = item.id;
+  const copyResult = feedback?.key === copyKey ? feedback.result : undefined;
   const workLog = item.work_log ?? [];
 
-  const handleCopy = async () => {
-    if (!item.markdown) return;
-    try {
-      await navigator.clipboard?.writeText(item.markdown);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // Ignore clipboard failures in restricted contexts.
-    }
-  };
-
   return (
-    <article className="group py-2 space-y-2.5">
+    <article className="group/answer min-w-0 py-2 space-y-2.5">
       <div className="flex items-center justify-between gap-2 text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
         <div className="inline-flex items-center gap-2 min-w-0">
           <span className="w-5 h-5 rounded-full bg-[var(--qio-accent-soft)] text-[var(--qio-accent)] inline-flex items-center justify-center shrink-0">
@@ -72,7 +64,7 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
         </div>
       </div>
 
-      <div className="pl-7 space-y-2.5">
+      <div className="min-w-0 space-y-2.5">
         {item.thinking_text && (
           <details className="group/think text-[var(--qio-font-xs)]">
             <summary className="list-none cursor-pointer select-none inline-flex items-center gap-1.5 text-[var(--qio-muted)] hover:text-[var(--qio-secondary)] transition-colors">
@@ -146,7 +138,7 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
         )}
 
         {item.markdown ? (
-          <MarkdownRenderer markdown={item.markdown} />
+          <MarkdownRenderer markdown={item.markdown} className="[overflow-wrap:anywhere]" />
         ) : (
           item.is_streaming && (
             <div className="text-[var(--qio-font-sm)] text-[var(--qio-muted)] italic">
@@ -156,19 +148,22 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
         )}
 
         {item.markdown && !item.is_streaming && (
-          <div className="flex items-center gap-1 pt-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
+          <div className="flex items-center gap-1 pt-0.5 opacity-100 pointer-fine:sm:opacity-0 group-hover/answer:opacity-100 group-focus-within/answer:opacity-100 transition-opacity">
             <button
               type="button"
-              onClick={() => void handleCopy()}
+              onClick={() => void copy(copyKey, item.markdown)}
               className="h-6 px-2 rounded-[var(--qio-radius-sm)] inline-flex items-center gap-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] hover:text-[var(--qio-text)] hover:bg-[var(--qio-action-hover)] cursor-pointer transition-colors"
             >
-              {copied ? (
+              {copyResult === "copied" ? (
                 <Check className="w-3 h-3 text-[var(--qio-success)]" />
               ) : (
                 <Copy className="w-3 h-3" />
               )}
-              <span>{copied ? t("Copied", "已复制") : t("Copy", "复制")}</span>
+              <span>{copyResult === "copied" ? t("Copied", "已复制") : copyResult === "failed" ? t("Retry copy", "重试复制") : t("Copy", "复制")}</span>
             </button>
+            <span role="status" className="sr-only">
+              {copyResult === "failed" ? t("Copy failed", "复制失败") : copyResult === "copied" ? t("Copied", "已复制") : ""}
+            </span>
           </div>
         )}
       </div>

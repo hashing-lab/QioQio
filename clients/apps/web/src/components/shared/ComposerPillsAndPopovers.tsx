@@ -9,29 +9,32 @@ import { FileText, Sparkles, Terminal, X } from "lucide-react";
 
 export interface ContextChipsRowProps {
   chips: RemoteContextChip[];
-  onRemoveChip: (chipId: string) => void;
+  onRemoveChip: (chipId: string, restoreFocus: boolean) => void;
 }
 
 export function ContextChipsRow({ chips, onRemoveChip }: ContextChipsRowProps) {
   if (chips.length === 0) return null;
   return (
-    <div className="flex flex-wrap gap-1.5 pb-1.5">
+    <div className="flex min-w-0 flex-wrap gap-1.5">
       {chips.map((chip) => (
         <span
           key={chip.id}
           title={chip.detail || chip.label}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-raised)] px-2 py-0.5 text-xs font-mono text-[var(--qio-text)]"
+          className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-[var(--qio-radius-sm)] border border-[var(--qio-line-subtle)] bg-[var(--qio-raised)] px-2 py-0.5 text-xs text-[var(--qio-text)]"
         >
           {chip.kind === "skill" ? (
             <Sparkles className="w-3 h-3 text-[var(--qio-accent)] shrink-0" />
           ) : (
             <FileText className="w-3 h-3 text-[var(--qio-secondary)] shrink-0" />
           )}
-          <span className="truncate max-w-[200px]">{chip.label}</span>
+          <span className="min-w-0 max-w-[200px] truncate">{chip.label}</span>
           <button
             type="button"
-            onClick={() => onRemoveChip(chip.id)}
-            className="p-0.5 rounded hover:bg-black/10 cursor-pointer"
+            onClick={(event) => onRemoveChip(
+              chip.id,
+              event.detail === 0 && document.activeElement === event.currentTarget,
+            )}
+            className="inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
             aria-label={`Remove ${chip.label}`}
           >
             <X className="w-3 h-3" />
@@ -51,7 +54,7 @@ export function PastePillsRow({ pills, onRemovePill }: PastePillsRowProps) {
   if (pills.length === 0) return null;
 
   return (
-    <div className="flex flex-wrap gap-1.5 pb-1.5">
+    <div className="flex min-w-0 flex-wrap gap-1.5">
       {pills.map((pill) => (
         <span
           key={pill.id}
@@ -62,7 +65,7 @@ export function PastePillsRow({ pills, onRemovePill }: PastePillsRowProps) {
           <button
             type="button"
             onClick={() => onRemovePill(pill.id)}
-            className="p-0.5 rounded hover:bg-black/10 cursor-pointer"
+            className="inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
             aria-label={`Remove ${pill.label}`}
           >
             <X className="w-3 h-3" />
@@ -129,7 +132,7 @@ export function TriggerPopover({
               tabIndex={-1}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onChoose(candidate)}
-              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--qio-radius-md)] text-left text-xs hover:bg-[var(--qio-hover)] cursor-pointer ${active ? "bg-[var(--qio-selection)]" : ""}`}
+              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--qio-radius-md)] text-left text-xs cursor-pointer ${active ? "bg-[var(--qio-selection)]" : "hover:bg-[var(--qio-hover)]"}`}
             >
               <span className="inline-flex items-center gap-1.5 min-w-0 font-mono text-[var(--qio-text)]">
                 {candidate.kind === "slash" ? (
@@ -139,7 +142,7 @@ export function TriggerPopover({
                 ) : (
                   <FileText className="w-3.5 h-3.5 text-[var(--qio-secondary)] shrink-0" />
                 )}
-                <span className="truncate">
+                <span className={`truncate ${active ? "font-semibold" : "font-medium"}`}>
                   {candidate.kind === "slash" ? `/${candidate.command.name}` : candidate.entry.name}
                 </span>
               </span>

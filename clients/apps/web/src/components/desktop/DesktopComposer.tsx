@@ -12,12 +12,13 @@ import {
   FolderGit2,
   Gauge,
   GitBranch,
+  Plus,
   RotateCcw,
   Shield,
   Sparkles,
   Square,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { DEFAULT_SLASH_COMMANDS } from "../../adapters/createBrowserClient";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import {
@@ -166,6 +167,35 @@ export function DesktopComposer({
     }
   };
 
+  const pendingCaret = useRef<number | undefined>(undefined);
+  useLayoutEffect(() => {
+    const caret = pendingCaret.current;
+    if (caret === undefined) return;
+    pendingCaret.current = undefined;
+    const input = textareaRef.current;
+    input?.focus();
+    input?.setSelectionRange(caret, caret);
+  }, [composer.text]);
+
+  function openWorkspaceReference() {
+    const input = textareaRef.current;
+    if (!input || !canInteract || composing.current) return;
+    if (openTrigger?.kind === "mention") {
+      input.focus();
+      return;
+    }
+    const at = input.selectionEnd ?? composer.text.length;
+    const before = composer.text.slice(0, at);
+    const after = composer.text.slice(at);
+    const reference = before && !/\s$/.test(before) ? " @" : "@";
+    const caret = before.length + reference.length;
+    const separator = after && !/^\s/.test(after) ? " " : "";
+    pendingCaret.current = caret;
+    setDismissed(undefined);
+    setHighlighted(undefined);
+    composer.setText(before + reference + separator + after, caret);
+  }
+
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const pasted = e.clipboardData.getData("text/plain");
     if (!pasted) return;
@@ -205,8 +235,8 @@ export function DesktopComposer({
   const isWorktree = summary?.workspace_strategy === "worktree";
 
   return (
-    <div className={centered ? "w-full max-w-[740px] mx-auto px-4" : "px-4 sm:px-8 pb-4 pt-1"}>
-      <div className={centered ? "relative" : "max-w-[780px] mx-auto relative"}>
+    <div className={centered ? "w-full px-4" : "w-full px-4 pb-4 pt-1 sm:px-8"}>
+      <div className="relative mx-auto w-full max-w-[var(--qio-chat-max-width)]">
         {nextSuggestion && canInteract && !summary?.is_streaming && (
           <div className="mb-2 flex justify-end">
             <button
@@ -241,13 +271,10 @@ export function DesktopComposer({
           />
         )}
 
-        <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
-        <ContextChipsRow chips={composer.chips} onRemoveChip={composer.removeChip} />
-
-        <div className="rounded-[16px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] overflow-hidden focus-within:border-[var(--qio-focus)] transition-colors">
+        <div data-composer-surface className="rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] transition-colors hover:border-[var(--qio-line)] focus-within:border-[var(--qio-focus)]">
           {/* Top Workspace Shelf */}
           {summary && (summary.project_name || activeBranch || (summary.task_total ?? 0) > 0) && (
-            <div className="px-3.5 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-raised)]/55 flex items-center justify-between gap-2 text-[var(--qio-font-micro)] text-[var(--qio-secondary)] flex-wrap">
+            <div className="rounded-t-[var(--qio-radius-composer)] px-3.5 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-raised)]/55 flex items-center justify-between gap-2 text-[var(--qio-font-micro)] text-[var(--qio-secondary)] flex-wrap">
               <div className="flex items-center gap-2 min-w-0">
                 {summary.project_name && (
                   <span className="inline-flex items-center gap-1 font-medium text-[var(--qio-text)] truncate">
@@ -282,7 +309,15 @@ export function DesktopComposer({
             </div>
           )}
 
-          <div className="px-3.5 pt-3 pb-2.5">
+          <div className="flex min-w-0 flex-col gap-2 px-4 pb-2.5 pt-3">
+            <ContextChipsRow
+              chips={composer.chips}
+              onRemoveChip={(chipId, restoreFocus) => {
+                composer.removeChip(chipId);
+                if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
+              }}
+            />
+            <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
             <textarea
               ref={textareaRef}
               rows={centered ? 3 : 2}
@@ -303,16 +338,27 @@ export function DesktopComposer({
               placeholder={
                 canInteract
                   ? t(
-                      "Message QioQio… (Enter sends, Shift+Enter newline, @ file/skill, / command)",
-                      "给 QioQio 发消息…（Enter 发送，Shift+Enter 换行，@ 引用文件/技能，/ 斜杠命令）"
+                      "Ask anything. @ files or skills, / commands",
+                      "输入任何问题，@ 引用文件或技能，/ 执行命令"
                     )
                   : t("Read-only viewer role cannot send prompts", "只读查看者角色无法发送消息")
               }
-              className="w-full resize-none bg-transparent text-[var(--qio-font-body)] leading-relaxed text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none max-h-52 qio-scrollbar"
+              className="block w-full min-w-0 resize-none bg-transparent text-[length:var(--qio-font-body)] leading-relaxed text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none max-h-52 qio-scrollbar"
             />
 
-            <div className="flex items-center justify-between gap-2 pt-2 mt-1 border-t border-[var(--qio-line-subtle)] flex-wrap">
-              <div className="flex items-center gap-0.5 flex-wrap">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pt-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  aria-label={t("Reference a workspace file or skill", "引用工作区文件或技能")}
+                  title={t("Reference a workspace file or skill", "引用工作区文件或技能")}
+                  disabled={!canInteract}
+                  onMouseDown={(event) => { if (event.button === 0) event.preventDefault(); }}
+                  onClick={openWorkspaceReference}
+                  className="inline-flex size-[var(--qio-control-compact-h)] shrink-0 items-center justify-center rounded-[var(--qio-radius-md)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] disabled:opacity-45 cursor-pointer"
+                >
+                  <Plus className="size-4" />
+                </button>
                 {agentOptions.length > 1 && (
                   <FloatingSelect
                     ariaLabel={t("Agent Runtime", "代理运行时")}
@@ -323,22 +369,6 @@ export function DesktopComposer({
                     onChange={(v) => void activeThread.setThreadConfig({ agent_backend: v })}
                   />
                 )}
-
-                <ModelPickerPopover
-                  models={catalog?.models ?? []}
-                  value={summary?.model_id ?? ""}
-                  disabled={!canInteract}
-                  onChange={(v) => void activeThread.setThreadConfig({ model_id: v })}
-                />
-
-                <FloatingSelect
-                  ariaLabel={t("Reasoning Effort", "推理强度")}
-                  disabled={!canInteract}
-                  value={summary?.reasoning_effort ?? "high"}
-                  options={effortOptions}
-                  leading={<Gauge className="w-3.5 h-3.5" />}
-                  onChange={(v) => void activeThread.setThreadConfig({ reasoning_effort: v })}
-                />
 
                 <FloatingSelect
                   ariaLabel={t("Scenario", "场景")}
@@ -359,7 +389,23 @@ export function DesktopComposer({
                 />
               </div>
 
-              <div className="flex items-center gap-1">
+              <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
+                <ModelPickerPopover
+                  models={catalog?.models ?? []}
+                  value={summary?.model_id ?? ""}
+                  disabled={!canInteract}
+                  onChange={(v) => void activeThread.setThreadConfig({ model_id: v })}
+                />
+
+                <FloatingSelect
+                  ariaLabel={t("Reasoning Effort", "推理强度")}
+                  disabled={!canInteract}
+                  value={summary?.reasoning_effort ?? "high"}
+                  options={effortOptions}
+                  leading={<Gauge className="w-3.5 h-3.5" />}
+                  onChange={(v) => void activeThread.setThreadConfig({ reasoning_effort: v })}
+                />
+
                 <ContextRingPopover
                   summary={summary}
                   canInteract={canInteract}
@@ -391,9 +437,9 @@ export function DesktopComposer({
                     onClick={() => void activeThread.cancelTurn()}
                     aria-label={t("Stop turn", "停止生成")}
                     title={t("Stop generation", "停止生成")}
-                    className="w-8 h-8 rounded-full bg-[var(--qio-danger)] text-white inline-flex items-center justify-center hover:opacity-90 transition-opacity cursor-pointer"
+                    className="size-[var(--qio-control-default-h)] shrink-0 rounded-[var(--qio-radius-md)] text-[var(--qio-text)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
                   >
-                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <Square aria-hidden="true" className="size-[15px]" />
                   </button>
                 )}
                 <button
@@ -402,9 +448,9 @@ export function DesktopComposer({
                   onClick={() => void composer.submit()}
                   aria-label={t("Send message", "发送消息")}
                   title={t("Send (Enter)", "发送 (Enter)")}
-                  className="w-8 h-8 rounded-full bg-[var(--qio-accent)] text-[var(--qio-on-accent)] inline-flex items-center justify-center hover:opacity-90 disabled:opacity-35 transition-opacity cursor-pointer"
+                  className="size-[var(--qio-control-default-h)] shrink-0 rounded-full bg-[var(--qio-accent)] text-[var(--qio-on-accent)] inline-flex items-center justify-center enabled:hover:opacity-90 enabled:active:opacity-80 focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] focus-visible:outline-offset-2 disabled:bg-[var(--qio-sunken)] disabled:text-[var(--qio-muted)] disabled:cursor-default transition-[background-color,color,opacity] cursor-pointer"
                 >
-                  <ArrowUp className="w-4 h-4 stroke-[2.25]" />
+                  <ArrowUp aria-hidden="true" className="w-4 h-4 stroke-[2.25]" />
                 </button>
               </div>
             </div>

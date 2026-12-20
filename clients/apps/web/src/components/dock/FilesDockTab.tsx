@@ -1,8 +1,9 @@
 import type { UseThreadDockResult } from "@qioqio/client-core";
-import { ArrowLeft, ChevronUp, FileCode2, Folder, Plus, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, FileText, ChevronUp, FileCode2, Folder, Plus, RefreshCw, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MarkdownRenderer } from "../../dom-widgets/MarkdownRenderer";
 import { ShikiCodeBlock } from "../../dom-widgets/ShikiCodeBlock";
+import { ShellIcon } from "../ui/ShellIcon";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 
 export interface FilesDockTabProps {
@@ -113,6 +114,19 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
 
   const tabStrip = useRef<HTMLDivElement>(null);
   const selectedTab = useRef<HTMLDivElement>(null);
+  const refreshFiles = useRef<HTMLButtonElement>(null);
+  const restoreKeyboardFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!restoreKeyboardFocus.current) return;
+    restoreKeyboardFocus.current = false;
+    // Removing the focused close button drops focus to the document. Do not
+    // override focus if another control acquired it during the update.
+    if (document.activeElement !== document.body) return;
+    const target = selectedPath === null
+      ? refreshFiles.current
+      : selectedTab.current?.querySelector<HTMLButtonElement>("button[aria-pressed]");
+    target?.focus({ preventScroll: true });
+  }, [selectedPath]);
   useLayoutEffect(() => {
     const strip = tabStrip.current;
     const tab = selectedTab.current;
@@ -158,12 +172,13 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
     if (dock.openFile) dock.closeFile();
   }
 
-  function closeTab(path: string) {
+  function closeTab(path: string, keyboard = false) {
     const index = openTabs.findIndex(({ file }) => file.rel_path === path);
     if (index < 0) return;
     const remaining = openTabs.filter(({ file }) => file.rel_path !== path);
     setOpenTabs(remaining);
     if (selectedPath === path) {
+      restoreKeyboardFocus.current = keyboard;
       const next = remaining[Math.min(index, remaining.length - 1)]?.file.rel_path ?? null;
       desiredPath.current = next;
       setSelectedPath(next);
@@ -194,21 +209,28 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
                     aria-pressed={active}
                     title={path}
                     onClick={() => chooseFile(path)}
+                    onMouseDown={(event) => {
+                      if (event.button === 1) event.preventDefault();
+                    }}
                     onAuxClick={(event) => {
                       if (event.button === 1) {
                         event.preventDefault();
                         closeTab(path);
                       }
                     }}
-                    className="min-w-0 truncate rounded-[var(--qio-radius-sm)] py-1 pl-2 pr-0.5 [@media(pointer:coarse)]:min-h-11 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                    className="inline-flex min-w-0 items-center gap-1.5 rounded-[var(--qio-radius-sm)] py-1 pl-2 pr-0.5 [@media(pointer:coarse)]:min-h-11 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
                   >
-                    {name}
+                    <ShellIcon icon={FileText} className="text-[var(--qio-secondary)]" />
+                    <span className="truncate">{name}</span>
                   </button>
                   <button
                     type="button"
                     aria-label={t(`Close ${path}`, `关闭 ${path}`)}
-                    onClick={() => closeTab(path)}
-                    className="mr-0.5 inline-flex h-5 w-5 shrink-0 [@media(pointer:coarse)]:size-11 [@media(pointer:coarse)]:m-0 active:bg-[var(--qio-action-hover)] items-center justify-center rounded-[var(--qio-radius-sm)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                    onClick={(event) => closeTab(
+                      path,
+                      event.detail === 0 && document.activeElement === event.currentTarget,
+                    )}
+                    className="mr-0.5 inline-flex h-5 w-5 shrink-0 [@media(pointer:coarse)]:size-11 [@media(pointer:coarse)]:m-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[color-mix(in_srgb,var(--qio-text)_18%,transparent)] hover:text-[var(--qio-text)] active:bg-[color-mix(in_srgb,var(--qio-text)_25%,transparent)] focus-visible:bg-[color-mix(in_srgb,var(--qio-text)_18%,transparent)] focus-visible:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -259,6 +281,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
             <button
               type="button"
               onClick={() => void dock.listFiles(dock.currentDir || null)}
+              ref={refreshFiles}
               aria-label={t("Refresh files", "刷新文件列表")}
               className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] cursor-pointer shrink-0"
             >

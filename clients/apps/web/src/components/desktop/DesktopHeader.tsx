@@ -6,13 +6,14 @@ import {
   Globe,
   Lock,
   LogOut,
-  PanelLeftOpen,
+  PanelLeft,
   PanelRight,
   RefreshCw,
   Smartphone,
   SquarePen,
-  Terminal,
+  PanelBottom,
 } from "lucide-react";
+import { ShellIcon, shellIconFocus } from "../ui/ShellIcon";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { BubbleDivider, BubbleMenuRow, FloatingPopover } from "../ui/FloatingMenu";
 
@@ -68,9 +69,9 @@ export function DesktopHeader({
               onClick={onShowSidebar}
               title={t("Show Sidebar", "显示侧边栏")}
               aria-label={t("Show Sidebar", "显示侧边栏")}
-              className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer shrink-0"
+              className={`w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer shrink-0 ${shellIconFocus}`}
             >
-              <PanelLeftOpen className="w-[15px] h-[15px]" />
+              <ShellIcon icon={PanelLeft} />
             </button>
             {canInteract && (
               <button
@@ -78,9 +79,9 @@ export function DesktopHeader({
                 onClick={onOpenNewThread}
                 title={t("New Thread", "新对话")}
                 aria-label={t("New Thread", "新对话")}
-                className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer shrink-0"
+                className={`w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer shrink-0 ${shellIconFocus}`}
               >
-                <SquarePen className="w-[15px] h-[15px]" />
+                <ShellIcon icon={SquarePen} />
               </button>
             )}
           </>
@@ -205,13 +206,13 @@ export function DesktopHeader({
           onClick={onOpenApprovals}
           title={t("Pending Approvals", "待审批队列")}
           aria-label={t("Pending Approvals", "待审批队列")}
-          className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-font-xs)] transition-colors cursor-pointer ${
+          className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-font-xs)] transition-colors cursor-pointer ${shellIconFocus} ${
             pendingApprovalCount > 0
               ? "bg-[var(--qio-warning-soft)] text-[var(--qio-warning)]"
               : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
           }`}
         >
-          <Bell className="w-[14px] h-[14px]" />
+          <ShellIcon icon={Bell} />
           {pendingApprovalCount > 0 && (
             <span className="font-mono text-[var(--qio-font-micro)] font-semibold">
               {pendingApprovalCount}
@@ -224,13 +225,13 @@ export function DesktopHeader({
           onClick={onToggleTerminal}
           title={t("Host Terminal (Ctrl+`)", "宿主机终端 (Ctrl+`)")}
           aria-label={t("Host Terminal", "宿主机终端")}
-          className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer ${
+          className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer ${shellIconFocus} ${
             showTerminal
               ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
               : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
           }`}
         >
-          <Terminal className="w-[14px] h-[14px]" />
+          <ShellIcon icon={PanelBottom} />
           {terminalActive && <span className="w-1.5 h-1.5 rounded-full bg-[var(--qio-success)]" />}
         </button>
 
@@ -239,13 +240,13 @@ export function DesktopHeader({
           onClick={onToggleInspector}
           title={t("Toggle Right Sidebar", "切换右侧检视栏")}
           aria-label={t("Toggle Right Sidebar", "切换右侧检视栏")}
-          className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer ${
+          className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer ${shellIconFocus} ${
             showInspector
               ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
               : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
           }`}
         >
-          <PanelRight className="w-[15px] h-[15px]" />
+          <ShellIcon icon={PanelRight} />
           {diffCount > 0 && (
             <span className="font-mono text-[var(--qio-font-micro)] text-[var(--qio-accent)]">
               {diffCount}

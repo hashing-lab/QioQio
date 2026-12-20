@@ -1,5 +1,5 @@
 import { Check, ChevronDown } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export interface FloatingPopoverProps {
   trigger: (opts: { open: boolean; toggle: () => void }) => ReactNode;
@@ -7,6 +7,8 @@ export interface FloatingPopoverProps {
   placement?: "top" | "bottom";
   align?: "start" | "end";
   widthClass?: string;
+  fitViewport?: boolean;
+  onEscapeInside?: () => void;
 }
 
 /**
@@ -19,9 +21,30 @@ export function FloatingPopover({
   placement = "bottom",
   align = "start",
   widthClass = "min-w-[216px]",
+  fitViewport = false,
+  onEscapeInside,
 }: FloatingPopoverProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const menu = popoverRef.current;
+    if (!open || !fitViewport || !menu) return;
+    function fit() {
+      if (!menu) return;
+      menu.style.translate = "none";
+      const bounds = menu.getBoundingClientRect();
+      const left = 8;
+      const right = document.documentElement.clientWidth - 8;
+      const delta = bounds.left < left ? left - bounds.left
+        : bounds.right > right ? right - bounds.right : 0;
+      menu.style.translate = delta ? `${delta}px 0` : "none";
+    }
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [fitViewport, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -31,7 +54,9 @@ export function FloatingPopover({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape") return;
+      if (popoverRef.current?.contains(document.activeElement)) onEscapeInside?.();
+      setOpen(false);
     };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -39,7 +64,7 @@ export function FloatingPopover({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open]);
+  }, [open, onEscapeInside]);
 
   const posClass =
     placement === "top"
@@ -51,6 +76,7 @@ export function FloatingPopover({
       {trigger({ open, toggle: () => setOpen((prev) => !prev) })}
       {open && (
         <div
+          ref={popoverRef}
           role="menu"
           className={`absolute z-50 ${posClass} ${widthClass} max-h-[300px] overflow-y-auto qio-scrollbar rounded-[var(--qio-radius-bubble)] border border-[var(--qio-line)] bg-[var(--qio-raised)] p-[5px] shadow-[var(--qio-shadow-bubble)] qio-pop-in space-y-0.5`}
         >
