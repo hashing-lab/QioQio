@@ -1019,3 +1019,547 @@ LONG_INLINE_BODY_MARKER
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn standalone_activity_observer_detects_interleaved_terse_zero_variance_and_stalls() {
+    use std::collections::BTreeMap;
+    use super::StandaloneActivityObserver;
+
+    let mut obs = StandaloneActivityObserver::default();
+    let mut exec_meta = BTreeMap::new();
+    exec_meta.insert("exit_code".to_owned(), json!(0));
+    let helper_meta: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+
+    // Healthy rich outputs across varying size buckets must not trigger streak >= 2.
+    let (_, zv0) = obs.observe_tool(
+        0,
+        "exec_tool",
+        &json!({ "command": "inspect_a" }),
+        &"A".repeat(400),
+        &exec_meta,
+        false,
+        false,
+    );
+    let (_, zv1) = obs.observe_tool(
+        1,
+        "exec_tool",
+        &json!({ "command": "inspect_b" }),
+        &"B".repeat(3200),
+        &exec_meta,
+        false,
+        false,
+    );
+    let (_, zv2) = obs.observe_tool(
+        2,
+        "exec_tool",
+        &json!({ "command": "inspect_c" }),
+        &"C".repeat(9000),
+        &exec_meta,
+        false,
+        false,
+    );
+    assert_eq!((zv0, zv1, zv2), (1, 1, 1));
+
+    // Interleaved helper calls (without exit_code) between terse exec runs must still reach
+    // zero_variance_streak == 3 even when terse output lengths vary within <= 256 bytes.
+    let (_, _) = obs.observe_tool(
+        3,
+        "file_helper",
+        &json!({ "path": "step1.py" }),
+        "saved 1200 bytes",
+        &helper_meta,
+        false,
+        false,
+    );
+    let (_, s1) = obs.observe_tool(
+        4,
+        "exec_tool",
+        &json!({ "command": "run step1.py" }),
+        "result: 0",
+        &exec_meta,
+        false,
+        false,
+    );
+    let (_, _) = obs.observe_tool(
+        5,
+        "file_helper",
+        &json!({ "path": "step2.py" }),
+        "saved 2400 bytes",
+        &helper_meta,
+        false,
+        false,
+    );
+    let (_, s2) = obs.observe_tool(
+        6,
+        "exec_tool",
+        &json!({ "command": "run step2.py" }),
+        "variant a: 0\nvariant b: 0\ntotal: 0\ndone",
+        &exec_meta,
+        false,
+        false,
+    );
+    let (_, _) = obs.observe_tool(
+        7,
+        "file_helper",
+        &json!({ "path": "step3.py" }),
+        "saved 1800 bytes",
+        &helper_meta,
+        false,
+        false,
+    );
+    let (_, s3) = obs.observe_tool(
+        8,
+        "exec_tool",
+        &json!({ "command": "run step3.py" }),
+        "empty output summary: none",
+        &exec_meta,
+        false,
+        false,
+    );
+    assert_eq!((s1, s2, s3), (1, 2, 3));
+
+    // Ledger delta resets both global and per-exec streaks.
+    let (stall_after_delta, zv_after_delta) = obs.observe_tool(
+        9,
+        "exec_tool",
+        &json!({ "command": "record_finding" }),
+        "ok",
+        &exec_meta,
+        false,
+        true,
+    );
+    assert_eq!((stall_after_delta, zv_after_delta), (0, 0));
+
+    // Repeated identical tool calls across steps advance loop_stall_steps (`stall_warning`).
+    let (st0, _) = obs.observe_tool(
+        10,
+        "exec_tool",
+        &json!({ "command": "same_cmd" }),
+        "same",
+        &exec_meta,
+        false,
+        false,
+    );
+    let (st1, _) = obs.observe_tool(
+        11,
+        "exec_tool",
+        &json!({ "command": "same_cmd" }),
+        "same",
+        &exec_meta,
+        false,
+        false,
+    );
+    let (st2, _) = obs.observe_tool(
+        12,
+        "exec_tool",
+        &json!({ "command": "same_cmd" }),
+        "same",
+        &exec_meta,
+        false,
+        false,
+    );
+    assert_eq!((st0, st1, st2), (0, 1, 2));
+}
+
+#[tokio::test]
+async fn static_skill_guard_standalone_drives_zero_variance_and_stall_while_delegated_skips() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use qioqio_core::{
+        AgentId, BudgetLimits, ChatMessage, DefaultSessionState, EventLog, ExecutorKind,
+        HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog, ModelHookContext, PluginContext,
+        SessionId, SessionState, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    };
+    use crate::m02_progressive_skills::{ActiveSkillContract, StaticSkillCommandGuardPlugin};
+
+    let imprints = compile_skill_imprints(
+        "demo",
+        &[
+            make_rule(
+                "zv_card",
+                ImprintPriority::High,
+                ImprintTriggerSpec::ZeroVarianceStreak { min_steps: 3 },
+                "ZERO_VARIANCE_PIVOT_BODY",
+            ),
+            make_rule(
+                "stall_card",
+                ImprintPriority::High,
+                ImprintTriggerSpec::StallWarning { min_stall_steps: 2 },
+                "STALL_PIVOT_BODY",
+            ),
+        ],
+    );
+    let contract = ActiveSkillContract {
+        name: "demo".to_owned(),
+        sha256: "abc".to_owned(),
+        unlock_tools: Vec::new(),
+        forbid_cmd_patterns: Vec::new(),
+        forbid_cmd_hint: None,
+        on_stop_check: Vec::new(),
+        iron_rules: Vec::new(),
+        synthesizer_rules: Vec::new(),
+        reasoning_prohibitions: Vec::new(),
+        imprints,
+    };
+    let guard = StaticSkillCommandGuardPlugin::new(vec![contract]);
+
+    let make_ctx = |sid_str: &str| {
+        let sid = SessionId::from_string(sid_str);
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            sid.clone(),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let pctx = PluginContext {
+            session_id: sid.clone(),
+            agent_id: AgentId::from_string("worker"),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: std::env::temp_dir(),
+            work_dir: std::env::temp_dir(),
+            blackboard: Arc::new(InMemoryBlackboardStore::new()),
+            session,
+            event_log: log,
+            sandbox: None,
+            sandbox_handle: None,
+            metadata: BTreeMap::new(),
+        };
+        let tctx = ToolContext::new(sid, AgentId::from_string("worker"), std::env::temp_dir());
+        (pctx, tctx)
+    };
+
+    // 1. Standalone worker session: alternating helper + exec terse outputs fires `zv_card`,
+    //    and duplicate calls fire `stall_card`.
+    let (pctx, tctx) = make_ctx("standalone-worker");
+    let mut step = 0usize;
+    let mut prefix = String::new();
+    let mut pinned = Vec::new();
+    let mut mask = None;
+    for i in 1..=3usize {
+        let mut msgs = vec![ChatMessage::user("start")];
+        let mut mctx = ModelHookContext {
+            step,
+            static_system_prefix: &mut prefix,
+            pinned_constraints: &mut pinned,
+            messages: &mut msgs,
+            tools: &[],
+            visible_tool_mask: &mut mask,
+            role: "worker",
+        };
+        guard.before_model(&pctx, &mut mctx).await.unwrap();
+        let write_call = ToolCallSpec {
+            call_id: format!("w{i}").into(),
+            name: "write_helper".to_owned(),
+            arguments: json!({ "path": format!("s{i}.py") }),
+            opaque_state: None,
+        };
+        let _ = guard
+            .wrap_tool_call(
+                &pctx,
+                &tctx,
+                write_call,
+                ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("wrote 500 bytes")) })),
+            )
+            .await
+            .unwrap();
+        step += 1;
+
+        let mut msgs2 = vec![ChatMessage::user("next")];
+        let mut mctx2 = ModelHookContext {
+            step,
+            static_system_prefix: &mut prefix,
+            pinned_constraints: &mut pinned,
+            messages: &mut msgs2,
+            tools: &[],
+            visible_tool_mask: &mut mask,
+            role: "worker",
+        };
+        guard.before_model(&pctx, &mut mctx2).await.unwrap();
+        let exec_call = ToolCallSpec {
+            call_id: format!("e{i}").into(),
+            name: "exec_tool".to_owned(),
+            arguments: json!({ "command": format!("run s{i}.py") }),
+            opaque_state: None,
+        };
+        let out_text = format!("attempt {i}: 0");
+        let _ = guard
+            .wrap_tool_call(
+                &pctx,
+                &tctx,
+                exec_call,
+                ToolCallNext::new(move |_| {
+                    let body = out_text.clone();
+                    Box::pin(async move {
+                        Ok(ToolOutput::ok(body).with_metadata("exit_code", json!(0)))
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        step += 1;
+    }
+
+    let mut check_msgs = vec![ChatMessage::user("observe")];
+    let mut check_ctx = ModelHookContext {
+        step,
+        static_system_prefix: &mut prefix,
+        pinned_constraints: &mut pinned,
+        messages: &mut check_msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        role: "worker",
+    };
+    guard.before_model(&pctx, &mut check_ctx).await.unwrap();
+    let tail = check_msgs.last().unwrap().content.clone();
+    assert!(
+        tail.contains("ZERO_VARIANCE_PIVOT_BODY"),
+        "standalone worker must receive zero_variance_streak imprint, got: {tail}"
+    );
+
+    // Repeat identical call 3 times across distinct steps -> loop_stall_steps reaches 2 -> fires stall_card.
+    for j in 0..3usize {
+        step += 1;
+        let mut msgs = vec![ChatMessage::user("retry")];
+        let mut mctx = ModelHookContext {
+            step,
+            static_system_prefix: &mut prefix,
+            pinned_constraints: &mut pinned,
+            messages: &mut msgs,
+            tools: &[],
+            visible_tool_mask: &mut mask,
+            role: "worker",
+        };
+        guard.before_model(&pctx, &mut mctx).await.unwrap();
+        let dup_call = ToolCallSpec {
+            call_id: format!("dup{j}").into(),
+            name: "exec_tool".to_owned(),
+            arguments: json!({ "command": "identical_probe" }),
+            opaque_state: None,
+        };
+        let _ = guard
+            .wrap_tool_call(
+                &pctx,
+                &tctx,
+                dup_call,
+                ToolCallNext::new(|_| {
+                    Box::pin(async {
+                        Ok(ToolOutput::ok("unchanged").with_metadata("exit_code", json!(0)))
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    step += 1;
+    let mut stall_msgs = vec![ChatMessage::user("after stall")];
+    let mut stall_ctx = ModelHookContext {
+        step,
+        static_system_prefix: &mut prefix,
+        pinned_constraints: &mut pinned,
+        messages: &mut stall_msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        role: "worker",
+    };
+    guard.before_model(&pctx, &mut stall_ctx).await.unwrap();
+    let stall_tail = stall_msgs.last().unwrap().content.clone();
+    assert!(
+        stall_tail.contains("STALL_PIVOT_BODY"),
+        "standalone worker must receive stall_warning imprint, got: {stall_tail}"
+    );
+
+    // 2. Delegated M14 session: internal standalone activity tracking must NOT fire on its own.
+    let (dctx, dtctx) = make_ctx("delegated-m14-worker");
+    guard.register_delegated_session(&dctx.session_id);
+    for i in 0..4usize {
+        let dup_call = ToolCallSpec {
+            call_id: format!("d{i}").into(),
+            name: "exec_tool".to_owned(),
+            arguments: json!({ "command": "identical_probe" }),
+            opaque_state: None,
+        };
+        let _ = guard
+            .wrap_tool_call(
+                &dctx,
+                &dtctx,
+                dup_call,
+                ToolCallNext::new(|_| {
+                    Box::pin(async {
+                        Ok(ToolOutput::ok("unchanged").with_metadata("exit_code", json!(0)))
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    let rendered = guard.render_delegated_turn(
+        &dctx.session_id,
+        5,
+        &[ChatMessage::user("m14 turn")],
+        false,
+        None,
+    );
+    assert!(
+        rendered.is_empty(),
+        "delegated M14 session must not auto-fire standalone streaks; got: {rendered:?}"
+    );
+}
+
+#[tokio::test]
+async fn progressive_skills_standalone_fires_session_resume_and_zero_variance() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use qioqio_core::{
+        AgentId, BudgetLimits, ChatMessage, DefaultSessionState, EventLog, ExecutorKind,
+        HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog, ModelHookContext, PluginContext,
+        SessionId, SessionState, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    };
+    use crate::m02_progressive_skills::{
+        M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "qioqio_m02_resume_zv_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let skill_dir = tmp.join("skills/demo-live");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        r#"---
+name: demo-live
+description: "Demo live triggers"
+imprints:
+  - id: demo_resume
+    priority: high
+    decay_turns: 1
+    max_fires_per_session: 1
+    trigger:
+      kind: session_resume
+    body: "SESSION_RESUME_VERIFIED_BODY"
+  - id: demo_zv
+    priority: high
+    decay_turns: 1
+    trigger:
+      kind: zero_variance_streak
+      min_steps: 2
+    body: "PROGRESSIVE_ZERO_VARIANCE_BODY"
+---
+Body.
+"#,
+    )
+    .expect("write SKILL.md");
+
+    let plugin = ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+        skill_roots: vec![tmp.join("skills")],
+        ..ProgressiveSkillsConfig::default()
+    })
+    .with_policy_options(
+        M02PolicyOptions::default().with_force_enable(vec!["demo-live".to_owned()]),
+    );
+    plugin.refresh_index(&tmp, &tmp).await;
+
+    let sid = SessionId::from_string("resumed-session-1");
+    plugin.on_session_resume(&sid);
+
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = PluginContext {
+        session_id: sid.clone(),
+        agent_id: AgentId::from_string("planner"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: tmp.clone(),
+        work_dir: tmp.clone(),
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        session,
+        event_log: log,
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(sid, AgentId::from_string("planner"), tmp.clone());
+
+    let mut prefix = String::new();
+    let mut pinned = Vec::new();
+    let mut mask = None;
+
+    // Turn 0: pending session_resume flushes after skills sync and renders SESSION_RESUME_VERIFIED_BODY.
+    let mut msgs0 = vec![ChatMessage::user("continue work")];
+    let mut mctx0 = ModelHookContext {
+        step: 0,
+        static_system_prefix: &mut prefix,
+        pinned_constraints: &mut pinned,
+        messages: &mut msgs0,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx0).await.unwrap();
+    let tail0 = msgs0.last().unwrap().content.clone();
+    assert!(
+        tail0.contains("SESSION_RESUME_VERIFIED_BODY"),
+        "expected session_resume imprint on resumed turn 0, got: {tail0}"
+    );
+
+    // Two terse exec calls across steps 0 and 1 fire zero_variance_streak(2).
+    for (step, cmd) in [(0usize, "probe_1"), (1usize, "probe_2")] {
+        if step > 0 {
+            let mut m = vec![ChatMessage::user("step")];
+            let mut mc = ModelHookContext {
+                step,
+                static_system_prefix: &mut prefix,
+                pinned_constraints: &mut pinned,
+                messages: &mut m,
+                tools: &[],
+                visible_tool_mask: &mut mask,
+                role: "worker",
+            };
+            plugin.before_model(&pctx, &mut mc).await.unwrap();
+        }
+        let call = ToolCallSpec {
+            call_id: format!("c{step}").into(),
+            name: "exec_tool".to_owned(),
+            arguments: json!({ "command": cmd }),
+            opaque_state: None,
+        };
+        let _ = plugin
+            .wrap_tool_call(
+                &pctx,
+                &tctx,
+                call,
+                ToolCallNext::new(|_| {
+                    Box::pin(async {
+                        Ok(ToolOutput::ok("empty").with_metadata("exit_code", json!(0)))
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut msgs2 = vec![ChatMessage::user("after streak")];
+    let mut mctx2 = ModelHookContext {
+        step: 2,
+        static_system_prefix: &mut prefix,
+        pinned_constraints: &mut pinned,
+        messages: &mut msgs2,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx2).await.unwrap();
+    let tail2 = msgs2.last().unwrap().content.clone();
+    assert!(
+        tail2.contains("PROGRESSIVE_ZERO_VARIANCE_BODY"),
+        "expected zero_variance_streak imprint in ProgressiveSkillsPlugin, got: {tail2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

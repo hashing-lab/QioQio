@@ -1,11 +1,16 @@
 //! Domain-agnostic imprint signal matching, message sanitization, and ephemeral tail rendering.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use qioqio_core::{ChatMessage, Role, ToolSpec, fnv1a_hex};
 use regex::Regex;
 use serde_json::Value;
+
+use crate::m11_multi_agent_orchestrator::step_activity::{
+    DEFAULT_ACTIVITY_WINDOW_SIZE, OutputStructureSig, StepActivityMonitor, ToolStepObservation,
+    compute_output_structure_sig,
+};
 
 use super::ImprintToolOutcome;
 
@@ -398,4 +403,108 @@ pub(crate) fn is_target_suppressed(suppressed: &BTreeSet<String>, target: &str) 
         return true;
     }
     false
+}
+
+/// Byte threshold separating terse single-line/summary outputs from rich multi-section outputs
+/// when bucketing per-execution-tool zero-variance streaks.
+const TERSE_EXEC_OUTPUT_MAX_BYTES: usize = 256;
+
+/// Domain-agnostic output-structure bucket for per-execution-tool zero-variance tracking:
+/// - Empty output (`0` bytes) -> `(exit_code, is_error, 0, 0)`.
+/// - Terse output (`1..=256` bytes) -> unified terse bucket `(exit_code, is_error, 1, 1)` so
+///   repeated short zero-gain probes with minor length differences still register as zero-variance.
+/// - Rich output (`> 256` bytes) -> fine `(len_log2_bucket, line_log2_bucket)` matching
+///   [`compute_output_structure_sig`] so healthy multi-section inspection does not false-trigger.
+fn per_exec_output_bucket(
+    exit_code: Option<i32>,
+    is_error: bool,
+    output_content: &str,
+) -> OutputStructureSig {
+    let trimmed = output_content.trim();
+    if trimmed.is_empty() {
+        (exit_code, is_error, 0, 0)
+    } else if trimmed.len() <= TERSE_EXEC_OUTPUT_MAX_BYTES {
+        (exit_code, is_error, 1, 1)
+    } else {
+        compute_output_structure_sig(exit_code, is_error, trimmed)
+    }
+}
+
+/// Domain-agnostic per-session activity observer for standalone (non-M14) `M02` sessions
+/// (`SessionDriver`, `cyber-session`, `cyber-commander` subagent workers, `code-audit`, etc.).
+///
+/// Feeds `loop_stall_steps` (`stall_warning`) and `zero_variance_streak` (`zero_variance_streak`)
+/// into [`super::RecencyImprintCoordinator`], combining:
+/// 1. Global [`StepActivityMonitor`] (`loop_stall_steps` + consecutive `homogeneous_non_delta_streak`),
+/// 2. Per-tool `exit_code`-bearing output-structure streaks so alternating helper tool calls
+///    (such as file writes between command runs) do not mask repeated zero-variance command runs.
+#[derive(Debug)]
+pub struct StandaloneActivityObserver {
+    monitor: StepActivityMonitor,
+    per_exec_tool_streak: BTreeMap<String, (OutputStructureSig, usize, Option<usize>)>,
+}
+
+impl Default for StandaloneActivityObserver {
+    fn default() -> Self {
+        Self {
+            monitor: StepActivityMonitor::new(DEFAULT_ACTIVITY_WINDOW_SIZE),
+            per_exec_tool_streak: BTreeMap::new(),
+        }
+    }
+}
+
+impl StandaloneActivityObserver {
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_tool(
+        &mut self,
+        step: usize,
+        tool_name: &str,
+        arguments: &Value,
+        output_content: &str,
+        output_metadata: &BTreeMap<String, Value>,
+        is_error: bool,
+        ledger_delta: bool,
+    ) -> (usize, usize) {
+        let raw_exit_code = output_metadata
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+
+        let obs = ToolStepObservation::from_call_and_output(
+            step,
+            tool_name,
+            arguments,
+            raw_exit_code,
+            is_error,
+            output_content,
+            ledger_delta,
+        );
+        self.monitor.record_tool_observation(obs);
+        let snap = self.monitor.snapshot();
+
+        let exec_tool_streak = if ledger_delta {
+            self.per_exec_tool_streak.clear();
+            0
+        } else if raw_exit_code.is_some() {
+            let bucket = per_exec_output_bucket(raw_exit_code, is_error, output_content);
+            let entry = self
+                .per_exec_tool_streak
+                .entry(tool_name.to_owned())
+                .or_insert((bucket, 0, None));
+            if entry.0 == bucket {
+                if entry.2 != Some(step) {
+                    entry.1 = entry.1.saturating_add(1);
+                    entry.2 = Some(step);
+                }
+            } else {
+                *entry = (bucket, 1, Some(step));
+            }
+            entry.1
+        } else {
+            0
+        };
+
+        let zero_variance = snap.homogeneous_non_delta_streak.max(exec_tool_streak);
+        (snap.loop_stall_steps, zero_variance)
+    }
 }

@@ -42,8 +42,9 @@ pub use imprints::{
     DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, DEFAULT_SUPPRESS_WINDOW_TURNS,
     ImprintCoordinatorConfig, ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome,
     ImprintTriggerSpec, RecencyImprintCoordinator, SkillImprintMode, SkillImprintSpec,
-    SuppressionScope, append_ephemeral_tail, compile_skill_imprints, effective_visible_tool_names,
-    extract_user_context_text, filter_imprints_by_mode, strip_harness_injected_blocks,
+    StandaloneActivityObserver, SuppressionScope, append_ephemeral_tail, compile_skill_imprints,
+    effective_visible_tool_names, extract_user_context_text, filter_imprints_by_mode,
+    strip_harness_injected_blocks,
 };
 
 pub use overlay::{
@@ -259,7 +260,11 @@ struct M02RuntimeState {
 struct SessionImprintState {
     coordinator: RecencyImprintCoordinator,
     compaction: CompactionObserver,
+    activity: StandaloneActivityObserver,
     cold_start_fired: bool,
+    pending_session_resume: bool,
+    last_observed_step: Option<usize>,
+    fallback_step: usize,
 }
 
 pub struct ProgressiveSkillsPlugin {
@@ -337,6 +342,20 @@ impl ProgressiveSkillsPlugin {
     /// Lifts the index freeze (new plugin instances always start unfrozen).
     pub async fn unfreeze_index(&self) {
         *self.frozen_skills.write().await = None;
+    }
+
+    /// Marks `session_id` as resumed from persisted history so `session_resume` imprints
+    /// activate cleanly on the first model turn after skill contracts sync.
+    pub fn on_session_resume(&self, session_id: &SessionId) {
+        if let Ok(mut map) = self.imprints.write() {
+            let slot = map.entry(session_id.clone()).or_default();
+            if slot.coordinator.is_empty() {
+                slot.pending_session_resume = true;
+            } else {
+                slot.pending_session_resume = false;
+                slot.coordinator.on_session_resume();
+            }
+        }
     }
 
     pub async fn index_frozen(&self) -> bool {
@@ -850,6 +869,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             .is_some_and(|m| m.content.contains("[FINAL WRAP-UP STEP]"));
         if let Ok(mut map) = self.imprints.write() {
             let slot = map.entry(ctx.session_id.clone()).or_default();
+            slot.last_observed_step = Some(model_ctx.step);
             slot.coordinator.sync_rules(compiled_imprints);
             if !slot.coordinator.is_empty() {
                 if !slot.cold_start_fired {
@@ -858,6 +878,10 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
                     slot.coordinator.on_worker_cold_start();
                 } else if !user_context_text.is_empty() {
                     slot.coordinator.observe_context(&user_context_text);
+                }
+                if slot.pending_session_resume {
+                    slot.pending_session_resume = false;
+                    slot.coordinator.on_session_resume();
                 }
             }
             if compaction_detected {
@@ -911,6 +935,27 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
                 is_error: output.is_error,
                 ledger_delta: false,
             });
+            let step = slot.last_observed_step.unwrap_or_else(|| {
+                let s = slot.fallback_step;
+                slot.fallback_step = slot.fallback_step.saturating_add(1);
+                s
+            });
+            let (loop_stall_steps, zero_variance_streak) = slot.activity.observe_tool(
+                step,
+                &tool_name,
+                &args,
+                &output.content,
+                &output.metadata,
+                output.is_error,
+                false,
+            );
+            if loop_stall_steps > 0 {
+                slot.coordinator.on_stall_warning(loop_stall_steps);
+            }
+            if zero_variance_streak > 0 {
+                slot.coordinator
+                    .on_zero_variance_streak(zero_variance_streak);
+            }
         }
         if output.is_error || !rules::is_rule_target_tool(&tool_name) {
             return Ok(output);

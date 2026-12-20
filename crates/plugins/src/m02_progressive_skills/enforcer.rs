@@ -26,8 +26,9 @@ use serde_json::{Value, json};
 
 use super::imprints::{
     CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
-    RecencyImprintCoordinator, SkillImprintMode, append_ephemeral_tail, compile_skill_imprints,
-    effective_visible_tool_names, extract_user_context_text, filter_imprints_by_mode,
+    RecencyImprintCoordinator, SkillImprintMode, StandaloneActivityObserver, append_ephemeral_tail,
+    compile_skill_imprints, effective_visible_tool_names, extract_user_context_text,
+    filter_imprints_by_mode,
 };
 use super::rules::parse_skill_md;
 use super::sha256::sha256_hex;
@@ -549,10 +550,12 @@ pub fn check_forbidden_command(
 struct StaticGuardSession {
     coordinator: RecencyImprintCoordinator,
     compaction: CompactionObserver,
+    activity: StandaloneActivityObserver,
     cold_start_fired: bool,
     context_seeded: bool,
     delegated_render: bool,
     last_observed_step: Option<usize>,
+    fallback_step: usize,
     ledger_delta_calls: BTreeSet<String>,
 }
 
@@ -613,10 +616,12 @@ impl StaticSkillCommandGuardPlugin {
                     ImprintCoordinatorConfig::default(),
                 ),
                 compaction: CompactionObserver::default(),
+                activity: StandaloneActivityObserver::default(),
                 cold_start_fired: false,
                 context_seeded: false,
                 delegated_render: false,
                 last_observed_step: None,
+                fallback_step: 0,
                 ledger_delta_calls: BTreeSet::new(),
             });
         f(slot)
@@ -825,6 +830,33 @@ impl HarnessPlugin for StaticSkillCommandGuardPlugin {
                     is_error: out.is_error,
                     ledger_delta,
                 });
+                // In standalone mode (non-M14 delegated sessions such as `cyber-commander`
+                // subagent workers), drive `stall_warning` and `zero_variance_streak` directly
+                // from domain-agnostic step/output activity observations. Delegated M14 sessions
+                // receive these signals authoritatively from `ProbeRuntimeGuardPlugin`.
+                if !slot.delegated_render {
+                    let step = slot.last_observed_step.unwrap_or_else(|| {
+                        let s = slot.fallback_step;
+                        slot.fallback_step = slot.fallback_step.saturating_add(1);
+                        s
+                    });
+                    let (loop_stall_steps, zero_variance_streak) = slot.activity.observe_tool(
+                        step,
+                        &tool_name,
+                        &args,
+                        &out.content,
+                        &out.metadata,
+                        out.is_error,
+                        ledger_delta,
+                    );
+                    if loop_stall_steps > 0 {
+                        slot.coordinator.on_stall_warning(loop_stall_steps);
+                    }
+                    if zero_variance_streak > 0 {
+                        slot.coordinator
+                            .on_zero_variance_streak(zero_variance_streak);
+                    }
+                }
             });
         }
         Ok(out)

@@ -968,6 +968,9 @@ pub(super) async fn exec_run_inner(
         if let Some(m02) = &assembled.progressive_skills {
             m02.refresh_index(&base_ctx.workspace_root, &base_ctx.work_dir)
                 .await;
+            if !restored_history.is_empty() {
+                m02.on_session_resume(&base_ctx.session_id);
+            }
         }
         #[cfg(unix)]
         let sigusr1_guard = {
