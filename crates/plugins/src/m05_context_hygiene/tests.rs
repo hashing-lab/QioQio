@@ -819,3 +819,92 @@ async fn m05_pre_compact_preserves_long_mission_anchors_without_truncation() {
         "long mission anchor must survive compaction verbatim without truncation:\n{summary}"
     );
 }
+
+#[tokio::test]
+async fn m05_l1_spills_minified_long_line_and_binary_while_skipping_clean_self_bounded_read() {
+    let dir = TempDir::new().unwrap();
+    let cfg = ContextHygieneConfig {
+        l1_spill_threshold_bytes: 16_384,
+        l1_spill_threshold_lines: 250,
+        l1_max_line_bytes: 4_000,
+        ..Default::default()
+    };
+    let plugin = Arc::new(ContextHygienePlugin::new(cfg));
+    let pm = PluginManager::new(2);
+    let mut reg = ToolRegistry::new();
+    pm.mount(plugin, &mut reg).unwrap();
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = make_plugin_ctx(dir.path(), session);
+    let tctx = ToolContext::new(
+        pctx.session_id.clone(),
+        pctx.agent_id.clone(),
+        dir.path().to_path_buf(),
+    );
+
+    // 1. Sub-16KB single-line minified blob (> 4000 bytes) must still spill cleanly.
+    let minified = format!("{{\"data\":\"{}\"}}", "x".repeat(6_000));
+    assert!(minified.len() < 16_384);
+    let min_out = pm
+        .dispatch_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::from_string("c_min"), "web_fetch", json!({})),
+            |_| {
+                let s = minified.clone();
+                Box::pin(async move { Ok(ToolOutput::ok(s)) })
+            },
+        )
+        .await
+        .unwrap();
+    let min_path = min_out.offloaded_path.expect("minified single-line must spill");
+    assert_eq!(std::fs::read_to_string(&min_path).unwrap(), minified);
+    assert!(min_out.content.contains("minified/long-line"));
+
+    // 2. Small binary output containing NUL bytes must spill cleanly.
+    let bin_text = "ELF\0\0\0\x01binary_payload";
+    let bin_out = pm
+        .dispatch_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::from_string("c_bin"), "custom_tool", json!({})),
+            |_| Box::pin(async move { Ok(ToolOutput::ok(bin_text)) }),
+        )
+        .await
+        .unwrap();
+    assert!(bin_out.offloaded_path.is_some());
+    assert!(bin_out.content.contains("binary"));
+    assert!(
+        !bin_out.content.contains('\0'),
+        "binary spill preview must never leak raw NUL bytes into context"
+    );
+
+    // 3. Clean, non-minified self_bounded `read` window (22 KiB, 180 lines) passes through
+    //    without redundant spill copy.
+    let clean_read = (0..180)
+        .map(|i| format!("{i:03}:abcd| {}\n", "code_token ".repeat(10)))
+        .collect::<String>();
+    assert!(clean_read.len() > 16_384 && clean_read.len() <= 32 * 1024);
+    let read_out = pm
+        .dispatch_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::from_string("c_read"), "read", json!({})),
+            |_| {
+                let s = clean_read.clone();
+                Box::pin(async move {
+                    Ok(ToolOutput::ok(s).with_metadata("self_bounded", json!(true)))
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert!(read_out.offloaded_path.is_none());
+    assert_eq!(read_out.content, clean_read);
+}

@@ -26,6 +26,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::m13_output_compressor::{DEFAULT_MAX_LINE_BYTES, contains_binary_garbage};
 use crate::state_bridge::{DigestAnchorProvider, SpillRecord, SpillRegistry};
 use crate::storage_quota::{
     DEFAULT_SESSION_SPILLS_QUOTA_BYTES, StorageQuotaConfig, enforce_local_storage_quota,
@@ -34,10 +35,20 @@ use crate::storage_quota::{
 
 pub const PLUGIN_ID: &str = "m05_context_hygiene";
 
+fn default_l1_max_line_bytes() -> usize {
+    DEFAULT_MAX_LINE_BYTES
+}
+
+/// Byte ceiling under which a clean, non-minified `self_bounded` on-disk read (e.g. `read`)
+/// passes through without redundant duplication into `.qioqio/spill/`.
+const SELF_BOUNDED_PASSTHROUGH_MAX_BYTES: usize = 32 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextHygieneConfig {
     pub l1_spill_threshold_bytes: usize,
     pub l1_spill_threshold_lines: usize,
+    #[serde(default = "default_l1_max_line_bytes")]
+    pub l1_max_line_bytes: usize,
     pub l1_preview_head_chars: usize,
     pub l1_preview_tail_chars: usize,
     pub spill_dir: Option<PathBuf>,
@@ -50,6 +61,7 @@ impl Default for ContextHygieneConfig {
         Self {
             l1_spill_threshold_bytes: 16_384,
             l1_spill_threshold_lines: 250,
+            l1_max_line_bytes: default_l1_max_line_bytes(),
             l1_preview_head_chars: 1_500,
             l1_preview_tail_chars: 1_000,
             spill_dir: None,
@@ -150,12 +162,26 @@ fn build_spill_preview(
     spill_path: &Path,
     head_chars: usize,
     tail_chars: usize,
+    is_binary: bool,
+    structural_hint: &str,
 ) -> String {
     let bytes = content.len();
     let lines = content.lines().count();
     let total_chars = content.chars().count();
     let disp = spill_path.to_string_lossy().replace('\\', "/");
-    let unified_tag = format_unified_spill_tag(&disp, bytes, lines, "L1 offloaded");
+    let tag_hint = if structural_hint.is_empty() {
+        "L1 offloaded".to_owned()
+    } else {
+        format!("L1 offloaded, {structural_hint}")
+    };
+    let unified_tag = format_unified_spill_tag(&disp, bytes, lines, &tag_hint);
+    if is_binary {
+        return format!(
+            "{unified_tag}\n[L1 offloaded {bytes} bytes / {lines} lines to '{}']\n[binary output omitted from inline preview; inspect '{}' with binary/hex tools instead of raw text dump]",
+            spill_path.display(),
+            spill_path.display(),
+        );
+    }
     if total_chars <= head_chars.saturating_add(tail_chars) {
         return format!(
             "{unified_tag}\n[L1 offloaded {bytes} bytes / {lines} lines to '{}']\nUse read tool on '{}' to inspect full output.\n\n{}",
@@ -209,8 +235,41 @@ impl HarnessPlugin for ContextHygienePlugin {
 
         let byte_len = out.content.len();
         let line_count = out.content.lines().count();
+        let has_long_line = self.config.l1_max_line_bytes > 0
+            && out
+                .content
+                .lines()
+                .any(|l| l.len() > self.config.l1_max_line_bytes);
+        let is_binary = contains_binary_garbage(&out.content);
+        let self_bounded = out
+            .metadata
+            .get("self_bounded")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+
+        // Clean, non-minified, non-binary output from a self-bounded file-window reader (`read`)
+        // within `SELF_BOUNDED_PASSTHROUGH_MAX_BYTES` does not need redundant duplication into
+        // `.qioqio/spill/` because the source file is already on disk and paginated.
+        let self_bounded_cap = if self.config.l1_spill_threshold_bytes >= 16_384 {
+            self.config
+                .l1_spill_threshold_bytes
+                .max(SELF_BOUNDED_PASSTHROUGH_MAX_BYTES)
+        } else {
+            self.config.l1_spill_threshold_bytes
+        };
+        if self_bounded
+            && !has_long_line
+            && !is_binary
+            && line_count <= self.config.l1_spill_threshold_lines
+            && byte_len <= self_bounded_cap
+        {
+            return Ok(out);
+        }
+
         if byte_len <= self.config.l1_spill_threshold_bytes
             && line_count <= self.config.l1_spill_threshold_lines
+            && !has_long_line
+            && !is_binary
         {
             return Ok(out);
         }
@@ -238,14 +297,27 @@ impl HarnessPlugin for ContextHygienePlugin {
             &StorageQuotaConfig::default(),
         );
 
+        let mut hints: Vec<&'static str> = Vec::new();
+        if is_binary {
+            hints.push("binary");
+        }
+        if has_long_line {
+            hints.push("minified/long-line");
+        }
+        let structural_hint = hints.join(", ");
         if let Some(reg) = &self.spill_registry {
+            let physical_hint = if structural_hint.is_empty() {
+                "L1 spill".to_owned()
+            } else {
+                format!("L1 spill, {structural_hint}")
+            };
             reg.register(SpillRecord {
                 tool_call_id: call.call_id.as_str().to_owned(),
                 tool_name: call.name.clone(),
                 path: spill_path.clone(),
                 byte_len: byte_len as u64,
                 line_count,
-                physical_hint: "L1 spill".to_owned(),
+                physical_hint,
             });
         }
         let preview = build_spill_preview(
@@ -253,6 +325,8 @@ impl HarnessPlugin for ContextHygienePlugin {
             &spill_path,
             self.config.l1_preview_head_chars,
             self.config.l1_preview_tail_chars,
+            is_binary,
+            &structural_hint,
         );
         out.content = preview;
         out.offloaded_path = Some(spill_path);

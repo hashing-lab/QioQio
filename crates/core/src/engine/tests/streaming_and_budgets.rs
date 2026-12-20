@@ -534,3 +534,178 @@ async fn after_model_retry_with_tool_calls_leaves_no_dangling_tool_calls() {
         .collect();
     assert_eq!(rejected_results.len(), 2);
 }
+
+struct OverflowOnceLlm {
+    calls: Arc<Mutex<Vec<usize>>>,
+    fail_on_call: usize,
+    always_fail: bool,
+    tool_calls_first: bool,
+}
+
+#[async_trait]
+impl LlmProvider for OverflowOnceLlm {
+    fn provider_id(&self) -> &str {
+        "overflow-mock"
+    }
+
+    async fn complete(&self, _request: LlmRequest) -> CoreResult<LlmResponse> {
+        panic!("engine must consume stream()")
+    }
+
+    async fn stream(&self, request: LlmRequest) -> CoreResult<crate::LlmStream> {
+        let mut guard = self.calls.lock().unwrap();
+        let n = guard.len() + 1;
+        guard.push(request.messages.len());
+        drop(guard);
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        if self.always_fail && n >= self.fail_on_call {
+            return Err(CoreError::Model(
+                "HTTP 413 Payload Too Large: prompt is too long for context window".to_owned(),
+            ));
+        }
+        if n == self.fail_on_call {
+            return Err(CoreError::Model(
+                "HTTP 413 Payload Too Large: prompt is too long (context_length_exceeded)"
+                    .to_owned(),
+            ));
+        }
+        if self.tool_calls_first && n < self.fail_on_call {
+            let call = ToolCallSpec::new(
+                ToolCallId::from_string(format!("tc_{n}")),
+                "count",
+                serde_json::json!({}),
+            );
+            let _ = tx.try_send(Ok(LlmStreamChunk::Done(LlmResponse {
+                model: request.model,
+                content: format!("step {n}"),
+                reasoning_content: None,
+                tool_calls: vec![call],
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::ToolCalls,
+                opaque_state: None,
+            })));
+        } else {
+            let _ = tx.try_send(Ok(LlmStreamChunk::Done(LlmResponse {
+                model: request.model,
+                content: "recovered after reactive 413 compaction".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })));
+        }
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn reactive_413_prompt_too_long_compacts_and_retries_transparently() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let llm = Arc::new(OverflowOnceLlm {
+        calls: calls.clone(),
+        fail_on_call: 4,
+        always_fail: false,
+        tool_calls_first: true,
+    });
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: Arc::new(Mutex::new(0)),
+        }))
+        .unwrap();
+    // Simulate production profile setting (compaction_keep_recent = 20 > active messages 7):
+    // reactive 413 compaction must anchor to active messages.len() and still shrink & recover.
+    let cfg = EngineConfig {
+        compaction_keep_recent: 20,
+        ..EngineConfig::default()
+    };
+    assert!(
+        !is_prompt_too_long_error(&CoreError::Model(
+            "HTTP 429 Too Many Requests: rate limit exceeded, retry after 413 ms".to_owned()
+        )),
+        "rate-limit error mentioning 413 ms must not be misclassified as 413 overflow"
+    );
+    assert!(is_prompt_too_long_error(&CoreError::Model(
+        "upstream failed with status=413".to_owned()
+    )));
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm,
+        Arc::new(PluginManager::new(2)),
+        Arc::new(RwLock::new(tools)),
+    )
+    .with_config(cfg);
+    let ctx = make_ctx(session);
+    let task = make_task("investigate large corpus", BudgetLimits::default());
+    let out = engine.run(task, &ctx).await.unwrap();
+    assert_eq!(out.final_output, "recovered after reactive 413 compaction");
+
+    let recorded = calls.lock().unwrap().clone();
+    // Call 1..3 build 7 messages; call 4 hits 413; reactive compaction shrinks to 3 msgs; call 5 succeeds.
+    assert_eq!(recorded.len(), 5, "calls={recorded:?}");
+    assert!(
+        recorded[4] < recorded[3],
+        "retried request must have fewer messages after reactive compaction: {recorded:?}"
+    );
+    let events = log.all_events().await.unwrap();
+    let ckpts = events
+        .iter()
+        .filter(|e| matches!(e.payload, EventPayload::CompactionCheckpoint { .. }))
+        .count();
+    assert_eq!(ckpts, 1, "expected exactly 1 committed CompactionCheckpoint");
+}
+
+#[tokio::test]
+async fn reactive_413_fails_closed_after_bounded_attempts() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let llm = Arc::new(OverflowOnceLlm {
+        calls: calls.clone(),
+        fail_on_call: 4,
+        always_fail: true,
+        tool_calls_first: true,
+    });
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: Arc::new(Mutex::new(0)),
+        }))
+        .unwrap();
+    let cfg = EngineConfig {
+        compaction_keep_recent: 6,
+        ..EngineConfig::default()
+    };
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm,
+        Arc::new(PluginManager::new(2)),
+        Arc::new(RwLock::new(tools)),
+    )
+    .with_config(cfg);
+    let ctx = make_ctx(session);
+    let err = engine
+        .run(make_task("overflow forever", BudgetLimits::default()), &ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Model(ref m) if m.contains("413")));
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded.len() <= 6,
+        "must fail closed within 2 reactive retries without infinite loop: {recorded:?}"
+    );
+}

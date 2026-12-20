@@ -540,3 +540,60 @@ async fn ls_tool_lists_depth_sizes_empty_dir_and_respects_sandbox_denies() {
     // Path escape rejected
     assert!(ls.execute(json!({"path": "../outside"}), &ctx).await.is_err());
 }
+
+#[tokio::test]
+async fn read_tool_enforces_output_byte_cap_and_large_file_early_stop() {
+    let dir = tempdir().unwrap();
+    let ctx = test_ctx(dir.path());
+
+    // 1. Dense multi-line file (< 2 MiB) requesting limit=500 hits the 32 KiB output byte cap
+    //    and reports exact total_lines + next_offset + self_bounded.
+    let dense_path = dir.path().join("dense.txt");
+    let wide_line = "x".repeat(400);
+    let dense_body = (0..200)
+        .map(|i| format!("{i:04}_{wide_line}\n"))
+        .collect::<String>();
+    fs::write(&dense_path, &dense_body).unwrap();
+
+    let out = ReadTool::new()
+        .execute(json!({"path": "dense.txt", "offset": 1, "limit": 200}), &ctx)
+        .await
+        .unwrap();
+    assert!(!out.is_error);
+    assert_eq!(out.metadata["truncated"], json!(true));
+    assert_eq!(out.metadata["byte_capped"], json!(true));
+    assert_eq!(out.metadata["exact_total_lines"], json!(true));
+    assert_eq!(out.metadata["total_lines"], json!(200));
+    assert_eq!(out.metadata["self_bounded"], json!(true));
+    let end_line = out.metadata["end_line"].as_u64().unwrap();
+    assert!(end_line < 200 && end_line >= 50, "end_line={end_line}");
+    assert_eq!(out.metadata["next_offset"], json!(end_line + 1));
+    assert!(
+        out.content.contains(&format!("offset={}", end_line + 1)),
+        "expected next-offset guidance, got: {}",
+        out.content.lines().last().unwrap_or("")
+    );
+
+    // 2. Large file (> 2 MiB) stops scanning right after window + 1 lookahead line
+    //    without walking the full file (`exact_total_lines == false`).
+    let huge_path = dir.path().join("huge.log");
+    let log_line = format!("2026-12-20 INFO payload={}\n", "a".repeat(200));
+    let huge_body = log_line.repeat(12_000); // ~2.7 MiB
+    assert!(huge_body.len() > 2 * 1024 * 1024);
+    fs::write(&huge_path, &huge_body).unwrap();
+
+    let huge_out = ReadTool::new()
+        .execute(json!({"path": "huge.log", "offset": 1, "limit": 20}), &ctx)
+        .await
+        .unwrap();
+    assert!(!huge_out.is_error);
+    assert_eq!(huge_out.metadata["truncated"], json!(true));
+    assert_eq!(huge_out.metadata["exact_total_lines"], json!(false));
+    assert_eq!(huge_out.metadata["end_line"], json!(20));
+    assert_eq!(huge_out.metadata["next_offset"], json!(21));
+    assert!(
+        huge_out.metadata["total_lines"].as_u64().unwrap() <= 21,
+        "must stop early instead of walking all 12,000 lines"
+    );
+    assert!(huge_out.content.contains("showing lines 1..20 of >20"));
+}

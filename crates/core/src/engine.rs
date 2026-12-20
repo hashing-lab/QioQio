@@ -47,6 +47,49 @@ enum CompactionTrigger {
     Manual,
     MessageCount,
     TokenBudget,
+    ReactiveOverflow { keep_recent_override: usize },
+}
+
+/// Transport-neutral check for provider context-overflow / `413 Prompt Too Long` rejections
+/// that can be recovered via one reactive compaction pass and transparent request retry.
+fn is_prompt_too_long_error(err: &CoreError) -> bool {
+    let CoreError::Model(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    // Never misclassify rate-limit / quota rejections (e.g. "429 ... retry after 413 ms").
+    if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+    {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "context limit",
+        "context size",
+        "maximum context",
+        "max context",
+        "prompt is too long",
+        "prompt too long",
+        "too many tokens",
+        "exceeds the context",
+        "payload too large",
+        "request entity too large",
+        "http 413",
+        "status 413",
+        "status: 413",
+        "status=413",
+        "code 413",
+        "code: 413",
+        "(413)",
+        "413 payload",
+        "413 request",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Estimate prompt tokens without a model-specific tokenizer. The same estimate is used
@@ -283,6 +326,9 @@ impl HarnessEngine {
 
         let keep_recent = match trigger {
             CompactionTrigger::TokenBudget => self.config.compaction_keep_recent.max(1),
+            CompactionTrigger::ReactiveOverflow {
+                keep_recent_override,
+            } => keep_recent_override.max(1),
             _ => self.config.compaction_keep_recent,
         }
         .min(messages.len());
@@ -290,8 +336,12 @@ impl HarnessEngine {
         while split_at > 0 && messages.get(split_at).is_some_and(|m| m.role == Role::Tool) {
             split_at -= 1;
         }
+        let is_budget_or_overflow = matches!(
+            trigger,
+            CompactionTrigger::TokenBudget | CompactionTrigger::ReactiveOverflow { .. }
+        );
         if split_at == 0
-            || (trigger == CompactionTrigger::TokenBudget
+            || (is_budget_or_overflow
                 && messages[..split_at].iter().all(|m| m.role == Role::System))
         {
             return Ok((None, false));
@@ -662,6 +712,7 @@ impl HarnessEngine {
         let mut total_usage = TokenUsage::default();
         let mut last_response: Option<String> = None;
         let mut stop_retry_count: usize = 0;
+        let mut reactive_overflow_attempts: usize = 0;
 
         let mut tool_ctx = ToolContext::new(
             ctx.session_id.clone(),
@@ -857,7 +908,71 @@ impl HarnessEngine {
                     ))
                     .await?;
 
-                let mut resp = self.stream_model_call(ctx, plugin_ctx, &request_id, req).await?;
+                let mut resp = match self
+                    .stream_model_call(ctx, plugin_ctx, &request_id, req)
+                    .await
+                {
+                    Ok(resp) => {
+                        reactive_overflow_attempts = 0;
+                        resp
+                    }
+                    Err(err)
+                        if is_prompt_too_long_error(&err) && reactive_overflow_attempts < 2 =>
+                    {
+                        ctx.observe_model_stream(&request_id, ModelStreamUpdate::Discard);
+                        reactive_overflow_attempts += 1;
+                        // Anchor attempt 1 to the actual active message count so large profile
+                        // `compaction_keep_recent` values (e.g. 20) still shrink short-but-dense
+                        // sessions; if attempt 1 cannot split, immediately fall through to `2`.
+                        let mut keep_override = if reactive_overflow_attempts == 1 {
+                            self.config
+                                .compaction_keep_recent
+                                .min(messages.len())
+                                .saturating_div(2)
+                                .max(2)
+                        } else {
+                            2
+                        };
+                        let (mut ckpt_opt, _) = self
+                            .compact_messages_inner(
+                                plugin_ctx,
+                                ctx.session.as_ref(),
+                                &mut messages,
+                                CompactionTrigger::ReactiveOverflow {
+                                    keep_recent_override: keep_override,
+                                },
+                                None,
+                            )
+                            .await?;
+                        if ckpt_opt.is_none() && keep_override > 2 {
+                            keep_override = 2;
+                            let (fallback_ckpt, _) = self
+                                .compact_messages_inner(
+                                    plugin_ctx,
+                                    ctx.session.as_ref(),
+                                    &mut messages,
+                                    CompactionTrigger::ReactiveOverflow {
+                                        keep_recent_override: keep_override,
+                                    },
+                                    None,
+                                )
+                                .await?;
+                            ckpt_opt = fallback_ckpt;
+                        }
+                        if ckpt_opt.is_some() {
+                            tracing::warn!(
+                                attempt = reactive_overflow_attempts,
+                                keep_recent = keep_override,
+                                remaining_messages = messages.len(),
+                                error = %err,
+                                "reactive overflow compaction succeeded; transparently retrying model request"
+                            );
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
 
                 ctx.session.increment_step().await?;
                 ctx.session.record_usage(&resp.usage).await?;

@@ -15,6 +15,11 @@ const MAX_READ_LIMIT: usize = 2000;
 
 /// Longest prefix of a single line that `read` keeps; the rest of the line is dropped.
 const MAX_READ_LINE_BYTES: usize = 16 * 1024;
+/// Total formatted byte ceiling for a single `read` call (at least one line is always emitted).
+const MAX_READ_OUTPUT_BYTES: usize = 32 * 1024;
+/// Files up to this size are walked to EOF for exact `total_lines`; larger files stop scanning
+/// immediately once the requested window is full and at least one trailing line is confirmed.
+const EXACT_LINE_COUNT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 // Same constants as `qioqio_core::fnv1a_hex`, folded incrementally below.
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -225,7 +230,10 @@ impl Tool for ReadTool {
 
         // Stream the file instead of `fs::read`: only the requested window is ever held in
         // memory, so a multi-GiB file or a pathological single line cannot OOM the harness.
-        // `total_lines` stays exact because every line is still walked.
+        // Files <= 2 MiB walk to EOF for exact `total_lines`; larger files stop right after the
+        // requested window (plus one lookahead line) to avoid multi-hundred-MB linear disk scans.
+        let file_bytes = meta.len();
+        let exact_line_count = file_bytes <= EXACT_LINE_COUNT_MAX_FILE_BYTES;
         let mut reader = io::BufReader::with_capacity(256 * 1024, fs::File::open(&resolved)?);
         let binary_err = || ToolError::InvalidInput {
             tool: "read".to_owned(),
@@ -233,19 +241,55 @@ impl Tool for ReadTool {
         };
         let mut buf: Vec<u8> = Vec::new();
         let mut window: Vec<(usize, String, String, bool)> = Vec::new();
+        let mut window_bytes: usize = 0;
+        let mut byte_capped = false;
+        let mut has_more_after_window = false;
+        let mut early_stopped = false;
         let mut total_lines = 0usize;
+        let window_end_exclusive = offset.saturating_add(limit);
         while let Some(StreamedLine { capped, hash }) = read_bounded_line(&mut reader, &mut buf)? {
             total_lines += 1;
-            let text = match std::str::from_utf8(&buf) {
-                Ok(text) => text,
-                // The per-line cap may have cut through a multi-byte char: keep the complete prefix.
-                Err(e) if capped && e.error_len().is_none() => {
-                    std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or("")
+            if total_lines >= offset && total_lines < window_end_exclusive && !byte_capped {
+                let text = match std::str::from_utf8(&buf) {
+                    Ok(text) => text,
+                    // The per-line cap may have cut through a multi-byte char: keep the complete prefix.
+                    Err(e) if capped && e.error_len().is_none() => {
+                        std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or("")
+                    }
+                    Err(_) => return Err(binary_err().into()),
+                };
+                // Account for `<line_no>:<hash>| <line>\n` plus optional cap notice.
+                let line_out_bytes = text.len() + LINE_HASH_LEN + 16 + if capped { 48 } else { 0 };
+                if !window.is_empty()
+                    && window_bytes.saturating_add(line_out_bytes) > MAX_READ_OUTPUT_BYTES
+                {
+                    byte_capped = true;
+                    has_more_after_window = true;
+                    if !exact_line_count {
+                        early_stopped = true;
+                        break;
+                    }
+                } else {
+                    window_bytes = window_bytes.saturating_add(line_out_bytes);
+                    window.push((total_lines, hash, text.to_owned(), capped));
                 }
-                Err(_) => return Err(binary_err().into()),
-            };
-            if total_lines >= offset && total_lines < offset.saturating_add(limit) {
-                window.push((total_lines, hash, text.to_owned(), capped));
+            } else {
+                // Validate UTF-8 on lines outside the window only when doing full exact scan
+                // (or for lines before offset) so binary files still fail fast.
+                if total_lines < offset || exact_line_count {
+                    match std::str::from_utf8(&buf) {
+                        Ok(_) => {}
+                        Err(e) if capped && e.error_len().is_none() => {}
+                        Err(_) => return Err(binary_err().into()),
+                    }
+                }
+                if total_lines >= window_end_exclusive || byte_capped {
+                    has_more_after_window = true;
+                    if !exact_line_count {
+                        early_stopped = true;
+                        break;
+                    }
+                }
             }
         }
         if total_lines == 0 {
@@ -254,7 +298,11 @@ impl Tool for ReadTool {
                 .with_metadata("total_lines", json!(0))
                 .with_metadata("start_line", json!(0))
                 .with_metadata("end_line", json!(0))
-                .with_metadata("truncated", json!(false)));
+                .with_metadata("truncated", json!(false))
+                .with_metadata("byte_capped", json!(false))
+                .with_metadata("file_bytes", json!(file_bytes))
+                .with_metadata("exact_total_lines", json!(true))
+                .with_metadata("self_bounded", json!(true)));
         }
 
         if offset > total_lines {
@@ -265,12 +313,18 @@ impl Tool for ReadTool {
             .with_metadata("total_lines", json!(total_lines))
             .with_metadata("start_line", json!(offset))
             .with_metadata("end_line", json!(total_lines))
-            .with_metadata("truncated", json!(false)));
+            .with_metadata("truncated", json!(false))
+            .with_metadata("byte_capped", json!(false))
+            .with_metadata("file_bytes", json!(file_bytes))
+            .with_metadata("exact_total_lines", json!(true))
+            .with_metadata("self_bounded", json!(true)));
         }
 
         let start_idx = offset - 1;
         let end_idx = start_idx + window.len();
-        let truncated = end_idx < total_lines;
+        let exact_total = !early_stopped;
+        let truncated = has_more_after_window || end_idx < total_lines;
+        let next_offset = truncated.then_some(end_idx + 1);
 
         let mut out_lines = Vec::with_capacity(window.len() + 1);
         for (line_no, hash, line, capped) in window {
@@ -282,18 +336,52 @@ impl Tool for ReadTool {
             out_lines.push(format!("{line_no}:{hash}| {line}"));
         }
         if truncated {
-            out_lines.push(format!(
-                "[truncated: showing lines {}..{} of {total_lines}]",
-                start_idx + 1,
-                end_idx
-            ));
+            let next_off = end_idx + 1;
+            let notice = if exact_total {
+                if byte_capped {
+                    format!(
+                        "[truncated: showing lines {}..{} of {total_lines}; {MAX_READ_OUTPUT_BYTES}B output cap] Use read(path={:?}, offset={next_off}, limit={limit}) to continue or audited_rg to jump directly.",
+                        start_idx + 1,
+                        end_idx,
+                        parsed.path,
+                    )
+                } else {
+                    format!(
+                        "[truncated: showing lines {}..{} of {total_lines}] Use read(path={:?}, offset={next_off}, limit={limit}) to continue or audited_rg to jump directly.",
+                        start_idx + 1,
+                        end_idx,
+                        parsed.path,
+                    )
+                }
+            } else {
+                let cap_note = if byte_capped {
+                    format!("; {MAX_READ_OUTPUT_BYTES}B output cap")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "[truncated: showing lines {}..{} of >{end_idx} ({file_bytes}B file){cap_note}] Use read(path={:?}, offset={next_off}, limit={limit}) to continue or audited_rg to jump directly.",
+                    start_idx + 1,
+                    end_idx,
+                    parsed.path,
+                )
+            };
+            out_lines.push(notice);
         }
 
-        Ok(ToolOutput::ok(out_lines.join("\n"))
+        let mut output = ToolOutput::ok(out_lines.join("\n"))
             .with_metadata("path", json!(resolved.display().to_string()))
             .with_metadata("total_lines", json!(total_lines))
             .with_metadata("start_line", json!(start_idx + 1))
             .with_metadata("end_line", json!(end_idx))
-            .with_metadata("truncated", json!(truncated)))
+            .with_metadata("truncated", json!(truncated))
+            .with_metadata("byte_capped", json!(byte_capped))
+            .with_metadata("file_bytes", json!(file_bytes))
+            .with_metadata("exact_total_lines", json!(exact_total))
+            .with_metadata("self_bounded", json!(true));
+        if let Some(next_off) = next_offset {
+            output = output.with_metadata("next_offset", json!(next_off));
+        }
+        Ok(output)
     }
 }
