@@ -2,9 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use qioqio_tools::{
-    TestTamperKind, compute_line_hash, detect_apply_patch_test_tampering,
-    detect_test_assertion_tampering, detect_tool_test_tampering, is_assertion_line,
-    is_test_file_path, preview_hashline_edit,
+    TestTamperKind, detect_apply_patch_test_tampering, detect_test_assertion_tampering,
+    detect_tool_test_tampering, is_assertion_line, is_test_file_path, preview_edit,
 };
 use serde_json::json;
 
@@ -129,7 +128,7 @@ fn vault_invariant() {
 }
 
 #[test]
-fn detect_tool_test_tampering_across_write_hashline_edit_and_apply_patch() {
+fn detect_tool_test_tampering_across_write_edit_and_external_apply_patch() {
     let sol_test = "\
 contract VaultTest {
     function testWithdraw() public {
@@ -150,23 +149,19 @@ contract VaultTest {
     assert_eq!(write_findings.len(), 1);
     assert_eq!(write_findings[0].kind, TestTamperKind::AssertionDeleted);
 
-    // 2. hashline_edit tool weakening line 3
-    let line3 = "        assertEq(vault.totalAssets(), 100);";
-    let hashline_args = json!({
+    // 2. edit tool weakening assertion
+    let edit_args = json!({
         "path": "test/Vault.t.sol",
         "edits": [{
-            "start_line": 3,
-            "start_hash": compute_line_hash(line3),
-            "operation": "replace",
-            "new_content": "        assertEq(vault.totalAssets(), 0);"
+            "old_text": "        assertEq(vault.totalAssets(), 100);",
+            "new_text": "        assertEq(vault.totalAssets(), 0);"
         }]
     });
-    let previewed = preview_hashline_edit(sol_test, &hashline_args).unwrap();
+    let previewed = preview_edit(sol_test, &edit_args).unwrap();
     assert!(previewed.contains("assertEq(vault.totalAssets(), 0);"));
-    let hl_findings =
-        detect_tool_test_tampering("hashline_edit", &hashline_args, &mut reader).unwrap();
-    assert_eq!(hl_findings.len(), 1);
-    assert_eq!(hl_findings[0].kind, TestTamperKind::AssertionModified);
+    let edit_findings = detect_tool_test_tampering("edit", &edit_args, &mut reader).unwrap();
+    assert_eq!(edit_findings.len(), 1);
+    assert_eq!(edit_findings[0].kind, TestTamperKind::AssertionModified);
 
     // 3. apply_patch deleting a test file and adding a new test assertion cleanly
     let patch = "\

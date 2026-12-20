@@ -44,8 +44,7 @@ impl Default for TemporaryScaffoldsConfig {
             ],
             write_tool_names: vec![
                 "write".to_owned(),
-                "hashline_edit".to_owned(),
-                "apply_patch".to_owned(),
+                "edit".to_owned(),
             ],
             verify_tool_names: vec![
                 "deterministic_verify".to_owned(),

@@ -351,8 +351,7 @@ stop_verify_commands = []
             .collect();
         for forbidden in [
             "write",
-            "hashline_edit",
-            "apply_patch",
+            "edit",
             "bash_pty",
             "code_mode",
             "bb_delete",

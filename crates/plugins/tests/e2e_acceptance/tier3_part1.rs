@@ -28,7 +28,7 @@ use qioqio_sandbox::net_proxy::{
 };
 use qioqio_tools::{
     INTERACTIVE_TERMINAL_RULE, MuxConfig, MuxSessionManager, ReadTool, SpawnSubagentTool,
-    SubagentOutcome, compute_line_hash, register_atomic_tools, register_session_tools,
+    SubagentOutcome, register_atomic_tools, register_session_tools,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -425,7 +425,7 @@ async fn t3_05_f4_f7_m02_interactive_rule_and_mux_session_tool_across_turns() {
 }
 
 #[tokio::test]
-async fn t3_06_f5_f7_m02_attaches_glob_rules_on_read_and_hashline_edit_with_stable_prefix() {
+async fn t3_06_f5_f7_m02_attaches_glob_rules_on_read_and_edit_with_stable_prefix() {
     let ws = TempDir::new().unwrap();
     fs::create_dir_all(ws.path().join(".cursor/rules")).unwrap();
     fs::create_dir_all(ws.path().join("src")).unwrap();
@@ -445,7 +445,6 @@ async fn t3_06_f5_f7_m02_attaches_glob_rules_on_read_and_hashline_edit_with_stab
     pm.mount(Arc::new(ProgressiveSkillsPlugin::default()), &mut reg)
         .unwrap();
 
-    let h = compute_line_hash(line1);
     let scripted = Arc::new(ScriptedLlm::new(vec![
         LlmResponse {
             model: "m".to_owned(),
@@ -466,14 +465,12 @@ async fn t3_06_f5_f7_m02_attaches_glob_rules_on_read_and_hashline_edit_with_stab
             reasoning_content: None,
             tool_calls: vec![ToolCallSpec::new(
                 ToolCallId::from_string("c2"),
-                "hashline_edit",
+                "edit",
                 json!({
                     "path": "src/lib.rs",
                     "edits": [{
-                        "start_line": 1,
-                        "start_hash": h,
-                        "operation": "replace",
-                        "new_content": "pub fn val() -> i32 { 2 }"
+                        "old_text": line1,
+                        "new_text": "pub fn val() -> i32 { 2 }"
                     }]
                 }),
             )],

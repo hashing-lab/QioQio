@@ -236,6 +236,7 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
             p.sandbox.kind = SandboxKind::Local;
             p.sandbox.read_only_rootfs = false;
             p.sandbox.writable_paths = vec![".".to_owned()];
+            p.plugins.disabled_tools = vec!["browser_research".to_owned()];
             p.plugins.enabled = vec![
                 "m02_progressive_skills".to_owned(),
                 "m05_context_hygiene".to_owned(),
@@ -243,14 +244,21 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
                 "m10_safety_guard".to_owned(),
                 "m13_output_compressor".to_owned(),
             ];
+            p.plugins.config.web_research.enabled = true;
+            p.plugins.config.web_research.primary_provider = "auto".to_owned();
+            p.plugins.config.web_research.enable_browser_extension = false;
+            p.plugins.config.web_research.enable_web_ai_assist = false;
             let entry = p.roles.entry("worker".to_owned()).or_default();
             entry.visible_tools = Some(vec![
                 "read".to_owned(),
                 "write".to_owned(),
-                "hashline_edit".to_owned(),
-                "apply_patch".to_owned(),
+                "edit".to_owned(),
+                "glob".to_owned(),
+                "ls".to_owned(),
                 "bash_pty".to_owned(),
                 "audited_rg".to_owned(),
+                "web_search".to_owned(),
+                "web_fetch".to_owned(),
                 "harness_status".to_owned(),
                 "switch_scenario".to_owned(),
                 "frontier_sweep".to_owned(),

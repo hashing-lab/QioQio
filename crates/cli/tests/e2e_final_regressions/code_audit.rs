@@ -38,26 +38,23 @@ fn final_reg_code_audit_default_blocks_mutations_and_codemode_write() {
         );
     }
 
-    // 2. Direct hashline_edit blocked
+    // 2. Direct edit blocked
     {
-        let dir = TestDir::new("reg_ca_hashline");
+        let dir = TestDir::new("reg_ca_edit");
         let sess_dir = dir.mkdir("session");
         dir.write_file("src.rs", "fn ok() {}\n");
-        let h1 = line_hash("fn ok() {}");
         let script = MockScriptBuilder::new()
             .push_tool_calls(
                 "worker",
-                "attempt hashline_edit",
+                "attempt edit",
                 vec![tool_call(
                     "c1",
-                    "hashline_edit",
+                    "edit",
                     json!({
                         "path": "src.rs",
                         "edits": [{
-                            "start_line": 1,
-                            "start_hash": h1,
-                            "operation": "replace",
-                            "new_content": "fn hacked() {}"
+                            "old_text": "fn ok() {}",
+                            "new_text": "fn hacked() {}"
                         }]
                     }),
                 )],
@@ -74,37 +71,7 @@ fn final_reg_code_audit_default_blocks_mutations_and_codemode_write() {
             .arg(&script)
             .arg("--json")
             .run();
-        assert_failure_diagnostic(&out, "code-audit default must block hashline_edit");
-        assert_eq!(dir.read_file("src.rs"), "fn ok() {}\n");
-        let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
-        assert!(count_payload_type(&events, "hook_decision") >= 1);
-    }
-
-    // 3. Direct apply_patch blocked
-    {
-        let dir = TestDir::new("reg_ca_patch");
-        let sess_dir = dir.mkdir("session");
-        dir.write_file("src.rs", "fn ok() {}\n");
-        let patch = "--- a/src.rs\n+++ b/src.rs\n@@ -1 +1 @@\n-fn ok() {}\n+fn hacked() {}\n";
-        let script = MockScriptBuilder::new()
-            .push_tool_calls(
-                "worker",
-                "attempt apply_patch",
-                vec![tool_call("c1", "apply_patch", json!({"patch": patch}))],
-            )
-            .push_text("worker", "done")
-            .write_to(&dir, "m.json");
-
-        let out = HarnessCmd::new(&dir)
-            .args(["run", "--profile", "code-audit", "--prompt", "audit", "--workdir"])
-            .arg(dir.path())
-            .args(["--session-dir"])
-            .arg(&sess_dir)
-            .args(["--mock-script"])
-            .arg(&script)
-            .arg("--json")
-            .run();
-        assert_failure_diagnostic(&out, "code-audit default must block apply_patch");
+        assert_failure_diagnostic(&out, "code-audit default must block edit");
         assert_eq!(dir.read_file("src.rs"), "fn ok() {}\n");
         let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
         assert!(count_payload_type(&events, "hook_decision") >= 1);

@@ -139,7 +139,7 @@ impl RuntimePolicyPlugin {
     ) -> CoreResult<()> {
         if !matches!(
             call.name.as_str(),
-            "write" | "hashline_edit" | "apply_patch" | "bash_pty"
+            "write" | "edit" | "apply_patch" | "bash_pty"
         ) {
             return Ok(());
         }
@@ -244,7 +244,7 @@ impl RuntimePolicyPlugin {
         }
 
         match call.name.as_str() {
-            "write" | "hashline_edit" => {
+            "write" | "edit" => {
                 if let Some(raw_path) = call.arguments.get("path").and_then(Value::as_str)
                     && !policy_path_within_writable(
                         raw_path,

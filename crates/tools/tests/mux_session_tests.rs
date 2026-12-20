@@ -149,12 +149,12 @@ async fn mux_session_tool_and_registry_backwards_compatibility() {
     };
     let mgr = Arc::new(MuxSessionManager::new(cfg, ws.path()).unwrap());
 
-    // register_atomic_tools must remain exactly 7 tools; register_session_tools adds mux_session.
+    // register_atomic_tools registers 8 atomic tools; register_session_tools adds mux_session.
     let mut reg = ToolRegistry::new();
     register_atomic_tools(&mut reg).unwrap();
-    assert_eq!(reg.len(), 7);
-    register_session_tools(&mut reg, Arc::clone(&mgr), None).unwrap();
     assert_eq!(reg.len(), 8);
+    register_session_tools(&mut reg, Arc::clone(&mgr), None).unwrap();
+    assert_eq!(reg.len(), 9);
     let entry = reg.get_registered("mux_session").unwrap();
     assert!(!entry.spec.read_only);
     assert!(!entry.tool.is_concurrency_safe());

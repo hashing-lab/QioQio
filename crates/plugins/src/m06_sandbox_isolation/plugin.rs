@@ -32,7 +32,7 @@ pub(super) type ActiveSandboxHandles = AsyncRwLock<BTreeMap<SessionId, ActiveSan
 
 /// Structured write tools whose path arguments are subject to the guard escalation
 /// flow. `bash_pty` writes are opaque and stay OS-enforced.
-const WRITE_INTENT_TOOLS: [&str; 3] = ["write", "hashline_edit", "apply_patch"];
+const WRITE_INTENT_TOOLS: [&str; 2] = ["write", "edit"];
 
 struct OnceGrants<'a> {
     runtime: &'a RwLock<SandboxRuntimeState>,
@@ -744,7 +744,7 @@ impl HarnessPlugin for SandboxIsolationPlugin {
                 && self.config.writable_paths.is_empty()
                 && matches!(
                     call.name.as_str(),
-                    "write" | "hashline_edit" | "apply_patch" | "bash_pty"
+                    "write" | "edit" | "bash_pty"
                 )
             {
                 return Err(CoreError::SafetyViolation(format!(

@@ -235,7 +235,7 @@ impl TestDir {
     }
 }
 
-/// Computes the 6-character 64-bit FNV-1a hex hash matching `hashline_edit`.
+/// Computes the 6-character 64-bit FNV-1a hex hash matching `read` line headers.
 pub fn line_hash(line: &str) -> String {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;

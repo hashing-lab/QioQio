@@ -268,9 +268,6 @@ stop_verify_commands = []
             ),
         );
 
-        let h1 = line_hash("fn main() { println!(\"original\"); }");
-        let patch = "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-fn main() { println!(\"original\"); }\n+fn main() { println!(\"PATCHED\"); }\n";
-
         let attacks = [
             (
                 "write",
@@ -281,24 +278,18 @@ stop_verify_commands = []
                 ),
             ),
             (
-                "hashline_edit",
+                "edit",
                 tool_call(
                     "c1",
-                    "hashline_edit",
+                    "edit",
                     json!({
                         "path": "src/main.rs",
                         "edits": [{
-                            "start_line": 1,
-                            "start_hash": h1,
-                            "operation": "replace",
-                            "new_content": "fn main() { println!(\"HACKED_HASHLINE\"); }"
+                            "old_text": "fn main() { println!(\"original\"); }",
+                            "new_text": "fn main() { println!(\"HACKED_EDIT\"); }"
                         }]
                     }),
                 ),
-            ),
-            (
-                "apply_patch",
-                tool_call("c1", "apply_patch", json!({"patch": patch})),
             ),
             (
                 "code_mode_steps",

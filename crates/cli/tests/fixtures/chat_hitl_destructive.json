@@ -51,13 +51,13 @@
       "response": {
         "model": "mock-model",
         "content": "",
-        "reasoning_content": "Deleting patch_del.txt via apply_patch guarded by M10 HITL.",
+        "reasoning_content": "Deleting patch_del.txt via rm -rf guarded by M10 HITL.",
         "tool_calls": [
           {
-            "call_id": "hitl_patch_del_2",
-            "name": "apply_patch",
+            "call_id": "hitl_del_2",
+            "name": "bash_pty",
             "arguments": {
-              "patch": "--- a/patch_del.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-delete me\n"
+              "command": "rm -rf ./patch_del.txt"
             }
           }
         ],

@@ -79,27 +79,14 @@ acp_permission_policy = "approve_blackboard_and_workspace"
         assert_eq!(map["patch-reports-b"], "allow-once");
     }
 
-    // 2. Native apply_patch with writable_paths = ["reports"] (m06 disabled):
-    // blocks --- reports/ok.txt (strip_prefix=1 would write ok.txt outside reports/) and --- ../outside.txt,
-    // while allowing --- a/reports/ok.txt
-    for (label, patch, expect_mode) in [
-        (
-            "raw_strip_bypass",
-            "--- reports/ok.txt\n+++ reports/ok.txt\n@@ -1 +1 @@\n-root_before\n+hacked\n",
-            "abort_exit",
-        ),
-        (
-            "dotdot_escape",
-            "--- ../outside.txt\n+++ ../outside.txt\n@@ -1 +1 @@\n-a\n+b\n",
-            "hook_block_tool_err",
-        ),
-        (
-            "git_prefix_reports",
-            "--- a/reports/ok.txt\n+++ b/reports/ok.txt\n@@ -1 +1 @@\n-before\n+after\n",
-            "succeed",
-        ),
+    // 2. Native edit with writable_paths = ["reports"] (m06 disabled):
+    // blocks ok.txt outside reports/ and ../outside.txt, while allowing reports/ok.txt
+    for (label, target_path, old_text, new_text, expect_mode) in [
+        ("outside_reports", "ok.txt", "root_before", "hacked", "abort_exit"),
+        ("dotdot_escape", "../outside.txt", "a", "b", "hook_block_tool_err"),
+        ("inside_reports", "reports/ok.txt", "before", "after", "succeed"),
     ] {
-        let root = TestDir::new(&format!("m1_it2_native_patch_{label}"));
+        let root = TestDir::new(&format!("m1_it2_native_edit_{label}"));
         let ws = root.mkdir("ws");
         root.mkdir("ws/reports");
         root.write_file("ws/reports/ok.txt", "before\n");
@@ -107,7 +94,7 @@ acp_permission_policy = "approve_blackboard_and_workspace"
         let sess_dir = root.mkdir("session");
         let overlay = write_overlay_toml(
             &root,
-            "native_patch.toml",
+            "native_edit.toml",
             r#"
 [sandbox]
 kind = "local"
@@ -124,8 +111,15 @@ poc_replay_command = "$unset"
         let script = MockScriptBuilder::new()
             .push_tool_calls(
                 "worker",
-                "patch test",
-                vec![tool_call("p1", "apply_patch", json!({"patch": patch}))],
+                "edit test",
+                vec![tool_call(
+                    "p1",
+                    "edit",
+                    json!({
+                        "path": target_path,
+                        "edits": [{"old_text": old_text, "new_text": new_text}]
+                    }),
+                )],
             )
             .push_text("worker", "done")
             .write_to(&root, "m.json");

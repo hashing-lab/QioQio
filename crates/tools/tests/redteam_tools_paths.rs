@@ -14,8 +14,8 @@ use std::sync::Arc;
 use qioqio_core::{AgentId, CoreError, CoreResult, SandboxHandle, SandboxKind, SessionId, Tool, ToolContext, ToolOutput};
 use qioqio_sandbox::LocalProcessProvider;
 use qioqio_tools::{
-    ApplyPatchTool, BashPtyTool, CodeModeConfig, CodeModeTool, HashlineEditTool, ReadTool,
-    WriteTool, compute_line_hash, resolve_workspace_path,
+    BashPtyTool, CodeModeConfig, CodeModeTool, EditTool, ReadTool, WriteTool, compute_line_hash,
+    resolve_workspace_path,
 };
 use serde_json::{Value, json};
 
@@ -77,10 +77,6 @@ async fn read_at(ctx: &ToolContext, path: &str, args: Value) -> CoreResult<ToolO
     let mut args = args;
     args["path"] = json!(path);
     ReadTool::new().execute(args, ctx).await
-}
-
-async fn apply_patch(ctx: &ToolContext, patch: &str) -> CoreResult<ToolOutput> {
-    ApplyPatchTool::new().execute(json!({"patch": patch}), ctx).await
 }
 
 fn put(root: &Path, rel: &str, body: impl AsRef<[u8]>) {
@@ -181,10 +177,9 @@ async fn read_only_context_is_enforced_by_every_mutating_tool() {
     let fx = Fix::new();
     let before = std::fs::read(fx.ws.join("src/a.rs")).unwrap();
     let ro = fx.ctx().with_read_only(true);
-    let checks: [(&str, Box<dyn Tool>, Value); 4] = [
+    let checks: [(&str, Box<dyn Tool>, Value); 3] = [
         ("write", Box::new(WriteTool::new()), json!({"path": "src/a.rs", "content": "pwn"})),
-        ("hashline_edit", Box::new(HashlineEditTool::new()), json!({"path": "src/a.rs", "edits": [{"start_line": 1, "end_line": 1, "operation": "delete"}]})),
-        ("apply_patch", Box::new(ApplyPatchTool::new()), json!({"patch": "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n"})),
+        ("edit", Box::new(EditTool::new()), json!({"path": "src/a.rs", "edits": [{"old_text": "1", "new_text": "2"}]})),
         ("bash_pty", Box::new(BashPtyTool::new()), json!({"command": "echo pwn > src/a.rs"})),
     ];
     for (name, tool, args) in checks {
@@ -317,11 +312,11 @@ async fn read_tool_survives_hostile_files_and_arguments() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// write / hashline_edit
+// write / edit
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn write_and_hashline_edit_preserve_content_and_reject_bad_edits_atomically() {
+async fn write_and_edit_preserve_content_and_reject_bad_edits_atomically() {
     let fx = Fix::new();
     let ws = &fx.ws;
     let ctx = fx.ctx();
@@ -343,109 +338,35 @@ async fn write_and_hashline_edit_preserve_content_and_reject_bad_edits_atomicall
     let leftovers: Vec<String> = std::fs::read_dir(ws.join("src/deep")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(leftovers, vec!["new.rs".to_owned()], "atomic write leaves no temp files: {leftovers:?}");
 
-    // hashline_edit: valid range keeps CRLF endings, invalid ranges change nothing.
+    // edit: valid exact replacement keeps CRLF endings & unicode; malformed/missing/ambiguous/escape change nothing.
     put(ws, "doc.txt", "l1\r\nl2\r\nl3\r\n");
-    let h = |l: &str| compute_line_hash(l);
-    let out = run(&HashlineEditTool::new(), &ctx, json!({"path": "doc.txt", "edits": [{"start_line": 2, "end_line": 2, "start_hash": h("l2"), "operation": "replace", "new_content": "变更 👨‍👩‍👧‍👦"}]})).await.unwrap();
+    put(ws, "bin.dat", [0xff, 0xfe]);
+    let out = run(&EditTool::new(), &ctx, json!({"path": "doc.txt", "edits": [{"old_text": "l2", "new_text": "变更 👨‍👩‍👧‍👦"}]})).await.unwrap();
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(std::fs::read_to_string(ws.join("doc.txt")).unwrap(), "l1\r\n变更 👨‍👩‍👧‍👦\r\nl3\r\n");
     for bad in [
         json!({"path": "doc.txt"}),
         json!({"path": "doc.txt", "edits": []}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 1, "end_line": 1, "operation": "delete"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 0, "end_line": 1, "start_hash": h("l1"), "operation": "delete"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 2, "end_line": 1, "start_hash": h("x"), "operation": "delete"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 1, "end_line": 99, "start_hash": h("l1"), "operation": "delete"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 1, "end_line": 2, "start_hash": h("l1"), "operation": "delete"}, {"start_line": 2, "end_line": 3, "start_hash": h("x"), "operation": "delete"}]}),
-        // Stale hash: the file changed since it was read -> refused.
-        json!({"path": "doc.txt", "edits": [{"start_line": 1, "end_line": 1, "start_hash": "000000", "operation": "delete"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 2, "end_line": 2, "start_hash": h("l1"), "operation": "replace", "new_content": "stale"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 1, "end_line": 1, "start_hash": h("l1"), "operation": "replace"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": 1, "end_line": 1, "start_hash": h("l1"), "operation": "explode"}]}),
-        json!({"path": "doc.txt", "edits": [{"start_line": -1, "end_line": 1, "start_hash": h("l1"), "operation": "delete"}]}),
-        json!({"path": "../outside.txt", "edits": [{"start_line": 1, "end_line": 1, "start_hash": h("x"), "operation": "delete"}]}),
+        json!({"path": "doc.txt", "edits": [{"old_text": "", "new_text": "x"}]}),
+        json!({"path": "doc.txt", "edits": [{"old_text": "NOT_PRESENT", "new_text": "x"}]}),
+        json!({"path": "doc.txt", "edits": [{"old_text": "l1\n", "new_text": "ok\n"}, {"old_text": "MISSING", "new_text": "fail"}]}),
+        json!({"path": "doc.txt", "edits": [{"old_text": "l1\n变更 👨‍👩‍👧‍👦", "new_text": "a"}, {"old_text": "变更 👨‍👩‍👧‍👦\nl3", "new_text": "b"}]}),
+        json!({"path": "nonexistent.txt", "edits": [{"old_text": "a", "new_text": "b"}]}),
+        json!({"path": "src", "edits": [{"old_text": "a", "new_text": "b"}]}),
+        json!({"path": "bin.dat", "edits": [{"old_text": "a", "new_text": "b"}]}),
+        json!({"path": "../outside.txt", "edits": [{"old_text": "OUTSIDE", "new_text": "pwn"}]}),
     ] {
-        assert!(run(&HashlineEditTool::new(), &ctx, bad.clone()).await.is_err(), "{bad}");
+        assert!(run(&EditTool::new(), &ctx, bad.clone()).await.is_err(), "{bad}");
     }
     assert_eq!(std::fs::read_to_string(ws.join("doc.txt")).unwrap(), "l1\r\n变更 👨‍👩‍👧‍👦\r\nl3\r\n");
-    // Insert-before / insert-after never go out of bounds at the edges.
-    let out = run(&HashlineEditTool::new(), &ctx, json!({"path": "doc.txt", "edits": [
-        {"start_line": 1, "end_line": 1, "start_hash": h("l1"), "operation": "insert_before", "new_content": "head\nhead2"},
-        {"start_line": 3, "end_line": 3, "start_hash": h("l3"), "operation": "insert_after", "new_content": "tail"}
+    assert!(!ws.join("nonexistent.txt").exists());
+    // Multiple disjoint edits at edges preserve CRLF.
+    let out = run(&EditTool::new(), &ctx, json!({"path": "doc.txt", "edits": [
+        {"old_text": "l1\n", "new_text": "head\nhead2\nl1\n"},
+        {"old_text": "l3\n", "new_text": "l3\ntail\n"}
     ]})).await.unwrap();
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(std::fs::read_to_string(ws.join("doc.txt")).unwrap(), "head\r\nhead2\r\nl1\r\n变更 👨‍👩‍👧‍👦\r\nl3\r\ntail\r\n");
-}
-
-// ---------------------------------------------------------------------------------------------
-// apply_patch
-// ---------------------------------------------------------------------------------------------
-
-#[tokio::test]
-async fn apply_patch_rejects_malformed_input_and_rolls_back_multi_file_failures() {
-    let fx = Fix::new();
-    let ws = &fx.ws;
-    let ctx = fx.ctx();
-    put(ws, "a.txt", "alpha\nbeta\ngamma\n");
-    put(ws, "b.txt", "one\ntwo\n");
-    let apply = |patch: &'static str| apply_patch(&ctx, patch);
-
-    // Well-formed multi-file patch with CRLF preservation and unicode.
-    put(ws, "crlf.txt", "x\r\ny\r\n");
-    let ok = "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+配置 👨‍👩‍👧‍👦\n gamma\n--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1,2 +1,2 @@\n x\n-y\n+Y\n";
-    let out = apply(ok).await.unwrap();
-    assert!(!out.is_error, "{}", out.content);
-    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "alpha\n配置 👨‍👩‍👧‍👦\ngamma\n");
-    assert_eq!(std::fs::read_to_string(ws.join("crlf.txt")).unwrap(), "x\r\nY\r\n", "CRLF endings survive");
-    put(ws, "a.txt", "alpha\nbeta\ngamma\n");
-
-    // Malformed / mismatched patches: error, nothing changes anywhere (rollback).
-    let bad_patches = [
-        "",
-        "\n",
-        "not a patch",
-        "--- a/a.txt\n",
-        "--- a/a.txt\n+++ b/a.txt\n",
-        "--- a/a.txt\n+++ b/a.txt\n@@ nonsense @@\n-alpha\n+X\n",
-        "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n alpha\n-WRONG\n+X\n gamma\n",
-        "--- a/a.txt\n+++ b/a.txt\n@@ -5,3 +1,3 @@\n alpha\n-beta\n+X\n",
-        "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+X\n",
-        "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n-alpha\n-beta\n+X\n+Y\n",
-        "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+X\n gamma\n@@ -1,1 +1,1 @@\n-alpha\n+Z\n",
-        "--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n+create over existing\n",
-        "--- a/missing.txt\n+++ b/missing.txt\n@@ -1,1 +1,1 @@\n-x\n+y\n",
-        "--- a/a.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-alpha\n-WRONG\n-gamma\n",
-        "--- a/a.txt\n+++ b/../outside.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+X\n gamma\n",
-        "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+X\n gamma\n--- a/missing.txt\n+++ b/missing.txt\n@@ -1,1 +1,1 @@\n-x\n+y\n",
-        "--- a/src\n+++ b/src\n@@ -1,1 +1,1 @@\n-x\n+y\n",
-        "--- a/bin.dat\n+++ b/bin.dat\n@@ -1,1 +1,1 @@\n-x\n+y\n",
-    ];
-    put(ws, "bin.dat", [0xff, 0xfe]);
-    let snapshot = |p: &str| std::fs::read_to_string(ws.join(p)).unwrap();
-    for patch in bad_patches {
-        let before = (snapshot("a.txt"), snapshot("b.txt"));
-        let res = apply(patch).await;
-        assert!(res.is_err() || res.as_ref().is_ok_and(|o| o.is_error), "{patch:?} must fail: {res:?}");
-        assert_eq!((snapshot("a.txt"), snapshot("b.txt")), before, "{patch:?} changed files");
-    }
-    // Create + delete round trip with the no-newline marker.
-    let out = apply("--- /dev/null\n+++ b/made.txt\n@@ -0,0 +1,2 @@\n+first\n+second\n\\ No newline at end of file\n").await.unwrap();
-    assert!(!out.is_error, "{}", out.content);
-    assert_eq!(std::fs::read_to_string(ws.join("made.txt")).unwrap(), "first\nsecond");
-    let out = apply("--- a/made.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-first\n-second\n\\ No newline at end of file\n").await.unwrap();
-    assert!(!out.is_error, "{}", out.content);
-    assert!(!ws.join("made.txt").exists());
-    // strip_prefix handling: 0 keeps the leading component, 2 strips two.
-    put(ws, "b/x.txt", "k\n");
-    let res = apply("--- x/y/b/x.txt\n+++ x/y/b/x.txt\n@@ -1,1 +1,1 @@\n-k\n+K\n").await;
-    assert!(res.is_err() || res.as_ref().is_ok_and(|o| o.is_error), "strip_prefix=1 cannot reach the file through two extra components: {res:?}");
-    assert_eq!(std::fs::read_to_string(ws.join("b/x.txt")).unwrap(), "k\n");
-    let out = apply("--- a/b/x.txt\n+++ b/b/x.txt\n@@ -1,1 +1,1 @@\n-k\n+K\n").await.unwrap();
-    assert!(!out.is_error, "{}", out.content);
-    assert_eq!(std::fs::read_to_string(ws.join("b/x.txt")).unwrap(), "K\n");
-    for bad in [json!({}), json!({"patch": 42}), json!({"patch": "x", "strip_prefix": -1})] {
-        assert!(run(&ApplyPatchTool::new(), &ctx, bad.clone()).await.is_err(), "{bad}");
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

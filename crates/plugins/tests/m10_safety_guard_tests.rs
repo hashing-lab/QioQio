@@ -16,7 +16,7 @@ use qioqio_plugins::m10_safety_guard::{
     ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
     SafetyGuardConfig, SafetyGuardPlugin,
 };
-use qioqio_tools::{ApplyPatchTool, CodeModeConfig, CodeModeTool, ReadTool, WriteTool};
+use qioqio_tools::{CodeModeConfig, CodeModeTool, EditTool, GlobTool, LsTool, ReadTool, WriteTool};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
@@ -147,7 +147,7 @@ async fn m10_structured_path_guard_hitl_and_redaction_work() {
     let mut reg = ToolRegistry::new();
     reg.register_builtin(Arc::new(ReadTool::new())).unwrap();
     reg.register_builtin(Arc::new(WriteTool::new())).unwrap();
-    reg.register_builtin(Arc::new(ApplyPatchTool::new())).unwrap();
+    reg.register_builtin(Arc::new(EditTool::new())).unwrap();
 
     let pctx = PluginContext {
         session_id: ctx.session_id.clone(),
@@ -202,15 +202,15 @@ async fn m10_structured_path_guard_hitl_and_redaction_work() {
         wrap_with(reg.get("read"), ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": "sym_out.txt"}))).await,
         Err(CoreError::SafetyViolation(_))
     ));
-    // Read-only writable_paths = Some([]) blocks in-workspace writes and apply_patch
+    // Read-only writable_paths = Some([]) blocks in-workspace writes and edit
     assert!(matches!(
         wrap_with(reg.get("write"), ToolCallSpec::new(ToolCallId::new(), "write", json!({"path": "ok.txt", "content": "x"}))).await,
         Err(CoreError::SafetyViolation(_))
     ));
     assert!(matches!(
         wrap_with(
-            reg.get("apply_patch"),
-            ToolCallSpec::new(ToolCallId::new(), "apply_patch", json!({"patch": "--- a/src.txt\n+++ b/src.txt\n@@ -1 +1 @@\n-hello\n+bye\n"}))
+            reg.get("edit"),
+            ToolCallSpec::new(ToolCallId::new(), "edit", json!({"path": "src.txt", "edits": [{"old_text": "hello", "new_text": "bye"}]}))
         ).await,
         Err(CoreError::SafetyViolation(_))
     ));
@@ -536,4 +536,85 @@ async fn m10_runtime_redactor_add_literals_redacts_tool_and_model_outputs() {
             .as_deref()
             .is_some_and(|r| !r.contains(runtime_secret) && r.contains("[REDACTED]"))
     );
+}
+
+#[tokio::test]
+async fn m10_filters_aiignore_entries_from_glob_and_ls_outputs() {
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join(".aiignore"), "vault/\nsecret.txt\n").unwrap();
+    std::fs::create_dir_all(ws.path().join("vault")).unwrap();
+    std::fs::write(ws.path().join("vault/keys.txt"), "topsecret").unwrap();
+    std::fs::write(ws.path().join("secret.txt"), "hidden").unwrap();
+    std::fs::write(ws.path().join("visible.txt"), "ok").unwrap();
+
+    let hitl = Arc::new(RecordingHitl {
+        approve: false,
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let plugin = SafetyGuardPlugin::new(SafetyGuardConfig::default(), Some(hitl));
+    let (_log, ctx) = make_exec_ctx(ws.path());
+    let pctx = PluginContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.path().to_path_buf(),
+        work_dir: ws.path().to_path_buf(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(ctx.session_id.clone(), ctx.agent_id.clone(), ws.path().to_path_buf());
+
+    let glob_tool = Arc::new(GlobTool::new());
+    let tctx_g = tctx.clone();
+    let glob_out = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::new(), "glob", json!({"pattern": "*.txt"})),
+            ToolCallNext::new(move |spec| {
+                let tool = Arc::clone(&glob_tool);
+                let c = tctx_g.clone();
+                Box::pin(async move { tool.execute(spec.arguments, &c).await })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(glob_out.content.contains("visible.txt"));
+    assert!(!glob_out.content.contains("secret.txt"));
+    assert!(!glob_out.content.contains("vault/keys.txt"));
+
+    let ls_tool = Arc::new(LsTool::new());
+    let tctx_l = tctx.clone();
+    let ls_out = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::new(), "ls", json!({"depth": 2})),
+            ToolCallNext::new(move |spec| {
+                let tool = Arc::clone(&ls_tool);
+                let c = tctx_l.clone();
+                Box::pin(async move { tool.execute(spec.arguments, &c).await })
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(ls_out.content.contains("visible.txt"));
+    assert!(!ls_out.content.contains("secret.txt"));
+    assert!(!ls_out.content.contains("vault/keys.txt"));
+
+    // Direct targeting of an AI-ignored directory fails closed before execution.
+    let err = plugin
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::new(), "ls", json!({"path": "vault"})),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) })),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::SafetyViolation(_)));
 }

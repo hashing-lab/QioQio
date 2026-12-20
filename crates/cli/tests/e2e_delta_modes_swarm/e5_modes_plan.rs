@@ -280,17 +280,20 @@ async fn t1_e5_plain_plan_and_approve_flow() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t2_e5_plan_mode_blocks_bash_and_apply_patch() {
-    let dir = TestDir::new("e5_t2_bash_patch");
+async fn t2_e5_plan_mode_blocks_bash_and_edit() {
+    let dir = TestDir::new("e5_t2_bash_edit");
     dir.write_file("target.txt", "original_line\n");
-    let patch = "--- a/target.txt\n+++ b/target.txt\n@@ -1 +1 @@\n-original_line\n+mutated_line\n";
 
     let mock = MockScriptBuilder::new()
         .push_tool_calls(
             "worker",
-            "try patch and bash",
+            "try edit and bash",
             vec![
-                tool_call("c_patch", "apply_patch", json!({ "patch": patch })),
+                tool_call(
+                    "c_edit",
+                    "edit",
+                    json!({ "path": "target.txt", "edits": [{ "old_text": "original_line", "new_text": "mutated_line" }] }),
+                ),
                 tool_call(
                     "c_bash",
                     "bash_pty",
@@ -310,7 +313,7 @@ async fn t2_e5_plan_mode_blocks_bash_and_apply_patch() {
     execute_slash_command(SlashCommand::Plan(Some("on".to_owned())), &ctrl)
         .await
         .expect("/plan on");
-    ctrl.submit_input("attempt patch and bash in plan mode")
+    ctrl.submit_input("attempt edit and bash in plan mode")
         .await
         .expect("submit");
     let _ = collect_until_idle(&mut ev_rx, 10).await;
@@ -334,8 +337,8 @@ async fn t2_e5_plan_mode_blocks_bash_and_apply_patch() {
         })
         .collect();
     assert!(
-        blocked_reasons.iter().any(|r| r.contains("apply_patch")),
-        "expected apply_patch block decision: {blocked_reasons:?}"
+        blocked_reasons.iter().any(|r| r.contains("edit")),
+        "expected edit block decision: {blocked_reasons:?}"
     );
     assert!(
         blocked_reasons.iter().any(|r| r.contains("bash_pty")),

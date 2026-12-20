@@ -49,7 +49,6 @@ const NON_EXECUTING_TOOLS: &[&str] = &[
     "write_file",
     "edit",
     "edit_file",
-    "hashline_edit",
     "apply_patch",
     "list_dir",
     "ls",

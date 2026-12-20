@@ -23,7 +23,7 @@ use qioqio_plugins::m10_safety_guard::{
 };
 use qioqio_plugins::m10_safety_guard::redaction::is_sensitive_env_key;
 use qioqio_sandbox::HARNESS_POLICY_BLOCK_PREFIX;
-use qioqio_tools::{ApplyPatchTool, HashlineEditTool, ReadTool, WriteTool};
+use qioqio_tools::{EditTool, ReadTool, WriteTool};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -96,8 +96,7 @@ fn build(ws: &Path, config: SafetyGuardConfig, approve: bool, limits: BudgetLimi
     for tool in [
         Arc::new(ReadTool::new()) as Arc<dyn Tool>,
         Arc::new(WriteTool::new()),
-        Arc::new(HashlineEditTool::new()),
-        Arc::new(ApplyPatchTool::new()),
+        Arc::new(EditTool::new()),
     ] {
         reg.register(tool).unwrap();
     }
@@ -284,9 +283,9 @@ async fn protect_existing_tests_blocks_every_direct_tampering_spelling() {
         expect_tamper_blocked(&h, &format!("write {spelling}"), "write", json!({"path": spelling, "content": gutted})).await;
         expect_tamper_blocked(
             &h,
-            &format!("hashline_edit {spelling}"),
-            "hashline_edit",
-            json!({"path": spelling, "edits": [{"start_line": 3, "end_line": 3, "operation": "delete"}]}),
+            &format!("edit {spelling}"),
+            "edit",
+            json!({"path": spelling, "edits": [{"old_text": "    assert_eq!(1, 1);\n", "new_text": ""}]}),
         )
         .await;
         assert_eq!(&std::fs::read_to_string(ws.join(real)).unwrap(), TEST_BODY, "{spelling} untouched");

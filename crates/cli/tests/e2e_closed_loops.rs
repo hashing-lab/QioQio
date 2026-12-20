@@ -2,7 +2,7 @@ mod common;
 
 use common::{
     EvalSuiteBuilder, EvalTaskSpec, HarnessCmd, MockScriptBuilder, TestDir,
-    assert_failure_diagnostic, assert_prefix_hash_stable, count_payload_type, line_hash,
+    assert_failure_diagnostic, assert_prefix_hash_stable, count_payload_type,
     mock_acp_agent_path, probe_bb_mcp_stdio, read_events_jsonl, read_head_file, tool_call,
     walk_lineage, write_local_dev_overlay, write_overlay_toml,
 };

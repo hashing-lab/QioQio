@@ -280,7 +280,7 @@ fn tool_kind_from_name(name: &str) -> ToolKind {
     } else if lower.contains("read")
         || lower.contains("view_file")
         || lower.contains("list_dir")
-        || lower.contains("glob")
+        || lower == "ls"
     {
         ToolKind::Read
     } else if lower.contains("write") || lower.contains("create_file") {
@@ -288,6 +288,7 @@ fn tool_kind_from_name(name: &str) -> ToolKind {
     } else if lower.contains("edit") || lower.contains("patch") || lower.contains("replace") {
         ToolKind::Edit
     } else if lower.contains("search")
+        || lower.contains("glob")
         || lower.contains("rg")
         || lower.contains("grep")
         || lower.contains("find")
@@ -443,6 +444,46 @@ fn extract_tool_call_title(name: &str, kind: ToolKind, args: &Value, target: &st
 }
 
 fn extract_tool_call_diff_stats(name: &str, args: &Value) -> Option<(usize, usize)> {
+    if name == "edit" {
+        let mut add = 0usize;
+        let mut del = 0usize;
+        if let Some(edits) = args.get("edits").and_then(Value::as_array) {
+            for item in edits {
+                if let Some(old_txt) = item
+                    .get("old_text")
+                    .or_else(|| item.get("oldText"))
+                    .and_then(Value::as_str)
+                {
+                    del += old_txt.lines().count();
+                }
+                if let Some(new_txt) = item
+                    .get("new_text")
+                    .or_else(|| item.get("newText"))
+                    .and_then(Value::as_str)
+                {
+                    add += new_txt.lines().count();
+                }
+            }
+        } else {
+            if let Some(old_txt) = args
+                .get("old_text")
+                .or_else(|| args.get("oldText"))
+                .and_then(Value::as_str)
+            {
+                del += old_txt.lines().count();
+            }
+            if let Some(new_txt) = args
+                .get("new_text")
+                .or_else(|| args.get("newText"))
+                .and_then(Value::as_str)
+            {
+                add += new_txt.lines().count();
+            }
+        }
+        if add > 0 || del > 0 {
+            return Some((add, del));
+        }
+    }
     if name == "apply_patch"
         && let Some(patch) = arg_str(args, &["patch"])
     {

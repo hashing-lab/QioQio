@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{ToolError, ToolsResult};
-use crate::fs_tools::{join_logical_lines, split_logical_lines};
+use crate::error::ToolsResult;
+use crate::fs_tools::preview_edit_text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -258,146 +258,9 @@ fn is_test_file_path_str(raw: &str) -> bool {
     is_test_file_path(raw)
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum PreviewHashlineOp {
-    #[default]
-    Replace,
-    InsertBefore,
-    InsertAfter,
-    Delete,
-}
-
-#[derive(Debug, Deserialize)]
-struct PreviewHashlineEditItem {
-    start_line: usize,
-    #[serde(default)]
-    end_line: Option<usize>,
-    #[serde(default)]
-    operation: PreviewHashlineOp,
-    #[serde(default)]
-    new_content: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PreviewHashlineArgs {
-    edits: Vec<PreviewHashlineEditItem>,
-}
-
-fn split_replacement_lines_preview(raw: &str) -> Vec<String> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let trimmed = raw
-        .strip_suffix("\r\n")
-        .or_else(|| raw.strip_suffix('\n'))
-        .unwrap_or(raw);
-    trimmed
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
-        .collect()
-}
-
-pub fn preview_hashline_edit(old_content: &str, args: &Value) -> ToolsResult<String> {
-    let parsed: PreviewHashlineArgs =
-        serde_json::from_value(args.clone()).map_err(|e| ToolError::InvalidInput {
-            tool: "test_guard".to_owned(),
-            message: format!("invalid hashline_edit args: {e}"),
-        })?;
-    if parsed.edits.is_empty() {
-        return Err(ToolError::InvalidInput {
-            tool: "test_guard".to_owned(),
-            message: "edits array must not be empty".to_owned(),
-        });
-    }
-
-    let (mut lines, orig_trailing_nl, orig_line_ending) = split_logical_lines(old_content);
-    if lines.is_empty() {
-        return Err(ToolError::Conflict {
-            tool: "test_guard".to_owned(),
-            message: "cannot preview hashline_edit on empty file".to_owned(),
-        });
-    }
-
-    struct ResolvedEdit {
-        start_line: usize,
-        end_line: usize,
-        op: PreviewHashlineOp,
-        replacement_lines: Vec<String>,
-    }
-
-    let mut validated = Vec::with_capacity(parsed.edits.len());
-    for raw in parsed.edits {
-        let end_line = raw.end_line.unwrap_or(raw.start_line);
-        if raw.start_line == 0 || end_line < raw.start_line || end_line > lines.len() {
-            return Err(ToolError::InvalidInput {
-                tool: "test_guard".to_owned(),
-                message: format!(
-                    "invalid line range {}..{} for file with {} lines",
-                    raw.start_line,
-                    end_line,
-                    lines.len()
-                ),
-            });
-        }
-        let replacement_lines = match raw.operation {
-            PreviewHashlineOp::Delete => Vec::new(),
-            PreviewHashlineOp::Replace
-            | PreviewHashlineOp::InsertBefore
-            | PreviewHashlineOp::InsertAfter => {
-                let txt = raw.new_content.ok_or_else(|| ToolError::InvalidInput {
-                    tool: "test_guard".to_owned(),
-                    message: "new_content is required for replace/insert operations".to_owned(),
-                })?;
-                split_replacement_lines_preview(&txt)
-            }
-        };
-        validated.push(ResolvedEdit {
-            start_line: raw.start_line,
-            end_line,
-            op: raw.operation,
-            replacement_lines,
-        });
-    }
-
-    validated.sort_by_key(|e| (e.start_line, e.end_line));
-    for pair in validated.windows(2) {
-        if pair[0].end_line >= pair[1].start_line {
-            return Err(ToolError::Conflict {
-                tool: "test_guard".to_owned(),
-                message: format!(
-                    "overlapping edit anchor ranges {}..{} and {}..{}",
-                    pair[0].start_line, pair[0].end_line, pair[1].start_line, pair[1].end_line
-                ),
-            });
-        }
-    }
-
-    for edit in validated.into_iter().rev() {
-        let start_idx = edit.start_line - 1;
-        let end_idx = edit.end_line;
-        match edit.op {
-            PreviewHashlineOp::Replace => {
-                lines.splice(start_idx..end_idx, edit.replacement_lines);
-            }
-            PreviewHashlineOp::Delete => {
-                lines.drain(start_idx..end_idx);
-            }
-            PreviewHashlineOp::InsertBefore => {
-                lines.splice(start_idx..start_idx, edit.replacement_lines);
-            }
-            PreviewHashlineOp::InsertAfter => {
-                lines.splice(end_idx..end_idx, edit.replacement_lines);
-            }
-        }
-    }
-
-    let trailing_nl = if lines.is_empty() {
-        false
-    } else {
-        orig_trailing_nl
-    };
-    Ok(join_logical_lines(&lines, trailing_nl, orig_line_ending))
+/// Previews an `edit` tool payload against `old_content` in memory for preflight checks.
+pub fn preview_edit(old_content: &str, args: &Value) -> ToolsResult<String> {
+    preview_edit_text(old_content, args)
 }
 
 fn clean_diff_path(raw: &str, strip_prefix: usize) -> Option<String> {
@@ -593,7 +456,7 @@ pub fn detect_tool_test_tampering_with(
                 .into_iter()
                 .collect())
         }
-        "hashline_edit" => {
+        "edit" => {
             let Some(path) = args
                 .get("path")
                 .or_else(|| args.get("file_path"))
@@ -607,7 +470,7 @@ pub fn detect_tool_test_tampering_with(
             let Some(old_content) = read_existing(path) else {
                 return Ok(Vec::new());
             };
-            let new_content = preview_hashline_edit(&old_content, args)?;
+            let new_content = preview_edit(&old_content, args)?;
             Ok(detect_test_assertion_tampering_with(path, &old_content, &new_content, is_test_path)
                 .into_iter()
                 .collect())

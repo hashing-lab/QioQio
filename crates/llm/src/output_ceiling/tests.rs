@@ -165,14 +165,14 @@ fn truncated_tool_call_detection_covers_protocol_shapes() {
     );
     let anthropic = json!({"stop_reason": "max_tokens", "content": [
         {"type": "text", "text": "partial"},
-        {"type": "tool_use", "id": "toolu_9", "name": "apply_patch", "input": {}}
+        {"type": "tool_use", "id": "toolu_9", "name": "edit", "input": {}}
     ]});
     assert_eq!(
         truncated_tool_calls(&anthropic),
-        Some(vec![TruncatedCall { call_id: "toolu_9".to_owned(), name: "apply_patch".to_owned() }])
+        Some(vec![TruncatedCall { call_id: "toolu_9".to_owned(), name: "edit".to_owned() }])
     );
     let responses = json!({"incomplete_details": {"reason": "max_output_tokens"}, "output": [
-        {"type": "function_call", "call_id": "fc_1", "name": "hashline_edit"}
+        {"type": "function_call", "call_id": "fc_1", "name": "edit"}
     ]});
     assert_eq!(truncated_tool_calls(&responses).map(|c| c[0].call_id.clone()), Some("fc_1".to_owned()));
     let gemini = json!({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [

@@ -473,7 +473,7 @@ pub(super) fn load_workspace_dynamic_rules(
 pub(super) fn is_rule_target_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "read" | "edit" | "write" | "hashline_edit" | "apply_patch"
+        "read" | "edit" | "write" | "apply_patch"
     )
 }
 

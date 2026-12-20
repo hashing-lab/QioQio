@@ -286,7 +286,7 @@ async fn auto_read_grant_still_requires_deny_default_for_sensitive_writes() {
     let turns = [
         ("read", json!({"path": ".env"})),
         ("write", json!({"path": ".env", "content": "changed"})),
-        ("apply_patch", json!({"patch": "*** Begin Patch\n*** Update File: .env\n@@\n-FIXTURE=original\n+FIXTURE=changed\n*** End Patch"})),
+        ("edit", json!({"path": ".env", "edits": [{"old_text": "FIXTURE=original", "new_text": "FIXTURE=changed"}]})),
     ].into_iter().enumerate().map(|(index, (name, arguments))| json!({
         "role": "worker", "action": "response", "response": {
             "model": "mock-model", "content": "", "finish_reason": "tool_calls",
@@ -344,7 +344,7 @@ async fn auto_read_grant_still_requires_deny_default_for_sensitive_writes() {
     .unwrap();
     assert_eq!(prompted.len(), 2);
     assert!(prompted[0].contains("'write'"));
-    assert!(prompted[1].contains("'apply_patch'"));
+    assert!(prompted[1].contains("'edit'"));
     let events = controller.event_log().all_events().await.unwrap();
     assert!(events.iter().any(|event| matches!(
         &event.payload, EventPayload::ToolResult { tool_name, output, .. }

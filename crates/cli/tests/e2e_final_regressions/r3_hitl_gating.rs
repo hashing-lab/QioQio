@@ -185,11 +185,11 @@ allowed_cidrs = ["10.10.0.0/16"]
             let dir = TestDir::new("r3_hitl_destructive");
             let ws = dir.mkdir("ws");
             dir.write_file("ws/target.txt", "v1\n");
-            dir.write_file("ws/del_me.txt", "bye\n");
+            dir.write_file("ws/tests/unit_test.rs", "#[test]\nfn keep() {\n    assert_eq!(1, 1);\n}\n");
             dir.mkdir("ws/scratch_rm");
             let overlay = write_local_dev_overlay(&dir, "local.toml");
 
-            // Normal write + patch modification + benign bash_pty pass without stdin
+            // Normal write + edit modification + benign bash_pty pass without stdin
             let sess_ok = dir.mkdir("sess_ok");
             let script_ok = MockScriptBuilder::new()
                 .push_tool_calls(
@@ -210,9 +210,9 @@ allowed_cidrs = ["10.10.0.0/16"]
                             }),
                         ),
                         tool_call(
-                            "p1",
-                            "apply_patch",
-                            json!({"patch": "--- a/target.txt\n+++ b/target.txt\n@@ -1 +1 @@\n-v1\n+v2\n"}),
+                            "e1",
+                            "edit",
+                            json!({"path": "target.txt", "edits": [{"old_text": "v1", "new_text": "v2"}]}),
                         ),
                         tool_call("b1", "bash_pty", json!({"command": "echo ok"})),
                     ],
@@ -283,16 +283,16 @@ allowed_cidrs = ["10.10.0.0/16"]
             assert!(out_yes.success, "rm with y\\n failed: {}", out_yes.stderr);
             assert!(!ws.join("scratch_rm").exists());
 
-            // apply_patch file deletion fails closed on EOF and succeeds with y\n
+            // edit deleting a test assertion fails closed on EOF and succeeds with y\n
             let sess_del_eof = dir.mkdir("sess_del_eof");
             let script_del = MockScriptBuilder::new()
                 .push_tool_calls(
                     "worker",
-                    "del patch",
+                    "del assert",
                     vec![tool_call(
                         "del1",
-                        "apply_patch",
-                        json!({"patch": "--- a/del_me.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n"}),
+                        "edit",
+                        json!({"path": "tests/unit_test.rs", "edits": [{"old_text": "    assert_eq!(1, 1);\n", "new_text": ""}]}),
                     )],
                 )
                 .push_text("worker", "done")
@@ -310,9 +310,9 @@ allowed_cidrs = ["10.10.0.0/16"]
                 .run();
             assert_failure_diagnostic(
                 &del_eof,
-                "destructive_write must block apply_patch delete on EOF",
+                "protect_existing_tests must block edit assertion deletion on EOF",
             );
-            assert!(ws.join("del_me.txt").exists());
+            assert!(dir.read_file("ws/tests/unit_test.rs").contains("assert_eq!(1, 1);"));
 
             let sess_del_yes = dir.mkdir("sess_del_yes");
             let del_yes = HarnessCmd::new(&dir)
@@ -326,8 +326,8 @@ allowed_cidrs = ["10.10.0.0/16"]
                 .arg(&script_del)
                 .arg("--json")
                 .run_with_stdin(b"y\n");
-            assert!(del_yes.success, "del patch with y\\n failed: {}", del_yes.stderr);
-            assert!(!ws.join("del_me.txt").exists());
+            assert!(del_yes.success, "edit tamper with y\\n failed: {}", del_yes.stderr);
+            assert!(!dir.read_file("ws/tests/unit_test.rs").contains("assert_eq!(1, 1);"));
         }
 
         // Part B: file_write action requires HITL on write

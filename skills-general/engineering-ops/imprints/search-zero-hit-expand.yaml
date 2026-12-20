@@ -1,0 +1,31 @@
+imprints:
+  - id: eng_search_zero_hit_expand_rg
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 5
+    max_fires_per_session: 3
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: tool_output_regex
+      tool_names: [audited_rg]
+      regex: '"matches"\s*:\s*\[\]'
+    body: |
+      Exact workspace search returned 0 matches. Before concluding the symbol, config key, or behavior does not exist:
+      - Split compound identifiers across `CamelCase`, `snake_case`, `kebab-case`, dot-paths, and module prefixes (e.g. search the core stem case-insensitively with `case_insensitive: true`).
+      - Check configuration files, schema/migration definitions, generated code, macros, and re-exports where the literal symbol may be assembled or aliased.
+      - Verify you did not over-constrain the `path` or `glob` filter.
+  - id: eng_search_zero_hit_expand_shell
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 5
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: tool_call_outcome
+      tool_names: [bash_pty, bash, shell]
+      args_regex: '(?i)\b(?:rg|grep|git\s+grep)\b'
+      exit_codes: [1]
+      empty_output: true
+    body: |
+      Shell text search returned 0 matches (exit 1). Do not treat a single literal miss as proof of absence:
+      - Split compound tokens (`CamelCase`, `_`, `-`, `:`), drop suffixes, and retry case-insensitively (`rg -i`) or broaden file globs/hidden directories (`rg -uu` when inspecting ignored/config files).

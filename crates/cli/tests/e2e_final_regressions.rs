@@ -5,7 +5,7 @@ use std::thread;
 
 use common::{
     HarnessCmd, MockScriptBuilder, TestDir, assert_failure_diagnostic, assert_prefix_hash_stable,
-    count_payload_type, line_hash, mock_acp_agent_path, read_events_jsonl, tool_call,
+    count_payload_type, mock_acp_agent_path, read_events_jsonl, tool_call,
     write_local_dev_overlay, write_overlay_toml,
 };
 use serde_json::{Value, json};

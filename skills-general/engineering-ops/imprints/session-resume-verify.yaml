@@ -1,0 +1,12 @@
+imprints:
+  - id: eng_session_resume_verify
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 0
+    max_fires_per_session: 1
+    trigger:
+      kind: session_resume
+    body: |
+      Resumed session — verify live ground truth before building on prior-turn assumptions:
+      - Treat prior-turn unverified hypotheses, temporary background processes, ports, and build artifacts as potentially stale after a pause or restart.
+      - Check current workspace state (`git status --short` / active files / live processes) once before continuing or declaring earlier approaches ruled out.

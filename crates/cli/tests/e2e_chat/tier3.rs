@@ -347,7 +347,7 @@ fn t3_pair_07_f2_f6_hitl_approve_turn1_persists_to_followup() {
 
     let off2 = driver.stdout_len();
     driver.send_line("turn2");
-    driver.wait_for_stdout_contains_from(off2, "apply_patch", Duration::from_secs(10));
+    driver.wait_for_stdout_contains_from(off2, "rm -rf", Duration::from_secs(10));
     driver.send_line("y");
     driver.wait_for_stdout_contains_from(off2, "Patch delete turn finished.", Duration::from_secs(10));
 

@@ -35,6 +35,7 @@ max_wall_secs = 600
 
 [plugins]
 max_stop_retries = 1
+disabled_tools = ["browser_research"]
 enabled = [
   "m02_progressive_skills",
   "m05_context_hygiene",
@@ -54,14 +55,26 @@ require_hitl_for_high_risk = true
 enable_ask_user = true
 redact_secrets_in_output = true
 
+[plugins.config.web_research]
+enabled = true
+primary_provider = "auto"
+enable_browser_extension = false
+enable_web_ai_assist = false
+max_fetch_bytes = 5242880
+fetch_timeout_secs = 15
+max_redirects = 5
+
 [roles.worker]
 visible_tools = [
   "read",
   "write",
-  "hashline_edit",
-  "apply_patch",
+  "edit",
+  "glob",
+  "ls",
   "bash_pty",
   "audited_rg",
+  "web_search",
+  "web_fetch",
   "harness_status",
   "switch_scenario",
   "frontier_sweep",

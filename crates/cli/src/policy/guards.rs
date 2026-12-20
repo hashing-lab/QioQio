@@ -7,10 +7,13 @@ use qioqio_profiles::{ProfileConfig, TopologyKind};
 pub const MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS: &[&str] = &[
     "read",
     "write",
-    "hashline_edit",
-    "apply_patch",
+    "edit",
+    "glob",
+    "ls",
     "bash_pty",
     "audited_rg",
+    "web_search",
+    "web_fetch",
     "harness_status",
     "switch_scenario",
     "frontier_sweep",
@@ -23,8 +26,7 @@ pub const DEFAULT_ORCHESTRATOR_PLANNER_PROMPT: &str = "You are the Planner in or
 
 pub const ORCHESTRATOR_PLANNER_EXCLUDED_TOOLS: &[&str] = &[
     "write",
-    "hashline_edit",
-    "apply_patch",
+    "edit",
     "bash_pty",
     "code_mode",
     "bb_delete",
@@ -134,7 +136,14 @@ pub fn effective_role_visible_tools(
         }
         if profile.plugins.config.web_research.enabled {
             for tool in ["web_search", "web_fetch", "browser_research"] {
-                set.insert(tool.to_owned());
+                if !profile
+                    .plugins
+                    .disabled_tools
+                    .iter()
+                    .any(|disabled| disabled.trim() == tool)
+                {
+                    set.insert(tool.to_owned());
+                }
             }
         }
     }

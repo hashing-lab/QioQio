@@ -2,7 +2,7 @@ use super::*;
 
 
 // ============================================================================
-// F08: Atomic Tools (read/write/hashline_edit/apply_patch/bash_pty) (5+5)
+// F08: Atomic Tools (read/write/edit/bash_pty) (5+5)
 // ============================================================================
 
 #[test]
@@ -29,26 +29,23 @@ fn t1_f08_read_and_write_tool_creates_and_reads_file() {
 }
 
 #[test]
-fn t1_f08_hashline_edit_updates_verified_line_hashes() {
-    let dir = TestDir::new("f08_hashline");
+fn t1_f08_edit_updates_exact_text() {
+    let dir = TestDir::new("f08_edit");
     let overlay = write_local_dev_overlay(&dir, "local.toml");
     dir.write_file("lib.rs", "fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n");
-    // Step 1: read file so tool output returns line numbers + hashes, then step 2: apply hashline_edit
     let script = MockScriptBuilder::new()
         .push_tool_calls("worker", "read lib.rs", vec![tool_call("c1", "read", json!({"path":"lib.rs"}))])
         .push_tool_calls(
             "worker",
-            "fix bug via hashline_edit",
+            "fix bug via edit",
             vec![tool_call(
                 "c2",
-                "hashline_edit",
+                "edit",
                 json!({
                     "path": "lib.rs",
                     "edits": [{
-                        "start_line": 2,
-                        "start_hash": line_hash("    a - b"),
-                        "operation": "replace",
-                        "new_content": "    a + b"
+                        "old_text": "    a - b",
+                        "new_text": "    a + b"
                     }]
                 }),
             )],
@@ -70,27 +67,41 @@ fn t1_f08_hashline_edit_updates_verified_line_hashes() {
 }
 
 #[test]
-fn t1_f08_apply_patch_applies_unified_diff() {
-    let dir = TestDir::new("f08_apply_patch");
+fn t1_f08_edit_applies_multiple_disjoint_replacements() {
+    let dir = TestDir::new("f08_edit_multi");
     let overlay = write_local_dev_overlay(&dir, "local.toml");
     dir.write_file("calc.txt", "alpha\nbeta\ngamma\n");
-    let patch = "--- a/calc.txt\n+++ b/calc.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA_UPDATED\n gamma\n";
     let script = MockScriptBuilder::new()
-        .push_tool_calls("worker", "patch", vec![tool_call("c1", "apply_patch", json!({"patch": patch}))])
-        .push_text("worker", "patched")
+        .push_tool_calls(
+            "worker",
+            "multi edit",
+            vec![tool_call(
+                "c1",
+                "edit",
+                json!({
+                    "path": "calc.txt",
+                    "edits": [
+                        {"old_text": "alpha", "new_text": "ALPHA"},
+                        {"old_text": "beta", "new_text": "BETA_UPDATED"}
+                    ]
+                }),
+            )],
+        )
+        .push_text("worker", "edited")
         .write_to(&dir, "m.json");
 
     HarnessCmd::new(&dir)
         .args(["run", "--profile", "software-dev", "--profile-overlay"])
         .arg(&overlay)
-        .args(["--prompt", "patch", "--workdir"])
+        .args(["--prompt", "edit multi", "--workdir"])
         .arg(dir.path())
         .args(["--mock-script"])
         .arg(&script)
         .arg("--json")
         .run_json();
 
-    assert!(dir.read_file("calc.txt").contains("BETA_UPDATED"));
+    let updated = dir.read_file("calc.txt");
+    assert!(updated.contains("ALPHA") && updated.contains("BETA_UPDATED"));
 }
 
 #[test]
@@ -159,25 +170,23 @@ fn t1_f08_tool_call_and_tool_result_events_linked_by_call_id() {
 }
 
 #[test]
-fn t2_f08_hashline_edit_stale_hash_rejected() {
-    let dir = TestDir::new("f08_stale_hash");
+fn t2_f08_edit_missing_old_text_rejected() {
+    let dir = TestDir::new("f08_missing_old_text");
     let sess_dir = dir.mkdir("session");
     let overlay = write_local_dev_overlay(&dir, "local.toml");
     dir.write_file("stale.txt", "original line\n");
     let script = MockScriptBuilder::new()
         .push_tool_calls(
             "worker",
-            "bad hash",
+            "bad old_text",
             vec![tool_call(
                 "c1",
-                "hashline_edit",
+                "edit",
                 json!({
                     "path": "stale.txt",
                     "edits": [{
-                        "start_line": 1,
-                        "start_hash": "000000",
-                        "operation": "replace",
-                        "new_content": "changed"
+                        "old_text": "NONEXISTENT_TEXT",
+                        "new_text": "changed"
                     }]
                 }),
             )],
@@ -203,20 +212,33 @@ fn t2_f08_hashline_edit_stale_hash_rejected() {
 }
 
 #[test]
-fn t2_f08_apply_patch_hunk_mismatch_fails_atomically() {
-    let dir = TestDir::new("f08_bad_patch");
+fn t2_f08_edit_partial_mismatch_fails_atomically() {
+    let dir = TestDir::new("f08_bad_edit");
     let overlay = write_local_dev_overlay(&dir, "local.toml");
     dir.write_file("target.txt", "keep\nintact\n");
-    let bad_patch = "--- a/target.txt\n+++ b/target.txt\n@@ -1,2 +1,2 @@\n WRONG_CONTEXT\n-intact\n+broken\n";
     let script = MockScriptBuilder::new()
-        .push_tool_calls("worker", "bad patch", vec![tool_call("c1", "apply_patch", json!({"patch": bad_patch}))])
+        .push_tool_calls(
+            "worker",
+            "partial bad edit",
+            vec![tool_call(
+                "c1",
+                "edit",
+                json!({
+                    "path": "target.txt",
+                    "edits": [
+                        {"old_text": "keep", "new_text": "CHANGED"},
+                        {"old_text": "WRONG_CONTEXT", "new_text": "broken"}
+                    ]
+                }),
+            )],
+        )
         .push_text("worker", "recovered")
         .write_to(&dir, "m.json");
 
     HarnessCmd::new(&dir)
         .args(["run", "--profile", "software-dev", "--profile-overlay"])
         .arg(&overlay)
-        .args(["--prompt", "bad patch", "--workdir"])
+        .args(["--prompt", "bad edit", "--workdir"])
         .arg(dir.path())
         .args(["--mock-script"])
         .arg(&script)
@@ -300,4 +322,67 @@ fn t2_f08_write_path_traversal_outside_workdir_blocked() {
 
     let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
     assert!(events.iter().any(|e| e.pointer("/payload/output/is_error") == Some(&Value::Bool(true))));
+}
+
+#[test]
+fn t1_f08_glob_and_ls_discover_workspace_files_and_hide_aiignore() {
+    let dir = TestDir::new("f08_glob_ls");
+    let sess_dir = dir.mkdir("session");
+    let overlay = write_local_dev_overlay(&dir, "local.toml");
+    dir.write_file(".aiignore", "vault/\n");
+    dir.write_file("src/app.rs", "fn main() {}\n");
+    dir.write_file("src/util.rs", "pub fn ok() {}\n");
+    dir.write_file("vault/hidden.rs", "// ignored\n");
+
+    let script = MockScriptBuilder::new()
+        .push_tool_calls(
+            "worker",
+            "list and glob workspace",
+            vec![
+                tool_call("c_ls", "ls", json!({"path": ".", "depth": 2})),
+                tool_call("c_glob", "glob", json!({"pattern": "*.rs"})),
+            ],
+        )
+        .push_text("worker", "discovered")
+        .write_to(&dir, "m.json");
+
+    HarnessCmd::new(&dir)
+        .args(["run", "--profile", "software-dev", "--profile-overlay"])
+        .arg(&overlay)
+        .args(["--prompt", "inspect repo layout", "--workdir"])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess_dir)
+        .args(["--mock-script"])
+        .arg(&script)
+        .arg("--json")
+        .run_json();
+
+    let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+    let ls_out = events
+        .iter()
+        .find(|e| e.pointer("/payload/call_id").and_then(Value::as_str) == Some("c_ls"))
+        .and_then(|_| {
+            events.iter().find(|e| {
+                e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+                    && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("c_ls")
+            })
+        })
+        .and_then(|e| e.pointer("/payload/output/content").and_then(Value::as_str))
+        .expect("ls tool_result");
+    assert!(ls_out.contains("src/  [dir]"), "unexpected ls output: {ls_out}");
+    assert!(ls_out.contains("src/app.rs"), "unexpected ls output: {ls_out}");
+    assert!(!ls_out.contains("vault/hidden.rs"), "aiignore leaked in ls: {ls_out}");
+
+    let glob_out = events
+        .iter()
+        .find(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+                && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("c_glob")
+        })
+        .and_then(|e| e.pointer("/payload/output/content").and_then(Value::as_str))
+        .expect("glob tool_result");
+    assert!(glob_out.contains("src/app.rs"), "unexpected glob output: {glob_out}");
+    assert!(glob_out.contains("src/util.rs"), "unexpected glob output: {glob_out}");
+    assert!(!glob_out.contains("vault/hidden.rs"), "aiignore leaked in glob: {glob_out}");
 }

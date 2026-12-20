@@ -179,7 +179,7 @@ pub fn extract_tool_arg_summary(spec: &ToolCallSpec) -> Option<String> {
             }
             (!parts.is_empty()).then(|| parts.join(" "))
         }
-        "read" | "write" | "edit" | "hashline_edit" | "apply_patch" => {
+        "read" | "write" | "edit" | "apply_patch" => {
             let mut s = str_arg(spec, "path")?.to_owned();
             if let Some(off) = spec.arguments.get("offset").and_then(serde_json::Value::as_u64) {
                 s.push_str(&format!(" @{off}"));
@@ -195,6 +195,13 @@ pub fn extract_tool_arg_summary(spec: &ToolCallSpec) -> Option<String> {
                 (None, Some(dir)) => Some(dir.to_owned()),
                 (None, None) => None,
             }
+        }
+        "ls" => {
+            let mut s = str_arg(spec, "path").unwrap_or(".").to_owned();
+            if let Some(depth) = spec.arguments.get("depth").and_then(serde_json::Value::as_u64) {
+                s.push_str(&format!(" depth={depth}"));
+            }
+            Some(s)
         }
         name if name.starts_with("bb_")
             || matches!(

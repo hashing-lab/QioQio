@@ -279,7 +279,7 @@ mod tests {
                 supports_streaming: true,
                 supports_blackboard: true,
                 supports_cancel: true,
-                declared_tools: vec!["read".to_owned(), "hashline_edit".to_owned()],
+                declared_tools: vec!["read".to_owned(), "edit".to_owned()],
                 supported_roles: vec!["planner".to_owned(), "reviewer".to_owned()],
             },
         }))
@@ -335,7 +335,7 @@ mod tests {
 
         let reviewers = reg.list_by_capability(&CapabilityFilter {
             required_role: Some("reviewer".to_owned()),
-            required_tool: Some("hashline_edit".to_owned()),
+            required_tool: Some("edit".to_owned()),
             ..Default::default()
         });
         assert_eq!(reviewers.len(), 1);

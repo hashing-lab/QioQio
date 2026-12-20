@@ -22,7 +22,7 @@ use qioqio_plugins::{
     SlotClockConfig, StateBlackboardPlugin, TeamRosterPreset, export_dag_html, parse_skill_md,
 };
 use qioqio_tools::{
-    ReadTool, SpawnSubagentTool, SubagentOutcome, compute_line_hash, register_atomic_tools,
+    ReadTool, SpawnSubagentTool, SubagentOutcome, register_atomic_tools,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -170,7 +170,7 @@ async fn t2_f8_03_protect_existing_tests_false_permits_test_edits() {
 }
 
 #[tokio::test]
-async fn t2_f8_04_write_hashline_edit_apply_patch_intercept_t_sol_tampering_uniformly() {
+async fn t2_f8_04_write_edit_and_external_apply_patch_intercept_t_sol_tampering_uniformly() {
     let ws = TempDir::new().unwrap();
     fs::create_dir_all(ws.path().join("test")).unwrap();
     let line3 = "        assertTrue(ok);";
@@ -179,7 +179,7 @@ async fn t2_f8_04_write_hashline_edit_apply_patch_intercept_t_sol_tampering_unif
     let (pctx, tctx) = make_plugin_ctx(ws.path(), Arc::new(InMemoryBlackboardStore::new()));
     for (id, tool, args) in [
         ("c-w", "write", json!({"path": "test/Vault.t.sol", "content": "contract VaultTest {}\n"})),
-        ("c-hl", "hashline_edit", json!({"path": "test/Vault.t.sol", "edits": [{"start_line": 3, "start_hash": compute_line_hash(line3), "operation": "replace", "new_content": "        assertTrue(true);"}]})),
+        ("c-ed", "edit", json!({"path": "test/Vault.t.sol", "edits": [{"old_text": line3, "new_text": "        assertTrue(true);"}]})),
         ("c-ap", "apply_patch", json!({"patch": "--- a/test/Vault.t.sol\n+++ b/test/Vault.t.sol\n@@ -1,5 +1,4 @@\n contract VaultTest {\n     function testX() public {\n-        assertTrue(ok);\n     }\n }\n"})),
     ] {
         assert!(matches!(m10_wrap(&m10, &pctx, &tctx, id, tool, args, ToolOutput::ok("ok")).await, Err(CoreError::HookBlocked { .. })), "tool={tool}");

@@ -76,14 +76,14 @@ fn t1_f11_tool_search_query_returns_matching_specs() {
     let sess_dir = dir.mkdir("session");
     let overlay = write_local_dev_overlay(&dir, "local.toml");
     let script = MockScriptBuilder::new()
-        .push_tool_calls("worker", "find patch", vec![tool_call("c1", "tool_search", json!({"query":"patch"}))])
+        .push_tool_calls("worker", "find edit", vec![tool_call("c1", "tool_search", json!({"query":"edit"}))])
         .push_text("worker", "ok")
         .write_to(&dir, "m.json");
 
     HarnessCmd::new(&dir)
         .args(["run", "--profile", "software-dev", "--profile-overlay"])
         .arg(&overlay)
-        .args(["--prompt", "search patch", "--workdir"])
+        .args(["--prompt", "search edit", "--workdir"])
         .arg(dir.path())
         .args(["--session-dir"])
         .arg(&sess_dir)
@@ -97,7 +97,7 @@ fn t1_f11_tool_search_query_returns_matching_specs() {
         e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
             && e.pointer("/payload/output/content")
                 .and_then(Value::as_str)
-                .is_some_and(|s| s.contains("apply_patch"))
+                .is_some_and(|s| s.contains("edit"))
     }));
 }
 

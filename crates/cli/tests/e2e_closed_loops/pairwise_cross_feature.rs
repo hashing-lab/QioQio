@@ -388,7 +388,7 @@ fn t3_pair_11_m04_bb_cli_and_bb_mcp_share_same_sqlite_store() {
 }
 
 #[test]
-fn t3_pair_12_m08_hashline_edit_with_m09_tool_scheduler_write_barrier() {
+fn t3_pair_12_m08_edit_with_m09_tool_scheduler_write_barrier() {
     let dir = TestDir::new("t3_p12");
     let overlay = write_local_dev_overlay(&dir, "local.toml");
     dir.write_file("code.txt", "line1\nline2\n");
@@ -399,14 +399,12 @@ fn t3_pair_12_m08_hashline_edit_with_m09_tool_scheduler_write_barrier() {
             vec![
                 tool_call(
                     "e1",
-                    "hashline_edit",
+                    "edit",
                     json!({
                         "path": "code.txt",
                         "edits": [{
-                            "start_line": 2,
-                            "start_hash": line_hash("line2"),
-                            "operation": "replace",
-                            "new_content": "LINE_TWO"
+                            "old_text": "line2",
+                            "new_text": "LINE_TWO"
                         }]
                     }),
                 ),
@@ -590,7 +588,7 @@ fn t3_pair_17_bash_pty_with_m05_spill_and_m10_redaction() {
 }
 
 #[test]
-fn t3_pair_18_apply_patch_with_m07_post_tool_and_on_stop() {
+fn t3_pair_18_edit_with_m07_post_tool_and_on_stop() {
     let dir = TestDir::new("t3_p18");
     dir.write_file("v.txt", "before\n");
     let overlay = write_overlay_toml(
@@ -598,9 +596,16 @@ fn t3_pair_18_apply_patch_with_m07_post_tool_and_on_stop() {
         "p18.toml",
         "[sandbox]\nkind = \"local\"\n[plugins.config.m07_deterministic_verifier]\npost_tool_commands = [\"true\"]\nstop_verify_commands = [\"grep -q after v.txt\"]\n",
     );
-    let patch = "--- a/v.txt\n+++ b/v.txt\n@@ -1 +1 @@\n-before\n+after\n";
     let script = MockScriptBuilder::new()
-        .push_tool_calls("worker", "patch", vec![tool_call("c1", "apply_patch", json!({"patch": patch}))])
+        .push_tool_calls(
+            "worker",
+            "edit",
+            vec![tool_call(
+                "c1",
+                "edit",
+                json!({"path": "v.txt", "edits": [{"old_text": "before", "new_text": "after"}]}),
+            )],
+        )
         .push_text("worker", "done")
         .write_to(&dir, "m.json");
 

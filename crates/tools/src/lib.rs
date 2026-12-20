@@ -22,8 +22,8 @@ pub use codemode::{CodeModeConfig, CodeModeTool};
 pub use deferred::{DeferredToolMask, ToolSearchTool};
 pub use error::{ToolError, ToolsResult};
 pub use fs_tools::{
-    ApplyPatchTool, HashlineEditTool, LINE_HASH_LEN, ReadTool, WriteTool, compute_line_hash,
-    resolve_workspace_path,
+    EditTool, GlobTool, LINE_HASH_LEN, LsTool, ReadTool, WriteTool, compute_line_hash,
+    preview_edit_text, resolve_workspace_path,
 };
 pub use mux_session::{
     AutoDetachConfig, BashRunOrDetach, INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig,
@@ -46,7 +46,7 @@ pub use subagent::{
 pub use test_guard::{
     TestTamperFinding, TestTamperKind, detect_apply_patch_test_tampering,
     detect_test_assertion_tampering, detect_tool_test_tampering, is_assertion_line,
-    is_test_file_path, preview_hashline_edit,
+    is_test_file_path, preview_edit,
 };
 pub use web::{
     BrowserExtensionClient, BrowserResearchTool, DocumentParseProvider, DocumentParseRequest,
@@ -57,8 +57,9 @@ pub use web::{
 pub fn register_atomic_tools(registry: &mut ToolRegistry) -> qioqio_core::CoreResult<()> {
     registry.register_builtin(Arc::new(ReadTool::new()))?;
     registry.register_builtin(Arc::new(WriteTool::new()))?;
-    registry.register_builtin(Arc::new(HashlineEditTool::new()))?;
-    registry.register_builtin(Arc::new(ApplyPatchTool::new()))?;
+    registry.register_builtin(Arc::new(EditTool::new()))?;
+    registry.register_builtin(Arc::new(GlobTool::new()))?;
+    registry.register_builtin(Arc::new(LsTool::new()))?;
     registry.register_builtin(Arc::new(BashPtyTool::new()))?;
     registry.register_builtin(Arc::new(AuditedRgTool::new()))?;
     registry.register_builtin(Arc::new(AstGrepWrapperTool::new()))?;
@@ -97,18 +98,19 @@ mod tests {
     fn register_atomic_and_meta_tools_schemas_are_canonical_and_accurate() {
         let mut reg = ToolRegistry::new();
         register_atomic_tools(&mut reg).unwrap();
-        assert_eq!(reg.len(), 7);
+        assert_eq!(reg.len(), 8);
 
         let shared = Arc::new(RwLock::new(ToolRegistry::new()));
         let mask = Arc::new(DeferredToolMask::new());
         register_meta_tools(&mut reg, shared, mask).unwrap();
-        assert_eq!(reg.len(), 9);
+        assert_eq!(reg.len(), 10);
 
         let expected_read_only = [
             ("read", true, true),
             ("write", false, false),
-            ("hashline_edit", false, false),
-            ("apply_patch", false, false),
+            ("edit", false, false),
+            ("glob", true, true),
+            ("ls", true, true),
             ("bash_pty", false, false),
             ("audited_rg", true, true),
             ("ast_grep_wrapper", true, true),

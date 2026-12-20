@@ -34,20 +34,18 @@ stop_verify_commands = ["python3 test_math.py"]
         .push_tool_calls("worker", "read math.py", vec![tool_call("c1", "read", json!({"path":"math.py"}))])
         // First attempt stops prematurely with buggy subtraction still in math.py -> M07 rejects!
         .push_text("worker", "initial finish before fix")
-        // Self-heal on M07 diagnostic feedback: fix line 2 via hashline_edit
+        // Self-heal on M07 diagnostic feedback: fix line 2 via edit
         .push_tool_calls(
             "worker",
             "self-heal add operator",
             vec![tool_call(
                 "c2",
-                "hashline_edit",
+                "edit",
                 json!({
                     "path": "math.py",
                     "edits": [{
-                        "start_line": 2,
-                        "start_hash": line_hash("    return a - b"),
-                        "operation": "replace",
-                        "new_content": "    return a + b"
+                        "old_text": "    return a - b",
+                        "new_text": "    return a + b"
                     }]
                 }),
             )],

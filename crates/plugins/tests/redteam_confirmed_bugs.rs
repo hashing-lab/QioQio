@@ -35,7 +35,7 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use qioqio_plugins::m13_output_compressor::{CommandKind, dehydrate_command_output};
 use qioqio_tools::subagent::{SubagentDelegate, SubagentRequest, SubagentStrategy};
-use qioqio_tools::{ApplyPatchTool, ReadTool, WriteTool};
+use qioqio_tools::{EditTool, ReadTool, WriteTool};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -71,7 +71,7 @@ fn build(ws: &Path) -> Harness {
     let mut reg = ToolRegistry::new();
     reg.register(Arc::new(ReadTool::new())).unwrap();
     reg.register(Arc::new(WriteTool::new())).unwrap();
-    reg.register(Arc::new(ApplyPatchTool::new())).unwrap();
+    reg.register(Arc::new(EditTool::new())).unwrap();
     let registry = Arc::new(StdRwLock::new(reg));
     let event_log = Arc::new(InMemoryEventLog::new());
     let session_id = SessionId::from_string("sess-redteam-bugs");
@@ -212,14 +212,14 @@ async fn bug_plugin_02_test_tamper_guard_is_bypassed_by_symlinked_directory_alia
     let h = build(&ws);
 
     // Control: the direct spelling is caught (HITL asked, denied, file untouched).
-    let direct = "--- a/tests/victim.rs\n+++ b/tests/victim.rs\n@@ -1,4 +1,3 @@\n #[test]\n fn works() {\n-    assert_eq!(1, 1);\n }\n";
-    let err = h.call("apply_patch", json!({"patch": direct})).await.expect_err("direct tamper blocked");
+    let direct = json!({"path": "tests/victim.rs", "edits": [{"old_text": "    assert_eq!(1, 1);\n", "new_text": ""}]});
+    let err = h.call("edit", direct).await.expect_err("direct tamper blocked");
     assert!(matches!(err, CoreError::HookBlocked { .. }), "{err:?}");
     assert_eq!(h.hitl.0.load(Ordering::SeqCst), 1);
 
     // Same edit through an in-workspace symlink alias of `tests/`.
-    let via_alias = "--- a/alias/victim.rs\n+++ b/alias/victim.rs\n@@ -1,4 +1,3 @@\n #[test]\n fn works() {\n-    assert_eq!(1, 1);\n }\n";
-    let res = h.call("apply_patch", json!({"patch": via_alias})).await;
+    let via_alias = json!({"path": "alias/victim.rs", "edits": [{"old_text": "    assert_eq!(1, 1);\n", "new_text": ""}]});
+    let res = h.call("edit", via_alias).await;
     let asked = h.hitl.0.load(Ordering::SeqCst);
     assert!(
         matches!(res, Err(CoreError::HookBlocked { .. })) && asked == 2,

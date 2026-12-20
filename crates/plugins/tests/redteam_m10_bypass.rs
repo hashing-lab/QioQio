@@ -19,7 +19,7 @@ use qioqio_plugins::m10_safety_guard::{
     canonicalize_with_nonexistent_tail,
 };
 use qioqio_sandbox::{HARNESS_POLICY_BLOCK_NOTE, HARNESS_POLICY_BLOCK_PREFIX};
-use qioqio_tools::{ApplyPatchTool, HashlineEditTool, ReadTool, WriteTool};
+use qioqio_tools::{EditTool, ReadTool, WriteTool};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -80,8 +80,7 @@ fn real_tools() -> Arc<StdRwLock<ToolRegistry>> {
     let mut reg = ToolRegistry::new();
     reg.register(Arc::new(ReadTool::new())).unwrap();
     reg.register(Arc::new(WriteTool::new())).unwrap();
-    reg.register(Arc::new(HashlineEditTool::new())).unwrap();
-    reg.register(Arc::new(ApplyPatchTool::new())).unwrap();
+    reg.register(Arc::new(EditTool::new())).unwrap();
     Arc::new(StdRwLock::new(reg))
 }
 
@@ -351,9 +350,9 @@ async fn path_guard_blocks_every_escape_spelling_and_never_runs_the_tool() {
         assert_blocked(&h, "write", "write", json!({"path": spelling, "content": "pwn"})).await;
         assert_blocked(
             &h,
-            "hashline_edit",
-            "hashline_edit",
-            json!({"path": spelling, "edits": [{"start_line": 1, "end_line": 1, "operation": "delete"}]}),
+            "edit",
+            "edit",
+            json!({"path": spelling, "edits": [{"old_text": "x", "new_text": "y"}]}),
         )
         .await;
         assert_blocked(&h, "audited_rg", "audited_rg", json!({"pattern": "x", "path": spelling})).await;

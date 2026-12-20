@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::common::{
     HarnessCmd, MockScriptBuilder, PtyStep, TestDir, assert_lineage_excludes,
     assert_prefix_hash_stable, assert_pty_restored, assert_session_log_clean,
-    assert_stdout_free_of_tracing, cli_fixture_path, count_payload_type, line_hash,
+    assert_stdout_free_of_tracing, cli_fixture_path, count_payload_type,
     read_events_jsonl, read_head_file, tool_call, walk_lineage, write_overlay_toml,
 };
 use crate::helpers::{
@@ -38,15 +38,13 @@ fn t4_scenario_01_software_dev_worktree_multi_turn_debug_patch_verify() {
             "worker",
             "",
             vec![tool_call(
-                "s1_patch",
-                "hashline_edit",
+                "s1_edit",
+                "edit",
                 json!({
                     "path": "app.py",
                     "edits": [{
-                        "start_line": 2,
-                        "start_hash": line_hash("    return a - b"),
-                        "operation": "replace",
-                        "new_content": "    return a + b"
+                        "old_text": "    return a - b",
+                        "new_text": "    return a + b"
                     }]
                 }),
             )],

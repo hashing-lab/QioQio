@@ -1,8 +1,7 @@
-mod apply_patch;
-mod diff;
+mod edit;
+mod glob;
 mod hash;
-mod hashline_edit;
-mod lines;
+mod ls;
 mod read;
 mod resolve;
 mod schema;
@@ -11,14 +10,14 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use apply_patch::ApplyPatchTool;
+pub use edit::{EditTool, preview_edit_text};
+pub use glob::GlobTool;
 pub use hash::{LINE_HASH_LEN, compute_line_hash};
-pub use hashline_edit::HashlineEditTool;
+pub use ls::LsTool;
 pub use read::ReadTool;
 pub use resolve::resolve_workspace_path;
 pub use write::WriteTool;
 
-pub(crate) use lines::{LineEnding, join_logical_lines, split_logical_lines};
 pub(crate) use resolve::SandboxPathChecker;
 pub(crate) use schema::build_object_schema;
 pub(crate) use write::atomic_write_bytes;

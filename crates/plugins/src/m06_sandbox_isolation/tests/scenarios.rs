@@ -509,7 +509,7 @@ async fn m06_read_only_rootfs_with_empty_writable_paths_preserves_empty_and_bloc
     )
     .with_sandbox_handle(handle);
 
-    for blocked in ["write", "hashline_edit", "apply_patch", "bash_pty"] {
+    for blocked in ["write", "edit", "bash_pty"] {
         let call = ToolCallSpec::new(
             ToolCallId::from_string(format!("c-{blocked}")),
             blocked,

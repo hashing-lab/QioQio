@@ -1,0 +1,11 @@
+imprints:
+  - id: eng_post_compaction_anchor_sync
+    priority: critical
+    decay_turns: 1
+    cooldown_turns: 0
+    trigger:
+      kind: post_compaction
+    body: |
+      Context compaction just occurred. Re-anchor on objective workspace state before editing or finalizing:
+      - Re-read any exact file lines, symbol signatures, or failing test diagnostics you are about to modify instead of editing from compacted summary memory.
+      - Verify current workspace modifications (`git status --short`) and remaining user requirements so no partial edit or verification step is dropped.

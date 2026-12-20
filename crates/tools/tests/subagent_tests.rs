@@ -81,9 +81,9 @@ fn spawn_subagent_schema_is_canonical_and_concurrency_safe() {
     );
     let mut reg = ToolRegistry::new();
     register_atomic_tools(&mut reg).unwrap();
-    assert_eq!(reg.len(), 7);
+    assert_eq!(reg.len(), 8);
     register_session_tools(&mut reg, mux, Some(delegate)).unwrap();
-    assert_eq!(reg.len(), 9);
+    assert_eq!(reg.len(), 10);
     assert!(reg.get_registered("spawn_subagent").is_some());
 }
 

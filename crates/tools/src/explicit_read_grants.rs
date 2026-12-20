@@ -3,7 +3,7 @@
 //!
 //! Grants apply **strictly to read-only operations** (`read`, `audited_rg`,
 //! `ast_grep_wrapper`, `glob`, etc.) and NEVER exempt write/mutation tools
-//! (`write`, `hashline_edit`, `apply_patch`, `bash_pty`, ...).
+//! (`write`, `edit`, `bash_pty`, ...).
 //!
 //! Both the lexical/resolved path and its `std::fs::canonicalize` real path
 //! are stored so symlinked roots (e.g. macOS `/var` -> `/private/var`) match

@@ -78,7 +78,7 @@ pub fn filter_search_output_ai_ignore_with_args(
     args: &Value,
     out: &mut ToolOutput,
 ) {
-    if out.is_error || !matches!(tool_name, "audited_rg" | "ast_grep_wrapper") {
+    if out.is_error || !matches!(tool_name, "audited_rg" | "ast_grep_wrapper" | "glob" | "ls") {
         return;
     }
     let ai_ignore = AiIgnoreRules::load_from_roots(&[&tool_ctx.work_dir, &ctx.workspace_root]);
@@ -246,6 +246,105 @@ pub fn filter_search_output_ai_ignore_with_args(
                 }
             } else {
                 out.content = kept.join("\n");
+            }
+        }
+    } else if tool_name == "glob" {
+        if out.content.trim() == "No files matched." || out.content.trim().is_empty() {
+            return;
+        }
+        let was_truncated = out
+            .metadata
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut kept: Vec<&str> = Vec::new();
+        let mut footer: Option<&str> = None;
+        for line in out.content.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.starts_with("[truncated:") {
+                footer = Some(line);
+                continue;
+            }
+            if !is_raw_ignored(line) {
+                kept.push(line);
+            }
+        }
+        if kept.is_empty() {
+            out.content = "No files matched.".to_owned();
+            if out.metadata.contains_key("match_count") {
+                out.metadata.insert("match_count".to_owned(), json!(0));
+            }
+            if out.metadata.contains_key("shown") {
+                out.metadata.insert("shown".to_owned(), json!(0));
+            }
+            if out.metadata.contains_key("truncated") {
+                out.metadata.insert("truncated".to_owned(), json!(false));
+            }
+        } else {
+            let count = kept.len();
+            if was_truncated && let Some(foot) = footer {
+                kept.push(foot);
+            }
+            out.content = kept.join("\n");
+            if out.metadata.contains_key("shown") {
+                out.metadata.insert("shown".to_owned(), json!(count));
+            }
+            if !was_truncated && out.metadata.contains_key("match_count") {
+                out.metadata.insert("match_count".to_owned(), json!(count));
+            }
+        }
+    } else if tool_name == "ls" {
+        if out.content.trim() == "(empty directory)" || out.content.trim().is_empty() {
+            return;
+        }
+        let was_truncated = out
+            .metadata
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut kept: Vec<&str> = Vec::new();
+        let mut footer: Option<&str> = None;
+        for line in out.content.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.starts_with("[truncated:") {
+                footer = Some(line);
+                continue;
+            }
+            let path_part = line
+                .split("  ")
+                .next()
+                .unwrap_or(line)
+                .trim_end_matches('/');
+            if !is_raw_ignored(path_part) {
+                kept.push(line);
+            }
+        }
+        if kept.is_empty() {
+            out.content = "(empty directory)".to_owned();
+            if out.metadata.contains_key("entry_count") {
+                out.metadata.insert("entry_count".to_owned(), json!(0));
+            }
+            if out.metadata.contains_key("shown") {
+                out.metadata.insert("shown".to_owned(), json!(0));
+            }
+            if out.metadata.contains_key("truncated") {
+                out.metadata.insert("truncated".to_owned(), json!(false));
+            }
+        } else {
+            let count = kept.len();
+            if was_truncated && let Some(foot) = footer {
+                kept.push(foot);
+            }
+            out.content = kept.join("\n");
+            if out.metadata.contains_key("shown") {
+                out.metadata.insert("shown".to_owned(), json!(count));
+            }
+            if !was_truncated && out.metadata.contains_key("entry_count") {
+                out.metadata.insert("entry_count".to_owned(), json!(count));
             }
         }
     }

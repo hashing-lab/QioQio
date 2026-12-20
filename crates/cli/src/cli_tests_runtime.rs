@@ -193,13 +193,14 @@ visible_tools = ["read", "tool_search"]
                     "role": "worker",
                     "action": "response",
                     "response": {
-                        "content": "call patch",
+                        "content": "call edit",
                         "finish_reason": "tool_calls",
                         "tool_calls": [{
-                            "call_id": "c_patch",
-                            "name": "apply_patch",
+                            "call_id": "c_edit",
+                            "name": "edit",
                             "arguments": {
-                                "patch": "--- a/target.txt\n+++ b/target.txt\n@@ -1 +1 @@\n-before\n+after\n"
+                                "path": "target.txt",
+                                "edits": [{"old_text": "before", "new_text": "after"}]
                             }
                         }]
                     }

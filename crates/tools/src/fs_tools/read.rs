@@ -23,7 +23,7 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 struct StreamedLine {
     /// `true` when the line was longer than [`MAX_READ_LINE_BYTES`] and was cut.
     capped: bool,
-    /// FNV-1a of the *whole* line (line ending excluded), so `hashline_edit` keeps addressing a
+    /// FNV-1a of the *whole* line (line ending excluded) for stable line-identity tracking.
     /// long line by the same hash `read` shows.
     hash: String,
 }

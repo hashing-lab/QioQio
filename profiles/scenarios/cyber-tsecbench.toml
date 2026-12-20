@@ -47,13 +47,11 @@ max_stop_retries = 3
 disabled_tools = [
   "schedule",
   "code_mode",
-  "hashline_edit",
   "update_plan",
   "switch_scenario",
   "tool_search",
   "ast_grep_wrapper",
   "steer_subagent",
-  "apply_patch",
   "orchestrate_team",
   "harness_status",
   "list_available_executors",

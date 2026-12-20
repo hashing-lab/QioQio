@@ -287,8 +287,8 @@ mod tests {
                 content: "SECRET_RESPONSE_BODY".to_owned(),
                 tool_calls: vec![ToolCallSpec::new(
                     ToolCallId::from_string("c1"),
-                    "hashline_edit",
-                    json!({"path": "secret.txt", "content": "SECRET_ARG_VALUE"}),
+                    "edit",
+                    json!({"path": "secret.txt", "edits": [{"old_text": "a", "new_text": "SECRET_ARG_VALUE"}]}),
                 )],
                 usage: TokenUsage {
                     input_tokens: 12_400,
@@ -309,7 +309,7 @@ mod tests {
             ExecutorKind::Native,
             EventPayload::ToolResult {
                 call_id: ToolCallId::from_string("c1"),
-                tool_name: "hashline_edit".to_owned(),
+                tool_name: "edit".to_owned(),
                 output: ToolOutput::ok("SECRET_TOOL_OUTPUT"),
                 duration_ms: 118,
             },
@@ -333,7 +333,7 @@ mod tests {
         let out = lines.lock().unwrap().join("\n");
         assert!(out.contains("[qioqio] stage=worker executor=native model=openrouter/free"));
         assert!(out.contains(
-            "[qioqio] step=1/64 tool=hashline_edit ok (118ms) | tokens: 12.4k in (7.9k cached) / 800 out"
+            "[qioqio] step=1/64 tool=edit ok (118ms) | tokens: 12.4k in (7.9k cached) / 800 out"
         ));
         assert!(out.contains("[qioqio] verify=m07_deterministic_verifier passed"));
         assert!(out.contains("[qioqio] verify=passed | termination=completed"));

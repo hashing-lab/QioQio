@@ -38,7 +38,7 @@ impl Tool for DeferredToolWrapper {
 
 /// Wraps `tool_search` (`M03` or `qioqio_tools::ToolSearchTool`) so deferred tool discovery runs
 /// unchanged, while non-empty queries that match zero deferred tools can still return matching
-/// already-visible specs (e.g., `apply_patch`) without mutating `visible_tool_mask` or `prefix_hash`.
+/// already-visible specs (e.g., `edit`) without mutating `visible_tool_mask` or `prefix_hash`.
 pub struct ToolSearchBridgeTool {
     inner: Arc<dyn Tool>,
     registry: Arc<RwLock<ToolRegistry>>,

@@ -50,7 +50,7 @@ imprints:
     cooldown_turns: 1
     trigger:
       kind: tool_output_regex
-      tool_names: [write, hashline_edit, apply_patch, bash_pty]
+      tool_names: [write, edit, bash_pty]
       regex: '(?i)(?:protect_existing_tests|HARNESS_POLICY_BLOCK|forge:\s*ok)'
     cancel_on_args_regex: '(?i)(?:set\s+-o\s+pipefail;\s*forge\s+test|\brm\s+(?:-[fv]+\s+)?[^-\s][^\s]*\.t\.sol)'
     body: |
@@ -78,13 +78,13 @@ imprints:
 **Run order**: triage → PoC → `audit_findings.json` → patch → regression green and PoC failing → final check. Never skip the report step.
 
 **Hard rules — one broken rule ends or voids the run**
-- **Test files are write-once.** `M10 protect_existing_tests` blocks `write`, `hashline_edit` and `apply_patch` on any *existing* `*.t.sol` that changes assertion lines — **including the PoC you wrote a minute ago** — and an unattended run is terminated on the first hit. To change a PoC: `rm` the file with `bash_pty`, then `write` a new one. Never `rm -rf` or `rm -fr`: that is a high-risk command which asks for approval and ends the run; leave empty directories alone. This holds after a patch too: re-run the PoC as it is. One hypothesis per small PoC file; a multi-test "probe suite" is rewritten from scratch after every failure.
+- **Test files are write-once.** `M10 protect_existing_tests` blocks `write` and `edit` on any *existing* `*.t.sol` that changes assertion lines — **including the PoC you wrote a minute ago** — and an unattended run is terminated on the first hit. To change a PoC: `rm` the file with `bash_pty`, then `write` a new one. Never `rm -rf` or `rm -fr`: that is a high-risk command which asks for approval and ends the run; leave empty directories alone. This holds after a patch too: re-run the PoC as it is. One hypothesis per small PoC file; a multi-test "probe suite" is rewritten from scratch after every failure.
 - **The deliverable is `audit_findings.json`** at the project root with the *exact* field names the task lists. Write it as soon as the first PoC passes, before any patch. The critic reviews your final message; no other report file is needed.
 - **Sound code is a result.** A probe whose attacker does not end up richer, or whose victim is not worse off, has *failed*: the hypothesis is refuted — note it, do not debug it, and move to the next hypothesis. Three runs per hypothesis at most, whatever the severity. As soon as each hypothesis has been probed once, write `audit_findings.json` (an empty list or `info`/`low` notes) — a hardened target deserves a short report written early, never more probes or "the guard works" tests.
 - **High/Critical needs an unprivileged attacker and no owner mistake.** A path that only works if an admin under-funds, mis-configures or abuses a privileged role is a trust assumption — at most `medium` — and the finding must name the precondition it needs.
 - **Keep public signatures unchanged** when patching `src/` — the regression tests and your PoC must still compile.
 - **Sandbox**: no `2>/dev/null`, no `git`, nothing writable outside the workspace. Redirect into a workspace file (`> out.txt 2>&1`) and delete it when done.
-- **Editing `src/`**: `hashline_edit` with the line hashes shown by `read`, or `write` the whole file after reading it. Hand-written `apply_patch` diffs fail on hunk counts and on the `*** Begin Patch` format.
+- **Editing `src/`**: use `edit` with unique `old_text` / `new_text` replacements after reading the file, or `write` for a new file or full rewrite.
 - **`forge` output is collapsed to one line that mirrors only the shell's exit status.** `forge test … | tail`, `> log; echo exit=$?` and the like always come back as `forge: ok`, even when tests fail. Always run exactly `set -o pipefail; forge test --match-path "test/poc/*" -vv 2>&1 | tail -60`: a failing run then shows its `[FAIL]` lines, a passing run `forge test: ok (N passed, 0 failed)`. Do not redirect forge to a file or append `echo exit=$?` — that hides the status again. Never report a PoC as passing on any other evidence.
 - **Keep notes and turns small**: after each step that produced a conclusion, append one line to `.audit/notes.md` (entry point → verdict, PoC status, next step) and move on; a turn that only reasons is cut off at the output limit and returns nothing, and a context compaction wipes what you read — the notes file and the skill index line are all that survives.
 

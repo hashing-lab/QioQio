@@ -12,12 +12,14 @@ use super::canonicalize::canonicalize_with_nonexistent_tail;
 pub const STRUCTURED_FILE_TOOLS: &[&str] = &[
     "read",
     "write",
-    "hashline_edit",
+    "edit",
+    "glob",
+    "ls",
     "apply_patch",
     "audited_rg",
     "ast_grep_wrapper",
 ];
-pub const WRITE_FILE_TOOLS: &[&str] = &["write", "hashline_edit", "apply_patch"];
+pub const WRITE_FILE_TOOLS: &[&str] = &["write", "edit", "apply_patch"];
 
 fn clean_patch_header(raw: &str, strip_prefix: usize) -> Option<String> {
     let p = raw.split('\t').next().unwrap_or(raw).trim().trim_matches('"');

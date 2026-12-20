@@ -319,7 +319,8 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
             "read"
                 | "write"
                 | "edit"
-                | "hashline_edit"
+                | "glob"
+                | "ls"
                 | "apply_patch"
                 | "bash"
                 | "bash_pty"
@@ -330,6 +331,8 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
                 | "rg"
                 | "grep"
                 | "search"
+                | "web_search"
+                | "web_fetch"
                 | "acp_tool"
                 | "tool"
         );

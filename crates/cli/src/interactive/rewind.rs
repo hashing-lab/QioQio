@@ -167,7 +167,7 @@ fn clean_prompt_preview(raw: &str) -> String {
 }
 
 fn extract_changed_paths(tool_name: &str, args: &serde_json::Value, changed: &mut BTreeSet<String>) {
-    if !matches!(tool_name, "write" | "hashline_edit" | "apply_patch") {
+    if !matches!(tool_name, "write" | "edit" | "apply_patch") {
         return;
     }
     for key in ["path", "file_path", "target_file"] {

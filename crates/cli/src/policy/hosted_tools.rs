@@ -143,6 +143,14 @@ impl HostedTools {
             {
                 return false;
             }
+            if profile
+                .plugins
+                .disabled_tools
+                .iter()
+                .any(|disabled| disabled.trim() == spec.name)
+            {
+                return false;
+            }
             if matches!(
                 spec.name.as_str(),
                 "web_search" | "web_fetch" | "browser_research"
@@ -160,6 +168,8 @@ impl HostedTools {
                 return matches!(
                     spec.name.as_str(),
                     "read"
+                        | "glob"
+                        | "ls"
                         | "audited_rg"
                         | "ast_grep"
                         | "ast_grep_wrapper"

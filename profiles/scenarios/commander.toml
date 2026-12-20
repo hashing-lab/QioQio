@@ -1,0 +1,184 @@
+schema_version = 1
+profile_name = "commander"
+description = "General-purpose long-running Orchestrator/Commander profile: M11 async subagent steering & process handoff, lossless M13 spill valve, 50% M05 compaction, M15 Fact Cloud engineering memory, reactive engineering-ops imprints, AI Reasoning Supervisor, and full M10 safety defaults"
+
+[scenario]
+id = "commander"
+topology = "single"
+default_role = "planner"
+verification_required = false
+driver = "session"
+
+[sandbox]
+kind = "local"
+mode = "guard"
+network_allowed = false
+forbid_docker_sock = true
+read_only_rootfs = false
+writable_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
+bash_sync_detach_ms = 25000
+max_background_jobs = 4
+background_job_max_wall_secs = 300
+
+[safety]
+fail_closed = true
+network_mode = "offline"
+allowed_cidrs = []
+allowed_domains = []
+allowed_paths = ["."]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/var/run/docker.sock"]
+denied_commands = ["rm -rf /", "mkfs", "dd if="]
+hitl_required_actions = ["destructive_write"]
+pinned_constraints = [
+  "NEVER read .env, private keys, or host credential files.",
+  "Coordinate multi-step work cleanly: delegate independent parallel tasks to Worker subagents with disjoint ownership and clear verification criteria, and verify live workspace state before concluding.",
+]
+
+[safety.budget]
+max_steps = 400
+max_tokens = 50000000
+max_wall_secs = 7200
+
+[plugins]
+max_stop_retries = 3
+disabled_tools = ["browser_research"]
+enabled = [
+  "m01_exact_search",
+  "m02_progressive_skills",
+  "m04_state_blackboard",
+  "m05_context_hygiene",
+  "m06_sandbox_isolation",
+  "m07_deterministic_verifier",
+  "m09_model_router",
+  "m10_safety_guard",
+  "m11_multi_agent_orchestrator",
+  "m13_output_compressor",
+  "m15_fact_cloud",
+]
+
+[plugins.config.m01_exact_search]
+enable_ast_grep = true
+
+[plugins.config.m02_progressive_skills]
+skills_dirs = ["skills", "skills-general", ".agents/skills"]
+agents_md_paths = ["AGENTS.md", "docs/AGENTS.md"]
+max_inline_skill_bytes = 16384
+force_enable = ["engineering-ops"]
+imprint_mode = "reactive_only"
+inject_forced_skill_body = true
+
+[plugins.config.m04_state_blackboard]
+backend = "jsonl_git"
+top_k = 24
+default_lease_secs = 120
+auto_project_layers = ["core", "working"]
+
+[plugins.config.m05_context_hygiene]
+compaction_message_threshold = 1000
+compaction_keep_recent = 20
+compaction_target_tokens = 12000
+compaction_trigger_pct = 50
+compaction_safety_reserve_tokens = 8192
+
+[plugins.config.m07_deterministic_verifier]
+post_tool_commands = []
+stop_verify_commands = []
+max_stop_retries = 3
+fail_on_missing_verifier = false
+wall_budget_yield_pct = 92
+token_budget_yield_pct = 96
+
+[plugins.config.m10_safety_guard]
+fail_closed = true
+require_hitl_for_high_risk = true
+enable_ask_user = true
+redact_secrets_in_output = true
+
+[plugins.config.m11_multi_agent_orchestrator]
+default_topology = "single"
+adaptive_escalation = false
+max_debate_rounds = 1
+max_concurrent_workers = 4
+allow_mixed_acp_native = true
+enable_frontier_pump = false
+subagent_to_leader_messaging = true
+leader_to_subagent_steering = true
+subagent_max_steps = 120
+subagent_timeout_secs = 1800
+subagent_max_token_budget_pct = 50
+subagent_force_skills = ["engineering-ops"]
+preserve_subagent_processes_on_exit = true
+
+[plugins.config.m13_output_compressor]
+enable_dehydrator = false
+enable_rtk_bridge = false
+enable_fingerprint_dedup = false
+terse_worker_mode = false
+slot_clock_enabled = false
+enable_http_dom_strip = false
+lossless_valve_mode = true
+min_compress_bytes = 128
+min_spill_bytes = 24576
+max_line_bytes = 4000
+valve_head_lines = 80
+valve_tail_lines = 40
+spill_dir = ".qioqio/spills"
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/engineering"]
+write_vault = "domain/engineering"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = false
+
+[plugins.config.web_research]
+enabled = true
+primary_provider = "auto"
+enable_browser_extension = false
+enable_web_ai_assist = false
+max_fetch_bytes = 5242880
+fetch_timeout_secs = 15
+max_redirects = 5
+
+[[model.model_overrides]]
+model_pattern = "*"
+role_efforts = { probe = "medium", focus = "medium", wrapup = "low", synthesizer = "medium", synthesizer_deep = "high" }
+
+[model.model_overrides.effort_policy]
+focus_escalate_after_distinct_steps = 4
+focus_escalate_to = "high"
+escalation_min_hold_turns = 3
+malformed_tool_retry = 1
+malformed_tool_sticky_turns = 2
+
+[model.model_overrides.reasoning_guard]
+repetition_warmup_chars = 6000
+salvage_tail_chars = 3600
+
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 100000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 120000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.wrapup]
+max_reasoning_chars = 24000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.supervisor]
+enabled = true
+probe_check_chars = 16000
+focus_check_chars = 24000
+synthesizer_check_chars = 24000
+wrapup_check_chars = 8000
+recheck_interval_chars = 16000
+early_spin_check_chars = 6000
+max_checks = 6
+snapshot_head_chars = 1500
+snapshot_tail_chars = 4500
+timeout_secs = 25
+max_tokens = 2048

@@ -35,6 +35,7 @@ max_wall_secs = 600
 
 [plugins]
 max_stop_retries = 2
+disabled_tools = ["browser_research"]
 enabled = [
   "m02_progressive_skills",
   "m04_state_blackboard",
@@ -77,3 +78,12 @@ adaptive_escalation = true
 max_debate_rounds = 2
 max_concurrent_workers = 4
 allow_mixed_acp_native = true
+
+[plugins.config.web_research]
+enabled = true
+primary_provider = "auto"
+enable_browser_extension = false
+enable_web_ai_assist = false
+max_fetch_bytes = 5242880
+fetch_timeout_secs = 15
+max_redirects = 5

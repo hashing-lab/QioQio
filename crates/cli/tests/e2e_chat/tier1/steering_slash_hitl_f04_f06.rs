@@ -434,7 +434,7 @@ fn t1_f06_02_hitl_approve_apply_patch_delete_executes() {
     .spawn_piped(dir.path());
 
     driver.send_line("delete file");
-    driver.wait_for_stdout_contains("apply_patch", Duration::from_secs(10));
+    driver.wait_for_stdout_contains("rm -rf", Duration::from_secs(10));
     driver.send_line("yes");
     driver.wait_for_stdout_contains("Patch deletion complete", Duration::from_secs(10));
     driver.send_line("/quit");
@@ -443,10 +443,10 @@ fn t1_f06_02_hitl_approve_apply_patch_delete_executes() {
     assert!(out.success, "expected exit 0: {}", out.stderr);
     assert!(!dir.exists("del_me.txt"), "del_me.txt should be deleted");
     let events = read_events_jsonl(&sess.join("events.jsonl"));
-    let patch_res = tool_results_for(&events, "apply_patch");
-    assert!(!patch_res.is_empty());
+    let del_res = tool_results_for(&events, "bash_pty");
+    assert!(!del_res.is_empty());
     assert_eq!(
-        patch_res[0].pointer("/payload/output/is_error").and_then(Value::as_bool),
+        del_res[0].pointer("/payload/output/is_error").and_then(Value::as_bool),
         Some(false)
     );
 }

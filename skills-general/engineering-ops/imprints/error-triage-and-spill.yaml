@@ -1,0 +1,27 @@
+imprints:
+  - id: eng_repeated_error_anti_false_disproof
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    max_fires_per_session: 3
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: tool_error
+      tool_names: [bash_pty, bash, shell, read, write, edit]
+      min_consecutive: 2
+    body: |
+      Multiple consecutive tool errors detected. Pause and diagnose root cause before retrying or abandoning the approach:
+      - Separate invocation/environment errors (wrong working directory, stale line match, missing permission, wrong flag, unquoted arg) from genuine design impossibility (anti-false-disproof).
+      - Read the exact error message and surrounding source lines (`read`) before issuing the next edit or command.
+  - id: eng_output_spill_selective_inspect
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: output_spill
+      spill_tags: [spilled, truncated]
+    body: |
+      Large tool output was spilled losslessly to disk (`.qioqio/spills/...`).
+      - Inspect the saved spill file selectively with `audited_rg` (searching for `error`, `FAILED`, `panic`, or target symbols) or paginated `read` instead of re-running the command piped to `head`/`tail`, which silently drops middle diagnostics.

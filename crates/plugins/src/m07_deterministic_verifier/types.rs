@@ -57,7 +57,7 @@ pub struct DeterministicVerifierConfig {
 impl Default for DeterministicVerifierConfig {
     fn default() -> Self {
         Self {
-            watched_write_tools: ["write", "hashline_edit", "apply_patch"]
+            watched_write_tools: ["write", "edit", "apply_patch"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),

@@ -2,7 +2,7 @@ mod common;
 
 use common::{
     EvalSuiteBuilder, EvalTaskSpec, HarnessCmd, MockScriptBuilder, TestDir,
-    assert_failure_diagnostic, count_payload_type, line_hash, mock_acp_agent_path,
+    assert_failure_diagnostic, count_payload_type, mock_acp_agent_path,
     read_events_jsonl, tool_call, write_overlay_toml,
 };
 use serde_json::{Value, json};

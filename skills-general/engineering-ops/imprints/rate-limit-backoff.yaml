@@ -1,0 +1,18 @@
+imprints:
+  - id: eng_rate_limit_backoff
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    suppression_scope: rolling_window
+    suppress_window_turns: 8
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell, web_fetch, web_search]
+      regex: '(?i)(?:HTTP/\d(?:\.\d)?\s+(?:429|503|504)\b|too\s+many\s+(?:requests|connections)|rate\s*limit(?:ed|ing)?|retry[- ]after:|connection\s+reset\s+by\s+peer|operation\s+timed\s+out|connection\s+timed\s+out)'
+    cancel_on_args_regex: '(?i)(?:backoff|sleep\s+\d+|rate[_-]?limit)'
+    body: |
+      Upstream rate limiting, connection resets, or transport timeouts detected:
+      - Do NOT treat `429`/`503`/`504`, resets, or timeouts as application-level negative results, and do not keep retrying at the same concurrency.
+      - Reduce concurrency to serial execution, apply bounded backoff (respecting `Retry-After` if present), or pivot to local offline analysis / orthogonal tasks while upstream cools down.
+      - If running inside an offline/air-gapped environment, stop external network retries immediately and complete the task using local workspace sources and caches.

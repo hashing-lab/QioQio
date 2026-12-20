@@ -36,9 +36,9 @@ use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
 use qioqio_plugins::state_bridge::{DigestAnchorProvider, StopGateProvider};
 use qioqio_profiles::{NetworkPolicy, ProfileConfig};
 use qioqio_tools::{
-    ApplyPatchTool, AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig,
-    DeferredToolMask, HashlineEditTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool,
-    ToolSearchTool, WebEgressPolicy, WebToolsConfig, WriteTool, register_web_research_tools,
+    AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig, DeferredToolMask, EditTool,
+    GlobTool, LsTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool, ToolSearchTool,
+    WebEgressPolicy, WebToolsConfig, WriteTool, register_web_research_tools,
 };
 
 use crate::interactive::hosted_state::HostedSessionState;
@@ -66,8 +66,23 @@ use super::profile::resolve_builtin_skills_dir;
 
 fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
     let web = &profile.plugins.config.web_research;
-    let egress_policy = if !profile.sandbox.network_allowed
-        || profile.safety.network_mode == NetworkPolicy::Offline
+    let sandbox_mode = super::plugin_configs::resolve_sandbox_mode(profile);
+    // Align with `build_local_sandbox_config`: Guard (and explicit `--no-sandbox`) profiles
+    // whose default `network_mode = "offline"` exists solely because `fail_closed = true`
+    // forbids `unrestricted` still permit public web research under `GuardedPublic` (which
+    // hard-blocks private/RFC1918/loopback/metadata IPs), whereas `--untrusted-repo`
+    // (`StrictUntrusted`) and read-only offline audit profiles stay strictly `Offline`.
+    let guard_public_default = web.enabled
+        && !profile.sandbox.read_only_rootfs
+        && matches!(
+            sandbox_mode,
+            qioqio_sandbox::SandboxMode::Guard | qioqio_sandbox::SandboxMode::Off
+        )
+        && profile.safety.network_mode == NetworkPolicy::Offline;
+    let egress_policy = if matches!(sandbox_mode, qioqio_sandbox::SandboxMode::StrictUntrusted)
+        || (!guard_public_default
+            && (!profile.sandbox.network_allowed
+                || profile.safety.network_mode == NetworkPolicy::Offline))
     {
         WebEgressPolicy::Offline
     } else if profile.safety.network_mode == NetworkPolicy::ScopedWhitelist {
@@ -225,11 +240,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     ));
     let mut reg = ToolRegistry::new();
 
-    // Register 5 core FS/PTY tools + mux_session persistent terminal tool
+    // Register 6 core FS/PTY tools + mux_session persistent terminal tool
     reg.register_builtin(Arc::new(ReadTool::new()))?;
     reg.register_builtin(Arc::new(WriteTool::new()))?;
-    reg.register_builtin(Arc::new(HashlineEditTool::new()))?;
-    reg.register_builtin(Arc::new(ApplyPatchTool::new()))?;
+    reg.register_builtin(Arc::new(EditTool::new()))?;
+    reg.register_builtin(Arc::new(GlobTool::new()))?;
+    reg.register_builtin(Arc::new(LsTool::new()))?;
     let unsandboxed_pty = matches!(
         super::plugin_configs::resolve_sandbox_mode(profile),
         qioqio_sandbox::SandboxMode::Off
@@ -430,7 +446,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let m02 = &profile.plugins.config.m02_progressive_skills;
                 let mut skill_roots: Vec<PathBuf> =
                     m02.skills_dirs.iter().map(PathBuf::from).collect();
-                let builtin_skills: Vec<PathBuf> = resolve_builtin_skills_dir()
+                let builtin_root_opt = resolve_builtin_skills_dir();
+                let mut builtin_skills: Vec<PathBuf> = builtin_root_opt
+                    .as_ref()
                     .map(|root| {
                         if is_hosted {
                             ["qioqio-desktop-ui", "deep-research"]
@@ -439,10 +457,33 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                                 .filter(|dir| dir.is_dir())
                                 .collect()
                         } else {
-                            vec![root]
+                            vec![root.clone()]
                         }
                     })
                     .unwrap_or_default();
+                // Resolve explicitly declared non-dot sibling builtin skill directories
+                // (e.g. `skills-general`) relative to the harness install root so general
+                // profiles remain completely isolated from `skills/` (zero cyber catalog drift)
+                // while still working from any external user `--workdir`.
+                if let Some(install_root) = builtin_root_opt.as_deref().and_then(Path::parent) {
+                    for rel in &m02.skills_dirs {
+                        let trimmed = rel.trim();
+                        let p = Path::new(trimmed);
+                        if trimmed.is_empty()
+                            || trimmed == "skills"
+                            || trimmed.starts_with('.')
+                            || p.is_absolute()
+                            || p.components()
+                                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                        {
+                            continue;
+                        }
+                        let sibling = install_root.join(p);
+                        if sibling.is_dir() && !builtin_skills.contains(&sibling) {
+                            builtin_skills.push(sibling);
+                        }
+                    }
+                }
                 for builtin_dir in &builtin_skills {
                     if !skill_roots.contains(builtin_dir) {
                         skill_roots.push(builtin_dir.clone());
@@ -728,7 +769,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         "" => {}
                         "file_write" => {
                             require_approval_tools.insert("write".to_owned());
-                            require_approval_tools.insert("hashline_edit".to_owned());
+                            require_approval_tools.insert("edit".to_owned());
                             require_approval_tools.insert("apply_patch".to_owned());
                         }
                         "shell_exec" => {
@@ -997,7 +1038,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     }
 
     // Mark ast_grep_wrapper as deferred when M03 defer_by_default is enabled
-    // (core apply_patch remains non-deferred and directly visible).
+    // (core edit remains non-deferred and directly visible).
     if (is_hosted || enabled_ids.iter().any(|id| id == "m03_deferred_tools"))
         && catalog_config.m03_deferred_tools.defer_by_default
     {
@@ -1222,10 +1263,13 @@ mod web_research_mount_tests {
         let expected: BTreeSet<String> = [
             "audited_rg",
             "bash_pty",
+            "edit",
             "frontier_record_evidence",
             "frontier_record_result",
             "frontier_register_invariant",
             "frontier_upsert",
+            "glob",
+            "ls",
             "mux_session",
             "pump_frontier_wave",
             "read",
@@ -1291,6 +1335,9 @@ mod web_research_mount_tests {
         let expected: BTreeSet<String> = [
             "audited_rg",
             "bash_pty",
+            "edit",
+            "glob",
+            "ls",
             "mux_session",
             "read",
             "skill_load",
@@ -1298,6 +1345,7 @@ mod web_research_mount_tests {
             "todo",
             "wait_subagent",
             "web_fetch",
+            "web_search",
             "write",
         ]
         .into_iter()
@@ -1311,7 +1359,6 @@ mod web_research_mount_tests {
             "frontier_record_evidence",
             "frontier_register_invariant",
             "seed_code_surfaces",
-            "web_search",
             "browser_research",
         ] {
             assert!(!names.contains(forbidden), "cyber-session must not expose {forbidden}");
@@ -1351,7 +1398,11 @@ mod web_research_mount_tests {
             "bash_pty",
             "read",
             "write",
+            "edit",
+            "glob",
+            "ls",
             "todo",
+            "web_search",
             "web_fetch",
         ] {
             assert!(
@@ -1364,7 +1415,6 @@ mod web_research_mount_tests {
             "frontier_upsert",
             "frontier_record_result",
             "seed_code_surfaces",
-            "web_search",
             "browser_research",
         ] {
             assert!(
@@ -1394,6 +1444,40 @@ mod web_research_mount_tests {
                 .contains("cyber-commander"),
             "top-level commander prefix must include cyber-commander skill"
         );
+    }
+
+    #[test]
+    fn build_web_tools_config_allows_guarded_public_under_guard_and_stays_offline_under_strict_untrusted() {
+        let profiles_dir = resolve_profiles_dir(None);
+        for scenario in ["minimal", "software-dev", "infinity", "commander"] {
+            let mut profile =
+                load_effective_profile(&profiles_dir, None, Some(scenario), &[], None)
+                    .unwrap_or_else(|e| panic!("load {scenario}: {e}"));
+            assert!(profile.plugins.config.web_research.enabled);
+            let cfg = build_web_tools_config(&profile);
+            assert!(
+                matches!(cfg.egress_policy, WebEgressPolicy::GuardedPublic { .. }),
+                "{scenario} under Guard mode must open GuardedPublic egress, got {:?}",
+                cfg.egress_policy
+            );
+
+            // --untrusted-repo forces StrictUntrusted -> strictly Offline
+            crate::wiring::plugin_configs::apply_sandbox_mode_override(&mut profile, true, false);
+            let strict_cfg = build_web_tools_config(&profile);
+            assert!(
+                matches!(strict_cfg.egress_policy, WebEgressPolicy::Offline),
+                "{scenario} under StrictUntrusted must stay Offline, got {:?}",
+                strict_cfg.egress_policy
+            );
+        }
+
+        let audit = load_effective_profile(&profiles_dir, None, Some("code-audit"), &[], None)
+            .expect("load code-audit");
+        assert!(!audit.plugins.config.web_research.enabled);
+        assert!(matches!(
+            build_web_tools_config(&audit).egress_policy,
+            WebEgressPolicy::Offline
+        ));
     }
 
     #[test]

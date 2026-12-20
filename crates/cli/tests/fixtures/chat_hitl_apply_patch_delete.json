@@ -7,13 +7,13 @@
       "response": {
         "model": "mock-model",
         "content": "",
-        "reasoning_content": "Deleting del_me.txt via apply_patch under M10 HITL gate.",
+        "reasoning_content": "Deleting del_me.txt via rm -rf under M10 HITL gate.",
         "tool_calls": [
           {
-            "call_id": "patch_del_1",
-            "name": "apply_patch",
+            "call_id": "del_1",
+            "name": "bash_pty",
             "arguments": {
-              "patch": "--- a/del_me.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-remove this line\n"
+              "command": "rm -rf ./del_me.txt"
             }
           }
         ],

@@ -13,6 +13,8 @@ use super::super::comm::SubagentCommHub;
 pub(crate) fn static_search_allowed_tools() -> BTreeSet<String> {
     [
         "read",
+        "glob",
+        "ls",
         "audited_rg",
         "ast_grep_wrapper",
         "skill_load",
@@ -36,8 +38,7 @@ pub(crate) fn compile_exec_allowed_tools() -> BTreeSet<String> {
     let mut set = static_search_allowed_tools();
     for t in [
         "write",
-        "hashline_edit",
-        "apply_patch",
+        "edit",
         "bash_pty",
         "mux_session",
         "deterministic_verify",

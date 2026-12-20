@@ -202,7 +202,7 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
     .expect("assemble cyber-container plugins");
     {
         let full_guard = reg_full.read().unwrap();
-        for real_world_tool in ["apply_patch", "hashline_edit", "schedule", "code_mode", "tool_search"] {
+        for real_world_tool in ["edit", "glob", "ls", "schedule", "code_mode", "tool_search"] {
             assert!(
                 full_guard.contains(real_world_tool),
                 "cyber-container must retain {real_world_tool}"
@@ -249,6 +249,7 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "schedule",
         "code_mode",
         "hashline_edit",
+        "apply_patch",
         "update_plan",
         "todo",
         "bb_write",
@@ -264,7 +265,6 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "switch_scenario",
         "tool_search",
         "ast_grep_wrapper",
-        "apply_patch",
         "orchestrate_team",
         "harness_status",
         "list_available_executors",
@@ -276,6 +276,9 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "mux_session",
         "read",
         "write",
+        "edit",
+        "glob",
+        "ls",
         "audited_rg",
         "skill_load",
         "frontier_upsert",
@@ -291,7 +294,7 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
     }
     assert_eq!(
         guard.all_specs().len(),
-        14,
+        17,
         "lean cyber-tsecbench M14 toolset (zero M04/free-text tools)"
     );
 }

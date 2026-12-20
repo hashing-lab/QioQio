@@ -5,7 +5,7 @@ use std::io::Write;
 
 use common::{
     HarnessCmd, MockScriptBuilder, TestDir, assert_failure_diagnostic, assert_prefix_hash_stable,
-    count_payload_type, line_hash, read_events_jsonl, read_head_file, tool_call, walk_lineage,
+    count_payload_type, read_events_jsonl, read_head_file, tool_call, walk_lineage,
     write_local_dev_overlay, write_overlay_toml,
 };
 use serde_json::{Value, json};

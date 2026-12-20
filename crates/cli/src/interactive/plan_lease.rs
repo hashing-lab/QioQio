@@ -18,7 +18,7 @@ pub const CORE_PLAN_BLACKBOARD_KEY: &str = "core:plan";
 
 pub const PLAN_MODE_EXCLUDED_TOOLS: &[&str] = &[
     "write",
-    "hashline_edit",
+    "edit",
     "apply_patch",
     "bash_pty",
     "mux_session",
@@ -139,7 +139,7 @@ impl HarnessPlugin for PlanModePlugin {
         model_ctx.messages.insert(
             insert_idx,
             ChatMessage::system(
-                "[Plan Mode (Read-Only)] Mutating and execution tools (write, hashline_edit, apply_patch, bash_pty, code_mode, bb_delete) are masked and blocked. Perform read-only inspection only and respond with a concrete step-by-step plan (persisted to core:plan pending /approve).",
+                "[Plan Mode (Read-Only)] Mutating and execution tools (write, edit, bash_pty, code_mode, bb_delete) are masked and blocked. Perform read-only inspection only and respond with a concrete step-by-step plan (persisted to core:plan pending /approve).",
             ),
         );
 

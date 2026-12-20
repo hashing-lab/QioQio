@@ -50,6 +50,8 @@ mod tests_acp_hardening;
 #[cfg(test)]
 mod tests_acp_it6;
 #[cfg(test)]
+mod tests_cyber_invariance;
+#[cfg(test)]
 mod tests_frontier_adaptive;
 #[cfg(test)]
 mod tests_frontier_carrier;

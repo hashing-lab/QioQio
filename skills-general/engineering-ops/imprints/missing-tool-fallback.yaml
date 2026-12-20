@@ -1,0 +1,17 @@
+imprints:
+  - id: eng_missing_tool_fallback
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 10
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: true
+    trigger:
+      kind: tool_call_outcome
+      tool_names: [bash_pty, bash, shell]
+      exit_codes: [127]
+    require_context_regex: '(?i)(?:command not found|not found)'
+    body: |
+      A command returned exit 127 (binary not found on PATH). Before retrying or installing packages:
+      - Check available alternatives (`command -v rg fd jq python3 node git cargo`) or project-local bins (`./node_modules/.bin`, `.venv/bin`, `target/debug`).
+      - Verify relative paths and executable permissions before assuming a local script is missing.
+      - Prefer built-in tools (`read`, `audited_rg`, `write`) or standard installed runtimes (`python3`) over heavyweight package installation.

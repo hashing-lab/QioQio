@@ -171,7 +171,18 @@ pub fn concise_tool_title(tool_name: &str, args: &serde_json::Value) -> String {
     match tool_name {
         "read" => format!("Read {}", arg_str("path")),
         "write" => format!("Write {}", arg_str("path")),
-        "hashline_edit" => format!("Edit {}", arg_str("path")),
+        "edit" => format!("Edit {}", arg_str("path")),
+        "glob" => format!("Glob {}", arg_str("pattern")),
+        "ls" => {
+            let p = arg_str("path");
+            if p.is_empty() {
+                "List .".to_owned()
+            } else {
+                format!("List {p}")
+            }
+        }
+        "web_search" => format!("Search {}", arg_str("query")),
+        "web_fetch" => format!("Fetch {}", arg_str("url")),
         "apply_patch" => format!("Patch {}", first_patch_file(arg_str("patch")).unwrap_or_default()),
         "bash_pty" => {
             let cmd = arg_str("command");
@@ -198,6 +209,17 @@ pub fn summarize_tool_target(tool_name: &str, args: &serde_json::Value) -> Strin
         }
         // The patch header itself (`--- /dev/null` for creations) carries no
         // readable target; surface the affected file instead.
+        "glob" => arg_str("pattern").to_owned(),
+        "ls" => {
+            let p = arg_str("path");
+            if p.is_empty() {
+                ".".to_owned()
+            } else {
+                p.to_owned()
+            }
+        }
+        "web_search" => arg_str("query").to_owned(),
+        "web_fetch" => arg_str("url").to_owned(),
         "apply_patch" => first_patch_file(arg_str("patch"))
             .map(|f| format!("patch {f}"))
             .unwrap_or_default(),
@@ -263,8 +285,8 @@ pub(crate) fn classify_hitl_approval(
 /// Extracts structured red/green diff blocks for file-modifying tools.
 ///
 /// * `write` — full-content write: every line lands as an addition.
-/// * `apply_patch` — parses the unified diff patch text into real hunks.
-/// * `hashline_edit` — maps each edit's old/new text into removed/added lines.
+/// * `edit` — maps each `{old_text, new_text}` replacement into removed/added lines.
+/// * `apply_patch` — parses external unified diff patch text into real hunks.
 pub fn extract_file_diffs(tool_name: &str, args: &serde_json::Value) -> Vec<SemanticBlock> {
     let arg_str = |key: &str| args.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
     match tool_name {
@@ -285,50 +307,70 @@ pub fn extract_file_diffs(tool_name: &str, args: &serde_json::Value) -> Vec<Sema
             }]
         }
         "apply_patch" => parse_unified_diff_blocks(arg_str("patch")),
-        "hashline_edit" => {
+        "edit" => {
             let path = arg_str("path");
             if path.is_empty() {
                 return Vec::new();
             }
-            let Some(edits) = args.get("edits").and_then(serde_json::Value::as_array) else {
-                return Vec::new();
-            };
             let mut hunks = Vec::new();
-            for edit in edits {
-                // Real edit schema (`crates/tools/src/fs_tools/hashline_edit.rs`):
-                // { start_line, start_hash, end_line?, end_hash?, operation,
-                //   new_content? } — the replaced old text is hash-anchored and
-                //   never travels in the args, so removed lines surface as
-                //   line-number placeholders and the deletions count comes
-                //   from the anchored span.
-                let operation =
-                    edit.get("operation").and_then(serde_json::Value::as_str).unwrap_or("replace");
-                let start_line = edit.get("start_line").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                let end_line = edit.get("end_line").and_then(serde_json::Value::as_u64).unwrap_or(start_line);
-                let mut lines = Vec::new();
-                let deletes = if matches!(operation, "insert_before" | "insert_after") {
-                    0
-                } else {
-                    end_line.saturating_sub(start_line).saturating_add(1)
-                };
-                for n in 0..deletes {
-                    lines.push(DiffLine {
+            if let Some(edits) = args.get("edits").and_then(serde_json::Value::as_array) {
+                for (idx, edit) in edits.iter().enumerate() {
+                    let old_txt = edit
+                        .get("old_text")
+                        .or_else(|| edit.get("oldText"))
+                        .or_else(|| edit.get("old_string"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let new_txt = edit
+                        .get("new_text")
+                        .or_else(|| edit.get("newText"))
+                        .or_else(|| edit.get("new_string"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let mut lines = Vec::new();
+                    lines.extend(old_txt.lines().map(|l| DiffLine {
                         kind: DiffLineKind::Removed,
-                        text: format!("(old line {})", start_line + n),
+                        text: l.to_owned(),
+                    }));
+                    lines.extend(new_txt.lines().map(|l| DiffLine {
+                        kind: DiffLineKind::Added,
+                        text: l.to_owned(),
+                    }));
+                    if !lines.is_empty() {
+                        hunks.push(DiffHunk {
+                            header: format!("@@ edit {} @@", idx + 1),
+                            lines,
+                        });
+                    }
+                }
+            } else {
+                let old_txt = args
+                    .get("old_text")
+                    .or_else(|| args.get("oldText"))
+                    .or_else(|| args.get("old_string"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let new_txt = args
+                    .get("new_text")
+                    .or_else(|| args.get("newText"))
+                    .or_else(|| args.get("new_string"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let mut lines = Vec::new();
+                lines.extend(old_txt.lines().map(|l| DiffLine {
+                    kind: DiffLineKind::Removed,
+                    text: l.to_owned(),
+                }));
+                lines.extend(new_txt.lines().map(|l| DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: l.to_owned(),
+                }));
+                if !lines.is_empty() {
+                    hunks.push(DiffHunk {
+                        header: "@@ edit 1 @@".to_owned(),
+                        lines,
                     });
                 }
-                if let Some(new) = edit.get("new_content").and_then(serde_json::Value::as_str) {
-                    lines.extend(
-                        new.lines().map(|l| DiffLine { kind: DiffLineKind::Added, text: l.to_owned() }),
-                    );
-                }
-                if lines.is_empty() {
-                    continue;
-                }
-                hunks.push(DiffHunk {
-                    header: format!("@@ {operation} L{start_line}-L{end_line} @@"),
-                    lines,
-                });
             }
             if hunks.is_empty() {
                 return Vec::new();
@@ -672,34 +714,26 @@ mod tests {
     }
 
     #[test]
-    fn hashline_edit_diff_uses_real_tool_schema() {
-        // Real `hashline_edit` args: edits carry operation/start_line/end_line/
-        // new_content; old text is hash-anchored and absent from the args.
+    fn edit_diff_uses_real_tool_schema() {
         let args = json!({
             "path": "src/lib.rs",
             "edits": [
-                { "start_line": 3, "start_hash": "ab12", "end_line": 5,
-                   "operation": "replace", "new_content": "fresh line\nsecond" },
-                { "start_line": 9, "start_hash": "cd34",
-                   "operation": "insert_after", "new_content": "inserted" },
-                { "start_line": 12, "start_hash": "ef56", "end_line": 12,
-                   "operation": "delete" }
+                { "old_text": "old 1\nold 2\nold 3", "new_text": "fresh line\nsecond" },
+                { "old_text": "anchor", "new_text": "anchor\ninserted" },
+                { "old_text": "delete me", "new_text": "" }
             ]
         });
-        let blocks = extract_file_diffs("hashline_edit", &args);
+        let blocks = extract_file_diffs("edit", &args);
         assert_eq!(blocks.len(), 1);
         let SemanticBlock::FileDiffBlock { file_path, additions, deletions, hunks } = &blocks[0]
         else {
             panic!("expected FileDiffBlock");
         };
         assert_eq!(file_path, "src/lib.rs");
-        // replace adds 2 / deletes 3; insert adds 1 / deletes 0; delete deletes 1.
-        assert_eq!((*additions, *deletions), (3, 4));
+        assert_eq!((*additions, *deletions), (4, 5));
         assert_eq!(hunks.len(), 3);
-        assert_eq!(hunks[0].header, "@@ replace L3-L5 @@");
-        // Removed rows surface as line-number placeholders (old text is not
-        // recoverable from hash anchors).
-        assert_eq!(hunks[0].lines[0].text, "(old line 3)");
+        assert_eq!(hunks[0].header, "@@ edit 1 @@");
+        assert_eq!(hunks[0].lines[0].text, "old 1");
     }
 
     #[test]
@@ -805,5 +839,28 @@ mod tests {
         let blocks = agg.observe_tool_result(&res_env);
         assert_eq!(blocks.len(), 1, "skipped write must not emit FileDiffBlock");
         assert!(matches!(blocks[0], SemanticBlock::ToolCallBlock { .. }));
+    }
+
+    #[test]
+    fn concise_titles_and_targets_cover_glob_ls_and_web_tools() {
+        assert_eq!(
+            concise_tool_title("glob", &json!({"pattern": "**/*.rs"})),
+            "Glob **/*.rs"
+        );
+        assert_eq!(
+            summarize_tool_target("glob", &json!({"pattern": "**/*.rs"})),
+            "**/*.rs"
+        );
+        assert_eq!(concise_tool_title("ls", &json!({})), "List .");
+        assert_eq!(concise_tool_title("ls", &json!({"path": "crates"})), "List crates");
+        assert_eq!(summarize_tool_target("ls", &json!({})), ".");
+        assert_eq!(
+            concise_tool_title("web_search", &json!({"query": "rust 2024 edition"})),
+            "Search rust 2024 edition"
+        );
+        assert_eq!(
+            concise_tool_title("web_fetch", &json!({"url": "https://example.com/docs"})),
+            "Fetch https://example.com/docs"
+        );
     }
 }

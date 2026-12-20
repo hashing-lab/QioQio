@@ -25,7 +25,7 @@ use qioqio_plugins::m10_safety_guard::{
 };
 use qioqio_sandbox::{HARNESS_POLICY_BLOCK_NOTE, HARNESS_POLICY_BLOCK_PREFIX};
 use qioqio_tools::{
-    ApplyPatchTool, CodeModeTool, HashlineEditTool, ReadTool, WriteTool,
+    CodeModeTool, EditTool, ReadTool, WriteTool,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -205,8 +205,7 @@ fn build(ws: &Path, config: SafetyGuardConfig, approve: bool) -> Harness {
     for tool in [
         Arc::new(ReadTool::new()) as Arc<dyn Tool>,
         Arc::new(WriteTool::new()),
-        Arc::new(HashlineEditTool::new()),
-        Arc::new(ApplyPatchTool::new()),
+        Arc::new(EditTool::new()),
     ] {
         reg.register(tool).unwrap();
     }
