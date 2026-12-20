@@ -75,3 +75,12 @@ it("continues reading after a code fence with extra info text", () => {
   })} />);
   expect(screen.getByText("Next chapter")).toBeVisible();
 });
+
+it.each(["Notes.HTML", "Notes.htm"])("highlights %s as source without language metadata", (rel_path) => {
+  const { container } = render(<FilesDockTab dock={fixture({
+    rel_path, content: "<h1>Project notes</h1>", language: "", truncated: false,
+  })} />);
+  expect(container.querySelector('[aria-label="html code"]')).toHaveTextContent("<h1>Project notes</h1>");
+  expect(container.querySelector("h1")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Preview" })).not.toBeInTheDocument();
+});

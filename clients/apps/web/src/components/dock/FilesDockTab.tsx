@@ -34,17 +34,21 @@ export interface FileTabSnapshot {
 
 function FilePreview({
   file, onBack, source, onSourceChange, sourceScroll,
-}: { file: OpenFile; onBack: () => void; source: boolean; onSourceChange: (source: boolean) => void; sourceScroll: FileTab["sourceScroll"] }) {
+}: { file: OpenFile; onBack: (keyboard: boolean) => void; source: boolean; onSourceChange: (source: boolean) => void; sourceScroll: FileTab["sourceScroll"] }) {
   const { t } = useUiPrefs();
   const markdown = /\.(md|markdown|mdown)$/i.test(file.rel_path)
     || /^(md|markdown|mdown)$/i.test(file.language ?? "");
+
+  const sourceLanguage = markdown ? "markdown" : file.language?.trim() || (/\.html?$/i.test(file.rel_path) ? "html" : "text");
 
   return (
     <div className="min-w-0 space-y-2.5 text-[var(--qio-font-xs)]">
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--qio-line-subtle)]">
         <button
           type="button"
-          onClick={onBack}
+          onClick={(event) => onBack(
+            event.detail === 0 && document.activeElement === event.currentTarget,
+          )}
           className="h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
@@ -90,7 +94,7 @@ function FilePreview({
       ) : (
         <ShikiCodeBlock
           code={file.content}
-          language={markdown ? "markdown" : file.language || "text"}
+          language={sourceLanguage}
           horizontalScroll={sourceScroll}
         />
       )}
@@ -119,7 +123,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
   useLayoutEffect(() => {
     if (!restoreKeyboardFocus.current) return;
     restoreKeyboardFocus.current = false;
-    // Removing the focused close button drops focus to the document. Do not
+    // Removing a focused preview or close button drops focus to the document. Do not
     // override focus if another control acquired it during the update.
     if (document.activeElement !== document.body) return;
     const target = selectedPath === null
@@ -131,12 +135,19 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
     const strip = tabStrip.current;
     const tab = selectedTab.current;
     if (!strip || !tab) return;
-    const viewport = strip.getBoundingClientRect();
-    const bounds = tab.getBoundingClientRect();
-    // Keep the whole selected tab, including its close button, visible without
-    // scrolling the surrounding inspector or cancelling the user's own scroll.
-    if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
-    else if (bounds.right > viewport.right) strip.scrollLeft += bounds.right - viewport.right;
+    function revealSelected() {
+      if (!strip || !tab) return;
+      const viewport = strip.getBoundingClientRect();
+      const bounds = tab.getBoundingClientRect();
+      // Keep the whole selected tab, including its close button, visible without
+      // scrolling the surrounding inspector or cancelling the user's own scroll.
+      if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
+      else if (bounds.right > viewport.right) strip.scrollLeft += bounds.right - viewport.right;
+    }
+    revealSelected();
+    const observer = new ResizeObserver(revealSelected);
+    observer.observe(strip);
+    return () => observer.disconnect();
   }, [selectedPath]);
 
   useEffect(() => {
@@ -166,7 +177,8 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
     }
   }
 
-  function browseFiles() {
+  function browseFiles(keyboard = false) {
+    restoreKeyboardFocus.current = keyboard;
     desiredPath.current = null;
     setSelectedPath(null);
     if (dock.openFile) dock.closeFile();
@@ -242,7 +254,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs }: FilesDockTa
             type="button"
             aria-label={t("Browse files", "浏览文件")}
             title={t("Browse files", "浏览文件")}
-            onClick={browseFiles}
+            onClick={() => browseFiles()}
             className="inline-flex h-6 w-6 shrink-0 [@media(pointer:coarse)]:size-11 active:bg-[var(--qio-action-hover)] items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />

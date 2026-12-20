@@ -109,3 +109,35 @@ it("opens the existing reference workflow at the cursor without replacing the dr
   expect(props.composer.setText).toHaveBeenCalledExactlyOnceWith("前文 @ 后文🙂", 4);
   expect(submit).not.toHaveBeenCalled();
 });
+
+it("shows shortcut hints only while Ctrl or Meta is held and clears them on blur", () => {
+  const { input, submit } = fixture(null, "未发送🙂");
+  const placeholder = "Message QioQio…";
+  expect(input).toHaveAttribute("placeholder", placeholder);
+  fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
+  expect(input.getAttribute("placeholder")).toContain("Shift+Enter");
+  fireEvent.keyUp(input, { key: "Control", ctrlKey: false });
+  expect(input).toHaveAttribute("placeholder", placeholder);
+  fireEvent.keyDown(input, { key: "Meta", metaKey: true });
+  expect(input.getAttribute("placeholder")).toContain("Shift+Enter");
+  fireEvent.blur(window);
+  expect(input).toHaveAttribute("placeholder", placeholder);
+  expect(input).toHaveValue("未发送🙂");
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("keeps workspace information outside the message card", () => {
+  const { props, view, input, submit } = fixture(null, "草稿🙂");
+  const activeThread = {
+    snapshot: { thread: { project_name: "Example", project_branch: "demo", task_total: 3, task_done: 1 }, timeline: [] },
+  } as unknown as Props["activeThread"];
+  view.rerender(<DesktopComposer {...props} activeThread={activeThread} />);
+  const project = screen.getByText("Example");
+  const card = input.closest("[data-composer-surface]");
+  const workspace = project.closest("[data-composer-workspace]");
+  expect(card).not.toContainElement(project);
+  expect(workspace).toContainElement(screen.getByText("demo"));
+  expect(workspace).toContainElement(screen.getByText("1/3"));
+  expect(input).toHaveValue("草稿🙂");
+  expect(submit).not.toHaveBeenCalled();
+});

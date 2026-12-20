@@ -199,3 +199,19 @@ it("restores focus after a keyboard close to the neighboring tab and then to Ref
   fireEvent.click(closeGuide, { detail: 0 });
   expect(screen.getByRole("button", { name: "Refresh files" })).toHaveFocus();
 });
+
+it("identifies the current inspector section without losing the open file view", () => {
+  fixture();
+  const sections = within(screen.getByRole("group", { name: "Inspector sections" }));
+  expect(sections.getAllByRole("button", { pressed: true })).toEqual([
+    sections.getByRole("button", { name: "Files" }),
+  ]);
+  click("guide.md");
+  click("Source");
+  click("Diff");
+  expect(sections.getAllByRole("button", { pressed: true })).toEqual([
+    sections.getByRole("button", { name: "Diff" }),
+  ]);
+  click("Files");
+  expect(screen.getByRole("button", { name: "Source", pressed: true })).toBeVisible();
+});

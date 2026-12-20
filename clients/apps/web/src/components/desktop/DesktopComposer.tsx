@@ -64,6 +64,20 @@ export function DesktopComposer({
   onOpenRewind,
 }: DesktopComposerProps) {
   const { t } = useUiPrefs();
+  const [showShortcutHints, setShowShortcutHints] = useState(false);
+  useEffect(() => {
+    const update = (event: KeyboardEvent) => setShowShortcutHints(event.metaKey || event.ctrlKey);
+    const clear = () => setShowShortcutHints(false);
+    window.addEventListener("keydown", update);
+    window.addEventListener("keyup", update);
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("keydown", update);
+      window.removeEventListener("keyup", update);
+      window.removeEventListener("blur", clear);
+    };
+  }, []);
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const canInteract = role === "operator" || role === "admin";
   const summary = activeThread.snapshot?.thread;
@@ -271,45 +285,44 @@ export function DesktopComposer({
           />
         )}
 
-        <div data-composer-surface className="rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] transition-colors hover:border-[var(--qio-line)] focus-within:border-[var(--qio-focus)]">
-          {/* Top Workspace Shelf */}
-          {summary && (summary.project_name || activeBranch || (summary.task_total ?? 0) > 0) && (
-            <div className="rounded-t-[var(--qio-radius-composer)] px-3.5 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-raised)]/55 flex items-center justify-between gap-2 text-[var(--qio-font-micro)] text-[var(--qio-secondary)] flex-wrap">
-              <div className="flex items-center gap-2 min-w-0">
-                {summary.project_name && (
-                  <span className="inline-flex items-center gap-1 font-medium text-[var(--qio-text)] truncate">
-                    <FolderGit2 className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
-                    <span className="truncate">{summary.project_name}</span>
-                  </span>
-                )}
-                <span
-                  className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono ${
-                    isWorktree
-                      ? "bg-[var(--qio-accent-soft)] text-[var(--qio-accent)]"
-                      : "bg-[var(--qio-sunken)] text-[var(--qio-secondary)]"
-                  }`}
-                >
-                  {isWorktree ? t("Worktree", "独立分支") : t("Local", "本地")}
+        {summary && (summary.project_name || activeBranch || (summary.task_total ?? 0) > 0) && (
+          <div data-composer-workspace className="mb-1 flex min-w-0 items-center justify-between gap-2 px-2 py-0.5 text-[length:var(--qio-font-xs)] text-[var(--qio-muted)]">
+            <div className="flex min-w-0 items-center gap-2">
+              {summary.project_name && (
+                <span title={summary.project_name} className="inline-flex min-w-0 items-center gap-1.5">
+                  <FolderGit2 className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
+                  <span className="truncate">{summary.project_name}</span>
                 </span>
-                {activeBranch && (
-                  <span className="inline-flex items-center gap-1 font-mono text-[var(--qio-muted)] truncate">
-                    <GitBranch className="w-3 h-3 shrink-0" />
-                    <span className="truncate max-w-[160px]">{activeBranch}</span>
-                  </span>
-                )}
-              </div>
-              {(summary.task_total ?? 0) > 0 && (
-                <span className="inline-flex items-center gap-1 font-mono text-[var(--qio-secondary)] shrink-0">
-                  <CheckSquare className="w-3 h-3 text-[var(--qio-accent)]" />
-                  <span>
-                    {summary.task_done ?? 0}/{summary.task_total}
-                  </span>
+              )}
+              <span
+                className={`shrink-0 text-[length:var(--qio-font-xs)] ${
+                  isWorktree
+                    ? "text-[var(--qio-accent)]"
+                    : "text-[var(--qio-muted)]"
+                }`}
+              >
+                {isWorktree ? t("Worktree", "独立分支") : t("Local", "本地")}
+              </span>
+              {activeBranch && (
+                <span title={activeBranch} className="inline-flex min-w-0 items-center gap-1 font-mono">
+                  <GitBranch className="w-3 h-3 shrink-0" />
+                  <span className="truncate max-w-[160px]">{activeBranch}</span>
                 </span>
               )}
             </div>
-          )}
+            {(summary.task_total ?? 0) > 0 && (
+              <span className="inline-flex items-center gap-1 font-mono text-[var(--qio-secondary)] shrink-0">
+                <CheckSquare className="w-3 h-3 text-[var(--qio-accent)]" />
+                <span>
+                  {summary.task_done ?? 0}/{summary.task_total}
+                </span>
+              </span>
+            )}
+          </div>
+        )}
 
-          <div className="flex min-w-0 flex-col gap-2 px-4 pb-2.5 pt-3">
+        <div data-composer-surface className="rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] transition-colors hover:border-[var(--qio-line)] focus-within:border-[var(--qio-focus)]">
+          <div className="flex min-w-0 flex-col gap-1.5 px-3.5 pb-2.5 pt-3 sm:px-4">
             <ContextChipsRow
               chips={composer.chips}
               onRemoveChip={(chipId, restoreFocus) => {
@@ -320,7 +333,8 @@ export function DesktopComposer({
             <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
             <textarea
               ref={textareaRef}
-              rows={centered ? 3 : 2}
+              rows={centered ? 2 : 1}
+              aria-label={t("Message", "消息")}
               disabled={!canInteract}
               value={composer.text}
               aria-controls={openTrigger ? listId : undefined}
@@ -337,17 +351,16 @@ export function DesktopComposer({
               onPaste={handlePaste}
               placeholder={
                 canInteract
-                  ? t(
-                      "Ask anything. @ files or skills, / commands",
-                      "输入任何问题，@ 引用文件或技能，/ 执行命令"
-                    )
+                  ? showShortcutHints
+                    ? t("Enter to send · Shift+Enter for a new line", "Enter 发送 · Shift+Enter 换行")
+                    : t("Message QioQio…", "给 QioQio 发消息…")
                   : t("Read-only viewer role cannot send prompts", "只读查看者角色无法发送消息")
               }
-              className="block w-full min-w-0 resize-none bg-transparent text-[length:var(--qio-font-body)] leading-relaxed text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none max-h-52 qio-scrollbar"
+              className={`block w-full min-w-0 resize-none bg-transparent text-[length:var(--qio-font-body)] leading-relaxed text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none [field-sizing:content] max-h-[min(13rem,30dvh)] overflow-y-auto overscroll-y-contain qio-scrollbar ${centered ? "min-h-[2lh]" : "min-h-[1lh]"}`}
             />
 
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pt-1">
-              <div className="flex min-w-0 flex-wrap items-center gap-1">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-0.5 sm:gap-1">
                 <button
                   type="button"
                   aria-label={t("Reference a workspace file or skill", "引用工作区文件或技能")}
@@ -362,6 +375,7 @@ export function DesktopComposer({
                 {agentOptions.length > 1 && (
                   <FloatingSelect
                     ariaLabel={t("Agent Runtime", "代理运行时")}
+                    maxLabelWidthClass="max-w-[70px] sm:max-w-[140px]"
                     disabled={!canInteract}
                     value={normalizeAgentValue(summary?.agent_backend)}
                     options={agentOptions}
@@ -372,6 +386,7 @@ export function DesktopComposer({
 
                 <FloatingSelect
                   ariaLabel={t("Scenario", "场景")}
+                  maxLabelWidthClass="max-w-[68px] sm:max-w-[140px]"
                   disabled={!canInteract}
                   value={summary?.scenario ?? catalog?.default_scenario ?? "minimal"}
                   options={scenarioOptions}
@@ -447,7 +462,7 @@ export function DesktopComposer({
                   disabled={!canInteract || !hasText}
                   onClick={() => void composer.submit()}
                   aria-label={t("Send message", "发送消息")}
-                  title={t("Send (Enter)", "发送 (Enter)")}
+                  title={showShortcutHints ? t("Send (Enter)", "发送 (Enter)") : t("Send message", "发送消息")}
                   className="size-[var(--qio-control-default-h)] shrink-0 rounded-full bg-[var(--qio-accent)] text-[var(--qio-on-accent)] inline-flex items-center justify-center enabled:hover:opacity-90 enabled:active:opacity-80 focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] focus-visible:outline-offset-2 disabled:bg-[var(--qio-sunken)] disabled:text-[var(--qio-muted)] disabled:cursor-default transition-[background-color,color,opacity] cursor-pointer"
                 >
                   <ArrowUp aria-hidden="true" className="w-4 h-4 stroke-[2.25]" />

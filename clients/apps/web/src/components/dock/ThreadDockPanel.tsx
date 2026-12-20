@@ -86,7 +86,7 @@ export function ThreadDockPanel({
   return (
     <div className="flex flex-col h-full min-h-0">
       <div className="shrink-0 flex items-center justify-between gap-1.5 px-2.5 py-2 border-b border-[var(--qio-line-subtle)]">
-        <div className="flex items-center gap-0.5 overflow-x-auto qio-scrollbar rounded-[var(--qio-radius-md)] bg-[var(--qio-sunken)] p-0.5 text-[11.5px]">
+        <div role="group" aria-label={t("Inspector sections", "检视栏分类")} className="flex min-w-0 items-center gap-0.5 overflow-x-auto qio-scrollbar rounded-[var(--qio-radius-md)] bg-[var(--qio-sunken)] p-0.5 text-[11.5px]">
           {tabs.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -94,6 +94,7 @@ export function ThreadDockPanel({
               <button
                 key={item.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setTab(item.id)}
                 className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-[var(--qio-radius-sm)] transition-colors cursor-pointer ${shellIconFocus} ${
                   active
@@ -117,7 +118,7 @@ export function ThreadDockPanel({
           <button
             type="button"
             onClick={onClose}
-            className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] text-[var(--qio-secondary)] cursor-pointer transition-colors shrink-0"
+            className={`w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] text-[var(--qio-secondary)] cursor-pointer transition-colors shrink-0 ${shellIconFocus}`}
             aria-label={t("Close inspector", "关闭右侧栏")}
           >
             <X className="w-4 h-4" />

@@ -174,9 +174,9 @@ function OpenCommandPalette({
                   >
                     <span className="inline-flex items-center gap-2 min-w-0">
                       <MessageSquare className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
-                      <span className="truncate">{t.title}</span>
+                      <span className="truncate" title={t.title}>{t.title}</span>
                     </span>
-                    <span className="font-mono text-[10px] text-[var(--qio-muted)] shrink-0">
+                    <span className="max-w-[36%] shrink-0 truncate font-mono text-[10px] text-[var(--qio-muted)]" title={t.project_name}>
                       {t.project_name}
                     </span>
                   </Command.Item>
