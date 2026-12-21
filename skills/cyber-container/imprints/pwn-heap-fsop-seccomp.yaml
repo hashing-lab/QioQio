@@ -1,0 +1,22 @@
+imprints:
+  - id: container_pwn_heap_fsop_seccomp
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    suppression_scope: rolling_window
+    suppress_window_turns: 10
+    max_fires_per_session: 3
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      # Concrete glibc heap corruption, FSOP, or seccomp enforcement signals. Plain ELF headers
+      # or generic SIGSEGV stay handled by container_pwn_elf_abi_triage without double-firing.
+      regex: '(?im)(?:double\s+free\s+or\s+corruption|corrupted\s+size\s+vs\.\s+prev_size|free\(\):\s+invalid\s+(?:pointer|next\s+size|size)|munmap_chunk\(\):\s+invalid\s+pointer|malloc\(\):\s+corrupted\s+top\s+size|tcache\s+perthread|safe-linking|_IO_2_1_(?:stdout|stderr|stdin)_|_IO_wfile_jumps|Bad\s+system\s+call|\bSIGSYS\b|SECCOMP_RET_(?:KILL|ERRNO|TRAP))'
+    suppress_on_history_regex: '(?i)(?:\b(?:pwn-init|seccomp-tools|one_gadget|sanitized-test)\b|heap\s+(?:chunks|bins)|reverse-pwn-elf)'
+    cancel_on_args_regex: '(?i)(?:\b(?:pwn-init|seccomp-tools|one_gadget|sanitized-test)\b|heap\s+(?:chunks|bins)|reverse-pwn-elf)'
+    body: |
+      Heap allocator, FILE-stream (FSOP), or seccomp sandbox signal detected — confirm exact libc/filter mechanics dynamically in one pass:
+      1. **Single-pass binary & filter triage**: run `pwn-init <bin> --seccomp` (RELRO/Canary/NX/PIE, `PT_INTERP`, `NEEDED`, `ldd`, `seccomp-tools dump`; use `--patch-ld`/`--patch-libc` to generate a safe `<bin>.patched` copy matching handout libc).
+      2. **Live heap & libc verification (`gdb` + preloaded `gef`)**: inspect exact chunk/bin state via `gdb -batch` or `mux_session` (`heap chunks`, `heap bins`, `vmmap`, `got`). On glibc `>= 2.32`, account for tcache Safe-Linking (`fd = next ^ (chunk_addr >> 12)`), and on glibc `>= 2.35` prefer FSOP (`_IO_wfile_jumps` / wide-data vtable) or stack-pivot/ROP over removed `__free_hook`/`__malloc_hook`.
+      3. **Seccomp & C/C++ source verification**: when `execve` is blocked (`SIGSYS`/`SECCOMP_RET_KILL`), pivot immediately to ORW (`open`/`openat` + `read` + `write`) ROP/shellcode; if C/C++ source is available, run `sanitized-test <src.c> [--stdin-file <in>] --json` to pinpoint exact bounds/lifetime defects.

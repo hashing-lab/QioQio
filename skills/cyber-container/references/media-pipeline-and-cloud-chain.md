@@ -70,4 +70,4 @@ Use this Stage-3 reference during authorized audits when inspecting non-text HTT
   - Audit `X-Accel-Redirect` / `X-Sendfile` and nginx `alias` / `location` path normalization against trailing-slash mismatches, and verify cache keys cover `(scheme, host, method, normalized path, relevant Vary/auth headers)`.
 - **Read-only-to-pivot topology checklist**:
   - When authorized file-read or SSRF findings precede shell access, inspect `/proc/self/environ`, `/proc/self/cmdline`, `/etc/hosts`, `/proc/net/tcp`, and proxy/application configs to map internal storage endpoints, queues, RPC ports, and virtual hosts.
-  - Stream every confirmed internal endpoint, bucket, and service boundary into `$QIOQIO_FRONTIER_SINK` (`record_kind: "evidence"`, `"reopen_scope": "cross_surface"`).
+  - Stream every confirmed internal endpoint, bucket, and service boundary into `$QIOQIO_FRONTIER_SINK` (`record_kind: "evidence"`, `"reopen_scope": "cross_surface"`) when set, or persist them via Session Asset Space (`asset_write(scope="session")` `put`/`link`, marking credentials `sensitivity="secret"`).

@@ -1,0 +1,22 @@
+imprints:
+  - id: container_http_filter_boundary_triage
+    priority: normal
+    decay_turns: 1
+    cooldown_turns: 8
+    suppression_scope: rolling_window
+    suppress_window_turns: 10
+    max_fires_per_session: 2
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      # Concrete WAF / reverse-proxy / input-filter block signatures (requires explicit filter/WAF
+      # phrase or header alongside block response so ordinary app 403/404 responses stay silent).
+      regex: '(?im)(?:(?:HTTP/(?:1\.[01]|2)\s+(?:403|406|451)\b[\s\S]{0,600}?(?:mod_security|modsecurity|x-waf|cf-ray|cloudflare|openresty|request\s+rejected|blocked\s+by|forbidden\s+by\s+rule|illegal\s+character|not\s+acceptable|waf\b))|(?:mod_security|modsecurity|request\s+rejected|blocked\s+by\s+(?:waf|security|firewall)|illegal\s+(?:input|character|sql|command)\s+detected))'
+    suppress_on_history_regex: '(?i)(?:\b(?:http-diff|spa-recon)\b|web-protocol-logic)'
+    cancel_on_args_regex: '(?i)(?:\b(?:http-diff|spa-recon)\b|web-protocol-logic)'
+    body: |
+      WAF, reverse-proxy rule, or input-filter rejection detected — diagnose the exact parser/filter differential systematically instead of blind retrying:
+      1. **Single-pass differential matrix (`http-diff`)**: run `http-diff <url> -p 'head|METHOD=HEAD' -p 'ct_json|H:Content-Type:application/json' -p 'xff|H:X-Forwarded-For:127.0.0.1' [-k] [--json]` to compare status, body SHA-256, length, and first-hop `Location`/`Set-Cookie` deltas against baseline.
+      2. **Audit parser & routing boundaries**: test orthogonal dimensions — HTTP verb (`GET`/`POST`/`PUT`/`HEAD`/`OPTIONS`), Content-Type (`form-urlencoded` vs `multipart` vs `json` + charset), path normalization (`;`, `%2e`, trailing `/`, case), parameter pollution, and proxy-to-upstream framing (`skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`).
+      3. **Check alternate routes & static specs**: run `spa-recon` on client JS/SourceMaps/OpenAPI specs to locate unfiltered sibling endpoints (e.g., `/v1/` vs `/v2/`, GraphQL, WebSocket, internal admin paths) before spending turns fighting one filtered parameter.

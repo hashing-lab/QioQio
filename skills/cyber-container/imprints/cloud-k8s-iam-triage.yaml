@@ -1,0 +1,23 @@
+imprints:
+  - id: container_cloud_k8s_iam_triage
+    priority: high
+    decay_turns: 1
+    cooldown_turns: 6
+    suppression_scope: rolling_window
+    suppress_window_turns: 10
+    max_fires_per_session: 3
+    suppress_on_ledger_delta: false
+    trigger:
+      kind: tool_output_regex
+      tool_names: [bash_pty, bash, shell]
+      # Concrete K8s/Vault/etcd/OCI/Cloud-IAM runtime signals: Vault headers/addrs, etcd cluster
+      # keys/endpoints, OCI registry v2 catalog, AWS temporary creds/IMDS IAM roles, Helm release
+      # secrets, or K8s RBAC manifests/lists. Ordinary JSON/YAML prose stays silent.
+      regex: '(?im)(?:^\s*x-vault-(?:token|request)\s*:|\b(?:VAULT_ADDR|VAULT_TOKEN|ETCDCTL_ENDPOINTS|AWS_SESSION_TOKEN|AWS_WEB_IDENTITY_TOKEN_FILE)\s*[:=]\s*\S+|/v2/_catalog\b|sh\.helm\.release\.v1\.|/latest/meta-data/iam/security-credentials/|AssumeRoleWithWebIdentity|rbac\.authorization\.k8s\.io/v1|^\s*Resources\s+Non-Resource\s+URLs\s+Resource\s+Names\s+Verbs\s*$)'
+    suppress_on_history_regex: '(?i)(?:\b(?:iam-audit|etcdctl|vault|helm|crane|trufflehog)\b|media-pipeline-and-cloud-chain|deep-lateral-privesc)'
+    cancel_on_args_regex: '(?i)(?:\b(?:iam-audit|etcdctl|vault|helm|crane|trufflehog)\b|media-pipeline-and-cloud-chain|deep-lateral-privesc)'
+    body: |
+      Cloud-native control-plane, secret-store, OCI registry, or IAM/RBAC artifact detected — inspect structurally with preinstalled clients instead of hand-crafting raw requests:
+      1. **Kubernetes / Helm / RBAC**: capture RBAC dumps or capability tables to a local file and audit offline with `iam-audit <file_or_dir> --paths --json`; inspect Helm releases (`helm list -A`, `helm get values/manifest`) and service-account scopes (`kubectl --token=... auth can-i --list`).
+      2. **etcd / Vault / OCI Registry / Secrets**: query etcd with `etcdctl --endpoints=... get / --prefix --keys-only`, Vault with `vault status` / `vault token lookup` / `vault secrets list`, daemonless OCI images/layers with `crane catalog` / `crane config` / `crane export`, and scan local dumps for leaked credentials via `trufflehog filesystem . --no-update --json`.
+      3. **Persist verified cloud topology**: stream confirmed roles, buckets, registries, and secret-store boundaries to `$QIOQIO_FRONTIER_SINK` when set, or record entities & directed `AssetLink` edges via `asset_write(scope="session")` (mark credentials `sensitivity="secret"`).

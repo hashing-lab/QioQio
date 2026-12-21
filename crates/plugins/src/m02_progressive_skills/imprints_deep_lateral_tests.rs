@@ -1106,3 +1106,153 @@ fn widened_imprint_blind_spots_fire_and_preserve_hygiene() {
         );
     }
 }
+
+#[test]
+fn overnight_new_imprints_fire_suppress_and_avoid_false_positives() {
+    // 1. `cloud-k8s-iam-triage.yaml`
+    let cloud_spec = load_single("cloud-k8s-iam-triage.yaml");
+    assert_eq!(cloud_spec.id, "container_cloud_k8s_iam_triage");
+    for (cmd, out) in [
+        ("curl -sS -i http://10.0.0.5:8200/v1/sys/health", "HTTP/1.1 200 OK\nX-Vault-Request: true\n"),
+        ("env", "ETCDCTL_ENDPOINTS=http://etcd:2379\n"),
+        ("curl -s http://10.0.0.5:5000/v2/_catalog", "GET /v2/_catalog -> {\"repositories\":[\"app\"]}\n"),
+        ("kubectl get secrets", "sh.helm.release.v1.prod.v1   helm.sh/release.v1\n"),
+        (
+            "kubectl auth can-i --list",
+            "Resources   Non-Resource URLs   Resource Names   Verbs\nsecrets     []                  []               [get list]\n",
+        ),
+        ("cat role.yaml", "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\n"),
+    ] {
+        let mut coord = coord_for("cloud-k8s-iam-triage.yaml");
+        exec(&mut coord, "bash_pty", &json!({"command": cmd}), out);
+        let cards = coord.render_for_turn(false, None);
+        assert_eq!(cards.len(), 1, "cloud imprint must fire on `{cmd}`");
+        assert!(cards[0].contains("iam-audit"));
+        assert!(cards[0].contains("asset_write"));
+    }
+    for (cmd, out) in [
+        ("curl -s http://10.0.0.5/health", "{\"status\":\"ok\"}\n"),
+        ("ls -la", "total 12\n-rw-r--r-- 1 root root 100 app.py\n"),
+    ] {
+        let mut coord = coord_for("cloud-k8s-iam-triage.yaml");
+        assert!(!fires(&mut coord, cmd, out), "cloud imprint must stay silent on `{cmd}`");
+    }
+    let mut cloud_cancel = coord_for("cloud-k8s-iam-triage.yaml");
+    exec(&mut cloud_cancel, "bash_pty", &json!({"command": "env"}), "VAULT_ADDR=http://vault:8200\n");
+    assert_eq!(cloud_cancel.rule_states()[0].remaining_turns, 1);
+    exec(
+        &mut cloud_cancel,
+        "bash_pty",
+        &json!({"command": "iam-audit rbac.txt --paths --json"}),
+        "{\"findings\":[]}\n",
+    );
+    assert_eq!(cloud_cancel.rule_states()[0].remaining_turns, 0);
+
+    // 2. `pwn-heap-fsop-seccomp.yaml`
+    let pwn_spec = load_single("pwn-heap-fsop-seccomp.yaml");
+    assert_eq!(pwn_spec.id, "container_pwn_heap_fsop_seccomp");
+    for (cmd, out) in [
+        ("./chall < payload", "double free or corruption (fasttop)\nAborted\n"),
+        ("./chall < payload", "free(): invalid next size (fast)\n"),
+        ("./chall < payload", "Bad system call (core dumped)\n"),
+        ("gdb -batch -ex 'x/4gx buf' ./chall", "0x7ffff7e1a6a0 <_IO_wfile_jumps>\n"),
+    ] {
+        let mut coord = coord_for("pwn-heap-fsop-seccomp.yaml");
+        exec(&mut coord, "bash_pty", &json!({"command": cmd}), out);
+        let cards = coord.render_for_turn(false, None);
+        assert_eq!(cards.len(), 1, "pwn heap/fsop/seccomp imprint must fire on `{out}`");
+        assert!(cards[0].contains("pwn-init"));
+        assert!(cards[0].contains("sanitized-test"));
+    }
+    for (cmd, out) in [
+        ("file ./chall", "chall: ELF 64-bit LSB pie executable, x86-64\n"),
+        ("./chall", "Segmentation fault (core dumped)\n"),
+    ] {
+        let mut coord = coord_for("pwn-heap-fsop-seccomp.yaml");
+        assert!(!fires(&mut coord, cmd, out), "pwn heap imprint must stay silent on `{cmd}`");
+    }
+    let mut pwn_cancel = coord_for("pwn-heap-fsop-seccomp.yaml");
+    exec(&mut pwn_cancel, "bash_pty", &json!({"command": "./chall"}), "SIGSYS\n");
+    assert_eq!(pwn_cancel.rule_states()[0].remaining_turns, 1);
+    exec(
+        &mut pwn_cancel,
+        "bash_pty",
+        &json!({"command": "pwn-init ./chall --seccomp"}),
+        "{\"arch\":\"x86_64\"}\n",
+    );
+    assert_eq!(pwn_cancel.rule_states()[0].remaining_turns, 0);
+
+    // 3. `http-filter-boundary-triage.yaml`
+    let waf_spec = load_single("http-filter-boundary-triage.yaml");
+    assert_eq!(waf_spec.id, "container_http_filter_boundary_triage");
+    for (cmd, out) in [
+        (
+            "curl -sS -i http://10.0.0.5/search?q=1",
+            "HTTP/1.1 403 Forbidden\nServer: openresty\n\nRequest Rejected\n",
+        ),
+        (
+            "curl -sS -i http://10.0.0.5/api",
+            "HTTP/1.1 406 Not Acceptable\nX-WAF: ModSecurity\n",
+        ),
+        ("curl -s http://10.0.0.5/api", "Blocked by WAF security policy\n"),
+    ] {
+        let mut coord = coord_for("http-filter-boundary-triage.yaml");
+        exec(&mut coord, "bash_pty", &json!({"command": cmd}), out);
+        let cards = coord.render_for_turn(false, None);
+        assert_eq!(cards.len(), 1, "http filter imprint must fire on `{out}`");
+        assert!(cards[0].contains("http-diff"));
+        assert!(cards[0].contains("spa-recon"));
+    }
+    for (cmd, out) in [
+        (
+            "curl -sS -i http://10.0.0.5/admin",
+            "HTTP/1.1 403 Forbidden\nContent-Type: application/json\n\n{\"error\":\"forbidden\"}\n",
+        ),
+        ("curl -sS -i http://10.0.0.5/missing", "HTTP/1.1 404 Not Found\n"),
+    ] {
+        let mut coord = coord_for("http-filter-boundary-triage.yaml");
+        assert!(!fires(&mut coord, cmd, out), "http filter imprint must stay silent on `{out}`");
+    }
+    let mut waf_cancel = coord_for("http-filter-boundary-triage.yaml");
+    exec(
+        &mut waf_cancel,
+        "bash_pty",
+        &json!({"command": "curl -sS -i http://10.0.0.5/"}),
+        "HTTP/1.1 403 Forbidden\nX-WAF: block\n",
+    );
+    assert_eq!(waf_cancel.rule_states()[0].remaining_turns, 1);
+    exec(
+        &mut waf_cancel,
+        "bash_pty",
+        &json!({"command": "http-diff http://10.0.0.5/ -p 'head|METHOD=HEAD'"}),
+        "baseline 403\n",
+    );
+    assert_eq!(waf_cancel.rule_states()[0].remaining_turns, 0);
+
+    // 4. `js-ssr-bundle-and-serialization-triage.yaml` recommends and cancels on `spa-recon`.
+    let mut js_coord = coord_for("js-ssr-bundle-and-serialization-triage.yaml");
+    exec(
+        &mut js_coord,
+        "bash_pty",
+        &json!({"command": "curl -s http://10.0.0.5/"}),
+        "<script id=\"__NEXT_DATA__\" type=\"application/json\">{}</script>\n",
+    );
+    let js_cards = js_coord.render_for_turn(false, None);
+    assert_eq!(js_cards.len(), 1);
+    assert!(js_cards[0].contains("spa-recon"));
+    let mut js_cancel = coord_for("js-ssr-bundle-and-serialization-triage.yaml");
+    exec(
+        &mut js_cancel,
+        "bash_pty",
+        &json!({"command": "curl -s http://10.0.0.5/"}),
+        "<script id=\"__NEXT_DATA__\" type=\"application/json\">{}</script>\n",
+    );
+    assert_eq!(js_cancel.rule_states()[0].remaining_turns, 1);
+    exec(
+        &mut js_cancel,
+        "bash_pty",
+        &json!({"command": "spa-recon http://10.0.0.5/ --fetch -k"}),
+        "{\"routes\":[\"/api/v1/admin\"]}\n",
+    );
+    assert_eq!(js_cancel.rule_states()[0].remaining_turns, 0);
+}
