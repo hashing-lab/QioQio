@@ -10,7 +10,12 @@ fn real_desktop_lost_response_compaction_retry_and_reopen_reconciles_without_dup
     let tmp = tempfile::tempdir().expect("tempdir");
     let workspace = tmp.path().join("workspace");
     let qioqio_home = tmp.path().join("qioqio_home");
-    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(workspace.join(".qioqio")).unwrap();
+    fs::write(
+        workspace.join(".qioqio/profile.toml"),
+        "[plugins.config.m05_context_hygiene]\ncompaction_keep_recent = 2\n",
+    )
+    .unwrap();
     fs::create_dir_all(&qioqio_home).unwrap();
 
     // Wrapper binary for `compact`: runs real `qioqio-harness compact`, logs every `--request-id`,
@@ -120,12 +125,8 @@ fn real_desktop_lost_response_compaction_retry_and_reopen_reconciles_without_dup
         );
     };
 
-    // Seed 3 real turns (6 active messages > default keep_recent=4 -> compactable)
-    send_turn(
-        cx,
-        &format!("RETRY_TURN_1 {}", "alpha context ".repeat(90)),
-        1,
-    );
+    // Seed 3 real turns (6 active messages > workspace keep_recent=2 -> compactable)
+    send_turn(cx, "RETRY_TURN_1 track rollout progress", 1);
     send_turn(
         cx,
         &format!("RETRY_TURN_2 {}", "beta context ".repeat(90)),

@@ -1016,6 +1016,9 @@ fn multi_request_turn_separates_last_request_from_turn_total_and_daemon_status_s
 fn acp_probe_failure_reports_probe_failed_distinct_from_unsupported() {
     let mut store = test_store();
     store.active_agent_backend = AgentBackend::AcpCodex;
+    if let Some(tid) = store.active_thread_id.clone() {
+        store.set_thread_agent_backend(&tid, AgentBackend::AcpCodex);
+    }
     store.acp_config_options.remove(&AgentBackend::AcpCodex);
     store.acp_probe_errors.remove(&AgentBackend::AcpCodex);
     assert_eq!(

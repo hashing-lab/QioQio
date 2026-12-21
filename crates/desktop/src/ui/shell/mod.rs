@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn all_global_key_bindings_parse_cleanly() {
         let bindings = global_key_bindings();
-        let expected = if cfg!(target_os = "macos") { 19 } else { 15 };
+        let expected = if cfg!(target_os = "macos") { 25 } else { 21 };
         assert_eq!(bindings.len(), expected);
     }
 }

@@ -255,23 +255,29 @@ fn real_daemon_sqlite_fault_blocks_status_bypass_and_reconnect_replay_preserves_
         ui.store_read(cx, |s| s.active_thread().unwrap().active_context_tokens_est)
     };
 
-    // 1. Run 2 real Daemon turns -> establish pre-compaction context estimate `before`
-    send(
-        cx,
-        &format!("DAEMON_P4_FIRST {}", "long context body ".repeat(180)),
-    );
+    // 1. Run 3 real Daemon turns (short sticky goal in Turn 1, bulk context in Turn 2, brief Turn 3)
+    //    so L2 compaction keeps Turn 1's untruncated sticky goal and Turn 3 while shrinking Turn 2.
+    send(cx, "DAEMON_P4_FIRST audit compaction projection");
     assert!(ui.wait_until(cx, Duration::from_secs(12), |s| {
         turns(1)
             && s.active_thread()
                 .unwrap()
                 .active_context_tokens_est
                 .unwrap_or(0)
-                > 100
+                > 10
     }));
     let after_one = estimate(cx);
-    send(cx, "DAEMON_P4_SECOND");
+    send(
+        cx,
+        &format!("DAEMON_P4_SECOND {}", "long context body ".repeat(180)),
+    );
     assert!(ui.wait_until(cx, Duration::from_secs(12), |s| {
         turns(2) && s.active_thread().unwrap().active_context_tokens_est > after_one
+    }));
+    let after_two = estimate(cx);
+    send(cx, "DAEMON_P4_THIRD");
+    assert!(ui.wait_until(cx, Duration::from_secs(12), |s| {
+        turns(3) && s.active_thread().unwrap().active_context_tokens_est > after_two
     }));
     let before = estimate(cx).expect("before estimate");
 
@@ -362,11 +368,11 @@ fn real_daemon_sqlite_fault_blocks_status_bypass_and_reconnect_replay_preserves_
             .iter()
             .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
             .count()),
-        2,
-        "both original UserMessages must survive reconnect backfill"
+        3,
+        "all 3 original UserMessages must survive reconnect backfill"
     );
 
-    // 4. Run a 3rd long turn so owner active_context_tokens_est rises well above compacted_est,
+    // 4. Run a 4th long turn so owner active_context_tokens_est rises well above compacted_est,
     //    then disconnect & re-attach again -> historical EventDelta(CompactionCheckpoint) replay
     //    MUST preserve the newer Welcome estimate (never rewinding back to `compacted_est`)!
     send(
@@ -377,7 +383,7 @@ fn real_daemon_sqlite_fault_blocks_status_bypass_and_reconnect_replay_preserves_
         ),
     );
     assert!(ui.wait_until(cx, Duration::from_secs(12), |s| {
-        turns(3)
+        turns(4)
             && s.active_thread()
                 .unwrap()
                 .active_context_tokens_est
@@ -535,11 +541,9 @@ fn real_external_daemon_cold_start_atomic_projection_under_persistent_sqlite_fau
             >= n
     };
 
-    // 1. Seed 2 real turns via Daemon -> record pre-compaction SQLite estimate `before`
-    ui1.set_composer_text(
-        cx,
-        format!("COLD_TURN_1 {}", "pre-compaction payload ".repeat(180)),
-    );
+    // 1. Seed 3 real turns via Daemon (concise sticky goal in Turn 1, bulk context in Turn 2,
+    //    brief Turn 3) -> record pre-compaction SQLite estimate `before`
+    ui1.set_composer_text(cx, "COLD_TURN_1 audit cold-start compaction");
     ui1.click(cx, "cmp-send-circle");
     assert!(ui1.wait_until(cx, Duration::from_secs(12), |s| {
         turns(1)
@@ -547,13 +551,22 @@ fn real_external_daemon_cold_start_atomic_projection_under_persistent_sqlite_fau
                 .unwrap()
                 .active_context_tokens_est
                 .unwrap_or(0)
-                > 100
+                > 10
     }));
     let after_one = ui1.store_read(cx, |s| s.active_thread().unwrap().active_context_tokens_est);
-    ui1.set_composer_text(cx, "COLD_TURN_2");
+    ui1.set_composer_text(
+        cx,
+        format!("COLD_TURN_2 {}", "pre-compaction payload ".repeat(180)),
+    );
     ui1.click(cx, "cmp-send-circle");
     assert!(ui1.wait_until(cx, Duration::from_secs(12), |s| {
         turns(2) && s.active_thread().unwrap().active_context_tokens_est > after_one
+    }));
+    let after_two = ui1.store_read(cx, |s| s.active_thread().unwrap().active_context_tokens_est);
+    ui1.set_composer_text(cx, "COLD_TURN_3");
+    ui1.click(cx, "cmp-send-circle");
+    assert!(ui1.wait_until(cx, Duration::from_secs(12), |s| {
+        turns(3) && s.active_thread().unwrap().active_context_tokens_est > after_two
     }));
     let before = ui1
         .store_read(cx, |s| s.active_thread().unwrap().active_context_tokens_est)
@@ -773,7 +786,7 @@ fn real_external_daemon_cold_start_atomic_projection_under_persistent_sqlite_fau
         "exact 1 compaction card (zero duplicates)"
     );
     assert_eq!(
-        recovered_user_msgs, 2,
+        recovered_user_msgs, 3,
         "original Desktop UserMessages preserved"
     );
     assert_eq!(

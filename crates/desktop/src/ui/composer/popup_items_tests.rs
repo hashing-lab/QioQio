@@ -114,6 +114,9 @@ fn build_popup_items_ranks_basename_and_marks_slash_args() {
         true,
         TracingRingBuffer::new(),
     );
+    store.assets.global_dir_override = Some(tmp.path().join("empty_global_assets"));
+    store.assets.project_dir_override = Some(tmp.path().join("empty_project_assets"));
+    store.assets.session_dir_override = Some(tmp.path().join("empty_session_assets"));
     store.workspace_files = vec![
         "crates/shell_utils/src/helper.rs".to_owned(),
         "crates/desktop/src/ui/shell.rs".to_owned(),
@@ -139,7 +142,7 @@ fn build_popup_items_ranks_basename_and_marks_slash_args() {
 
     // Slash commands: `/cm` matches compare, compact, commit and distinguishes arg-taking vs instant
     let cmds = build_popup_items(&store, ComposerPopupKind::SlashCommand, "cm", Locale::ZhCn);
-    assert_eq!(cmds.total_available, 27);
+    assert_eq!(cmds.total_available, 28);
     let ids: Vec<&str> = cmds.items.iter().map(|i| i.id.as_str()).collect();
     assert!(ids.contains(&"sc-/compare"));
     assert!(ids.contains(&"sc-/compact"));
@@ -209,6 +212,9 @@ fn room_at_mentions_group_members_first_and_keep_single_agent_invariance() {
         true,
         TracingRingBuffer::new(),
     );
+    store.assets.global_dir_override = Some(tmp.path().join("empty_global_assets"));
+    store.assets.project_dir_override = Some(tmp.path().join("empty_project_assets"));
+    store.assets.session_dir_override = Some(tmp.path().join("empty_session_assets"));
     store.workspace_files = vec![
         "src/coder.rs".to_owned(),
         "src/reviewer.rs".to_owned(),
