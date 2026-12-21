@@ -69,6 +69,8 @@ export function DesktopSidebar({
   onDeleteThread,
 }: DesktopSidebarProps) {
   const { theme, setTheme, locale, toggleLocale, t } = useUiPrefs();
+  const projectFilterTrigger = useRef<HTMLButtonElement>(null);
+  const restoreProjectFilterFocus = () => projectFilterTrigger.current?.focus({ preventScroll: true });
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [onlyPending, setOnlyPending] = useState(false);
   const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
@@ -435,9 +437,11 @@ export function DesktopSidebar({
         <FloatingPopover
           placement="bottom"
           align="start"
+          onEscapeInside={restoreProjectFilterFocus}
           widthClass="w-[228px]"
           trigger={({ open, toggle }) => (
             <button
+              ref={projectFilterTrigger}
               type="button"
               onClick={toggle}
               className={`h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-xs)] transition-colors cursor-pointer max-w-[160px] ${
@@ -468,6 +472,7 @@ export function DesktopSidebar({
                 onClick={() => {
                   setSelectedProject(null);
                   close();
+                  restoreProjectFilterFocus();
                 }}
               />
               {projectCounts.length > 0 && <BubbleDivider />}
@@ -481,6 +486,7 @@ export function DesktopSidebar({
                   onClick={() => {
                     setSelectedProject(name);
                     close();
+                    restoreProjectFilterFocus();
                   }}
                 />
               ))}
