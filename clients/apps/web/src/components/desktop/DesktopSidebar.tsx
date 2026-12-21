@@ -1,6 +1,6 @@
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import {
-  Activity, Archive, ArrowUpDown, CalendarClock, Check, CircleHelp, ChevronDown, ChevronRight, Folder, Globe,
+  Archive, ArrowUpDown, CalendarClock, Check, CircleHelp, ChevronDown, ChevronRight, Folder, Globe,
   Layers, Palette, PanelLeft, Pin, Search, Settings, ShieldAlert, SquarePen, X,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
@@ -230,9 +230,9 @@ export function DesktopSidebar({
     const status = hasPending
       ? { icon: CircleHelp, label: t("Pending approval", "待审批"), color: "text-[var(--qio-warning)]" }
       : thread.is_streaming
-        ? { icon: Activity, label: t("Running", "运行中"), color: "text-[var(--qio-accent)]" }
+        ? { icon: null, label: t("Running", "运行中"), color: "bg-[var(--qio-accent)] size-[7.5px]" }
         : thread.unread && !active
-          ? { icon: null, label: t("Unread update", "有新动态"), color: "bg-[var(--qio-accent)]" }
+          ? { icon: null, label: t("Unread update", "有新动态"), color: "bg-[var(--qio-accent)] size-1.5" }
           : null;
     const statusId = `${statusPrefix}-${thread.id}`;
     const isRenaming = renamingId === thread.id;
@@ -317,12 +317,6 @@ export function DesktopSidebar({
           }}
           className="min-w-0 flex-1 text-left flex items-center gap-2 rounded-[var(--qio-radius-sm)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
         >
-          {status && (
-            <span className="inline-flex size-3.5 shrink-0 items-center justify-center" title={status.label}>
-              {status.icon ? <ShellIcon icon={status.icon} className={status.color} /> :
-                <span aria-hidden="true" className={`size-1.5 rounded-full ${status.color}`} />}
-            </span>
-          )}
           <span className="text-[var(--qio-font-sm)] truncate">
             {thread.title || t("Untitled thread", "未命名对话")}
           </span>
@@ -330,6 +324,12 @@ export function DesktopSidebar({
 
         {status && <span id={statusId} hidden>{status.label}</span>}
         <div className="flex items-center gap-0.5 shrink-0">
+          {status && (
+            <span className="inline-flex size-3.5 shrink-0 items-center justify-center" aria-hidden="true" title={status.label}>
+              {status.icon ? <ShellIcon icon={status.icon} className={status.color} /> :
+                <span aria-hidden="true" className={`rounded-full ${status.color}`} />}
+            </span>
+          )}
           {rangeSelected && <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--qio-accent)]" />}
           {hasPending ? (
             <span className="px-1.5 py-0.5 rounded-full bg-[var(--qio-warning-soft)] text-[var(--qio-warning)] text-[10.5px] font-mono">

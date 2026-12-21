@@ -197,9 +197,10 @@ it("keeps approval and running states on their own conversation as selection cha
   const props = {threads:[waiting, running, idle], canInteract: true, onSelectThread:vi.fn(), onOpenNewThread:vi.fn(), onOpenSearch:vi.fn(), onCollapse:vi.fn()};
   const view = render(<DesktopSidebar {...props} activeThreadId={waiting.id} />);
   expect(row(waiting.title!)).toHaveAccessibleDescription("Pending approval");
-  expect(row(waiting.title!).querySelector(".lucide-circle-help")).not.toBeNull();
+  expect(row(waiting.title!).parentElement?.querySelector(".lucide-circle-help")).not.toBeNull();
   expect(row(running.title!)).toHaveAccessibleDescription("Running");
-  expect(row(running.title!).querySelector(".lucide-activity")).not.toBeNull();
+  expect(row(running.title!).parentElement?.querySelector('[title="Running"] .rounded-full')).not.toBeNull();
+  expect(row(running.title!).querySelector('[title="Running"]')).toBeNull();
   expect(row(idle.title!)).not.toHaveAttribute("aria-describedby");
   view.rerender(<DesktopSidebar {...props} activeThreadId={idle.id} />);
   expect(row(idle.title!)).toHaveAttribute("aria-current", "true");
