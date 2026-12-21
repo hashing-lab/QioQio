@@ -424,3 +424,127 @@ fn timeline_attribution_diff_task_worktrees_and_all_themes(cx: &mut TestAppConte
         driver.assert_visible(cx, "diff-task-worktrees-bar");
     }
 }
+
+#[gpui_kit::test]
+fn inline_markdown_images_and_screenshot_tool_cards_render_and_open_lightbox(
+    cx: &mut TestAppContext,
+) {
+    // Valid minimal 1x1 PNG bytes for real local file rendering + dimension sniffing.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let shot_a = tmp.path().join("desktop-shot.png");
+    let shot_b = tmp.path().join("web-shot.png");
+    std::fs::write(&shot_a, TINY_PNG).expect("write png a");
+    std::fs::write(&shot_b, TINY_PNG).expect("write png b");
+
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    let shot_a_str = shot_a.to_string_lossy().into_owned();
+    let shot_b_str = shot_b.to_string_lossy().into_owned();
+
+    driver.store_update(cx, |s| {
+        let tl = s.timelines.entry(tid.clone()).or_default();
+        // Turn 1: collapsed screenshot tool call without explicit Markdown image -> auto-shows inline card!
+        tl.push(TimelineItem::AssistantTurn {
+            id: "turn-shot-auto".into(),
+            model_id: "claude-sonnet-4-5".into(),
+            agent_backend: Some(AgentBackend::Native),
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: vec![WorkLogEntry {
+                id: "call-shot-1".into(),
+                kind: ToolKind::Mcp,
+                title: "screenshot".into(),
+                target: "screen".into(),
+                status: ToolStatus::Success,
+                duration_ms: 210,
+                summary: "1×1 · screen".into(),
+                detail_output: serde_json::json!({
+                    "ok": true,
+                    "path": shot_a_str,
+                    "mime_type": "image/png",
+                    "mode": "screen",
+                    "width": 1,
+                    "height": 1,
+                    "caption": "Current Desktop"
+                })
+                .to_string(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            }],
+            work_log_collapsed: true,
+            markdown: "Captured your screen.".into(),
+            segments: Vec::new(),
+            is_streaming: false,
+            duration_ms: 300,
+            tokens_in: 50,
+            tokens_out: 20,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        // Turn 2: both screenshot tool output AND Markdown image referencing the same path -> deduplicated!
+        tl.push(TimelineItem::AssistantTurn {
+            id: "turn-shot-md".into(),
+            model_id: "claude-sonnet-4-5".into(),
+            agent_backend: Some(AgentBackend::Native),
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: vec![WorkLogEntry {
+                id: "call-shot-2".into(),
+                kind: ToolKind::Mcp,
+                title: "screenshot".into(),
+                target: "https://example.com".into(),
+                status: ToolStatus::Success,
+                duration_ms: 480,
+                summary: "1×1 · web".into(),
+                detail_output: serde_json::json!({
+                    "ok": true,
+                    "path": shot_b_str,
+                    "mime_type": "image/png",
+                    "mode": "web",
+                    "width": 1,
+                    "height": 1,
+                    "caption": "Example Homepage"
+                })
+                .to_string(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            }],
+            work_log_collapsed: true,
+            markdown: format!("Homepage preview:\n![Example Homepage](<{shot_b_str}>)"),
+            segments: Vec::new(),
+            is_streaming: false,
+            duration_ms: 520,
+            tokens_in: 60,
+            tokens_out: 24,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+    });
+
+    // Turn 1 tool screenshot renders inline even though work_log is collapsed.
+    driver.assert_visible(cx, "wl-img-turn-shot-auto-call-shot-1");
+    // Turn 2 Markdown image renders natively and suppresses duplicate tool card.
+    driver.assert_visible(cx, "asst-img-turn-shot-md-1");
+    driver.assert_absent(cx, "wl-img-turn-shot-md-call-shot-2");
+
+    // Clicking the inline image card opens the full-resolution attachment lightbox.
+    driver.click(cx, "asst-img-turn-shot-md-1");
+    assert!(
+        driver.store_read(cx, |s| s.attachment_preview.is_some()),
+        "clicking inline image card must open full-resolution lightbox preview"
+    );
+}

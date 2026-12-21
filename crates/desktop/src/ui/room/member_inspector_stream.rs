@@ -16,9 +16,14 @@ use crate::domain::{
     MemberPrivateTurn, TimelineItem, ToolStatus, TurnSegment, WorkLogEntry,
 };
 use crate::i18n::{Locale, tr};
+use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
 use crate::state::{AppState, sanitize_thinking_text};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{empty_state, inline_label, style_surface_card};
+use crate::ui::messages_timeline::inline_image::{
+    canonical_dedup_key, collect_markdown_image_paths, extract_tool_result_image,
+    render_inline_image_card, resolve_inline_image_path,
+};
 use crate::ui::messages_timeline::render_selectable_markdown_chunk_with_citations;
 
 /// Projected public turn belonging to the inspected Room member.
@@ -305,6 +310,63 @@ fn render_scope_pill(label: &'static str, highlight: bool, palette: &DesktopPale
         .into_any_element()
 }
 
+fn render_inspector_markdown_with_images(
+    app_state: &Entity<AppState>,
+    id_prefix: &str,
+    markdown: &str,
+    project_root: Option<&str>,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
+    let segments = split_markdown_preserving_tables(markdown.trim());
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .children(segments.into_iter().enumerate().map(|(idx, seg)| match seg {
+            MarkdownSegment::Image { alt, src } => render_inline_image_card(
+                app_state,
+                format!("{id_prefix}-img-{idx}"),
+                &alt,
+                &src,
+                project_root,
+                320.0,
+                220.0,
+                palette,
+                locale,
+            ),
+            MarkdownSegment::CodeBlock { language, code } => {
+                let fenced = format!("```{language}\n{code}\n```");
+                render_selectable_markdown_chunk_with_citations(
+                    app_state,
+                    &format!("{id_prefix}-code-{idx}"),
+                    fenced,
+                    0,
+                    palette.fonts.xs,
+                    palette.text_primary,
+                    gpui_kit::relative(1.55),
+                    palette,
+                    locale,
+                )
+                .into_any_element()
+            }
+            MarkdownSegment::Prose(chunk) => render_selectable_markdown_chunk_with_citations(
+                app_state,
+                &format!("{id_prefix}-md-{idx}"),
+                chunk,
+                0,
+                palette.fonts.xs,
+                palette.text_primary,
+                gpui_kit::relative(1.55),
+                palette,
+                locale,
+            )
+            .into_any_element(),
+            MarkdownSegment::Table { .. } => div().into_any_element(),
+        }))
+        .into_any_element()
+}
+
 /// Renders the full vertical trace stream for one Room member:
 /// - Public room turns authored by this member (showing full internal thinking + tools + reply)
 /// - Private DM & steer turns (never shown in the main public room timeline)
@@ -314,6 +376,7 @@ pub(super) fn render_member_trace_children(
     public_turns: &[ProjectedMemberTurn],
     private_turns: &[MemberPrivateTurn],
     recent_tools: &[WorkLogEntry],
+    project_root: Option<&str>,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> Vec<AnyElement> {
@@ -362,26 +425,40 @@ pub(super) fn render_member_trace_children(
                 locale,
             ));
         }
+        let pub_md_images = collect_markdown_image_paths(&turn.markdown, project_root);
         for tool in &turn.tools {
             card = card.child(render_tool_log_row(tool, palette, locale));
-        }
-        if !turn.markdown.trim().is_empty() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(render_selectable_markdown_chunk_with_citations(
+            if let Some(img_meta) = extract_tool_result_image(tool) {
+                let dedup = resolve_inline_image_path(&img_meta.path, project_root)
+                    .map(|p| canonical_dedup_key(&p))
+                    .unwrap_or_else(|| std::path::PathBuf::from(&img_meta.path));
+                if !pub_md_images.contains(&dedup) {
+                    let caption = img_meta
+                        .caption
+                        .unwrap_or_else(|| tr(locale, "Screenshot", "截图").to_owned());
+                    card = card.child(render_inline_image_card(
                         app_state,
-                        &format!("room-insp-pub-md-{}", turn.id),
-                        turn.markdown.trim().to_owned(),
-                        0,
-                        palette.fonts.xs,
-                        palette.text_primary,
-                        gpui_kit::relative(1.55),
+                        format!("room-insp-pub-timg-{}-{}", turn.id, tool.id),
+                        &caption,
+                        &img_meta.path,
+                        project_root,
+                        320.0,
+                        220.0,
                         palette,
                         locale,
-                    )),
-            );
+                    ));
+                }
+            }
+        }
+        if !turn.markdown.trim().is_empty() {
+            card = card.child(render_inspector_markdown_with_images(
+                app_state,
+                &format!("room-insp-pub-{}", turn.id),
+                &turn.markdown,
+                project_root,
+                palette,
+                locale,
+            ));
         }
         children.push(card.test_support().into_any_element());
     }
@@ -491,8 +568,30 @@ pub(super) fn render_member_trace_children(
             ));
         }
 
+        let dm_md_images = collect_markdown_image_paths(&dm.markdown, project_root);
         for tool in &dm.tools {
             block = block.child(render_tool_log_row(tool, palette, locale));
+            if let Some(img_meta) = extract_tool_result_image(tool) {
+                let dedup = resolve_inline_image_path(&img_meta.path, project_root)
+                    .map(|p| canonical_dedup_key(&p))
+                    .unwrap_or_else(|| std::path::PathBuf::from(&img_meta.path));
+                if !dm_md_images.contains(&dedup) {
+                    let caption = img_meta
+                        .caption
+                        .unwrap_or_else(|| tr(locale, "Screenshot", "截图").to_owned());
+                    block = block.child(render_inline_image_card(
+                        app_state,
+                        format!("room-insp-dm-timg-{}-{}", dm.id, tool.id),
+                        &caption,
+                        &img_meta.path,
+                        project_root,
+                        320.0,
+                        220.0,
+                        palette,
+                        locale,
+                    ));
+                }
+            }
         }
 
         if dm.is_streaming && dm.markdown.trim().is_empty() && clean_think.is_empty() {
@@ -505,22 +604,14 @@ pub(super) fn render_member_trace_children(
         }
 
         if !dm.markdown.trim().is_empty() {
-            block = block.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(render_selectable_markdown_chunk_with_citations(
-                        app_state,
-                        &format!("room-insp-dm-md-{}", dm.id),
-                        dm.markdown.trim().to_owned(),
-                        0,
-                        palette.fonts.xs,
-                        palette.text_primary,
-                        gpui_kit::relative(1.55),
-                        palette,
-                        locale,
-                    )),
-            );
+            block = block.child(render_inspector_markdown_with_images(
+                app_state,
+                &format!("room-insp-dm-{}", dm.id),
+                &dm.markdown,
+                project_root,
+                palette,
+                locale,
+            ));
         }
 
         if let Some(ref err) = dm.error {

@@ -1,4 +1,4 @@
-//! Native member execution runtime, shared M04 blackboard synchronization, and Lead M11 wiring.
+//! Native member execution runtime and Lead M11 wiring over the shared Room M04 blackboard.
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,17 +8,14 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use qioqio_core::{
-    BlackboardEntry, BlackboardOp, BlackboardQuery, BlackboardStore, EventId, EventPayload,
-    ExecutorKindTag, SteeringMessage,
-};
+use qioqio_core::{EventId, ExecutorKindTag, SteeringMessage};
 use qioqio_daemon::local_session::{
     LocalSessionOutput, LocalWorkMode, RoomMemberSpec, RoomMemberState,
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     PLUGIN_ID as M11_PLUGIN_ID, RoomMemberDispatcher, TeamRosterPreset,
 };
-use qioqio_profiles::ProfileConfig;
+use qioqio_profiles::{BlackboardBackend, ProfileConfig};
 use qioqio_tools::SpawnSubagentTool;
 use tokio::sync::{mpsc, watch};
 
@@ -101,12 +98,6 @@ pub(super) async fn execute_native_member_turn(
     let Some(MemberRuntime::Native(native)) = rt_guard.as_mut() else {
         bail!("native runtime disappeared unexpectedly");
     };
-
-    sync_blackboard_into(
-        shared.blackboard.as_ref(),
-        native.controller.blackboard().as_ref(),
-    )
-    .await;
 
     let expanded = extract_and_expand_at_references(native.controller.workdir(), &composed_prompt);
     if !expanded.references.is_empty() {
@@ -194,24 +185,6 @@ pub(super) async fn execute_native_member_turn(
                         }
                     }
                     ControllerEvent::EventObserved(env) => {
-                        if let EventPayload::BlackboardMutation {
-                            ref key,
-                            op,
-                            ref author,
-                            ..
-                        } = env.payload
-                        {
-                            if op == BlackboardOp::Delete {
-                                let _ = shared.blackboard.delete(key, author).await;
-                            } else {
-                                mirror_blackboard_key(
-                                    native.controller.blackboard().as_ref(),
-                                    shared.blackboard.as_ref(),
-                                    key,
-                                )
-                                .await;
-                            }
-                        }
                         emit_observed_event_stream(
                             shared,
                             &spec.id,
@@ -223,11 +196,6 @@ pub(super) async fn execute_native_member_turn(
                         );
                     }
                     ControllerEvent::HostedTurnFinished(result) => {
-                        sync_blackboard_into(
-                            native.controller.blackboard().as_ref(),
-                            shared.blackboard.as_ref(),
-                        )
-                        .await;
                         if cancelled {
                             return Ok(RawTurnResult {
                                 final_text: String::new(),
@@ -293,6 +261,11 @@ async fn spawn_native_member(
         previous_scenario: shared.previous_scenario.clone(),
         profiles: member_profiles,
         read_only_only: spec.read_only && shared.work_mode != LocalWorkMode::Plan,
+        shared_blackboard: Some((
+            shared.bb_path.clone(),
+            BlackboardBackend::SqliteWal,
+            Arc::clone(&shared.blackboard),
+        )),
     };
 
     let (controller, events, hitl) = spawn_hosted_controller(cfg, opts, hosted).await?;
@@ -357,42 +330,6 @@ fn apply_member_profile_overrides(profile: &mut ProfileConfig, spec: &RoomMember
     }
     if spec.is_lead && !profile.plugins.enabled.iter().any(|p| p == M11_PLUGIN_ID) {
         profile.plugins.enabled.push(M11_PLUGIN_ID.to_owned());
-    }
-}
-
-async fn sync_blackboard_into(src: &dyn BlackboardStore, dst: &dyn BlackboardStore) {
-    let Ok(entries) = src
-        .list(BlackboardQuery {
-            top_k: 64,
-            ..Default::default()
-        })
-        .await
-    else {
-        return;
-    };
-    for entry in entries {
-        let should_copy = match dst.read(&entry.key).await {
-            Ok(Some(existing)) => entry.updated_at > existing.updated_at,
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        if should_copy {
-            let mut copy = BlackboardEntry::new(
-                entry.key,
-                entry.layer,
-                entry.kind,
-                entry.value,
-                entry.author,
-            );
-            copy.updated_at = entry.updated_at;
-            let _ = dst.write(copy).await;
-        }
-    }
-}
-
-async fn mirror_blackboard_key(src: &dyn BlackboardStore, dst: &dyn BlackboardStore, key: &str) {
-    if let Ok(Some(entry)) = src.read(key).await {
-        let _ = dst.write(entry).await;
     }
 }
 

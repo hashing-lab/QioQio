@@ -407,6 +407,19 @@ pub(super) fn render_asset_detail_drawer(
                                                             locale,
                                                         )
                                                     }
+                                                    MarkdownSegment::Image { alt, src } => {
+                                                        crate::ui::messages_timeline::inline_image::render_inline_image_card(
+                                                            app_state,
+                                                            format!("asset-img-{}-{idx}", asset.id),
+                                                            &alt,
+                                                            &src,
+                                                            None,
+                                                            380.0,
+                                                            240.0,
+                                                            palette,
+                                                            locale,
+                                                        )
+                                                    }
                                                     MarkdownSegment::Table { .. } => {
                                                         div().into_any_element()
                                                     }

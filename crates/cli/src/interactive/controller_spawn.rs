@@ -193,7 +193,13 @@ async fn spawn_controller_with_role_llms(
         );
     }
     crate::wiring::assembly::grant_profile_path_scopes(&session_id, &profile);
-    if (is_resumed || hosted.is_some())
+    let shared_blackboard = hosted_options
+        .as_mut()
+        .and_then(|host_options| host_options.shared_blackboard.take());
+    if let Some((path, backend, _)) = &shared_blackboard {
+        bb_path = path.clone();
+        bb_backend = *backend;
+    } else if (is_resumed || hosted.is_some())
         && let Some((path, backend)) =
             crate::wiring::blackboard::existing_session_blackboard(&session_dir, &bb_path)
     {
@@ -274,7 +280,10 @@ async fn spawn_controller_with_role_llms(
         enriching_session.clone(),
         obs_tx.clone(),
     ));
-    let blackboard = open_blackboard_store(bb_backend, &bb_path)?;
+    let blackboard = match shared_blackboard {
+        Some((_, _, store)) => store,
+        None => open_blackboard_store(bb_backend, &bb_path)?,
+    };
     let (sandbox_provider, merge_queue, proxy_source) =
         build_sandbox_provider_with_proxy(&profile, &workspace_root);
     let (proxy_reg_tx, proxy_reg_rx): (_, ProxyObserverRx) = mpsc::unbounded_channel();

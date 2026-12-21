@@ -35,6 +35,7 @@ use crate::ui::summary_panel::{
 
 mod cards;
 pub(crate) mod code_block;
+pub(crate) mod inline_image;
 mod message_time;
 mod turns;
 mod work_log;

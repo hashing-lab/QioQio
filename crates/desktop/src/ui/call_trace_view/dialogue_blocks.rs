@@ -165,6 +165,19 @@ pub(super) fn render_markdown_or_highlighted(
                 )
                 .into_any_element()
             }
+            MarkdownSegment::Image { alt, src } => {
+                crate::ui::messages_timeline::inline_image::render_inline_image_card(
+                    app_state,
+                    format!("ct-img-{key}-{seg_idx}"),
+                    &alt,
+                    &src,
+                    None,
+                    480.0,
+                    320.0,
+                    pal,
+                    locale,
+                )
+            }
             MarkdownSegment::CodeBlock { language, code } => render_treesitter_code_card(
                 app_state,
                 &format!("ct-cb-{key}-{seg_idx}"),

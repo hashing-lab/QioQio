@@ -161,6 +161,8 @@ pub fn parse_stream_json_value(
             let kind = tool_kind_from_name(name);
             let summary = if kind == ToolKind::SubAgent && !is_error {
                 extract_subagent_result_summary(&output).unwrap_or_default()
+            } else if name.eq_ignore_ascii_case("screenshot") && !is_error {
+                extract_screenshot_result_summary(&output).unwrap_or_default()
             } else {
                 String::new()
             };
@@ -445,10 +447,19 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
         ToolKind::Blackboard => arg_str(args, &["key", "prefix", "id", "name", "target"])
             .map(|s| s.chars().take(80).collect())
             .unwrap_or_default(),
-        ToolKind::Mcp => arg_str(args, &["url", "query", "path", "key", "command", "_acp_title"])
-            .map(|s| s.chars().take(80).collect())
-            .or_else(|| first_acp_location(args).map(str::to_owned))
-            .unwrap_or_default(),
+        ToolKind::Mcp => {
+            if name.eq_ignore_ascii_case("screenshot") {
+                return arg_str(args, &["url", "caption", "target"])
+                    .unwrap_or("screen")
+                    .chars()
+                    .take(80)
+                    .collect();
+            }
+            arg_str(args, &["url", "query", "path", "key", "command", "_acp_title"])
+                .map(|s| s.chars().take(80).collect())
+                .or_else(|| first_acp_location(args).map(str::to_owned))
+                .unwrap_or_default()
+        }
     }
 }
 
@@ -534,6 +545,23 @@ fn extract_tool_call_diff_stats(name: &str, args: &Value) -> Option<(usize, usiz
         }
     }
     None
+}
+
+fn extract_screenshot_result_summary(output: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(output.trim()).ok()?;
+    let w = val.get("width").and_then(Value::as_u64).unwrap_or(0);
+    let h = val.get("height").and_then(Value::as_u64).unwrap_or(0);
+    let mode = val
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (w > 0 && h > 0, mode) {
+        (true, Some(m)) => Some(format!("{w}×{h} · {m}")),
+        (true, None) => Some(format!("{w}×{h}")),
+        (false, Some(m)) => Some(m.to_owned()),
+        (false, None) => None,
+    }
 }
 
 fn extract_subagent_result_summary(output: &str) -> Option<String> {

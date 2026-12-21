@@ -258,6 +258,19 @@ pub(super) fn render_report_tab(
                                             locale,
                                         )
                                     }
+                                    MarkdownSegment::Image { alt, src } => {
+                                        crate::ui::messages_timeline::inline_image::render_inline_image_card(
+                                            app_state,
+                                            format!("research-report-img-{idx}"),
+                                            &alt,
+                                            &src,
+                                            None,
+                                            460.0,
+                                            320.0,
+                                            palette,
+                                            locale,
+                                        )
+                                    }
                                     MarkdownSegment::Table { .. } => div().into_any_element(),
                                 }
                             }))

@@ -265,6 +265,7 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
                 "schedule".to_owned(),
                 "todo".to_owned(),
                 "update_plan".to_owned(),
+                "screenshot".to_owned(),
             ]);
         }
         "code-audit" => {

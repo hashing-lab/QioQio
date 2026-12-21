@@ -183,6 +183,19 @@ pub fn concise_tool_title(tool_name: &str, args: &serde_json::Value) -> String {
         }
         "web_search" => format!("Search {}", arg_str("query")),
         "web_fetch" => format!("Fetch {}", arg_str("url")),
+        "screenshot" => {
+            let url = arg_str("url");
+            if !url.is_empty() {
+                format!("Screenshot {url}")
+            } else {
+                let target = arg_str("target");
+                if target.is_empty() || target == "auto" {
+                    "Screenshot screen".to_owned()
+                } else {
+                    format!("Screenshot {target}")
+                }
+            }
+        }
         "apply_patch" => format!("Patch {}", first_patch_file(arg_str("patch")).unwrap_or_default()),
         "bash_pty" => {
             let cmd = arg_str("command");
@@ -220,6 +233,19 @@ pub fn summarize_tool_target(tool_name: &str, args: &serde_json::Value) -> Strin
         }
         "web_search" => arg_str("query").to_owned(),
         "web_fetch" => arg_str("url").to_owned(),
+        "screenshot" => {
+            let url = arg_str("url");
+            if !url.is_empty() {
+                url.to_owned()
+            } else {
+                let target = arg_str("target");
+                if target.is_empty() || target == "auto" {
+                    "screen".to_owned()
+                } else {
+                    target.to_owned()
+                }
+            }
+        }
         "apply_patch" => first_patch_file(arg_str("patch"))
             .map(|f| format!("patch {f}"))
             .unwrap_or_default(),

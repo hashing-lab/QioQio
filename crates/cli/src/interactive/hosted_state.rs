@@ -2,19 +2,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use qioqio_core::SessionId;
+use qioqio_core::{BlackboardStore, SessionId};
 use qioqio_daemon::local_session::LocalWorkMode;
-use qioqio_profiles::{NetworkPolicy, ProfileConfig, TopologyKind};
+use qioqio_profiles::{BlackboardBackend, NetworkPolicy, ProfileConfig, TopologyKind};
 use serde::{Deserialize, Serialize};
 
 use super::mode_switch::{
     InteractionMode, apply_scenario_profile_preserving_prefix, is_untrusted_profile,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct HostedSessionOptions {
     pub work_mode: LocalWorkMode,
     pub previous_scenario: Option<String>,
@@ -22,6 +22,10 @@ pub(crate) struct HostedSessionOptions {
     /// True for read-only Room members (e.g. `@reviewer`): blocks mutating tools without turning
     /// every reply into a `core:plan` pending approval on the shared blackboard.
     pub read_only_only: bool,
+    /// Optional authoritative shared blackboard injected by Multi-Agent Room Host so all Native
+    /// members read, write, and delete directly on the room's single SQLite WAL store without
+    /// per-member mirror files resurrecting deleted keys.
+    pub shared_blackboard: Option<(PathBuf, BlackboardBackend, Arc<dyn BlackboardStore>)>,
 }
 
 /// Written by the current events.jsonl owner. Frontends cannot apply a scenario by changing

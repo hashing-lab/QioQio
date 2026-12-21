@@ -37,8 +37,8 @@ use qioqio_plugins::state_bridge::{DigestAnchorProvider, StopGateProvider};
 use qioqio_profiles::{NetworkPolicy, ProfileConfig};
 use qioqio_tools::{
     AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig, DeferredToolMask, EditTool,
-    GlobTool, LsTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool, ToolSearchTool,
-    WebEgressPolicy, WebToolsConfig, WriteTool, register_web_research_tools,
+    GlobTool, LsTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool, ScreenshotTool,
+    ToolSearchTool, WebEgressPolicy, WebToolsConfig, WriteTool, register_web_research_tools,
 };
 
 use crate::interactive::hosted_state::HostedSessionState;
@@ -288,9 +288,14 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         reg.register_builtin(Arc::new(
             qioqio_plugins::m04_state_blackboard::UpdatePlanTool::with_session_dir(
                 Arc::clone(&blackboard),
-                session_dir_owned,
+                session_dir_owned.clone(),
             ),
         ))?;
+    }
+    if !m14_only && (is_hosted || !profile.scenario.id.starts_with("cyber")) {
+        reg.register_builtin(Arc::new(ScreenshotTool::with_session_dir(
+            session_dir_owned,
+        )))?;
     }
     reg.register_builtin(Arc::new(
         qioqio_plugins::m04_state_blackboard::ScheduleTool::new(),

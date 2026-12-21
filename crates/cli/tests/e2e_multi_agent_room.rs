@@ -625,3 +625,112 @@ async fn room_host_restart_generates_unique_turn_ids_and_readonly_member_skips_c
         "lead must NOT be re-fed seq 1 it already answered before restart: {lead_log}"
     );
 }
+
+#[tokio::test]
+async fn room_shared_blackboard_deletion_never_resurrects_from_stale_member_files() {
+    let ws = RoomWorkspace::new("shared-bb-delete");
+
+    // Pre-seed a stale legacy per-member blackboard.jsonl containing junk `core:plan`.
+    // Because all Native room members now bind directly to the authoritative shared SQLite
+    // store, waking @reviewer must NEVER resurrect this stale file into the room blackboard.
+    let stale_rev_dir = ws.session().join("members/m-reviewer");
+    std::fs::create_dir_all(&stale_rev_dir).unwrap();
+    std::fs::write(
+        stale_rev_dir.join("blackboard.jsonl"),
+        "{\"key\":\"core:plan\",\"layer\":\"core\",\"kind\":\"plan\",\"value\":{\"plan_markdown\":\"stale junk\"},\"version\":1,\"author\":\"reviewer\",\"updated_at\":\"2099-01-01T00:00:00Z\",\"lease\":null}\n",
+    )
+    .unwrap();
+
+    let script = ws.write_script(
+        "mock_bb.json",
+        vec![
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "call-bb-write",
+                    "name": "bb_write",
+                    "arguments": {
+                        "key": "working:temp_note",
+                        "layer": "working",
+                        "kind": "note",
+                        "value": "ephemeral"
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "call-bb-del",
+                    "name": "bb_delete",
+                    "arguments": {
+                        "key": "working:temp_note"
+                    }
+                })],
+            ),
+            mock_response("lead", "CLEANED_UP", Vec::new()),
+            mock_response("reviewer", "REVIEWER_OK", Vec::new()),
+        ],
+    );
+
+    let mut reviewer = member_spec("m-reviewer", "reviewer", false);
+    reviewer.read_only = true;
+    let members = vec![member_spec("m-lead", "lead", true), reviewer];
+
+    let mut proc = RoomProcess::spawn(&ws, &script, 0).await;
+    proc.send_json(&LocalSessionStart {
+        work_mode: LocalWorkMode::Act,
+        previous_scenario: None,
+        action: LocalSessionAction::RoomSession {
+            members,
+            default_target_member_id: Some("m-lead".to_owned()),
+        },
+    })
+    .await;
+    let _ = proc.next_frame().await.expect("RoomReady");
+
+    proc.send_json(&LocalSessionInput::RoomSend {
+        request_id: "r1".to_owned(),
+        prompt: "write and delete temp note".to_owned(),
+        target_member_ids: vec!["m-lead".to_owned()],
+        isolation: RoomTaskIsolation::Shared,
+        task_label: None,
+        private: false,
+    })
+    .await;
+    let lead_done = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-lead")
+        .await;
+    assert!(lead_done.last().unwrap()["error"].is_null());
+
+    proc.send_json(&LocalSessionInput::RoomSend {
+        request_id: "r2".to_owned(),
+        prompt: "@reviewer check status".to_owned(),
+        target_member_ids: vec!["m-reviewer".to_owned()],
+        isolation: RoomTaskIsolation::Shared,
+        task_label: None,
+        private: false,
+    })
+    .await;
+    let rev_done = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-reviewer")
+        .await;
+    assert!(rev_done.last().unwrap()["error"].is_null());
+
+    proc.send_json(&LocalSessionInput::RoomClose).await;
+    let _ = proc.read_until(|f| f["type"] == "local_done").await;
+    let _ = proc.finish_and_assert_ok().await;
+
+    let bb_path = ws.session().join("blackboard/blackboard.sqlite");
+    let store = qioqio_plugins::SqliteWalStore::open(&bb_path).expect("open shared sqlite bb");
+    use qioqio_core::BlackboardStore as _;
+    assert!(
+        store.read("core:plan").await.unwrap().is_none(),
+        "stale per-member core:plan must NEVER be resurrected into shared blackboard"
+    );
+    assert!(
+        store.read("working:temp_note").await.unwrap().is_none(),
+        "deleted working:temp_note must stay deleted in shared blackboard"
+    );
+}

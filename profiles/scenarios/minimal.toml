@@ -81,4 +81,5 @@ visible_tools = [
   "schedule",
   "todo",
   "update_plan",
+  "screenshot",
 ]

@@ -157,6 +157,7 @@ pub fn render_room_member_inspector(
         private_turns,
         public_turns,
         member_worktrees,
+        active_workdir,
         storage_blocked,
         locale,
     ) = {
@@ -216,6 +217,9 @@ pub fn render_room_member_inspector(
             private_turns,
             public_turns,
             worktrees,
+            store
+                .active_workdir()
+                .map(|p| p.to_string_lossy().into_owned()),
             store.workspace_storage_error.is_some(),
             store.active_locale(),
         )
@@ -615,6 +619,7 @@ pub fn render_room_member_inspector(
                             &public_turns,
                             &private_turns,
                             &recent_tools,
+                            active_workdir.as_deref(),
                             palette,
                             locale,
                         ))

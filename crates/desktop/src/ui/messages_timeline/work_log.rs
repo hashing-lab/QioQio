@@ -274,8 +274,16 @@ fn strip_leading_action_prefix<'a>(raw: &'a str, prefixes: &[&str]) -> Option<&'
 
 fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
     let is_running = entry.status == ToolStatus::Running;
+    let is_screenshot = entry.title.eq_ignore_ascii_case("screenshot");
     let verb = if matches!(entry.status, ToolStatus::Cancelled | ToolStatus::Unconfirmed | ToolStatus::Failed) {
         entry.status.label_for(locale)
+    } else if is_screenshot {
+        match (locale, is_running) {
+            (Locale::ZhCn, true) => "正在截图",
+            (Locale::ZhCn, false) => "已截图",
+            (Locale::EnUs, true) => "Capturing",
+            (Locale::EnUs, false) => "Captured",
+        }
     } else { match (locale, entry.kind, is_running) {
         (Locale::ZhCn, ToolKind::Read, true) => "正在读取",
         (Locale::ZhCn, ToolKind::Read, false) => "已读取",
@@ -333,6 +341,7 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
                 | "search"
                 | "web_search"
                 | "web_fetch"
+                | "screenshot"
                 | "acp_tool"
                 | "tool"
         );
@@ -502,6 +511,8 @@ pub(super) fn render_tool_group(
     entries: Vec<&WorkLogEntry>,
     collapsed: bool,
     awaiting_action: bool,
+    project_root: Option<&str>,
+    dedup_image_paths: &std::collections::HashSet<std::path::PathBuf>,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -589,7 +600,33 @@ pub(super) fn render_tool_group(
             summary_label = tr(locale, "Execution stopped", "执行已中止").to_owned();
         }
     }
-    let group_icon = group_header_icon(&entries);
+    let group_icon = if entries.iter().all(|e| e.title.eq_ignore_ascii_case("screenshot")) {
+        LucideIcon::FileImage
+    } else {
+        group_header_icon(&entries)
+    };
+    let mut inline_tool_images: Vec<(String, String, String)> = Vec::new();
+    let mut seen_in_group = std::collections::HashSet::new();
+    for entry in &entries {
+        if let Some(img_meta) = inline_image::extract_tool_result_image(entry) {
+            let dedup_key = inline_image::resolve_inline_image_path(&img_meta.path, project_root)
+                .map(|p| inline_image::canonical_dedup_key(&p))
+                .unwrap_or_else(|| std::path::PathBuf::from(&img_meta.path));
+            if !dedup_image_paths.contains(&dedup_key) && seen_in_group.insert(dedup_key) {
+                let caption = img_meta
+                    .caption
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if !entry.target.trim().is_empty() {
+                            entry.target.trim().to_owned()
+                        } else {
+                            tr(locale, "Screenshot", "截图").to_owned()
+                        }
+                    });
+                inline_tool_images.push((entry.id.clone(), caption, img_meta.path));
+            }
+        }
+    }
     let hdr_id: SharedString = if is_primary_group {
         format!("wl-hdr-{turn_id}").into()
     } else {
@@ -690,6 +727,27 @@ pub(super) fn render_tool_group(
                 ElementId::Name(body_anim_id),
             ))
         })
+        .when(!inline_tool_images.is_empty(), |col| {
+            col.child(
+                v_flex()
+                    .w_full()
+                    .pt_1p5()
+                    .gap_2()
+                    .children(inline_tool_images.into_iter().map(|(call_id, caption, path)| {
+                        inline_image::render_inline_image_card(
+                            app_state,
+                            format!("wl-img-{turn_id}-{call_id}"),
+                            &caption,
+                            &path,
+                            project_root,
+                            560.0,
+                            380.0,
+                            palette,
+                            locale,
+                        )
+                    })),
+            )
+        })
 }
 
 fn render_tool_step_row(
@@ -786,6 +844,8 @@ fn render_tool_step_row(
                     row.child(
                         Icon::new(if is_failed {
                             LucideIcon::CircleAlert
+                        } else if entry.title.eq_ignore_ascii_case("screenshot") {
+                            LucideIcon::FileImage
                         } else {
                             tool_icon(entry.kind)
                         })

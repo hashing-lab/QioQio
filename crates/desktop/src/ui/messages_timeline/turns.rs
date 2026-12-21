@@ -762,6 +762,7 @@ fn render_markdown_chunk_group(
     app_state: &Entity<AppState>,
     id_prefix: &str,
     markdown: &str,
+    project_root: Option<&str>,
     research_source_count: usize,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
@@ -797,6 +798,17 @@ fn render_markdown_chunk_group(
                 palette,
                 locale,
             ),
+            MarkdownSegment::Image { alt, src } => inline_image::render_inline_image_card(
+                app_state,
+                format!("asst-img-{id_prefix}-{idx}"),
+                &alt,
+                &src,
+                project_root,
+                560.0,
+                380.0,
+                palette,
+                locale,
+            ),
             MarkdownSegment::Table { .. } => div().into_any_element(),
         }))
 }
@@ -816,7 +828,7 @@ pub(super) fn render_assistant_turn(
     work_log_collapsed: bool,
     markdown: &str,
     segments: Vec<TurnSegment>,
-    _project_root: Option<&str>,
+    project_root: Option<&str>,
     is_streaming: bool,
     awaiting_action: bool,
     duration_ms: u64,
@@ -856,6 +868,19 @@ pub(super) fn render_assistant_turn(
     let has_markdown = !markdown.trim().is_empty();
     let has_work_log = !work_log.is_empty();
     let use_segments = !segments.is_empty();
+    let mut md_image_paths = std::collections::HashSet::new();
+    if use_segments {
+        for seg in &segments {
+            if let TurnSegment::Markdown { text, .. } = seg {
+                md_image_paths.extend(inline_image::collect_markdown_image_paths(
+                    text,
+                    project_root,
+                ));
+            }
+        }
+    } else if has_markdown {
+        md_image_paths = inline_image::collect_markdown_image_paths(markdown, project_root);
+    }
     let has_visible_segment = if use_segments {
         segments.iter().any(|seg| match seg {
             TurnSegment::Thinking(tb) => {
@@ -1085,6 +1110,8 @@ pub(super) fn render_assistant_turn(
                                 group_entries,
                                 collapsed,
                                 is_streaming && awaiting_action,
+                                project_root,
+                                &md_image_paths,
                                 palette,
                                 locale,
                             )
@@ -1106,6 +1133,7 @@ pub(super) fn render_assistant_turn(
                                     app_state,
                                     &format!("{id}-{seg_id}"),
                                     &text,
+                                    project_root,
                                     research_source_count,
                                     highlighter,
                                     palette,
@@ -1135,6 +1163,8 @@ pub(super) fn render_assistant_turn(
                     entries,
                     work_log_collapsed,
                     is_streaming && awaiting_action,
+                    project_root,
+                    &md_image_paths,
                     palette,
                     locale,
                 ))
@@ -1149,6 +1179,7 @@ pub(super) fn render_assistant_turn(
                             app_state,
                             id,
                             markdown,
+                            project_root,
                             research_source_count,
                             highlighter,
                             palette,

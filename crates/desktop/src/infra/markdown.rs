@@ -52,7 +52,7 @@ struct StyleFlags {
 }
 
 /// Hybrid segment output preserving raw prose for selectable `TextView::markdown` while
-/// splitting out fenced code blocks (for Tree-sitter highlighting) and GFM pipe tables.
+/// splitting out fenced code blocks (for Tree-sitter highlighting), local inline images, and GFM pipe tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkdownSegment {
     Prose(String),
@@ -63,6 +63,10 @@ pub enum MarkdownSegment {
     Table {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
+    },
+    Image {
+        alt: String,
+        src: String,
     },
 }
 
@@ -110,6 +114,146 @@ fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
     let trimmed = line.trim();
     let count = trimmed.chars().take_while(|&c| c == ch).count();
     count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+fn is_renderable_local_image_src(src: &str) -> bool {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+    {
+        return false;
+    }
+    let candidate = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed);
+    crate::domain::is_image_path(candidate)
+}
+
+/// Parses a Markdown image destination `(...)` starting right after `](`, supporting
+/// angle-bracketed `<path with spaces>` and optional `"title"` / `'title'`.
+/// Returns `(src, byte_len_including_closing_paren)`.
+fn parse_md_image_dest(after_open_paren: &str) -> Option<(String, usize)> {
+    let trimmed_leading = after_open_paren.trim_start();
+    let leading_ws = after_open_paren.len() - trimmed_leading.len();
+    if let Some(rest) = trimmed_leading.strip_prefix('<') {
+        let close_angle = rest.find('>')?;
+        let src = rest[..close_angle].trim();
+        let after_angle = &rest[close_angle + 1..];
+        let close_paren = after_angle.find(')')?;
+        let trailing = after_angle[..close_paren].trim();
+        if !trailing.is_empty()
+            && !trailing.starts_with('"')
+            && !trailing.starts_with('\'')
+        {
+            return None;
+        }
+        let consumed = leading_ws + 1 + close_angle + 1 + close_paren + 1;
+        return Some((src.to_owned(), consumed));
+    }
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    for (idx, ch) in after_open_paren.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            '\n' | '\r' => return None,
+            _ => {}
+        }
+    }
+    let close_idx = close_idx?;
+    let inside = after_open_paren[..close_idx].trim();
+    if inside.is_empty() {
+        return None;
+    }
+    // Strip optional trailing "title" or 'title' while preserving spaces inside plain paths
+    // unless a quoted title is explicitly separated by whitespace.
+    let src = if let Some(q_idx) = inside.find(" \"").or_else(|| inside.find(" '")) {
+        inside[..q_idx].trim()
+    } else {
+        inside
+    };
+    Some((src.to_owned(), close_idx + 1))
+}
+
+/// Splits a non-code line into alternating text slices and local `MarkdownSegment::Image` items,
+/// ignoring inline backtick code spans and remote HTTP(S) image links.
+fn split_line_local_images(line: &str) -> Vec<Result<&str, (String, String)>> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut text_start = 0usize;
+    let mut i = 0usize;
+    let mut backtick_fence: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            match backtick_fence {
+                None => backtick_fence = Some(ticks),
+                Some(open) if open == ticks => backtick_fence = None,
+                Some(_) => {}
+            }
+            i += ticks;
+            continue;
+        }
+        if backtick_fence.is_some() {
+            i += 1;
+            continue;
+        }
+
+        // Support linked image syntax `[![alt](src)](target)` as well as plain `![alt](src)`.
+        let is_linked = bytes[i] == b'[' && i + 2 < bytes.len() && bytes[i + 1] == b'!' && bytes[i + 2] == b'[';
+        let is_plain = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        if is_linked || is_plain {
+            let bang_pos = if is_linked { i + 1 } else { i };
+            let alt_start = bang_pos + 2;
+            if let Some(rel_close_bracket) = line[alt_start..].find("](") {
+                let alt = &line[alt_start..alt_start + rel_close_bracket];
+                let dest_start = alt_start + rel_close_bracket + 2;
+                if let Some((src, dest_len)) = parse_md_image_dest(&line[dest_start..])
+                    && is_renderable_local_image_src(&src)
+                {
+                    let mut end_pos = dest_start + dest_len;
+                    if is_linked
+                        && line[end_pos..].starts_with("](")
+                        && let Some((_, outer_len)) = parse_md_image_dest(&line[end_pos + 2..])
+                    {
+                        end_pos += 2 + outer_len;
+                    }
+                    if i > text_start {
+                        out.push(Ok(&line[text_start..i]));
+                    }
+                    out.push(Err((alt.trim().to_owned(), src)));
+                    i = end_pos;
+                    text_start = end_pos;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if text_start < line.len() || out.is_empty() {
+        out.push(Ok(&line[text_start..]));
+    }
+    out
 }
 
 /// Splits raw Markdown into selectable prose segments, fenced code blocks (including in-progress
@@ -185,6 +329,25 @@ fn split_markdown_inner(input: &str, split_tables: bool) -> Vec<MarkdownSegment>
                 segments.push(MarkdownSegment::Table { headers, rows });
                 continue;
             }
+        }
+
+        let parts = split_line_local_images(line);
+        if parts.iter().any(Result::is_err) {
+            for part in parts {
+                match part {
+                    Ok(txt) => {
+                        if !txt.trim().is_empty() {
+                            prose_lines.push(txt);
+                        }
+                    }
+                    Err((alt, src)) => {
+                        flush_prose(&mut prose_lines, &mut segments);
+                        segments.push(MarkdownSegment::Image { alt, src });
+                    }
+                }
+            }
+            i += 1;
+            continue;
         }
 
         prose_lines.push(line);
@@ -476,5 +639,43 @@ fn main() { println!("hi"); }
         assert!(matches!(&merged[1], MarkdownSegment::CodeBlock { language, .. } if language == "rust"));
         assert!(matches!(&merged[2], MarkdownSegment::Prose(p) if p.contains("| Col | Val |")));
         assert!(matches!(&merged[3], MarkdownSegment::CodeBlock { language, .. } if language == "python"));
+    }
+
+    #[test]
+    fn splits_local_markdown_images_while_preserving_inline_code_and_remote_badges() {
+        let md = concat!(
+            "Here is the screenshot:\n",
+            "![Desktop shot](/tmp/shot-1.png)\n\n",
+            "Inline ![Chart](</tmp/my chart.webp> \"Caption\") and `![ignored](/tmp/code.png)`.\n",
+            "[![Linked](file:///tmp/linked.jpg)](file:///tmp/linked.jpg)\n",
+            "![Remote Badge](https://img.shields.io/badge/ok-green.svg)"
+        );
+        let segs = split_markdown_preserving_tables(md);
+        assert_eq!(segs.len(), 7);
+        assert!(matches!(&segs[0], MarkdownSegment::Prose(p) if p.contains("Here is the screenshot:")));
+        assert_eq!(
+            segs[1],
+            MarkdownSegment::Image {
+                alt: "Desktop shot".to_owned(),
+                src: "/tmp/shot-1.png".to_owned(),
+            }
+        );
+        assert!(matches!(&segs[2], MarkdownSegment::Prose(p) if p.trim() == "Inline"));
+        assert_eq!(
+            segs[3],
+            MarkdownSegment::Image {
+                alt: "Chart".to_owned(),
+                src: "/tmp/my chart.webp".to_owned(),
+            }
+        );
+        assert!(matches!(&segs[4], MarkdownSegment::Prose(p) if p.contains("`![ignored](/tmp/code.png)`")));
+        assert_eq!(
+            segs[5],
+            MarkdownSegment::Image {
+                alt: "Linked".to_owned(),
+                src: "file:///tmp/linked.jpg".to_owned(),
+            }
+        );
+        assert!(matches!(&segs[6], MarkdownSegment::Prose(p) if p.contains("https://img.shields.io")));
     }
 }

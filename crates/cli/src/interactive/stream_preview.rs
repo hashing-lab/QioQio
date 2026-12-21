@@ -84,40 +84,106 @@ impl StreamPreviews {
 
         match delta {
             LlmStreamChunk::TextDelta(text) => {
+                let mut out = Vec::new();
+                let pending_reasoning = self
+                    .requests
+                    .get_mut(request_id)
+                    .map(|p| std::mem::take(&mut p.reasoning))
+                    .unwrap_or_default();
+                if !pending_reasoning.is_empty() {
+                    let safe = redact_with_safety_guard(
+                        redactor.redact_str(&pending_reasoning),
+                        safety_redactor,
+                    )
+                    .await;
+                    if !safe.is_empty() {
+                        out.push(ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta(
+                            safe,
+                        )));
+                    }
+                }
                 let preview = self.requests.entry(request_id.clone()).or_default();
-                let Some(safe) = redact_increment(&mut preview.text, &text, redactor) else {
-                    return Vec::new();
-                };
-                let safe = redact_with_safety_guard(safe, safety_redactor).await;
-                vec![ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(safe))]
+                if let Some(safe) = redact_increment(&mut preview.text, &text, redactor) {
+                    let safe = redact_with_safety_guard(safe, safety_redactor).await;
+                    out.push(ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(safe)));
+                }
+                out
             }
             LlmStreamChunk::ReasoningDelta(text) => {
+                let mut out = Vec::new();
+                let pending_text = self
+                    .requests
+                    .get_mut(request_id)
+                    .map(|p| std::mem::take(&mut p.text))
+                    .unwrap_or_default();
+                if !pending_text.is_empty() {
+                    let safe = redact_with_safety_guard(
+                        redactor.redact_str(&pending_text),
+                        safety_redactor,
+                    )
+                    .await;
+                    if !safe.is_empty() {
+                        out.push(ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(safe)));
+                    }
+                }
                 let preview = self.requests.entry(request_id.clone()).or_default();
-                let Some(safe) = redact_increment(&mut preview.reasoning, &text, redactor) else {
-                    return Vec::new();
-                };
-                let safe = redact_with_safety_guard(safe, safety_redactor).await;
-                vec![ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta(safe))]
+                if let Some(safe) = redact_increment(&mut preview.reasoning, &text, redactor) {
+                    let safe = redact_with_safety_guard(safe, safety_redactor).await;
+                    out.push(ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta(
+                        safe,
+                    )));
+                }
+                out
             }
             // Incomplete JSON may split a credential or its escapes. Live tool
             // progress can show the call's identity while finalized arguments
             // still go through the normal M10 and session redaction paths.
+            // Flush any buffered reasoning/text FIRST so trailing CJK suffixes and
+            // thinking tails stay strictly before the tool group in the timeline.
             LlmStreamChunk::ToolCallDelta {
                 index,
                 mut call_id,
                 mut name,
                 ..
             } => {
+                let mut out = Vec::new();
+                if let Some(preview) = self.requests.get_mut(request_id) {
+                    let pending_reasoning = std::mem::take(&mut preview.reasoning);
+                    let pending_text = std::mem::take(&mut preview.text);
+                    if !pending_reasoning.is_empty() {
+                        let safe = redact_with_safety_guard(
+                            redactor.redact_str(&pending_reasoning),
+                            safety_redactor,
+                        )
+                        .await;
+                        if !safe.is_empty() {
+                            out.push(ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta(
+                                safe,
+                            )));
+                        }
+                    }
+                    if !pending_text.is_empty() {
+                        let safe = redact_with_safety_guard(
+                            redactor.redact_str(&pending_text),
+                            safety_redactor,
+                        )
+                        .await;
+                        if !safe.is_empty() {
+                            out.push(ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(safe)));
+                        }
+                    }
+                }
                 for field in [&mut call_id, &mut name].into_iter().flatten() {
                     *field =
                         redact_with_safety_guard(redactor.redact_str(field), safety_redactor).await;
                 }
-                vec![ModelStreamUpdate::Delta(LlmStreamChunk::ToolCallDelta {
+                out.push(ModelStreamUpdate::Delta(LlmStreamChunk::ToolCallDelta {
                     index,
                     call_id,
                     name,
                     arguments_delta: String::new(),
-                })]
+                }));
+                out
             }
             // The model stream for this request has completed: flush any trailing
             // buffered reasoning/text (especially non-whitespace CJK suffixes before
@@ -298,11 +364,16 @@ mod tests {
                 Some(&guard),
             )
             .await;
+        // Reasoning tail MUST flush strictly before TextDelta starts so the timeline
+        // never emits an orphan thinking block after Markdown text.
         assert_eq!(
             first_text,
-            vec![ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(
-                "条目（内容是 @reviewer ".into()
-            ))]
+            vec![
+                ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta("short.".into())),
+                ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(
+                    "条目（内容是 @reviewer ".into()
+                )),
+            ]
         );
 
         let flushed = previews
@@ -323,13 +394,74 @@ mod tests {
             .await;
         assert_eq!(
             flushed,
-            vec![
-                ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta("short.".into())),
+            vec![ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(
+                "的聊天记录，含[REDACTED]）。".into()
+            ))]
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_call_delta_flushes_buffered_reasoning_and_text_in_chronological_order() {
+        let profile = qioqio_profiles::ProfileConfig::default();
+        let redactor = SecretRedactor::from_profile(&profile, Vec::new());
+        let guard = Redactor::new(&[]);
+        let mut previews = StreamPreviews::default();
+        let request = EventId::new();
+
+        let _ = previews
+            .redact(
+                &request,
+                ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta("Reply in Chinese.".into())),
+                &redactor,
+                Some(&guard),
+            )
+            .await;
+        let first_text = previews
+            .redact(
+                &request,
                 ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(
-                    "的聊天记录，含[REDACTED]）。".into()
+                    "我清掉它，并给 reviewer 留一条提示防止再犯：".into(),
                 )),
+                &redactor,
+                Some(&guard),
+            )
+            .await;
+        assert_eq!(
+            first_text,
+            vec![
+                ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta("Chinese.".into())),
+                ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta("我清掉它，并给 reviewer ".into())),
             ]
         );
+
+        let on_tool = previews
+            .redact(
+                &request,
+                ModelStreamUpdate::Delta(LlmStreamChunk::ToolCallDelta {
+                    index: 0,
+                    call_id: Some("call-1".into()),
+                    name: Some("bb_delete".into()),
+                    arguments_delta: "{\"key\":\"core:plan\"}".into(),
+                }),
+                &redactor,
+                Some(&guard),
+            )
+            .await;
+        assert_eq!(
+            on_tool,
+            vec![
+                ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta("留一条提示防止再犯：".into())),
+                ModelStreamUpdate::Delta(LlmStreamChunk::ToolCallDelta {
+                    index: 0,
+                    call_id: Some("call-1".into()),
+                    name: Some("bb_delete".into()),
+                    arguments_delta: String::new(),
+                }),
+            ]
+        );
+
+        // Nothing left to flush out-of-order after the tool call.
+        assert!(previews.flush_all(&redactor, Some(&guard)).await.is_empty());
     }
 
     #[tokio::test]

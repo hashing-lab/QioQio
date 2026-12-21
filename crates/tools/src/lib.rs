@@ -10,6 +10,7 @@ pub mod fs_tools;
 pub mod mux_session;
 pub mod rule_globs;
 pub mod scheduler;
+pub mod screenshot;
 pub mod search;
 pub mod subagent;
 pub mod test_guard;
@@ -36,6 +37,7 @@ pub use rule_globs::{
     parse_rule_doc,
 };
 pub use scheduler::ToolScheduler;
+pub use screenshot::ScreenshotTool;
 pub use search::{AstGrepWrapperTool, AuditedRgTool};
 pub use subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,

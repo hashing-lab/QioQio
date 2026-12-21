@@ -423,6 +423,17 @@ pub(super) fn render_plan_card(
                 palette,
                 locale,
             ),
+            MarkdownSegment::Image { alt, src } => inline_image::render_inline_image_card(
+                app_state,
+                format!("plan-img-{id}-{idx}"),
+                &alt,
+                &src,
+                None,
+                520.0,
+                340.0,
+                palette,
+                locale,
+            ),
             MarkdownSegment::Table { .. } => div().into_any_element(),
         }))
         .child(
