@@ -330,7 +330,7 @@ impl Render for DesktopShell {
         let dock_review_expanded = expanded_dock.is_some();
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
-        let room_member_modal = store.room_member_modal.clone();
+        let room_member_modal_open = store.room_member_modal.is_some();
         let active_thread_id = store.active_thread_id.clone();
         let is_empty_thread = store.active_timeline().is_empty();
         let toasts = store.toasts.clone();
@@ -360,7 +360,7 @@ impl Render for DesktopShell {
 
         let room_modal_tracker =
             window.use_keyed_state("room-modal-session-tracker", cx, |_, _| (false, 0u64));
-        let now_open = room_member_modal.is_some();
+        let now_open = room_member_modal_open;
         let (was_open, cur_seq) = *room_modal_tracker.read(cx);
         let room_modal_gen = if now_open != was_open {
             room_modal_tracker.update(cx, |(prev_open, seq), _| {
@@ -740,13 +740,28 @@ impl Render for DesktopShell {
                 &palette,
                 cx,
             ),
-            PrimaryMode::Assets => render_assets_explorer_view(
-                &self.app_state,
-                &self.assets_search_input,
-                &palette,
-                window,
-                cx,
-            ),
+            PrimaryMode::Assets => {
+                let (sync_gen, expected_q) = {
+                    let a = &self.app_state.read(cx).store.assets;
+                    (a.search_sync_gen, a.search_query.clone())
+                };
+                let synced_gen =
+                    window.use_keyed_state("assets-search-sync-gen", cx, |_, _| 0u64);
+                if *synced_gen.read(cx) != sync_gen {
+                    synced_gen.update(cx, |g, _| *g = sync_gen);
+                    if self.assets_search_input.read(cx).value().as_str() != expected_q {
+                        self.assets_search_input
+                            .update(cx, |i, cx| i.set_value(expected_q, window, cx));
+                    }
+                }
+                render_assets_explorer_view(
+                    &self.app_state,
+                    &self.assets_search_input,
+                    &palette,
+                    window,
+                    cx,
+                )
+            }
         };
 
         let unified_top = use_unified_top_titlebar();
@@ -917,21 +932,12 @@ impl Render for DesktopShell {
         self.with_overlays(
             root_shell,
             overlays,
+            room_modal_gen,
             &palette,
             timeline_scroll_y,
             window,
             cx,
         )
-        .when_some(room_member_modal, |this, modal| {
-            this.child(crate::ui::room::render_room_member_modal(
-                &self.app_state,
-                &modal,
-                room_modal_gen,
-                &palette,
-                window,
-                cx,
-            ))
-        })
         // Mode-aware Floating Toast Stack (top-center of chat pane in Workspace, bottom-right on Secondary views)
         .when(!toasts.is_empty(), |this| {
             let win_insets = gpui_kit::component::window_paddings(window);

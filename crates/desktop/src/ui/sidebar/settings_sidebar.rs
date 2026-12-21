@@ -48,7 +48,7 @@ const CAPABILITY_ITEMS: &[SettingsNavEntry] = &[
     SettingsNavEntry {
         tab: SettingsTab::Modules,
         icon: LucideIcon::Cpu,
-        keywords: "modules plugins hot-plug harness m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 scaffold sandbox critic blackboard compressor 模块 插件 热插拔 脚手架 沙箱 盲审 黑板 压缩",
+        keywords: "modules plugins hot-plug harness m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 scaffold sandbox critic blackboard compressor frontier fact facts cloud asset assets graph topology 模块 插件 热插拔 脚手架 沙箱 盲审 黑板 压缩 事实云 资产 拓扑",
     },
 ];
 

@@ -426,6 +426,18 @@ impl DesktopStore {
             }
         }
         extra_env.extend(self.collect_web_research_env_vars());
+        let room_project = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| self.projects.iter().find(|p| p.id == t.project_id));
+        let asset_proj_root = room_project
+            .filter(|p| !p.is_remote())
+            .and_then(|p| crate::infra::git::resolve_existing_dir(&p.root_path));
+        let asset_proj_id = room_project.map(|p| p.id.as_str());
+        extra_env.extend(
+            self.collect_asset_space_env_vars(asset_proj_root.as_deref(), asset_proj_id),
+        );
         extra_env
     }
 }

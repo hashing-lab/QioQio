@@ -191,8 +191,8 @@ impl ModulePreset {
             ),
             Self::Full => tr(
                 locale,
-                "Enable all 13 M01–M13 modules including M08 Clean Critic blind review",
-                "开启全部 13 个 M01–M13 模块，包含 M08 洁净盲审与引文核验",
+                "Enable all M01–M16 modules (including M08 Clean Critic, M15 Fact Cloud & M16 Asset Space; excludes opt-in M14)",
+                "开启 M01–M16 全部核心与扩展模块（含 M08 洁净盲审、M15 事实云与 M16 资产空间；不含按需开启的 M14）",
             ),
             Self::SafetyOnly => tr(
                 locale,

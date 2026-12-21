@@ -7,6 +7,7 @@ use crate::state::{
     AttachmentPreviewTarget, DeleteConfirmTarget, DesktopStore, ModulesPopupTarget,
     PendingAgentSwitch, PendingUndoConfirm,
 };
+use crate::state::app_state::RoomMemberModalState;
 use crate::theme::DesktopPalette;
 use crate::ui::attachment_preview::render_attachment_preview_modal;
 use crate::ui::command_palette::render_command_palette;
@@ -40,6 +41,7 @@ pub(super) struct OverlayState {
     delete_confirm_modal: Option<DeleteConfirmTarget>,
     attachment_preview: Option<AttachmentPreviewTarget>,
     modules_popup_target: Option<ModulesPopupTarget>,
+    room_member_modal: Option<RoomMemberModalState>,
     pending_agent_switch: Option<PendingAgentSwitch>,
     pending_undo_confirm: Option<PendingUndoConfirm>,
 }
@@ -60,6 +62,7 @@ impl OverlayState {
             delete_confirm_modal: store.delete_confirm_modal.clone(),
             attachment_preview: store.attachment_preview.clone(),
             modules_popup_target: store.modules_popup_target.clone(),
+            room_member_modal: store.room_member_modal.clone(),
             pending_agent_switch: store.pending_agent_switch.clone(),
             pending_undo_confirm: store.pending_undo_confirm.clone(),
         }
@@ -67,10 +70,12 @@ impl OverlayState {
 }
 
 impl DesktopShell {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_overlays(
         &self,
         root: Div,
         overlays: OverlayState,
+        room_modal_gen: u64,
         palette: &DesktopPalette,
         timeline_scroll_y: f32,
         window: &mut Window,
@@ -90,6 +95,7 @@ impl DesktopShell {
             delete_confirm_modal,
             attachment_preview,
             modules_popup_target,
+            room_member_modal,
             pending_agent_switch,
             pending_undo_confirm,
         } = overlays;
@@ -222,6 +228,16 @@ impl DesktopShell {
                     &target,
                     timeline_scroll_y,
                     palette,
+                    cx,
+                ))
+            })
+            .when_some(room_member_modal, |this, modal| {
+                this.child(crate::ui::room::render_room_member_modal(
+                    &self.app_state,
+                    &modal,
+                    room_modal_gen,
+                    palette,
+                    window,
                     cx,
                 ))
             })

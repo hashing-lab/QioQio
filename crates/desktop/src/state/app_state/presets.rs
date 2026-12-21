@@ -602,6 +602,7 @@ impl DesktopStore {
         self.assets.scope = scope;
         self.assets.kind_filter = None;
         self.assets.search_query.clear();
+        self.assets.search_sync_gen = self.assets.search_sync_gen.wrapping_add(1);
         self.assets.view_mode = view_mode;
         self.assets.graph_subview = subview;
         self.assets.graph_state_filter = None;
@@ -652,10 +653,9 @@ impl DesktopStore {
         self.assets.global_dir_override = None;
         self.assets.project_dir_override = None;
         self.assets.session_dir_override = None;
-        self.assets.path_source_id = None;
-        self.assets.path_result = None;
-        self.assets.selected_asset_id = None;
-        self.assets.selected_detail = None;
+        self.assets.search_query.clear();
+        self.assets.search_sync_gen = self.assets.search_sync_gen.wrapping_add(1);
+        self.reset_assets_transient_selection();
         self.refresh_assets_snapshot();
     }
 }

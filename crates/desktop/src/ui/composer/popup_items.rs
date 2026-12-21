@@ -396,11 +396,13 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
             .iter()
             .map(|p| (p.clone(), String::new(), true))
             .collect()
-    } else {
+    } else if store.dev_mock_mode {
         mention_files_for(locale)
             .into_iter()
             .map(|(p, d)| (p.to_owned(), d.to_owned(), false))
             .collect()
+    } else {
+        Vec::new()
     };
     let asset_candidates = store.active_composer_asset_candidates();
     let file_count = raw_entries.len();
@@ -464,6 +466,7 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
         ));
     }
 
+    let mut asset_scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
     for (asset_idx, (scope, asset)) in asset_candidates.into_iter().enumerate() {
         let local_path = store
             .resolved_asset_dir(scope)
@@ -471,15 +474,23 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
         if let Some((score, item)) =
             score_asset_mention_item(scope, asset, local_path, prioritize_assets, asset_query)
         {
-            scored.push((score, file_count + asset_idx, item));
+            asset_scored.push((score, file_count + asset_idx, item));
         }
     }
 
-    if !query.is_empty() {
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    }
     let file_budget = MAX_MENTION_ITEMS.saturating_sub(member_items.len());
-    scored.truncate(file_budget);
+    if query.is_empty() {
+        // Reserve up to 8 visible slots for Assets on bare `@` so large repos (>= 50 files)
+        // never hide Session/Project/Global assets from quick discovery.
+        let asset_take = asset_scored.len().min(8).min(file_budget);
+        let file_take = file_budget.saturating_sub(asset_take);
+        scored.truncate(file_take);
+        scored.extend(asset_scored.into_iter().take(asset_take));
+    } else {
+        scored.extend(asset_scored);
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(file_budget);
+    }
     member_items.extend(scored.into_iter().map(|(_, _, item)| item));
     member_items.truncate(MAX_MENTION_ITEMS);
 

@@ -220,13 +220,24 @@ pub(super) fn with_shell_actions(
             }
         }))
         .on_action(cx.listener(|this, _: &FindInView, window, cx| {
-            if this.app_state.read(cx).store.primary_mode == PrimaryMode::CallTrace {
-                this.app_state.update(cx, |s, cx| {
-                    s.store.open_call_trace_search();
-                    cx.notify();
-                });
-                this.trace_search_input
-                    .update(cx, |i, cx| i.focus(window, cx));
+            match this.app_state.read(cx).store.primary_mode {
+                PrimaryMode::CallTrace => {
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.open_call_trace_search();
+                        cx.notify();
+                    });
+                    this.trace_search_input
+                        .update(cx, |i, cx| i.focus(window, cx));
+                }
+                PrimaryMode::Assets => {
+                    this.assets_search_input
+                        .update(cx, |i, cx| i.focus(window, cx));
+                }
+                PrimaryMode::Settings => {
+                    this.settings_search_input
+                        .update(cx, |i, cx| i.focus(window, cx));
+                }
+                _ => {}
             }
         }))
         .on_action(cx.listener(|this, _: &NewThread, _, cx| {
@@ -240,6 +251,28 @@ pub(super) fn with_shell_actions(
         .on_action(cx.listener(|this, _: &CycleWorkModeAction, _, cx| {
             if this.app_state.read(cx).store.command_palette_open {
                 // Let GPUI Kit's modal scope handle reverse Tab instead.
+                if this.app_state.read(cx).store.primary_mode == PrimaryMode::Assets {
+                    let handled = this.app_state.update(cx, |s, cx| {
+                        if s.store.assets.editing_asset_id.is_some() {
+                            s.store.cancel_editing_asset();
+                            cx.notify();
+                            true
+                        } else if s.store.assets.selected_asset_id.is_some() {
+                            s.store.select_asset(None);
+                            cx.notify();
+                            true
+                        } else if s.store.assets.path_source_id.is_some() {
+                            s.store.set_assets_path_source(None);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if handled {
+                        return;
+                    }
+                }
                 cx.propagate();
                 return;
             }
@@ -391,6 +424,28 @@ pub(super) fn with_shell_actions(
                         cx.notify();
                     });
                     return;
+                }
+                if this.app_state.read(cx).store.primary_mode == PrimaryMode::Assets {
+                    let handled = this.app_state.update(cx, |s, cx| {
+                        if s.store.assets.editing_asset_id.is_some() {
+                            s.store.cancel_editing_asset();
+                            cx.notify();
+                            true
+                        } else if s.store.assets.selected_asset_id.is_some() {
+                            s.store.select_asset(None);
+                            cx.notify();
+                            true
+                        } else if s.store.assets.path_source_id.is_some() {
+                            s.store.set_assets_path_source(None);
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if handled {
+                        return;
+                    }
                 }
                 cx.propagate();
                 return;
@@ -602,6 +657,7 @@ pub(super) fn with_shell_actions(
                         || store.attachment_preview.is_some()
                         || store.modules_popup_target.is_some()
                         || store.modules_active_popover.is_some()
+                        || store.room_member_modal.is_some()
                         || store.pending_agent_switch.is_some();
                     store.primary_mode == PrimaryMode::Workspace
                         && !any_modal

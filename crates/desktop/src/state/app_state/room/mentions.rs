@@ -24,7 +24,9 @@ pub(super) fn format_context_chip_header(chips: &[ContextChip]) -> String {
             }
             ContextChipKind::Asset => {
                 let clean = c.label.trim_start_matches('@');
-                if c.detail.is_empty() || c.detail == clean {
+                if !c.detail.is_empty() && is_image_path(&c.detail) {
+                    format!("Image {clean} ({})", c.detail)
+                } else if c.detail.is_empty() || c.detail == clean {
                     format!("@asset:{clean}")
                 } else {
                     format!("@asset:{clean} ({})", c.detail)

@@ -19,6 +19,7 @@ pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
         "m13_output_compressor" => LucideIcon::Minimize2,
         "m14_frontier_ledger" => LucideIcon::Compass,
         "m15_fact_cloud" => LucideIcon::Globe,
+        "m16_asset_space" => LucideIcon::Layers,
         _ => LucideIcon::Blocks,
     }
 }

@@ -1170,6 +1170,8 @@ fn render_inspectors_tab(
                         .bg(palette.bg_code)
                         .child(
                             v_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .gap_0p5()
                                 .child(
                                     div()
@@ -1474,6 +1476,7 @@ fn render_inspectors_tab(
                         .p_2()
                         .rounded_md()
                         .bg(palette.bg_code)
+                        .font_family(palette.mono_font_family)
                         .text_size(palette.fs(10.5))
                         .text_color(palette.text_secondary)
                         .child(toml_preview),

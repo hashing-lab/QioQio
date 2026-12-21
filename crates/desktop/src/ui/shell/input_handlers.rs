@@ -55,8 +55,16 @@ pub(super) fn subscribe_composer(
                 && !s.remote_access_modal_open
                 && !s.new_project_modal.open
                 && !s.feedback_modal.open
+                && !s.onboarding_open
+                && !s.add_provider_open
                 && !s.model_picker_open
                 && !s.context_popover_open
+                && s.room_member_modal.is_none()
+                && s.delete_confirm_modal.is_none()
+                && s.attachment_preview.is_none()
+                && s.pending_agent_switch.is_none()
+                && s.pending_undo_confirm.is_none()
+                && s.modules_popup_target.is_none()
         };
         if allow_popup_keys
             && handle_composer_popup_keystroke(

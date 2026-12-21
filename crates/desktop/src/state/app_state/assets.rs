@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use qioqio_assets::{
     AssetDetail, AssetGraphQuery, AssetGraphResult, AssetKind, AssetMatrixQuery,
@@ -68,6 +70,7 @@ pub struct AssetSpaceState {
     pub graph_state_filter: Option<LinkState>,
     pub graph_rel_filter: Option<String>,
     pub search_query: String,
+    pub search_sync_gen: u64,
     pub items: Vec<AssetRecord>,
     pub graph_snapshot: Option<AssetGraphResult>,
     pub matrix_snapshot: Option<AssetMatrixResult>,
@@ -97,6 +100,7 @@ impl Default for AssetSpaceState {
             graph_state_filter: None,
             graph_rel_filter: None,
             search_query: String::new(),
+            search_sync_gen: 0,
             items: Vec::new(),
             graph_snapshot: None,
             matrix_snapshot: None,
@@ -237,15 +241,22 @@ impl DesktopStore {
         }
     }
 
+    pub fn reset_assets_transient_selection(&mut self) {
+        self.assets.selected_asset_id = None;
+        self.assets.selected_detail = None;
+        self.assets.editing_asset_id = None;
+        self.assets.path_source_id = None;
+        self.assets.path_result = None;
+        self.assets.graph_hovered_node = None;
+        self.assets.graph_drag = GraphDragState::Idle;
+        self.assets.graph_node_offsets.clear();
+        self.assets.last_error = None;
+    }
+
     pub fn set_assets_scope(&mut self, scope: AssetScope) {
         if self.assets.scope != scope {
             self.assets.scope = scope;
-            self.assets.selected_asset_id = None;
-            self.assets.selected_detail = None;
-            self.assets.editing_asset_id = None;
-            self.assets.path_source_id = None;
-            self.assets.path_result = None;
-            self.assets.graph_hovered_node = None;
+            self.reset_assets_transient_selection();
             self.assets.graph_state_filter = None;
             self.assets.graph_rel_filter = None;
             self.assets.reset_graph_layout();
@@ -356,10 +367,18 @@ impl DesktopStore {
     ) -> Vec<(String, String)> {
         let mut vars = Vec::new();
         let resolved = AssetSpacePaths::resolve(project_root, project_id, None).ok();
-        if let Some(global_dir) = self
-            .assets
-            .global_dir_override
-            .as_deref()
+        // Never leak the isolated Developer Showcase temp sandbox overrides into live turns.
+        let ignore_overrides = self.is_asset_showcase_active();
+        let global_override = (!ignore_overrides)
+            .then_some(self.assets.global_dir_override.as_deref())
+            .flatten();
+        let project_override = (!ignore_overrides)
+            .then_some(self.assets.project_dir_override.as_deref())
+            .flatten();
+        let session_override = (!ignore_overrides)
+            .then_some(self.assets.session_dir_override.as_deref())
+            .flatten();
+        if let Some(global_dir) = global_override
             .or_else(|| resolved.as_ref().map(|p| p.global_dir.as_path()))
         {
             vars.push((
@@ -367,10 +386,7 @@ impl DesktopStore {
                 global_dir.display().to_string(),
             ));
         }
-        if let Some(project_dir) = self
-            .assets
-            .project_dir_override
-            .as_deref()
+        if let Some(project_dir) = project_override
             .or_else(|| resolved.as_ref().and_then(|p| p.project_dir.as_deref()))
         {
             vars.push((
@@ -378,7 +394,7 @@ impl DesktopStore {
                 project_dir.display().to_string(),
             ));
         }
-        if let Some(session_dir) = self.assets.session_dir_override.as_deref() {
+        if let Some(session_dir) = session_override {
             vars.push((
                 "QIOQIO_ASSET_SESSION_DIR".to_owned(),
                 session_dir.display().to_string(),
@@ -403,18 +419,14 @@ impl DesktopStore {
             self.assets.items.clear();
             self.assets.graph_snapshot = None;
             self.assets.matrix_snapshot = None;
-            self.assets.path_result = None;
-            self.assets.selected_detail = None;
-            self.assets.last_error = None;
+            self.reset_assets_transient_selection();
             return;
         };
         if !AssetSpacePaths::db_path(&dir).exists() {
             self.assets.items.clear();
             self.assets.graph_snapshot = None;
             self.assets.matrix_snapshot = None;
-            self.assets.path_result = None;
-            self.assets.selected_detail = None;
-            self.assets.last_error = None;
+            self.reset_assets_transient_selection();
             return;
         }
         let query = AssetQuery {
@@ -443,15 +455,31 @@ impl DesktopStore {
             Ok((items, graph, matrix))
         }) {
             Ok((items, graph, matrix)) => {
+                let valid_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+                if self
+                    .assets
+                    .path_source_id
+                    .as_deref()
+                    .is_some_and(|src| !valid_ids.contains(src))
+                {
+                    self.assets.path_source_id = None;
+                    self.assets.path_result = None;
+                }
+                let keep_id = self
+                    .assets
+                    .selected_asset_id
+                    .clone()
+                    .filter(|id| valid_ids.contains(id.as_str()));
                 self.assets.items = items;
                 self.assets.graph_snapshot = Some(graph);
                 self.assets.matrix_snapshot = Some(matrix);
                 self.assets.last_error = None;
-                let keep_id = self.assets.selected_asset_id.clone();
                 if let Some(id) = keep_id {
                     self.select_asset(Some(id));
                 } else {
+                    self.assets.selected_asset_id = None;
                     self.assets.selected_detail = None;
+                    self.assets.editing_asset_id = None;
                     self.assets.path_result = None;
                 }
             }
@@ -474,6 +502,7 @@ impl DesktopStore {
         let Some(id) = asset_id else {
             self.assets.selected_detail = None;
             self.assets.editing_asset_id = None;
+            self.assets.path_result = None;
             return;
         };
         let scope = self.assets.scope;
@@ -641,6 +670,11 @@ impl DesktopStore {
                 if self.assets.editing_asset_id.as_deref() == Some(asset_id) {
                     self.assets.editing_asset_id = None;
                 }
+                if self.assets.path_source_id.as_deref() == Some(asset_id) {
+                    self.assets.path_source_id = None;
+                    self.assets.path_result = None;
+                }
+                self.assets.graph_node_offsets.remove(asset_id);
                 self.refresh_assets_snapshot();
                 self.push_toast(
                     ToastLevel::Info,
@@ -953,7 +987,29 @@ impl DesktopStore {
 
     #[must_use]
     pub fn active_composer_asset_candidates(&self) -> Vec<(AssetScope, AssetRecord)> {
-        let mut out = Vec::new();
+        #[derive(Clone, PartialEq, Eq)]
+        struct ScopeStamp {
+            scope: AssetScope,
+            dir: PathBuf,
+            db_mtime: Option<SystemTime>,
+            db_len: u64,
+            wal_mtime: Option<SystemTime>,
+            wal_len: u64,
+        }
+        struct CacheEntry {
+            stamps: Vec<ScopeStamp>,
+            candidates: Vec<(AssetScope, AssetRecord)>,
+        }
+        static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
+
+        fn file_stamp(path: &Path) -> (Option<SystemTime>, u64) {
+            match std::fs::metadata(path) {
+                Ok(m) => (m.modified().ok(), m.len()),
+                Err(_) => (None, 0),
+            }
+        }
+
+        let mut stamps = Vec::with_capacity(3);
         let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
         for scope in [AssetScope::Session, AssetScope::Project, AssetScope::Global] {
             let Some(dir) = self.resolved_asset_dir(scope) else {
@@ -963,16 +1019,46 @@ impl DesktopStore {
             if !seen_dirs.insert(canonical_or_raw) {
                 continue;
             }
-            if !AssetSpacePaths::db_path(&dir).exists() {
+            let db_path = AssetSpacePaths::db_path(&dir);
+            if !db_path.exists() {
                 continue;
             }
-            if let Ok(store) = AssetStore::open(&dir, scope)
+            let wal_path = db_path.with_extension("db-wal");
+            let (db_mtime, db_len) = file_stamp(&db_path);
+            let (wal_mtime, wal_len) = file_stamp(&wal_path);
+            stamps.push(ScopeStamp {
+                scope,
+                dir,
+                db_mtime,
+                db_len,
+                wal_mtime,
+                wal_len,
+            });
+        }
+
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.as_ref()
+            && entry.stamps == stamps
+        {
+            return entry.candidates.clone();
+        }
+
+        let mut out = Vec::new();
+        for st in &stamps {
+            if let Ok(store) = AssetStore::open(&st.dir, st.scope)
                 && let Ok(records) = store.list(None, None, 100)
             {
                 for rec in records {
-                    out.push((scope, rec));
+                    out.push((st.scope, rec));
                 }
             }
+        }
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CacheEntry {
+                stamps,
+                candidates: out.clone(),
+            });
         }
         out
     }
@@ -1311,5 +1397,25 @@ mod tests {
             "QIOQIO_ASSETS_PROJECT_DIR".to_owned(),
             custom_proj.display().to_string(),
         )));
+
+        // Active Dev Showcase temp sandbox overrides must NEVER leak into live harness env vars.
+        let showcase_root = temp.path().join("qioqio-dev-asset-showcase-9999");
+        store.assets.global_dir_override = Some(showcase_root.join("global"));
+        store.assets.project_dir_override = Some(showcase_root.join("project"));
+        store.assets.session_dir_override = Some(showcase_root.join("session"));
+        assert!(store.is_asset_showcase_active());
+        let vars_showcase = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
+        assert!(
+            !vars_showcase
+                .iter()
+                .any(|(k, _)| k == "QIOQIO_ASSET_SESSION_DIR"),
+            "showcase sandbox must not export QIOQIO_ASSET_SESSION_DIR into live turns"
+        );
+        let proj_live = vars_showcase
+            .iter()
+            .find(|(k, _)| k == "QIOQIO_ASSETS_PROJECT_DIR")
+            .map(|(_, v)| PathBuf::from(v))
+            .expect("real project asset dir resolved during showcase");
+        assert_eq!(proj_live, repo.join(".qioqio/assets"));
     }
 }

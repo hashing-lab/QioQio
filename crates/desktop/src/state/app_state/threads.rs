@@ -63,6 +63,11 @@ impl DesktopStore {
             self.pending_scroll_to_bottom = true;
             self.pending_restore_scroll_y = None;
             self.sync_terminal_cwd_to_active_project();
+            if !self.is_asset_showcase_active()
+                && self.assets.scope != qioqio_assets::AssetScope::Global
+            {
+                self.reset_assets_transient_selection();
+            }
             self.refresh_local_skills();
             self.refresh_db_stats();
         }

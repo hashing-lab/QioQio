@@ -161,6 +161,13 @@ impl DesktopStore {
                         }
                     }
                 }
+                if entry.title == "asset_write"
+                    && entry.status == ToolStatus::Success
+                    && self.primary_mode == PrimaryMode::Assets
+                    && !self.is_asset_showcase_active()
+                {
+                    self.refresh_assets_snapshot();
+                }
                 if entry.title == "switch_scenario"
                     && entry.status == ToolStatus::Success
                     && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)
@@ -348,6 +355,9 @@ impl DesktopStore {
                     self.reconcile_thread_projection_from_runtime(&thread_id);
                 }
                 self.research_ui.invalidate();
+                if self.primary_mode == PrimaryMode::Assets && !self.is_asset_showcase_active() {
+                    self.refresh_assets_snapshot();
+                }
                 self.maybe_auto_open_deep_research_report(&thread_id);
                 self.refresh_db_stats();
             }

@@ -84,18 +84,27 @@ fn popup_header_meta(
     kind: ComposerPopupKind,
     is_room: bool,
     has_real_files: bool,
+    has_assets: bool,
     has_commits: bool,
     locale: Locale,
 ) -> (LucideIcon, &'static str, &'static str) {
     match kind {
         ComposerPopupKind::MentionFile if is_room => (
             LucideIcon::AtSign,
-            tr(locale, "Room Members & Files", "房间成员与文件"),
+            if has_assets {
+                tr(locale, "Room, Files & Assets", "房间成员、文件与资产")
+            } else {
+                tr(locale, "Room Members & Files", "房间成员与文件")
+            },
             "@",
         ),
         ComposerPopupKind::MentionFile => (
             LucideIcon::FileCode,
-            if has_real_files {
+            if has_assets && has_real_files {
+                tr(locale, "Files & Assets", "工作区文件与资产")
+            } else if has_assets {
+                tr(locale, "Assets", "资产")
+            } else if has_real_files {
                 tr(locale, "Workspace Files", "工作区文件")
             } else {
                 tr(locale, "Files", "文件")
@@ -401,6 +410,7 @@ pub(super) fn render_composer_popup(
     let has_commits = !store.recent_git_commits.is_empty();
 
     let catalog = build_popup_items(store, kind, &query, locale);
+    let has_assets = catalog.items.iter().any(|i| i.id.starts_with("ma-"));
     let item_count = catalog.items.len();
     let selected = if item_count == 0 {
         0
@@ -409,7 +419,7 @@ pub(super) fn render_composer_popup(
     };
 
     let (header_icon, header_title, trigger_sym) =
-        popup_header_meta(kind, is_room, has_real_files, has_commits, locale);
+        popup_header_meta(kind, is_room, has_real_files, has_assets, has_commits, locale);
 
     let counter_text = if item_count == 0 {
         format!("0 / {}", catalog.total_available)
@@ -541,7 +551,11 @@ pub(super) fn render_composer_popup(
                         .gap(px(2.0))
                         .child(bubble_divider(palette))
                         .child(bubble_section_heading(
-                            tr(locale, "Workspace Files", "工作区文件"),
+                            if has_assets {
+                                tr(locale, "Files & Assets", "文件与资产")
+                            } else {
+                                tr(locale, "Workspace Files", "工作区文件")
+                            },
                             palette,
                         ))
                         .child(row)
