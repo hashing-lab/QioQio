@@ -187,36 +187,40 @@ pub(super) fn render_asset_edit_form(
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(pal.fonts.micro)
                             .text_color(pal.text_muted)
                             .child(tr(
                                 locale,
-                                "Mark as Secret (locks to current scope)",
+                                "Mark as Secret (locks to scope)",
                                 "标记为机密（仅限当前作用域，不可撤销）",
                             )),
                     )
                     .child(
-                        action_button(
-                            "assets-edit-secret-toggle",
-                            if mark_secret {
-                                tr(locale, "Secret", "已标记机密")
-                            } else {
-                                tr(locale, "Normal", "普通")
-                            },
-                            if mark_secret {
-                                ControlTone::Danger
-                            } else {
-                                ControlTone::Secondary
-                            },
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            secret_toggle_state.update(cx, |v, cx| {
-                                *v = !*v;
-                                cx.notify();
-                            });
-                        }),
+                        div().flex_shrink_0().child(
+                            action_button(
+                                "assets-edit-secret-toggle",
+                                if mark_secret {
+                                    tr(locale, "Secret", "已标记机密")
+                                } else {
+                                    tr(locale, "Normal", "普通")
+                                },
+                                if mark_secret {
+                                    ControlTone::Danger
+                                } else {
+                                    ControlTone::Secondary
+                                },
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                secret_toggle_state.update(cx, |v, cx| {
+                                    *v = !*v;
+                                    cx.notify();
+                                });
+                            }),
+                        ),
                     ),
             )
         })

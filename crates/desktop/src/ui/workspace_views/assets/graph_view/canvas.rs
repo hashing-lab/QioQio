@@ -1057,11 +1057,15 @@ pub(super) fn render_topology_canvas(
                                                 .text_size(pal.fonts.micro)
                                                 .text_color(pal.text_muted)
                                                 .truncate()
-                                                .child(format!(
-                                                    "L{} · {}",
-                                                    node.depth,
-                                                    kind_label(node.kind, locale)
-                                                )),
+                                                .child(if is_src || is_dst {
+                                                    format!("L{}", node.depth)
+                                                } else {
+                                                    format!(
+                                                        "L{} · {}",
+                                                        node.depth,
+                                                        kind_label(node.kind, locale)
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             h_flex()

@@ -34,120 +34,150 @@ fn render_selected_edge_inspector(
     let dst_id = edge.dst_id.clone();
     let del_id = edge.id.clone();
 
-    h_flex()
+    v_flex()
         .id("assets-graph-edge-inspector")
         .w_full()
-        .px_3()
-        .py_2()
-        .gap_2()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
+        .px_2p5()
+        .py_1p5()
+        .gap_1()
         .rounded_lg()
         .bg(pal.bg_surface)
         .border_1()
         .border_color(pal.accent.opacity(0.45))
+        // Row 1: Endpoint chain + note + close
         .child(
             h_flex()
-                .flex_1()
-                .min_w_0()
+                .w_full()
                 .items_center()
+                .justify_between()
                 .gap_1p5()
-                .flex_wrap()
                 .child(
-                    div()
-                        .id("assets-edge-insp-src")
-                        .cursor_pointer()
-                        .text_size(pal.fonts.xs)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.accent)
-                        .on_click(move |_, _, cx| {
-                            let id = src_id.clone();
-                            st_src.update(cx, |s, cx| {
-                                s.store.select_asset(Some(id));
-                                cx.notify();
-                            });
-                        })
-                        .child(src_title),
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("assets-edge-insp-src")
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_size(pal.fonts.xs)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent)
+                                .on_click(move |_, _, cx| {
+                                    let id = src_id.clone();
+                                    st_src.update(cx, |s, cx| {
+                                        s.store.select_asset(Some(id));
+                                        cx.notify();
+                                    });
+                                })
+                                .child(src_title),
+                        )
+                        .child(badge_pill(&edge.rel, pal.text_primary, pal.bg_canvas, &pal))
+                        .child(
+                            Icon::new(LucideIcon::ArrowRight)
+                                .size(pal.icon(11.0))
+                                .text_color(pal.text_muted),
+                        )
+                        .child(
+                            div()
+                                .id("assets-edge-insp-dst")
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .text_size(pal.fonts.xs)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent)
+                                .on_click(move |_, _, cx| {
+                                    let id = dst_id.clone();
+                                    st_dst.update(cx, |s, cx| {
+                                        s.store.select_asset(Some(id));
+                                        cx.notify();
+                                    });
+                                })
+                                .child(dst_title),
+                        )
+                        .child(badge_pill(
+                            link_state_label(edge.state, locale),
+                            state_fg,
+                            state_bg,
+                            &pal,
+                        ))
+                        .when(!edge.note.trim().is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(edge.note.clone()),
+                            )
+                        }),
                 )
-                .child(badge_pill(&edge.rel, pal.text_primary, pal.bg_canvas, &pal))
                 .child(
-                    Icon::new(LucideIcon::ArrowRight)
-                        .size(pal.icon(11.0))
-                        .text_color(pal.text_muted),
-                )
-                .child(
-                    div()
-                        .id("assets-edge-insp-dst")
-                        .cursor_pointer()
-                        .text_size(pal.fonts.xs)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.accent)
-                        .on_click(move |_, _, cx| {
-                            let id = dst_id.clone();
-                            st_dst.update(cx, |s, cx| {
-                                s.store.select_asset(Some(id));
-                                cx.notify();
-                            });
-                        })
-                        .child(dst_title),
-                )
-                .child(badge_pill(
-                    link_state_label(edge.state, locale),
-                    state_fg,
-                    state_bg,
-                    &pal,
-                ))
-                .when(!edge.note.trim().is_empty(), |row| {
-                    row.child(
-                        div()
-                            .text_size(pal.fonts.micro)
-                            .text_color(pal.text_muted)
-                            .truncate()
-                            .child(edge.note.clone()),
+                    icon_button(
+                        "assets-edge-insp-close",
+                        LucideIcon::X,
+                        ControlSize::Compact,
+                        palette,
                     )
-                }),
+                    .on_click(move |_, _, cx| {
+                        st_close.update(cx, |s, cx| {
+                            s.store.assets.graph_selected_link_id = None;
+                            cx.notify();
+                        });
+                    }),
+                ),
         )
+        // Row 2: One-click state toggles + Unlink
         .child(
             h_flex()
-                .flex_shrink_0()
+                .w_full()
                 .items_center()
+                .justify_between()
                 .gap_1()
-                .flex_wrap()
-                .children(
-                    [
-                        LinkState::Verified,
-                        LinkState::Discovered,
-                        LinkState::Untested,
-                        LinkState::Failed,
-                        LinkState::Obsolete,
-                    ]
-                    .into_iter()
-                    .map(|next_st| {
-                        let active = edge.state == next_st;
-                        let st_upd = app_state.clone();
-                        let lid = edge.id.clone();
-                        action_button(
-                            ElementId::Name(
-                                format!("assets-edge-state-{}", next_st.as_str()).into(),
-                            ),
-                            link_state_label(next_st, locale),
-                            if active {
-                                ControlTone::Primary
-                            } else {
-                                ControlTone::Ghost
-                            },
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let id = lid.clone();
-                            st_upd.update(cx, |s, cx| {
-                                let _ = s.store.update_asset_link_state(&id, next_st);
-                                cx.notify();
-                            });
-                        })
-                    }),
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(
+                            [
+                                LinkState::Verified,
+                                LinkState::Discovered,
+                                LinkState::Untested,
+                                LinkState::Failed,
+                                LinkState::Obsolete,
+                            ]
+                            .into_iter()
+                            .map(|next_st| {
+                                let active = edge.state == next_st;
+                                let st_upd = app_state.clone();
+                                let lid = edge.id.clone();
+                                action_button(
+                                    ElementId::Name(
+                                        format!("assets-edge-state-{}", next_st.as_str()).into(),
+                                    ),
+                                    link_state_label(next_st, locale),
+                                    if active {
+                                        ControlTone::Primary
+                                    } else {
+                                        ControlTone::Ghost
+                                    },
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let id = lid.clone();
+                                    st_upd.update(cx, |s, cx| {
+                                        let _ = s.store.update_asset_link_state(&id, next_st);
+                                        cx.notify();
+                                    });
+                                })
+                            }),
+                        ),
                 )
                 .child(
                     action_button(
@@ -161,20 +191,6 @@ fn render_selected_edge_inspector(
                         let id = del_id.clone();
                         st_del.update(cx, |s, cx| {
                             let _ = s.store.delete_asset_link(&id);
-                            cx.notify();
-                        });
-                    }),
-                )
-                .child(
-                    icon_button(
-                        "assets-edge-insp-close",
-                        LucideIcon::X,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .on_click(move |_, _, cx| {
-                        st_close.update(cx, |s, cx| {
-                            s.store.assets.graph_selected_link_id = None;
                             cx.notify();
                         });
                     }),
