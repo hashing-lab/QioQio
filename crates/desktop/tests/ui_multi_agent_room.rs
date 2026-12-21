@@ -602,3 +602,45 @@ fn inline_thread_rename_in_header_and_sidebar_locks_against_ai_overwrites(
         gpui_kit::ElementId::Name(format!("wb-rename-input-recent-{tid}").into()),
     );
 }
+
+#[gpui_kit::test]
+fn composer_plus_button_opens_add_context_and_capabilities_popover(cx: &mut TestAppContext) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    driver.assert_visible(cx, "cmp-attach-btn");
+    driver.assert_absent(cx, "cmp-add-context-menu");
+
+    // Clicking `+` opens the structured Add Context & Capabilities menu instead of a raw file dialog.
+    driver.click(cx, "cmp-attach-btn");
+    for id in [
+        "cmp-add-context-menu",
+        "cmp-add-files",
+        "cmp-add-folder",
+        "cmp-add-mention",
+        "cmp-add-skill",
+        "cmp-add-command",
+        "cmp-add-pr",
+        "cmp-add-research",
+        "cmp-add-room",
+        "cmp-add-modules",
+        "cmp-add-extensions",
+    ] {
+        driver.assert_visible(cx, id);
+    }
+
+    // Clicking "Mentions" dismisses the menu, inserts `@`, and opens the `@` autocomplete popup.
+    driver.click(cx, "cmp-add-mention");
+    driver.assert_absent(cx, "cmp-add-context-menu");
+    assert_eq!(driver.composer_text(cx), "@");
+    assert_eq!(
+        driver.store_read(cx, |s| s.composer_popup),
+        Some(qioqio_desktop::state::ComposerPopupKind::MentionFile)
+    );
+
+    // Clicking `+` -> "Deep Research" toggles Deep Research mode cleanly.
+    driver.click(cx, "cmp-attach-btn");
+    driver.click(cx, "cmp-add-research");
+    assert_eq!(
+        driver.store_read(cx, |s| s.active_research_tier()),
+        qioqio_desktop::domain::ResearchTier::Deep
+    );
+}

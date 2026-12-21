@@ -28,6 +28,7 @@ use crate::ui::messages_timeline::{CHAT_MAX_WIDTH, compute_chat_column_gutters};
 use crate::ui::motion;
 use crate::ui::popover::FloatingPopover;
 
+mod add_context_menu;
 pub(crate) mod attachments;
 mod context_ring;
 mod model_catalog;
@@ -41,6 +42,7 @@ mod queue_tray;
 mod workspace_shelf;
 
 pub(crate) use paste::expanded_paste_text;
+use add_context_menu::build_add_context_popover;
 use attachments::render_composer_attachments;
 use context_ring::*;
 pub use model_catalog::{
@@ -240,7 +242,24 @@ pub fn render_composer(
         WorkMode::Auto => t(locale, UiText::ComposerModeAuto),
     };
 
-    let st_attach = app_state.clone();
+    let skills_count = store.local_skills.len();
+    let session_mod_overrides = store
+        .active_thread()
+        .map_or(0, |t| t.module_overrides.len());
+    let room_member_count = store
+        .active_thread()
+        .map_or(0, |t| t.room_participants().len());
+    let add_context_popover = build_add_context_popover(
+        app_state,
+        composer_input,
+        room_member_count > 1,
+        room_member_count,
+        skills_count,
+        research_tier,
+        session_mod_overrides,
+        locale,
+        *palette,
+    );
     let st_drop = app_state.clone();
     let drop_accent = palette.accent;
     let drop_accent_soft = palette.accent_soft;
@@ -735,74 +754,7 @@ pub fn render_composer(
                                         .min_w_0()
                                         .items_center()
                                         .gap_1()
-                                        .child(
-                                            icon_button(
-                                                "cmp-attach-btn",
-                                                LucideIcon::Plus,
-                                                ControlSize::Compact,
-                                                palette,
-                                            )
-                                            .tooltip(tr(
-                                                locale,
-                                                "Attach files or images (or drag & drop here)",
-                                                "附加文件或图片（也支持直接拖入输入框）",
-                                            ))
-                                            .on_click(move |_, _, cx| {
-                                                    let draft_thread = st_attach.read(cx).store.active_thread_id.clone();
-                                                    let rx = cx.prompt_for_paths(PathPromptOptions {
-                                                        files: true,
-                                                        directories: false,
-                                                        multiple: true,
-                                                        prompt: Some(
-                                                            tr(
-                                                                locale,
-                                                                "Select files to attach",
-                                                                "选择要附加的文件",
-                                                            )
-                                                            .into(),
-                                                        ),
-                                                    });
-                                                    let weak = st_attach.downgrade();
-                                                    cx.spawn(async move |cx| match rx.await {
-                                                        Ok(Ok(Some(paths))) => {
-                                                            let _ = weak.update(cx, |s, cx| {
-                                                                let added = s.store.add_composer_files_for_draft(draft_thread, &paths);
-                                                                if added > 0 {
-                                                                    s.store.push_toast(
-                                                                        ToastLevel::Success,
-                                                                        match locale {
-                                                                            Locale::EnUs => format!(
-                                                                                "Attached {added} item(s)"
-                                                                            ),
-                                                                            Locale::ZhCn => format!(
-                                                                                "已添加 {added} 个附件"
-                                                                            ),
-                                                                        },
-                                                                        None,
-                                                                    );
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        }
-                                                        Ok(Err(err)) => {
-                                                            let _ = weak.update(cx, |s, cx| {
-                                                                s.store.push_toast(
-                                                                    ToastLevel::Error,
-                                                                    tr(
-                                                                        locale,
-                                                                        "File picker unavailable",
-                                                                        "文件选择器不可用",
-                                                                    ),
-                                                                    Some(err.to_string()),
-                                                                );
-                                                                cx.notify();
-                                                            });
-                                                        }
-                                                        _ => {}
-                                                    })
-                                                    .detach();
-                                                }),
-                                        )
+                                        .child(add_context_popover)
                                         .when(!is_room_thread, |row| row.child(backend_popover))
                                         .when_some(room_target_popover, gpui_kit::ParentElement::child)
                                         .child(mode_popover)
