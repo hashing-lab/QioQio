@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{ObjectFit, StyledImage as _, img};
-use qioqio_assets::{AssetKind, AssetRecord, Sensitivity, StorageMode};
+use gpui_kit::{ClipboardItem, MouseButton, ObjectFit, StyledImage as _, img};
+use qioqio_assets::{AssetKind, AssetRecord, AssetScope, Sensitivity, StorageMode};
 
 use super::super::*;
 use super::{badge_pill, kind_icon, kind_label, storage_mode_label};
-use crate::state::AssetViewMode;
+use crate::state::{AssetViewMode, DeleteConfirmTarget};
 use crate::ui::composer::attachments::{format_file_size, sniff_image_dimensions};
+use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 
 fn is_renderable_image_asset(rec: &AssetRecord, local_path: Option<&PathBuf>) -> bool {
     let is_img = rec.kind == AssetKind::Image
@@ -141,6 +142,239 @@ fn render_sensitivity_and_storage_badges(
     badges
 }
 
+fn build_asset_context_menu(
+    app_state: &Entity<AppState>,
+    rec: &AssetRecord,
+    local_path: Option<PathBuf>,
+    locale: Locale,
+) -> ContextMenuBuilder {
+    let rec_insert = rec.clone();
+    let path_insert = local_path.clone();
+    let st_insert = app_state.clone();
+    let id_edit = rec.id.clone();
+    let st_edit = app_state.clone();
+
+    let mut menu = ContextMenuBuilder::new("asset-item-menu")
+        .item(
+            "asset-ctx-insert",
+            tr(locale, "Reference in chat", "引用到对话"),
+            Some(LucideIcon::MessageSquare),
+            move |_, cx| {
+                let rec = rec_insert.clone();
+                let path = path_insert.clone();
+                st_insert.update(cx, |s, cx| {
+                    s.store.add_composer_asset_chip(&rec, path.as_deref());
+                    s.store.close_assets_explorer();
+                    let loc = s.store.active_locale();
+                    s.store.push_toast(
+                        ToastLevel::Success,
+                        tr(loc, "Attached asset reference to composer", "已将资产引用添加到输入框"),
+                        Some(rec.title),
+                    );
+                    cx.notify();
+                });
+            },
+        )
+        .item(
+            "asset-ctx-edit",
+            tr(locale, "Edit / Rename…", "编辑 / 重命名…"),
+            Some(LucideIcon::Pencil),
+            move |_, cx| {
+                let id = id_edit.clone();
+                st_edit.update(cx, |s, cx| {
+                    s.store.start_editing_asset(&id);
+                    cx.notify();
+                });
+            },
+        );
+
+    if let Some(path) = local_path {
+        let path_copy = path.display().to_string();
+        let st_copy = app_state.clone();
+        let path_open = path.clone();
+        let st_open = app_state.clone();
+        let path_reveal = path;
+        let st_reveal = app_state.clone();
+        menu = menu
+            .item(
+                "asset-ctx-copy-path",
+                tr(locale, "Copy path", "复制路径"),
+                Some(LucideIcon::Copy),
+                move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                    st_copy.update(cx, |s, cx| {
+                        let loc = s.store.active_locale();
+                        s.store.push_toast(
+                            ToastLevel::Info,
+                            tr(loc, "Copied asset path", "已复制资产路径"),
+                            Some(path_copy.clone()),
+                        );
+                        cx.notify();
+                    });
+                },
+            )
+            .item(
+                "asset-ctx-open",
+                tr(locale, "Open file", "打开文件"),
+                Some(LucideIcon::ArrowUpRight),
+                move |_, cx| {
+                    let p = path_open.clone();
+                    st_open.update(cx, |s, cx| {
+                        s.store.open_asset_externally(&p);
+                        cx.notify();
+                    });
+                },
+            )
+            .item(
+                "asset-ctx-reveal",
+                tr(locale, "Reveal in folder", "在文件夹中显示"),
+                Some(LucideIcon::FolderOpen),
+                move |_, cx| {
+                    let p = path_reveal.clone();
+                    st_reveal.update(cx, |s, cx| {
+                        s.store.reveal_asset_in_folder(&p);
+                        cx.notify();
+                    });
+                },
+            );
+    } else if let Some(text) = rec
+        .inline_text
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!rec.summary.trim().is_empty()).then_some(rec.summary.as_str()))
+    {
+        let text_copy = text.to_owned();
+        let st_copy = app_state.clone();
+        menu = menu.item(
+            "asset-ctx-copy-content",
+            tr(locale, "Copy content", "复制内容"),
+            Some(LucideIcon::Copy),
+            move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
+                st_copy.update(cx, |s, cx| {
+                    let loc = s.store.active_locale();
+                    s.store.push_toast(
+                        ToastLevel::Info,
+                        tr(loc, "Copied asset content", "已复制资产内容"),
+                        None,
+                    );
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    let next_scope = match rec.scope {
+        AssetScope::Session => Some(AssetScope::Project),
+        AssetScope::Project => Some(AssetScope::Global),
+        AssetScope::Global => None,
+    };
+    if let Some(target_scope) = next_scope
+        && rec.sensitivity != Sensitivity::Secret
+    {
+        let source_scope = rec.scope;
+        let id_promote = rec.id.clone();
+        let st_promote = app_state.clone();
+        let label = match target_scope {
+            AssetScope::Project => tr(locale, "Promote to project", "提升至项目"),
+            AssetScope::Global => tr(locale, "Promote to global", "提升至全局"),
+            AssetScope::Session => tr(locale, "Promote", "提升"),
+        };
+        menu = menu.item(
+            "asset-ctx-promote",
+            label,
+            Some(LucideIcon::ArrowUpRight),
+            move |_, cx| {
+                let id = id_promote.clone();
+                st_promote.update(cx, |s, cx| {
+                    let _ = s.store.promote_asset_by_id(source_scope, &id, target_scope);
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    let del_target = DeleteConfirmTarget::Asset {
+        id: rec.id.clone(),
+        title: rec.title.clone(),
+        scope: rec.scope,
+        storage_mode: rec.storage_mode,
+    };
+    let st_del = app_state.clone();
+    menu.separator().danger_item(
+        "asset-ctx-delete",
+        tr(locale, "Delete asset", "删除资产"),
+        Some(LucideIcon::Trash),
+        move |_, cx| {
+            let target = del_target.clone();
+            st_del.update(cx, |s, cx| {
+                s.store.delete_confirm_modal = Some(target);
+                cx.notify();
+            });
+        },
+    )
+}
+
+fn render_asset_quick_actions(
+    app_state: &Entity<AppState>,
+    rec: &AssetRecord,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let id_edit = rec.id.clone();
+    let st_edit = app_state.clone();
+    let del_target = DeleteConfirmTarget::Asset {
+        id: rec.id.clone(),
+        title: rec.title.clone(),
+        scope: rec.scope,
+        storage_mode: rec.storage_mode,
+    };
+    let st_del = app_state.clone();
+
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_0p5()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            icon_button(
+                ElementId::Name(format!("asset-edit-{}", rec.id).into()),
+                LucideIcon::Pencil,
+                ControlSize::Compact,
+                palette,
+            )
+            .tooltip(tr(locale, "Edit / Rename", "编辑 / 重命名"))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let id = id_edit.clone();
+                st_edit.update(cx, |s, cx| {
+                    s.store.start_editing_asset(&id);
+                    cx.notify();
+                });
+            }),
+        )
+        .child(
+            icon_button(
+                ElementId::Name(format!("asset-delete-{}", rec.id).into()),
+                LucideIcon::Trash,
+                ControlSize::Compact,
+                palette,
+            )
+            .tooltip(tr(locale, "Delete asset", "删除资产"))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let target = del_target.clone();
+                st_del.update(cx, |s, cx| {
+                    s.store.delete_confirm_modal = Some(target);
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element()
+}
+
 fn render_asset_card(
     app_state: &Entity<AppState>,
     rec: &AssetRecord,
@@ -152,6 +386,9 @@ fn render_asset_card(
     let pal = *palette;
     let id_click = rec.id.clone();
     let st_sel = app_state.clone();
+    let st_ctx = app_state.clone();
+    let rec_ctx = rec.clone();
+    let path_ctx = local_path.clone();
     let summary_preview: String = rec.summary.chars().take(120).collect();
     let summary_disp = if rec.summary.chars().count() > 120 {
         format!("{summary_preview}…")
@@ -190,11 +427,16 @@ fn render_asset_card(
                 cx.notify();
             });
         })
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            let menu = build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale);
+            open_context_menu(&st_ctx, ev.position, menu, window, cx);
+        })
         .child(
             h_flex()
                 .w_full()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
                 .child(render_asset_thumbnail(rec, local_path, 40.0, &pal))
                 .child(
                     v_flex()
@@ -217,7 +459,8 @@ fn render_asset_card(
                                 .truncate()
                                 .child(size_text),
                         ),
-                ),
+                )
+                .child(render_asset_quick_actions(app_state, rec, locale, palette)),
         )
         .when(!summary_disp.trim().is_empty(), |col| {
             col.child(
@@ -271,6 +514,9 @@ fn render_asset_list_row(
     let pal = *palette;
     let id_click = rec.id.clone();
     let st_sel = app_state.clone();
+    let st_ctx = app_state.clone();
+    let rec_ctx = rec.clone();
+    let path_ctx = local_path.clone();
     let size_text = if rec.size_bytes > 0 {
         format_file_size(rec.size_bytes)
     } else {
@@ -304,6 +550,11 @@ fn render_asset_list_row(
                 s.store.select_asset(Some(id));
                 cx.notify();
             });
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            let menu = build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale);
+            open_context_menu(&st_ctx, ev.position, menu, window, cx);
         })
         .child(render_asset_thumbnail(rec, local_path, 28.0, &pal))
         .child(
@@ -349,7 +600,8 @@ fn render_asset_list_row(
                         .text_size(pal.fonts.micro)
                         .text_color(pal.text_muted)
                         .child(size_text),
-                ),
+                )
+                .child(render_asset_quick_actions(app_state, rec, locale, palette)),
         )
         .test_support()
         .into_any_element()

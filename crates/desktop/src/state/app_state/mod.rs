@@ -78,6 +78,12 @@ pub enum DeleteConfirmTarget {
     Provider { id: String, name: String },
     Subscription { id: String, label: String },
     Project { id: ProjectId, name: String, thread_count: usize },
+    Asset {
+        id: String,
+        title: String,
+        scope: qioqio_assets::AssetScope,
+        storage_mode: qioqio_assets::StorageMode,
+    },
     ResetConfig,
     RestoreProxy,
 }

@@ -494,3 +494,90 @@ fn ui_assets_insert_into_chat_and_composer_asset_mention(cx: &mut TestAppContext
     assert!(prompt.contains("@asset:Runbook Spec (session | document | "));
     assert!(prompt.contains("Image Flamegraph Capture ("));
 }
+
+#[gpui_kit::test]
+fn ui_assets_delete_edit_and_copy_operations(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let ext_file = tmp.path().join("keep-on-disk.md");
+    std::fs::write(&ext_file, "# External Reference\nDo not unlink.\n").unwrap();
+    let managed_img = tmp.path().join("diagram.png");
+    std::fs::write(&managed_img, make_solid_png(32, 32, [0x22, 0x66, 0xAA, 0xFF])).unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+
+    let ext_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&ext_file, StorageMode::ExternalRef, Sensitivity::Normal)
+            .expect("import external ref")
+    });
+    let blob_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&managed_img, StorageMode::ManagedBlob, Sensitivity::Normal)
+            .expect("import managed blob")
+    });
+    let blob_local_path = ui
+        .store_read(cx, |s| s.selected_asset_local_path())
+        .expect("managed blob path");
+    assert!(blob_local_path.is_file());
+
+    // 1. Edit button on card opens inline edit form in detail drawer; saving persists to SQLite.
+    ui.click(cx, ElementId::Name(format!("asset-edit-{}", ext_rec.id).into()));
+    ui.assert_visible(cx, "assets-detail-drawer");
+    ui.assert_visible(cx, "assets-drawer-edit-form");
+    ui.click(cx, "assets-edit-cancel");
+    ui.assert_absent(cx, "assets-drawer-edit-form");
+
+    let updated = ui
+        .store_update(cx, |s| {
+            s.update_asset_metadata(
+                AssetScope::Session,
+                &ext_rec.id,
+                "Renamed Spec".to_owned(),
+                "Updated summary".to_owned(),
+                vec!["docs".to_owned(), "v2".to_owned()],
+                None,
+                false,
+            )
+        })
+        .expect("update asset metadata");
+    assert_eq!(updated.title, "Renamed Spec");
+    assert_eq!(updated.tags, vec!["docs".to_owned(), "v2".to_owned()]);
+
+    // 2. Copy path button in detail drawer copies cleanly and pushes info toast.
+    ui.assert_visible(cx, "assets-drawer-copy-btn");
+    ui.click(cx, "assets-drawer-copy-btn");
+
+    // 3. Delete button on card opens DeleteConfirmModal; Cancel preserves asset, OK deletes index
+    //    only and keeps the original ExternalRef file intact on disk.
+    let ext_card_del = ElementId::Name(format!("asset-delete-{}", ext_rec.id).into());
+    ui.click(cx, ext_card_del.clone());
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-cancel");
+    ui.assert_absent(cx, "delete-confirm-modal");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 2);
+
+    ui.click(cx, ext_card_del);
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-ok");
+    ui.assert_absent(cx, "delete-confirm-modal");
+    ui.assert_absent(cx, ElementId::Name(format!("asset-card-{}", ext_rec.id).into()));
+    assert!(ext_file.is_file(), "external ref source file must remain on disk after asset removal");
+
+    // 4. Delete from Detail Drawer removes ManagedBlob asset, closes drawer, and GCs blob on disk.
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", blob_rec.id).into()));
+    ui.assert_visible(cx, "assets-drawer-delete");
+    ui.click(cx, "assets-drawer-delete");
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-ok");
+    ui.assert_absent(cx, "assets-detail-drawer");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 0);
+    assert!(
+        !blob_local_path.exists(),
+        "unreferenced managed blob must be garbage-collected on delete"
+    );
+
+    let session_store = AssetStore::open(&dirs.session_dir, AssetScope::Session).unwrap();
+    assert!(session_store.list(None, None, 20).unwrap().is_empty());
+}

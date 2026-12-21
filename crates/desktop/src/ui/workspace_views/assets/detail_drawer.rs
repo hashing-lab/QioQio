@@ -9,12 +9,14 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
-use gpui_kit::{ObjectFit, StyledImage as _, img};
+use gpui_kit::{ClipboardItem, ObjectFit, StyledImage as _, img};
 use qioqio_assets::{AssetKind, AssetLink, AssetScope, LinkState, Sensitivity};
 
 use super::super::*;
+use super::edit_form::render_asset_edit_form;
 use super::{badge_pill, kind_label, scope_label, storage_mode_label};
 use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
+use crate::state::DeleteConfirmTarget;
 use crate::ui::composer::attachments::{format_file_size, sniff_image_dimensions};
 use crate::ui::messages_timeline::code_block::render_selectable_markdown_chunk;
 
@@ -154,16 +156,21 @@ fn render_link_row(
 pub(super) fn render_asset_detail_drawer(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let pal = *palette;
-    let store = &app_state.read(cx).store;
-    let locale = store.active_locale();
-    let Some(detail) = store.assets.selected_detail.clone() else {
-        return div().into_any_element();
+    let (locale, detail, local_path, is_editing, highlighter) = {
+        let store = &app_state.read(cx).store;
+        let locale = store.active_locale();
+        let Some(detail) = store.assets.selected_detail.clone() else {
+            return div().into_any_element();
+        };
+        let local_path = store.selected_asset_local_path();
+        let is_editing = store.assets.editing_asset_id.as_deref() == Some(detail.asset.id.as_str());
+        (locale, detail, local_path, is_editing, store.highlighter.clone())
     };
     let asset = detail.asset.clone();
-    let local_path = store.selected_asset_local_path();
     let is_secret = asset.sensitivity == Sensitivity::Secret;
 
     let is_image_asset = asset.kind == AssetKind::Image
@@ -217,10 +224,52 @@ pub(super) fn render_asset_detail_drawer(
     };
 
     let st_close = app_state.clone();
+    let st_edit_toggle = app_state.clone();
+    let st_copy = app_state.clone();
+    let st_open = app_state.clone();
+    let st_reveal = app_state.clone();
     let st_insert = app_state.clone();
     let st_promote = app_state.clone();
+    let st_delete = app_state.clone();
     let asset_for_insert = asset.clone();
     let local_for_insert = local_path.clone();
+    let asset_id_for_edit = asset.id.clone();
+    let del_target = DeleteConfirmTarget::Asset {
+        id: asset.id.clone(),
+        title: asset.title.clone(),
+        scope: asset.scope,
+        storage_mode: asset.storage_mode,
+    };
+
+    let copy_payload: Option<(String, &'static str, &'static str)> = if let Some(ref p) = local_path {
+        Some((
+            p.display().to_string(),
+            tr(locale, "Copy path", "复制路径"),
+            tr(locale, "Copied asset path", "已复制资产路径"),
+        ))
+    } else if let Some(ref inline) = asset.inline_text
+        && !inline.trim().is_empty()
+    {
+        Some((
+            inline.clone(),
+            tr(locale, "Copy content", "复制内容"),
+            tr(locale, "Copied asset content", "已复制资产内容"),
+        ))
+    } else if !asset.summary.trim().is_empty() {
+        Some((
+            asset.summary.clone(),
+            tr(locale, "Copy summary", "复制摘要"),
+            tr(locale, "Copied asset summary", "已复制资产摘要"),
+        ))
+    } else {
+        None
+    };
+
+    let edit_form: Option<AnyElement> = is_editing
+        .then(|| render_asset_edit_form(app_state, &asset, locale, palette, window, cx));
+
+    let open_path_btn = local_path.clone().filter(|p| p.exists());
+    let reveal_path_btn = local_path.clone().filter(|p| p.exists());
 
     v_flex()
         .id("assets-detail-drawer")
@@ -243,6 +292,7 @@ pub(super) fn render_asset_detail_drawer(
                 .border_color(pal.border_subtle)
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_size(pal.fonts.sm)
@@ -251,19 +301,103 @@ pub(super) fn render_asset_detail_drawer(
                         .child(asset.title.clone()),
                 )
                 .child(
-                    icon_button(
-                        "assets-drawer-close",
-                        LucideIcon::X,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .tooltip(tr(locale, "Close asset details", "关闭资产详情"))
-                    .on_click(move |_, _, cx| {
-                        st_close.update(cx, |s, cx| {
-                            s.store.select_asset(None);
-                            cx.notify();
-                        });
-                    }),
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            icon_button(
+                                "assets-drawer-edit-btn",
+                                LucideIcon::Pencil,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "Edit / Rename", "编辑 / 重命名"))
+                            .on_click(move |_, _, cx| {
+                                let id = asset_id_for_edit.clone();
+                                st_edit_toggle.update(cx, |s, cx| {
+                                    if s.store.assets.editing_asset_id.as_deref() == Some(id.as_str()) {
+                                        s.store.cancel_editing_asset();
+                                    } else {
+                                        s.store.start_editing_asset(&id);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .when_some(copy_payload, |row, (payload, tip, toast_title)| {
+                            row.child(
+                                icon_button(
+                                    "assets-drawer-copy-btn",
+                                    LucideIcon::Copy,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .tooltip(tip)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+                                    st_copy.update(cx, |s, cx| {
+                                        s.store.push_toast(
+                                            ToastLevel::Info,
+                                            toast_title,
+                                            None,
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        })
+                        .when_some(open_path_btn, |row, p| {
+                            row.child(
+                                icon_button(
+                                    "assets-drawer-open-btn",
+                                    LucideIcon::ArrowUpRight,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .tooltip(tr(locale, "Open file", "打开文件"))
+                                .on_click(move |_, _, cx| {
+                                    let p = p.clone();
+                                    st_open.update(cx, |s, cx| {
+                                        s.store.open_asset_externally(&p);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        })
+                        .when_some(reveal_path_btn, |row, p| {
+                            row.child(
+                                icon_button(
+                                    "assets-drawer-reveal-btn",
+                                    LucideIcon::FolderOpen,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .tooltip(tr(locale, "Reveal in folder", "在文件夹中显示"))
+                                .on_click(move |_, _, cx| {
+                                    let p = p.clone();
+                                    st_reveal.update(cx, |s, cx| {
+                                        s.store.reveal_asset_in_folder(&p);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        })
+                        .child(
+                            icon_button(
+                                "assets-drawer-close",
+                                LucideIcon::X,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "Close asset details", "关闭资产详情"))
+                            .on_click(move |_, _, cx| {
+                                st_close.update(cx, |s, cx| {
+                                    s.store.select_asset(None);
+                                    cx.notify();
+                                });
+                            }),
+                        ),
                 ),
         )
         // Scrollable detail body
@@ -278,6 +412,7 @@ pub(super) fn render_asset_detail_drawer(
                     v_flex()
                         .w_full()
                         .gap_3()
+                        .when_some(edit_form, |col, form| col.child(form))
                         .child(
                             h_flex()
                                 .flex_wrap()
@@ -356,7 +491,6 @@ pub(super) fn render_asset_detail_drawer(
                         })
                         // Markdown summary rendered natively via pulldown_cmark / infra::markdown
                         .when(!asset.summary.trim().is_empty(), |col| {
-                            let highlighter = store.highlighter.clone();
                             let segments = split_markdown_preserving_tables(&asset.summary);
                             col.child(
                                 v_flex()
@@ -602,33 +736,65 @@ pub(super) fn render_asset_detail_drawer(
                         });
                     }),
                 )
-                .when(target_promote_scope.is_some(), |footer| {
-                    footer.child(action_button(
-                        "assets-drawer-promote",
-                        promote_label,
-                        ControlTone::Secondary,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .icon(Icon::new(if is_secret {
-                        LucideIcon::Lock
-                    } else {
-                        LucideIcon::ArrowUpRight
-                    }))
-                    .disabled(promote_disabled)
-                    .tooltip(promote_tooltip)
-                    .when(!promote_disabled, |btn| {
-                        btn.on_click(move |_, _, cx| {
-                            let Some(target) = target_promote_scope else {
-                                return;
-                            };
-                            st_promote.update(cx, |s, cx| {
-                                let _ = s.store.promote_selected_asset(target);
-                                cx.notify();
-                            });
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .when(target_promote_scope.is_some(), |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        action_button(
+                                            "assets-drawer-promote",
+                                            promote_label,
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .w_full()
+                                        .icon(Icon::new(if is_secret {
+                                            LucideIcon::Lock
+                                        } else {
+                                            LucideIcon::ArrowUpRight
+                                        }))
+                                        .disabled(promote_disabled)
+                                        .tooltip(promote_tooltip)
+                                        .when(!promote_disabled, |btn| {
+                                            btn.on_click(move |_, _, cx| {
+                                                let Some(target) = target_promote_scope else {
+                                                    return;
+                                                };
+                                                st_promote.update(cx, |s, cx| {
+                                                    let _ = s.store.promote_selected_asset(target);
+                                                    cx.notify();
+                                                });
+                                            })
+                                        }),
+                                    ),
+                            )
                         })
-                    }))
-                }),
+                        .child(
+                            action_button(
+                                "assets-drawer-delete",
+                                tr(locale, "Delete", "删除"),
+                                ControlTone::Danger,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .when(target_promote_scope.is_none(), |btn| btn.w_full())
+                            .icon(Icon::new(LucideIcon::Trash))
+                            .on_click(move |_, _, cx| {
+                                let target = del_target.clone();
+                                st_delete.update(cx, |s, cx| {
+                                    s.store.delete_confirm_modal = Some(target);
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                ),
         )
         .test_support()
         .into_any_element()

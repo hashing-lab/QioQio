@@ -796,9 +796,9 @@ fn feedback_channel_entry_points_slash_command_ten_screenshots_and_mock_submit(
         s.dev_mock_mode = true;
     });
 
-    // 1. Both prominent entry points are immediately visible.
+    // 1. Top header feedback button is visible; sidebar feedback row above Settings is removed.
     driver.assert_visible(cx, "hdr-feedback-btn");
-    driver.assert_visible(cx, "sb-feedback-btn");
+    driver.assert_absent(cx, "sb-feedback-btn");
     driver.assert_absent(cx, "feedback-modal-card");
 
     // 2. Clicking the prominent header button opens the Feedback Modal; Escape closes it.
@@ -808,13 +808,38 @@ fn feedback_channel_entry_points_slash_command_ten_screenshots_and_mock_submit(
     driver.press(cx, "escape");
     driver.assert_absent(cx, "feedback-modal-card");
 
-    // 3. Clicking the sidebar footer entry also opens the modal cleanly.
-    driver.click(cx, "sb-feedback-btn");
+    // 3. `/feedback` slash command triggers IMMEDIATELY on Tab AND Enter without sending a message.
+    let timeline_before = driver.store_read(cx, |s| s.active_timeline().len());
+    driver.focus_composer(cx);
+    driver.input(cx, "/feed");
+    driver.assert_visible(cx, "composer-autocomplete-popup");
+    driver.assert_visible(cx, "sc-/feedback");
+    driver.press(cx, "tab");
     driver.assert_visible(cx, "feedback-modal-card");
+    assert_eq!(driver.composer_text(cx), "");
+    assert_eq!(
+        driver.store_read(cx, |s| s.active_timeline().len()),
+        timeline_before,
+        "Tab on /feedback must open modal directly without sending a chat message"
+    );
     driver.click(cx, "fb-cancel");
     driver.assert_absent(cx, "feedback-modal-card");
 
-    // 4. `/feedback` slash command appears in `/` popup and opens modal with prefilled note.
+    driver.focus_composer(cx);
+    driver.input(cx, "/feed");
+    driver.assert_visible(cx, "composer-autocomplete-popup");
+    driver.press(cx, "enter");
+    driver.assert_visible(cx, "feedback-modal-card");
+    assert_eq!(driver.composer_text(cx), "");
+    assert_eq!(
+        driver.store_read(cx, |s| s.active_timeline().len()),
+        timeline_before,
+        "Enter on /feedback must open modal directly without sending a chat message"
+    );
+    driver.press(cx, "escape");
+    driver.assert_absent(cx, "feedback-modal-card");
+
+    // 4. Clicking `sc-/feedback` in `/` popup also opens the modal immediately.
     driver.focus_composer(cx);
     driver.input(cx, "/feed");
     driver.assert_visible(cx, "composer-autocomplete-popup");

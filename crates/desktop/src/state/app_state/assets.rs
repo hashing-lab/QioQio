@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use qioqio_assets::{
     AssetDetail, AssetKind, AssetQuery, AssetRecord, AssetScope, AssetSpacePaths, AssetStore,
-    NewAssetInput, Sensitivity, StorageMode,
+    NewAssetInput, Sensitivity, StorageMode, UpdateAssetInput,
 };
 
 use crate::domain::{ToastLevel, is_image_path};
@@ -41,6 +41,7 @@ pub struct AssetSpaceState {
     pub items: Vec<AssetRecord>,
     pub selected_asset_id: Option<String>,
     pub selected_detail: Option<AssetDetail>,
+    pub editing_asset_id: Option<String>,
     pub global_dir_override: Option<PathBuf>,
     pub project_dir_override: Option<PathBuf>,
     pub session_dir_override: Option<PathBuf>,
@@ -57,6 +58,7 @@ impl Default for AssetSpaceState {
             items: Vec::new(),
             selected_asset_id: None,
             selected_detail: None,
+            editing_asset_id: None,
             global_dir_override: None,
             project_dir_override: None,
             session_dir_override: None,
@@ -129,6 +131,7 @@ impl DesktopStore {
             self.assets.scope = scope;
             self.assets.selected_asset_id = None;
             self.assets.selected_detail = None;
+            self.assets.editing_asset_id = None;
         }
         self.refresh_assets_snapshot();
     }
@@ -270,9 +273,13 @@ impl DesktopStore {
     }
 
     pub fn select_asset(&mut self, asset_id: Option<String>) {
+        if self.assets.selected_asset_id != asset_id {
+            self.assets.editing_asset_id = None;
+        }
         self.assets.selected_asset_id = asset_id.clone();
         let Some(id) = asset_id else {
             self.assets.selected_detail = None;
+            self.assets.editing_asset_id = None;
             return;
         };
         let scope = self.assets.scope;
@@ -369,6 +376,232 @@ impl DesktopStore {
         }
     }
 
+    pub fn start_editing_asset(&mut self, asset_id: &str) {
+        if self.assets.selected_asset_id.as_deref() != Some(asset_id) {
+            self.select_asset(Some(asset_id.to_owned()));
+        }
+        if self.assets.selected_detail.is_some() {
+            self.assets.editing_asset_id = Some(asset_id.to_owned());
+        }
+    }
+
+    pub fn cancel_editing_asset(&mut self) {
+        self.assets.editing_asset_id = None;
+    }
+
+    pub fn delete_asset(&mut self, scope: AssetScope, asset_id: &str) -> Result<(), String> {
+        let locale = self.active_locale();
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            let msg = format!("no asset directory available for scope '{scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Failed to delete asset", "删除资产失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        };
+        if !AssetSpacePaths::db_path(&dir).exists() {
+            let msg = format!("asset store not initialized for scope '{scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Failed to delete asset", "删除资产失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+        let store = match AssetStore::open(&dir, scope) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Failed to delete asset", "删除资产失败"),
+                    Some(msg.clone()),
+                );
+                return Err(msg);
+            }
+        };
+        let title_hint = store
+            .get(asset_id)
+            .ok()
+            .map(|r| r.title)
+            .or_else(|| {
+                self.assets
+                    .items
+                    .iter()
+                    .find(|i| i.id == asset_id)
+                    .map(|i| i.title.clone())
+            });
+        match store.delete(asset_id) {
+            Ok(()) => {
+                self.assets.last_error = None;
+                if self.assets.selected_asset_id.as_deref() == Some(asset_id) {
+                    self.assets.selected_asset_id = None;
+                    self.assets.selected_detail = None;
+                }
+                if self.assets.editing_asset_id.as_deref() == Some(asset_id) {
+                    self.assets.editing_asset_id = None;
+                }
+                self.refresh_assets_snapshot();
+                self.push_toast(
+                    ToastLevel::Info,
+                    tr(locale, "Asset deleted", "已删除资产"),
+                    title_hint,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Failed to delete asset", "删除资产失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_asset_metadata(
+        &mut self,
+        scope: AssetScope,
+        asset_id: &str,
+        title: String,
+        summary: String,
+        tags: Vec<String>,
+        inline_text: Option<String>,
+        mark_secret: bool,
+    ) -> Result<AssetRecord, String> {
+        let locale = self.active_locale();
+        let trimmed_title = title.trim().to_owned();
+        if trimmed_title.is_empty() {
+            let msg = tr(locale, "Asset title cannot be empty", "资产标题不能为空").to_owned();
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(locale, "Failed to save asset", "保存资产失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            let msg = format!("no asset directory available for scope '{scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Failed to save asset", "保存资产失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        };
+        let input = UpdateAssetInput {
+            id: asset_id.to_owned(),
+            title: Some(trimmed_title),
+            summary: Some(summary),
+            inline_text: inline_text.map(Some),
+            mime_type: None,
+            attrs_json: None,
+            tags: Some(tags),
+            status: None,
+            sensitivity: mark_secret.then_some(Sensitivity::Secret),
+        };
+        match AssetStore::open(&dir, scope).and_then(|store| store.update(input)) {
+            Ok(updated) => {
+                self.assets.last_error = None;
+                self.assets.editing_asset_id = None;
+                self.refresh_assets_snapshot();
+                if self.assets.scope == scope {
+                    self.select_asset(Some(updated.id.clone()));
+                }
+                self.push_toast(
+                    ToastLevel::Success,
+                    tr(locale, "Asset updated", "资产已更新"),
+                    Some(updated.title.clone()),
+                );
+                Ok(updated)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Failed to save asset", "保存资产失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn open_asset_externally(&mut self, path: &Path) {
+        let locale = self.active_locale();
+        if !path.exists() {
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(locale, "Asset file not found on disk", "磁盘上未找到该资产文件"),
+                Some(path.display().to_string()),
+            );
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(path).spawn();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer").arg(path).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let res = std::process::Command::new("xdg-open").arg(path).spawn();
+        match res {
+            Ok(_) => self.push_toast(
+                ToastLevel::Info,
+                tr(locale, "Opened asset file", "已打开资产文件"),
+                Some(path.display().to_string()),
+            ),
+            Err(_) => self.push_toast(
+                ToastLevel::Warning,
+                tr(locale, "Could not launch system viewer", "无法调用系统应用打开"),
+                Some(path.display().to_string()),
+            ),
+        }
+    }
+
+    pub fn reveal_asset_in_folder(&mut self, path: &Path) {
+        let locale = self.active_locale();
+        let target = if path.is_dir() {
+            path.to_path_buf()
+        } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+            parent.to_path_buf()
+        } else {
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(locale, "Asset folder not found", "未找到资产所在目录"),
+                Some(path.display().to_string()),
+            );
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let res = std::process::Command::new("open").arg(&target).spawn();
+        #[cfg(target_os = "windows")]
+        let res = std::process::Command::new("explorer").arg(&target).spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let res = std::process::Command::new("xdg-open").arg(&target).spawn();
+        match res {
+            Ok(_) => self.push_toast(
+                ToastLevel::Info,
+                tr(locale, "Opened containing folder", "已打开所在文件夹"),
+                Some(target.display().to_string()),
+            ),
+            Err(_) => self.push_toast(
+                ToastLevel::Warning,
+                tr(locale, "Folder path", "目录路径"),
+                Some(target.display().to_string()),
+            ),
+        }
+    }
+
     pub fn promote_selected_asset(&mut self, target_scope: AssetScope) -> Result<AssetRecord, String> {
         let locale = self.active_locale();
         let source_scope = self.assets.scope;
@@ -382,6 +615,16 @@ impl DesktopStore {
             );
             return Err(msg);
         };
+        self.promote_asset_by_id(source_scope, &asset_id, target_scope)
+    }
+
+    pub fn promote_asset_by_id(
+        &mut self,
+        source_scope: AssetScope,
+        asset_id: &str,
+        target_scope: AssetScope,
+    ) -> Result<AssetRecord, String> {
+        let locale = self.active_locale();
 
         let Some(source_dir) = self.resolved_asset_dir(source_scope) else {
             let msg = format!("no asset directory available for source scope '{source_scope}'");
@@ -422,11 +665,11 @@ impl DesktopStore {
             .assets
             .selected_detail
             .as_ref()
-            .filter(|d| d.asset.id == asset_id)
+            .filter(|d| d.asset.scope == source_scope && d.asset.id == asset_id)
             .map(|d| d.asset.clone())
         {
             Some(record) => record,
-            None => match source_store.get(&asset_id) {
+            None => match source_store.get(asset_id) {
                 Ok(record) => record,
                 Err(err) => {
                     let msg = err.to_string();

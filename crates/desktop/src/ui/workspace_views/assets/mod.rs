@@ -7,6 +7,7 @@
 //! UI + Rust-enforced promotion gate blocking `Sensitivity::Secret` assets.
 
 mod detail_drawer;
+mod edit_form;
 mod list_and_cards;
 
 use gpui_kit::{ExternalPaths, Hsla, PathPromptOptions};
@@ -436,6 +437,7 @@ pub fn render_assets_explorer_view(
                     row.child(detail_drawer::render_asset_detail_drawer(
                         app_state,
                         palette,
+                        window,
                         cx,
                     ))
                 }),

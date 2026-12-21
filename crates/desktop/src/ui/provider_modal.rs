@@ -1845,6 +1845,33 @@ pub fn render_delete_confirm_modal(
                 ),
             },
         ),
+        DeleteConfirmTarget::Asset {
+            title,
+            storage_mode,
+            ..
+        } => (
+            title.clone(),
+            match (locale, storage_mode) {
+                (Locale::ZhCn, qioqio_assets::StorageMode::ExternalRef) => format!(
+                    "确定移除外部引用资产「{title}」及其关联关系吗？不会删除磁盘上的原始文件。"
+                ),
+                (Locale::ZhCn, qioqio_assets::StorageMode::ManagedBlob) => format!(
+                    "确定永久删除资产「{title}」及其托管副本与关联关系吗？此操作无法撤销。"
+                ),
+                (Locale::ZhCn, qioqio_assets::StorageMode::Inline) => format!(
+                    "确定永久删除资产「{title}」及其关联关系吗？此操作无法撤销。"
+                ),
+                (Locale::EnUs, qioqio_assets::StorageMode::ExternalRef) => format!(
+                    "Remove external-reference asset '{title}' and its links? The original file on disk will not be deleted."
+                ),
+                (Locale::EnUs, qioqio_assets::StorageMode::ManagedBlob) => format!(
+                    "Permanently delete asset '{title}', its managed copy, and its links? This cannot be undone."
+                ),
+                (Locale::EnUs, qioqio_assets::StorageMode::Inline) => format!(
+                    "Permanently delete asset '{title}' and its links? This cannot be undone."
+                ),
+            },
+        ),
         DeleteConfirmTarget::ResetConfig => (
             tr(locale, "Desktop Config", "桌面端配置").to_owned(),
             tr(
@@ -2004,6 +2031,9 @@ pub fn render_delete_confirm_modal(
                                                             );
                                                         }
                                                     }
+                                                }
+                                                DeleteConfirmTarget::Asset { id, scope, .. } => {
+                                                    let _ = s.store.delete_asset(scope, &id);
                                                 }
                                                 DeleteConfirmTarget::ResetConfig => {
                                                     s.store.config = Default::default();

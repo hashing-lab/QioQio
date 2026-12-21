@@ -987,6 +987,7 @@ pub(crate) fn commit_composer_popup_item(
                     i.set_value("", window, cx);
                 });
                 app_state.update(cx, |s, cx| {
+                    s.store.clear_active_composer_draft_text();
                     s.store.dismiss_composer_popup();
                     s.submit_prompt_and_stream(cmd_text, cx);
                 });
@@ -1008,6 +1009,44 @@ fn research_slash_tier(command: &str) -> Option<crate::domain::ResearchTier> {
 pub(crate) fn is_research_slash_item(item: &ComposerPopupItem) -> bool {
     matches!(&item.commit, ComposerPopupCommit::SlashCommand { command, .. }
         if research_slash_tier(command).is_some())
+}
+
+/// Zero-argument UI/action slash commands that execute immediately when accepted via
+/// `Tab` or `Enter` in the autocomplete popup, without requiring a follow-up send.
+pub(crate) fn is_instant_action_slash_item(item: &ComposerPopupItem) -> bool {
+    matches!(
+        &item.commit,
+        ComposerPopupCommit::SlashCommand { command, needs_arg: false }
+            if matches!(
+                command.as_str(),
+                "/feedback"
+                    | "/diff"
+                    | "/terminal"
+                    | "/bb"
+                    | "/tree"
+                    | "/context"
+                    | "/doctor"
+                    | "/status"
+                    | "/daemon"
+                    | "/plan"
+                    | "/act"
+                    | "/auto"
+                    | "/checkpoint"
+                    | "/clear"
+            )
+    )
+}
+
+/// Optional-arg zero-default slash commands that execute immediately on `Enter`
+/// while `Tab` completes with a trailing space so optional arguments can be typed.
+pub(crate) fn is_enter_exec_slash_item(item: &ComposerPopupItem) -> bool {
+    is_instant_action_slash_item(item)
+        || is_research_slash_item(item)
+        || matches!(
+            &item.commit,
+            ComposerPopupCommit::SlashCommand { command, needs_arg: false }
+                if command == "/compact"
+        )
 }
 
 /// Remove only the leading capability token, retaining rich draft content and selection.
@@ -1176,11 +1215,16 @@ pub(crate) fn handle_composer_popup_keystroke(
             }
         };
         if let Some(item) = chosen {
+            let prefer_insert_only = if is_instant_action_slash_item(&item) {
+                false
+            } else {
+                key == "tab" || !is_enter_exec_slash_item(&item)
+            };
             commit_composer_popup_item(
                 app_state,
                 composer_input,
                 &item,
-                key == "tab" || !is_research_slash_item(&item),
+                prefer_insert_only,
                 window,
                 cx,
             );
