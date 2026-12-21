@@ -142,7 +142,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "47d10ec84c9ac5aa183834550e93293b894fa4db787d87ec083ca6957840346b",
-        static_prefix_sha256: "6ebd58971542c341533d1f84d4e177d15b3c1d2dccb5d8de144f4b89888769a6",
+        static_prefix_sha256: "f08fbb00216fdb7947bd19e0dc77729b498f1ee300009d799f72b2f2a7b9b018",
         worker_prefix_sha256: Some(
             "a16bdddcf282cdd15a4007f45b46009e1d9cc86d143759cc0b71d87e9b7d9af9",
         ),
