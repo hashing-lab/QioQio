@@ -786,3 +786,95 @@ fn member_inspector_matches_normal_chat_with_collapsed_thinking_and_tools(
     driver.click(cx, "insp-wl-hdr-dm-1");
     driver.assert_visible(cx, "insp-wl-row-dm-1-call-dm-1");
 }
+
+#[gpui_kit::test]
+fn feedback_channel_entry_points_slash_command_ten_screenshots_and_mock_submit(
+    cx: &mut TestAppContext,
+) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    driver.store_update(cx, |s| {
+        s.dev_mock_mode = true;
+    });
+
+    // 1. Both prominent entry points are immediately visible.
+    driver.assert_visible(cx, "hdr-feedback-btn");
+    driver.assert_visible(cx, "sb-feedback-btn");
+    driver.assert_absent(cx, "feedback-modal-card");
+
+    // 2. Clicking the prominent header button opens the Feedback Modal; Escape closes it.
+    driver.click(cx, "hdr-feedback-btn");
+    driver.assert_visible(cx, "feedback-modal-card");
+    driver.assert_visible(cx, "fb-add-btn");
+    driver.press(cx, "escape");
+    driver.assert_absent(cx, "feedback-modal-card");
+
+    // 3. Clicking the sidebar footer entry also opens the modal cleanly.
+    driver.click(cx, "sb-feedback-btn");
+    driver.assert_visible(cx, "feedback-modal-card");
+    driver.click(cx, "fb-cancel");
+    driver.assert_absent(cx, "feedback-modal-card");
+
+    // 4. `/feedback` slash command appears in `/` popup and opens modal with prefilled note.
+    driver.focus_composer(cx);
+    driver.input(cx, "/feed");
+    driver.assert_visible(cx, "composer-autocomplete-popup");
+    driver.click(cx, "sc-/feedback");
+    driver.assert_visible(cx, "feedback-modal-card");
+
+    // Select category + click `+` -> shows BOTH Capture Screenshot & Choose Local File options.
+    driver.click(cx, "fb-cat-feature");
+    driver.click(cx, "fb-add-btn");
+    driver.assert_visible(cx, "fb-add-menu");
+    driver.assert_visible(cx, "fb-add-capture");
+    driver.assert_visible(cx, "fb-add-file");
+
+    // Clicking "Capture Screenshot" attaches a mock PNG screenshot and closes the `+` menu.
+    driver.click(cx, "fb-add-capture");
+    driver.assert_absent(cx, "fb-add-menu");
+    assert_eq!(
+        driver.store_read(cx, |s| s.feedback_modal.attachments.len()),
+        1
+    );
+    let first_att_id = driver.store_read(cx, |s| s.feedback_modal.attachments[0].id.clone());
+    let tile_id = ElementId::Name(format!("fb-att-tile-{first_att_id}").into());
+    driver.assert_visible(cx, tile_id.clone());
+
+    // Clicking the screenshot thumbnail opens the lightbox ON TOP of Feedback Modal;
+    // pressing Escape closes ONLY the lightbox while preserving the modal.
+    driver.click(cx, tile_id);
+    assert!(driver.store_read(cx, |s| s.attachment_preview.is_some()));
+    driver.press(cx, "escape");
+    assert!(driver.store_read(cx, |s| s.attachment_preview.is_none()));
+    driver.assert_visible(cx, "feedback-modal-card");
+
+    // 5. Enforce maximum 10 screenshots cap: adding 9 more fills 10/10 and hides `+`.
+    for _ in 0..9 {
+        driver.click(cx, "fb-add-btn");
+        driver.click(cx, "fb-add-capture");
+    }
+    assert_eq!(
+        driver.store_read(cx, |s| s.feedback_modal.attachments.len()),
+        10
+    );
+    driver.assert_absent(cx, "fb-add-btn");
+
+    // Removing one screenshot re-enables `+` (`9/10`).
+    let rm_id = ElementId::Name(format!("fb-att-remove-{first_att_id}").into());
+    driver.click(cx, rm_id);
+    assert_eq!(
+        driver.store_read(cx, |s| s.feedback_modal.attachments.len()),
+        9
+    );
+    driver.assert_visible(cx, "fb-add-btn");
+
+    // 6. Mock submission records the ticket, closes & resets the modal, and shows toast.
+    driver.click(cx, "fb-submit");
+    driver.assert_absent(cx, "feedback-modal-card");
+    let (submitted_count, last_att_count, last_cat) = driver.store_read(cx, |s| {
+        let last = s.submitted_feedback.last().expect("submitted feedback");
+        (s.submitted_feedback.len(), last.attachments.len(), last.category)
+    });
+    assert_eq!(submitted_count, 1);
+    assert_eq!(last_att_count, 9);
+    assert_eq!(last_cat, qioqio_desktop::state::FeedbackCategory::Feature);
+}

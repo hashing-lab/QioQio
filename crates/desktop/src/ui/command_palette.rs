@@ -51,6 +51,7 @@ enum QuickSearchAction {
     NewThread,
     OpenFolder,
     OpenNewProjectModal,
+    OpenFeedbackModal,
     CloneGitRepo(String),
     OpenModels,
     OpenExtensions,
@@ -254,6 +255,19 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
             },
             "extensions agents skills mcp acp 扩展 技能",
             false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-feedback".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::MessageSquare),
+                title: tr(locale, "Send feedback", "发送反馈").into(),
+                trailing: Some("/feedback".into()),
+                trailing_is_shortcut: true,
+                action: QuickSearchAction::OpenFeedbackModal,
+            },
+            "feedback bug feature report screenshot 反馈 建议 报错 截图",
+            true,
         ),
         (
             QuickSearchEntry {
@@ -634,6 +648,12 @@ fn execute_quick_search_action(
                     remote_host: None,
                     error: None,
                 };
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenFeedbackModal => {
+            app_state.update(cx, |s, cx| {
+                s.store.open_feedback_modal(None);
                 cx.notify();
             });
         }

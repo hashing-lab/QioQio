@@ -804,6 +804,54 @@ pub fn render_chat_header(
                                     }),
                             )
                         })
+                        .child({
+                            let st_feedback = app_state.clone();
+                            let fb_tip = tr(
+                                locale,
+                                "Send feedback or report a bug (/feedback)",
+                                "问题与建议反馈（/feedback）",
+                            );
+                            h_flex()
+                                .id("hdr-feedback-btn")
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .h(palette.controls.compact_h)
+                                .px_2()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(palette.controls.radius_sm)
+                                .bg(palette.accent_soft)
+                                .border_1()
+                                .border_color(palette.accent.opacity(0.28))
+                                .hover(|s| s.border_color(palette.accent))
+                                .tooltip(move |window, cx| Tooltip::new(fb_tip).build(window, cx))
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default();
+                                })
+                                .on_click(move |_, _, cx| {
+                                    st_feedback.update(cx, |s, cx| {
+                                        s.store.open_feedback_modal(None);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::MessageSquare)
+                                        .size(palette.icon(12.5))
+                                        .text_color(palette.accent),
+                                )
+                                .when(approx_bar_w >= 660.0, |btn| {
+                                    btn.child(
+                                        inline_label(
+                                            tr(locale, "Feedback", "反馈"),
+                                            palette.fonts.xs,
+                                            palette,
+                                        )
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.accent),
+                                    )
+                                })
+                                .test_support()
+                        })
                         .when(primary_mode == PrimaryMode::Workspace && !sidebar_open, |row| {
                             row.child(
                                 icon_button(

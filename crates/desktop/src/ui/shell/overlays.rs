@@ -10,6 +10,7 @@ use crate::state::{
 use crate::theme::DesktopPalette;
 use crate::ui::attachment_preview::render_attachment_preview_modal;
 use crate::ui::command_palette::render_command_palette;
+use crate::ui::feedback_modal::render_feedback_modal;
 use crate::ui::git_modal::render_git_modal;
 use crate::ui::modules_popup::render_modules_popup_modal;
 use crate::ui::new_project_modal::render_new_project_modal;
@@ -32,6 +33,7 @@ pub(super) struct OverlayState {
     remote_ssh_modal_open: bool,
     remote_access_modal_open: bool,
     new_project_modal_open: bool,
+    feedback_modal_open: bool,
     onboarding_open: bool,
     add_provider_open: bool,
     credential_scan_modal_open: bool,
@@ -51,6 +53,7 @@ impl OverlayState {
             remote_ssh_modal_open: store.remote_ssh_modal.open,
             remote_access_modal_open: store.remote_access_modal_open,
             new_project_modal_open: store.new_project_modal.open,
+            feedback_modal_open: store.feedback_modal.open,
             onboarding_open: store.onboarding_open,
             add_provider_open: store.add_provider_open,
             credential_scan_modal_open: store.credential_scan_modal_open,
@@ -80,6 +83,7 @@ impl DesktopShell {
             remote_ssh_modal_open,
             remote_access_modal_open,
             new_project_modal_open,
+            feedback_modal_open,
             onboarding_open,
             add_provider_open,
             credential_scan_modal_open,
@@ -154,6 +158,14 @@ impl DesktopShell {
             })
             .when(new_project_modal_open, |this| {
                 this.child(render_new_project_modal(
+                    &self.app_state,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when(feedback_modal_open, |this| {
+                this.child(render_feedback_modal(
                     &self.app_state,
                     palette,
                     window,

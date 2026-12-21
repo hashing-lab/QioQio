@@ -174,6 +174,7 @@ pub fn render_sidebar(
     let st_new = app_state.clone();
     let st_assets = app_state.clone();
     let st_schedules = app_state.clone();
+    let st_feedback = app_state.clone();
     let st_set = app_state.clone();
     let st_search_top = app_state.clone();
     let st_search_unified = app_state.clone();
@@ -806,14 +807,63 @@ pub fn render_sidebar(
                     )
                 }),
         )
-        // Sidebar Footer: Settings (single unified entry for Preferences, Models, Extensions & Runtime)
+        // Sidebar Footer: Feedback + Settings (full-width stacked rows preserving Settings width)
         .child(
-            h_flex()
+            v_flex()
                 .mx_3()
-                .py_2p5()
+                .py_2()
+                .gap_0p5()
                 .border_t_1()
                 .border_color(palette.border_subtle)
-                .items_center()
+                .child(
+                    h_flex()
+                        .id("sb-feedback-btn")
+                        .cursor_pointer()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(34.0))
+                        .px_3()
+                        .border_1()
+                        .border_color(gpui_kit::transparent_black())
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_lg()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .on_click(move |_, _, cx| {
+                            st_feedback.update(cx, |s, cx| {
+                                s.store.open_feedback_modal(None);
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2p5()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(LucideIcon::MessageSquare)
+                                        .size(palette.icon(15.5))
+                                        .text_color(palette.accent),
+                                )
+                                .child(
+                                    inline_label(
+                                        tr(locale, "Feedback", "反馈"),
+                                        palette.fonts.sm,
+                                        palette,
+                                    )
+                                    .text_color(palette.text_secondary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child("/feedback"),
+                        )
+                        .test_support(),
+                )
                 .child(
                     h_flex()
                         .id("rail-mode-Settings")

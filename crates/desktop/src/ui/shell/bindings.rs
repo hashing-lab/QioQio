@@ -253,6 +253,33 @@ pub(super) fn with_shell_actions(
                 crate::ui::context_menu::dismiss_context_menu(&this.app_state, window, cx);
                 return;
             }
+            // Layered dismissal inside Feedback Modal: lightbox -> `+` menu -> modal itself.
+            {
+                let (fb_open, fb_menu, has_preview) = {
+                    let s = &this.app_state.read(cx).store;
+                    (
+                        s.feedback_modal.open,
+                        s.feedback_modal.add_menu_open,
+                        s.attachment_preview.is_some(),
+                    )
+                };
+                if fb_open {
+                    if has_preview {
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.attachment_preview = None;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    if fb_menu {
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.feedback_modal.add_menu_open = false;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
             let schedule_delete_visible = {
                 let store = &this.app_state.read(cx).store;
                 store.primary_mode == PrimaryMode::Schedules && store.schedule_delete_target.is_some()
@@ -273,6 +300,7 @@ pub(super) fn with_shell_actions(
                     || store.remote_ssh_modal.open
                     || store.remote_access_modal_open
                     || store.new_project_modal.open
+                    || store.feedback_modal.open
                     || store.summary_expand.narrow_overlay_expanded
                     || store.summary_expand.quick_add_target.is_some()
                     || store.onboarding_open
@@ -376,6 +404,7 @@ pub(super) fn with_shell_actions(
                 s.store.remote_access_modal_open = false;
                 s.store.new_project_modal.open = false;
                 s.store.new_project_modal.error = None;
+                s.store.close_feedback_modal();
                 s.store.summary_expand.narrow_overlay_expanded = false;
                 s.store.summary_expand.quick_add_target = None;
                 s.store.onboarding_open = false;
@@ -558,6 +587,7 @@ pub(super) fn with_shell_actions(
                         || store.remote_ssh_modal.open
                         || store.remote_access_modal_open
                         || store.new_project_modal.open
+                        || store.feedback_modal.open
                             || store.onboarding_open
                         || store.model_picker_open
                         || store.branch_switcher_open

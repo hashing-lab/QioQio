@@ -450,6 +450,8 @@ impl DesktopStore {
             draft_execution_location: ExecutionLocationKind::Local,
             draft_remote_host: None,
             new_project_modal: NewProjectModalState::default(),
+            feedback_modal: FeedbackModalState::default(),
+            submitted_feedback: Vec::new(),
             worktree_op_in_flight: false,
             recent_git_commits: Vec::new(),
             prompt_history: Vec::new(),

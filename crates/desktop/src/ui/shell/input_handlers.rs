@@ -53,6 +53,7 @@ pub(super) fn subscribe_composer(
                 && !s.remote_ssh_modal.open
                 && !s.remote_access_modal_open
                 && !s.new_project_modal.open
+                && !s.feedback_modal.open
                 && !s.model_picker_open
                 && !s.context_popover_open
         };

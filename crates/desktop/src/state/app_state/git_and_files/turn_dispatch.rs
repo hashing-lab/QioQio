@@ -19,6 +19,12 @@ impl AppState {
         let trimmed = raw_text.trim();
         if let Some(cmd) = trimmed.split_whitespace().next() {
             match cmd {
+                "/feedback" => {
+                    let arg = trimmed.strip_prefix("/feedback").unwrap_or("").trim();
+                    self.store.open_feedback_modal((!arg.is_empty()).then_some(arg));
+                    cx.notify();
+                    return;
+                }
                 "/compare" => {
                     let arg = trimmed.strip_prefix("/compare").unwrap_or("").trim().to_owned();
                     self.spawn_parallel_worktree_compare(arg, cx);

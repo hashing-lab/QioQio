@@ -674,6 +674,8 @@ pub struct DesktopStore {
     pub draft_execution_location: ExecutionLocationKind,
     pub draft_remote_host: Option<String>,
     pub new_project_modal: NewProjectModalState,
+    pub feedback_modal: FeedbackModalState,
+    pub submitted_feedback: Vec<SubmittedFeedbackRecord>,
     pub worktree_op_in_flight: bool,
     pub recent_git_commits: Vec<(String, String)>,
     pub prompt_history: Vec<String>,
@@ -864,6 +866,7 @@ mod bootstrap;
 mod call_trace;
 mod composer_and_handoff;
 mod fact_cloud;
+mod feedback;
 mod gateway_control;
 mod git_and_files;
 mod modules;
@@ -895,6 +898,10 @@ pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
 pub use fact_cloud::{
     FactCloudExplorerState, FactCloudTab, GraphDragState, fact_version_drift_warning,
     resolve_desktop_facts_dir,
+};
+pub use feedback::{
+    FEEDBACK_MAX_ATTACHMENTS, FeedbackAttachment, FeedbackCategory, FeedbackModalState,
+    SubmittedFeedbackRecord,
 };
 pub use modules::{ModulesPopover, ModulesPopupTarget};
 pub use next_suggestion::ComposerNextSuggestion;

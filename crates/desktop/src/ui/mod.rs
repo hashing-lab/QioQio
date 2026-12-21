@@ -12,6 +12,7 @@ pub mod controls;
 pub mod dev_panel;
 pub mod diff_panel;
 mod document_preview;
+pub mod feedback_modal;
 pub mod file_icons;
 pub mod file_tree_panel;
 pub mod git_modal;

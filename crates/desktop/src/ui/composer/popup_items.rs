@@ -120,6 +120,7 @@ fn slash_command_meta(command: &str) -> (LucideIcon, Option<&'static str>) {
         "/doctor" => (LucideIcon::Wrench, None),
         "/daemon" => (LucideIcon::Link, None),
         "/status" => (LucideIcon::RefreshCw, None),
+        "/feedback" => (LucideIcon::MessageSquare, None),
         _ => (LucideIcon::Terminal, None),
     }
 }
@@ -558,6 +559,15 @@ fn build_slash_items(store: &DesktopStore, query: &str, locale: Locale) -> Built
                 locale,
                 "Audit missing tools/keys and one-click repair",
                 "打开环境自检页面，检测缺失工具或凭据并一键修复",
+            ),
+            None,
+        ),
+        (
+            "/feedback",
+            tr(
+                locale,
+                "Open feedback dialog with screenshots & files (up to 10)",
+                "打开反馈弹窗，支持截图或上传本地文件（最多 10 张）",
             ),
             None,
         ),
