@@ -802,9 +802,9 @@ pub fn render_composer(
                                                     .detach();
                                                 }),
                                         )
-                                        .child(backend_popover)
-                                        .child(mode_popover)
+                                        .when(!is_room_thread, |row| row.child(backend_popover))
                                         .when_some(room_target_popover, gpui_kit::ParentElement::child)
+                                        .child(mode_popover)
                                         .when_some(room_worktree_toggle, gpui_kit::ParentElement::child),
                                 )
                                 .child(
@@ -815,8 +815,10 @@ pub fn render_composer(
                                         .justify_end()
                                         .items_center()
                                         .gap_1()
-                                        .child(model_popover)
-                                        .when_some(effort_popover, gpui_kit::ParentElement::child)
+                                        .when(!is_room_thread, |row| {
+                                            row.child(model_popover)
+                                                .when_some(effort_popover, gpui_kit::ParentElement::child)
+                                        })
                                         .child(ctx_ring_popover)
                                         .when(is_working, |row| {
                                             row.child(

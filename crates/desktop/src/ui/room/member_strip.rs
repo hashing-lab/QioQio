@@ -273,9 +273,11 @@ pub fn render_member_strip(
             };
 
             let edit_tip = tr(locale, "Edit member", "编辑成员");
+            let pill_group: gpui_kit::SharedString = format!("room-pill-grp-{}", member.id).into();
 
             h_flex()
                 .id(ElementId::Name(format!("room-member-pill-{}", member.id).into()))
+                .group(pill_group.clone())
                 .flex_shrink_0()
                 .cursor_pointer()
                 .h(px(26.0).max(palette.controls.compact_h - px(2.0)))
@@ -368,7 +370,8 @@ pub fn render_member_strip(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .opacity(0.6)
+                        .opacity(if is_selected { 0.7 } else { 0.28 })
+                        .group_hover(pill_group, |s| s.opacity(0.8))
                         .hover(|s| s.opacity(1.0).bg(palette.action_hover()))
                         .tooltip(move |window, cx| Tooltip::new(edit_tip).build(window, cx))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {

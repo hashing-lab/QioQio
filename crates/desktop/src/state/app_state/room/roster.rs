@@ -150,6 +150,9 @@ impl DesktopStore {
 
         let mut promoted_first: Option<RoomParticipant> = None;
         let existing_cfg = self.threads[t_idx].room_config.clone();
+        if existing_cfg.as_ref().is_none_or(|c| c.participants.is_empty()) {
+            self.settle_non_room_inflight_turn(thread_id);
+        }
         let mut cfg = match existing_cfg {
             Some(cfg) if !cfg.participants.is_empty() => cfg,
             existing => {
@@ -423,6 +426,7 @@ impl DesktopStore {
             default_target_member_id,
             task_worktrees: existing_worktrees,
         };
+        self.settle_non_room_inflight_turn(thread_id);
         self.threads[t_idx].room_config = Some(cfg.clone());
         let _ = self.db.upsert_thread(&self.threads[t_idx]);
 
@@ -559,6 +563,63 @@ impl DesktopStore {
             )),
         );
         Ok(thread_id)
+    }
+
+    /// Cancels any stale single-agent session and settles/removes dangling empty streaming
+    /// turns when promoting a thread into a multi-agent Room so zombie "Thinking" spinners
+    /// never linger above the new room conversation.
+    fn settle_non_room_inflight_turn(&mut self, thread_id: &str) {
+        let should_cancel_single = self
+            .local_sessions
+            .get(thread_id)
+            .is_some_and(|h| !h.is_room);
+        if should_cancel_single && let Some(handle) = self.local_sessions.remove(thread_id) {
+            handle.cancel();
+        }
+        let mut timeline_changed = false;
+        if let Some(items) = self.timelines.get_mut(thread_id) {
+            items.retain_mut(|item| {
+                if let TimelineItem::AssistantTurn {
+                    is_streaming,
+                    participant,
+                    thinking,
+                    work_log,
+                    markdown,
+                    segments,
+                    ..
+                } = item
+                    && *is_streaming
+                    && participant.is_none()
+                {
+                    *is_streaming = false;
+                    if let Some(tb) = thinking.as_mut() {
+                        tb.is_active = false;
+                    }
+                    for seg in segments.iter_mut() {
+                        if let TurnSegment::Thinking(tb) = seg {
+                            tb.is_active = false;
+                        }
+                    }
+                    timeline_changed = true;
+                    let has_visible = !markdown.trim().is_empty()
+                        || !work_log.is_empty()
+                        || thinking
+                            .as_ref()
+                            .is_some_and(|tb| !tb.text.trim().is_empty());
+                    return has_visible;
+                }
+                true
+            });
+            if timeline_changed {
+                let _ = self.db.replace_thread_timeline(thread_id, items);
+            }
+        }
+        if timeline_changed
+            && let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
+            && t.status.is_active_work()
+        {
+            t.status = SessionStatus::Idle;
+        }
     }
 
     pub fn open_add_room_member_modal(&mut self, thread_id: &str) {

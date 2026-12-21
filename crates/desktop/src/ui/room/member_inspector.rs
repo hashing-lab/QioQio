@@ -40,7 +40,7 @@ struct SteerComposerState {
     _sub: Subscription,
 }
 
-fn dispatch_member_steer(
+fn dispatch_member_message_or_steer(
     app_state: &Entity<AppState>,
     input: &Entity<TextareaState>,
     thread_id: &str,
@@ -51,6 +51,19 @@ fn dispatch_member_steer(
 ) {
     let raw = input.read(cx).value().trim().to_owned();
     if raw.is_empty() {
+        return;
+    }
+    let is_busy = app_state
+        .read(cx)
+        .store
+        .room_member_view(thread_id, member_id)
+        .is_some_and(crate::domain::MemberRuntimeView::is_active_work);
+    if !is_busy {
+        app_state.update(cx, |s, cx| {
+            s.store.set_room_member_steer_draft(thread_id, member_id, String::new());
+            s.submit_room_message(format!("@{member_handle} {raw}"), cx);
+        });
+        input.update(cx, |inp, cx| inp.set_value("", window, cx));
         return;
     }
     let sent = app_state.update(cx, |s, cx| {
@@ -90,6 +103,33 @@ fn dispatch_member_steer(
     });
     if sent {
         input.update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+}
+
+fn localize_builtin_role_prompt(raw: &str, locale: Locale) -> String {
+    if locale != Locale::ZhCn {
+        return raw.to_owned();
+    }
+    match raw.trim() {
+        "Coordinate task decomposition, delegate implementation and review steps, and synthesize final decisions."
+        | "Coordinate work, break down tasks clearly, and synthesize final results." => {
+            "统筹任务拆解，分派实现与审阅任务，并汇总最终结论。".to_owned()
+        }
+        "Implement focused changes, run targeted checks, and report concrete verification results."
+        | "Implement focused changes cleanly and run targeted verification." => {
+            "聚焦代码实现，执行针对性验证并回报具体结果。".to_owned()
+        }
+        "Perform independent read-only code review for correctness, edge cases, and maintainability."
+        | "Review changes read-only for correctness, regressions, and clarity."
+        | "Independently verify changes in read-only mode, checking correctness, regressions, and clarity."
+        | "Review changes read-only and report concrete findings." => {
+            "在只读模式下独立审查变更，检查正确性、回归风险与清晰度。".to_owned()
+        }
+        "Design and implement requested changes cleanly with targeted verification."
+        | "Build and verify the requested changes cleanly." => {
+            "设计并实现目标改动，完成针对性验证。".to_owned()
+        }
+        _ => raw.to_owned(),
     }
 }
 
@@ -279,7 +319,9 @@ pub fn render_room_member_inspector(
                         .active_room_inspector()
                         .map(|(_, m, _)| m.handle.clone())
                         .unwrap_or_else(|| mid.clone());
-                    dispatch_member_steer(&st_ev, inp, &tid, &mid, &handle, window, cx);
+                    dispatch_member_message_or_steer(
+                        &st_ev, inp, &tid, &mid, &handle, window, cx,
+                    );
                 }
                 _ => {}
             }
@@ -292,6 +334,10 @@ pub fn render_room_member_inspector(
         }
     });
 
+    let is_active_work = matches!(
+        state,
+        RoomMemberState::Thinking | RoomMemberState::Streaming | RoomMemberState::RunningTools
+    );
     let target_key = (thread_id.clone(), member.id.clone());
     let (steer_input, tools_scroll, needs_sync) = {
         let r = steer_state.read(cx);
@@ -301,9 +347,11 @@ pub fn render_room_member_inspector(
             r.synced_target.as_ref() != Some(&target_key),
         )
     };
-    let placeholder_text = match locale {
-        Locale::EnUs => format!("Steer @{} independently…", member.handle),
-        Locale::ZhCn => format!("单独向 @{} 插话纠偏…", member.handle),
+    let placeholder_text = match (locale, is_active_work) {
+        (Locale::EnUs, true) => format!("Steer @{} mid-flight…", member.handle),
+        (Locale::ZhCn, true) => format!("向 @{} 发送中途纠偏…", member.handle),
+        (Locale::EnUs, false) => format!("Message @{} directly…", member.handle),
+        (Locale::ZhCn, false) => format!("直接向 @{} 发消息…", member.handle),
     };
     if needs_sync {
         steer_input.update(cx, |inp, cx| {
@@ -311,8 +359,13 @@ pub fn render_room_member_inspector(
             inp.set_value(draft_steer.clone(), window, cx);
         });
         steer_state.update(cx, |st, _| st.synced_target = Some(target_key));
-    } else if draft_steer.is_empty() && !steer_input.read(cx).value().is_empty() {
-        steer_input.update(cx, |inp, cx| inp.set_value("", window, cx));
+    } else {
+        steer_input.update(cx, |inp, cx| {
+            inp.set_placeholder(placeholder_text.clone(), window, cx);
+            if draft_steer.is_empty() && !inp.value().is_empty() {
+                inp.set_value("", window, cx);
+            }
+        });
     }
 
     let model_text = member
@@ -327,10 +380,6 @@ pub fn render_room_member_inspector(
         Some(tool) => format!("{} · {tool}", member_state_label(state, locale)),
         None => member_state_label(state, locale).to_owned(),
     };
-    let is_active_work = matches!(
-        state,
-        RoomMemberState::Thinking | RoomMemberState::Streaming | RoomMemberState::RunningTools
-    );
     let focused = steer_input.read(cx).focus_handle(cx).is_focused(window);
     let steer_val = steer_input.read(cx).value().to_string();
     let can_send_steer = !storage_blocked && !steer_val.trim().is_empty();
@@ -352,7 +401,11 @@ pub fn render_room_member_inspector(
     let tid_send = thread_id.clone();
     let mid_send = member.id.clone();
     let handle_send = member.handle.clone();
-    let steer_send_tip = tr(locale, "Send steer to this member", "发送纠偏指令给该成员");
+    let steer_send_tip = if is_active_work {
+        tr(locale, "Send mid-flight steer to this member", "向运行中的成员发送纠偏指令")
+    } else {
+        tr(locale, "Send direct message to this member", "直接向该成员发送消息")
+    };
 
     let panel = v_flex()
         .id("room-member-inspector")
@@ -475,7 +528,7 @@ pub fn render_room_member_inspector(
                                 .border_color(palette.border_subtle)
                                 .text_size(palette.fonts.micro)
                                 .text_color(palette.text_secondary)
-                                .child(role.to_owned()),
+                                .child(localize_builtin_role_prompt(role, locale)),
                         )
                     },
                 )
@@ -683,12 +736,18 @@ pub fn render_room_member_inspector(
                                         .truncate()
                                         .text_size(palette.fonts.micro)
                                         .text_color(palette.text_muted)
-                                        .child(match locale {
-                                            Locale::EnUs => {
-                                                format!("Direct steer → @{}", member.handle)
+                                        .child(match (locale, is_active_work) {
+                                            (Locale::EnUs, true) => {
+                                                format!("Mid-flight steer → @{}", member.handle)
                                             }
-                                            Locale::ZhCn => {
-                                                format!("独立插话纠偏 → @{}", member.handle)
+                                            (Locale::ZhCn, true) => {
+                                                format!("中途插话纠偏 → @{}", member.handle)
+                                            }
+                                            (Locale::EnUs, false) => {
+                                                format!("Direct message → @{}", member.handle)
+                                            }
+                                            (Locale::ZhCn, false) => {
+                                                format!("直接发消息 → @{}", member.handle)
                                             }
                                         }),
                                 )
@@ -698,7 +757,7 @@ pub fn render_room_member_inspector(
                                         .tooltip(steer_send_tip)
                                         .disabled(!can_send_steer)
                                         .on_click(move |_, window, cx| {
-                                            dispatch_member_steer(
+                                            dispatch_member_message_or_steer(
                                                 &st_send,
                                                 &inp_send,
                                                 &tid_send,
