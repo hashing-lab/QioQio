@@ -4,15 +4,15 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Paste, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, ElementId, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
-    PathPromptOptions, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Window, div, img, px,
+    App, AppContext as _, ClickEvent, ClipboardEntry, ElementId, Entity, ExternalPaths,
+    Focusable as _, FontWeight, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
+    ObjectFit, ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Window, div, img, px,
 };
 
 use crate::domain::{ContextChip, ContextChipKind, ToastLevel};
@@ -54,6 +54,54 @@ fn format_bytes_short(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn image_format_ext(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
+    }
+}
+
+fn try_paste_feedback_clipboard_media(app_state: &Entity<AppState>, cx: &mut App) -> bool {
+    let Some(item) = cx.read_from_clipboard() else {
+        return false;
+    };
+    let mut images: Vec<(Vec<u8>, &'static str)> = Vec::new();
+    let mut paths = Vec::new();
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                images.push((image.bytes.clone(), image_format_ext(image.format)));
+            }
+            ClipboardEntry::ExternalPaths(ext_paths) => {
+                paths.extend(ext_paths.paths().iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    if images.is_empty() && paths.is_empty() {
+        return false;
+    }
+    app_state.update(cx, |s, cx| {
+        for (bytes, ext) in images {
+            if let Err(err) = s.store.attach_feedback_clipboard_image(&bytes, ext) {
+                s.store.feedback_modal.error = Some(err);
+            }
+        }
+        if !paths.is_empty() {
+            let _ = s.store.attach_feedback_dropped_paths(&paths);
+        }
+        cx.notify();
+    });
+    true
 }
 
 fn spawn_feedback_file_picker(app_state: Entity<AppState>, locale: Locale, cx: &mut App) {
@@ -324,7 +372,10 @@ pub fn render_feedback_modal(
     let can_submit = !current_desc.trim().is_empty() || att_count > 0;
 
     let st_backdrop = app_state.clone();
+    let st_backdrop_drop = app_state.clone();
     let st_card_click = app_state.clone();
+    let st_card_drop = app_state.clone();
+    let st_card_paste = app_state.clone();
     let st_close = app_state.clone();
     let st_cancel = app_state.clone();
     let st_submit = app_state.clone();
@@ -333,6 +384,8 @@ pub fn render_feedback_modal(
     let st_file = app_state.clone();
     let st_diag = app_state.clone();
     let desc_for_submit = desc_input.clone();
+    let drop_accent = palette.accent;
+    let drop_accent_soft = palette.accent_soft;
 
     let count_label = format!("{att_count} / {FEEDBACK_MAX_ATTACHMENTS}");
 
@@ -344,6 +397,25 @@ pub fn render_feedback_modal(
             .max_w(px(600.0))
             .p_5()
             .gap_4()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(drop_accent)
+            })
+            .on_drop(move |paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                let dropped = paths.paths().to_vec();
+                if dropped.is_empty() {
+                    return;
+                }
+                st_card_drop.update(cx, |s, cx| {
+                    let _ = s.store.attach_feedback_dropped_paths(&dropped);
+                    cx.notify();
+                });
+            })
+            .capture_action(move |_: &Paste, _, cx| {
+                if try_paste_feedback_clipboard_media(&st_card_paste, cx) {
+                    cx.stop_propagation();
+                }
+            })
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 cx.stop_propagation();
                 st_card_click.update(cx, |s, cx| {
@@ -540,8 +612,8 @@ pub fn render_feedback_modal(
                                     .text_color(palette.text_muted)
                                     .child(tr(
                                         locale,
-                                        "(click + to capture or upload)",
-                                        "（点击 + 截图或选择本地文件）",
+                                        "(drag & drop, paste image, or click +)",
+                                        "（支持拖拽图片、粘贴截图或点击 + 添加）",
                                     )),
                             ),
                     )
@@ -564,6 +636,16 @@ pub fn render_feedback_modal(
                 h_flex()
                     .id("fb-att-grid")
                     .w_full()
+                    .p_1p5()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style
+                            .border_1()
+                            .border_color(drop_accent)
+                            .bg(drop_accent_soft)
+                    })
                     .flex_wrap()
                     .items_start()
                     .gap_2()
@@ -845,10 +927,22 @@ pub fn render_feedback_modal(
         .id("feedback-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
         .bg(palette.modal_scrim())
+        .on_drop(move |paths: &ExternalPaths, _, cx| {
+            cx.stop_propagation();
+            let dropped = paths.paths().to_vec();
+            if dropped.is_empty() {
+                return;
+            }
+            st_backdrop_drop.update(cx, |s, cx| {
+                let _ = s.store.attach_feedback_dropped_paths(&dropped);
+                cx.notify();
+            });
+        })
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.close_feedback_modal();

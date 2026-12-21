@@ -217,6 +217,95 @@ impl DesktopStore {
             .retain(|a| a.id != attachment_id);
     }
 
+    fn feedback_scratch_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .map(|p| p.join("scratch/feedback"))
+            .unwrap_or_else(|| std::env::temp_dir().join("qioqio-feedback"))
+    }
+
+    /// Handles OS file/image drag-and-drop or clipboard file paths into the Feedback modal.
+    /// Ignores directories/nonexistent entries cleanly and surfaces concise user feedback.
+    pub fn attach_feedback_dropped_paths(&mut self, paths: &[PathBuf]) -> (usize, usize) {
+        self.feedback_modal.add_menu_open = false;
+        let files: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+        if files.is_empty() {
+            let locale = self.active_locale();
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(
+                    locale,
+                    "Only local image or file items can be attached",
+                    "仅支持拖入本地图片或文件",
+                ),
+                None,
+            );
+            return (0, 0);
+        }
+        let (added, skipped) = self.add_feedback_attachments(&files, false);
+        if added > 0 && skipped == 0 {
+            let locale = self.active_locale();
+            self.push_toast(
+                ToastLevel::Success,
+                match locale {
+                    Locale::EnUs => format!("Attached {added} item(s)"),
+                    Locale::ZhCn => format!("已添加 {added} 个附件"),
+                },
+                None,
+            );
+        }
+        (added, skipped)
+    }
+
+    /// Persists a pasted clipboard image into the local feedback scratch folder and attaches it.
+    pub fn attach_feedback_clipboard_image(
+        &mut self,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<usize, String> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let locale = self.active_locale();
+        self.feedback_modal.add_menu_open = false;
+        if self.feedback_modal.attachments.len() >= FEEDBACK_MAX_ATTACHMENTS {
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(
+                    locale,
+                    "Maximum 10 screenshots/attachments reached",
+                    "最多支持添加 10 张截图或附件",
+                ),
+                None,
+            );
+            return Ok(0);
+        }
+        let safe_ext = match ext.to_ascii_lowercase().as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "tif" | "tiff" => {
+                ext.to_ascii_lowercase()
+            }
+            _ => "png".to_owned(),
+        };
+        let dir = self.feedback_scratch_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create feedback dir: {e}"))?;
+        let filename = format!(
+            "feedback-paste-{}-{}.{safe_ext}",
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            &Uuid::new_v4().simple().to_string()[..6]
+        );
+        let out_path = dir.join(filename);
+        std::fs::write(&out_path, bytes).map_err(|e| format!("write pasted image: {e}"))?;
+        let (added, _) = self.add_feedback_attachments(&[out_path], true);
+        if added > 0 {
+            self.push_toast(
+                ToastLevel::Success,
+                tr(locale, "Pasted image from clipboard", "已粘贴剪贴板图片"),
+                None,
+            );
+        }
+        Ok(added)
+    }
+
     /// Submits feedback locally in mock mode (no remote backend call yet), records the mock
     /// submission in memory, shows a confirmation toast, and resets & closes the modal.
     pub fn submit_feedback_mock(
@@ -326,12 +415,7 @@ impl AppState {
             return;
         }
 
-        let shot_dir = self
-            .store
-            .config_path
-            .parent()
-            .map(|p| p.join("scratch/feedback"))
-            .unwrap_or_else(|| std::env::temp_dir().join("qioqio-feedback"));
+        let shot_dir = self.store.feedback_scratch_dir();
         let filename = format!(
             "feedback-shot-{}-{}.png",
             Utc::now().format("%Y%m%d-%H%M%S"),

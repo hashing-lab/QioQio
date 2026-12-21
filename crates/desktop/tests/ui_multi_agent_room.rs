@@ -902,4 +902,83 @@ fn feedback_channel_entry_points_slash_command_ten_screenshots_and_mock_submit(
     assert_eq!(submitted_count, 1);
     assert_eq!(last_att_count, 9);
     assert_eq!(last_cat, qioqio_desktop::state::FeedbackCategory::Feature);
+
+    // 7. Drag-and-drop an image file directly onto the open Feedback modal attaches it to
+    //    Feedback ONLY (never leaking to the underlying workspace composer drop zone), and
+    //    pasting a clipboard image attaches cleanly too.
+    use gpui_kit::{AppContext as _, InputEvent as _};
+    let drop_tmp = tempfile::tempdir().expect("tempdir for feedback drop");
+    let drop_png = drop_tmp.path().join("dropped-screenshot.png");
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00, 0x00, 0xA9,
+        0xF1, 0x9E, 0x7E, 0x00, 0x00, 0x00, 0x15, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x34,
+        0xCA, 0x5D, 0xF0, 0x9F, 0x01, 0x09, 0x30, 0x31, 0xA0, 0x01, 0xC2, 0x02, 0x00, 0x92, 0xE4,
+        0x02, 0x46, 0xFA, 0xC0, 0xFC, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+    ];
+    std::fs::write(&drop_png, png_bytes).expect("write drop png");
+    let sub_dir = drop_tmp.path().join("ignored-folder");
+    std::fs::create_dir_all(&sub_dir).expect("mkdir");
+
+    driver.click(cx, "hdr-feedback-btn");
+    driver.assert_visible(cx, "feedback-modal-card");
+    let card_center = driver.bounds(cx, "feedback-modal-card").center();
+    let ext_paths =
+        gpui_kit::ExternalPaths([drop_png.clone(), sub_dir].into_iter().collect());
+    cx.update_window(driver.handle.into(), |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Entered {
+                position: card_center,
+                paths: ext_paths,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Submit {
+                position: card_center,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .expect("dispatch file drop onto feedback modal");
+    cx.run_until_parked();
+    driver.render(cx);
+
+    let (fb_atts, composer_chips_count) = driver.store_read(cx, |s| {
+        (s.feedback_modal.attachments.clone(), s.composer_chips.len())
+    });
+    assert_eq!(
+        fb_atts.len(),
+        1,
+        "dropped image must attach to Feedback modal while directories are ignored"
+    );
+    assert!(fb_atts[0].is_image);
+    assert_eq!(fb_atts[0].label, "dropped-screenshot.png");
+    assert_eq!(
+        composer_chips_count, 0,
+        "drop onto Feedback modal must not leak to underlying chat composer"
+    );
+
+    // Pasting a clipboard image attaches a second image to the Feedback modal.
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image {
+            format: gpui_kit::ImageFormat::Png,
+            bytes: png_bytes.to_vec(),
+            id: 42,
+        }));
+    });
+    cx.update_window(driver.handle.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(gpui_kit::component::input::Paste), cx);
+    })
+    .expect("dispatch paste action inside feedback modal");
+    cx.run_until_parked();
+    driver.render(cx);
+    assert_eq!(
+        driver.store_read(cx, |s| s.feedback_modal.attachments.len()),
+        2,
+        "pasting a clipboard image inside Feedback modal must attach it"
+    );
 }
