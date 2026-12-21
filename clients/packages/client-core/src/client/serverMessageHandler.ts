@@ -160,7 +160,10 @@ export function handleServerMuxMessage(
       if (msg.req_id && deps.pendingTerminalOpenReqs.has(msg.req_id)) {
         const termTid = deps.pendingTerminalOpenReqs.get(msg.req_id);
         deps.pendingTerminalOpenReqs.delete(msg.req_id);
-        if (termTid) deps.terminal.setError(termTid, msg.message);
+        if (termTid) {
+          deps.terminal.setError(termTid, msg.message, msg.code);
+          if (msg.code === "terminal_open_failed") break;
+        }
       }
       if (msg.code === "unauthorized") {
         void deps.logout("Device authorization invalid or revoked");

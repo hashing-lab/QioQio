@@ -48,6 +48,10 @@ export function WebTerminalDrawer({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const isAdmin = role === "admin";
   const { session } = terminal;
+  const openFailure = session.status === "closed" && session.errorCode === "terminal_open_failed" && !!session.error;
+  const workspaceUnavailable = openFailure &&
+    session.error?.includes("local workspace directory for thread ") &&
+    session.error.endsWith(" is unavailable");
 
   useEffect(() => {
     if (!open || !isAdmin || !threadId) return;
@@ -146,7 +150,7 @@ export function WebTerminalDrawer({
               className={`h-7 px-2 rounded-md bg-[var(--qio-accent-soft)] text-[var(--qio-text)] hover:bg-[var(--qio-hover)] text-xs inline-flex items-center gap-1 cursor-pointer ${focusClass}`}
             >
               <Play className="w-3 h-3" />
-              <span>{t("Start", "启动")}</span>
+              <span>{openFailure ? t("Retry", "重试") : t("Start", "启动")}</span>
             </button>
           )}
           {isAdmin && session.status === "open" && (
@@ -211,6 +215,21 @@ export function WebTerminalDrawer({
       ) : !threadId ? (
         <div className="flex-1 flex items-center justify-center px-5 text-center text-xs text-[var(--qio-muted)]">
           {t("Select a thread to open a shell in its workspace.", "选择一个会话以在其工作目录打开终端。")}
+        </div>
+      ) : openFailure ? (
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 text-sm">
+          <div role="alert">
+            <p className="font-medium">{workspaceUnavailable
+              ? t("Workspace folder unavailable", "工作区目录不可用")
+              : t("Terminal could not start", "终端未能启动")}</p>
+            <p className="mt-1 text-xs text-[var(--qio-muted)]">{workspaceUnavailable
+              ? t("Check the workspace folder on the host, or switch to a conversation with an available workspace. Then retry.", "请在宿主机检查工作区目录，或切换到工作区可用的会话，再重试。")
+              : t("Retry. If the issue persists, check the diagnostic details.", "请重试。如果问题仍在，请查看诊断详情。")}</p>
+          </div>
+          <details className="mt-2 text-xs text-[var(--qio-muted)]">
+            <summary className="cursor-pointer">{t("Diagnostic details", "诊断详情")}</summary>
+            <p className="mt-1 break-all">[{session.errorCode}] {session.error}</p>
+          </details>
         </div>
       ) : (
         <>

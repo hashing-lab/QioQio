@@ -14,6 +14,7 @@ export interface ThreadTerminalSessionState {
   exitCode: number | null;
   exitReason: string | null;
   error: string | null;
+  errorCode?: string | null;
 }
 
 export interface TerminalState {
@@ -31,6 +32,7 @@ export const EMPTY_THREAD_TERMINAL: ThreadTerminalSessionState = {
   exitCode: null,
   exitReason: null,
   error: null,
+  errorCode: null,
 };
 
 function initialState(): TerminalState {
@@ -47,7 +49,7 @@ export interface TerminalStore extends ExternalStore<TerminalState> {
   appendOutput(terminalId: string, chunk: string): void;
   markExited(terminalId: string, exitCode: number | null, reason: string | null): void;
   markClosed(threadId: string): void;
-  setError(threadId: string, message: string): void;
+  setError(threadId: string, message: string, code?: string): void;
   clearOutput(threadId: string): void;
   markAllDisconnected(): void;
   reset(): void;
@@ -70,6 +72,7 @@ export function createTerminalStore(): TerminalStore {
               exitCode: null,
               exitReason: null,
               error: null,
+              errorCode: null,
             },
           },
         };
@@ -95,6 +98,7 @@ export function createTerminalStore(): TerminalStore {
               exitCode: null,
               exitReason: null,
               error: null,
+              errorCode: null,
             },
           },
           terminalToThread: nextMap,
@@ -156,13 +160,14 @@ export function createTerminalStore(): TerminalStore {
               terminalId: null,
               status: "closed",
               error: null,
+              errorCode: null,
             },
           },
           terminalToThread: nextMap,
         };
       });
     },
-    setError(threadId, message) {
+    setError(threadId, message, code) {
       base.setState((prev) => {
         const cur = getOrEmpty(prev, threadId);
         return {
@@ -173,6 +178,7 @@ export function createTerminalStore(): TerminalStore {
               ...cur,
               status: cur.terminalId ? cur.status : "closed",
               error: message,
+              errorCode: code ?? null,
             },
           },
         };
