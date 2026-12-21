@@ -487,6 +487,7 @@ fn base_threads() -> Vec<Thread> {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         },
         Thread {
             id: "th-merge-queue".into(),
@@ -520,6 +521,7 @@ fn base_threads() -> Vec<Thread> {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         },
         Thread {
             id: "th-daemon-ws".into(),
@@ -550,6 +552,7 @@ fn base_threads() -> Vec<Thread> {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         },
         Thread {
             id: "th-hitl-guard".into(),
@@ -583,6 +586,7 @@ fn base_threads() -> Vec<Thread> {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         },
         Thread {
             id: "th-ctrl-diff".into(),
@@ -616,6 +620,7 @@ fn base_threads() -> Vec<Thread> {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         },
         Thread {
             id: "th-ctrl-term".into(),
@@ -646,6 +651,7 @@ fn base_threads() -> Vec<Thread> {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         },
         Thread {
             id: "th-acme-stripe".into(),
@@ -679,6 +685,7 @@ fn base_threads() -> Vec<Thread> {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         },
     ]
 }
@@ -703,11 +710,14 @@ fn default_rich_timeline() -> Vec<TimelineItem> {
                 },
             ],
             timestamp: "09:24".into(),
+            target_member_handles: Vec::new(),
         },
         TimelineItem::AssistantTurn {
             id: "msg-a1".into(),
             model_id: "claude-sonnet-4-5".into(),
             agent_backend: Some(crate::infra::service::AgentBackend::Native),
+            participant: None,
+            task_worktree_id: None,
             thinking: Some(ThinkingBlock {
                 text: "Let me trace `HarnessEngine::dispatch_turn` first. We want checkpoints emitted before mutating the worktree so rollback is atomic and zero-cost. I should also check `DiffPanel.tsx` for scope wiring.".into(),
                 duration_ms: 4_200,
@@ -833,11 +843,14 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 text: "Explain how the GPUI TerminalDrawer renders ANSI truecolor cells without blocking the UI thread.".into(),
                 chips: vec![],
                 timestamp: "09:31".into(),
+                target_member_handles: Vec::new(),
             });
             items.push(TimelineItem::AssistantTurn {
                 id: "msg-stream-a".into(),
                 model_id: "claude-sonnet-4-5".into(),
                 agent_backend: Some(crate::infra::service::AgentBackend::Native),
+                participant: None,
+                task_worktree_id: None,
                 thinking: Some(ThinkingBlock {
                     text: "Structuring a concise breakdown covering `alacritty_terminal::Term`, `vte::ansi::Processor`, and immutable cell snapshots handed to GPUI render...".into(),
                     duration_ms: 1_850,
@@ -890,11 +903,14 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 text: "Run a full security and clippy sweep across `crates/sandbox` and `crates/daemon` using parallel sub-agents.".into(),
                 chips: vec![],
                 timestamp: "09:33".into(),
+                target_member_handles: Vec::new(),
             });
             items.push(TimelineItem::AssistantTurn {
                 id: "msg-storm-a".into(),
                 model_id: "claude-opus-4-5".into(),
                 agent_backend: Some(crate::infra::service::AgentBackend::Native),
+                participant: None,
+                task_worktree_id: None,
                 thinking: Some(ThinkingBlock {
                     text: "Fanning out read-only audits across sandbox net_proxy, worktree merge queue, and daemon WebSocket auth...".into(),
                     duration_ms: 2_900,
@@ -981,6 +997,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 preview: "Will auto-apply 3 lint suggestions in crates/desktop/src/ui/sidebar.rs".into(),
                 reason: "Supervised Act mode requires approval before executing workspace-mutating shell commands.".into(),
                 resolution: None,
+                participant: None,
             });
         }
         PresetId::PendingHighRiskApproval => {
@@ -997,6 +1014,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 preview: "HIGH-RISK: Force-pushing to protected branch `main` and recursively removing directory.".into(),
                 reason: "M10 Safety Guard flagged destructive git force-push & recursive delete. Default action is DENY even in Auto mode.".into(),
                 resolution: None,
+                participant: None,
             });
         }
         PresetId::ClarifyingQuestion => {
@@ -1028,6 +1046,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 selected_ids: vec!["opt-wal".into()],
                 custom_note: String::new(),
                 submitted: false,
+                participant: None,
             });
         }
         PresetId::PlanModeReview => {

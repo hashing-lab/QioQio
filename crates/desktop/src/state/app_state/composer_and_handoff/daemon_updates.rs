@@ -372,6 +372,7 @@ impl DesktopStore {
                     preview: prompt,
                     reason,
                     resolution: None,
+                    participant: None,
                 });
             }
             HarnessUiDelta::Notice { kind, message } => {

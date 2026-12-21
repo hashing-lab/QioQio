@@ -718,6 +718,14 @@ pub struct DesktopStore {
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
     pub(crate) local_session_status: HashMap<ThreadId, qioqio_daemon::local_session::LocalSessionStatus>,
     pub(crate) local_blackboard: HashMap<ThreadId, Vec<BlackboardEntrySummary>>,
+    /// Pure in-memory runtime projection per `(thread_id, member_id)` for multi-agent Rooms.
+    pub room_member_runtime: HashMap<(ThreadId, String), MemberRuntimeView>,
+    /// Selected Room participant shown inside `RightDockTab::ChildConversation`.
+    pub selected_room_inspector: Option<(ThreadId, String)>,
+    /// User toggle requesting a task-scoped isolated worktree on the next Room message send.
+    pub room_next_isolation: RoomTaskIsolation,
+    /// Interactive state for the Add/Edit Room Member modal.
+    pub room_member_modal: Option<RoomMemberModalState>,
     pub remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool,
     pub remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState,
     pub desktop_remote_hub: Option<crate::state::remote_workspace::DesktopRemoteHubHandle>,
@@ -864,6 +872,7 @@ mod remote_hub_settings_ops;
 mod remote_hub_thread_ops;
 mod remote_ssh_and_hub;
 mod research;
+mod room;
 mod summary_and_schedule;
 mod threads;
 mod turn_projection;
@@ -889,6 +898,7 @@ pub(crate) use remote_hub_settings_ops::{
 #[cfg(test)]
 pub(crate) use remote_hub_catalog::resolve_agent_backend_input;
 pub use research::{ResearchChannelReadiness, ResearchUiState};
+pub use room::{ParsedRoomTargets, RoomDispatchPlan, RoomMemberModalState, parse_room_mentions};
 mod schedule_review;
 mod schedule_notices;
 use schedule_notices::ScheduleNoticeState;
@@ -903,3 +913,5 @@ pub use summary_and_schedule::{
 mod tests;
 #[cfg(test)]
 mod runtime_resilience_tests;
+#[cfg(test)]
+mod room_tests;

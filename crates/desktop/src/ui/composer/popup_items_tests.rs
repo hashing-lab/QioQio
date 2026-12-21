@@ -191,3 +191,81 @@ fn strip_active_trigger_token_preserves_surrounding_prompt_text() {
     let stripped = strip_active_trigger_token(cur, Some(&trig.token_range), '@');
     assert_eq!(stripped, "请帮我检查 ");
 }
+
+#[test]
+fn room_at_mentions_group_members_first_and_keep_single_agent_invariance() {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut store = DesktopStore::bootstrap(
+        rt,
+        tmp.path().join("desktop.toml"),
+        tmp.path().join("desktop.sqlite"),
+        true,
+        TracingRingBuffer::new(),
+    );
+    store.workspace_files = vec![
+        "src/coder.rs".to_owned(),
+        "src/reviewer.rs".to_owned(),
+        "src/main.rs".to_owned(),
+    ];
+
+    // Single-agent thread: zero room member items; legacy file ordering preserved 100%.
+    let single_tid = store.create_thread(None, Some("Single Agent".to_owned()));
+    store.select_thread(&single_tid);
+    let single_at = build_popup_items(&store, ComposerPopupKind::MentionFile, "", Locale::EnUs);
+    assert_eq!(single_at.total_available, 3);
+    assert!(single_at.items.iter().all(|i| !i.is_room_member));
+    assert_eq!(single_at.items[0].id, "mf-src/coder.rs");
+
+    // Multi-agent Room thread: Room Members (`@all` + `@handle`) grouped FIRST above files.
+    let room_tid = store.create_thread(None, Some("Room Thread".to_owned()));
+    store.select_thread(&room_tid);
+    store
+        .apply_team_preset(&room_tid, "dev-squad")
+        .expect("apply dev-squad preset");
+
+    let empty_q = build_popup_items(&store, ComposerPopupKind::MentionFile, "", Locale::EnUs);
+    // 1 (@all) + 3 (lead, coder, reviewer) + 3 files = 7
+    assert_eq!(empty_q.total_available, 7);
+    assert_eq!(empty_q.items[0].id, "rm-all");
+    assert!(empty_q.items[0].is_room_member);
+    assert_eq!(empty_q.items[1].primary, "@lead");
+    assert_eq!(empty_q.items[2].primary, "@coder");
+    assert_eq!(empty_q.items[3].primary, "@reviewer");
+    assert!(empty_q.items[0..4].iter().all(|i| i.is_room_member));
+    assert!(empty_q.items[4..].iter().all(|i| !i.is_room_member));
+
+    // Unified fuzzy query (`cod`) ranks `@coder` FIRST and groups all matched Room Members
+    // strictly above matching workspace files (`src/coder.rs`).
+    let fuzzy_q = build_popup_items(&store, ComposerPopupKind::MentionFile, "cod", Locale::EnUs);
+    assert_eq!(fuzzy_q.items[0].primary, "@coder");
+    assert!(fuzzy_q.items[0].is_room_member);
+    assert_eq!(
+        fuzzy_q.items[0].commit,
+        ComposerPopupCommit::InsertRoomMention {
+            mention: "@coder".to_owned(),
+        }
+    );
+    let first_file_idx = fuzzy_q
+        .items
+        .iter()
+        .position(|i| !i.is_room_member)
+        .expect("matching workspace file");
+    assert!(first_file_idx >= 1);
+    assert!(fuzzy_q.items[..first_file_idx].iter().all(|i| i.is_room_member));
+    assert!(fuzzy_q.items[first_file_idx..].iter().all(|i| !i.is_room_member));
+    assert_eq!(fuzzy_q.items[first_file_idx].id, "mf-src/coder.rs");
+
+    // Token replacement preserves surrounding prompt text cleanly.
+    let draft = "Please ask @cod";
+    let trig = detect_composer_popup_trigger(draft).expect("trigger");
+    let replaced =
+        replace_active_trigger_token(draft, Some(&trig.token_range), '@', "@coder ");
+    assert_eq!(replaced, "Please ask @coder ");
+}

@@ -37,6 +37,7 @@ impl DesktopStore {
                     preview,
                     reason,
                     resolution: None,
+                    ..
                 } = item
                 {
                     out.push((

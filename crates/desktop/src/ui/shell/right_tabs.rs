@@ -34,6 +34,9 @@ pub(super) fn render_tab_strip(
     let items = store.dock_items().iter().filter(|item| {
         show_dev || **item != DockItem::Tool(RightDockTab::DevPanel)
     }).cloned().collect::<Vec<_>>();
+    let inspected_member = store
+        .active_room_inspector()
+        .map(|(_, member, _)| (member.id.clone(), member.handle.clone(), member.display_name.clone()));
     let selected = store.selected_dock_item();
     let menu_state = app.clone();
     let menu_scroll = scroll.clone();
@@ -60,16 +63,17 @@ pub(super) fn render_tab_strip(
         open_context_menu(&menu_state, ev.position(), menu, window, cx);
     });
     // A manually reopened empty dock still needs an entry point for new tabs.
-    if items.is_empty() {
+    if items.is_empty() && inspected_member.is_none() {
         return div().min_w_0().child(add).into_any_element();
     }
 
-    let tabs = items
+    let total_tabs = items.len() + usize::from(inspected_member.is_some());
+    let mut tabs = items
         .iter()
         .enumerate()
         .map(|(index, item)| {
             let (label, icon) = item_label(item, store, locale);
-            let is_selected = selected == Some(item);
+            let is_selected = inspected_member.is_none() && selected == Some(item);
             let select_state = app.clone();
             let select_item = item.clone();
             let close_state = app.clone();
@@ -105,7 +109,7 @@ pub(super) fn render_tab_strip(
             });
             let tab = panel_tab(ElementId::Name(format!("dock-tab-{}", item.id()).into()), is_selected, palette, cx)
                 .accessibility_label(full_title.clone())
-                .set_position(index + 1, items.len())
+                .set_position(index + 1, total_tabs)
                 .max_w(px(if matches!(item, DockItem::Child(_)) { 138. } else { 252. }))
                 .on_mouse_down(gpui_kit::MouseButton::Middle, move |_, window, cx| {
                     dismiss_middle(window, cx);
@@ -121,6 +125,55 @@ pub(super) fn render_tab_strip(
             }
         })
         .collect::<Vec<_>>();
+
+    if let Some((_mid, handle, display_name)) = inspected_member {
+        let full_title = format!("@{handle} · {display_name}");
+        let label = format!("@{handle}");
+        let close_label = match locale {
+            Locale::ZhCn => format!("关闭「@{handle}」"),
+            Locale::EnUs => format!("Close @{handle}"),
+        };
+        let close_state = app.clone();
+        let toggle_focus_close = toggle_focus.clone();
+        let dismiss = move |window: &mut gpui_kit::Window, cx: &mut App| {
+            cx.stop_propagation();
+            let collapsed = close_state.update(cx, |s, cx| {
+                s.store.close_room_member_inspector();
+                if let Some(prev) = s.store.selected_dock_item().cloned() {
+                    s.store.activate_dock_item(prev);
+                    cx.notify();
+                    false
+                } else {
+                    s.store.right_dock_open = false;
+                    cx.notify();
+                    true
+                }
+            });
+            if collapsed {
+                toggle_focus_close.focus(window, cx);
+            }
+        };
+        let dismiss_middle = dismiss.clone();
+        let close =
+            close_button("dock-tab-close-room-member".into(), close_label, palette, cx)
+                .on_click(move |_, window, cx| dismiss(window, cx));
+        let tab = panel_tab("dock-tab-room-member".into(), true, palette, cx)
+            .accessibility_label(full_title.clone())
+            .set_position(total_tabs, total_tabs)
+            .max_w(px(156.))
+            .on_mouse_down(gpui_kit::MouseButton::Middle, move |_, window, cx| {
+                dismiss_middle(window, cx);
+            })
+            .child(
+                Icon::new(IconName::Users)
+                    .size(palette.controls.icon_sm)
+                    .flex_shrink_0(),
+            )
+            .child(div().min_w_0().truncate().child(label))
+            .child(close)
+            .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx));
+        tabs.push(tab);
+    }
 
     h_flex()
         .min_w_0()
@@ -152,6 +205,7 @@ pub(super) fn render_tab_strip(
 
 fn activate(app: &Entity<AppState>, item: &DockItem, cx: &mut App) {
     app.update(cx, |s, cx| {
+        s.store.selected_room_inspector = None;
         s.store.activate_dock_item(item.clone());
         match item {
             DockItem::Tool(RightDockTab::Files | RightDockTab::Diff) => s.refresh_live_git_diff(cx),
@@ -259,6 +313,30 @@ fn build_menu(app: &Entity<AppState>, scroll: &ScrollHandle, show_dev: bool, cx:
                     },
                 );
             }
+        }
+    }
+    if let Some(participants) = store
+        .active_thread()
+        .map(crate::domain::Thread::room_participants)
+        .filter(|ps| ps.len() > 1)
+    {
+        menu = menu
+            .separator()
+            .header(tr(locale, "Room members", "房间成员"));
+        for member in participants {
+            let state = app.clone();
+            let mid = member.id.clone();
+            menu = menu.item(
+                format!("dock-add-room-member-{mid}"),
+                format!("@{} · {}", member.handle, member.display_name),
+                Some(IconName::Users),
+                move |_, cx| {
+                    state.update(cx, |s, cx| {
+                        s.store.open_room_member_inspector(&mid);
+                        cx.notify();
+                    });
+                },
+            );
         }
     }
     menu

@@ -12,6 +12,31 @@ pub fn parse_stream_json_line(
         return None;
     }
     let val: Value = serde_json::from_str(trimmed).ok()?;
+    parse_stream_json_value(&val, thread_id, turn_id)
+}
+
+/// Decodes a `RoomMemberStream` JSON payload by delegating to the standard `stream-json` decoder
+/// so Room members reuse 100% of thinking, markdown, tool, and plan event decoding.
+#[must_use]
+pub fn decode_room_member_stream(
+    thread_id: &str,
+    turn_id: &str,
+    payload: &Value,
+) -> Option<LiveTurnEvent> {
+    if let Some(raw_line) = payload.as_str() {
+        parse_stream_json_line(raw_line, thread_id, turn_id)
+    } else {
+        parse_stream_json_value(payload, thread_id, turn_id)
+    }
+}
+
+/// Parses one decoded `stream-json` event value scoped to `(thread_id, turn_id)`.
+#[must_use]
+pub fn parse_stream_json_value(
+    val: &Value,
+    thread_id: &str,
+    turn_id: &str,
+) -> Option<LiveTurnEvent> {
     let ty = val.get("type")?.as_str()?;
     match ty {
         "subagent_progress" => Some(LiveTurnEvent::DelegationProgress {

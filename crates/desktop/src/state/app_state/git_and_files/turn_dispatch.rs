@@ -222,6 +222,35 @@ impl AppState {
             }
         }
 
+        // Multi-agent Room threads dispatch non-slash prompts via the persistent Room Host
+        // without blocking on busy sibling members or single-agent model checks.
+        let is_store_slash_cmd = matches!(
+            trimmed.split_whitespace().next(),
+            Some(
+                "/plan"
+                    | "/act"
+                    | "/auto"
+                    | "/diff"
+                    | "/tree"
+                    | "/bb"
+                    | "/blackboard"
+                    | "/terminal"
+                    | "/term"
+                    | "/checkpoint"
+                    | "/compact"
+                    | "/clear"
+            )
+        );
+        if !is_store_slash_cmd
+            && self
+                .store
+                .active_thread()
+                .is_some_and(Thread::is_multi_agent_room)
+        {
+            self.submit_room_message(raw_text, cx);
+            return;
+        }
+
         if !trimmed.starts_with('/') && self.store.active_agent_backend == AgentBackend::Native {
             let active_model_id = self
                 .store

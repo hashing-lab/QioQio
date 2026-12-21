@@ -40,7 +40,7 @@ impl DesktopShell {
         frame: RightDockFrame,
         palette: &DesktopPalette,
         window: &mut Window,
-        cx: &App,
+        cx: &mut App,
     ) -> impl IntoElement + use<> {
         let RightDockFrame {
             right_dock_tab,
@@ -186,17 +186,30 @@ impl DesktopShell {
                     .overflow_hidden()
                     .child(motion::animate_drawer_right(
                         match right_dock_tab {
-                            RightDockTab::ChildConversation => self
-                                .child_page
-                                .as_ref()
-                                .filter(|page| {
-                                    self.app_state.read(cx).store.active_child() == Some(&page.key)
-                                })
-                                .map(|page| {
-                                    page.render(&self.app_state, palette, window, cx)
-                                        .into_any_element()
-                                })
-                                .unwrap_or_else(|| gpui_kit::div().into_any_element()),
+                            RightDockTab::ChildConversation => {
+                                if let Some(inspector) =
+                                    crate::ui::room::render_room_member_inspector(
+                                        &self.app_state,
+                                        palette,
+                                        window,
+                                        cx,
+                                    )
+                                {
+                                    inspector
+                                } else {
+                                    self.child_page
+                                        .as_ref()
+                                        .filter(|page| {
+                                            self.app_state.read(cx).store.active_child()
+                                                == Some(&page.key)
+                                        })
+                                        .map(|page| {
+                                            page.render(&self.app_state, palette, window, cx)
+                                                .into_any_element()
+                                        })
+                                        .unwrap_or_else(|| gpui_kit::div().into_any_element())
+                                }
+                            }
                             RightDockTab::SurfacePicker => v_flex()
                                 .id("dock-empty")
                                 .test_support()

@@ -2030,6 +2030,8 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
                 id: "hist-claude-turn".into(),
                 model_id: "claude-sonnet-4-5".into(),
                 agent_backend: Some(AgentBackend::AcpCodex),
+                participant: None,
+                task_worktree_id: None,
                 thinking: None,
                 work_log: vec![],
                 work_log_collapsed: false,
@@ -4679,11 +4681,14 @@ fn ui_simplified_timeline_streaming_thinking_and_clean_footer(cx: &mut gpui_kit:
                     text: "hi".to_owned(),
                     chips: Vec::new(),
                     timestamp: "18:30".to_owned(),
+                    target_member_handles: Vec::new(),
                 },
                 TimelineItem::AssistantTurn {
                     id: "t-wait".to_owned(),
                     model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                     agent_backend: Some(AgentBackend::Native),
+                    participant: None,
+                    task_worktree_id: None,
                     thinking: None,
                     work_log: Vec::new(),
                     work_log_collapsed: false,
@@ -4718,11 +4723,14 @@ fn ui_simplified_timeline_streaming_thinking_and_clean_footer(cx: &mut gpui_kit:
                     text: "hi".to_owned(),
                     chips: Vec::new(),
                     timestamp: "18:30".to_owned(),
+                    target_member_handles: Vec::new(),
                 },
                 TimelineItem::AssistantTurn {
                     id: "t-done-1".to_owned(),
                     model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                     agent_backend: Some(AgentBackend::Native),
+                    participant: None,
+                    task_worktree_id: None,
                     thinking: Some(qioqio_desktop::domain::ThinkingBlock {
                         text: "正在思考...".to_owned(),
                         duration_ms: 0,
@@ -4745,11 +4753,14 @@ fn ui_simplified_timeline_streaming_thinking_and_clean_footer(cx: &mut gpui_kit:
                     text: "what's the time".to_owned(),
                     chips: Vec::new(),
                     timestamp: "18:31".to_owned(),
+                    target_member_handles: Vec::new(),
                 },
                 TimelineItem::AssistantTurn {
                     id: "t-done-2".to_owned(),
                     model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                     agent_backend: Some(AgentBackend::Native),
+                    participant: None,
+                    task_worktree_id: None,
                     thinking: Some(qioqio_desktop::domain::ThinkingBlock {
                         text: "正在思考...The user asks for the current time.".to_owned(),
                         duration_ms: 1_240,
@@ -4819,11 +4830,14 @@ fn ui_tool_disclosure_interleaved_and_terminal_card(cx: &mut gpui_kit::TestAppCo
                     text: "运行测试".to_owned(),
                     chips: Vec::new(),
                     timestamp: "19:50".to_owned(),
+                    target_member_handles: Vec::new(),
                 },
                 TimelineItem::AssistantTurn {
                     id: "t-tool-1".to_owned(),
                     model_id: "claude-sonnet-4-6".to_owned(),
                     agent_backend: Some(AgentBackend::Native),
+                    participant: None,
+                    task_worktree_id: None,
                     thinking: None,
                     work_log: vec![
                         WorkLogEntry {

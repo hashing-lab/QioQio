@@ -46,6 +46,14 @@ pub enum SubagentStrategy {
     CompileExec,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentIsolation {
+    #[default]
+    Shared,
+    Worktree,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentRequest {
     pub task: String,
@@ -77,6 +85,9 @@ pub struct SubagentRequest {
     /// When true, completing successfully cancels all running siblings in `branch_group_id`.
     #[serde(default)]
     pub cancel_siblings_on_success: bool,
+    /// Task-scoped workspace isolation mode (`shared` default, `worktree` for heavy parallel tasks).
+    #[serde(default)]
+    pub isolation: SubagentIsolation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +158,8 @@ struct SpawnSubagentArgs {
     branch_group_id: Option<String>,
     #[serde(default)]
     cancel_siblings_on_success: bool,
+    #[serde(default)]
+    isolation: SubagentIsolation,
 }
 
 fn default_executor() -> String {
@@ -325,6 +338,7 @@ pub struct SpawnSubagentTool {
     max_steps_cap: u32,
     max_token_budget_pct: u8,
     max_wall_secs_cap: Option<u64>,
+    expose_room_isolation: bool,
 }
 
 impl SpawnSubagentTool {
@@ -334,6 +348,7 @@ impl SpawnSubagentTool {
             max_steps_cap: DEFAULT_SUBAGENT_MAX_STEPS,
             max_token_budget_pct: MAX_SUBAGENT_TOKEN_BUDGET_PCT,
             max_wall_secs_cap: None,
+            expose_room_isolation: false,
         }
     }
 
@@ -346,6 +361,12 @@ impl SpawnSubagentTool {
 
     pub fn with_max_wall_secs_cap(mut self, max_wall_secs: u64) -> Self {
         self.max_wall_secs_cap = Some(max_wall_secs.max(1));
+        self
+    }
+
+    /// Opt-in flag used inside Multi-Agent Rooms so single-agent golden ToolSpec hashes stay unchanged.
+    pub fn with_room_isolation(mut self, expose: bool) -> Self {
+        self.expose_room_isolation = expose;
         self
     }
 
@@ -405,6 +426,20 @@ impl Tool for SpawnSubagentTool {
                         "description": "Execution target: 'native', 'acp:<adapter>', or 'cli:<adapter>'."
                     }),
                 ),
+            ]
+            .into_iter()
+            .chain(self.expose_room_isolation.then(|| {
+                (
+                    "isolation",
+                    json!({
+                        "type": "string",
+                        "enum": ["shared", "worktree"],
+                        "default": "shared",
+                        "description": "Task-scoped workspace isolation: 'shared' edits directly in the session workspace; 'worktree' allocates an isolated git worktree for large/parallel tasks."
+                    }),
+                )
+            }))
+            .chain([
                 (
                     "max_steps",
                     json!({
@@ -486,7 +521,8 @@ impl Tool for SpawnSubagentTool {
                         "description": "Optional isolated working directory path for the subagent."
                     }),
                 ),
-            ],
+            ])
+            .collect(),
             &["task"],
         );
 
@@ -616,6 +652,7 @@ impl Tool for SpawnSubagentTool {
             resume_subagent_id,
             branch_group_id,
             cancel_siblings_on_success: parsed.cancel_siblings_on_success,
+            isolation: parsed.isolation,
         };
 
         if parsed.background {

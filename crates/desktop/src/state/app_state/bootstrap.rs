@@ -432,6 +432,10 @@ impl DesktopStore {
             local_approvals: HashMap::new(),
             local_session_status: HashMap::new(),
             local_blackboard: HashMap::new(),
+            room_member_runtime: HashMap::new(),
+            selected_room_inspector: None,
+            room_next_isolation: RoomTaskIsolation::Shared,
+            room_member_modal: None,
             remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool::default(),
             remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState::default(),
             desktop_remote_hub: None,
@@ -646,6 +650,7 @@ impl DesktopStore {
                     text: "继续补充集成测试覆盖。".into(),
                     chips: Vec::new(),
                     timestamp: "10:31".into(),
+                    target_member_handles: Vec::new(),
                 },
             );
             store.timelines.entry(new_tid).or_default().push(
@@ -653,6 +658,8 @@ impl DesktopStore {
                     id: "a-handoff-followup".into(),
                     model_id: "gpt-5.3-codex".into(),
                     agent_backend: Some(AgentBackend::AcpCodex),
+                    participant: None,
+                    task_worktree_id: None,
                     thinking: None,
                     work_log: Vec::new(),
                     work_log_collapsed: false,

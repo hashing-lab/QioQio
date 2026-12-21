@@ -550,6 +550,7 @@ impl DesktopStore {
             scenario_id: std::mem::replace(&mut self.draft_research_tier, ResearchTier::Off)
                 .scenario_id()
                 .map(str::to_owned),
+            room_config: None,
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {

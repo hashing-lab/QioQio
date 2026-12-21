@@ -80,6 +80,7 @@ fn sample_thread() -> RemoteThreadSummary {
         queued_count: 1,
         task_done: 2,
         task_total: 4,
+        participant_count: 0,
     }
 }
 
@@ -170,6 +171,7 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                 tokens_out: 340,
                 cached_tokens: 600,
                 cost_usd: 0.0042,
+                participant_handle: None,
             },
             RemoteTimelineItem::ApprovalCard {
                 id: "ap-1".to_owned(),
@@ -180,6 +182,7 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                 reason: "Command execution".to_owned(),
                 supports_session: false,
                 resolution: None,
+                participant_handle: None,
             },
             RemoteTimelineItem::AskUserCard {
                 id: "ask-1".to_owned(),
@@ -193,6 +196,7 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                 selected_ids: vec!["opt-web".to_owned()],
                 custom_note: String::new(),
                 submitted: true,
+                participant_handle: None,
             },
             RemoteTimelineItem::ProposedPlanCard {
                 id: "plan-1".to_owned(),
@@ -278,6 +282,7 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
             is_scheduled: false,
         }],
         next_suggestion: Some("Run clippy on crates/daemon".to_owned()),
+        room_members: Vec::new(),
     }
 }
 
@@ -395,6 +400,7 @@ fn build_golden_lines() -> Vec<GoldenLine> {
                 label: "crates/daemon/src/relay.rs".to_owned(),
                 detail: "Workspace file".to_owned(),
             }],
+            target_member_ids: Vec::new(),
         },
         RemoteMuxClientMsg::ResolveApproval {
             req_id: "req-11".to_owned(),
@@ -944,4 +950,119 @@ fn protocol_golden_frames_roundtrip_and_match_fixture() {
         on_disk, ndjson,
         "golden_frames.ndjson drifted from Rust protocol definitions; re-run with QIOQIO_UPDATE_GOLDEN=1"
     );
+}
+
+#[test]
+fn room_projection_fields_skip_defaults_and_roundtrip_losslessly() {
+    use qioqio_daemon::local_session::RoomMemberSpec;
+    use qioqio_daemon::{DefaultSecretRedactor, encode_redacted_mux_msg};
+
+    // 1. Empty/default Room projection fields are omitted from serialized JSON.
+    let base_snap = sample_snapshot();
+    let base_val = serde_json::to_value(&base_snap).expect("serialize default snapshot");
+    assert!(base_val.get("room_members").is_none());
+    assert!(base_val["thread"].get("participant_count").is_none());
+    for item in base_val["timeline"].as_array().expect("timeline array") {
+        assert!(item.get("participant_handle").is_none());
+    }
+    let legacy_decoded: RemoteThreadSnapshot =
+        serde_json::from_value(base_val).expect("deserialize legacy snapshot without room fields");
+    assert_eq!(legacy_decoded, base_snap);
+
+    let base_prompt = RemoteMuxClientMsg::SendPrompt {
+        req_id: "req-base".to_owned(),
+        thread_id: "thread-1".to_owned(),
+        prompt: "hi".to_owned(),
+        chips: Vec::new(),
+        target_member_ids: Vec::new(),
+    };
+    let base_prompt_val = serde_json::to_value(&base_prompt).expect("serialize base SendPrompt");
+    assert!(base_prompt_val.get("target_member_ids").is_none());
+    let decoded_base_prompt: RemoteMuxClientMsg =
+        serde_json::from_value(base_prompt_val).expect("deserialize legacy SendPrompt");
+    assert_eq!(decoded_base_prompt, base_prompt);
+
+    // 2. Populated Room projection fields roundtrip losslessly across summary, snapshot, timeline, and SendPrompt.
+    let mut room_snap = sample_snapshot();
+    room_snap.thread.participant_count = 3;
+    room_snap.room_members = vec![
+        RoomMemberSpec {
+            id: "m-lead".to_owned(),
+            handle: "lead".to_owned(),
+            display_name: "Lead".to_owned(),
+            executor: "native".to_owned(),
+            provider: Some("anthropic".to_owned()),
+            model_id: Some("claude-sonnet-4-5".to_owned()),
+            effort: Some("high".to_owned()),
+            role_prompt: Some("Coordinate tasks".to_owned()),
+            read_only: false,
+            is_lead: true,
+        },
+        RoomMemberSpec {
+            id: "m-reviewer".to_owned(),
+            handle: "reviewer".to_owned(),
+            display_name: "Reviewer".to_owned(),
+            executor: "native".to_owned(),
+            provider: None,
+            model_id: None,
+            effort: None,
+            role_prompt: Some("Clean read-only review".to_owned()),
+            read_only: true,
+            is_lead: false,
+        },
+    ];
+    for item in &mut room_snap.timeline {
+        match item {
+            RemoteTimelineItem::AssistantTurn {
+                participant_handle, ..
+            } => *participant_handle = Some("lead".to_owned()),
+            RemoteTimelineItem::ApprovalCard {
+                participant_handle, ..
+            } => *participant_handle = Some("coder".to_owned()),
+            RemoteTimelineItem::AskUserCard {
+                participant_handle, ..
+            } => *participant_handle = Some("reviewer".to_owned()),
+            _ => {}
+        }
+    }
+
+    let room_val = serde_json::to_value(&room_snap).expect("serialize room snapshot");
+    assert_eq!(room_val["thread"]["participant_count"], json!(3));
+    assert_eq!(
+        room_val["room_members"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let room_decoded: RemoteThreadSnapshot =
+        serde_json::from_value(room_val).expect("deserialize room snapshot");
+    assert_eq!(room_decoded, room_snap);
+
+    let targeted_prompt = RemoteMuxClientMsg::SendPrompt {
+        req_id: "req-room".to_owned(),
+        thread_id: "thread-1".to_owned(),
+        prompt: "@coder fix auth".to_owned(),
+        chips: Vec::new(),
+        target_member_ids: vec!["m-coder".to_owned(), "m-reviewer".to_owned()],
+    };
+    let targeted_val =
+        serde_json::to_value(&targeted_prompt).expect("serialize targeted SendPrompt");
+    assert_eq!(
+        targeted_val["target_member_ids"],
+        json!(["m-coder", "m-reviewer"])
+    );
+    let targeted_decoded: RemoteMuxClientMsg =
+        serde_json::from_value(targeted_val).expect("deserialize targeted SendPrompt");
+    assert_eq!(targeted_decoded, targeted_prompt);
+
+    // 3. Redactor continues scrubbing secrets inside room_members payloads.
+    room_snap.room_members[0].role_prompt =
+        Some("Use sk-proj-SecretRoomPromptToken1234567890".to_owned());
+    let wire = encode_redacted_mux_msg(
+        &RemoteMuxServerMsg::ThreadSnapshot {
+            req_id: "req-red".to_owned(),
+            snapshot: room_snap,
+        },
+        &DefaultSecretRedactor::new(),
+    )
+    .expect("encode redacted room snapshot");
+    assert!(!wire.contains("SecretRoomPromptToken1234567890"));
 }

@@ -93,6 +93,7 @@ pub(super) async fn run_role_subagent(
             resume_subagent_id: None,
             branch_group_id: None,
             cancel_siblings_on_success: false,
+            isolation: Default::default(),
         };
         let sub = delegate.spawn(&tctx, sub_req).await?;
         let w = outcome_from_subagent(role.role_key, "native", &sub);

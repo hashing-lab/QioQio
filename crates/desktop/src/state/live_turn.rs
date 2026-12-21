@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use qioqio_daemon::local_session::{
     LocalSessionAction, LocalSessionInput, LocalSessionOutput, LocalSessionStart, LocalWorkMode,
+    RoomMemberSpec, RoomTaskIsolation,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -100,14 +101,32 @@ pub enum LiveTurnEvent {
     },
 }
 
-/// Handle allowing the UI Stop button to cancel an in-flight live `qioqio-harness` subprocess.
+/// Handle allowing the UI Stop button and Room controls to interact with an in-flight
+/// local `qioqio-harness` subprocess (single-agent turn, action, or persistent Room Host).
 pub struct LiveTurnHandle {
     input: mpsc::UnboundedSender<LocalSessionInput>,
     pub turn_id: String,
     pub is_turn: bool,
+    pub is_room: bool,
 }
 
 impl LiveTurnHandle {
+    #[cfg(test)]
+    pub(crate) fn for_test_room(
+        turn_id: impl Into<String>,
+    ) -> (Self, mpsc::UnboundedReceiver<LocalSessionInput>) {
+        let (input, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                input,
+                turn_id: turn_id.into(),
+                is_turn: false,
+                is_room: true,
+            },
+            rx,
+        )
+    }
+
     pub(crate) fn send_child(&self, session_id: String, request_id: String, message: String) -> bool {
         self.is_turn && self.input.send(LocalSessionInput::MessageChild {
             session_id, request_id, message,
@@ -115,7 +134,12 @@ impl LiveTurnHandle {
     }
 
     pub fn cancel(&self) {
-        let _ = self.input.send(LocalSessionInput::Cancel);
+        let cmd = if self.is_room {
+            LocalSessionInput::RoomClose
+        } else {
+            LocalSessionInput::Cancel
+        };
+        let _ = self.input.send(cmd);
     }
 
     /// Sends a non-destructive mid-run steering prompt to the active leader turn without
@@ -137,6 +161,82 @@ impl LiveTurnHandle {
             request_id: request_id.to_owned(),
             choice,
         }).is_ok()
+    }
+
+    pub fn send_room_message(
+        &self,
+        request_id: String,
+        prompt: String,
+        target_member_ids: Vec<String>,
+        isolation: RoomTaskIsolation,
+        task_label: Option<String>,
+    ) -> bool {
+        self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomSend {
+                    request_id,
+                    prompt,
+                    target_member_ids,
+                    isolation,
+                    task_label,
+                })
+                .is_ok()
+    }
+
+    pub fn steer_room_member(&self, member_id: &str, prompt: &str) -> bool {
+        let trimmed = prompt.trim();
+        !trimmed.is_empty()
+            && self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomSteer {
+                    member_id: member_id.to_owned(),
+                    prompt: trimmed.to_owned(),
+                })
+                .is_ok()
+    }
+
+    pub fn cancel_room_member(&self, member_id: &str) -> bool {
+        self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomCancelMember {
+                    member_id: member_id.to_owned(),
+                })
+                .is_ok()
+    }
+
+    pub fn upsert_room_member(&self, member: RoomMemberSpec) -> bool {
+        self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomUpsertMember { member })
+                .is_ok()
+    }
+
+    pub fn remove_room_member(&self, member_id: &str) -> bool {
+        self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomRemoveMember {
+                    member_id: member_id.to_owned(),
+                })
+                .is_ok()
+    }
+
+    pub fn reset_room_member(&self, member_id: &str) -> bool {
+        self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomResetMember {
+                    member_id: member_id.to_owned(),
+                })
+                .is_ok()
+    }
+
+    pub fn close_room(&self) -> bool {
+        self.is_room && self.input.send(LocalSessionInput::RoomClose).is_ok()
     }
 }
 

@@ -40,6 +40,13 @@ impl DesktopStore {
                 let live_think_ms = timing
                     .thinking_started_at
                     .map_or(0, |s| s.elapsed().as_millis() as u64);
+                if self.is_room_thread(&thread_id) {
+                    self.record_room_member_stream_activity(
+                        &thread_id,
+                        &turn_id,
+                        RoomMemberState::Thinking,
+                    );
+                }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -73,6 +80,13 @@ impl DesktopStore {
                 turn_id,
                 chunk,
             } => {
+                if self.is_room_thread(&thread_id) {
+                    self.record_room_member_stream_activity(
+                        &thread_id,
+                        &turn_id,
+                        RoomMemberState::Streaming,
+                    );
+                }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -138,7 +152,9 @@ impl DesktopStore {
                 {
                     self.set_thread_scenario(&thread_id, &sc);
                 }
-                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                if self.is_room_thread(&thread_id) {
+                    self.record_room_member_tool_update(&thread_id, &turn_id, &entry);
+                } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = if entry.status == ToolStatus::Running {
                         SessionStatus::RunningTools
                     } else {

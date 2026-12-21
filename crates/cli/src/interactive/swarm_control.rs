@@ -574,6 +574,7 @@ pub(crate) fn parse_cli_spawn_request(raw: &str, locale: Locale) -> Result<Subag
         resume_subagent_id: None,
         branch_group_id: None,
         cancel_siblings_on_success: false,
+        isolation: Default::default(),
     })
 }
 

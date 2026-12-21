@@ -297,7 +297,12 @@ impl DesktopRemoteBridge {
                 })
                 .unwrap_or((0, 0));
 
-            let hash = compute_thread_fingerprint(
+            let room_members: Vec<qioqio_daemon::local_session::RoomMemberSpec> = thread
+                .room_participants()
+                .iter()
+                .map(|p| p.to_wire_spec(&thread.model_id, thread.reasoning_effort))
+                .collect();
+            let mut hash = compute_thread_fingerprint(
                 thread,
                 &scenario,
                 &timeline,
@@ -305,6 +310,19 @@ impl DesktopRemoteBridge {
                 &queued_messages,
                 next_suggestion.as_deref(),
             );
+            if !room_members.is_empty() {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                hash.hash(&mut h);
+                for m in &room_members {
+                    m.id.hash(&mut h);
+                    m.handle.hash(&mut h);
+                    m.display_name.hash(&mut h);
+                    m.executor.hash(&mut h);
+                    m.is_lead.hash(&mut h);
+                    m.read_only.hash(&mut h);
+                }
+                hash = h.finish();
+            }
             let changed = guard.thread_hashes.get(&thread.id).copied() != Some(hash);
             let rev = if changed {
                 let next_rev = guard
@@ -362,6 +380,7 @@ impl DesktopRemoteBridge {
                 queued_count: queued_messages.len(),
                 task_done,
                 task_total,
+                participant_count: room_members.len(),
             };
 
             next_snapshots.insert(
@@ -372,6 +391,7 @@ impl DesktopRemoteBridge {
                     diffs,
                     queued_messages,
                     next_suggestion,
+                    room_members,
                 },
             );
             next_threads.push(summary);
@@ -402,6 +422,7 @@ impl DesktopRemoteBridge {
             t.queued_count.hash(&mut list_hasher);
             t.diff_added.hash(&mut list_hasher);
             t.diff_removed.hash(&mut list_hasher);
+            t.participant_count.hash(&mut list_hasher);
         }
         let next_list_hash = list_hasher.finish();
         if next_list_hash != guard.list_hash && pending_events.is_empty() {

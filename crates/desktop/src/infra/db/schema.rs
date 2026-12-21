@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 17;
+const SCHEMA_VERSION: i32 = 18;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -35,6 +35,7 @@ impl DesktopDb {
             let mut has_thread_modules_col = false;
             let mut has_thread_module_opts_col = false;
             let mut has_thread_scenario_col = false;
+            let mut has_thread_room_config_col = false;
             let mut has_project_modules_col = false;
             let mut has_project_module_opts_col = false;
             let mut has_project_remote_host_col = false;
@@ -71,6 +72,7 @@ impl DesktopDb {
                         "module_overrides_json" => has_thread_modules_col = true,
                         "module_option_overrides_json" => has_thread_module_opts_col = true,
                         "scenario_id" => has_thread_scenario_col = true,
+                        "room_config_json" => has_thread_room_config_col = true,
                         _ => {}
                     }
                 }
@@ -167,6 +169,12 @@ impl DesktopDb {
             if !has_thread_scenario_col {
                 conn.execute_batch("ALTER TABLE threads ADD COLUMN scenario_id TEXT;")
                     .context("failed adding scenario_id column to threads")?;
+            }
+            if !has_thread_room_config_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN room_config_json TEXT NOT NULL DEFAULT '';",
+                )
+                .context("failed adding room_config_json column to threads")?;
             }
             // Legacy v1..v5 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
             // and hardcoded `context_limit_tokens = 200_000`.
@@ -313,7 +321,7 @@ impl DesktopDb {
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated schema to v14 (module_option_overrides_json on projects and threads)",
+                "Migrated schema to v18 (room_config_json on threads)",
             );
         }
         Ok(())

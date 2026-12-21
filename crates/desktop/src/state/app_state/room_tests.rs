@@ -1,0 +1,582 @@
+use qioqio_daemon::local_session::{
+    LocalApproval, LocalSessionInput, LocalSessionOutput, RoomMemberState, RoomTaskIsolation,
+    RoomTaskWorktree,
+};
+use serde_json::json;
+
+use super::*;
+use crate::i18n::Locale;
+use crate::state::live_turn::{LiveTurnHandle, decode_room_member_stream};
+
+fn test_store() -> DesktopStore {
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("desktop.toml");
+    let db_path = dir.path().join("desktop.db");
+    let logs = TracingRingBuffer::new();
+    let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, true, logs);
+    store.disable_auto_acp_probe = true;
+    store
+}
+
+fn sample_participant(
+    id: &str,
+    handle: &str,
+    display_name: &str,
+    backend: AgentBackend,
+    is_lead: bool,
+    read_only: bool,
+) -> RoomParticipant {
+    RoomParticipant {
+        id: id.to_owned(),
+        handle: handle.to_owned(),
+        display_name: display_name.to_owned(),
+        backend,
+        model_id: None,
+        reasoning_effort: Some(ReasoningEffort::High),
+        role_prompt: None,
+        read_only,
+        is_lead,
+    }
+}
+
+#[test]
+fn validate_handle_accent_slots_and_wire_spec_coercion() {
+    assert_eq!(validate_room_handle("  @Coder_1 ").unwrap(), "coder_1");
+    assert_eq!(validate_room_handle("lead-2").unwrap(), "lead-2");
+    assert!(validate_room_handle("").is_err());
+    assert!(validate_room_handle("   ").is_err());
+    assert!(validate_room_handle("all").is_err());
+    assert!(validate_room_handle("@ALL").is_err());
+    assert!(validate_room_handle("everyone").is_err());
+    assert!(validate_room_handle("bad handle").is_err());
+    assert!(validate_room_handle("a.b").is_err());
+    assert!(validate_room_handle("---").is_err());
+
+    assert_eq!(participant_accent_slot(0), 0);
+    assert_eq!(participant_accent_slot(1), 1);
+    assert_eq!(
+        participant_accent_slot(ROOM_ACCENT_SLOT_COUNT as usize),
+        0
+    );
+
+    let native_ro = sample_participant(
+        "m-rev",
+        "reviewer",
+        "Reviewer",
+        AgentBackend::Native,
+        false,
+        true,
+    );
+    let native_spec = native_ro.to_wire_spec("claude-sonnet-4-5", ReasoningEffort::Medium);
+    assert_eq!(native_spec.executor, "native");
+    assert_eq!(native_spec.model_id.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(native_spec.effort.as_deref(), Some("high"));
+    assert!(native_spec.read_only);
+
+    // ACP members honestly coerce `read_only` to false and Antigravity maps strictly to `acp:antigravity`.
+    let agy = sample_participant(
+        "m-agy",
+        "antigravity",
+        "Antigravity",
+        AgentBackend::AcpAntigravity,
+        false,
+        true,
+    );
+    let agy_spec = agy.to_wire_spec("claude-sonnet-4-5", ReasoningEffort::High);
+    assert_eq!(agy_spec.executor, "acp:antigravity");
+    assert!(!agy_spec.read_only);
+    assert_eq!(agy_spec.provider, None);
+    assert_eq!(agy_spec.model_id, None);
+}
+
+#[test]
+fn parse_room_mentions_handles_single_multi_all_emails_and_code_fences() {
+    let roster = vec![
+        sample_participant("m-lead", "lead", "Lead", AgentBackend::Native, true, false),
+        sample_participant(
+            "m-coder",
+            "coder",
+            "Coder",
+            AgentBackend::AcpCodex,
+            false,
+            false,
+        ),
+        sample_participant(
+            "m-rev",
+            "reviewer",
+            "Reviewer",
+            AgentBackend::AcpClaudeCode,
+            false,
+            false,
+        ),
+    ];
+
+    // Single case-insensitive @handle
+    let single = parse_room_mentions("Please check this @CODER.", &roster);
+    assert!(!single.broadcast_all);
+    assert_eq!(single.member_ids, vec!["m-coder"]);
+    assert_eq!(single.handles, vec!["coder"]);
+
+    // Multiple mentions preserve order and deduplicate
+    let multi = parse_room_mentions("@reviewer and @coder (cc @reviewer) review PR", &roster);
+    assert!(!multi.broadcast_all);
+    assert_eq!(multi.member_ids, vec!["m-rev", "m-coder"]);
+    assert_eq!(multi.handles, vec!["reviewer", "coder"]);
+
+    // @all broadcasts to entire roster in roster order
+    let all = parse_room_mentions("@all summarize findings", &roster);
+    assert!(all.broadcast_all);
+    assert_eq!(all.member_ids, vec!["m-lead", "m-coder", "m-rev"]);
+    assert_eq!(all.handles, vec!["lead", "coder", "reviewer"]);
+
+    // Email addresses, file paths, inline backticks, and fenced code blocks are ignored
+    let ignored = parse_room_mentions(
+        concat!(
+            "Email user@coder.com or admin@lead.io and edit @coder/main.rs.\n",
+            "Inline `@reviewer` should be ignored too.\n",
+            "```rust\n",
+            "// @coder @all inside code fence must be ignored\n",
+            "```\n",
+            "~~~\n",
+            "@reviewer inside tilde fence must be ignored\n",
+            "~~~\n",
+            "Only real ping: 请@lead看下"
+        ),
+        &roster,
+    );
+    assert!(!ignored.broadcast_all);
+    assert_eq!(ignored.member_ids, vec!["m-lead"]);
+    assert_eq!(ignored.handles, vec!["lead"]);
+}
+
+#[test]
+fn single_agent_smooth_promotion_and_collaborate_pending_agent_switch() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("1v1 thread".into()));
+    store.set_thread_agent_backend(&tid, AgentBackend::Native);
+    assert!(!store.is_room_thread(&tid));
+
+    // Adding a member smoothly promotes existing backend as participant[0] and appends participant[1].
+    let added = store
+        .add_room_member(
+            &tid,
+            sample_participant(
+                "",
+                "codex",
+                "Codex",
+                AgentBackend::AcpCodex,
+                false,
+                true, // ACP read_only must be coerced false
+            ),
+        )
+        .expect("promote 1v1 thread");
+    assert!(!added.read_only);
+    assert!(store.is_room_thread(&tid));
+    let thread = store.threads.iter().find(|t| t.id == tid).expect("thread");
+    assert_eq!(thread.room_participants().len(), 2);
+    assert_eq!(thread.room_participants()[0].backend, AgentBackend::Native);
+    assert_eq!(thread.room_participants()[0].handle, "qioqio");
+    assert_eq!(
+        thread.room_participants()[1].backend,
+        AgentBackend::AcpCodex
+    );
+    assert_eq!(thread.room_participants()[1].handle, "codex");
+
+    // Test `collaborate_pending_agent_switch` on a fresh non-empty 1v1 thread.
+    let tid2 = store.create_thread(None, Some("Switchable thread".into()));
+    store.set_thread_agent_backend(&tid2, AgentBackend::AcpClaudeCode);
+    store.active_agent_backend = AgentBackend::AcpClaudeCode;
+    store.timelines.entry(tid2.clone()).or_default().push(
+        TimelineItem::UserMessage {
+            id: "u-1".into(),
+            text: "Audit auth".into(),
+            chips: Vec::new(),
+            timestamp: "10:00".into(),
+            target_member_handles: Vec::new(),
+        },
+    );
+    assert!(!store.request_agent_backend_switch(AgentBackend::AcpCodex));
+    assert!(store.pending_agent_switch.is_some());
+
+    let promoted_tid = store
+        .collaborate_pending_agent_switch()
+        .expect("collaborate pending switch");
+    assert_eq!(promoted_tid, tid2);
+    assert!(store.pending_agent_switch.is_none());
+    let th2 = store.threads.iter().find(|t| t.id == tid2).expect("th2");
+    assert!(th2.is_multi_agent_room());
+    assert_eq!(th2.room_participants().len(), 2);
+    assert_eq!(
+        th2.room_participants()[0].backend,
+        AgentBackend::AcpClaudeCode
+    );
+    assert_eq!(th2.room_participants()[1].backend, AgentBackend::AcpCodex);
+}
+
+#[test]
+fn default_room_target_prefers_lead_then_explicit_default_then_first() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Routing room".into()));
+    store
+        .apply_team_preset(&tid, "dual-review")
+        .expect("apply dual-review");
+
+    // Dual Review has no Lead: builder (first), reviewer (second).
+    assert_eq!(
+        store.default_room_target(&tid).map(|p| p.handle.as_str()),
+        Some("builder")
+    );
+
+    // Explicit default_target_member_id selects reviewer when no Lead exists.
+    store
+        .set_default_room_target(&tid, Some("member-reviewer"))
+        .expect("set explicit default");
+    assert_eq!(
+        store.default_room_target(&tid).map(|p| p.handle.as_str()),
+        Some("reviewer")
+    );
+
+    // Setting a Lead overrides explicit default_target_member_id (`Lead > default > first`).
+    store
+        .set_room_lead(&tid, Some("member-builder"))
+        .expect("set lead");
+    store
+        .set_default_room_target(&tid, Some("member-reviewer"))
+        .expect("set default while lead active");
+    assert_eq!(
+        store.default_room_target(&tid).map(|p| p.handle.as_str()),
+        Some("builder")
+    );
+
+    // Clearing Lead falls back to explicit default_target_member_id (reviewer).
+    store.set_room_lead(&tid, None).expect("clear lead");
+    assert_eq!(
+        store.default_room_target(&tid).map(|p| p.handle.as_str()),
+        Some("reviewer")
+    );
+
+    // Clearing explicit default falls back to first participant (builder).
+    store
+        .set_default_room_target(&tid, None)
+        .expect("clear default");
+    assert_eq!(
+        store.default_room_target(&tid).map(|p| p.handle.as_str()),
+        Some("builder")
+    );
+}
+
+#[test]
+fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Parallel room".into()));
+    store
+        .apply_team_preset(&tid, "dev-squad")
+        .expect("apply dev-squad");
+
+    let (handle, mut wire_rx) = LiveTurnHandle::for_test_room("room-host-1");
+    store.local_sessions.insert(tid.clone(), handle);
+
+    // Mark @coder as actively running tools while @reviewer stays Idle.
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-1".into(),
+        output: LocalSessionOutput::RoomMemberStatus {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            state: RoomMemberState::RunningTools,
+            active_tool: Some("bash".into()),
+            turn_id: Some("turn-coder-1".into()),
+        },
+    });
+
+    // 1. Targeting busy @coder routes as non-blocking RoomSteer (NOT RoomSend).
+    let plan1 = store
+        .prepare_room_message(&tid, "@coder use cargo nextest instead")
+        .expect("steer plan");
+    assert_eq!(plan1, RoomDispatchPlan::Dispatched);
+    let msg1 = wire_rx.try_recv().expect("wire steer frame");
+    assert_eq!(
+        msg1,
+        LocalSessionInput::RoomSteer {
+            member_id: "member-coder".into(),
+            prompt: "@coder use cargo nextest instead".into(),
+        }
+    );
+
+    // 2. Targeting idle @reviewer while @coder is busy NEVER blocks — sends RoomSend + UserMessage
+    //    and resets `room_next_isolation` back to `Shared`.
+    store.toggle_room_next_isolation();
+    assert_eq!(store.room_next_isolation, RoomTaskIsolation::Worktree);
+
+    let plan2 = store
+        .prepare_room_message(&tid, "@reviewer audit token parsing")
+        .expect("parallel send plan");
+    assert_eq!(plan2, RoomDispatchPlan::Dispatched);
+    assert_eq!(store.room_next_isolation, RoomTaskIsolation::Shared);
+
+    let msg2 = wire_rx.try_recv().expect("wire send frame");
+    match msg2 {
+        LocalSessionInput::RoomSend {
+            target_member_ids,
+            isolation,
+            task_label,
+            ..
+        } => {
+            assert_eq!(target_member_ids, vec!["member-reviewer"]);
+            assert_eq!(isolation, RoomTaskIsolation::Worktree);
+            assert!(task_label.is_some());
+        }
+        other => panic!("expected RoomSend, got {other:?}"),
+    }
+
+    let tl = store.timelines.get(&tid).expect("timeline");
+    assert!(matches!(
+        tl.last(),
+        Some(TimelineItem::UserMessage { target_member_handles, .. })
+            if target_member_handles == &vec!["reviewer".to_owned()]
+    ));
+
+    // 3. Adding a new member syncs `RoomUpsertMember` to the live Room Host immediately.
+    let extra = store
+        .add_room_member(
+            &tid,
+            sample_participant("m-pi", "pi", "Pi", AgentBackend::AcpPi, false, false),
+        )
+        .expect("add live member");
+    let msg3 = wire_rx.try_recv().expect("wire upsert frame");
+    assert!(matches!(
+        msg3,
+        LocalSessionInput::RoomUpsertMember { member } if member.id == extra.id && member.executor == "acp:pi_agent"
+    ));
+}
+
+#[test]
+fn per_member_approval_isolates_only_target_member_leaving_siblings_running() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("HITL room".into()));
+    store
+        .apply_team_preset(&tid, "dev-squad")
+        .expect("apply dev-squad");
+
+    let (handle, mut wire_rx) = LiveTurnHandle::for_test_room("room-host-hitl");
+    store.local_sessions.insert(tid.clone(), handle);
+
+    // Both coder and reviewer are actively working.
+    for (mid, h, turn_id, state) in [
+        ("member-coder", "coder", "t-coder", RoomMemberState::RunningTools),
+        ("member-reviewer", "reviewer", "t-rev", RoomMemberState::Streaming),
+    ] {
+        store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+            thread_id: tid.clone(),
+            turn_id: "room-host-hitl".into(),
+            output: LocalSessionOutput::RoomMemberStatus {
+                member_id: mid.into(),
+                handle: h.into(),
+                state,
+                active_tool: None,
+                turn_id: Some(turn_id.into()),
+            },
+        });
+    }
+
+    // Coder requests HITL approval.
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-hitl".into(),
+        output: LocalSessionOutput::LocalApproval {
+            approval: LocalApproval {
+                id: "appr-coder-1".into(),
+                high_risk: false,
+                tool: Some("bash".into()),
+                question: "Run git status?".into(),
+                target: Some("git status".into()),
+                options: vec!["1) Allow once".into(), "2) Allow session".into()],
+                default_choice: Some(0),
+                allow_once_choice: Some(0),
+                member_id: Some("member-coder".into()),
+                member_handle: Some("coder".into()),
+            },
+        },
+    });
+
+    // ONLY coder transitions to PendingApproval; reviewer remains Streaming!
+    assert_eq!(
+        store.room_member_view(&tid, "member-coder").map(|v| v.state),
+        Some(RoomMemberState::PendingApproval)
+    );
+    assert_eq!(
+        store
+            .room_member_view(&tid, "member-reviewer")
+            .map(|v| v.state),
+        Some(RoomMemberState::Streaming)
+    );
+    assert_eq!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.status),
+        Some(SessionStatus::PendingApproval)
+    );
+
+    // ApprovalCard is tagged with coder's deterministic ParticipantTag.
+    let tl = store.timelines.get(&tid).expect("timeline");
+    assert!(matches!(
+        tl.last(),
+        Some(TimelineItem::ApprovalCard {
+            id,
+            participant: Some(tag),
+            ..
+        }) if id == "appr-coder-1" && tag.member_id == "member-coder" && tag.handle == "coder" && tag.accent_slot == 1
+    ));
+
+    // Approving unblocks coder back to RunningTools and forwards Resolve on the wire.
+    store.resolve_local_approval("appr-coder-1", ApprovalDecision::AllowOnce);
+    assert_eq!(
+        wire_rx.try_recv().expect("resolve wire frame"),
+        LocalSessionInput::Resolve {
+            request_id: "appr-coder-1".into(),
+            choice: Some(0),
+        }
+    );
+    assert_eq!(
+        store.room_member_view(&tid, "member-coder").map(|v| v.state),
+        Some(RoomMemberState::RunningTools)
+    );
+    assert_eq!(
+        store
+            .room_member_view(&tid, "member-reviewer")
+            .map(|v| v.state),
+        Some(RoomMemberState::Streaming)
+    );
+}
+
+#[test]
+fn room_member_turn_started_stream_and_finished_project_timeline_and_worktree() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Projection room".into()));
+    store
+        .apply_team_preset(&tid, "dev-squad")
+        .expect("apply dev-squad");
+
+    let (handle, _wire_rx) = LiveTurnHandle::for_test_room("room-host-proj");
+    store.local_sessions.insert(tid.clone(), handle);
+
+    let wt = RoomTaskWorktree {
+        task_id: "task-42".into(),
+        branch: "room/task-42".into(),
+        path: "/tmp/wt/task-42".into(),
+        member_id: Some("member-coder".into()),
+        member_handle: Some("coder".into()),
+        summary: "Implement parser".into(),
+    };
+
+    // 1. RoomMemberTurnStarted creates a tagged streaming AssistantTurn
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-proj".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "rm-turn-1".into(),
+            request_id: "req-1".into(),
+            task_worktree: None,
+        },
+    });
+
+    // 2. RoomMemberStream decodes thinking, tool call, tool result, and markdown chunks
+    let stream_events = [
+        json!({"type": "reasoning_delta", "delta": "Checking parser logic"}),
+        json!({"type": "tool_call", "call_id": "tc-1", "name": "read", "arguments": {"path": "src/lib.rs"}}),
+        json!({"type": "tool_result", "call_id": "tc-1", "name": "read", "is_error": false, "duration_ms": 12, "output": "ok"}),
+        json!({"type": "text_delta", "delta": "Patched "}),
+    ];
+    for payload in stream_events {
+        let ev = decode_room_member_stream(&tid, "rm-turn-1", &payload).expect("decode stream");
+        store.apply_live_turn_event(ev);
+    }
+
+    // Inspector opens ChildConversation with this member's recent_tools populated
+    assert!(store.open_room_member_inspector("member-coder"));
+    let (_, member, runtime) = store.active_room_inspector().expect("active inspector");
+    assert_eq!(member.handle, "coder");
+    assert_eq!(runtime.expect("runtime").recent_tools.len(), 1);
+    assert_eq!(runtime.expect("runtime").recent_tools[0].status, ToolStatus::Success);
+
+    // 3. RoomMemberTurnFinished finalizes turn, appends tail text, and records task_worktree
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-proj".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "rm-turn-1".into(),
+            final_text: "Patched parser cleanly.".into(),
+            tokens_in: 300,
+            tokens_out: 80,
+            error: None,
+            task_worktree: Some(wt.clone()),
+        },
+    });
+
+    let tl = store.timelines.get(&tid).expect("timeline");
+    let turn = tl
+        .iter()
+        .find(|item| item.id() == "rm-turn-1")
+        .expect("assistant turn");
+    match turn {
+        TimelineItem::AssistantTurn {
+            participant,
+            task_worktree_id,
+            markdown,
+            work_log,
+            is_streaming,
+            tokens_in,
+            tokens_out,
+            ..
+        } => {
+            assert!(!is_streaming);
+            assert_eq!(markdown, "Patched parser cleanly.");
+            assert_eq!(*tokens_in, 300);
+            assert_eq!(*tokens_out, 80);
+            assert_eq!(work_log.len(), 1);
+            assert_eq!(task_worktree_id.as_deref(), Some("task-42"));
+            let tag = participant.as_ref().expect("participant tag");
+            assert_eq!(tag.member_id, "member-coder");
+            assert_eq!(tag.handle, "coder");
+            assert_eq!(tag.accent_slot, 1);
+        }
+        other => panic!("expected AssistantTurn, got {other:?}"),
+    }
+
+    // Task worktree is recorded on RoomConfig and selectable in DiffScope
+    let selected = store
+        .select_task_worktree_diff(&tid, "task-42")
+        .expect("select task worktree diff");
+    assert_eq!(selected, wt);
+    assert_eq!(
+        store.diff_scope.label_for(Locale::EnUs),
+        "Task · room/task-42"
+    );
+    assert_eq!(
+        store.diff_scope.label_for(Locale::ZhCn),
+        "任务 · room/task-42"
+    );
+
+    let removed = store
+        .remove_task_worktree_record(&tid, "task-42")
+        .expect("remove task worktree");
+    assert_eq!(removed.task_id, "task-42");
+    assert_eq!(store.diff_scope, DiffScope::Uncommitted);
+    assert!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.room_config.as_ref())
+            .expect("room_config")
+            .task_worktrees
+            .is_empty()
+    );
+}

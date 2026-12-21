@@ -719,6 +719,7 @@ mod tests {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: None,
+            room_config: None,
         }
     }
 

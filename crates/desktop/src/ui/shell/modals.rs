@@ -10,6 +10,7 @@ pub(super) fn render_agent_switch_modal(
     let st_backdrop = app_state.clone();
     let st_cancel = app_state.clone();
     let st_close_x = app_state.clone();
+    let st_collab = app_state.clone();
     let st_confirm = app_state.clone();
 
     let from_name = pending.from_backend.display_name();
@@ -71,8 +72,8 @@ pub(super) fn render_agent_switch_modal(
         .child(motion::animate_modal_card(
             v_flex()
                 .id("agent-switch-dialog")
-                .w(px(508.0))
-                .max_w(px(540.0))
+                .w(px(556.0))
+                .max_w(px(600.0))
                 .rounded_2xl()
                 .bg(palette.bg_surface)
                 .border_1()
@@ -266,6 +267,7 @@ pub(super) fn render_agent_switch_modal(
                 // Footer actions
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .px_5()
                         .py_3()
                         .gap_2()
@@ -286,6 +288,21 @@ pub(super) fn render_agent_switch_modal(
                                 st_cancel.update(cx, |s, cx| {
                                     s.store.cancel_agent_backend_switch();
                                     cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "agent-switch-collaborate",
+                                tr(locale, "Collaborate in this thread", "拉入当前会话协同"),
+                                ControlTone::Secondary,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::Users))
+                            .on_click(move |_, _, cx| {
+                                st_collab.update(cx, |s, cx| {
+                                    s.collaborate_pending_agent_switch(cx);
                                 });
                             }),
                         )

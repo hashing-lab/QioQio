@@ -6,12 +6,27 @@ use anyhow::{Context, Result};
 use rusqlite::params;
 
 use crate::domain::{
-    DiffFile, Project, ReasoningEffort, SessionStatus, Thread, ThreadId, TimelineItem, WorkMode,
-    WorkspaceSnapshot, WorkspaceStrategy,
+    DiffFile, Project, ReasoningEffort, RoomConfig, SessionStatus, Thread, ThreadId, TimelineItem,
+    WorkMode, WorkspaceSnapshot, WorkspaceStrategy,
 };
 use crate::infra::service::AgentBackend;
 
 use super::DesktopDb;
+
+fn encode_room_config(room_config: Option<&RoomConfig>) -> Result<String> {
+    match room_config {
+        Some(cfg) => Ok(serde_json::to_string(cfg)?),
+        None => Ok(String::new()),
+    }
+}
+
+fn decode_room_config(raw: &str) -> Option<RoomConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<RoomConfig>(trimmed).ok()
+}
 
 impl DesktopDb {
     pub fn seed_snapshot(&self, snapshot: &WorkspaceSnapshot) -> Result<()> {
@@ -51,8 +66,9 @@ impl DesktopDb {
                     updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                     pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                    module_overrides_json, module_option_overrides_json, scenario_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+                    module_overrides_json, module_option_overrides_json, scenario_id,
+                    room_config_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -83,6 +99,7 @@ impl DesktopDb {
                     serde_json::to_string(&thread.module_overrides)?,
                     serde_json::to_string(&thread.module_option_overrides)?,
                     thread.scenario_id,
+                    encode_room_config(thread.room_config.as_ref())?,
                 ],
             )?;
         }
@@ -178,7 +195,8 @@ impl DesktopDb {
                     updated_at, unread, agent_backend_json, last_activity_ms, pinned_at_ms,
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                     pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                    module_overrides_json, module_option_overrides_json, scenario_id
+                    module_overrides_json, module_option_overrides_json, scenario_id,
+                    room_config_json
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
@@ -196,6 +214,7 @@ impl DesktopDb {
                     row.get::<_, String>(8)?,
                     row.get::<_, String>(26)?,
                     row.get::<_, Option<String>>(27)?,
+                    row.get::<_, String>(28)?,
                 ),
                 (
                     row.get::<_, i64>(9)? as u64,
@@ -233,6 +252,7 @@ impl DesktopDb {
                     effort_json,
                     module_option_overrides_json,
                     scenario_id_raw,
+                    room_config_json,
                 ),
                 (
                     context_used_tokens,
@@ -302,6 +322,7 @@ impl DesktopDb {
                     &parsed_opts,
                 ),
                 scenario_id,
+                room_config: decode_room_config(&room_config_json),
             });
         }
 
@@ -401,8 +422,8 @@ impl DesktopDb {
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                 pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                module_overrides_json, module_option_overrides_json, scenario_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                module_overrides_json, module_option_overrides_json, scenario_id, room_config_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -429,7 +450,8 @@ impl DesktopDb {
                 archived_at_ms = excluded.archived_at_ms,
                 module_overrides_json = excluded.module_overrides_json,
                 module_option_overrides_json = excluded.module_option_overrides_json,
-                scenario_id = excluded.scenario_id",
+                scenario_id = excluded.scenario_id,
+                room_config_json = excluded.room_config_json",
             params![
                 thread.id,
                 thread.project_id,
@@ -459,6 +481,7 @@ impl DesktopDb {
                 serde_json::to_string(&thread.module_overrides)?,
                 serde_json::to_string(&thread.module_option_overrides)?,
                 thread.scenario_id,
+                encode_room_config(thread.room_config.as_ref())?,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
@@ -516,8 +539,8 @@ impl DesktopDb {
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                 pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                module_overrides_json, module_option_overrides_json, scenario_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
+                module_overrides_json, module_option_overrides_json, scenario_id, room_config_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 pinned = excluded.pinned,
@@ -544,7 +567,8 @@ impl DesktopDb {
                 archived_at_ms = excluded.archived_at_ms,
                 module_overrides_json = excluded.module_overrides_json,
                 module_option_overrides_json = excluded.module_option_overrides_json,
-                scenario_id = excluded.scenario_id",
+                scenario_id = excluded.scenario_id,
+                room_config_json = excluded.room_config_json",
             params![
                 thread.id,
                 thread.project_id,
@@ -574,6 +598,7 @@ impl DesktopDb {
                 serde_json::to_string(&thread.module_overrides)?,
                 serde_json::to_string(&thread.module_option_overrides)?,
                 thread.scenario_id,
+                encode_room_config(thread.room_config.as_ref())?,
             ],
         )?;
         tx.execute(

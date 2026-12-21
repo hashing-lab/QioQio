@@ -1,0 +1,412 @@
+//! Headless GPUI UI interaction & layout tests for the Multi-Agent Room UI.
+//!
+//! Covers:
+//! 1. Single-agent thread zero-noise invariant + smooth upgrade via quick team presets
+//! 2. PendingAgentSwitch "Collaborate in this thread" upgrade path
+//! 3. Add/Edit Member modal: honest Native-only read-only & official local ACP Antigravity
+//! 4. Right Dock Member Inspector: tool log, Cancel/Reset, and independent RoomSteer
+//! 5. Unified `@` grouped autocomplete (Room Members first) + non-blocking Composer Room controls
+//! 6. Named timeline & approval/AskUser attribution + DiffPanel task worktree switcher
+//! 7. 3-family theme rendering (`Light`, `Night`, `QioQio Cream`, `QioQio Midnight`)
+
+mod ui_harness;
+
+use gpui_kit::{ElementId, TestAppContext};
+use qioqio_daemon::local_session::{
+    RoomMemberState, RoomTaskIsolation, RoomTaskWorktree,
+};
+
+use qioqio_desktop::domain::{
+    ApprovalTier, DiffScope, MemberRuntimeView, QuestionOption, RightDockTab, SessionStatus,
+    ThemePreference, TimelineItem, ToolKind, ToolStatus, WorkLogEntry,
+};
+use qioqio_desktop::infra::service::AgentBackend;
+
+use ui_harness::UiDriver;
+
+#[gpui_kit::test]
+fn single_agent_thread_zero_noise_and_preset_upgrade(cx: &mut TestAppContext) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread id");
+
+    // Single-agent thread: zero multi-agent UI noise; only quiet Add Collaborator button in header.
+    driver.assert_visible(cx, "hdr-add-collaborator");
+    driver.assert_absent(cx, "room-member-strip");
+    driver.assert_absent(cx, "cmp-room-target-btn");
+    driver.assert_absent(cx, "cmp-room-worktree-toggle");
+    driver.assert_absent(cx, "room-member-modal");
+    driver.assert_absent(cx, ElementId::Name(format!("wb-room-count-recent-{tid}").into()));
+
+    // Clicking quiet header button opens Add Collaborator modal with built-in team presets.
+    driver.click(cx, "hdr-add-collaborator");
+    driver.assert_visible(cx, "room-member-modal");
+    driver.assert_visible(cx, "room-preset-dev-squad");
+    driver.assert_visible(cx, "room-preset-dual-review");
+
+    // Applying Dev Squad closes the modal and reveals the compact 36px Member Strip + sidebar count.
+    driver.click(cx, "room-preset-dev-squad");
+    driver.assert_absent(cx, "room-member-modal");
+    driver.assert_absent(cx, "hdr-add-collaborator");
+    driver.assert_visible(cx, "room-member-strip");
+    driver.assert_visible(cx, "room-member-pill-member-lead");
+    driver.assert_visible(cx, "room-member-pill-member-coder");
+    driver.assert_visible(cx, "room-member-pill-member-reviewer");
+    driver.assert_visible(cx, "room-add-member-btn");
+
+    let strip_h = f32::from(driver.bounds(cx, "room-member-strip").size.height);
+    assert!(
+        (34.0..=44.0).contains(&strip_h),
+        "expected compact ~36px member strip, got {strip_h:.1}px"
+    );
+    driver.assert_visible(cx, ElementId::Name(format!("wb-room-count-recent-{tid}").into()));
+}
+
+#[gpui_kit::test]
+fn agent_switch_modal_collaborate_upgrades_same_thread_to_room(cx: &mut TestAppContext) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    let source_tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+    driver.seed_completed_turn(cx, "Explain workspace layout", "Here is the summary.");
+
+    // Requesting a backend switch mid-thread opens the PendingAgentSwitch modal with Collaborate CTA.
+    driver.store_update(cx, |s| {
+        assert!(!s.request_agent_backend_switch(AgentBackend::AcpCodex));
+    });
+    driver.assert_visible(cx, "agent-switch-dialog");
+    driver.assert_visible(cx, "agent-switch-collaborate");
+
+    // Clicking "Collaborate in this thread" promotes the SAME thread into a 2-member Room.
+    driver.click(cx, "agent-switch-collaborate");
+    driver.assert_absent(cx, "agent-switch-dialog");
+    driver.assert_visible(cx, "room-member-strip");
+
+    let (active_tid, backends) = driver.store_read(cx, |s| {
+        let th = s.active_thread().expect("active thread");
+        (
+            th.id.clone(),
+            th.room_participants()
+                .iter()
+                .map(|p| p.backend)
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(active_tid, source_tid);
+    assert_eq!(backends, vec![AgentBackend::Native, AgentBackend::AcpCodex]);
+}
+
+#[gpui_kit::test]
+fn member_modal_honest_readonly_and_antigravity_official_acp(cx: &mut TestAppContext) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    driver.click(cx, "hdr-add-collaborator");
+    driver.assert_visible(cx, "room-member-modal");
+    // Native backend exposes interactive Read-only checkbox.
+    driver.assert_visible(cx, "room-modal-readonly-checkbox");
+    driver.assert_absent(cx, "room-modal-acp-readonly-note");
+
+    // Selecting official Antigravity ACP replaces read-only checkbox with honest ACP note.
+    driver.click(cx, "room-modal-backend-AcpAntigravity");
+    driver.assert_absent(cx, "room-modal-readonly-checkbox");
+    driver.assert_visible(cx, "room-modal-acp-readonly-note");
+
+    // Saving promotes the 1v1 thread into [Native, AcpAntigravity] with official `acp:antigravity`.
+    driver.click(cx, "room-modal-save");
+    driver.assert_absent(cx, "room-member-modal");
+    driver.assert_visible(cx, "room-member-strip");
+
+    let specs = driver.store_read(cx, |s| s.room_wire_specs(&tid));
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].executor, "native");
+    assert_eq!(specs[1].executor, "acp:antigravity");
+    assert!(!specs[1].read_only);
+    assert_eq!(specs[1].provider, None);
+
+    // Clicking inline edit button on member pill opens edit modal with Reset & Remove actions.
+    let second_id = specs[1].id.clone();
+    driver.click(
+        cx,
+        ElementId::Name(format!("room-member-edit-{second_id}").into()),
+    );
+    driver.assert_visible(cx, "room-member-modal");
+    driver.assert_visible(cx, "room-modal-reset-member");
+    driver.assert_visible(cx, "room-modal-remove-member");
+
+    // Escape closes the member modal cleanly.
+    driver.press(cx, "escape");
+    driver.assert_absent(cx, "room-member-modal");
+}
+
+#[gpui_kit::test]
+fn member_inspector_shows_tool_log_steer_and_actions(cx: &mut TestAppContext) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    driver.store_update(cx, |s| {
+        s.apply_team_preset(&tid, "dev-squad")
+            .expect("apply dev-squad");
+        s.room_member_runtime.insert(
+            (tid.clone(), "member-coder".into()),
+            MemberRuntimeView {
+                state: RoomMemberState::RunningTools,
+                active_tool: Some("read".into()),
+                active_turn_id: Some("turn-coder-ui".into()),
+                draft_steer: String::new(),
+                recent_tools: vec![WorkLogEntry {
+                    id: "tc-ui-1".into(),
+                    kind: ToolKind::Read,
+                    title: "read".into(),
+                    target: "src/lib.rs".into(),
+                    status: ToolStatus::Running,
+                    duration_ms: 0,
+                    summary: "Reading src/lib.rs".into(),
+                    detail_output: String::new(),
+                    expanded: false,
+                    diff_stats: None,
+                    delegated_agent: None,
+                }],
+            },
+        );
+    });
+
+    // Clicking the @coder pill in Member Strip opens Right Dock Member Inspector.
+    driver.click(cx, "room-member-pill-member-coder");
+    driver.assert_visible(cx, "room-member-inspector");
+    driver.assert_visible(cx, "dock-tab-room-member");
+    driver.assert_visible(cx, "room-insp-status");
+    driver.assert_visible(cx, "room-insp-tool-tc-ui-1");
+    driver.assert_visible(cx, "room-insp-steer-box");
+    driver.assert_visible(cx, "room-insp-cancel");
+    driver.assert_visible(cx, "room-insp-reset");
+    driver.assert_visible(cx, "room-insp-edit");
+
+    // Seed an independent steer draft for @coder, switch pills to verify per-member draft
+    // restoration, and click Steer send (gracefully warns & preserves draft with no live Room Host).
+    driver.store_update(cx, |s| {
+        s.set_room_member_steer_draft(&tid, "member-coder", "Focus on unit tests first".into());
+    });
+    driver.click(cx, "room-member-pill-member-reviewer");
+    driver.click(cx, "room-member-pill-member-coder");
+    driver.click(cx, "room-insp-steer-send");
+    assert!(driver.store_read(cx, |s| !s.toasts.is_empty()));
+
+    // Clicking Edit inside the Member Inspector opens the Edit Room Member modal for @coder.
+    driver.click(cx, "room-insp-edit");
+    driver.assert_visible(cx, "room-member-modal");
+    assert_eq!(
+        driver.store_read(cx, |s| s
+            .room_member_modal
+            .as_ref()
+            .and_then(|m| m.editing_member_id.clone())),
+        Some("member-coder".to_owned())
+    );
+    driver.click(cx, "room-modal-cancel");
+    driver.assert_absent(cx, "room-member-modal");
+
+    // Closing the room-member dock tab dismisses the Member Inspector cleanly.
+    driver.click(cx, "dock-tab-close-room-member");
+    driver.assert_absent(cx, "room-member-inspector");
+}
+
+#[gpui_kit::test]
+fn composer_room_controls_at_autocomplete_and_nonblocking_busy_steer(cx: &mut TestAppContext) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    driver.store_update(cx, |s| {
+        s.workspace_files = vec!["src/coder.rs".to_owned(), "src/main.rs".to_owned()];
+        s.apply_team_preset(&tid, "dev-squad")
+            .expect("apply dev-squad");
+    });
+
+    // Room controls visible in Composer footer.
+    driver.assert_visible(cx, "cmp-room-target-btn");
+    driver.assert_visible(cx, "cmp-room-worktree-toggle");
+
+    // Changing default routing target via popover updates `default_room_target`.
+    driver.click(cx, "cmp-room-target-btn");
+    driver.assert_visible(cx, "pop-room-target-member-coder");
+    driver.click(cx, "pop-room-target-member-coder");
+    assert_eq!(
+        driver.store_read(cx, |s| s.default_room_target(&tid).map(|p| p.handle.clone())),
+        Some("coder".to_owned())
+    );
+
+    // Toggling Worktree isolation updates `room_next_isolation`.
+    assert_eq!(
+        driver.store_read(cx, |s| s.room_next_isolation),
+        RoomTaskIsolation::Shared
+    );
+    driver.click(cx, "cmp-room-worktree-toggle");
+    assert_eq!(
+        driver.store_read(cx, |s| s.room_next_isolation),
+        RoomTaskIsolation::Worktree
+    );
+
+    // Unified `@` autocomplete groups Room Members above Workspace Files and inserts `@handle `.
+    driver.focus_composer(cx);
+    driver.input(cx, "Ask @cod");
+    driver.assert_visible(cx, "composer-autocomplete-popup");
+    driver.assert_visible(cx, "rm-member-coder");
+    driver.assert_visible(cx, "mf-src/coder.rs");
+    let member_y = f32::from(driver.bounds(cx, "rm-member-coder").origin.y);
+    let file_y = f32::from(driver.bounds(cx, "mf-src/coder.rs").origin.y);
+    assert!(
+        member_y < file_y,
+        "expected Room Member row ({member_y:.1}) above Workspace File row ({file_y:.1})"
+    );
+    driver.click(cx, "rm-member-coder");
+    assert_eq!(driver.composer_text(cx), "Ask @coder ");
+
+    // Busy @coder -> targeting @coder shows Steer cue; targeting idle @reviewer stays unblocked!
+    driver.store_update(cx, |s| {
+        if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+            th.status = SessionStatus::RunningTools;
+        }
+        s.room_member_runtime.insert(
+            (tid.clone(), "member-coder".into()),
+            MemberRuntimeView {
+                state: RoomMemberState::RunningTools,
+                active_tool: Some("bash".into()),
+                active_turn_id: Some("turn-c-1".into()),
+                draft_steer: String::new(),
+                recent_tools: Vec::new(),
+            },
+        );
+    });
+
+    driver.set_composer_text(cx, "@coder run targeted tests");
+    driver.assert_visible(cx, "cmp-room-steer-send");
+    driver.assert_absent(cx, "cmp-queue-btn");
+
+    driver.set_composer_text(cx, "@reviewer audit auth changes");
+    driver.assert_visible(cx, "cmp-send-circle");
+    driver.assert_absent(cx, "cmp-room-steer-send");
+    driver.assert_absent(cx, "cmp-queue-btn");
+}
+
+#[gpui_kit::test]
+fn timeline_attribution_diff_task_worktrees_and_all_themes(cx: &mut TestAppContext) {
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    driver.store_update(cx, |s| {
+        s.apply_team_preset(&tid, "dev-squad")
+            .expect("apply dev-squad");
+        let wt = RoomTaskWorktree {
+            task_id: "task-99".into(),
+            branch: "room/task-99".into(),
+            path: "/tmp/qioqio-test-wt-99".into(),
+            member_id: Some("member-coder".into()),
+            member_handle: Some("coder".into()),
+            summary: "Refactor parser".into(),
+        };
+        if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid)
+            && let Some(cfg) = th.room_config.as_mut()
+        {
+            cfg.task_worktrees.push(wt);
+        }
+        let coder_tag = s
+            .room_participant_tag(&tid, Some("member-coder"), Some("coder"))
+            .expect("coder tag");
+        let reviewer_tag = s
+            .room_participant_tag(&tid, Some("member-reviewer"), Some("reviewer"))
+            .expect("reviewer tag");
+        let tl = s.timelines.entry(tid.clone()).or_default();
+        tl.push(TimelineItem::UserMessage {
+            id: "u-room-1".into(),
+            text: "@coder @reviewer inspect parser changes".into(),
+            chips: Vec::new(),
+            timestamp: "2026-04-12T10:00:00Z".into(),
+            target_member_handles: vec!["coder".into(), "reviewer".into()],
+        });
+        tl.push(TimelineItem::AssistantTurn {
+            id: "turn-room-1".into(),
+            model_id: "claude-sonnet-4-5".into(),
+            agent_backend: Some(AgentBackend::Native),
+            participant: Some(coder_tag.clone()),
+            task_worktree_id: Some("task-99".into()),
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: "Implemented parser fix in isolated worktree.".into(),
+            segments: Vec::new(),
+            is_streaming: false,
+            duration_ms: 820,
+            tokens_in: 120,
+            tokens_out: 48,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        tl.push(TimelineItem::ApprovalCard {
+            id: "appr-room-1".into(),
+            tier: ApprovalTier::Standard,
+            tool_name: "bash_pty".into(),
+            target: "cargo test -p parser".into(),
+            preview: "Run targeted parser tests".into(),
+            reason: "Verify patch".into(),
+            resolution: None,
+            participant: Some(coder_tag),
+        });
+        tl.push(TimelineItem::AskUserCard {
+            id: "ask-room-1".into(),
+            question: "Should we keep backwards compatibility for v1 schema?".into(),
+            options: vec![QuestionOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                description: "Keep v1 fallback".into(),
+            }],
+            multi_select: false,
+            selected_ids: Vec::new(),
+            custom_note: String::new(),
+            submitted: false,
+            participant: Some(reviewer_tag),
+        });
+    });
+
+    // Named attribution badges on ApprovalCard & AskUserCard (visible at bottom of timeline),
+    // then scroll up to verify UserMessage target pills & AssistantTurn (+ worktree pill).
+    driver.assert_visible(cx, "appr-participant-appr-room-1");
+    driver.assert_visible(cx, "ask-participant-ask-room-1");
+    driver.scroll(cx, "ask-participant-ask-room-1", 2000.0);
+    driver.assert_visible(cx, "usr-targets-u-room-1");
+    driver.assert_visible(cx, "asst-participant-turn-room-1");
+    driver.assert_visible(cx, "asst-worktree-turn-room-1");
+
+    // Clicking the worktree pill opens DiffPanel scoped to `task-99` with Merge & Discard controls.
+    driver.click(cx, "asst-worktree-turn-room-1");
+    assert_eq!(driver.store_read(cx, |s| s.right_dock_tab), RightDockTab::Diff);
+    assert!(matches!(
+        driver.store_read(cx, |s| s.diff_scope.clone()),
+        DiffScope::TaskWorktree { ref task_id, .. } if task_id == "task-99"
+    ));
+    driver.assert_visible(cx, "diff-task-worktrees-bar");
+    driver.assert_visible(cx, "diff-wt-pill-task-99");
+    driver.assert_visible(cx, "diff-wt-merge-task-99");
+    driver.assert_visible(cx, "diff-wt-discard-task-99");
+
+    // Render cleanly across all 3 theme families (Light, Night, QioQio Cream & Midnight).
+    for pref in [
+        ThemePreference::Light,
+        ThemePreference::Dark,
+        ThemePreference::QioQioCream,
+        ThemePreference::QioQioMidnight,
+    ] {
+        driver.store_update(cx, |s| {
+            s.set_theme_mode(pref);
+        });
+        driver.assert_visible(cx, "room-member-strip");
+        driver.assert_visible(cx, "diff-task-worktrees-bar");
+    }
+}

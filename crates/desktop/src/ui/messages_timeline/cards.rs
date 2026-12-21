@@ -1,7 +1,53 @@
 use super::*;
 
 mod approval;
-pub(super) use approval::render_approval_card;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_approval_card_item(
+    app_state: &Entity<AppState>,
+    id: &str,
+    tier: ApprovalTier,
+    tool_name: &str,
+    target: &str,
+    preview: &str,
+    reason: &str,
+    resolution: Option<ApprovalDecision>,
+    participant: Option<&ParticipantTag>,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
+    let card = approval::render_approval_card(
+        app_state, id, tier, tool_name, target, preview, reason, resolution, palette, locale,
+    );
+    let Some(tag) = participant else {
+        return card.into_any_element();
+    };
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            h_flex()
+                .id(ElementId::Name(format!("appr-participant-{id}").into()))
+                .items_center()
+                .gap_1p5()
+                .px_1()
+                .child(crate::ui::room::render_participant_badge(
+                    tag,
+                    ElementId::Name(format!("appr-participant-badge-{id}").into()),
+                    true,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .child(tr(locale, "requested approval", "发起审批请求")),
+                )
+                .test_support(),
+        )
+        .child(card)
+        .into_any_element()
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_checkpoint_marker(
@@ -156,6 +202,7 @@ pub(super) fn render_ask_user_card(
     options: &[QuestionOption],
     selected_ids: &[String],
     submitted: bool,
+    participant: Option<&ParticipantTag>,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -174,12 +221,27 @@ pub(super) fn render_ask_user_card(
             h_flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
-                    div()
-                        .text_size(palette.fonts.sm)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(tr(locale, "Clarifying Question", "需要确认的问题")),
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .when_some(participant, |row, tag| {
+                            row.child(crate::ui::room::render_participant_badge(
+                                tag,
+                                ElementId::Name(format!("ask-participant-{id}").into()),
+                                true,
+                                palette,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .text_size(palette.fonts.sm)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Clarifying Question", "需要确认的问题")),
+                        ),
                 )
                 .when(submitted, |this| {
                     this.child(

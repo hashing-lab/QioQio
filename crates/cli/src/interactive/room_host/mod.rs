@@ -1,0 +1,495 @@
+//! Thin persistent `desktop-stdio` Multi-Agent Room Host.
+//!
+//! Coordinates concurrent Native and persistent external ACP members over the same
+//! NDJSON stdio pipe without modifying single-agent `LocalHost` paths.
+
+mod dispatch;
+mod feed;
+mod member;
+mod member_acp;
+mod member_native;
+mod stream;
+mod worktree;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use qioqio_core::{BlackboardLayer, BlackboardQuery, BlackboardStore, SessionId};
+use qioqio_daemon::local_session::{
+    LocalApproval, LocalSessionInput, LocalSessionOutput, LocalWorkMode, RoomMemberSpec,
+    RoomMemberState,
+};
+use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
+use qioqio_plugins::m11_multi_agent_orchestrator::RoomMemberDispatcher;
+use qioqio_profiles::{BlackboardBackend, ProfileConfig};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::interactive::controller::{ControllerConfig, ControllerSpawnOptions};
+use crate::interactive::hitl::HitlUiRequest;
+use crate::interactive::hosted_session::next_message;
+use crate::policy::{SecretRedactor, collect_workspace_env_secrets};
+use crate::ui_core::ApprovalTier;
+use crate::ui_core::semantic_blocks::{classify_hitl_approval, summarize_tool_target};
+use crate::wiring::open_blackboard_store;
+
+use dispatch::{
+    RoomDispatcherImpl, handle_room_cancel, handle_room_remove, handle_room_reset,
+    handle_room_send, handle_room_steer, handle_room_upsert,
+};
+use feed::RoomFeedStore;
+use member::{MemberSlot, shutdown_slot_runtime};
+
+const ROOM_SHUTDOWN_DRAIN_SECS: u64 = 5;
+
+/// Mutex-guarded NDJSON stdout emitter ensuring concurrent member streams never interleave.
+#[derive(Clone)]
+struct RoomOutputSink {
+    lock: Arc<StdMutex<()>>,
+}
+
+impl RoomOutputSink {
+    fn new() -> Self {
+        Self {
+            lock: Arc::new(StdMutex::new(())),
+        }
+    }
+
+    fn emit(&self, event: &LocalSessionOutput) -> Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(&mut stdout, event)?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()?;
+        Ok(())
+    }
+}
+
+enum PendingReply {
+    Approval(oneshot::Sender<ApprovalResponse>),
+    Question {
+        reply: oneshot::Sender<AskUserResponse>,
+        options: Vec<String>,
+    },
+}
+
+struct RoomShared {
+    workdir: PathBuf,
+    session_dir: PathBuf,
+    bb_path: PathBuf,
+    blackboard: Arc<dyn BlackboardStore>,
+    base_config: ControllerConfig,
+    base_options: ControllerSpawnOptions,
+    profiles: BTreeMap<String, ProfileConfig>,
+    work_mode: LocalWorkMode,
+    previous_scenario: Option<String>,
+    redactor: SecretRedactor,
+    output: RoomOutputSink,
+    feed: AsyncMutex<RoomFeedStore>,
+    members: AsyncMutex<HashMap<String, Arc<MemberSlot>>>,
+    member_order: AsyncMutex<Vec<String>>,
+    members_index: StdRwLock<Vec<RoomMemberSpec>>,
+    default_target_member_id: AsyncMutex<Option<String>>,
+    pending_approvals: Arc<StdMutex<HashMap<String, PendingReply>>>,
+    turn_seq: AtomicU64,
+    room_dispatcher: OnceLock<Arc<dyn RoomMemberDispatcher>>,
+}
+
+impl RoomShared {
+    pub(super) fn next_turn_id(&self, handle: &str) -> String {
+        let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let clean: String = handle
+            .trim()
+            .trim_start_matches('@')
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = clean.trim_matches('-');
+        let slug = if slug.is_empty() { "member" } else { slug };
+        format!("turn-{slug}-{seq}")
+    }
+
+    pub(super) async fn roster_snapshot(&self) -> Vec<RoomMemberSpec> {
+        let map = self.members.lock().await;
+        let order = self.member_order.lock().await;
+        order
+            .iter()
+            .filter_map(|id| map.get(id).map(|slot| slot.spec_snapshot()))
+            .collect()
+    }
+
+    pub(super) async fn sync_members_index(&self) {
+        let snapshot = self.roster_snapshot().await;
+        let mut idx = self
+            .members_index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *idx = snapshot;
+    }
+
+    pub(super) async fn blackboard_summary_for_delta(&self) -> Option<String> {
+        let entries = self
+            .blackboard
+            .list(BlackboardQuery {
+                top_k: 12,
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        let active: Vec<_> = entries
+            .into_iter()
+            .filter(|e| matches!(e.layer, BlackboardLayer::Core | BlackboardLayer::Working))
+            .take(8)
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(active.len());
+        let mut chars = 0usize;
+        for entry in active {
+            let raw_val = entry
+                .value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| entry.value.to_string());
+            let preview: String = self
+                .redactor
+                .redact_str(&raw_val)
+                .chars()
+                .take(120)
+                .collect();
+            let line = format!("- {}: {}", self.redactor.redact_str(&entry.key), preview);
+            let len = line.chars().count();
+            if !lines.is_empty() && chars + len + 1 > 1024 {
+                break;
+            }
+            chars += len + 1;
+            lines.push(line);
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    pub(super) fn handle_member_hitl(
+        &self,
+        request: HitlUiRequest,
+        member_id: &str,
+        member_handle: &str,
+        turn_id: &str,
+        effective_work_mode: LocalWorkMode,
+    ) -> Result<()> {
+        let auto = effective_work_mode == LocalWorkMode::Auto;
+        let id = format!("room-hitl-{}", SessionId::new());
+        let (approval, reply, state, active_tool) = match request {
+            HitlUiRequest::Approve { request, reply } => {
+                let high_risk = classify_hitl_approval(&request) == ApprovalTier::HighRisk;
+                if auto && !high_risk && request.tool_name != "switch_scenario" {
+                    let _ = reply.send(ApprovalResponse {
+                        approved: true,
+                        note: Some("auto-mode-standard".to_owned()),
+                    });
+                    return Ok(());
+                }
+                let target = summarize_tool_target(&request.tool_name, &request.arguments);
+                let tool_name = request.tool_name;
+                (
+                    LocalApproval {
+                        id,
+                        high_risk,
+                        tool: Some(tool_name.clone()),
+                        question: self.redactor.redact_str(&request.reason),
+                        target: Some(self.redactor.redact_str(&target)),
+                        options: vec!["Allow once".to_owned(), "Deny".to_owned()],
+                        default_choice: Some(usize::from(high_risk)),
+                        allow_once_choice: Some(0),
+                        member_id: Some(member_id.to_owned()),
+                        member_handle: Some(member_handle.to_owned()),
+                    },
+                    PendingReply::Approval(reply),
+                    RoomMemberState::PendingApproval,
+                    Some(tool_name),
+                )
+            }
+            HitlUiRequest::AskUser { request, reply } => {
+                let sandbox = request.question.starts_with("Sandbox ")
+                    && request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "1) Allow once");
+                let high_risk_confirmation = request.high_risk
+                    && request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "y) Confirm Allow");
+                if auto && sandbox && !request.high_risk {
+                    let _ = reply.send(AskUserResponse {
+                        answered: true,
+                        answer: request.options[0].clone(),
+                    });
+                    return Ok(());
+                }
+                let default_choice = request.default_option.as_ref().and_then(|default| {
+                    request.options.iter().position(|option| option == default)
+                });
+                let is_approval = sandbox || high_risk_confirmation;
+                (
+                    LocalApproval {
+                        id,
+                        high_risk: request.high_risk,
+                        tool: is_approval.then(|| "sandbox".to_owned()),
+                        question: self.redactor.redact_str(&request.question),
+                        target: None,
+                        options: request
+                            .options
+                            .iter()
+                            .map(|s| self.redactor.redact_str(s))
+                            .collect(),
+                        default_choice,
+                        allow_once_choice: is_approval.then_some(0),
+                        member_id: Some(member_id.to_owned()),
+                        member_handle: Some(member_handle.to_owned()),
+                    },
+                    PendingReply::Question {
+                        reply,
+                        options: request.options,
+                    },
+                    if is_approval {
+                        RoomMemberState::PendingApproval
+                    } else {
+                        RoomMemberState::WaitingUserInput
+                    },
+                    is_approval.then(|| "sandbox".to_owned()),
+                )
+            }
+        };
+
+        self.output.emit(&LocalSessionOutput::RoomMemberStatus {
+            member_id: member_id.to_owned(),
+            handle: member_handle.to_owned(),
+            state,
+            active_tool,
+            turn_id: Some(turn_id.to_owned()),
+        })?;
+        {
+            let mut pending = self
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.insert(approval.id.clone(), reply);
+        }
+        self.output
+            .emit(&LocalSessionOutput::LocalApproval { approval })
+    }
+}
+
+fn resolve_pending_approval(
+    pending: &StdMutex<HashMap<String, PendingReply>>,
+    request_id: &str,
+    choice: Option<usize>,
+) {
+    let reply = {
+        let mut guard = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(request_id)
+    };
+    let Some(reply) = reply else {
+        return;
+    };
+    match reply {
+        PendingReply::Approval(tx) => {
+            let _ = tx.send(ApprovalResponse {
+                approved: choice == Some(0),
+                note: (choice != Some(0)).then(|| "denied by operator".to_owned()),
+            });
+        }
+        PendingReply::Question { reply: tx, options } => {
+            let answer = choice.and_then(|idx| options.get(idx)).cloned();
+            let _ = tx.send(AskUserResponse {
+                answered: answer.is_some(),
+                answer: answer.unwrap_or_default(),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_room(
+    mut config: ControllerConfig,
+    options: ControllerSpawnOptions,
+    profiles: BTreeMap<String, ProfileConfig>,
+    work_mode: LocalWorkMode,
+    previous_scenario: Option<String>,
+    initial_members: Vec<RoomMemberSpec>,
+    default_target_member_id: Option<String>,
+    mut input: mpsc::Receiver<Result<String>>,
+) -> Result<()> {
+    let Some(raw_session_dir) = config.session_dir.clone() else {
+        bail!("Desktop room sessions require --session-dir");
+    };
+    fs::create_dir_all(&raw_session_dir)
+        .with_context(|| format!("create room session dir '{}'", raw_session_dir.display()))?;
+    let session_dir = fs::canonicalize(&raw_session_dir).unwrap_or(raw_session_dir);
+    let workdir = fs::canonicalize(&config.workdir).unwrap_or_else(|_| config.workdir.clone());
+    config.workdir = workdir.clone();
+    config.initial_prompt = None;
+
+    let bb_dir = session_dir.join("blackboard");
+    fs::create_dir_all(&bb_dir)
+        .with_context(|| format!("create room blackboard dir '{}'", bb_dir.display()))?;
+    let bb_path = bb_dir.join("blackboard.sqlite");
+    let blackboard = open_blackboard_store(BlackboardBackend::SqliteWal, &bb_path)?;
+
+    let feed_store = RoomFeedStore::open(session_dir.join("room_feed.jsonl"))?;
+    let latest_seq = feed_store.latest_seq();
+
+    let workspace_secrets = collect_workspace_env_secrets(&workdir);
+    let redactor = SecretRedactor::from_profile(&config.profile, workspace_secrets);
+
+    let mut members_map = HashMap::new();
+    let mut member_order = Vec::new();
+    for spec in &initial_members {
+        if !members_map.contains_key(&spec.id) {
+            members_map.insert(spec.id.clone(), Arc::new(MemberSlot::new(spec.clone())));
+            member_order.push(spec.id.clone());
+        }
+    }
+
+    let shared = Arc::new(RoomShared {
+        workdir,
+        session_dir,
+        bb_path,
+        blackboard,
+        base_config: config,
+        base_options: options,
+        profiles,
+        work_mode,
+        previous_scenario,
+        redactor,
+        output: RoomOutputSink::new(),
+        feed: AsyncMutex::new(feed_store),
+        members: AsyncMutex::new(members_map),
+        member_order: AsyncMutex::new(member_order),
+        members_index: StdRwLock::new(initial_members.clone()),
+        default_target_member_id: AsyncMutex::new(default_target_member_id),
+        pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+        turn_seq: AtomicU64::new(0),
+        room_dispatcher: OnceLock::new(),
+    });
+
+    let dispatcher: Arc<dyn RoomMemberDispatcher> = Arc::new(RoomDispatcherImpl::new(Arc::clone(&shared)));
+    let _ = shared.room_dispatcher.set(dispatcher);
+
+    shared.output.emit(&LocalSessionOutput::RoomReady {
+        members: shared.roster_snapshot().await,
+        latest_seq,
+    })?;
+
+    let mut active_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut loop_err: Option<anyhow::Error> = None;
+
+    loop {
+        let control = match next_message::<LocalSessionInput>(&mut input).await {
+            Ok(Some(msg)) => msg,
+            Ok(None) => break,
+            Err(err) => {
+                loop_err = Some(err);
+                break;
+            }
+        };
+
+        match control {
+            LocalSessionInput::RoomSend {
+                request_id,
+                prompt,
+                target_member_ids,
+                isolation,
+                task_label,
+            } => {
+                if let Err(err) = handle_room_send(
+                    &shared,
+                    &mut active_tasks,
+                    request_id,
+                    prompt,
+                    target_member_ids,
+                    isolation,
+                    task_label,
+                )
+                .await
+                {
+                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                        message: shared.redactor.redact_str(&err.to_string()),
+                    });
+                }
+            }
+            LocalSessionInput::RoomSteer { member_id, prompt } => {
+                let _ = handle_room_steer(&shared, member_id, prompt).await;
+            }
+            LocalSessionInput::RoomCancelMember { member_id } => {
+                let _ = handle_room_cancel(&shared, member_id).await;
+            }
+            LocalSessionInput::RoomUpsertMember { member } => {
+                let _ = handle_room_upsert(&shared, member).await;
+            }
+            LocalSessionInput::RoomRemoveMember { member_id } => {
+                let _ = handle_room_remove(&shared, &mut active_tasks, member_id).await;
+            }
+            LocalSessionInput::RoomResetMember { member_id } => {
+                let _ = handle_room_reset(&shared, member_id).await;
+            }
+            LocalSessionInput::Resolve { request_id, choice } => {
+                resolve_pending_approval(&shared.pending_approvals, &request_id, choice);
+            }
+            LocalSessionInput::RoomClose | LocalSessionInput::Cancel => break,
+            LocalSessionInput::MessageChild { .. } | LocalSessionInput::Steer { .. } => {}
+        }
+    }
+
+    // Graceful teardown: fail-closed drop pending approvals, cancel active turns, drain tasks,
+    // and shut down cached member runtimes so all SessionWriteLocks and ACP children exit cleanly.
+    {
+        let mut pending = shared
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.clear();
+    }
+    let slots: Vec<Arc<MemberSlot>> = {
+        let map = shared.members.lock().await;
+        map.values().cloned().collect()
+    };
+    for slot in &slots {
+        let _ = slot.signal_cancel();
+    }
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(ROOM_SHUTDOWN_DRAIN_SECS);
+    for handle in active_tasks {
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            handle.abort();
+        } else if tokio::time::timeout(remaining, handle).await.is_err() {
+            // Timed out; task will be dropped/cancelled with runtime shutdown.
+        }
+    }
+    for slot in &slots {
+        shutdown_slot_runtime(slot).await;
+    }
+
+    if let Some(err) = loop_err {
+        return Err(err);
+    }
+    shared.output.emit(&LocalSessionOutput::LocalDone)
+}

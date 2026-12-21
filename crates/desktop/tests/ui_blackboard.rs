@@ -516,6 +516,8 @@ fn ui_blackboard_live_mutation_unread_badge_and_chat_tool_jump(cx: &mut TestAppC
                 id: "turn-bb-1".to_owned(),
                 model_id: "claude-sonnet-4-5".to_owned(),
                 agent_backend: None,
+                participant: None,
+                task_worktree_id: None,
                 thinking: None,
                 work_log: vec![entry],
                 work_log_collapsed: false,

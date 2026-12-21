@@ -88,6 +88,7 @@ pub(super) fn project_timeline_item(
             text,
             chips,
             timestamp,
+            ..
         } => Some(RemoteTimelineItem::UserMessage {
             id: id.clone(),
             text: text.clone(),
@@ -107,6 +108,7 @@ pub(super) fn project_timeline_item(
             tokens_out,
             cached_tokens,
             cost_usd,
+            participant,
             ..
         } => Some(RemoteTimelineItem::AssistantTurn {
             id: id.clone(),
@@ -136,6 +138,7 @@ pub(super) fn project_timeline_item(
             tokens_out: *tokens_out,
             cached_tokens: *cached_tokens,
             cost_usd: *cost_usd,
+            participant_handle: participant.as_ref().map(|p| p.handle.clone()),
         }),
         TimelineItem::ApprovalCard {
             id,
@@ -145,6 +148,7 @@ pub(super) fn project_timeline_item(
             preview,
             reason,
             resolution,
+            participant,
         } => Some(RemoteTimelineItem::ApprovalCard {
             id: id.clone(),
             high_risk: *tier == ApprovalTier::HighRisk,
@@ -154,6 +158,7 @@ pub(super) fn project_timeline_item(
             reason: reason.clone(),
             supports_session: store.supports_session_approval(id),
             resolution: resolution.map(|r| format!("{r:?}").to_ascii_lowercase()),
+            participant_handle: participant.as_ref().map(|p| p.handle.clone()),
         }),
         TimelineItem::AskUserCard {
             id,
@@ -163,6 +168,7 @@ pub(super) fn project_timeline_item(
             selected_ids,
             custom_note,
             submitted,
+            participant,
         } => Some(RemoteTimelineItem::AskUserCard {
             id: id.clone(),
             question: question.clone(),
@@ -178,6 +184,7 @@ pub(super) fn project_timeline_item(
             selected_ids: selected_ids.clone(),
             custom_note: custom_note.clone(),
             submitted: *submitted,
+            participant_handle: participant.as_ref().map(|p| p.handle.clone()),
         }),
         TimelineItem::ProposedPlanCard {
             id,

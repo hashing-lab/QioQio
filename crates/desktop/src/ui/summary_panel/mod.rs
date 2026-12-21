@@ -1209,12 +1209,14 @@ mod tests {
             selected_ids: vec![],
             custom_note: String::new(),
             submitted,
+            participant: None,
         };
         let user = TimelineItem::UserMessage {
             id: "user".into(),
             text: "Continue".into(),
             timestamp: String::new(),
             chips: vec![],
+            target_member_handles: Vec::new(),
         };
 
         let items = [error("prior", false), user.clone(), question("resolved", true)];

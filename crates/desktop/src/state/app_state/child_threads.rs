@@ -355,6 +355,7 @@ impl DesktopStore {
                 .insert(key.clone(), saved.unwrap_or_default());
         }
         self.remember_dock_item(super::right_tabs::DockItem::Child(key.clone()));
+        self.selected_room_inspector = None;
         self.children.selected = Some(key);
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::ChildConversation;

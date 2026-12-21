@@ -133,6 +133,8 @@ fn timeline_handoff_and_legacy_assistant_turn_roundtrip() {
             id: "turn-codex-1".into(),
             model_id: "gpt-5.3-codex".into(),
             agent_backend: Some(AgentBackend::AcpCodex),
+            participant: None,
+            task_worktree_id: None,
             thinking: None,
             work_log: vec![],
             work_log_collapsed: false,
@@ -192,6 +194,7 @@ fn v3_sqlite_migration_clears_unverified_placeholders_while_preserving_timeline_
         text: "Legacy v3 user prompt must remain untouched".into(),
         chips: Vec::new(),
         timestamp: "09:15".into(),
+        target_member_handles: Vec::new(),
     })
     .expect("serialize payload");
     {
@@ -276,6 +279,7 @@ fn v4_sqlite_migration_clears_stale_200k_on_unlisted_model_even_with_partial_tel
         text: "Legacy v4 user message must survive untouched".into(),
         chips: Vec::new(),
         timestamp: "10:42".into(),
+        target_member_handles: Vec::new(),
     })
     .expect("serialize payload");
     {
@@ -439,6 +443,7 @@ fn v6_migration_updates_legacy_seed_branding_while_preserving_custom_rows() {
         text: "Keep my custom branch & note intact".into(),
         chips: Vec::new(),
         timestamp: "09:01".into(),
+        target_member_handles: Vec::new(),
     })
     .expect("custom msg");
 
@@ -709,4 +714,193 @@ fn v13_thread_scenario_id_roundtrips_cleanly() {
         .expect("load2")
         .expect("non-empty");
     assert_eq!(loaded2.threads[0].scenario_id.as_deref(), Some("cyber"));
+}
+
+#[test]
+fn v17_to_v18_migration_adds_room_config_and_roundtrips_multi_agent_threads() {
+    use crate::domain::{
+        ApprovalTier, ParticipantTag, ReasoningEffort, RoomConfig, RoomParticipant,
+        RoomTaskWorktree,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_v17.db");
+    let strategy_json =
+        serde_json::to_string(&WorkspaceStrategy::Local).expect("serialize strategy");
+
+    {
+        let conn = Connection::open(&db_path).expect("open v17 db");
+        conn.execute_batch(MIGRATION_0001).expect("seed v1");
+        conn.execute_batch(
+            "ALTER TABLE projects ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';
+             ALTER TABLE projects ADD COLUMN module_option_overrides_json TEXT NOT NULL DEFAULT '{}';
+             ALTER TABLE projects ADD COLUMN remote_host_id TEXT;
+             ALTER TABLE threads ADD COLUMN agent_backend_json TEXT NOT NULL DEFAULT '\"Native\"';
+             ALTER TABLE threads ADD COLUMN last_activity_ms INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE threads ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE threads ADD COLUMN pinned_at_ms INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE threads ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE threads ADD COLUMN archived_at_ms INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE threads ADD COLUMN last_input_tokens INTEGER;
+             ALTER TABLE threads ADD COLUMN last_turn_input_tokens INTEGER;
+             ALTER TABLE threads ADD COLUMN active_context_tokens_est INTEGER;
+             ALTER TABLE threads ADD COLUMN pending_compaction_request_id TEXT;
+             ALTER TABLE threads ADD COLUMN module_overrides_json TEXT NOT NULL DEFAULT '{}';
+             ALTER TABLE threads ADD COLUMN module_option_overrides_json TEXT NOT NULL DEFAULT '{}';
+             ALTER TABLE threads ADD COLUMN scenario_id TEXT;
+             PRAGMA user_version = 17;",
+        )
+        .expect("upgrade to v17");
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, default_branch, git_remote, collapsed, sort_order)
+             VALUES ('p-v17', 'LegacyProj', '/tmp/legacy-v17', 'main', '', 0, 0)",
+            [],
+        )
+        .expect("insert project");
+        conn.execute(
+            "INSERT INTO threads (
+                id, project_id, title, pinned, status_json, work_mode_json,
+                workspace_strategy_json, model_id, reasoning_effort_json,
+                context_used_tokens, context_limit_tokens, diff_added, diff_removed,
+                updated_at, unread, sort_order, agent_backend_json, last_activity_ms,
+                pinned_at_ms, created_at_ms
+             ) VALUES ('t-v17-single', 'p-v17', 'Legacy single-agent thread', 0, '\"idle\"', '\"act\"',
+                       ?1, 'claude-sonnet-4-5', '\"high\"',
+                       0, 200000, 0, 0, '3m', 0, 0, '\"Native\"', 1700000000000, 0, 1700000000000)",
+            params![strategy_json],
+        )
+        .expect("insert legacy v17 thread");
+    }
+
+    let db = DesktopDb::open_file(&db_path).expect("migrate v17 -> v18");
+    let loaded = db.load_workspace().expect("load").expect("non-empty");
+    let mut th = loaded
+        .threads
+        .into_iter()
+        .find(|t| t.id == "t-v17-single")
+        .expect("legacy thread");
+    assert_eq!(th.room_config, None);
+    assert!(!th.is_multi_agent_room());
+
+    let room_cfg = RoomConfig {
+        participants: vec![
+            RoomParticipant {
+                id: "m-lead".into(),
+                handle: "lead".into(),
+                display_name: "Lead".into(),
+                backend: AgentBackend::Native,
+                model_id: Some("claude-sonnet-4-5".into()),
+                reasoning_effort: Some(ReasoningEffort::High),
+                role_prompt: Some("Coordinate work".into()),
+                read_only: false,
+                is_lead: true,
+            },
+            RoomParticipant {
+                id: "m-codex".into(),
+                handle: "codex".into(),
+                display_name: "Codex".into(),
+                backend: AgentBackend::AcpCodex,
+                model_id: None,
+                reasoning_effort: None,
+                role_prompt: None,
+                read_only: false,
+                is_lead: false,
+            },
+        ],
+        default_target_member_id: Some("m-lead".into()),
+        task_worktrees: vec![RoomTaskWorktree {
+            task_id: "task-1".into(),
+            branch: "room/task-1".into(),
+            path: "/tmp/wt/task-1".into(),
+            member_id: Some("m-codex".into()),
+            member_handle: Some("codex".into()),
+            summary: "Fix auth".into(),
+        }],
+    };
+    th.room_config = Some(room_cfg.clone());
+    let tag = room_cfg.participant_tag("m-codex").expect("tag");
+    let timeline = vec![
+        TimelineItem::UserMessage {
+            id: "u-room-1".into(),
+            text: "@codex fix auth".into(),
+            chips: Vec::new(),
+            timestamp: "2026-12-21T09:30:00Z".into(),
+            target_member_handles: vec!["codex".into()],
+        },
+        TimelineItem::AssistantTurn {
+            id: "turn-room-1".into(),
+            model_id: "gpt-5.3-codex".into(),
+            agent_backend: Some(AgentBackend::AcpCodex),
+            participant: Some(tag.clone()),
+            task_worktree_id: Some("task-1".into()),
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: "Patched token refresh".into(),
+            segments: Vec::new(),
+            is_streaming: false,
+            duration_ms: 510,
+            tokens_in: 120,
+            tokens_out: 45,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        },
+        TimelineItem::ApprovalCard {
+            id: "appr-room-1".into(),
+            tier: ApprovalTier::Standard,
+            tool_name: "bash".into(),
+            target: "cargo test".into(),
+            preview: String::new(),
+            reason: "Run tests".into(),
+            resolution: None,
+            participant: Some(ParticipantTag {
+                member_id: "m-codex".into(),
+                handle: "codex".into(),
+                display_name: "Codex".into(),
+                accent_slot: 1,
+            }),
+        },
+    ];
+    db.commit_thread_and_timeline(&th, &timeline)
+        .expect("commit multi-agent thread + timeline");
+    drop(db);
+
+    let reopened = DesktopDb::open_file(&db_path).expect("reopen v18 db");
+    let reloaded = reopened
+        .load_workspace()
+        .expect("reload")
+        .expect("non-empty");
+    let persisted = reloaded
+        .threads
+        .iter()
+        .find(|t| t.id == "t-v17-single")
+        .expect("reloaded thread");
+    assert!(persisted.is_multi_agent_room());
+    assert_eq!(persisted.room_config.as_ref(), Some(&room_cfg));
+
+    let reloaded_tl = reloaded
+        .timelines
+        .get("t-v17-single")
+        .expect("reloaded timeline");
+    assert_eq!(reloaded_tl.len(), 3);
+    assert!(matches!(
+        &reloaded_tl[0],
+        TimelineItem::UserMessage { target_member_handles, .. }
+            if target_member_handles == &vec!["codex".to_owned()]
+    ));
+    assert!(matches!(
+        &reloaded_tl[1],
+        TimelineItem::AssistantTurn {
+            participant: Some(p),
+            task_worktree_id: Some(wt_id),
+            ..
+        } if p.member_id == "m-codex" && p.accent_slot == 1 && wt_id == "task-1"
+    ));
+    assert!(matches!(
+        &reloaded_tl[2],
+        TimelineItem::ApprovalCard {
+            participant: Some(p),
+            ..
+        } if p.member_id == "m-codex"
+    ));
 }
