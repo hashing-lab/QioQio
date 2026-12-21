@@ -171,6 +171,25 @@ impl LiveTurnHandle {
         isolation: RoomTaskIsolation,
         task_label: Option<String>,
     ) -> bool {
+        self.send_room_message_ex(
+            request_id,
+            prompt,
+            target_member_ids,
+            isolation,
+            task_label,
+            false,
+        )
+    }
+
+    pub fn send_room_message_ex(
+        &self,
+        request_id: String,
+        prompt: String,
+        target_member_ids: Vec<String>,
+        isolation: RoomTaskIsolation,
+        task_label: Option<String>,
+        private: bool,
+    ) -> bool {
         self.is_room
             && self
                 .input
@@ -180,6 +199,7 @@ impl LiveTurnHandle {
                     target_member_ids,
                     isolation,
                     task_label,
+                    private,
                 })
                 .is_ok()
     }

@@ -89,6 +89,7 @@ pub enum RoomDispatchPlan {
         target_member_ids: Vec<String>,
         isolation: RoomTaskIsolation,
         task_label: Option<String>,
+        private: bool,
     },
 }
 

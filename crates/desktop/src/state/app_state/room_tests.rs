@@ -482,6 +482,7 @@ fn room_member_turn_started_stream_and_finished_project_timeline_and_worktree() 
             turn_id: "rm-turn-1".into(),
             request_id: "req-1".into(),
             task_worktree: None,
+            private: false,
         },
     });
 
@@ -517,6 +518,7 @@ fn room_member_turn_started_stream_and_finished_project_timeline_and_worktree() 
             tokens_out: 80,
             error: None,
             task_worktree: Some(wt.clone()),
+            private: false,
         },
     });
 
@@ -579,4 +581,78 @@ fn room_member_turn_started_stream_and_finished_project_timeline_and_worktree() 
             .task_worktrees
             .is_empty()
     );
+}
+
+#[test]
+fn private_dm_streams_thinking_and_reply_into_inspector_without_polluting_main_timeline() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Private DM room".into()));
+    store.apply_team_preset(&tid, "dev-squad").expect("preset");
+    let (handle, mut rx) = LiveTurnHandle::for_test_room("room-host-dm");
+    store.local_sessions.insert(tid.clone(), handle);
+
+    let plan = store
+        .prepare_room_private_message(&tid, "member-coder", "Check edge cases quietly")
+        .expect("plan");
+    assert_eq!(plan, RoomDispatchPlan::Dispatched);
+
+    let sent = rx.try_recv().expect("private RoomSend");
+    let req_id = match sent {
+        LocalSessionInput::RoomSend {
+            request_id,
+            target_member_ids,
+            private,
+            ..
+        } => {
+            assert!(private);
+            assert_eq!(target_member_ids, vec!["member-coder".to_owned()]);
+            request_id
+        }
+        other => panic!("expected private RoomSend, got {other:?}"),
+    };
+
+    assert!(store.timelines.get(&tid).is_none_or(Vec::is_empty));
+
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-dm".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "dm-turn-1".into(),
+            request_id: req_id,
+            task_worktree: None,
+            private: true,
+        },
+    });
+    for payload in [
+        json!({"type": "reasoning_delta", "delta": "Inspecting private constraints"}),
+        json!({"type": "text_delta", "delta": "Private answer here."}),
+    ] {
+        let ev = decode_room_member_stream(&tid, "dm-turn-1", &payload).expect("decode");
+        store.apply_live_turn_event(ev);
+    }
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-dm".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "dm-turn-1".into(),
+            final_text: "Private answer here.".into(),
+            tokens_in: 120,
+            tokens_out: 40,
+            error: None,
+            task_worktree: None,
+            private: true,
+        },
+    });
+
+    assert!(store.timelines.get(&tid).is_none_or(Vec::is_empty));
+    let view = store.room_member_view(&tid, "member-coder").expect("view");
+    assert_eq!(view.state, RoomMemberState::Idle);
+    assert_eq!(view.private_turns.len(), 1);
+    assert_eq!(view.private_turns[0].user_prompt, "Check edge cases quietly");
+    assert!(view.private_turns[0].thinking.contains("Inspecting private constraints"));
+    assert_eq!(view.private_turns[0].markdown, "Private answer here.");
 }

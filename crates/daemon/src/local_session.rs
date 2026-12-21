@@ -142,6 +142,10 @@ pub enum LocalSessionInput {
         isolation: RoomTaskIsolation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_label: Option<String>,
+        /// When true, routes a private DM directly to target member(s) without posting to the
+        /// shared `room_feed.jsonl` or leaking to sibling members' `<room_delta>`.
+        #[serde(default)]
+        private: bool,
     },
     RoomSteer {
         member_id: String,
@@ -265,6 +269,8 @@ pub enum LocalSessionOutput {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_worktree: Option<RoomTaskWorktree>,
+        #[serde(default)]
+        private: bool,
     },
     /// Reuses the exact `stream-json` event payload shape (`text_delta`, `reasoning_delta`,
     /// `tool_call`, `tool_result`, `plan_update`) scoped to a room member turn.
@@ -284,6 +290,8 @@ pub enum LocalSessionOutput {
         error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_worktree: Option<RoomTaskWorktree>,
+        #[serde(default)]
+        private: bool,
     },
     RoomFeedAppended {
         entry: RoomFeedEntry,
@@ -356,6 +364,7 @@ mod tests {
             target_member_ids: vec!["m-coder".into()],
             isolation: RoomTaskIsolation::Worktree,
             task_label: Some("oauth-refresh".into()),
+            private: false,
         };
         let decoded_send: LocalSessionInput =
             serde_json::from_str(&serde_json::to_string(&send).expect("encode send"))

@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    ParticipantTag, RoomMemberState, RoomTaskWorktree, ToastLevel, ToolStatus, WorkLogEntry,
+    MemberPrivateTurn, ParticipantTag, RoomMemberState, RoomTaskWorktree, ToastLevel,
     participant_accent_slot,
 };
 use crate::i18n::{Locale, tr};
@@ -27,11 +27,13 @@ use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_agent_runtime_icon;
 use crate::ui::composer::clean_model_display_label;
 use crate::ui::controls::{
-    ControlSize, ControlTone, action_button, empty_state, inline_label, send_button, status_label,
-    style_surface_card,
+    ControlSize, ControlTone, action_button, inline_label, send_button, status_label,
 };
 
 use super::accents::{member_state_dot_color, member_state_label, render_participant_badge};
+use super::member_inspector_stream::{
+    collect_public_member_turns, render_member_trace_children,
+};
 
 struct SteerComposerState {
     input: Entity<TextareaState>,
@@ -60,8 +62,12 @@ fn dispatch_member_message_or_steer(
         .is_some_and(crate::domain::MemberRuntimeView::is_active_work);
     if !is_busy {
         app_state.update(cx, |s, cx| {
-            s.store.set_room_member_steer_draft(thread_id, member_id, String::new());
-            s.submit_room_message(format!("@{member_handle} {raw}"), cx);
+            s.submit_room_private_message(
+                thread_id.to_owned(),
+                member_id.to_owned(),
+                raw.clone(),
+                cx,
+            );
         });
         input.update(cx, |inp, cx| inp.set_value("", window, cx));
         return;
@@ -133,98 +139,6 @@ fn localize_builtin_role_prompt(raw: &str, locale: Locale) -> String {
     }
 }
 
-fn render_tool_log_row(entry: &WorkLogEntry, palette: &DesktopPalette, locale: Locale) -> AnyElement {
-    let (icon, color) = match entry.status {
-        ToolStatus::Running => (LucideIcon::Activity, palette.status_running),
-        ToolStatus::Success => (LucideIcon::CircleCheck, palette.success),
-        ToolStatus::Failed => (LucideIcon::CircleAlert, palette.danger),
-        ToolStatus::Cancelled => (LucideIcon::Square, palette.text_muted),
-        ToolStatus::Unconfirmed => (LucideIcon::Clock, palette.warning),
-    };
-    let duration_badge = (entry.duration_ms > 0).then(|| {
-        if entry.duration_ms >= 1000 {
-            format!("{:.1}s", entry.duration_ms as f64 / 1000.0)
-        } else {
-            format!("{}ms", entry.duration_ms)
-        }
-    });
-
-    v_flex()
-        .id(ElementId::Name(format!("room-insp-tool-{}", entry.id).into()))
-        .w_full()
-        .min_w_0()
-        .p_2p5()
-        .gap_1()
-        .map(|s| style_surface_card(s, palette))
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(Icon::new(icon).size(palette.controls.icon_sm).text_color(color))
-                        .child(
-                            inline_label(entry.title.clone(), palette.fonts.xs, palette)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1p5()
-                        .when_some(duration_badge, |row, dur| {
-                            row.child(
-                                div()
-                                    .font_family(palette.mono_font_family)
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(dur),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(color)
-                                .child(entry.status.label_for(locale)),
-                        ),
-                ),
-        )
-        .when(!entry.target.trim().is_empty(), |card| {
-            card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .font_family(palette.mono_font_family)
-                    .text_size(palette.fonts.micro)
-                    .text_color(palette.text_secondary)
-                    .truncate()
-                    .child(entry.target.clone()),
-            )
-        })
-        .when(!entry.summary.trim().is_empty(), |card| {
-            card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(palette.fonts.micro)
-                    .text_color(palette.text_muted)
-                    .child(entry.summary.clone()),
-            )
-        })
-        .test_support()
-        .into_any_element()
-}
-
 /// Renders the Right Dock Room Member Inspector when `store.active_room_inspector()` is `Some`.
 pub fn render_room_member_inspector(
     app_state: &Entity<AppState>,
@@ -240,6 +154,8 @@ pub fn render_room_member_inspector(
         active_tool,
         draft_steer,
         recent_tools,
+        private_turns,
+        public_turns,
         member_worktrees,
         storage_blocked,
         locale,
@@ -255,15 +171,28 @@ pub fn render_room_member_inspector(
             display_name: member.display_name.clone(),
             accent_slot: participant_accent_slot(idx),
         };
-        let (state, active_tool, draft_steer, recent_tools) = match runtime {
+        let (state, active_tool, draft_steer, recent_tools, private_turns) = match runtime {
             Some(v) => (
                 v.state,
                 v.active_tool.clone(),
                 v.draft_steer.clone(),
                 v.recent_tools.clone(),
+                v.private_turns.clone(),
             ),
-            None => (RoomMemberState::Idle, None, String::new(), Vec::new()),
+            None => (
+                RoomMemberState::Idle,
+                None,
+                String::new(),
+                Vec::new(),
+                Vec::<MemberPrivateTurn>::new(),
+            ),
         };
+        let timeline = store
+            .timelines
+            .get(tid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let public_turns = collect_public_member_turns(timeline, &member.id, &member.handle);
         let worktrees: Vec<RoomTaskWorktree> = cfg
             .task_worktrees
             .iter()
@@ -284,6 +213,8 @@ pub fn render_room_member_inspector(
             active_tool,
             draft_steer,
             recent_tools,
+            private_turns,
+            public_turns,
             worktrees,
             store.workspace_storage_error.is_some(),
             store.active_locale(),
@@ -350,8 +281,8 @@ pub fn render_room_member_inspector(
     let placeholder_text = match (locale, is_active_work) {
         (Locale::EnUs, true) => format!("Steer @{} mid-flight…", member.handle),
         (Locale::ZhCn, true) => format!("向 @{} 发送中途纠偏…", member.handle),
-        (Locale::EnUs, false) => format!("Message @{} directly…", member.handle),
-        (Locale::ZhCn, false) => format!("直接向 @{} 发消息…", member.handle),
+        (Locale::EnUs, false) => format!("Private chat with @{}…", member.handle),
+        (Locale::ZhCn, false) => format!("与 @{} 私聊（仅该成员可见）…", member.handle),
     };
     if needs_sync {
         steer_input.update(cx, |inp, cx| {
@@ -404,7 +335,7 @@ pub fn render_room_member_inspector(
     let steer_send_tip = if is_active_work {
         tr(locale, "Send mid-flight steer to this member", "向运行中的成员发送纠偏指令")
     } else {
-        tr(locale, "Send direct message to this member", "直接向该成员发送消息")
+        tr(locale, "Send private DM to this member", "向该成员发送私聊消息")
     };
 
     let panel = v_flex()
@@ -649,7 +580,7 @@ pub fn render_room_member_inspector(
                         ),
                 ),
         )
-        // Recent tool log list
+        // Internal thinking trace, tool calls & private DM conversation stream
         .child(
             v_flex()
                 .relative()
@@ -667,27 +598,25 @@ pub fn render_room_member_inspector(
                         .track_scroll(&tools_scroll)
                         .px_4()
                         .py_3()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             div()
                                 .text_size(palette.fonts.micro)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_muted)
-                                .child(tr(locale, "RECENT ACTIVITY", "近期工具调用")),
+                                .child(tr(
+                                    locale,
+                                    "INTERNAL TRACE & PRIVATE CHAT",
+                                    "内部思考、工具轨迹与私聊",
+                                )),
                         )
-                        .when(recent_tools.is_empty(), |col| {
-                            col.child(empty_state(tr(
-                                locale,
-                                "No recent tool calls for this member yet.",
-                                "该成员暂无近期工具调用记录。",
-                            )))
-                        })
-                        .children(
-                            recent_tools
-                                .iter()
-                                .rev()
-                                .map(|entry| render_tool_log_row(entry, palette, locale)),
-                        )
+                        .children(render_member_trace_children(
+                            &public_turns,
+                            &private_turns,
+                            &recent_tools,
+                            palette,
+                            locale,
+                        ))
                         .test_support(),
                 )
                 .vertical_scrollbar(&tools_scroll),
@@ -744,10 +673,10 @@ pub fn render_room_member_inspector(
                                                 format!("中途插话纠偏 → @{}", member.handle)
                                             }
                                             (Locale::EnUs, false) => {
-                                                format!("Direct message → @{}", member.handle)
+                                                format!("Private DM → @{} (not posted to room)", member.handle)
                                             }
                                             (Locale::ZhCn, false) => {
-                                                format!("直接发消息 → @{}", member.handle)
+                                                format!("私聊 → @{}（不发到群聊）", member.handle)
                                             }
                                         }),
                                 )

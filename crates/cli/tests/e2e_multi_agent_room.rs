@@ -212,6 +212,7 @@ async fn room_ready_delta_propagation_upsert_reset_and_close() {
         target_member_ids: vec!["m-coder".to_owned()],
         isolation: RoomTaskIsolation::Shared,
         task_label: None,
+        private: false,
     })
     .await;
 
@@ -240,6 +241,7 @@ async fn room_ready_delta_propagation_upsert_reset_and_close() {
         target_member_ids: vec!["m-reviewer".to_owned()],
         isolation: RoomTaskIsolation::Shared,
         task_label: None,
+        private: false,
     })
     .await;
 
@@ -284,6 +286,7 @@ async fn room_ready_delta_propagation_upsert_reset_and_close() {
         target_member_ids: Vec::new(),
         isolation: RoomTaskIsolation::Shared,
         task_label: None,
+        private: false,
     })
     .await;
     let tester_frames = proc
@@ -371,6 +374,7 @@ async fn room_executes_concurrent_members_without_interleaving_frames() {
         target_member_ids: vec!["m-coder".to_owned(), "m-reviewer".to_owned()],
         isolation: RoomTaskIsolation::Shared,
         task_label: None,
+        private: false,
     })
     .await;
 
@@ -462,6 +466,7 @@ async fn room_lead_dispatches_named_member_via_m11_dual_tier_bridge() {
         target_member_ids: vec!["m-lead".to_owned()],
         isolation: RoomTaskIsolation::Shared,
         task_label: None,
+        private: false,
     })
     .await;
 

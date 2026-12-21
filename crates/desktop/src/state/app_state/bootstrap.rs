@@ -482,6 +482,7 @@ impl DesktopStore {
             local_session_status: HashMap::new(),
             local_blackboard: HashMap::new(),
             room_member_runtime: HashMap::new(),
+            private_room_turns: HashMap::new(),
             selected_room_inspector: None,
             room_next_isolation: RoomTaskIsolation::Shared,
             room_member_modal: None,

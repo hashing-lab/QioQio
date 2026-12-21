@@ -100,6 +100,7 @@ impl DesktopStore {
                 turn_id,
                 request_id,
                 task_worktree,
+                private,
             } => {
                 self.apply_room_member_turn_started(
                     thread_id,
@@ -108,6 +109,7 @@ impl DesktopStore {
                     turn_id,
                     request_id,
                     task_worktree,
+                    private,
                 );
             }
             LocalSessionOutput::RoomMemberStream {
@@ -131,6 +133,7 @@ impl DesktopStore {
                 tokens_out,
                 error,
                 task_worktree,
+                private,
             } => {
                 self.apply_room_member_turn_finished(
                     thread_id,
@@ -142,6 +145,7 @@ impl DesktopStore {
                     tokens_out,
                     error,
                     task_worktree,
+                    private,
                 );
             }
             LocalSessionOutput::RoomFeedAppended { entry } => {

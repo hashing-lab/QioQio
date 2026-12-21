@@ -419,6 +419,7 @@ pub(super) async fn serve_room(
                 target_member_ids,
                 isolation,
                 task_label,
+                private,
             } => {
                 if let Err(err) = handle_room_send(
                     &shared,
@@ -428,6 +429,7 @@ pub(super) async fn serve_room(
                     target_member_ids,
                     isolation,
                     task_label,
+                    private,
                 )
                 .await
                 {

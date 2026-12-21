@@ -27,12 +27,30 @@ impl DesktopStore {
             .local_sessions
             .get(thread_id)
             .is_some_and(|h| h.steer_room_member(member_id, &prompt));
-        if sent
-            && let Some(view) = self
+        if sent {
+            let view = self
                 .room_member_runtime
-                .get_mut(&(thread_id.to_owned(), member_id.to_owned()))
-        {
+                .entry((thread_id.to_owned(), member_id.to_owned()))
+                .or_default();
             view.draft_steer.clear();
+            view.private_turns.push(MemberPrivateTurn {
+                id: format!("steer-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                request_id: String::new(),
+                user_prompt: prompt,
+                is_steer_note: true,
+                thinking: String::new(),
+                thinking_active: false,
+                thinking_duration_ms: 0,
+                tools: Vec::new(),
+                markdown: String::new(),
+                is_streaming: false,
+                error: None,
+                timestamp: local_hhmm_now(),
+            });
+            if view.private_turns.len() > 64 {
+                let drop_n = view.private_turns.len() - 64;
+                view.private_turns.drain(..drop_n);
+            }
         }
         sent
     }
@@ -291,6 +309,81 @@ impl DesktopStore {
             target_member_ids: idle_ids,
             isolation,
             task_label,
+            private: false,
+        })
+    }
+
+    /// Prepares a private direct-message turn to a single Room member from the Right Dock
+    /// Member Inspector. Does NOT append to the shared public timeline or `room_feed.jsonl`.
+    pub fn prepare_room_private_message(
+        &mut self,
+        thread_id: &str,
+        member_id: &str,
+        raw_text: &str,
+    ) -> Option<RoomDispatchPlan> {
+        let text = raw_text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        let member_exists = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.room_config.as_ref())
+            .is_some_and(|cfg| cfg.participant(member_id).is_some());
+        if !member_exists {
+            return None;
+        }
+        let request_id = format!("room-dm-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let pending_id = format!("pending-{request_id}");
+        let view = self
+            .room_member_runtime
+            .entry((thread_id.to_owned(), member_id.to_owned()))
+            .or_default();
+        view.draft_steer.clear();
+        view.state = RoomMemberState::Thinking;
+        view.active_tool = None;
+        view.private_turns.push(MemberPrivateTurn {
+            id: pending_id,
+            request_id: request_id.clone(),
+            user_prompt: text.to_owned(),
+            is_steer_note: false,
+            thinking: String::new(),
+            thinking_active: false,
+            thinking_duration_ms: 0,
+            tools: Vec::new(),
+            markdown: String::new(),
+            is_streaming: true,
+            error: None,
+            timestamp: local_hhmm_now(),
+        });
+        if view.private_turns.len() > 64 {
+            let drop_n = view.private_turns.len() - 64;
+            view.private_turns.drain(..drop_n);
+        }
+
+        if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room)
+            && handle.send_room_message_ex(
+                request_id.clone(),
+                text.to_owned(),
+                vec![member_id.to_owned()],
+                RoomTaskIsolation::Shared,
+                None,
+                true,
+            )
+        {
+            self.refresh_room_aggregate_status(thread_id);
+            return Some(RoomDispatchPlan::Dispatched);
+        }
+
+        Some(RoomDispatchPlan::StartHostAndSend {
+            thread_id: thread_id.to_owned(),
+            request_id,
+            prompt: text.to_owned(),
+            target_member_ids: vec![member_id.to_owned()],
+            isolation: RoomTaskIsolation::Shared,
+            task_label: None,
+            private: true,
         })
     }
 
@@ -342,6 +435,29 @@ impl AppState {
             cx.notify();
             return;
         };
+        self.execute_room_dispatch_plan(plan, cx);
+    }
+
+    /// Submits a private DM directly to a single Room member from the Right Dock Inspector
+    /// without posting the prompt or reply to the shared public timeline.
+    pub fn submit_room_private_message(
+        &mut self,
+        thread_id: String,
+        member_id: String,
+        raw_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plan) =
+            self.store
+                .prepare_room_private_message(&thread_id, &member_id, &raw_text)
+        else {
+            cx.notify();
+            return;
+        };
+        self.execute_room_dispatch_plan(plan, cx);
+    }
+
+    fn execute_room_dispatch_plan(&mut self, plan: RoomDispatchPlan, cx: &mut Context<Self>) {
         match plan {
             RoomDispatchPlan::Dispatched => {
                 cx.notify();
@@ -353,6 +469,7 @@ impl AppState {
                 target_member_ids,
                 isolation,
                 task_label,
+                private,
             } => {
                 let use_mock_only = self.store.config.use_in_memory_db
                     && std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_err();
@@ -450,12 +567,13 @@ impl AppState {
                     members,
                     default_target_member_id,
                 );
-                let sent = handle.send_room_message(
+                let sent = handle.send_room_message_ex(
                     request_id,
                     prompt,
                     target_member_ids.clone(),
                     isolation,
                     task_label,
+                    private,
                 );
                 self.store.local_sessions.insert(thread_id.clone(), handle);
                 if sent {

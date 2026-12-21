@@ -172,6 +172,7 @@ fn member_inspector_shows_tool_log_steer_and_actions(cx: &mut TestAppContext) {
                     diff_stats: None,
                     delegated_agent: None,
                 }],
+                private_turns: Vec::new(),
             },
         );
     });
@@ -280,6 +281,7 @@ fn composer_room_controls_at_autocomplete_and_nonblocking_busy_steer(cx: &mut Te
                 active_turn_id: Some("turn-c-1".into()),
                 draft_steer: String::new(),
                 recent_tools: Vec::new(),
+                private_turns: Vec::new(),
             },
         );
     });

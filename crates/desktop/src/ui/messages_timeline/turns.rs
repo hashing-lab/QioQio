@@ -883,9 +883,6 @@ pub(super) fn render_assistant_turn(
         show_working_state && !waiting_first_chunk && !active_thinking && !active_tool_running;
 
     let participant_header = participant.map(|tag| {
-        let model_clean = model_id.trim();
-        let model_label = (!model_clean.is_empty())
-            .then(|| crate::ui::composer::clean_model_display_label("", model_clean));
         let wt_pill = task_worktree_id.map(|wt_id| {
             let wt_label = room_config
                 .and_then(|cfg| cfg.task_worktrees.iter().find(|w| w.task_id == wt_id))
@@ -921,15 +918,6 @@ pub(super) fn render_assistant_turn(
                 true,
                 palette,
             ))
-            .when_some(model_label, |row, mlabel| {
-                row.child(
-                    div()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(mlabel),
-                )
-            })
             .when_some(wt_pill, |row, (wt_id, wt_label)| {
                 let wt_tip = tr(
                     locale,

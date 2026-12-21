@@ -247,6 +247,7 @@ impl RoomMemberDispatcher for RoomDispatcherImpl {
             Some(task_label),
             prior_seq,
             prior_seq,
+            false,
         )
         .await;
 
@@ -306,6 +307,7 @@ pub(super) async fn handle_room_send(
     target_member_ids: Vec<String>,
     isolation: RoomTaskIsolation,
     task_label: Option<String>,
+    private: bool,
 ) -> Result<()> {
     active_tasks.retain(|h| !h.is_finished());
 
@@ -332,24 +334,30 @@ pub(super) async fn handle_room_send(
         return Ok(());
     }
 
-    let target_handles: Vec<String> = targets.iter().map(|m| m.handle.clone()).collect();
-    let (prior_seq, user_entry) = {
-        let mut feed = shared.feed.lock().await;
-        let prior = feed.latest_seq();
-        let entry = feed.append(
-            RoomFeedKind::User,
-            None,
-            None,
-            target_handles,
-            shared.redactor.redact_str(trimmed_prompt),
-            None,
-        )?;
-        (prior, entry)
+    let (prior_seq, advance_seq_to) = if private {
+        let seq = shared.feed.lock().await.latest_seq();
+        (seq, seq)
+    } else {
+        let target_handles: Vec<String> = targets.iter().map(|m| m.handle.clone()).collect();
+        let (prior, user_entry) = {
+            let mut feed = shared.feed.lock().await;
+            let prior = feed.latest_seq();
+            let entry = feed.append(
+                RoomFeedKind::User,
+                None,
+                None,
+                target_handles,
+                shared.redactor.redact_str(trimmed_prompt),
+                None,
+            )?;
+            (prior, entry)
+        };
+        let user_seq = user_entry.seq;
+        shared
+            .output
+            .emit(&LocalSessionOutput::RoomFeedAppended { entry: user_entry })?;
+        (prior, user_seq)
     };
-    let user_seq = user_entry.seq;
-    shared
-        .output
-        .emit(&LocalSessionOutput::RoomFeedAppended { entry: user_entry })?;
 
     let target_slots: Vec<Arc<MemberSlot>> = {
         let map = shared.members.lock().await;
@@ -361,7 +369,13 @@ pub(super) async fn handle_room_send(
 
     for slot in target_slots {
         let shared_clone = Arc::clone(shared);
-        let prompt_clone = trimmed_prompt.to_owned();
+        let prompt_clone = if private {
+            format!(
+                "[Private direct message from user — only you see this message; reply privately without assuming other room members can see it]\n\n{trimmed_prompt}"
+            )
+        } else {
+            trimmed_prompt.to_owned()
+        };
         let req_id_clone = request_id.clone();
         let label_clone = task_label.clone();
         let handle = tokio::spawn(async move {
@@ -373,7 +387,8 @@ pub(super) async fn handle_room_send(
                 isolation,
                 label_clone,
                 prior_seq,
-                user_seq,
+                advance_seq_to,
+                private,
             )
             .await;
         });

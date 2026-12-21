@@ -46,6 +46,9 @@ impl DesktopStore {
                         &turn_id,
                         RoomMemberState::Thinking,
                     );
+                    if self.apply_private_room_thinking_delta(&turn_id, &cleaned, live_think_ms) {
+                        return;
+                    }
                 }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
@@ -86,6 +89,9 @@ impl DesktopStore {
                         &turn_id,
                         RoomMemberState::Streaming,
                     );
+                    if self.apply_private_room_markdown_chunk(&turn_id, &chunk) {
+                        return;
+                    }
                 }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
@@ -154,6 +160,9 @@ impl DesktopStore {
                 }
                 if self.is_room_thread(&thread_id) {
                     self.record_room_member_tool_update(&thread_id, &turn_id, &entry);
+                    if self.apply_private_room_tool_update(&turn_id, &entry) {
+                        return;
+                    }
                 } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = if entry.status == ToolStatus::Running {
                         SessionStatus::RunningTools

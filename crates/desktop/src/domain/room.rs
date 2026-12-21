@@ -249,6 +249,24 @@ pub struct ParticipantTag {
     pub accent_slot: u8,
 }
 
+/// One private direct-message exchange shown exclusively in the Right Dock Member Inspector
+/// (not posted to the shared public Room timeline or other members' `<room_delta>`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberPrivateTurn {
+    pub id: String,
+    pub request_id: String,
+    pub user_prompt: String,
+    pub is_steer_note: bool,
+    pub thinking: String,
+    pub thinking_active: bool,
+    pub thinking_duration_ms: u64,
+    pub tools: Vec<WorkLogEntry>,
+    pub markdown: String,
+    pub is_streaming: bool,
+    pub error: Option<String>,
+    pub timestamp: String,
+}
+
 /// Pure in-memory runtime projection for a Room participant (NEVER persisted to SQLite).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemberRuntimeView {
@@ -257,6 +275,8 @@ pub struct MemberRuntimeView {
     pub active_turn_id: Option<String>,
     pub draft_steer: String,
     pub recent_tools: Vec<WorkLogEntry>,
+    /// Private DM & mid-flight steer history shown solely inside this member's Right Inspector.
+    pub private_turns: Vec<MemberPrivateTurn>,
 }
 
 impl MemberRuntimeView {

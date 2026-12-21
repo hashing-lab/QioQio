@@ -720,6 +720,9 @@ pub struct DesktopStore {
     pub(crate) local_blackboard: HashMap<ThreadId, Vec<BlackboardEntrySummary>>,
     /// Pure in-memory runtime projection per `(thread_id, member_id)` for multi-agent Rooms.
     pub room_member_runtime: HashMap<(ThreadId, String), MemberRuntimeView>,
+    /// Maps active private DM `turn_id` -> `(thread_id, member_id)` so streaming deltas route into
+    /// `MemberRuntimeView.private_turns` without leaking into the main public room timeline.
+    pub(crate) private_room_turns: HashMap<String, (ThreadId, String)>,
     /// Selected Room participant shown inside `RightDockTab::ChildConversation`.
     pub selected_room_inspector: Option<(ThreadId, String)>,
     /// User toggle requesting a task-scoped isolated worktree on the next Room message send.

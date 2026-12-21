@@ -7,6 +7,7 @@
 pub mod accents;
 pub mod composer_controls;
 pub mod member_inspector;
+mod member_inspector_stream;
 pub mod member_modal;
 mod member_modal_fields;
 pub mod member_strip;

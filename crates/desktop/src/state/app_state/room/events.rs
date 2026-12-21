@@ -41,17 +41,58 @@ impl DesktopStore {
         self.refresh_room_aggregate_status(thread_id);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn apply_room_member_turn_started(
         &mut self,
         thread_id: &str,
         member_id: String,
         handle: String,
         turn_id: String,
-        _request_id: String,
+        request_id: String,
         task_worktree: Option<RoomTaskWorktree>,
+        private: bool,
     ) {
         if let Some(wt) = task_worktree.clone() {
             self.record_task_worktree(thread_id, wt);
+        }
+        if private {
+            let view = self
+                .room_member_runtime
+                .entry((thread_id.to_owned(), member_id.clone()))
+                .or_default();
+            view.state = RoomMemberState::Thinking;
+            view.active_tool = None;
+            view.active_turn_id = Some(turn_id.clone());
+            if let Some(existing) = view
+                .private_turns
+                .iter_mut()
+                .rev()
+                .find(|t| !t.is_steer_note && t.request_id == request_id)
+            {
+                existing.id = turn_id.clone();
+                existing.is_streaming = true;
+            } else {
+                view.private_turns.push(MemberPrivateTurn {
+                    id: turn_id.clone(),
+                    request_id,
+                    user_prompt: String::new(),
+                    is_steer_note: false,
+                    thinking: String::new(),
+                    thinking_active: false,
+                    thinking_duration_ms: 0,
+                    tools: Vec::new(),
+                    markdown: String::new(),
+                    is_streaming: true,
+                    error: None,
+                    timestamp: local_hhmm_now(),
+                });
+            }
+            self.private_room_turns
+                .insert(turn_id.clone(), (thread_id.to_owned(), member_id));
+            self.active_turn_timings
+                .insert(turn_id, ActiveTurnTiming::start_now());
+            self.refresh_room_aggregate_status(thread_id);
+            return;
         }
         let participant_tag = self
             .room_participant_tag(thread_id, Some(&member_id), Some(&handle))
@@ -136,10 +177,12 @@ impl DesktopStore {
         tokens_out: u64,
         error: Option<String>,
         task_worktree: Option<RoomTaskWorktree>,
+        private: bool,
     ) {
         if let Some(wt) = task_worktree.clone() {
             self.record_task_worktree(thread_id, wt);
         }
+        let was_private = private || self.private_room_turns.remove(&turn_id).is_some();
         let mut timing = self.active_turn_timings.remove(&turn_id);
         let view = self
             .room_member_runtime
@@ -153,6 +196,30 @@ impl DesktopStore {
         view.active_tool = None;
         if view.active_turn_id.as_deref() == Some(turn_id.as_str()) {
             view.active_turn_id = None;
+        }
+
+        if was_private {
+            if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
+                turn.is_streaming = false;
+                turn.thinking_active = false;
+                if let Some(ref mut tm) = timing
+                    && turn.thinking_duration_ms == 0
+                {
+                    turn.thinking_duration_ms = tm.finish_thinking_ms();
+                }
+                if !final_text.is_empty() {
+                    if let Some(missing) = final_text.strip_prefix(turn.markdown.as_str())
+                        && !missing.is_empty()
+                    {
+                        turn.markdown.push_str(missing);
+                    } else if turn.markdown.is_empty() {
+                        turn.markdown = final_text;
+                    }
+                }
+                turn.error = error;
+            }
+            self.refresh_room_aggregate_status(thread_id);
+            return;
         }
 
         if let Some(items) = self.timelines.get_mut(thread_id) {
@@ -405,7 +472,75 @@ impl DesktopStore {
         }
     }
 
+    pub(in super::super) fn apply_private_room_thinking_delta(
+        &mut self,
+        turn_id: &str,
+        cleaned: &str,
+        duration_ms: u64,
+    ) -> bool {
+        let Some((tid, mid)) = self.private_room_turns.get(turn_id).cloned() else {
+            return false;
+        };
+        if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
+            view.state = RoomMemberState::Thinking;
+            if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
+                turn.thinking = cleaned.to_owned();
+                turn.thinking_active = true;
+                turn.thinking_duration_ms = duration_ms;
+            }
+        }
+        true
+    }
+
+    pub(in super::super) fn apply_private_room_markdown_chunk(
+        &mut self,
+        turn_id: &str,
+        chunk: &str,
+    ) -> bool {
+        let Some((tid, mid)) = self.private_room_turns.get(turn_id).cloned() else {
+            return false;
+        };
+        let think_ms = self
+            .active_turn_timings
+            .get_mut(turn_id)
+            .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+        if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
+            view.state = RoomMemberState::Streaming;
+            if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
+                turn.thinking_active = false;
+                if let Some(ms) = think_ms
+                    && ms > 0
+                {
+                    turn.thinking_duration_ms = ms;
+                }
+                turn.markdown.push_str(chunk);
+            }
+        }
+        true
+    }
+
+    pub(in super::super) fn apply_private_room_tool_update(
+        &mut self,
+        turn_id: &str,
+        entry: &WorkLogEntry,
+    ) -> bool {
+        let Some((tid, mid)) = self.private_room_turns.get(turn_id).cloned() else {
+            return false;
+        };
+        if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
+            if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
+                if let Some(existing) = turn.tools.iter_mut().find(|e| e.id == entry.id) {
+                    merge_work_log_entry(existing, entry.clone());
+                } else {
+                    turn.tools.push(entry.clone());
+                }
+            }
+        }
+        true
+    }
+
     pub(in super::super) fn finish_room_runtime(&mut self, thread_id: &str) {
+        self.private_room_turns.retain(|_, (tid, _)| tid != thread_id);
         for ((tid, _), view) in &mut self.room_member_runtime {
             if tid == thread_id {
                 if view.is_active_work()

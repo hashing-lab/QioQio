@@ -314,6 +314,7 @@ pub(super) async fn run_member_turn(
     task_label: Option<String>,
     prior_seq: u64,
     advance_seq_to: u64,
+    private: bool,
 ) -> MemberTurnOutcome {
     let _exec_guard = slot.exec_lock.lock().await;
     let spec = slot.spec_snapshot();
@@ -332,6 +333,7 @@ pub(super) async fn run_member_turn(
             tokens_out: 0,
             error: Some(msg.clone()),
             task_worktree: None,
+            private,
         });
         let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
             member_id,
@@ -410,6 +412,7 @@ pub(super) async fn run_member_turn(
         turn_id: turn_id.clone(),
         request_id,
         task_worktree: task_worktree.clone(),
+        private,
     });
     let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
         member_id: member_id.clone(),
@@ -460,7 +463,7 @@ pub(super) async fn run_member_turn(
         ),
     };
 
-    if !cancelled && error.is_none() && !final_text.trim().is_empty() {
+    if !private && !cancelled && error.is_none() && !final_text.trim().is_empty() {
         let kind = if spec.is_lead {
             RoomFeedKind::LeaderUpdate
         } else {
@@ -493,6 +496,7 @@ pub(super) async fn run_member_turn(
         tokens_out,
         error: error.clone(),
         task_worktree: task_worktree.clone(),
+        private,
     });
     let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
         member_id,
