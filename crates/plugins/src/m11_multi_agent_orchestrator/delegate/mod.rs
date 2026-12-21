@@ -1,5 +1,6 @@
 mod acp_runner;
 mod gate;
+mod resume;
 mod runner;
 mod scope;
 

@@ -164,6 +164,7 @@ pub const KNOWN_MODULE_IDS: &[&str] = &[
     "m13_output_compressor",
     "m14_frontier_ledger",
     "m15_fact_cloud",
+    "m16_asset_space",
 ];
 
 /// Shared active-tool-mask map written by `RuntimePolicyPlugin` and read by telemetry.

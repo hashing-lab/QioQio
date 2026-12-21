@@ -9,6 +9,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+qioqio-assets = { workspace = true }
 qioqio-contract = { workspace = true }
 qioqio-core = { workspace = true }
 qioqio-facts = { workspace = true }

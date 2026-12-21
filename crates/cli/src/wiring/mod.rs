@@ -5,6 +5,7 @@ pub mod acp_exec;
 pub mod acp_guard;
 pub mod acp_scan;
 pub mod assembly;
+pub mod asset_cmd;
 pub mod blackboard;
 pub mod commands;
 pub mod compact_cmd;
@@ -73,6 +74,7 @@ pub(crate) const DEFAULT_STATIC_PREFIX: &str = "You are qioqio-harness, an auton
 pub(crate) use acp_exec::{build_acp_executor, build_generic_cli_executor};
 #[allow(unused_imports)]
 pub(crate) use assembly::{assemble_plugins_and_tools, assemble_plugins_and_tools_with_handles};
+pub use asset_cmd::exec_asset;
 pub use blackboard::{exec_bb, exec_bb_mcp};
 pub use fact_cmd::{exec_fact, exec_fact_mcp};
 pub(crate) use blackboard::{open_blackboard_store, resolve_blackboard_path};

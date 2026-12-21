@@ -17,6 +17,27 @@ pub const DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT: u8 = 25;
 pub const MAX_SUBAGENT_TOKEN_BUDGET_PCT: u8 = 25;
 pub const MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT: u8 = 100;
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTier {
+    Fast,
+    #[default]
+    Default,
+    Frontier,
+}
+
+impl ModelTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Default => "default",
+            Self::Frontier => "frontier",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubagentStrategy {
@@ -44,6 +65,18 @@ pub struct SubagentRequest {
     /// Optional process environment overrides passed into the subagent's execution context.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Optional named model tier (`fast`, `default`, `frontier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tier: Option<ModelTier>,
+    /// Optional prior `subagent_id` to resume from its persisted event lineage (opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_subagent_id: Option<String>,
+    /// Optional hypothesis branch group identifier (opt-in; max 3 active branches per group).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_group_id: Option<String>,
+    /// When true, completing successfully cancels all running siblings in `branch_group_id`.
+    #[serde(default)]
+    pub cancel_siblings_on_success: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +88,14 @@ pub struct SubagentOutcome {
     pub used_tokens: u64,
     pub serialized_due_to_429: bool,
     pub aborted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model_tier: Option<ModelTier>,
+    #[serde(default)]
+    pub frontier_slot_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_group_id: Option<String>,
 }
 
 #[async_trait]
@@ -98,6 +139,14 @@ struct SpawnSubagentArgs {
     max_wall_secs: Option<u64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    model_tier: Option<ModelTier>,
+    #[serde(default)]
+    resume_subagent_id: Option<String>,
+    #[serde(default)]
+    branch_group_id: Option<String>,
+    #[serde(default)]
+    cancel_siblings_on_success: bool,
 }
 
 fn default_executor() -> String {
@@ -211,6 +260,65 @@ fn validate_subagent_env(env: BTreeMap<String, String>) -> ToolsResult<BTreeMap<
     Ok(out)
 }
 
+fn validate_resume_subagent_id(raw: Option<String>) -> ToolsResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\0') {
+        return Err(ToolError::InvalidInput {
+            tool: "spawn_subagent".to_owned(),
+            message: "resume_subagent_id must not contain NUL bytes".to_owned(),
+        });
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(ToolError::PathTraversal {
+            tool: "spawn_subagent".to_owned(),
+            path: trimmed.into(),
+            reason: "resume_subagent_id must not contain path separators or '..'".to_owned(),
+        });
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ToolError::InvalidInput {
+            tool: "spawn_subagent".to_owned(),
+            message: "resume_subagent_id must match [A-Za-z0-9_-]+".to_owned(),
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_branch_group_id(raw: Option<String>) -> ToolsResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128 {
+        return Err(ToolError::InvalidInput {
+            tool: "spawn_subagent".to_owned(),
+            message: "branch_group_id must be at most 128 characters".to_owned(),
+        });
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+    {
+        return Err(ToolError::InvalidInput {
+            tool: "spawn_subagent".to_owned(),
+            message: "branch_group_id must contain only ASCII [A-Za-z0-9._:-]".to_owned(),
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 #[derive(Clone)]
 pub struct SpawnSubagentTool {
     delegate: Arc<dyn SubagentDelegate>,
@@ -260,6 +368,21 @@ impl Tool for SpawnSubagentTool {
                     }),
                 ),
                 (
+                    "branch_group_id",
+                    json!({
+                        "type": "string",
+                        "description": "Optional hypothesis branch group identifier (opt-in; enforces <= 3 active branches per group)."
+                    }),
+                ),
+                (
+                    "cancel_siblings_on_success",
+                    json!({
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true and branch_group_id is set, successful completion automatically cancels remaining running siblings in the same branch group."
+                    }),
+                ),
+                (
                     "context_notes",
                     json!({
                         "type": "string",
@@ -298,6 +421,21 @@ impl Tool for SpawnSubagentTool {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Optional wall-clock timeout in seconds for this subagent (clamped to orchestrator ceiling)."
+                    }),
+                ),
+                (
+                    "model_tier",
+                    json!({
+                        "type": "string",
+                        "enum": ["fast", "default", "frontier"],
+                        "description": "Optional named model tier ('fast', 'default', or 'frontier'). Omitted defaults to 'default'; unconfigured tiers fall back silently to 'default'."
+                    }),
+                ),
+                (
+                    "resume_subagent_id",
+                    json!({
+                        "type": "string",
+                        "description": "Optional prior subagent_id to resume from its persisted event log and work_dir (opt-in)."
                     }),
                 ),
                 (
@@ -432,6 +570,8 @@ impl Tool for SpawnSubagentTool {
         let target_files = validate_target_files(&parsed.target_files)?;
         let work_dir = validate_work_dir(parsed.work_dir)?;
         let env = validate_subagent_env(parsed.env)?;
+        let resume_subagent_id = validate_resume_subagent_id(parsed.resume_subagent_id)?;
+        let branch_group_id = validate_branch_group_id(parsed.branch_group_id)?;
         let max_wall_secs = match parsed.max_wall_secs {
             None => None,
             Some(0) => {
@@ -472,9 +612,14 @@ impl Tool for SpawnSubagentTool {
             work_dir,
             max_wall_secs,
             env,
+            model_tier: parsed.model_tier,
+            resume_subagent_id,
+            branch_group_id,
+            cancel_siblings_on_success: parsed.cancel_siblings_on_success,
         };
 
         if parsed.background {
+            let requested_tier = req.model_tier.unwrap_or_default();
             let subagent_id = self.delegate.spawn_background(ctx, req.clone()).await?;
             let payload = json!({
                 "subagent_id": subagent_id,
@@ -483,30 +628,129 @@ impl Tool for SpawnSubagentTool {
                 "executor": executor,
                 "strategy": parsed.strategy,
                 "roster_role": req.roster_role,
+                "model_tier": requested_tier,
+                "branch_group_id": req.branch_group_id,
             });
-            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
+            let mut out = ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
                 .with_metadata("subagent_id", json!(subagent_id))
+                .with_metadata("effective_model_tier", json!(requested_tier))
                 .with_metadata("background", json!(true))
                 .with_metadata("status", json!("running"))
                 .with_metadata("executor", json!(executor))
                 .with_metadata("strategy", json!(parsed.strategy))
                 .with_metadata("max_steps", json!(max_steps))
-                .with_metadata("token_budget_pct", json!(token_budget_pct)));
+                .with_metadata("token_budget_pct", json!(token_budget_pct));
+            if let Some(gid) = &req.branch_group_id {
+                out = out.with_metadata("branch_group_id", json!(gid));
+            }
+            return Ok(out);
         }
 
+        let requested_tier = req.model_tier.unwrap_or_default();
         let outcome = self.delegate.spawn(ctx, req).await?;
         let rendered = serde_json::to_string_pretty(&outcome)?;
+        let effective_tier = outcome.effective_model_tier.unwrap_or(requested_tier);
 
-        Ok(ToolOutput::ok(rendered)
+        let mut out = ToolOutput::ok(rendered)
             .with_metadata("executor", json!(executor))
             .with_metadata("strategy", json!(parsed.strategy))
             .with_metadata("max_steps", json!(max_steps))
             .with_metadata("token_budget_pct", json!(token_budget_pct))
+            .with_metadata("effective_model_tier", json!(effective_tier))
+            .with_metadata("frontier_slot_busy", json!(outcome.frontier_slot_busy))
             .with_metadata("used_steps", json!(outcome.used_steps))
             .with_metadata("used_tokens", json!(outcome.used_tokens))
             .with_metadata("evidence_event_ids", json!(outcome.evidence_event_ids))
             .with_metadata("file_line_refs", json!(outcome.file_line_refs))
             .with_metadata("serialized_due_to_429", json!(outcome.serialized_due_to_429))
-            .with_metadata("aborted", json!(outcome.aborted)))
+            .with_metadata("aborted", json!(outcome.aborted));
+        if let Some(id) = &outcome.subagent_id {
+            out = out.with_metadata("subagent_id", json!(id));
+        }
+        if let Some(gid) = &outcome.branch_group_id {
+            out = out.with_metadata("branch_group_id", json!(gid));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::{AgentId, SessionId};
+
+    struct TierMockDelegate;
+
+    #[async_trait]
+    impl SubagentDelegate for TierMockDelegate {
+        async fn spawn(&self, _ctx: &ToolContext, req: SubagentRequest) -> CoreResult<SubagentOutcome> {
+            Ok(SubagentOutcome {
+                summary: "ok".to_owned(),
+                evidence_event_ids: Vec::new(),
+                file_line_refs: Vec::new(),
+                used_steps: 1,
+                used_tokens: 10,
+                serialized_due_to_429: false,
+                aborted: false,
+                subagent_id: Some("sub-mock-1".to_owned()),
+                effective_model_tier: Some(req.model_tier.unwrap_or_default()),
+                frontier_slot_busy: false,
+                branch_group_id: req.branch_group_id,
+            })
+        }
+
+        async fn spawn_background(&self, _ctx: &ToolContext, _req: SubagentRequest) -> CoreResult<String> {
+            Ok("sub-mock-bg-1".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_validates_new_fields_and_propagates_metadata() {
+        let tool = SpawnSubagentTool::new(Arc::new(TierMockDelegate));
+        let spec = tool.spec();
+        let props = spec
+            .parameters_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("properties map");
+        for key in ["model_tier", "resume_subagent_id", "branch_group_id", "cancel_siblings_on_success"] {
+            assert!(props.contains_key(key), "missing schema field {key}");
+        }
+        let ctx = ToolContext::new(SessionId::new(), AgentId::new(), std::env::temp_dir());
+
+        let sync_out = tool
+            .execute(
+                json!({
+                    "task": "t",
+                    "model_tier": "frontier",
+                    "resume_subagent_id": "sub-worker-1",
+                    "branch_group_id": "grp_1:v1",
+                    "cancel_siblings_on_success": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_out.metadata["subagent_id"], json!("sub-mock-1"));
+        assert_eq!(sync_out.metadata["effective_model_tier"], json!("frontier"));
+        assert_eq!(sync_out.metadata["branch_group_id"], json!("grp_1:v1"));
+
+        let bg_out = tool
+            .execute(json!({"task": "t", "background": true, "model_tier": "fast"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(bg_out.metadata["subagent_id"], json!("sub-mock-bg-1"));
+        assert_eq!(bg_out.metadata["effective_model_tier"], json!("fast"));
+
+        for bad in [
+            json!({"task": "t", "model_tier": "ultra"}),
+            json!({"task": "t", "resume_subagent_id": "../escape"}),
+            json!({"task": "t", "resume_subagent_id": "sub/1"}),
+            json!({"task": "t", "resume_subagent_id": "sub.1"}),
+            json!({"task": "t", "branch_group_id": "bad space"}),
+            json!({"task": "t", "branch_group_id": "a".repeat(129)}),
+        ] {
+            assert!(tool.execute(bad.clone(), &ctx).await.is_err(), "expected {bad} to fail");
+        }
     }
 }

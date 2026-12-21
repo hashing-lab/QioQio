@@ -115,8 +115,10 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
     "smart-contract-audit",
 ];
 
-// Golden baseline updated for widened cyber-container & cyber-session inline imprints
-// (prose bodies, iron rules, prohibitions, tools, and forced imprint counts stay identical).
+// Golden baseline updated for Phase 1A `spawn_subagent` ToolSpec additions (`model_tier`,
+// `resume_subagent_id`, `branch_group_id`, `cancel_siblings_on_success`) and
+// `skills/cyber-commander/SKILL.md` orchestration updates (`profile_sha256`,
+// `worker_prefix_sha256`, and worker `static_prefix_sha256` stay identical).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
@@ -138,8 +140,8 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "992c1fc968368dd08d668c10a0a2766268e812e89a2a9b9a2c2a46e2659cd0d6",
-        static_prefix_sha256: "6995af5403f669c625d8b01473d394d5c1f0a63f04b163d99172e0a4ba24d308",
+        tool_specs_sha256: "47d10ec84c9ac5aa183834550e93293b894fa4db787d87ec083ca6957840346b",
+        static_prefix_sha256: "6ebd58971542c341533d1f84d4e177d15b3c1d2dccb5d8de144f4b89888769a6",
         worker_prefix_sha256: Some(
             "a16bdddcf282cdd15a4007f45b46009e1d9cc86d143759cc0b71d87e9b7d9af9",
         ),
@@ -167,7 +169,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "888b8d89884c0399d1edcf20aa18d7e803966e2a4e23d778254153a0fc03bda8",
+        tool_specs_sha256: "6d863f65a556e31076bc0dea12eb697483757fa78fba2c506a72b586f192dbcd",
         static_prefix_sha256: "a16bdddcf282cdd15a4007f45b46009e1d9cc86d143759cc0b71d87e9b7d9af9",
         worker_prefix_sha256: Some(
             "a16bdddcf282cdd15a4007f45b46009e1d9cc86d143759cc0b71d87e9b7d9af9",
@@ -199,7 +201,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "7b6254e05c2ea59e0c24968bbd94d2f60d1465769589c9751bc19dc1db537255",
+        tool_specs_sha256: "cda0095f8532a8f0114ade8e891fc3e479814b8031d75219665fa8001cb03587",
         static_prefix_sha256: "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",
         worker_prefix_sha256: Some(
             "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",
@@ -240,7 +242,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "e69a9911c7c363c0e5f6872722a7c62e159981a99f7232fb26acf7ad6830e76b",
+        tool_specs_sha256: "fedbf0edbe33b4bcb84f0c04f6eeacd31653391e53dd29a94f1b4f069c156b94",
         static_prefix_sha256: "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",
         worker_prefix_sha256: Some(
             "2c6370686e0ad9057ca2889aa985fb3bc7e668467565941ceeb6fe2c157f8a1a",

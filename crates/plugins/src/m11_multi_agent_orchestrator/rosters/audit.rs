@@ -191,6 +191,10 @@ pub(super) async fn run_audit_wolfpack(
                             work_dir: None,
                             max_wall_secs: None,
                             env: Default::default(),
+                            model_tier: None,
+                            resume_subagent_id: None,
+                            branch_group_id: None,
+                            cancel_siblings_on_success: false,
                         },
                     )
                     .await?;
@@ -229,6 +233,10 @@ pub(super) async fn run_audit_wolfpack(
                     used_tokens: out.usage.total_tokens(),
                     serialized_due_to_429: ser,
                     aborted: false,
+                    subagent_id: None,
+                    effective_model_tier: None,
+                    frontier_slot_busy: false,
+                    branch_group_id: None,
                 };
                 let w = WorkerOutcomeRecord {
                     subtask_key: h_key.to_owned(),

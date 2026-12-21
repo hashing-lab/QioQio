@@ -12,6 +12,7 @@ pub(crate) struct ConcurrencyGate {
     tracker: Arc<RateLimitTracker>,
     threshold: u32,
     parallel_sem: Arc<Semaphore>,
+    frontier_sem: Arc<Semaphore>,
     serial_mutex: Arc<AsyncMutex<()>>,
 }
 
@@ -25,8 +26,18 @@ impl ConcurrencyGate {
             tracker,
             threshold,
             parallel_sem: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            frontier_sem: Arc::new(Semaphore::new(2)),
             serial_mutex: Arc::new(AsyncMutex::new(())),
         }
+    }
+
+    pub(crate) fn with_frontier_slots(mut self, max_frontier_slots: usize) -> Self {
+        self.frontier_sem = Arc::new(Semaphore::new(max_frontier_slots.max(1)));
+        self
+    }
+
+    pub(crate) fn try_acquire_frontier_slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.frontier_sem).try_acquire_owned().ok()
     }
 
     pub(crate) fn tracker(&self) -> &Arc<RateLimitTracker> {

@@ -16,6 +16,7 @@ pub mod m12_temporary_scaffolds;
 pub mod m13_output_compressor;
 pub mod m14_frontier_ledger;
 pub mod m15_fact_cloud;
+pub mod m16_asset_space;
 pub mod state_bridge;
 pub mod storage_quota;
 
@@ -104,6 +105,7 @@ pub use m14_frontier_ledger::{
     TriedScopeRecord, UpdateArtifactStatusSpec, VolatileFenceReport, WaitCondition,
 };
 pub use m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig, PLUGIN_ID as M15_PLUGIN_ID};
+pub use m16_asset_space::{AssetSpaceConfig, AssetSpacePlugin, PLUGIN_ID as M16_PLUGIN_ID};
 pub use state_bridge::{
     BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,
     InFlightLlmGuard, InFlightToolGuard, LivenessObservingSession, LivenessSnapshot,

@@ -1,0 +1,555 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use qioqio_assets::{AssetScope, AssetSpacePaths, AssetStore};
+use qioqio_core::{
+    AgentId, AgentStartContext, BudgetLimits, DefaultSessionState, EventLog, ExecutorKind,
+    HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog, PluginContext, SessionId,
+    ToolContext,
+};
+use qioqio_facts::FactStore;
+use serde_json::{Value, json};
+
+use super::{AssetSpaceConfig, AssetSpacePlugin};
+use crate::m10_safety_guard::Redactor;
+
+fn tool_ctx(ws: &Path, env_pairs: &[(&str, &str)]) -> ToolContext {
+    let mut ctx =
+        ToolContext::new(SessionId::new(), AgentId::from_string("agent-1"), ws.to_path_buf());
+    for (k, v) in env_pairs {
+        ctx.env.insert((*k).to_owned(), (*v).to_owned());
+    }
+    ctx
+}
+
+fn plugin_ctx(ws: &Path) -> PluginContext {
+    let event_log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let sid = SessionId::new();
+    PluginContext {
+        session_id: sid.clone(),
+        agent_id: AgentId::from_string("agent-1"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.to_path_buf(),
+        work_dir: ws.to_path_buf(),
+        session: Arc::new(DefaultSessionState::new(
+            sid,
+            Arc::clone(&event_log),
+            BudgetLimits::default(),
+            Vec::new(),
+        )),
+        event_log,
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn m16_mounts_two_tools_only_with_valid_json_schemas() {
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig::default());
+    let tools = plugin.tools();
+    assert_eq!(tools.len(), 2);
+
+    let names: Vec<String> = tools.iter().map(|t| t.spec().name).collect();
+    assert_eq!(names, vec!["asset_write", "asset_search"]);
+
+    let search_tool = tools.iter().find(|t| t.spec().name == "asset_search").unwrap();
+    assert!(search_tool.spec().read_only);
+    assert!(search_tool.is_concurrency_safe());
+
+    for tool in &tools {
+        let spec = tool.spec();
+        assert_eq!(spec.parameters_schema.get("type"), Some(&json!("object")));
+        assert!(
+            spec.parameters_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some()
+        );
+        assert!(!spec.parameters_schema.contains_key("title"));
+    }
+
+    let ro_plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        allow_agent_writes: false,
+        ..AssetSpaceConfig::default()
+    });
+    assert_eq!(ro_plugin.tools().len(), 1);
+    assert_eq!(ro_plugin.tools()[0].spec().name, "asset_search");
+}
+
+#[tokio::test]
+async fn m16_dynamic_per_call_ctx_env_isolates_concurrent_subagents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let leader_session = tmp.path().join("leader_assets");
+    let chal_a_session = tmp.path().join("chal_a_assets");
+    let chal_b_session = tmp.path().join("chal_b_assets");
+    let global_dir = tmp.path().join("global_assets");
+    let project_dir = tmp.path().join("project_assets");
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(global_dir),
+        project_dir: Some(project_dir),
+        session_dir: Some(leader_session.clone()),
+        ..AssetSpaceConfig::default()
+    });
+
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let search_tool = tools.iter().find(|t| t.spec().name == "asset_search").unwrap();
+
+    let ctx_a = tool_ctx(
+        &ws,
+        &[("QIOQIO_ASSET_SESSION_DIR", chal_a_session.to_str().unwrap())],
+    );
+    let ctx_b = tool_ctx(
+        &ws,
+        &[("QIOQIO_ASSET_SESSION_DIR", chal_b_session.to_str().unwrap())],
+    );
+    let ctx_leader = tool_ctx(&ws, &[]);
+
+    let out_a = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "Alpha Endpoint Discovery",
+                "content": "Alpha-only session payload"
+            }),
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+    assert!(!out_a.is_error, "write A failed: {}", out_a.content);
+
+    let out_b = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "Beta Config Note",
+                "content": "Beta-only session payload"
+            }),
+            &ctx_b,
+        )
+        .await
+        .unwrap();
+    assert!(!out_b.is_error, "write B failed: {}", out_b.content);
+
+    // Subagent A sees only Alpha, never Beta.
+    let res_a: Value = serde_json::from_str(
+        &search_tool
+            .execute(json!({"mode": "query", "scope": "session"}), &ctx_a)
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(res_a["count"], 1);
+    assert_eq!(res_a["results"][0]["title"], "Alpha Endpoint Discovery");
+
+    // Subagent B sees only Beta, never Alpha.
+    let res_b: Value = serde_json::from_str(
+        &search_tool
+            .execute(json!({"mode": "query", "scope": "session"}), &ctx_b)
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(res_b["count"], 1);
+    assert_eq!(res_b["results"][0]["title"], "Beta Config Note");
+
+    // Leader session directory was not polluted by either subagent.
+    assert!(!AssetSpacePaths::db_path(&leader_session).exists());
+    let res_leader: Value = serde_json::from_str(
+        &search_tool
+            .execute(json!({"mode": "query", "scope": "session"}), &ctx_leader)
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(res_leader["count"], 0);
+}
+
+#[tokio::test]
+async fn m16_progressive_disclosure_bounds_large_inline_and_blob_payloads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let sess_dir = tmp.path().join("sess_assets");
+    let global_dir = tmp.path().join("global_assets");
+
+    let large_file = ws.join("large_dump.bin");
+    let payload = vec![b'A'; 256 * 1024];
+    std::fs::write(&large_file, &payload).unwrap();
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(global_dir),
+        session_dir: Some(sess_dir),
+        ..AssetSpaceConfig::default()
+    });
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let search_tool = tools.iter().find(|t| t.spec().name == "asset_search").unwrap();
+    let ctx = tool_ctx(&ws, &[]);
+
+    // 1. Large managed blob file stays on disk; search returns local_path, not raw bytes.
+    let blob_put = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "file",
+                "title": "Large Artifact Blob",
+                "summary": "256 KiB payload stored on disk",
+                "source_path": large_file.to_str().unwrap(),
+                "copy_blob": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!blob_put.is_error, "blob put failed: {}", blob_put.content);
+    let blob_json: Value = serde_json::from_str(&blob_put.content).unwrap();
+    let blob_id = blob_json["asset_id"].as_str().unwrap();
+    assert_eq!(blob_json["size_bytes"], 256 * 1024);
+    assert!(blob_json["local_path"].as_str().is_some());
+    assert!(blob_json["inline_preview"].is_null());
+
+    // 2. Large inline text (> 2048 chars) is truncated to <= 2048 chars in query & get.
+    let long_text = "X".repeat(10_000);
+    let inline_put = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "snippet",
+                "title": "Long Trace Snippet",
+                "content": long_text
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!inline_put.is_error);
+    let inline_json: Value = serde_json::from_str(&inline_put.content).unwrap();
+    let inline_id = inline_json["asset_id"].as_str().unwrap();
+
+    let got_inline: Value = serde_json::from_str(
+        &search_tool
+            .execute(json!({"mode": "get", "asset_id": inline_id}), &ctx)
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let preview = got_inline["inline_preview"].as_str().unwrap();
+    assert_eq!(preview.chars().count(), 2048);
+    assert_eq!(got_inline["inline_truncated"], true);
+
+    let got_blob: Value = serde_json::from_str(
+        &search_tool
+            .execute(json!({"mode": "get", "asset_id": blob_id}), &ctx)
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let local_path = got_blob["local_path"].as_str().unwrap();
+    assert!(Path::new(local_path).is_file());
+}
+
+#[tokio::test]
+async fn m16_secret_promotion_rejected_before_touching_target_or_fact_cloud() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let sess_dir = tmp.path().join("sess");
+    let proj_dir = tmp.path().join("proj");
+    let glob_dir = tmp.path().join("glob");
+    let facts_dir = tmp.path().join("facts");
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(glob_dir.clone()),
+        project_dir: Some(proj_dir.clone()),
+        session_dir: Some(sess_dir.clone()),
+        facts_dir: Some(facts_dir.clone()),
+        ..AssetSpaceConfig::default()
+    })
+    .with_redactor(Arc::new(Redactor::new(&["sk-secret-token-value".to_owned()])));
+
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let ctx = tool_ctx(&ws, &[]);
+
+    // Secret cannot be created directly in project or global.
+    let bad_proj = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "project",
+                "kind": "note",
+                "title": "Blocked secret",
+                "content": "secret",
+                "sensitivity": "secret"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(bad_proj.is_error);
+    assert!(!AssetSpacePaths::db_path(&proj_dir).exists());
+
+    // Secret CAN be stored in session.
+    let sec_put = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "Ephemeral session credential",
+                "content": "Bearer tok_ephemeral_12345",
+                "sensitivity": "secret"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!sec_put.is_error, "secret session put failed: {}", sec_put.content);
+    let sec_id = serde_json::from_str::<Value>(&sec_put.content).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Promoting secret to project, global, or fact_cloud MUST fail before touching target DBs.
+    for target in ["project", "global", "fact_cloud"] {
+        let res = write_tool
+            .execute(
+                json!({
+                    "action": "promote",
+                    "scope": "session",
+                    "asset_id": sec_id,
+                    "target_scope": target
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(res.is_error, "secret promote to {target} MUST fail");
+        assert!(
+            res.content.contains("strictly forbidden"),
+            "unexpected error for {target}: {}",
+            res.content
+        );
+    }
+    assert!(!AssetSpacePaths::db_path(&proj_dir).exists());
+    assert!(!AssetSpacePaths::db_path(&glob_dir).exists());
+    assert!(!facts_dir.join("facts.db").exists());
+
+    // Normal asset promotes cleanly (with M10 redaction) to project, global, and fact_cloud.
+    let norm_put = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "document",
+                "title": "Service interface spec",
+                "summary": "Spec documented with placeholder sk-secret-token-value",
+                "content": "Endpoint GET /v1/health returns 200 OK.",
+                "tags": ["api", "health"]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!norm_put.is_error);
+    let norm_json: Value = serde_json::from_str(&norm_put.content).unwrap();
+    assert!(!norm_json["summary"].as_str().unwrap().contains("sk-secret-token-value"));
+    let norm_id = norm_json["asset_id"].as_str().unwrap();
+
+    let prom_proj = write_tool
+        .execute(
+            json!({
+                "action": "promote",
+                "scope": "session",
+                "asset_id": norm_id,
+                "target_scope": "project"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!prom_proj.is_error, "promote to project failed: {}", prom_proj.content);
+    let proj_store = AssetStore::open(&proj_dir, AssetScope::Project).unwrap();
+    assert_eq!(proj_store.list(None, None, 10).unwrap().len(), 1);
+
+    let prom_glob = write_tool
+        .execute(
+            json!({
+                "action": "promote",
+                "scope": "session",
+                "asset_id": norm_id,
+                "target_scope": "global"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!prom_glob.is_error, "promote to global failed: {}", prom_glob.content);
+    let glob_store = AssetStore::open(&glob_dir, AssetScope::Global).unwrap();
+    assert_eq!(glob_store.list(None, None, 10).unwrap().len(), 1);
+
+    let prom_fc = write_tool
+        .execute(
+            json!({
+                "action": "promote",
+                "scope": "session",
+                "asset_id": norm_id,
+                "target_scope": "fact_cloud"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!prom_fc.is_error, "promote to fact_cloud failed: {}", prom_fc.content);
+    let fc_store = FactStore::open_dir(&facts_dir).unwrap();
+    assert_eq!(fc_store.stats(None).unwrap().total_facts, 1);
+}
+
+#[tokio::test]
+async fn m16_link_matrix_and_untrusted_repo_and_prefix_stability() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let sess_dir = tmp.path().join("sess");
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(tmp.path().join("glob")),
+        session_dir: Some(sess_dir),
+        ..AssetSpaceConfig::default()
+    });
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let search_tool = tools.iter().find(|t| t.spec().name == "asset_search").unwrap();
+    let ctx = tool_ctx(&ws, &[]);
+
+    let a1: Value = serde_json::from_str(
+        &write_tool
+            .execute(
+                json!({"action": "put", "kind": "entity", "title": "Gateway", "content": "gw"}),
+                &ctx,
+            )
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let a2: Value = serde_json::from_str(
+        &write_tool
+            .execute(
+                json!({"action": "put", "kind": "document", "title": "Schema", "content": "doc"}),
+                &ctx,
+            )
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let a3: Value = serde_json::from_str(
+        &write_tool
+            .execute(
+                json!({"action": "put", "kind": "document", "title": "Runbook", "content": "rb"}),
+                &ctx,
+            )
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+
+    let id1 = a1["asset_id"].as_str().unwrap();
+    let id2 = a2["asset_id"].as_str().unwrap();
+    let _id3 = a3["asset_id"].as_str().unwrap();
+
+    let link_out = write_tool
+        .execute(
+            json!({
+                "action": "link",
+                "scope": "session",
+                "src_id": id1,
+                "rel": "documented_by",
+                "dst_id": id2,
+                "link_state": "verified",
+                "note": "Checked schema parity"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!link_out.is_error, "link failed: {}", link_out.content);
+
+    let matrix: Value = serde_json::from_str(
+        &search_tool
+            .execute(
+                json!({
+                    "mode": "matrix",
+                    "scope": "session",
+                    "src_kind": "entity",
+                    "dst_kind": "document",
+                    "rel": "documented_by",
+                    "include_unlinked_pairs": true
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(matrix["summary"]["verified"], 1);
+    assert_eq!(matrix["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(matrix["missing_pairs"].as_array().unwrap().len(), 1);
+
+    // Static prefix stays byte-identical before and after asset writes.
+    let pctx = plugin_ctx(&ws);
+    let mut s1 = AgentStartContext {
+        static_system_prefix: "Base".to_owned(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    let mut s2 = s1.clone();
+    plugin.before_agent(&pctx, &mut s1).await.unwrap();
+    plugin.before_agent(&pctx, &mut s2).await.unwrap();
+    assert_eq!(s1.static_system_prefix, s2.static_system_prefix);
+    assert!(s1.static_system_prefix.contains("[AssetSpace M16]"));
+
+    // Untrusted repo blocks workspace-nested stores.
+    let untrusted_plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        untrusted_repo: true,
+        global_dir: Some(ws.join(".qioqio/global_assets")),
+        project_dir: Some(ws.join(".qioqio/assets")),
+        session_dir: Some(ws.join(".qioqio/sess_assets")),
+        ..AssetSpaceConfig::default()
+    });
+    let ut_search = untrusted_plugin
+        .tools()
+        .into_iter()
+        .find(|t| t.spec().name == "asset_search")
+        .unwrap();
+    let ut_res = ut_search
+        .execute(json!({"mode": "query", "scope": "project"}), &ctx)
+        .await
+        .unwrap();
+    assert!(ut_res.is_error);
+    assert!(ut_res.content.contains("untrusted workspace"));
+}

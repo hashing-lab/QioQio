@@ -381,6 +381,10 @@ impl ControllerBackendHook for LiveEngineBackendHook {
                 work_dir: None,
                 max_wall_secs: None,
                 env: Default::default(),
+                model_tier: None,
+                resume_subagent_id: None,
+                branch_group_id: None,
+                cancel_siblings_on_success: false,
             };
             match delegate.spawn(&tctx, req).await {
                 Ok(outcome) => {

@@ -10,6 +10,7 @@ use qioqio_core::{
     HarnessEngine, InMemoryBlackboardStore, InMemoryEventLog, PluginManager, RunTermination,
     SessionId, SessionState, SteeringMessage, TaskId, ToolContext,
 };
+use qioqio_tools::subagent::ModelTier;
 use qioqio_tools::{
     BashPtyTool, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,
     MAX_CONFIGURABLE_SUBAGENT_STEPS, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT,
@@ -25,6 +26,10 @@ use super::super::comm::{LiveSubagentTransport, SubagentCommHub, SubagentStatus}
 use super::super::comm_tools::MessageLeaderTool;
 use super::super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
 use super::gate::ConcurrencyGate;
+use super::resume::{
+    SubagentHistoryPlugin, open_subagent_persistent_log, update_subagent_meta_status,
+    validate_resume_subagent_id,
+};
 use super::scope::SubagentScopePlugin;
 
 pub(super) struct CancelBridgeGuard(Option<JoinHandle<()>>);
@@ -109,7 +114,8 @@ impl OrchestratorSubagentDelegate {
             Arc::clone(&options.rate_limit_tracker),
             options.rate_limit_serialize_threshold,
             options.max_concurrent_workers,
-        );
+        )
+        .with_frontier_slots(options.max_frontier_slots);
         let comm_hub = Arc::new(SubagentCommHub::new(
             config.subagent_to_leader_messaging,
             config.leader_to_subagent_steering,
@@ -282,7 +288,75 @@ impl OrchestratorSubagentDelegate {
             .roster_role
             .clone()
             .unwrap_or_else(|| "worker".to_owned());
-        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+
+        let requested_tier = req.model_tier.unwrap_or(ModelTier::Default);
+        let (effective_tier, frontier_slot_busy, _frontier_permit) =
+            if requested_tier == ModelTier::Frontier {
+                if rt.tier_llms.contains_key(&ModelTier::Frontier) {
+                    match self.gate.try_acquire_frontier_slot() {
+                        Some(permit) => (ModelTier::Frontier, false, Some(permit)),
+                        None => (ModelTier::Default, true, None),
+                    }
+                } else {
+                    (ModelTier::Default, false, None)
+                }
+            } else if requested_tier == ModelTier::Default
+                || rt.tier_llms.contains_key(&requested_tier)
+            {
+                (requested_tier, false, None)
+            } else {
+                (ModelTier::Default, false, None)
+            };
+        let selected_llm = rt
+            .tier_llms
+            .get(&effective_tier)
+            .map(Arc::clone)
+            .unwrap_or_else(|| {
+                rt.tier_llms
+                    .get(&ModelTier::Default)
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::clone(&rt.llm))
+            });
+        let tier_detail = frontier_slot_busy.then(|| "tier_busy:frontier->default".to_owned());
+        self.comm_hub.record_tier_routing(
+            subagent_id,
+            effective_tier,
+            frontier_slot_busy,
+            tier_detail,
+        );
+
+        let (log, meta_path, prior_history, persisted_work_dir): (
+            Arc<dyn EventLog>,
+            Option<PathBuf>,
+            Vec<qioqio_core::ChatMessage>,
+            Option<PathBuf>,
+        ) = if let Some(ref resume_id) = req.resume_subagent_id {
+            if !self.options.sticky_resume_enabled && rt.subagent_logs_dir.is_none() {
+                return Err(CoreError::SafetyViolation(
+                    "sticky resume is disabled in M11 configuration".to_owned(),
+                ));
+            }
+            let Some(logs_dir) = &rt.subagent_logs_dir else {
+                return Err(CoreError::InvalidState(
+                    "subagent_logs_dir is not configured for sticky resume".to_owned(),
+                ));
+            };
+            let resumed = open_subagent_persistent_log(logs_dir, resume_id, true).await?;
+            let log: Arc<dyn EventLog> = resumed.log;
+            (
+                log,
+                Some(resumed.meta_path),
+                resumed.prior_history,
+                resumed.persisted_work_dir,
+            )
+        } else if let Some(logs_dir) = &rt.subagent_logs_dir {
+            let persistent = open_subagent_persistent_log(logs_dir, subagent_id, false).await?;
+            let log: Arc<dyn EventLog> = persistent.log;
+            (log, Some(persistent.meta_path), Vec::new(), None)
+        } else {
+            (Arc::new(InMemoryEventLog::new()), None, Vec::new(), None)
+        };
+
         let session_id = SessionId::new();
         let sub_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
             session_id.clone(),
@@ -307,7 +381,27 @@ impl OrchestratorSubagentDelegate {
             )
             .await;
 
-        let (sub_workspace_root, sub_work_dir) = resolve_subagent_work_dir(ctx, req)?;
+        let (sub_workspace_root, sub_work_dir) = if req
+            .work_dir
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            resolve_subagent_work_dir(ctx, req)?
+        } else if let Some(saved_wd) = persisted_work_dir {
+            let canon = std::fs::canonicalize(&saved_wd).unwrap_or(saved_wd);
+            let ws_root = if canon.starts_with(&ctx.workspace_root) {
+                ctx.workspace_root.clone()
+            } else {
+                canon.clone()
+            };
+            (ws_root, canon)
+        } else {
+            resolve_subagent_work_dir(ctx, req)?
+        };
+        if let Some(ref mp) = meta_path {
+            update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "running");
+        }
         let _sub_grants =
             SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id, &sub_work_dir);
 
@@ -404,6 +498,12 @@ impl OrchestratorSubagentDelegate {
                 ),
                 &mut scope_reg,
             )?;
+            if !prior_history.is_empty() {
+                pm.mount(
+                    Arc::new(SubagentHistoryPlugin::new(prior_history)),
+                    &mut scope_reg,
+                )?;
+            }
         }
 
         let mut merged_env = ctx.env.clone();
@@ -415,7 +515,7 @@ impl OrchestratorSubagentDelegate {
             session_id,
             agent_id: AgentId::from_string(format!("subagent-{role}")),
             workspace_root: sub_workspace_root,
-            work_dir: sub_work_dir,
+            work_dir: sub_work_dir.clone(),
             session: Arc::clone(&sub_session),
             event_log: Arc::clone(&log),
             blackboard: Arc::clone(&self.fallback_blackboard),
@@ -428,6 +528,14 @@ impl OrchestratorSubagentDelegate {
             cancel_rx: Some(sub_cancel_rx.clone()),
         };
 
+        let tier_meta_str = if req.model_tier.is_none()
+            && rt.route_read_only_to_fast_model
+            && req.strategy == SubagentStrategy::StaticSearch
+        {
+            "fast"
+        } else {
+            effective_tier.as_str()
+        };
         let task = AgentTask {
             task_id: TaskId::new(),
             prompt: Self::build_scoped_prompt(req, false, allow_message_leader),
@@ -438,17 +546,11 @@ impl OrchestratorSubagentDelegate {
             static_system_prefix: self.config.default_static_prefix.clone(),
             model: self.config.default_model.clone(),
             budget: sub_budget,
-            metadata: if rt.route_read_only_to_fast_model
-                && req.strategy == SubagentStrategy::StaticSearch
-            {
-                BTreeMap::from([("tier".to_owned(), serde_json::json!("fast"))])
-            } else {
-                BTreeMap::new()
-            },
+            metadata: BTreeMap::from([("tier".to_owned(), serde_json::json!(tier_meta_str))]),
         };
 
         let engine = HarnessEngine::with_default_dispatcher(
-            Arc::clone(&rt.llm),
+            selected_llm,
             pm,
             sub_tool_registry,
         )
@@ -541,6 +643,9 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
 
         let run_res = match selected {
             SubagentSelectOutcome::Cancelled => {
+                if let Some(ref mp) = meta_path {
+                    update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "aborted");
+                }
                 let salvaged = salvage_subagent_log(&log).await;
                 let summary = format_salvaged_summary(
                     "Subagent cancelled by parent/global cancellation signal.".to_owned(),
@@ -554,9 +659,16 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     used_tokens: salvaged.used_tokens,
                     serialized_due_to_429: false,
                     aborted: true,
+                    subagent_id: Some(subagent_id.to_owned()),
+                    effective_model_tier: Some(effective_tier),
+                    frontier_slot_busy,
+                    branch_group_id: req.branch_group_id.clone(),
                 });
             }
             SubagentSelectOutcome::TimedOut => {
+                if let Some(ref mp) = meta_path {
+                    update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "aborted");
+                }
                 let salvaged = salvage_subagent_log(&log).await;
                 let summary = format_salvaged_summary(
                     format!(
@@ -573,6 +685,10 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     used_tokens: salvaged.used_tokens,
                     serialized_due_to_429: false,
                     aborted: true,
+                    subagent_id: Some(subagent_id.to_owned()),
+                    effective_model_tier: Some(effective_tier),
+                    frontier_slot_busy,
+                    branch_group_id: req.branch_group_id.clone(),
                 });
             }
             SubagentSelectOutcome::Finished(res) => *res,
@@ -608,6 +724,15 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     outcome.termination,
                     RunTermination::Cancelled | RunTermination::BudgetExceeded { .. }
                 );
+                if let Some(ref mp) = meta_path {
+                    update_subagent_meta_status(
+                        mp,
+                        subagent_id,
+                        &role,
+                        &sub_work_dir,
+                        if aborted { "aborted" } else { "completed" },
+                    );
+                }
                 Ok(SubagentOutcome {
                     summary: attach_manifest(final_text),
                     evidence_event_ids,
@@ -616,9 +741,16 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     used_tokens: outcome.usage.total_tokens(),
                     serialized_due_to_429: false,
                     aborted,
+                    subagent_id: Some(subagent_id.to_owned()),
+                    effective_model_tier: Some(effective_tier),
+                    frontier_slot_busy,
+                    branch_group_id: req.branch_group_id.clone(),
                 })
             }
             Err(CoreError::Cancelled) => {
+                if let Some(ref mp) = meta_path {
+                    update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "aborted");
+                }
                 let salvaged = salvage_subagent_log(&log).await;
                 let summary =
                     format_salvaged_summary("Subagent cancelled.".to_owned(), &salvaged);
@@ -630,9 +762,16 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     used_tokens: salvaged.used_tokens,
                     serialized_due_to_429: false,
                     aborted: true,
+                    subagent_id: Some(subagent_id.to_owned()),
+                    effective_model_tier: Some(effective_tier),
+                    frontier_slot_busy,
+                    branch_group_id: req.branch_group_id.clone(),
                 })
             }
             Err(err) => {
+                if let Some(ref mp) = meta_path {
+                    update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "failed");
+                }
                 let salvaged = salvage_subagent_log(&log).await;
                 let summary = format_salvaged_summary(
                     format!("Subagent failed with error: {err}"),
@@ -646,6 +785,10 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     used_tokens: salvaged.used_tokens,
                     serialized_due_to_429: false,
                     aborted: true,
+                    subagent_id: Some(subagent_id.to_owned()),
+                    effective_model_tier: Some(effective_tier),
+                    frontier_slot_busy,
+                    branch_group_id: req.branch_group_id.clone(),
                 });
                 Err(err)
             }
@@ -669,6 +812,10 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                 used_tokens: 0,
                 serialized_due_to_429: false,
                 aborted: true,
+                subagent_id: Some(subagent_id.clone()),
+                effective_model_tier: Some(req.model_tier.unwrap_or_default()),
+                frontier_slot_busy: false,
+                branch_group_id: req.branch_group_id.clone(),
             };
             finish_guard.settle(SubagentStatus::Aborted, Some(outcome.clone()));
             return Ok(outcome);
@@ -685,6 +832,10 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     used_tokens: 0,
                     serialized_due_to_429: false,
                     aborted: true,
+                    subagent_id: Some(subagent_id.clone()),
+                    effective_model_tier: Some(req.model_tier.unwrap_or_default()),
+                    frontier_slot_busy: false,
+                    branch_group_id: req.branch_group_id.clone(),
                 }),
             );
             return Err(CoreError::SafetyViolation(err_msg.to_owned()));
@@ -757,6 +908,15 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
         match gated_res {
             Ok((mut outcome, serialized)) => {
                 outcome.serialized_due_to_429 |= serialized;
+                if outcome.subagent_id.is_none() {
+                    outcome.subagent_id = Some(subagent_id.clone());
+                }
+                if outcome.effective_model_tier.is_none() {
+                    outcome.effective_model_tier = Some(req.model_tier.unwrap_or_default());
+                }
+                if outcome.branch_group_id.is_none() {
+                    outcome.branch_group_id = req.branch_group_id.clone();
+                }
                 let status = if outcome.aborted {
                     SubagentStatus::Aborted
                 } else {
@@ -778,11 +938,56 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                         used_tokens: 0,
                         serialized_due_to_429: false,
                         aborted: true,
+                        subagent_id: Some(subagent_id.clone()),
+                        effective_model_tier: Some(req.model_tier.unwrap_or_default()),
+                        frontier_slot_busy: false,
+                        branch_group_id: req.branch_group_id.clone(),
                     });
                 finish_guard.settle(SubagentStatus::Failed, Some(salvaged));
                 Err(err)
             }
         }
+    }
+
+    fn prepare_spawn_registration(&self, req: &SubagentRequest) -> CoreResult<String> {
+        let subagent_logs_dir = self
+            .options
+            .native_runtime
+            .as_ref()
+            .and_then(|rt| rt.subagent_logs_dir.as_ref());
+        if let Some(ref resume_id) = req.resume_subagent_id {
+            if !self.options.sticky_resume_enabled && subagent_logs_dir.is_none() {
+                return Err(CoreError::SafetyViolation(
+                    "sticky resume is disabled in M11 configuration".to_owned(),
+                ));
+            }
+            let _ = validate_resume_subagent_id(resume_id)?;
+        }
+        if req.branch_group_id.is_some() && !self.options.hypothesis_branching_enabled {
+            return Err(CoreError::SafetyViolation(
+                "hypothesis branching is disabled in M11 configuration".to_owned(),
+            ));
+        }
+
+        let role = req
+            .roster_role
+            .clone()
+            .unwrap_or_else(|| "worker".to_owned());
+        let subagent_id = match req.resume_subagent_id.as_deref() {
+            Some(id) => validate_resume_subagent_id(id)?,
+            None => self.comm_hub.allocate_id(&role),
+        };
+        let preview: String = req.task.chars().take(120).collect();
+        self.comm_hub.pre_register_branch_pending(
+            subagent_id.clone(),
+            role,
+            req.executor.clone(),
+            preview,
+            req.branch_group_id.clone(),
+            req.cancel_siblings_on_success,
+            self.options.max_active_branches_per_group,
+        )?;
+        Ok(subagent_id)
     }
 }
 
@@ -979,8 +1184,7 @@ fn format_salvaged_summary(headline: String, salvaged: &SalvagedLogProgress) -> 
 #[async_trait]
 impl SubagentDelegate for OrchestratorSubagentDelegate {
     async fn spawn(&self, ctx: &ToolContext, req: SubagentRequest) -> CoreResult<SubagentOutcome> {
-        let role = req.roster_role.as_deref().unwrap_or("worker");
-        let subagent_id = self.comm_hub.allocate_id(role);
+        let subagent_id = self.prepare_spawn_registration(&req)?;
         self.run_spawn_with_id(subagent_id, ctx, req).await
     }
 
@@ -997,18 +1201,7 @@ impl SubagentDelegate for OrchestratorSubagentDelegate {
                 "read-only context forbids compile_exec subagent".to_owned(),
             ));
         }
-        let role = req
-            .roster_role
-            .clone()
-            .unwrap_or_else(|| "worker".to_owned());
-        let subagent_id = self.comm_hub.allocate_id(&role);
-        let preview: String = req.task.chars().take(120).collect();
-        self.comm_hub.pre_register_pending(
-            subagent_id.clone(),
-            role,
-            req.executor.clone(),
-            preview,
-        );
+        let subagent_id = self.prepare_spawn_registration(&req)?;
 
         let delegate = self.clone();
         let bg_ctx = ctx.clone();

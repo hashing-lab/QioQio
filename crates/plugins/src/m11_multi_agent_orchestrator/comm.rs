@@ -21,6 +21,7 @@ use qioqio_core::{
     SteeringMessage,
 };
 use qioqio_tools::SubagentOutcome;
+use qioqio_tools::subagent::ModelTier;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -30,6 +31,8 @@ pub use super::comm_acp::{
 
 /// Bounded capacity of the monotonic lifecycle event ring maintained by [`SubagentCommHub`].
 pub const SUBAGENT_EVENT_RING_CAPACITY: usize = 256;
+/// Hard cap on active `Running` branches per `branch_group_id`.
+pub const MAX_ACTIVE_BRANCHES_PER_GROUP: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +153,12 @@ pub struct SubagentSnapshot {
     /// Monotonic lifecycle sequence number recorded when this subagent reached a terminal state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model_tier: Option<ModelTier>,
+    #[serde(default)]
+    pub frontier_slot_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_group_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +231,10 @@ struct SubagentEntry {
     tool_calls: u64,
     last_tool: Option<String>,
     completed_seq: Option<u64>,
+    effective_model_tier: Option<ModelTier>,
+    frontier_slot_busy: bool,
+    branch_group_id: Option<String>,
+    cancel_siblings_on_success: bool,
 }
 
 impl SubagentEntry {
@@ -246,6 +259,9 @@ impl SubagentEntry {
             last_tool: self.last_tool.clone(),
             last_event_age_secs,
             completed_seq: self.completed_seq,
+            effective_model_tier: self.effective_model_tier,
+            frontier_slot_busy: self.frontier_slot_busy,
+            branch_group_id: self.branch_group_id.clone(),
         }
     }
 
@@ -324,6 +340,13 @@ struct LeaderInboxItem {
     delivered_to_wait: bool,
 }
 
+#[derive(Default)]
+struct BranchGroupState {
+    members: Vec<String>,
+    converged: bool,
+    winner_subagent_id: Option<String>,
+}
+
 /// Shared communication hub owned by `MultiAgentOrchestratorPlugin`.
 pub struct SubagentCommHub {
     subagent_to_leader_enabled: AtomicBool,
@@ -332,6 +355,7 @@ pub struct SubagentCommHub {
     msg_seq: AtomicU64,
     parent_session: StdRwLock<Option<Arc<dyn SessionState>>>,
     entries: StdMutex<BTreeMap<String, SubagentEntry>>,
+    branch_groups: StdMutex<BTreeMap<String, BranchGroupState>>,
     inbox: StdMutex<VecDeque<LeaderInboxItem>>,
     event_ring: StdMutex<LifecycleEventRing>,
     any_change_notify: Arc<Notify>,
@@ -352,6 +376,7 @@ impl SubagentCommHub {
             msg_seq: AtomicU64::new(0),
             parent_session: StdRwLock::new(parent_session),
             entries: StdMutex::new(BTreeMap::new()),
+            branch_groups: StdMutex::new(BTreeMap::new()),
             inbox: StdMutex::new(VecDeque::new()),
             event_ring: StdMutex::new(LifecycleEventRing::new(SUBAGENT_EVENT_RING_CAPACITY)),
             any_change_notify: Arc::new(Notify::new()),
@@ -493,44 +518,191 @@ impl SubagentCommHub {
         executor: String,
         task_preview: String,
     ) {
+        let _ = self.pre_register_branch_pending(
+            subagent_id,
+            role,
+            executor,
+            task_preview,
+            None,
+            false,
+            MAX_ACTIVE_BRANCHES_PER_GROUP,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pre_register_branch_pending(
+        &self,
+        subagent_id: String,
+        role: String,
+        executor: String,
+        task_preview: String,
+        branch_group_id: Option<String>,
+        cancel_siblings_on_success: bool,
+        max_active_branches: usize,
+    ) -> CoreResult<()> {
         let created_seq = self.seq.load(Ordering::Relaxed);
         let now = Instant::now();
-        if let Ok(mut map) = self.entries.lock() {
-            let preview_detail = (!task_preview.trim().is_empty()).then(|| task_preview.clone());
-            map.insert(
-                subagent_id.clone(),
-                SubagentEntry {
-                    subagent_id: subagent_id.clone(),
-                    role: role.clone(),
-                    executor,
-                    task_preview,
-                    status: SubagentStatus::Running,
-                    steering_count: 0,
-                    message_count: 0,
-                    transport: LiveSubagentTransport::Pending {
-                        pending_steers: Vec::new(),
-                        cancel_requested: false,
-                    },
-                    outcome: None,
-                    finished_notify: Arc::new(Notify::new()),
-                    created_seq,
-                    started_at: now,
-                    finished_at: None,
-                    last_event_at: now,
-                    tool_calls: 0,
-                    last_tool: None,
-                    completed_seq: None,
-                },
-            );
-            self.record_lifecycle_event(
-                &subagent_id,
-                &role,
-                SubagentLifecycleEventKind::Spawned,
-                Some(SubagentStatus::Running),
-                None,
-                preview_detail,
-            );
+        let mut map = self
+            .entries
+            .lock()
+            .map_err(|_| CoreError::InvalidState("subagent comm hub lock poisoned".to_owned()))?;
+        if let Some(existing) = map.get(&subagent_id)
+            && existing.status == SubagentStatus::Running
+        {
+            return Err(CoreError::Conflict(format!(
+                "subagent '{subagent_id}' is already running"
+            )));
         }
+        if let Some(gid) = branch_group_id.as_deref() {
+            let cap = max_active_branches.clamp(1, MAX_ACTIVE_BRANCHES_PER_GROUP);
+            let active_count = map
+                .values()
+                .filter(|e| {
+                    e.status == SubagentStatus::Running
+                        && e.branch_group_id.as_deref() == Some(gid)
+                })
+                .count();
+            if active_count >= cap {
+                return Err(CoreError::SafetyViolation(format!(
+                    "branch_group '{gid}' already has {active_count} active branches (max {cap})"
+                )));
+            }
+            if let Ok(mut groups) = self.branch_groups.lock() {
+                let grp = groups.entry(gid.to_owned()).or_default();
+                grp.converged = false;
+                if !grp.members.contains(&subagent_id) {
+                    grp.members.push(subagent_id.clone());
+                }
+            }
+        }
+        let preview_detail = (!task_preview.trim().is_empty()).then(|| task_preview.clone());
+        map.insert(
+            subagent_id.clone(),
+            SubagentEntry {
+                subagent_id: subagent_id.clone(),
+                role: role.clone(),
+                executor,
+                task_preview,
+                status: SubagentStatus::Running,
+                steering_count: 0,
+                message_count: 0,
+                transport: LiveSubagentTransport::Pending {
+                    pending_steers: Vec::new(),
+                    cancel_requested: false,
+                },
+                outcome: None,
+                finished_notify: Arc::new(Notify::new()),
+                created_seq,
+                started_at: now,
+                finished_at: None,
+                last_event_at: now,
+                tool_calls: 0,
+                last_tool: None,
+                completed_seq: None,
+                effective_model_tier: None,
+                frontier_slot_busy: false,
+                branch_group_id,
+                cancel_siblings_on_success,
+            },
+        );
+        self.record_lifecycle_event(
+            &subagent_id,
+            &role,
+            SubagentLifecycleEventKind::Spawned,
+            Some(SubagentStatus::Running),
+            None,
+            preview_detail,
+        );
+        Ok(())
+    }
+
+    pub fn record_tier_routing(
+        &self,
+        subagent_id: &str,
+        effective_tier: ModelTier,
+        frontier_slot_busy: bool,
+        detail: Option<String>,
+    ) {
+        if let Ok(mut map) = self.entries.lock()
+            && let Some(entry) = map.get_mut(subagent_id)
+        {
+            entry.effective_model_tier = Some(effective_tier);
+            entry.frontier_slot_busy = frontier_slot_busy;
+            entry.last_event_at = Instant::now();
+            if let Some(detail_text) = detail {
+                let role = entry.role.clone();
+                let status = entry.status;
+                self.record_lifecycle_event(
+                    subagent_id,
+                    &role,
+                    SubagentLifecycleEventKind::StatusChanged,
+                    Some(status),
+                    None,
+                    Some(detail_text),
+                );
+            }
+        }
+    }
+
+    pub fn converge_branch_group(
+        &self,
+        branch_group_id: &str,
+        winner_subagent_id: Option<&str>,
+    ) -> Vec<String> {
+        let mut cancelled = Vec::new();
+        let Ok(mut map) = self.entries.lock() else {
+            return cancelled;
+        };
+        if let Ok(mut groups) = self.branch_groups.lock() {
+            let grp = groups.entry(branch_group_id.to_owned()).or_default();
+            grp.converged = true;
+            if let Some(winner) = winner_subagent_id {
+                grp.winner_subagent_id = Some(winner.to_owned());
+            }
+        }
+        let winner_label = winner_subagent_id.unwrap_or("manual");
+        let detail = Some(format!(
+            "branch_group_converged:{branch_group_id}:winner={winner_label}"
+        ));
+        let now = Instant::now();
+        for entry in map.values_mut() {
+            if entry.status != SubagentStatus::Running {
+                continue;
+            }
+            if entry.branch_group_id.as_deref() != Some(branch_group_id) {
+                continue;
+            }
+            if winner_subagent_id.is_some_and(|w| w == entry.subagent_id) {
+                continue;
+            }
+            let signalled = match &mut entry.transport {
+                LiveSubagentTransport::Pending {
+                    cancel_requested, ..
+                } => {
+                    *cancel_requested = true;
+                    true
+                }
+                LiveSubagentTransport::Native { cancel_tx, .. }
+                | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. } => {
+                    let _ = cancel_tx.send(true);
+                    true
+                }
+                LiveSubagentTransport::Closed => false,
+            };
+            if signalled {
+                entry.last_event_at = now;
+                cancelled.push(entry.subagent_id.clone());
+                self.record_lifecycle_event(
+                    &entry.subagent_id,
+                    &entry.role,
+                    SubagentLifecycleEventKind::Aborted,
+                    Some(SubagentStatus::Aborted),
+                    None,
+                    detail.clone(),
+                );
+            }
+        }
+        cancelled
     }
 
     /// Registers or attaches a live transport for `subagent_id`, flushing any queued early steers
@@ -557,6 +729,10 @@ impl SubagentCommHub {
                 started_at,
                 tool_calls,
                 last_tool,
+                effective_model_tier,
+                frontier_slot_busy,
+                branch_group_id,
+                cancel_siblings_on_success,
             ) = if let Some(prev) = map.get_mut(&subagent_id) {
                 let prev_transport =
                     std::mem::replace(&mut prev.transport, LiveSubagentTransport::Closed);
@@ -564,6 +740,10 @@ impl SubagentCommHub {
                 let prev_started = prev.started_at;
                 let prev_calls = prev.tool_calls;
                 let prev_tool = prev.last_tool.clone();
+                let prev_tier = prev.effective_model_tier;
+                let prev_busy = prev.frontier_slot_busy;
+                let prev_group = prev.branch_group_id.clone();
+                let prev_cancel_sibs = prev.cancel_siblings_on_success;
                 match prev_transport {
                     LiveSubagentTransport::Pending {
                         pending_steers,
@@ -575,11 +755,37 @@ impl SubagentCommHub {
                         prev_started,
                         prev_calls,
                         prev_tool,
+                        prev_tier,
+                        prev_busy,
+                        prev_group,
+                        prev_cancel_sibs,
                     ),
-                    _ => (Vec::new(), false, notify, prev_started, prev_calls, prev_tool),
+                    _ => (
+                        Vec::new(),
+                        false,
+                        notify,
+                        prev_started,
+                        prev_calls,
+                        prev_tool,
+                        prev_tier,
+                        prev_busy,
+                        prev_group,
+                        prev_cancel_sibs,
+                    ),
                 }
             } else {
-                (Vec::new(), false, Arc::new(Notify::new()), now, 0, None)
+                (
+                    Vec::new(),
+                    false,
+                    Arc::new(Notify::new()),
+                    now,
+                    0,
+                    None,
+                    None,
+                    false,
+                    None,
+                    false,
+                )
             };
 
             match &transport {
@@ -646,6 +852,10 @@ impl SubagentCommHub {
                     tool_calls,
                     last_tool,
                     completed_seq: None,
+                    effective_model_tier,
+                    frontier_slot_busy,
+                    branch_group_id,
+                    cancel_siblings_on_success,
                 },
             );
             self.record_lifecycle_event(
@@ -684,10 +894,29 @@ impl SubagentCommHub {
             SubagentStatus::Aborted => SubagentLifecycleEventKind::Aborted,
             SubagentStatus::Running => SubagentLifecycleEventKind::StatusChanged,
         };
-        let (notify, is_terminal) = if let Ok(mut map) = self.entries.lock() {
+        let (notify, is_terminal, converge_group) = if let Ok(mut map) = self.entries.lock() {
             if let Some(entry) = map.get_mut(subagent_id) {
                 entry.status = status;
                 entry.transport = LiveSubagentTransport::Closed;
+                if let Some(ref o) = outcome {
+                    if o.effective_model_tier.is_some() {
+                        entry.effective_model_tier = o.effective_model_tier;
+                    }
+                    if o.frontier_slot_busy {
+                        entry.frontier_slot_busy = true;
+                    }
+                    if entry.branch_group_id.is_none() && o.branch_group_id.is_some() {
+                        entry.branch_group_id = o.branch_group_id.clone();
+                    }
+                }
+                let should_converge = status == SubagentStatus::Completed
+                    && outcome.as_ref().is_some_and(|o| !o.aborted)
+                    && entry.cancel_siblings_on_success;
+                let converge_gid = if should_converge {
+                    entry.branch_group_id.clone()
+                } else {
+                    None
+                };
                 entry.outcome = outcome;
                 entry.last_event_at = now;
                 if status.is_terminal() {
@@ -705,13 +934,20 @@ impl SubagentCommHub {
                 if status.is_terminal() {
                     entry.completed_seq = Some(ev_seq);
                 }
-                (Some(Arc::clone(&entry.finished_notify)), status.is_terminal())
+                (
+                    Some(Arc::clone(&entry.finished_notify)),
+                    status.is_terminal(),
+                    converge_gid,
+                )
             } else {
-                (None, false)
+                (None, false, None)
             }
         } else {
-            (None, false)
+            (None, false, None)
         };
+        if let Some(gid) = converge_group {
+            let _ = self.converge_branch_group(&gid, Some(subagent_id));
+        }
         if let Some(n) = notify {
             n.notify_waiters();
         }

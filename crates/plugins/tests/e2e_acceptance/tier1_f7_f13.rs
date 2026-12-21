@@ -505,7 +505,7 @@ async fn t1_f12_03_429_rate_limit_tracker_serializes_concurrent_subagents() {
         let (d, p) = (Arc::clone(&del), ws.path().to_path_buf());
         set.spawn(async move {
             let tc = ToolContext::new(SessionId::new(), AgentId::from_string("p"), p);
-            d.spawn(&tc, SubagentRequest { task: format!("w-{i}"), executor: "native".to_owned(), strategy: SubagentStrategy::StaticSearch, max_steps: Some(4), token_budget_pct: Some(10), target_files: Vec::new(), roster_role: Some("worker".to_owned()), context_notes: None, work_dir: None, max_wall_secs: None, env: Default::default() }).await.unwrap()
+            d.spawn(&tc, SubagentRequest { task: format!("w-{i}"), executor: "native".to_owned(), strategy: SubagentStrategy::StaticSearch, max_steps: Some(4), token_budget_pct: Some(10), target_files: Vec::new(), roster_role: Some("worker".to_owned()), context_notes: None, work_dir: None, max_wall_secs: None, env: Default::default(), model_tier: None, resume_subagent_id: None, branch_group_id: None, cancel_siblings_on_success: false }).await.unwrap()
         });
     }
     while let Some(res) = set.join_next().await {

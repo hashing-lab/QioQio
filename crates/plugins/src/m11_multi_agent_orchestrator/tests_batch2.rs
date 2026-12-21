@@ -404,6 +404,10 @@ async fn comm_hub_wait_any_completion_wakes_on_first_child_and_honors_after_seq(
                 used_tokens: 10,
                 serialized_due_to_429: false,
                 aborted: false,
+                subagent_id: None,
+                effective_model_tier: None,
+                frontier_slot_busy: false,
+                branch_group_id: None,
             }),
         );
     });
@@ -624,6 +628,10 @@ async fn wait_subagent_tool_compacts_historical_subagents_tool_calls_and_evidenc
             used_tokens: 1000,
             serialized_due_to_429: false,
             aborted: false,
+            subagent_id: None,
+            effective_model_tier: None,
+            frontier_slot_busy: false,
+            branch_group_id: None,
         }),
     );
     let cursor = hub.latest_event_seq();
@@ -644,6 +652,10 @@ async fn wait_subagent_tool_compacts_historical_subagents_tool_calls_and_evidenc
             used_tokens: 200,
             serialized_due_to_429: false,
             aborted: false,
+            subagent_id: None,
+            effective_model_tier: None,
+            frontier_slot_busy: false,
+            branch_group_id: None,
         }),
     );
 

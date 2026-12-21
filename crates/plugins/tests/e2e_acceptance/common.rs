@@ -368,6 +368,10 @@ impl AcpSubagentDelegate for MockAcpDelegate {
             used_tokens: 40,
             serialized_due_to_429: false,
             aborted: false,
+            subagent_id: None,
+            effective_model_tier: None,
+            frontier_slot_busy: false,
+            branch_group_id: None,
         })
     }
 }

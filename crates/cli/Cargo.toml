@@ -13,6 +13,7 @@ name = "qioqio-harness"
 path = "src/main.rs"
 
 [dependencies]
+qioqio-assets = { workspace = true }
 qioqio-core = { workspace = true }
 qioqio-facts = { workspace = true }
 qioqio-llm = { workspace = true }

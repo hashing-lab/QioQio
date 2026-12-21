@@ -24,6 +24,8 @@ pub mod types;
 mod tests;
 #[cfg(test)]
 mod tests_batch2;
+#[cfg(test)]
+mod tests_m1a;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -42,10 +44,12 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub use comm::{
     ACP_TO_LEADER_MARKER, AcpSubagentSessionBridge, LiveSubagentTransport,
-    SUBAGENT_EVENT_RING_CAPACITY, SteerDeliveryResult, SubagentCommHub, SubagentEventSlice,
-    SubagentLifecycleEvent, SubagentLifecycleEventKind, SubagentMessage, SubagentMessageKind,
-    SubagentSnapshot, SubagentStatus, WaitSubagentResult, parse_acp_to_leader_line,
+    MAX_ACTIVE_BRANCHES_PER_GROUP, SUBAGENT_EVENT_RING_CAPACITY, SteerDeliveryResult,
+    SubagentCommHub, SubagentEventSlice, SubagentLifecycleEvent, SubagentLifecycleEventKind,
+    SubagentMessage, SubagentMessageKind, SubagentSnapshot, SubagentStatus, WaitSubagentResult,
+    parse_acp_to_leader_line,
 };
+pub use qioqio_tools::subagent::ModelTier;
 pub use delegate::OrchestratorSubagentDelegate;
 pub use frontier_pump_gear::{
     ActiveLlmCallGuard, BreakthroughContinuationEvent, DEFAULT_BREAKTHROUGH_EXTENSION_SECS,
@@ -109,11 +113,11 @@ pub use slice_layout::{
 };
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
-    CtfVerificationOutcome, MultiAgentOrchestratorConfig, NativeSubagentRuntime,
-    OrchestrationRequest, OrchestrationResult, OrchestrationTopology, OrchestratorRuntimeOptions,
-    PLUGIN_ID, RosterExecutionRequest, RosterExecutionResult, SliceLayoutConfig,
-    SubagentMuxTemplate, SubtaskSpec, TeamRosterPreset, WorkerOutcomeRecord,
-    anonymize_debate_positions, anonymize_text,
+    CtfVerificationOutcome, DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP, DEFAULT_MAX_FRONTIER_SLOTS,
+    MultiAgentOrchestratorConfig, NativeSubagentRuntime, OrchestrationRequest, OrchestrationResult,
+    OrchestrationTopology, OrchestratorRuntimeOptions, PLUGIN_ID, RosterExecutionRequest,
+    RosterExecutionResult, SliceLayoutConfig, SubagentMuxTemplate, SubtaskSpec, TeamRosterPreset,
+    WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
 };
 
 use comm_tools::{SteerSubagentTool, WaitSubagentTool};

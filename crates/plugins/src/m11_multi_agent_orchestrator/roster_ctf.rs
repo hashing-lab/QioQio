@@ -162,6 +162,10 @@ pub(crate) async fn run_ctf_strike(
                             used_tokens: 0,
                             serialized_due_to_429: false,
                             aborted: true,
+                            subagent_id: None,
+                            effective_model_tier: None,
+                            frontier_slot_busy: false,
+                            branch_group_id: None,
                         },
                         WorkerOutcomeRecord {
                             subtask_key: role_key.to_owned(),
@@ -200,6 +204,10 @@ pub(crate) async fn run_ctf_strike(
                                     work_dir: None,
                                     max_wall_secs: None,
                                     env: Default::default(),
+                                    model_tier: None,
+                                    resume_subagent_id: None,
+                                    branch_group_id: None,
+                                    cancel_siblings_on_success: false,
                                 },
                             )
                             .await?;
@@ -233,6 +241,10 @@ pub(crate) async fn run_ctf_strike(
                             used_tokens: out.usage.total_tokens(),
                             serialized_due_to_429: ser,
                             aborted: matches!(out.termination, RunTermination::Cancelled),
+                            subagent_id: None,
+                            effective_model_tier: None,
+                            frontier_slot_busy: false,
+                            branch_group_id: None,
                         };
                         let w = WorkerOutcomeRecord {
                             subtask_key: role_key.to_owned(),

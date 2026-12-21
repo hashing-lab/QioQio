@@ -7331,6 +7331,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qioqio-assets"
+version = "0.8.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "qioqio-capture"
 version = "0.8.0"
 dependencies = [
@@ -7359,6 +7373,7 @@ dependencies = [
  "iocraft",
  "ipnet",
  "qioqio-adapters",
+ "qioqio-assets",
  "qioqio-contract",
  "qioqio-core",
  "qioqio-daemon",
@@ -7643,6 +7658,7 @@ dependencies = [
  "chrono",
  "fs2",
  "globset",
+ "qioqio-assets",
  "qioqio-contract",
  "qioqio-core",
  "qioqio-facts",

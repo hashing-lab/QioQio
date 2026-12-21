@@ -1,5 +1,7 @@
+mod asset;
 mod extra;
 mod fact;
+pub use asset::*;
 pub use extra::*;
 pub use fact::*;
 
@@ -50,6 +52,8 @@ pub enum Commands {
     /// Serve the local OpenFact Fact Cloud over MCP stdio (NDJSON-RPC 2.0)
     #[command(name = "fact-mcp")]
     FactMcp(FactMcpArgs),
+    /// Manage the 3-layer scoped Asset Space (put, list, search, show, link, matrix, promote, delete)
+    Asset(Box<AssetArgs>),
     /// Run an offline evaluation suite and optional Deletion Test ablation
     Eval(EvalArgs),
     /// Start a persistent qioqio-daemon session host (local IPC, --stdio, or authenticated WebSocket)

@@ -27,6 +27,7 @@ pub const DEFAULT_BREAKER_THRESHOLD: u32 = 3;
 pub const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 30_000;
 pub const DEFAULT_COUNCIL_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_COUNCIL_MEMBERS: usize = 4;
+pub const DEFAULT_MAX_FRONTIER_SLOTS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvLlmProtocol {
@@ -744,27 +745,241 @@ pub fn resolve_council_timeout_ms() -> u64 {
     resolve_council_timeout_ms_with(|k| std::env::var(k).ok())
 }
 
-pub fn collect_env_llm_chain_secrets() -> Vec<String> {
+pub fn resolve_max_frontier_slots_with(get_env: impl Fn(&str) -> Option<String>) -> usize {
+    let parse_slots = |key: &str| {
+        non_empty(&get_env, key)
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.max(1))
+    };
+    parse_slots("QIOQIO_MAX_FRONTIER_SLOTS")
+        .or_else(|| parse_slots("TSEC_MAX_ELITE_SLOTS"))
+        .unwrap_or(DEFAULT_MAX_FRONTIER_SLOTS)
+}
+
+pub fn resolve_max_frontier_slots() -> usize {
+    if cfg!(test) {
+        return DEFAULT_MAX_FRONTIER_SLOTS;
+    }
+    resolve_max_frontier_slots_with(|k| std::env::var(k).ok())
+}
+
+fn resolve_named_tier_chain_for_prefix(
+    get_env: &impl Fn(&str) -> Option<String>,
+    tier_norm: &str,
+    prefix: &str,
+    opt_prefix: &str,
+    base_chain: Option<&EnvLlmChainSpec>,
+) -> Option<EnvLlmChainSpec> {
+    let base_tiers: &[EnvLlmTier] = base_chain.map_or(&[], |c| c.tiers.as_slice());
+    let primary_label = format!("tier-{tier_norm}-primary");
+    let fallback_label = format!("tier-{tier_norm}-fallback");
+    let last_resort_label = format!("tier-{tier_norm}-last-resort");
+
+    let primary = read_tier_group_inheriting(
+        get_env,
+        prefix,
+        &primary_label,
+        base_tiers,
+        EnvLlmProtocol::Anthropic,
+    );
+    let fallback_default_proto = primary
+        .first()
+        .map_or(EnvLlmProtocol::Anthropic, |t| t.protocol);
+    let fallback = read_tier_group_inheriting(
+        get_env,
+        &format!("{prefix}_FALLBACK"),
+        &fallback_label,
+        &primary,
+        fallback_default_proto,
+    );
+    let last_resort = read_tier_group_inheriting(
+        get_env,
+        &format!("{prefix}_LAST_RESORT"),
+        &last_resort_label,
+        &primary,
+        fallback_default_proto,
+    );
+
+    if primary.is_empty() && fallback.is_empty() && last_resort.is_empty() {
+        return None;
+    }
+
+    let swap = is_truthy(get_env, &format!("{opt_prefix}_CHAIN_SWAP"))
+        || is_truthy(get_env, &format!("{prefix}_CHAIN_SWAP"));
+    let mut tiers = Vec::with_capacity(primary.len() + fallback.len() + last_resort.len());
+    if swap && !primary.is_empty() && !fallback.is_empty() {
+        for t in fallback {
+            push_unique_tier(&mut tiers, t);
+        }
+        for t in primary {
+            push_unique_tier(&mut tiers, t);
+        }
+    } else {
+        for t in primary {
+            push_unique_tier(&mut tiers, t);
+        }
+        for t in fallback {
+            push_unique_tier(&mut tiers, t);
+        }
+    }
+    for t in last_resort {
+        push_unique_tier(&mut tiers, t);
+    }
+    if tiers.is_empty() {
+        return None;
+    }
+
+    let default_timeout = base_chain.map_or(DEFAULT_TIER_TIMEOUT_MS, |b| b.tier_timeout_ms);
+    let default_idle = base_chain.map_or(DEFAULT_STREAM_IDLE_MS, |b| b.stream_idle_ms);
+    let default_threshold = base_chain.map_or(DEFAULT_BREAKER_THRESHOLD, |b| b.breaker_threshold);
+    let default_cooldown = base_chain.map_or(DEFAULT_BREAKER_COOLDOWN_MS, |b| b.breaker_cooldown_ms);
+
+    let parse_u64_pair = |suffix: &str, default: u64| {
+        let fb = if opt_prefix == prefix {
+            default
+        } else {
+            parse_u64_env(get_env, &format!("{prefix}_{suffix}"), default)
+        };
+        parse_u64_env(get_env, &format!("{opt_prefix}_{suffix}"), fb)
+    };
+    let parse_u32_pair = |suffix: &str, default: u32| {
+        let fb = if opt_prefix == prefix {
+            default
+        } else {
+            parse_u32_env(get_env, &format!("{prefix}_{suffix}"), default)
+        };
+        parse_u32_env(get_env, &format!("{opt_prefix}_{suffix}"), fb)
+    };
+
+    Some(EnvLlmChainSpec {
+        tiers,
+        tier_timeout_ms: parse_u64_pair("TIER_TIMEOUT_MS", default_timeout),
+        stream_idle_ms: parse_u64_pair("STREAM_IDLE_MS", default_idle),
+        breaker_threshold: parse_u32_pair("BREAKER_THRESHOLD", default_threshold),
+        breaker_cooldown_ms: parse_u64_pair("BREAKER_COOLDOWN_MS", default_cooldown),
+        key_cooldown_file: non_empty(get_env, "QIOQIO_KEY_COOLDOWN_FILE")
+            .map(PathBuf::from)
+            .or_else(|| base_chain.and_then(|b| b.key_cooldown_file.clone())),
+    })
+}
+
+/// Resolves an optional named-tier subagent LLM chain from `QIOQIO_TIER_<NAME>_LLM_*`.
+///
+/// Supports full cross-provider `URL`/`MODEL`/`KEY`/`KEYS`/`PROTOCOL` overrides (plus
+/// `_FALLBACK_*`/`_LAST_RESORT_*` and timeout/breaker fields), inheriting primary
+/// `QIOQIO_LLM_{URL,KEY,PROTOCOL}` only when `_URL` is omitted or targets the same endpoint.
+///
+/// Backward-compatible TSec fallbacks:
+/// - `tier == "frontier"` when `QIOQIO_TIER_FRONTIER_LLM_MODEL` is unset -> `TSEC_ELITE_LLM_*`
+/// - `tier == "fast"` when `QIOQIO_TIER_FAST_LLM_MODEL` is unset -> `TSEC_FAST_LLM_*`
+pub fn resolve_named_tier_env_llm_chain_with(
+    tier: &str,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let tier_norm = tier.trim().to_ascii_lowercase();
+    if tier_norm.is_empty()
+        || !tier_norm
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let upper = tier_norm.to_ascii_uppercase();
+    let qioqio_prefix = format!("QIOQIO_TIER_{upper}_LLM");
+    let base_chain = resolve_env_llm_chain_with(&get_env);
+
+    let tsec_prefix = match tier_norm.as_str() {
+        "frontier" if non_empty(&get_env, "QIOQIO_TIER_FRONTIER_LLM_MODEL").is_none() => {
+            Some("TSEC_ELITE_LLM")
+        }
+        "fast" if non_empty(&get_env, "QIOQIO_TIER_FAST_LLM_MODEL").is_none() => {
+            Some("TSEC_FAST_LLM")
+        }
+        _ => None,
+    };
+
+    if let Some(tsec_pfx) = tsec_prefix
+        && let Some(spec) = resolve_named_tier_chain_for_prefix(
+            &get_env,
+            &tier_norm,
+            tsec_pfx,
+            &qioqio_prefix,
+            base_chain.as_ref(),
+        )
+    {
+        return Some(spec);
+    }
+
+    resolve_named_tier_chain_for_prefix(
+        &get_env,
+        &tier_norm,
+        &qioqio_prefix,
+        &qioqio_prefix,
+        base_chain.as_ref(),
+    )
+}
+
+pub fn resolve_named_tier_env_llm_chain(tier: &str) -> Option<EnvLlmChainSpec> {
+    if cfg!(test) {
+        return None;
+    }
+    resolve_named_tier_env_llm_chain_with(tier, |k| std::env::var(k).ok())
+}
+
+pub fn collect_env_llm_chain_secrets_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let mut secrets = Vec::new();
+    let mut push_secret = |s: String| {
+        if s.len() >= 8 && !secrets.contains(&s) {
+            secrets.push(s);
+        }
+    };
     let mut specs: Vec<EnvLlmChainSpec> = [
-        resolve_env_llm_chain(),
-        resolve_synth_env_llm_chain(),
-        resolve_deep_replan_env_llm_chain(),
-        resolve_supervisor_env_llm_chain(),
-        resolve_reflect_env_llm_chain(),
+        resolve_env_llm_chain_with(&get_env),
+        resolve_synth_env_llm_chain_with(&get_env),
+        resolve_deep_replan_env_llm_chain_with(&get_env),
+        resolve_supervisor_env_llm_chain_with(&get_env),
+        resolve_reflect_env_llm_chain_with(&get_env),
+        resolve_named_tier_env_llm_chain_with("fast", &get_env),
+        resolve_named_tier_env_llm_chain_with("default", &get_env),
+        resolve_named_tier_env_llm_chain_with("frontier", &get_env),
     ]
     .into_iter()
     .flatten()
     .collect();
-    specs.extend(resolve_council_env_llm_chains().into_iter().map(|m| m.chain));
+    specs.extend(
+        resolve_council_env_llm_chains_with(&get_env)
+            .into_iter()
+            .map(|m| m.chain),
+    );
     for spec in specs {
         for s in spec.secret_literals() {
-            if !secrets.contains(&s) {
-                secrets.push(s);
+            push_secret(s);
+        }
+    }
+    for base in [
+        "QIOQIO_TIER_FAST_LLM",
+        "QIOQIO_TIER_DEFAULT_LLM",
+        "QIOQIO_TIER_FRONTIER_LLM",
+        "TSEC_ELITE_LLM",
+        "TSEC_FAST_LLM",
+    ] {
+        for suffix in ["", "_FALLBACK", "_LAST_RESORT"] {
+            let prefix = format!("{base}{suffix}");
+            for key in read_api_keys(&get_env, &prefix) {
+                push_secret(key);
             }
         }
     }
     secrets
+}
+
+pub fn collect_env_llm_chain_secrets() -> Vec<String> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    collect_env_llm_chain_secrets_with(|k| std::env::var(k).ok())
 }
 
 type CachedEnvPool = Mutex<Vec<(EnvLlmChainSpec, Arc<FailoverProviderPool>)>>;
@@ -1394,5 +1609,157 @@ mod tests {
         assert_eq!(spec.tiers[0].url, "http://primary.local/anthropic");
         assert_eq!(spec.tiers[0].api_key.as_deref(), Some("sk-primary-123456"));
         assert_eq!(spec.tiers[1].model, "glm-5.3");
+    }
+
+    #[test]
+    fn resolves_named_tier_chains_with_cross_provider_isolation_and_tsec_fallbacks() {
+        // 1. Direct QIOQIO_TIER_* cross-provider override never leaks primary key onto custom URL.
+        let env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://primary.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-primary-secret-0001"),
+            ("QIOQIO_LLM_PROTOCOL", "anthropic"),
+            ("QIOQIO_TIER_FAST_LLM_URL", "https://fast.openai.local/v1"),
+            ("QIOQIO_TIER_FAST_LLM_MODEL", "gpt-4o-mini"),
+            ("QIOQIO_TIER_FAST_LLM_PROTOCOL", "openai"),
+            ("QIOQIO_TIER_DEFAULT_LLM_MODEL", "glm-5.3-tuned"),
+            ("QIOQIO_TIER_FRONTIER_LLM_URL", "https://frontier.local/v1"),
+            ("QIOQIO_TIER_FRONTIER_LLM_MODEL", "frontier-opus"),
+            ("QIOQIO_TIER_FRONTIER_LLM_KEY", "sk-frontier-secret-9999"),
+            ("QIOQIO_TIER_FRONTIER_LLM_FALLBACK_URL", "https://backup.local/v1"),
+            ("QIOQIO_TIER_FRONTIER_LLM_FALLBACK_MODEL", "frontier-backup"),
+            ("QIOQIO_TIER_FRONTIER_LLM_FALLBACK_KEY", "sk-frontier-bk-8888"),
+            ("QIOQIO_TIER_FRONTIER_LLM_FALLBACK_PROTOCOL", "openai"),
+            ("QIOQIO_TIER_FRONTIER_LLM_TIER_TIMEOUT_MS", "45000"),
+            ("QIOQIO_TIER_FRONTIER_LLM_BREAKER_THRESHOLD", "5"),
+            // Even when TSEC_* are set, explicit QIOQIO_TIER_* takes precedence.
+            ("TSEC_ELITE_LLM_MODEL", "tsec-ignored-elite"),
+            ("TSEC_FAST_LLM_MODEL", "tsec-ignored-fast"),
+        ]);
+
+        let fast = resolve_named_tier_env_llm_chain_with("fast", &env).expect("fast resolves");
+        assert_eq!(fast.tiers.len(), 1);
+        assert_eq!(fast.primary().model, "gpt-4o-mini");
+        assert_eq!(fast.primary().protocol, EnvLlmProtocol::OpenAi);
+        assert_eq!(fast.primary().url, "https://fast.openai.local/v1");
+        assert_eq!(fast.primary().api_key, None);
+
+        let default_tier =
+            resolve_named_tier_env_llm_chain_with("DEFAULT", &env).expect("default resolves");
+        assert_eq!(default_tier.primary().model, "glm-5.3-tuned");
+        assert_eq!(default_tier.primary().url, "https://primary.local/anthropic");
+        assert_eq!(
+            default_tier.primary().api_key.as_deref(),
+            Some("sk-primary-secret-0001")
+        );
+
+        let frontier =
+            resolve_named_tier_env_llm_chain_with("frontier", &env).expect("frontier resolves");
+        assert_eq!(frontier.tiers.len(), 2);
+        assert_eq!(frontier.tiers[0].model, "frontier-opus");
+        assert_eq!(
+            frontier.tiers[0].api_key.as_deref(),
+            Some("sk-frontier-secret-9999")
+        );
+        assert_eq!(frontier.tiers[1].model, "frontier-backup");
+        assert_eq!(frontier.tiers[1].protocol, EnvLlmProtocol::OpenAi);
+        assert_eq!(frontier.tier_timeout_ms, 45_000);
+        assert_eq!(frontier.breaker_threshold, 5);
+
+        // 2. TSec backward compatibility: TSEC_ELITE_LLM_* -> frontier, TSEC_FAST_LLM_* -> fast.
+        let tsec_env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://primary.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-primary-secret-0001"),
+            ("QIOQIO_LLM_PROTOCOL", "anthropic"),
+            ("TSEC_ELITE_LLM_MODEL", "claude-opus-4-6"),
+            ("TSEC_FAST_LLM_URL", "https://fast.other.local/v1"),
+            ("TSEC_FAST_LLM_MODEL", "fast-other"),
+            ("TSEC_FAST_LLM_PROTOCOL", "openai"),
+        ]);
+        let tsec_frontier = resolve_named_tier_env_llm_chain_with("frontier", &tsec_env)
+            .expect("TSEC_ELITE_LLM falls back to frontier");
+        assert_eq!(tsec_frontier.primary().model, "claude-opus-4-6");
+        assert_eq!(
+            tsec_frontier.primary().url,
+            "https://primary.local/anthropic"
+        );
+        assert_eq!(
+            tsec_frontier.primary().api_key.as_deref(),
+            Some("sk-primary-secret-0001")
+        );
+        assert_eq!(tsec_frontier.primary().protocol, EnvLlmProtocol::Anthropic);
+
+        let tsec_fast = resolve_named_tier_env_llm_chain_with("fast", &tsec_env)
+            .expect("TSEC_FAST_LLM falls back to fast");
+        assert_eq!(tsec_fast.primary().model, "fast-other");
+        assert_eq!(tsec_fast.primary().protocol, EnvLlmProtocol::OpenAi);
+        assert_eq!(
+            tsec_fast.primary().api_key, None,
+            "TSEC_FAST_LLM with distinct URL must never inherit primary key"
+        );
+        assert!(resolve_named_tier_env_llm_chain_with("default", &tsec_env).is_none());
+    }
+
+    #[test]
+    fn collect_env_llm_chain_secrets_includes_named_tiers_and_tsec_keys() {
+        let secrets = collect_env_llm_chain_secrets_with(env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://primary.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-primary-secret-1111"),
+            ("QIOQIO_TIER_FAST_LLM_URL", "https://fast.local/v1"),
+            ("QIOQIO_TIER_FAST_LLM_MODEL", "fast-m"),
+            ("QIOQIO_TIER_FAST_LLM_KEYS", "sk-fast-k1-2222, sk-fast-k2-3333"),
+            ("QIOQIO_TIER_DEFAULT_LLM_KEY", "sk-default-k1-4444"),
+            ("QIOQIO_TIER_FRONTIER_LLM_URL", "https://frontier.local/v1"),
+            ("QIOQIO_TIER_FRONTIER_LLM_MODEL", "frontier-m"),
+            ("QIOQIO_TIER_FRONTIER_LLM_KEY", "sk-frontier-k1-5555"),
+            ("TSEC_ELITE_LLM_KEY", "sk-tsec-elite-6666"),
+            ("TSEC_FAST_LLM_KEYS", "sk-tsec-fast-7777"),
+        ]));
+        for expected in [
+            "sk-primary-secret-1111",
+            "sk-fast-k1-2222",
+            "sk-fast-k2-3333",
+            "sk-default-k1-4444",
+            "sk-frontier-k1-5555",
+            "sk-tsec-elite-6666",
+            "sk-tsec-fast-7777",
+        ] {
+            assert!(
+                secrets.iter().any(|s| s == expected),
+                "missing secret '{expected}' from {secrets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_max_frontier_slots_with_fallback_and_clamping() {
+        assert_eq!(
+            resolve_max_frontier_slots_with(env_lookup(&[])),
+            DEFAULT_MAX_FRONTIER_SLOTS
+        );
+        assert_eq!(
+            resolve_max_frontier_slots_with(env_lookup(&[("TSEC_MAX_ELITE_SLOTS", "4")])),
+            4
+        );
+        assert_eq!(
+            resolve_max_frontier_slots_with(env_lookup(&[
+                ("TSEC_MAX_ELITE_SLOTS", "4"),
+                ("QIOQIO_MAX_FRONTIER_SLOTS", "3"),
+            ])),
+            3
+        );
+        assert_eq!(
+            resolve_max_frontier_slots_with(env_lookup(&[("QIOQIO_MAX_FRONTIER_SLOTS", "0")])),
+            1
+        );
+        assert_eq!(
+            resolve_max_frontier_slots_with(env_lookup(&[
+                ("QIOQIO_MAX_FRONTIER_SLOTS", "not-a-number"),
+                ("TSEC_MAX_ELITE_SLOTS", "5"),
+            ])),
+            5
+        );
     }
 }

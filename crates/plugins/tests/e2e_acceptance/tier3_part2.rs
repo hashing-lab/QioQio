@@ -357,6 +357,10 @@ async fn t3_14_f8_f12_audit_wolfpack_hunter_respects_aiignore_and_devils_advocat
                 work_dir: None,
                 max_wall_secs: None,
                 env: Default::default(),
+                model_tier: None,
+                resume_subagent_id: None,
+                branch_group_id: None,
+                cancel_siblings_on_success: false,
             },
         )
         .await

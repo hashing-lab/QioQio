@@ -31,7 +31,11 @@ impl Default for PluginsConfig {
             // enabled explicitly on exploration scenarios (`cyber`, `code-audit`).
             enabled: KNOWN_PLUGIN_IDS
                 .iter()
-                .filter(|&&id| id != "m14_frontier_ledger" && id != "m15_fact_cloud")
+                .filter(|&&id| {
+                    id != "m14_frontier_ledger"
+                        && id != "m15_fact_cloud"
+                        && id != "m16_asset_space"
+                })
                 .map(|id| (*id).to_owned())
                 .collect(),
             disable_scaffolds: false,
@@ -156,6 +160,8 @@ pub struct PluginConfigs {
     pub m14_frontier_ledger: M14FrontierLedgerConfig,
     #[serde(default)]
     pub m15_fact_cloud: M15FactCloudConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m16_asset_space: Option<M16AssetSpaceConfig>,
     #[serde(default)]
     pub web_research: WebResearchToolsConfig,
 }
@@ -585,6 +591,16 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// manifest rather than killed on subagent teardown.
     #[serde(default)]
     pub preserve_subagent_processes_on_exit: bool,
+    /// Optional cap on concurrent `ModelTier::Frontier` subagent slots (`None` falls back to
+    /// `QIOQIO_MAX_FRONTIER_SLOTS` / `TSEC_MAX_ELITE_SLOTS` / default `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frontier_slots: Option<usize>,
+    /// Opt-in worker sticky resume via `resume_subagent_id` (`None` falls back to env / `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_resume_enabled: Option<bool>,
+    /// Opt-in hypothesis branching via `branch_group_id` (`None` falls back to env / `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_branching_enabled: Option<bool>,
 }
 
 fn default_subagent_max_steps() -> u32 {
@@ -640,6 +656,9 @@ impl Default for M11MultiAgentOrchestratorConfig {
             subagent_max_token_budget_pct: default_subagent_max_token_budget_pct(),
             subagent_force_skills: Vec::new(),
             preserve_subagent_processes_on_exit: false,
+            max_frontier_slots: None,
+            sticky_resume_enabled: None,
+            hypothesis_branching_enabled: None,
         }
     }
 }
@@ -970,6 +989,59 @@ impl Default for M15FactCloudConfig {
             allow_agent_writes: true,
             subject_hint: None,
             auto_harvest_m14_on_stop: false,
+        }
+    }
+}
+
+fn default_m16_max_hint_chars() -> usize {
+    1200
+}
+
+/// Configuration for `M16` (`m16_asset_space`): local-first, domain-agnostic 3-layer Asset Space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M16AssetSpaceConfig {
+    /// Optional explicit Global store directory (defaults to `$QIOQIO_ASSETS_GLOBAL_DIR` or `$QIOQIO_HOME/assets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_dir: Option<String>,
+    /// Optional explicit Project store directory (defaults to `$QIOQIO_ASSETS_PROJECT_DIR` or `<workspace>/.qioqio/assets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
+    /// Optional explicit Session store directory (defaults to `$QIOQIO_ASSET_SESSION_DIR` or `<session_dir>/assets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<String>,
+    /// Optional explicit Fact Cloud directory for `promote(target_scope="fact_cloud")`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts_dir: Option<String>,
+    /// Inject compact KV-cache-safe cold-start hint in `before_agent`.
+    #[serde(default = "default_true")]
+    pub inject_session_hint: bool,
+    /// Hard character budget for cold-start hints.
+    #[serde(default = "default_m16_max_hint_chars")]
+    pub max_hint_chars: usize,
+    /// Expose `asset_write` tool to agents (when false, only `asset_search` is mounted).
+    #[serde(default = "default_true")]
+    pub allow_agent_writes: bool,
+    /// Optional maximum managed blob size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_blob_bytes: Option<u64>,
+    /// Optional allowlist of external reference roots.
+    #[serde(default)]
+    pub allowed_external_roots: Vec<String>,
+}
+
+impl Default for M16AssetSpaceConfig {
+    fn default() -> Self {
+        Self {
+            global_dir: None,
+            project_dir: None,
+            session_dir: None,
+            facts_dir: None,
+            inject_session_hint: true,
+            max_hint_chars: default_m16_max_hint_chars(),
+            allow_agent_writes: true,
+            max_blob_bytes: None,
+            allowed_external_roots: Vec::new(),
         }
     }
 }

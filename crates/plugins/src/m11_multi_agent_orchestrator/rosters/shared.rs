@@ -89,6 +89,10 @@ pub(super) async fn run_role_subagent(
             work_dir: None,
             max_wall_secs: None,
             env: Default::default(),
+            model_tier: None,
+            resume_subagent_id: None,
+            branch_group_id: None,
+            cancel_siblings_on_success: false,
         };
         let sub = delegate.spawn(&tctx, sub_req).await?;
         let w = outcome_from_subagent(role.role_key, "native", &sub);
@@ -132,6 +136,10 @@ pub(super) async fn run_role_subagent(
         used_tokens: out.usage.total_tokens(),
         serialized_due_to_429: serialized,
         aborted: matches!(out.termination, RunTermination::Cancelled),
+        subagent_id: None,
+        effective_model_tier: None,
+        frontier_slot_busy: false,
+        branch_group_id: None,
     };
     let w = WorkerOutcomeRecord {
         subtask_key: role.role_key.to_owned(),

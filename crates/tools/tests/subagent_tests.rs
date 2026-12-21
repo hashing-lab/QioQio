@@ -40,6 +40,10 @@ impl SubagentDelegate for MockSubagentDelegate {
             used_tokens: 1200,
             serialized_due_to_429: executor.starts_with("acp:"),
             aborted: false,
+            subagent_id: None,
+            effective_model_tier: None,
+            frontier_slot_busy: false,
+            branch_group_id: None,
         })
     }
 }

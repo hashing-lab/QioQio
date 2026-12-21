@@ -24,6 +24,7 @@ use qioqio_plugins::m14_frontier_ledger::{
     SurfaceCanonicalizationMode as M14SurfaceCanonicalizationMode,
 };
 use qioqio_plugins::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig};
+use qioqio_plugins::m16_asset_space::{AssetSpaceConfig, AssetSpacePlugin};
 use qioqio_profiles::{
     M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, SurfaceCanonicalizationMode,
 };
@@ -613,6 +614,118 @@ pub(crate) fn build_m15_plugin(
     Arc::new(FactCloudPlugin::new(cfg))
 }
 
+pub(crate) fn build_m16_plugin(
+    profile: &ProfileConfig,
+    untrusted_repo: bool,
+    session_dir: Option<&Path>,
+) -> Arc<AssetSpacePlugin> {
+    let m16 = profile.plugins.config.m16_asset_space.as_ref();
+    let non_empty_path = |raw: Option<&str>| -> Option<PathBuf> {
+        raw.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    let non_empty_env = |key: &str| -> Option<PathBuf> {
+        let val = std::env::var_os(key)?;
+        if val.is_empty() {
+            return None;
+        }
+        if let Some(s) = val.to_str()
+            && s.trim().is_empty()
+        {
+            return None;
+        }
+        Some(PathBuf::from(val))
+    };
+    let global_dir = non_empty_path(m16.and_then(|c| c.global_dir.as_deref()))
+        .or_else(|| non_empty_env("QIOQIO_ASSETS_GLOBAL_DIR"));
+    let project_dir = non_empty_path(m16.and_then(|c| c.project_dir.as_deref()))
+        .or_else(|| non_empty_env("QIOQIO_ASSETS_PROJECT_DIR"));
+    let resolved_session_dir = non_empty_path(m16.and_then(|c| c.session_dir.as_deref()))
+        .or_else(|| non_empty_env("QIOQIO_ASSET_SESSION_DIR"))
+        .or_else(|| session_dir.map(|d| d.join("assets")));
+    let facts_dir = non_empty_path(m16.and_then(|c| c.facts_dir.as_deref())).or_else(|| {
+        if profile
+            .plugins
+            .effective_enabled()
+            .iter()
+            .any(|id| id == "m15_fact_cloud")
+        {
+            Some(
+                non_empty_path(profile.plugins.config.m15_fact_cloud.facts_dir.as_deref())
+                    .unwrap_or_else(|| super::fact_cmd::resolve_facts_dir(None)),
+            )
+        } else {
+            non_empty_path(profile.plugins.config.m15_fact_cloud.facts_dir.as_deref())
+        }
+    });
+    let allowed_external_roots = m16
+        .filter(|c| !c.allowed_external_roots.is_empty())
+        .map(|c| {
+            c.allowed_external_roots
+                .iter()
+                .map(PathBuf::from)
+                .collect()
+        });
+    let cfg = AssetSpaceConfig {
+        global_dir,
+        project_dir,
+        session_dir: resolved_session_dir,
+        facts_dir,
+        inject_session_hint: m16.is_none_or(|c| c.inject_session_hint),
+        max_hint_chars: m16.map_or(1200, |c| c.max_hint_chars.max(256)),
+        allow_agent_writes: m16.is_none_or(|c| c.allow_agent_writes),
+        untrusted_repo,
+        max_blob_bytes: m16
+            .and_then(|c| c.max_blob_bytes)
+            .filter(|&b| b > 0)
+            .unwrap_or(qioqio_assets::DEFAULT_MAX_BLOB_BYTES),
+        allowed_external_roots,
+    };
+    Arc::new(AssetSpacePlugin::new(cfg))
+}
+
+fn parse_bool_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<bool> {
+    get_env(key).and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    })
+}
+
+pub(crate) fn resolve_m11_max_frontier_slots_with(
+    m11: &qioqio_profiles::M11MultiAgentOrchestratorConfig,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> usize {
+    let has_env = get_env("QIOQIO_MAX_FRONTIER_SLOTS")
+        .is_some_and(|v| v.trim().parse::<usize>().is_ok())
+        || get_env("TSEC_MAX_ELITE_SLOTS")
+            .is_some_and(|v| v.trim().parse::<usize>().is_ok());
+    if has_env {
+        super::llm_chain::resolve_max_frontier_slots_with(get_env)
+    } else if let Some(slots) = m11.max_frontier_slots {
+        slots.max(1)
+    } else {
+        super::llm_chain::DEFAULT_MAX_FRONTIER_SLOTS
+    }
+}
+
+pub(crate) fn resolve_m11_sticky_resume_enabled_with(
+    m11: &qioqio_profiles::M11MultiAgentOrchestratorConfig,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    parse_bool_env(&get_env, "QIOQIO_SUBAGENT_STICKY_RESUME")
+        .unwrap_or_else(|| m11.sticky_resume_enabled.unwrap_or(false))
+}
+
+pub(crate) fn resolve_m11_hypothesis_branching_enabled_with(
+    m11: &qioqio_profiles::M11MultiAgentOrchestratorConfig,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    parse_bool_env(&get_env, "QIOQIO_HYPOTHESIS_BRANCHING")
+        .unwrap_or_else(|| m11.hypothesis_branching_enabled.unwrap_or(false))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_m11_runtime_options(
     profile: &ProfileConfig,
@@ -627,7 +740,47 @@ pub(crate) fn build_m11_runtime_options(
     force_frontier_pump: bool,
     reasoning_prohibitions: &[String],
 ) -> OrchestratorRuntimeOptions {
+    build_m11_runtime_options_with(
+        profile,
+        session,
+        sandbox_provider,
+        blackboard_plugin,
+        frontier_ledger,
+        rate_limit_tracker,
+        shared_reg,
+        mock_script,
+        llm_trace,
+        force_frontier_pump,
+        reasoning_prohibitions,
+        |k| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(k).ok()
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_m11_runtime_options_with(
+    profile: &ProfileConfig,
+    session: Arc<dyn SessionState>,
+    sandbox_provider: Option<Arc<dyn SandboxProvider>>,
+    blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
+    frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
+    rate_limit_tracker: Arc<RateLimitTracker>,
+    shared_reg: Arc<std::sync::RwLock<ToolRegistry>>,
+    mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+    force_frontier_pump: bool,
+    reasoning_prohibitions: &[String],
+    get_env: impl Fn(&str) -> Option<String>,
+) -> OrchestratorRuntimeOptions {
     let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
+    let max_frontier_slots = resolve_m11_max_frontier_slots_with(m11, &get_env);
+    let sticky_resume_enabled = resolve_m11_sticky_resume_enabled_with(m11, &get_env);
+    let hypothesis_branching_enabled = resolve_m11_hypothesis_branching_enabled_with(m11, &get_env);
     let mut opts = OrchestratorRuntimeOptions::default()
         .with_max_concurrent_workers(m11.max_concurrent_workers)
         .with_default_hypothesis_timeout_secs(m11.subagent_timeout_secs)
@@ -636,7 +789,10 @@ pub(crate) fn build_m11_runtime_options(
         .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
         .with_expose_spawn_subagent_tool(true)
         .with_parent_session(session)
-        .with_reasoning_prohibitions(reasoning_prohibitions.to_vec());
+        .with_reasoning_prohibitions(reasoning_prohibitions.to_vec())
+        .with_max_frontier_slots(max_frontier_slots)
+        .with_sticky_resume_enabled(sticky_resume_enabled)
+        .with_hypothesis_branching_enabled(hypothesis_branching_enabled);
     if m11.enable_frontier_pump || force_frontier_pump {
         let m14 = &profile.plugins.config.m14_frontier_ledger;
         let scale = super::timeout_scale::timeout_scale();
@@ -753,6 +909,41 @@ pub(crate) fn build_m11_runtime_options(
             .with_engine_config(crate::policy::telemetry::effective_engine_config_for_profile(
                 profile, None,
             ));
+        if mock_script.is_none()
+            && !parse_bool_env(&get_env, "QIOQIO_OFFLINE").unwrap_or(false)
+        {
+            for (tier, tier_name) in [
+                (qioqio_tools::subagent::ModelTier::Fast, "fast"),
+                (qioqio_tools::subagent::ModelTier::Default, "default"),
+                (qioqio_tools::subagent::ModelTier::Frontier, "frontier"),
+            ] {
+                if let Some(tier_spec) =
+                    super::llm_chain::resolve_named_tier_env_llm_chain_with(tier_name, &get_env)
+                {
+                    match super::llm_chain::build_env_llm_pool(
+                        profile,
+                        &tier_spec,
+                        Some(Arc::clone(&rate_limit_tracker)),
+                    ) {
+                        Ok((tier_llm, _guard)) => {
+                            let traced_tier = crate::policy::TracingLlmProvider::wrap_optional(
+                                tier_llm,
+                                format!("subagent-tier-{tier_name}"),
+                                llm_trace,
+                            );
+                            runtime = runtime.with_tier_llm(tier, traced_tier);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                tier = tier_name,
+                                error = %err,
+                                "failed to build subagent named tier LLM provider; falling back to default"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Ok((probe_llm, probe_guard)) = super::llm::build_llm_for_role_with_guard_and_tracker(
             profile,
             "worker",
@@ -906,5 +1097,130 @@ pub(crate) fn grant_profile_path_scopes(
     }
     if !read_roots.is_empty() {
         qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, read_roots);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+
+    use qioqio_core::{BudgetLimits, DefaultSessionState, InMemoryEventLog, SessionId};
+    use qioqio_tools::subagent::ModelTier;
+
+    use super::*;
+
+    fn env_lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn m11_runtime_options_wire_tier_llms_slots_and_opt_in_flags() {
+        let mut profile = ProfileConfig::default();
+        profile.plugins.config.m11_multi_agent_orchestrator.max_frontier_slots = Some(5);
+        profile.plugins.config.m11_multi_agent_orchestrator.sticky_resume_enabled = Some(false);
+        profile
+            .plugins
+            .config
+            .m11_multi_agent_orchestrator
+            .hypothesis_branching_enabled = Some(true);
+
+        let log = Arc::new(InMemoryEventLog::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log,
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let tracker = Arc::new(RateLimitTracker::new());
+        let reg = Arc::new(RwLock::new(ToolRegistry::new()));
+        let mock_script = Arc::new(crate::mock_script::ScriptedMockLlm::from_script(
+            "mock",
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "turns": []
+            }))
+            .unwrap(),
+        ));
+
+        // Env overrides profile for slots & sticky resume when explicitly set.
+        let opts = build_m11_runtime_options_with(
+            &profile,
+            Arc::clone(&session),
+            None,
+            None,
+            None,
+            Arc::clone(&tracker),
+            Arc::clone(&reg),
+            Some(&mock_script),
+            None,
+            false,
+            &[],
+            env_lookup(&[
+                ("QIOQIO_MAX_FRONTIER_SLOTS", "3"),
+                ("QIOQIO_SUBAGENT_STICKY_RESUME", "1"),
+            ]),
+        );
+        assert_eq!(opts.max_frontier_slots, 3);
+        assert!(opts.sticky_resume_enabled);
+        assert!(opts.hypothesis_branching_enabled);
+
+        // When env is unset, profile fields apply cleanly (and default is false when None).
+        let opts_profile = build_m11_runtime_options_with(
+            &profile,
+            Arc::clone(&session),
+            None,
+            None,
+            None,
+            Arc::clone(&tracker),
+            Arc::clone(&reg),
+            Some(&mock_script),
+            None,
+            false,
+            &[],
+            env_lookup(&[]),
+        );
+        assert_eq!(opts_profile.max_frontier_slots, 5);
+        assert!(!opts_profile.sticky_resume_enabled);
+        assert!(opts_profile.hypothesis_branching_enabled);
+
+        // When live env tier chains are present (no mock_script, not offline), populate tier_llms.
+        let mut live_profile = ProfileConfig::default();
+        live_profile.model.provider = "ollama".to_owned();
+        let live_opts = build_m11_runtime_options_with(
+            &live_profile,
+            session,
+            None,
+            None,
+            None,
+            tracker,
+            reg,
+            None,
+            None,
+            false,
+            &[],
+            env_lookup(&[
+                ("QIOQIO_LLM_URL", "http://127.0.0.1:9/anthropic"),
+                ("QIOQIO_LLM_MODEL", "default-worker"),
+                ("QIOQIO_LLM_KEY", "sk-worker-0001"),
+                ("QIOQIO_TIER_FAST_LLM_MODEL", "fast-worker"),
+                ("QIOQIO_TIER_DEFAULT_LLM_MODEL", "default-explicit"),
+                ("TSEC_ELITE_LLM_URL", "http://127.0.0.1:10/v1"),
+                ("TSEC_ELITE_LLM_MODEL", "frontier-elite"),
+                ("TSEC_ELITE_LLM_PROTOCOL", "openai"),
+                ("TSEC_ELITE_LLM_KEY", "sk-elite-0002"),
+            ]),
+        );
+        assert_eq!(live_opts.max_frontier_slots, 2);
+        assert!(!live_opts.sticky_resume_enabled);
+        assert!(!live_opts.hypothesis_branching_enabled);
+        let rt = live_opts.native_runtime.expect("native runtime built");
+        assert!(rt.tier_llms.contains_key(&ModelTier::Fast));
+        assert!(rt.tier_llms.contains_key(&ModelTier::Default));
+        assert!(rt.tier_llms.contains_key(&ModelTier::Frontier));
     }
 }

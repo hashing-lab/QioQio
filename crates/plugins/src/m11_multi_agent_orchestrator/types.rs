@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -8,6 +9,7 @@ use qioqio_core::{
     TokenUsage, ToolContext, ToolRegistry,
 };
 use qioqio_llm::RateLimitTracker;
+use qioqio_tools::subagent::ModelTier;
 use qioqio_tools::{AutoDetachConfig, MuxConfig, SubagentOutcome, SubagentRequest};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,8 @@ use crate::m13_output_compressor::OutputCompressorPlugin;
 use crate::m14_frontier_ledger::{DetachedLeaseManager, FrontierLedgerPlugin};
 
 pub const PLUGIN_ID: &str = "m11_multi_agent_orchestrator";
+pub const DEFAULT_MAX_FRONTIER_SLOTS: usize = 2;
+pub const DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "topology", rename_all = "snake_case")]
@@ -227,6 +231,9 @@ pub struct NativeSubagentRuntime {
     /// `FrontierPump` cold probes so `spawn_subagent`'s `message_leader`-augmented tool
     /// registry can never collide with `FrontierPump`'s prefix baseline.
     pub probe_llm: Option<Arc<dyn LlmProvider>>,
+    /// Optional per-tier LLM providers (`fast`, `default`, `frontier`). Unconfigured tiers
+    /// silently fall back to `llm` (`default`).
+    pub tier_llms: BTreeMap<ModelTier, Arc<dyn LlmProvider>>,
     pub tool_registry: Arc<RwLock<ToolRegistry>>,
     pub base_plugins: Vec<Arc<dyn HarnessPlugin>>,
     pub engine_config: EngineConfig,
@@ -238,6 +245,9 @@ pub struct NativeSubagentRuntime {
     /// Optional `M13` template cloned fresh per spawned subagent (fresh `FingerprintTracker`,
     /// disabled outer slot clock, and bound to the subagent's isolated `MuxSessionManager`).
     pub output_compressor: Option<Arc<OutputCompressorPlugin>>,
+    /// Optional directory for persisting subagent `events.jsonl` and `meta.json` to support
+    /// opt-in `resume_subagent_id` sticky resume.
+    pub subagent_logs_dir: Option<PathBuf>,
 }
 
 impl NativeSubagentRuntime {
@@ -248,17 +258,29 @@ impl NativeSubagentRuntime {
         Self {
             llm,
             probe_llm: None,
+            tier_llms: BTreeMap::new(),
             tool_registry,
             base_plugins: Vec::new(),
             engine_config: EngineConfig::default(),
             route_read_only_to_fast_model: false,
             subagent_mux_template: None,
             output_compressor: None,
+            subagent_logs_dir: None,
         }
     }
 
     pub fn with_probe_llm(mut self, probe_llm: Arc<dyn LlmProvider>) -> Self {
         self.probe_llm = Some(probe_llm);
+        self
+    }
+
+    pub fn with_tier_llm(mut self, tier: ModelTier, llm: Arc<dyn LlmProvider>) -> Self {
+        self.tier_llms.insert(tier, llm);
+        self
+    }
+
+    pub fn with_subagent_logs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.subagent_logs_dir = Some(dir.into());
         self
     }
 
@@ -319,6 +341,15 @@ pub struct OrchestratorRuntimeOptions {
     pub static_skill_guard: Option<Arc<StaticSkillCommandGuardPlugin>>,
     pub ctf_verifier_command: Option<VerifierCommand>,
     pub ctf_deliverable_verifier: Option<Arc<dyn CtfDeliverableVerifier>>,
+    /// Maximum concurrent `ModelTier::Frontier` subagent slots (default `2`; saturated slots
+    /// gracefully degrade to `ModelTier::Default`).
+    pub max_frontier_slots: usize,
+    /// Enables opt-in worker sticky resume via `resume_subagent_id` (default `false`).
+    pub sticky_resume_enabled: bool,
+    /// Enables opt-in hypothesis branching via `branch_group_id` (default `false`).
+    pub hypothesis_branching_enabled: bool,
+    /// Maximum active `Running` branches per `branch_group_id` (default `3`, hard-clamped `1..=3`).
+    pub max_active_branches_per_group: usize,
 }
 
 impl Default for OrchestratorRuntimeOptions {
@@ -351,6 +382,10 @@ impl Default for OrchestratorRuntimeOptions {
             static_skill_guard: None,
             ctf_verifier_command: None,
             ctf_deliverable_verifier: None,
+            max_frontier_slots: DEFAULT_MAX_FRONTIER_SLOTS,
+            sticky_resume_enabled: false,
+            hypothesis_branching_enabled: false,
+            max_active_branches_per_group: DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP,
         }
     }
 }
@@ -497,6 +532,26 @@ impl OrchestratorRuntimeOptions {
         verifier: Arc<dyn CtfDeliverableVerifier>,
     ) -> Self {
         self.ctf_deliverable_verifier = Some(verifier);
+        self
+    }
+
+    pub fn with_max_frontier_slots(mut self, slots: usize) -> Self {
+        self.max_frontier_slots = slots.max(1);
+        self
+    }
+
+    pub fn with_sticky_resume_enabled(mut self, enabled: bool) -> Self {
+        self.sticky_resume_enabled = enabled;
+        self
+    }
+
+    pub fn with_hypothesis_branching_enabled(mut self, enabled: bool) -> Self {
+        self.hypothesis_branching_enabled = enabled;
+        self
+    }
+
+    pub fn with_max_active_branches_per_group(mut self, max: usize) -> Self {
+        self.max_active_branches_per_group = max.clamp(1, DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP);
         self
     }
 }

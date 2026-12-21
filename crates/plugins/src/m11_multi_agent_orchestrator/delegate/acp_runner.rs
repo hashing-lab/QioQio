@@ -317,6 +317,10 @@ impl OrchestratorSubagentDelegate {
             used_tokens: total_tokens,
             serialized_due_to_429: false,
             aborted,
+            subagent_id: Some(subagent_id.to_owned()),
+            effective_model_tier: Some(req.model_tier.unwrap_or_default()),
+            frontier_slot_busy: false,
+            branch_group_id: req.branch_group_id.clone(),
         })
     }
 }

@@ -59,10 +59,22 @@ use super::plugin_configs::{
     bake_frontier_static_skills, bake_static_skills_bundle, build_m06_sandbox_config,
     build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
     build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin,
-    regex_escape_pattern,
+    build_m16_plugin, regex_escape_pattern,
 };
 pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
+
+fn env_enables_asset_space() -> bool {
+    std::env::var_os("QIOQIO_ASSET_SESSION_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var("QIOQIO_ASSET_SPACE")
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+}
 
 fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
     let web = &profile.plugins.config.web_research;
@@ -309,6 +321,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut blackboard_plugin_opt: Option<Arc<StateBlackboardPlugin>> = None;
     let mut frontier_ledger_opt: Option<Arc<FrontierLedgerPlugin>> = None;
     let mut fact_cloud_opt: Option<Arc<qioqio_plugins::FactCloudPlugin>> = None;
+    let mut asset_space_opt: Option<Arc<qioqio_plugins::AssetSpacePlugin>> = None;
     let mut deterministic_verifier_opt: Option<Arc<DeterministicVerifierPlugin>> = None;
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
@@ -371,6 +384,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
+    if env_enables_asset_space() && !mount_plan.iter().any(|(id, _)| id == "m16_asset_space") {
+        mount_plan.push(("m16_asset_space".to_owned(), false));
+    }
     // Mount M04/M14 first (bridge handles), then M10/M13 before M11 so cold probes inherit them.
     mount_plan.sort_by_key(|(id, _)| match id.as_str() {
         "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
@@ -381,7 +397,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
             .chain(
-                ["m04_state_blackboard", "m14_frontier_ledger", "m15_fact_cloud"],
+                [
+                    "m04_state_blackboard",
+                    "m14_frontier_ledger",
+                    "m15_fact_cloud",
+                    "m16_asset_space",
+                ],
             )
             .chain(
                 crate::policy::telemetry::KNOWN_MODULE_IDS
@@ -394,6 +415,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                                 | "m04_state_blackboard"
                                 | "m14_frontier_ledger"
                                 | "m15_fact_cloud"
+                                | "m16_asset_space"
                         )
                     }),
             )
@@ -581,6 +603,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     || std::env::var_os("QIOQIO_UNTRUSTED_REPO").is_some();
                 let plugin = build_m15_plugin(profile, untrusted_repo);
                 fact_cloud_opt = Some(Arc::clone(&plugin));
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
+            }
+            "m16_asset_space" => {
+                let untrusted_repo = effective_untrusted
+                    || std::env::var_os("QIOQIO_UNTRUSTED_REPO").is_some();
+                let plugin = build_m16_plugin(profile, untrusted_repo, session_dir);
+                asset_space_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m05_context_hygiene" => {
@@ -928,6 +957,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     rt_opts = rt_opts.with_static_skill_guard(sg);
                 }
                 if let Some(runtime) = &mut rt_opts.native_runtime {
+                    if rt_opts.sticky_resume_enabled
+                        && let Some(dir) = session_dir
+                    {
+                        runtime.subagent_logs_dir = Some(dir.join("subagents"));
+                    }
                     runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(
                         Arc::clone(&session),
                         hosted.as_ref().map(|host| (Arc::clone(&host.state), Arc::downgrade(&runtime_policy))),
@@ -952,6 +986,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     );
                     if let Some(fact_cloud) = &fact_cloud_opt {
                         runtime.base_plugins.push(Arc::clone(fact_cloud) as Arc<dyn HarnessPlugin>);
+                    }
+                    if let Some(asset_space) = &asset_space_opt {
+                        runtime.base_plugins.push(Arc::clone(asset_space) as Arc<dyn HarnessPlugin>);
                     }
                     if let Some(hygiene) = &context_hygiene_opt {
                         runtime.base_plugins.push(Arc::clone(hygiene) as Arc<dyn HarnessPlugin>);
@@ -1621,5 +1658,260 @@ mod web_research_mount_tests {
                 "cyber-tsecbench frontier_record_evidence schema must remain bit-for-bit identical without provenance"
             );
         }
+    }
+
+    #[test]
+    fn sticky_resume_sets_subagent_logs_dir_only_when_enabled_with_session_dir() {
+        let tmp = TestTempDir::new("sticky_logs");
+        let profiles_dir = resolve_profiles_dir(None);
+        let mut profile = load_effective_profile(&profiles_dir, None, Some("software-dev"), &[], None)
+            .expect("load software-dev");
+        let mock_script = Arc::new(crate::mock_script::ScriptedMockLlm::from_script(
+            "mock",
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "turns": []
+            }))
+            .unwrap(),
+        ));
+
+        let assemble_with_profile = |prof: &ProfileConfig, sdir: Option<&Path>| {
+            let log = Arc::new(InMemoryEventLog::new());
+            let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+                SessionId::new(),
+                log,
+                BudgetLimits::default(),
+                Vec::new(),
+            ));
+            let bb = Arc::new(InMemoryBlackboardStore::new());
+            let exec_reg = Arc::new(ExecutorRegistry::new());
+            let hitl = Arc::new(StdinHitlApprover);
+            assemble_plugins_and_tools_with_handles(
+                prof,
+                tmp.path(),
+                session,
+                bb,
+                None,
+                None,
+                exec_reg,
+                Some(&mock_script),
+                None,
+                Vec::new(),
+                None,
+                hitl,
+                false,
+                false,
+                None,
+                None,
+                None,
+                sdir,
+            )
+            .unwrap()
+        };
+
+        let disabled = assemble_with_profile(&profile, Some(tmp.path()));
+        let rt_disabled = disabled
+            .orchestrator
+            .as_ref()
+            .unwrap()
+            .runtime_options()
+            .native_runtime
+            .clone()
+            .unwrap();
+        assert!(rt_disabled.subagent_logs_dir.is_none());
+
+        profile
+            .plugins
+            .config
+            .m11_multi_agent_orchestrator
+            .sticky_resume_enabled = Some(true);
+        let enabled = assemble_with_profile(&profile, Some(tmp.path()));
+        let opts_enabled = enabled.orchestrator.as_ref().unwrap().runtime_options();
+        assert!(opts_enabled.sticky_resume_enabled);
+        assert_eq!(
+            opts_enabled
+                .native_runtime
+                .as_ref()
+                .unwrap()
+                .subagent_logs_dir
+                .as_deref(),
+            Some(tmp.path().join("subagents").as_path())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m16_asset_space_mounts_and_propagates_to_subagent_base_plugins() {
+        let tmp = TestTempDir::new("m16_prop");
+        let sess_a = tmp.path().join("chal_a_assets");
+        let sess_b = tmp.path().join("chal_b_assets");
+        let proj_dir = tmp.path().join("project_assets");
+        let glob_dir = tmp.path().join("global_assets");
+
+        let overlay_path = tmp.path().join("asset-overlay.toml");
+        std::fs::write(
+            &overlay_path,
+            format!(
+                r#"
+[plugins.enabled]
+"$append" = ["m16_asset_space"]
+
+[plugins.config.m16_asset_space]
+global_dir = "{glob}"
+project_dir = "{proj}"
+inject_session_hint = true
+allow_agent_writes = true
+"#,
+                glob = glob_dir.to_string_lossy().replace('\\', "\\\\"),
+                proj = proj_dir.to_string_lossy().replace('\\', "\\\\"),
+            ),
+        )
+        .unwrap();
+
+        let profiles_dir = resolve_profiles_dir(None);
+        let profile = load_effective_profile(
+            &profiles_dir,
+            None,
+            Some("software-dev"),
+            &[overlay_path],
+            None,
+        )
+        .expect("load software-dev + m16_asset_space overlay");
+
+        let log = Arc::new(InMemoryEventLog::new());
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log,
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let bb = Arc::new(InMemoryBlackboardStore::new());
+        let exec_reg = Arc::new(ExecutorRegistry::new());
+        let hitl = Arc::new(StdinHitlApprover);
+        let mock_script = Arc::new(crate::mock_script::ScriptedMockLlm::from_script(
+            "mock",
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "turns": []
+            }))
+            .unwrap(),
+        ));
+        let assembled = assemble_plugins_and_tools_with_handles(
+            &profile,
+            tmp.path(),
+            session,
+            bb,
+            None,
+            None,
+            exec_reg,
+            Some(&mock_script),
+            None,
+            Vec::new(),
+            None,
+            hitl,
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some(tmp.path()),
+        )
+        .expect("assemble software-dev with m16_asset_space");
+
+        let (write_tool, search_tool) = {
+            let reg = assembled.tool_registry.read().unwrap();
+            (
+                reg.get_registered("asset_write")
+                    .expect("asset_write mounted")
+                    .tool
+                    .clone(),
+                reg.get_registered("asset_search")
+                    .expect("asset_search mounted")
+                    .tool
+                    .clone(),
+            )
+        };
+        let rt = assembled
+            .orchestrator
+            .as_ref()
+            .expect("orchestrator mounted")
+            .runtime_options()
+            .native_runtime
+            .clone()
+            .expect("native_runtime mounted");
+        assert!(
+            rt.base_plugins
+                .iter()
+                .any(|p| p.metadata().id == qioqio_plugins::M16_PLUGIN_ID),
+            "m16_asset_space must propagate into NativeSubagentRuntime::base_plugins"
+        );
+
+        let mut ctx_a = qioqio_core::ToolContext::new(
+            SessionId::new(),
+            qioqio_core::AgentId::from_string("sub-a"),
+            tmp.path().to_path_buf(),
+        );
+        ctx_a.env.insert(
+            "QIOQIO_ASSET_SESSION_DIR".to_owned(),
+            sess_a.to_string_lossy().into_owned(),
+        );
+        let mut ctx_b = qioqio_core::ToolContext::new(
+            SessionId::new(),
+            qioqio_core::AgentId::from_string("sub-b"),
+            tmp.path().to_path_buf(),
+        );
+        ctx_b.env.insert(
+            "QIOQIO_ASSET_SESSION_DIR".to_owned(),
+            sess_b.to_string_lossy().into_owned(),
+        );
+
+        let out_a = write_tool
+            .execute(
+                serde_json::json!({
+                    "action": "put",
+                    "kind": "note",
+                    "title": "SubA Isolated Note",
+                    "content": "only A"
+                }),
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(!out_a.is_error, "{}", out_a.content);
+
+        let out_b = write_tool
+            .execute(
+                serde_json::json!({
+                    "action": "put",
+                    "kind": "note",
+                    "title": "SubB Isolated Note",
+                    "content": "only B"
+                }),
+                &ctx_b,
+            )
+            .await
+            .unwrap();
+        assert!(!out_b.is_error, "{}", out_b.content);
+
+        let hits_a: serde_json::Value = serde_json::from_str(
+            &search_tool
+                .execute(serde_json::json!({"mode": "query", "scope": "session"}), &ctx_a)
+                .await
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        assert_eq!(hits_a["count"], 1);
+        assert_eq!(hits_a["results"][0]["title"], "SubA Isolated Note");
+
+        let hits_b: serde_json::Value = serde_json::from_str(
+            &search_tool
+                .execute(serde_json::json!({"mode": "query", "scope": "session"}), &ctx_b)
+                .await
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        assert_eq!(hits_b["count"], 1);
+        assert_eq!(hits_b["results"][0]["title"], "SubB Isolated Note");
     }
 }

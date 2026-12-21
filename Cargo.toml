@@ -30,6 +30,7 @@ redundant_closure_for_method_calls = "warn"
 
 [workspace.dependencies]
 # Internal workspace crates (Harness + Desktop)
+qioqio-assets = { path = "crates/assets" }
 qioqio-core = { path = "crates/core" }
 qioqio-facts = { path = "crates/facts" }
 qioqio-llm = { path = "crates/llm" }
