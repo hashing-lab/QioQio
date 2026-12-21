@@ -43,6 +43,9 @@ pub(crate) enum ComposerPopupCommit {
         command: String,
         needs_arg: bool,
     },
+    InsertRoomMention {
+        mention: String,
+    },
 }
 
 /// Single source of truth for a rendered and keyboard-selectable composer autocomplete row.
@@ -62,6 +65,8 @@ pub(crate) struct ComposerPopupItem {
     pub description_highlights: Vec<Range<usize>>,
     /// Optional right-aligned shortcut or skill source badge (`Shift+Tab`, `workspace`).
     pub badge: Option<String>,
+    /// True when this `@` item represents a Room member (`@all` or `@handle`) grouped above files.
+    pub is_room_member: bool,
     pub commit: ComposerPopupCommit,
 }
 
@@ -228,6 +233,7 @@ fn score_asset_mention_item(
         description: desc,
         description_highlights: desc_hl,
         badge: Some(format!("Asset · {scope}")),
+        is_room_member: false,
         commit: ComposerPopupCommit::AttachAsset {
             asset: Box::new(asset),
             local_path,
@@ -236,7 +242,153 @@ fn score_asset_mention_item(
     Some((score, item))
 }
 
+fn build_room_member_mention_items(
+    participants: &[crate::domain::RoomParticipant],
+    query: &str,
+    locale: Locale,
+) -> (usize, Vec<ComposerPopupItem>) {
+    if participants.is_empty() {
+        return (0, Vec::new());
+    }
+    let member_total = 1 + participants.len();
+    let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
+
+    // 1. Broadcast `@all`
+    let all_desc = tr(
+        locale,
+        "Broadcast to all room members",
+        "向房间内所有成员广播",
+    )
+    .to_owned();
+    let all_sec = tr(locale, "Everyone", "全体成员").to_owned();
+    let all_match = if query.is_empty() {
+        Some((0, Vec::new(), Vec::new()))
+    } else if let Some(hm) = fuzzy_match_scored("all", query) {
+        Some((hm.score + 90, shift_ranges(hm.ranges, 1), Vec::new()))
+    } else if let Some(em) = fuzzy_match_scored("everyone", query) {
+        Some((em.score + 55, Vec::new(), Vec::new()))
+    } else if let Some(dm) = fuzzy_match_scored(&all_desc, query) {
+        Some((dm.score - 15, Vec::new(), dm.ranges))
+    } else {
+        None
+    };
+    if let Some((score, pri_hl, desc_hl)) = all_match {
+        let count_badge = match locale {
+            Locale::EnUs => format!("{} members", participants.len()),
+            Locale::ZhCn => format!("{} 位成员", participants.len()),
+        };
+        scored.push((
+            score,
+            0,
+            ComposerPopupItem {
+                id: "rm-all".to_owned(),
+                icon: LucideIcon::Users,
+                primary: "@all".to_owned(),
+                primary_highlights: pri_hl,
+                secondary: Some(all_sec),
+                secondary_highlights: Vec::new(),
+                description: all_desc,
+                description_highlights: desc_hl,
+                badge: Some(count_badge),
+                is_room_member: true,
+                commit: ComposerPopupCommit::InsertRoomMention {
+                    mention: "@all".to_owned(),
+                },
+            },
+        ));
+    }
+
+    // 2. Each configured room member `@handle`
+    for (idx, member) in participants.iter().enumerate() {
+        let backend_name = member.backend.display_name().to_owned();
+        let desc = member
+            .role_prompt
+            .as_deref()
+            .and_then(|r| r.lines().find(|l| !l.trim().is_empty()))
+            .map(|l| l.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !member.display_name.trim().is_empty()
+                    && !member.display_name.eq_ignore_ascii_case(&member.handle)
+                {
+                    member.display_name.clone()
+                } else {
+                    member.model_id.clone().unwrap_or_default()
+                }
+            });
+
+        let (score, pri_hl, sec_hl, desc_hl) = if query.is_empty() {
+            (0, Vec::new(), Vec::new(), Vec::new())
+        } else if let Some(hm) = fuzzy_match_scored(&member.handle, query) {
+            (hm.score + 85, shift_ranges(hm.ranges, 1), Vec::new(), Vec::new())
+        } else if let Some(nm) = fuzzy_match_scored(&member.display_name, query) {
+            let d_hl = if desc == member.display_name {
+                nm.ranges
+            } else {
+                Vec::new()
+            };
+            (nm.score + 40, Vec::new(), Vec::new(), d_hl)
+        } else if let Some(bm) = fuzzy_match_scored(&backend_name, query) {
+            (bm.score + 20, Vec::new(), bm.ranges, Vec::new())
+        } else if !desc.is_empty()
+            && let Some(dm) = fuzzy_match_scored(&desc, query)
+        {
+            (dm.score - 10, Vec::new(), Vec::new(), dm.ranges)
+        } else {
+            continue;
+        };
+
+        let badge = if member.is_lead {
+            Some("Lead".to_owned())
+        } else if member.effective_read_only() {
+            Some(tr(locale, "Read-only", "只读").to_owned())
+        } else {
+            None
+        };
+
+        scored.push((
+            score,
+            idx + 1,
+            ComposerPopupItem {
+                id: format!("rm-{}", member.id),
+                icon: if member.is_lead {
+                    LucideIcon::Crown
+                } else {
+                    LucideIcon::AtSign
+                },
+                primary: format!("@{}", member.handle),
+                primary_highlights: pri_hl,
+                secondary: Some(backend_name),
+                secondary_highlights: sec_hl,
+                description: desc,
+                description_highlights: desc_hl,
+                badge,
+                is_room_member: true,
+                commit: ComposerPopupCommit::InsertRoomMention {
+                    mention: format!("@{}", member.handle),
+                },
+            },
+        ));
+    }
+
+    if !query.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    (
+        member_total,
+        scored.into_iter().map(|(_, _, item)| item).collect(),
+    )
+}
+
 fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> BuiltPopupCatalog {
+    let room_participants: Vec<crate::domain::RoomParticipant> = store
+        .active_thread()
+        .filter(|t| t.is_multi_agent_room())
+        .map(|t| t.room_participants().to_vec())
+        .unwrap_or_default();
+    let (member_total, mut member_items) =
+        build_room_member_mention_items(&room_participants, query, locale);
+
     let raw_entries: Vec<(String, String, bool)> = if !store.workspace_files.is_empty() {
         store
             .workspace_files
@@ -251,7 +403,7 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
     };
     let asset_candidates = store.active_composer_asset_candidates();
     let file_count = raw_entries.len();
-    let total_available = file_count + asset_candidates.len();
+    let total_available = member_total + file_count + asset_candidates.len();
     let (prioritize_assets, asset_query) = parse_asset_mention_query(query);
 
     let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
@@ -301,6 +453,7 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
                 description: desc,
                 description_highlights: desc_hl,
                 badge: None,
+                is_room_member: false,
                 commit: ComposerPopupCommit::AttachChip {
                     kind: ContextChipKind::File,
                     label: format!("@{path}"),
@@ -324,10 +477,13 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
     if !query.is_empty() {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     }
-    scored.truncate(MAX_MENTION_ITEMS);
+    let file_budget = MAX_MENTION_ITEMS.saturating_sub(member_items.len());
+    scored.truncate(file_budget);
+    member_items.extend(scored.into_iter().map(|(_, _, item)| item));
+    member_items.truncate(MAX_MENTION_ITEMS);
 
     BuiltPopupCatalog {
-        items: scored.into_iter().map(|(_, _, item)| item).collect(),
+        items: member_items,
         total_available,
     }
 }
@@ -457,6 +613,7 @@ fn build_slash_items(store: &DesktopStore, query: &str, locale: Locale) -> Built
                 description: description.to_owned(),
                 description_highlights: desc_hl,
                 badge: shortcut.map(str::to_owned),
+                is_room_member: false,
                 commit: ComposerPopupCommit::SlashCommand {
                     command: command.to_owned(),
                     needs_arg: arg_hint.is_some(),
@@ -492,6 +649,7 @@ fn build_slash_items(store: &DesktopStore, query: &str, locale: Locale) -> Built
             description: skill.description.clone(),
             description_highlights: Vec::new(),
             badge: Some(tr(locale, "Skill", "技能").to_owned()),
+            is_room_member: false,
             commit: ComposerPopupCommit::AttachChip {
                 kind: ContextChipKind::Skill,
                 label: format!("${}", skill.name),
@@ -551,6 +709,7 @@ fn build_skill_items(store: &DesktopStore, query: &str) -> BuiltPopupCatalog {
                 description: desc,
                 description_highlights: desc_hl,
                 badge: (!sk.source_label.trim().is_empty()).then(|| sk.source_label.clone()),
+                is_room_member: false,
                 commit: ComposerPopupCommit::AttachChip {
                     kind: ContextChipKind::Skill,
                     label: format!("${}", sk.name),
@@ -619,6 +778,7 @@ fn build_ref_items(store: &DesktopStore, query: &str) -> BuiltPopupCatalog {
                 description: title.clone(),
                 description_highlights: desc_hl,
                 badge: None,
+                is_room_member: false,
                 commit: ComposerPopupCommit::AttachChip {
                     kind: ContextChipKind::PullRequest,
                     label: ref_label,
@@ -640,10 +800,11 @@ fn build_ref_items(store: &DesktopStore, query: &str) -> BuiltPopupCatalog {
 }
 
 /// Replaces the active trigger token in `cur` using `token_range` (falling back to the last trigger char).
-pub(crate) fn strip_active_trigger_token(
+pub(crate) fn replace_active_trigger_token(
     cur: &str,
     token_range: Option<&Range<usize>>,
     fallback_trigger: char,
+    replacement: &str,
 ) -> String {
     if let Some(range) = token_range
         && range.start <= range.end
@@ -651,11 +812,21 @@ pub(crate) fn strip_active_trigger_token(
         && cur.is_char_boundary(range.start)
         && cur.is_char_boundary(range.end)
     {
-        return format!("{}{}", &cur[..range.start], &cur[range.end..]);
+        return format!("{}{replacement}{}", &cur[..range.start], &cur[range.end..]);
     }
     cur.rsplit_once(fallback_trigger)
-        .map(|(prefix, _)| prefix.to_owned())
-        .unwrap_or_else(|| cur.to_owned())
+        .map(|(prefix, _)| format!("{prefix}{replacement}"))
+        .unwrap_or_else(|| format!("{cur}{replacement}"))
+}
+
+/// Strips the active trigger token in `cur` using `token_range` (falling back to the last trigger char).
+#[cfg(test)]
+pub(crate) fn strip_active_trigger_token(
+    cur: &str,
+    token_range: Option<&Range<usize>>,
+    fallback_trigger: char,
+) -> String {
+    replace_active_trigger_token(cur, token_range, fallback_trigger, "")
 }
 
 fn set_textarea_value_and_focus_end(
@@ -676,10 +847,11 @@ fn set_textarea_value_and_focus_end(
     inp.focus_handle(cx).focus(window, cx);
 }
 
-fn strip_trigger_from_composer_input(
+fn replace_trigger_in_composer_input(
     composer_input: &Entity<TextareaState>,
     token_range: Option<&Range<usize>>,
     fallback_ch: char,
+    replacement: &str,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -687,14 +859,24 @@ fn strip_trigger_from_composer_input(
         let cur = i.value().to_string();
         if let Some(range) = token_range.filter(|range| cur.get((*range).clone()).is_some()) {
             i.set_selected_range(range.clone(), cx);
-            i.replace("", window, cx);
+            i.replace(replacement, window, cx);
             i.focus_handle(cx).focus(window, cx);
         } else {
             let expanded = super::expanded_paste_text(&i.content());
-            let replaced = strip_active_trigger_token(&expanded, None, fallback_ch);
+            let replaced = replace_active_trigger_token(&expanded, None, fallback_ch, replacement);
             set_textarea_value_and_focus_end(i, replaced, window, cx);
         }
     });
+}
+
+fn strip_trigger_from_composer_input(
+    composer_input: &Entity<TextareaState>,
+    token_range: Option<&Range<usize>>,
+    fallback_ch: char,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    replace_trigger_in_composer_input(composer_input, token_range, fallback_ch, "", window, cx);
 }
 
 fn apply_chip_commit_to_store(store: &mut DesktopStore, commit: &ComposerPopupCommit) {
@@ -711,7 +893,8 @@ fn apply_chip_commit_to_store(store: &mut DesktopStore, commit: &ComposerPopupCo
             store.add_composer_asset_chip(asset, local_path.as_deref());
             store.dismiss_composer_popup();
         }
-        ComposerPopupCommit::SlashCommand { .. } => {}
+        ComposerPopupCommit::SlashCommand { .. }
+        | ComposerPopupCommit::InsertRoomMention { .. } => {}
     }
 }
 
@@ -757,6 +940,21 @@ pub(crate) fn commit_composer_popup_item(
             let commit = item.commit.clone();
             app_state.update(cx, |s, cx| {
                 apply_chip_commit_to_store(&mut s.store, &commit);
+                cx.notify();
+            });
+        }
+        ComposerPopupCommit::InsertRoomMention { mention } => {
+            let inserted = format!("{mention} ");
+            replace_trigger_in_composer_input(
+                composer_input,
+                token_range.as_ref(),
+                '@',
+                &inserted,
+                window,
+                cx,
+            );
+            app_state.update(cx, |s, cx| {
+                s.store.dismiss_composer_popup();
                 cx.notify();
             });
         }

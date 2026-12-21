@@ -41,6 +41,23 @@ pub(super) async fn serve(
     let start: LocalSessionStart = next_message(&mut input)
         .await?
         .context("Desktop session start frame missing")?;
+    if let LocalSessionAction::RoomSession {
+        members,
+        default_target_member_id,
+    } = start.action
+    {
+        return super::room_host::serve_room(
+            config,
+            options,
+            profiles,
+            start.work_mode,
+            start.previous_scenario,
+            members,
+            default_target_member_id,
+            input,
+        )
+        .await;
+    }
     let Some(session_dir) = &config.session_dir else {
         bail!("Desktop sessions require --session-dir");
     };
@@ -52,6 +69,7 @@ pub(super) async fn serve(
         work_mode: start.work_mode,
         previous_scenario: start.previous_scenario,
         profiles,
+        read_only_only: false,
     };
     let (controller, events, hitl) = spawn_hosted_controller(config, options, hosted).await?;
     let switch = controller
@@ -97,6 +115,9 @@ impl LocalHost {
                 self.save_user_note(key, value).await?;
                 self.write_blackboard().await?;
                 self.write_status().await
+            }
+            LocalSessionAction::RoomSession { .. } => {
+                bail!("RoomSession is dispatched before LocalHost initialization")
             }
         }
     }
@@ -400,6 +421,8 @@ impl LocalHost {
                         options: vec!["Allow once".to_owned(), "Deny".to_owned()],
                         default_choice: Some(usize::from(high_risk)),
                         allow_once_choice: Some(0),
+                        member_id: None,
+                        member_handle: None,
                     },
                     PendingReply::Approval(reply),
                 )
@@ -439,6 +462,8 @@ impl LocalHost {
                             .collect(),
                         default_choice,
                         allow_once_choice: (sandbox || high_risk_confirmation).then_some(0),
+                        member_id: None,
+                        member_handle: None,
                     },
                     PendingReply::Question {
                         reply,
@@ -485,8 +510,17 @@ fn resolve_control(
             }
             false
         }
-        Some(LocalSessionInput::MessageChild { .. } | LocalSessionInput::Steer { .. }) => false,
-        Some(LocalSessionInput::Cancel) | None => {
+        Some(
+            LocalSessionInput::MessageChild { .. }
+            | LocalSessionInput::Steer { .. }
+            | LocalSessionInput::RoomSend { .. }
+            | LocalSessionInput::RoomSteer { .. }
+            | LocalSessionInput::RoomCancelMember { .. }
+            | LocalSessionInput::RoomUpsertMember { .. }
+            | LocalSessionInput::RoomRemoveMember { .. }
+            | LocalSessionInput::RoomResetMember { .. },
+        ) => false,
+        Some(LocalSessionInput::Cancel | LocalSessionInput::RoomClose) | None => {
             true
         }
     }
@@ -514,7 +548,7 @@ fn read_stdio() -> mpsc::Receiver<Result<String>> {
     rx
 }
 
-async fn next_message<T: serde::de::DeserializeOwned>(
+pub(super) async fn next_message<T: serde::de::DeserializeOwned>(
     input: &mut mpsc::Receiver<Result<String>>,
 ) -> Result<Option<T>> {
     input

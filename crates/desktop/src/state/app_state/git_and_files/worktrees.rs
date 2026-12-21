@@ -553,4 +553,173 @@ impl AppState {
         })
         .detach();
     }
+
+    /// Inspects a task-scoped Room worktree directory on a background thread and applies its
+    /// diff snapshot to `thread_id`.
+    pub(in crate::state::app_state) fn inspect_task_worktree_diff_live(
+        &self,
+        thread_id: String,
+        wt_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = resolve_existing_dir(&wt_path) else {
+            return;
+        };
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let snap = inspect_workspace_git(&dir);
+            let _ = tx.send(snap);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(snap) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.apply_git_snapshot(&thread_id, snap);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Merges a task-scoped Room worktree branch into the base repository, removes the linked
+    /// worktree from disk, and clears its record from `RoomConfig.task_worktrees`.
+    pub(in crate::state::app_state) fn merge_and_cleanup_task_worktree_live(
+        &mut self,
+        thread_id: String,
+        wt: RoomTaskWorktree,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_dir = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
+            .or_else(|| self.store.active_project())
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .map(|d| git_main_worktree_root(&d).unwrap_or(d));
+        let Some(repo_dir) = repo_dir else {
+            return;
+        };
+        self.store.worktree_op_in_flight = true;
+        cx.notify();
+
+        let branch = wt.branch.clone();
+        let task_id = wt.task_id.clone();
+        let wt_path = resolve_existing_dir(&wt.path).unwrap_or_else(|| repo_dir.join(&wt.path));
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = git_worktree_merge_into_base(&repo_dir, &branch).map(|merge_msg| {
+                let remove_err = if wt_path.exists() {
+                    git_worktree_remove(&repo_dir, &wt_path).err()
+                } else {
+                    None
+                };
+                (merge_msg, remove_err)
+            });
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.worktree_op_in_flight = false;
+                    match result {
+                        Ok((merge_msg, remove_err)) => {
+                            this.store.remove_task_worktree_record(&thread_id, &task_id);
+                            this.refresh_live_git_diff(cx);
+                            let detail = match remove_err {
+                                Some(err) => format!("{merge_msg} (cleanup warning: {err})"),
+                                None => merge_msg,
+                            };
+                            this.store.push_toast(
+                                ToastLevel::Success,
+                                "Task Worktree Merged",
+                                Some(detail),
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Task Worktree Merge Failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Removes a task-scoped Room worktree from disk without merging and removes its record.
+    pub(in crate::state::app_state) fn discard_task_worktree_live(
+        &mut self,
+        thread_id: String,
+        wt: RoomTaskWorktree,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_dir = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
+            .or_else(|| self.store.active_project())
+            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .map(|d| git_main_worktree_root(&d).unwrap_or(d));
+        let Some(repo_dir) = repo_dir else {
+            self.store.remove_task_worktree_record(&thread_id, &wt.task_id);
+            cx.notify();
+            return;
+        };
+        self.store.worktree_op_in_flight = true;
+        cx.notify();
+
+        let task_id = wt.task_id.clone();
+        let branch = wt.branch.clone();
+        let wt_path = resolve_existing_dir(&wt.path).unwrap_or_else(|| repo_dir.join(&wt.path));
+        let rt = self.store.runtime.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        rt.spawn_blocking(move || {
+            let res = if wt_path.exists() {
+                git_worktree_remove(&repo_dir, &wt_path)
+            } else {
+                Ok(())
+            };
+            let _ = tx.send(res);
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(result) = rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.worktree_op_in_flight = false;
+                    match result {
+                        Ok(()) => {
+                            this.store.remove_task_worktree_record(&thread_id, &task_id);
+                            this.refresh_live_git_diff(cx);
+                            this.store.push_toast(
+                                ToastLevel::Info,
+                                format!("Discarded task worktree ({branch})"),
+                                None,
+                            );
+                        }
+                        Err(err) => {
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                "Remove Task Worktree Failed",
+                                Some(err),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
 }

@@ -15,6 +15,7 @@ use super::comm::{
     SubagentCommHub, SubagentLifecycleEventKind, SubagentMessageKind, SubagentStatus,
     WaitSubagentResult,
 };
+use super::types::{RoomDispatcherSlot, RoomMemberDispatcher};
 
 /// Upper bound on `wait_subagent(timeout_secs=...)` to let leaders sleep cleanly through
 /// long-running background work while still waking immediately on completions or messages.
@@ -140,6 +141,34 @@ impl Tool for MessageLeaderTool {
 /// (live steering queue for Native; hard steering cancel+re-prompt on persistent session for ACP).
 pub(crate) struct SteerSubagentTool {
     pub(crate) comm_hub: Arc<SubagentCommHub>,
+    pub(crate) room_dispatcher: Option<Arc<dyn RoomMemberDispatcher>>,
+    pub(crate) room_dispatcher_slot: Option<RoomDispatcherSlot>,
+}
+
+impl SteerSubagentTool {
+    fn active_room_dispatcher(&self) -> Option<Arc<dyn RoomMemberDispatcher>> {
+        self.room_dispatcher_slot
+            .as_ref()
+            .and_then(|slot| slot.read().ok().and_then(|g| g.clone()))
+            .or_else(|| self.room_dispatcher.clone())
+    }
+
+    fn resolve_room_handle(
+        &self,
+        disp: &dyn RoomMemberDispatcher,
+        target: &str,
+    ) -> Option<String> {
+        let trimmed = target.trim();
+        let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+        if !stripped.is_empty() && disp.has_member(stripped) {
+            return Some(stripped.to_owned());
+        }
+        self.comm_hub
+            .snapshot(Some(trimmed))
+            .into_iter()
+            .find(|snap| snap.executor == "room_member" && disp.has_member(&snap.role))
+            .map(|snap| snap.role)
+    }
 }
 
 #[async_trait]
@@ -185,12 +214,45 @@ impl Tool for SteerSubagentTool {
             .and_then(Value::as_str)
             .ok_or_else(|| CoreError::tool("steer_subagent", "missing required string 'target'"))?;
         let cancel = args.get("cancel").and_then(Value::as_bool).unwrap_or(false);
+        let message_opt = args
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if !cancel && message_opt.is_none() {
+            return Err(CoreError::tool(
+                "steer_subagent",
+                "missing required string 'message'",
+            ));
+        }
+
+        if let Some(disp) = self.active_room_dispatcher()
+            && let Some(handle) = self.resolve_room_handle(disp.as_ref(), target)
+            && disp.steer_member(&handle, message_opt, cancel).await?
+        {
+            if cancel {
+                let payload = json!({
+                    "subagent_id": handle,
+                    "cancelled": true,
+                    "mode": "room_member_cancelled",
+                    "reason": message_opt,
+                });
+                return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
+                    .with_metadata("subagent_id", json!(handle))
+                    .with_metadata("cancelled", json!(true))
+                    .with_metadata("mode", json!("room_member_cancelled")));
+            }
+            let payload = json!({
+                "subagent_id": handle,
+                "role": handle,
+                "mode": "room_member_steering",
+            });
+            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
+                .with_metadata("subagent_id", json!(handle))
+                .with_metadata("mode", json!("room_member_steering")));
+        }
+
         if cancel {
-            let reason = args
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
             let Some(cancelled_id) = self.comm_hub.cancel_subagent(target) else {
                 return Err(CoreError::NotFound(format!(
                     "no running subagent matching '{target}'"
@@ -200,19 +262,16 @@ impl Tool for SteerSubagentTool {
                 "subagent_id": cancelled_id,
                 "cancelled": true,
                 "mode": "cancelled",
-                "reason": reason,
+                "reason": message_opt,
             });
             return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
                 .with_metadata("subagent_id", json!(cancelled_id))
                 .with_metadata("cancelled", json!(true))
                 .with_metadata("mode", json!("cancelled")));
         }
-        let message = args
-            .get("message")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                CoreError::tool("steer_subagent", "missing required string 'message'")
-            })?;
+        let message = message_opt.ok_or_else(|| {
+            CoreError::tool("steer_subagent", "missing required string 'message'")
+        })?;
         let res = self
             .comm_hub
             .steer_subagent(target, message, "leader")

@@ -34,6 +34,11 @@ fn default_workspace_strategy() -> String {
     "local".to_owned()
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Project summary exposed to remote mobile/browser clients for thread creation and grouping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteProjectSummary {
@@ -97,6 +102,8 @@ pub struct RemoteThreadSummary {
     pub task_done: usize,
     #[serde(default)]
     pub task_total: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub participant_count: usize,
 }
 
 /// One tool step inside an assistant turn projected for mobile/browser rendering.
@@ -155,6 +162,8 @@ pub enum RemoteTimelineItem {
         cached_tokens: u64,
         #[serde(default)]
         cost_usd: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant_handle: Option<String>,
     },
     ApprovalCard {
         id: String,
@@ -166,6 +175,8 @@ pub enum RemoteTimelineItem {
         supports_session: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolution: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant_handle: Option<String>,
     },
     AskUserCard {
         id: String,
@@ -175,6 +186,8 @@ pub enum RemoteTimelineItem {
         selected_ids: Vec<String>,
         custom_note: String,
         submitted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant_handle: Option<String>,
     },
     ProposedPlanCard {
         id: String,
@@ -264,6 +277,8 @@ pub struct RemoteThreadSnapshot {
     pub queued_messages: Vec<RemoteQueuedMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_suggestion: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_members: Vec<crate::local_session::RoomMemberSpec>,
 }
 
 /// Parameters for creating a new Desktop thread remotely.
@@ -539,6 +554,15 @@ pub trait RemoteWorkspaceBridge: Send + Sync + 'static {
         _chips: Vec<RemoteContextChip>,
     ) -> DaemonResult<()> {
         self.send_prompt(thread_id, prompt).await
+    }
+    async fn send_prompt_with_targets(
+        &self,
+        thread_id: &str,
+        prompt: String,
+        chips: Vec<RemoteContextChip>,
+        _target_member_ids: Vec<String>,
+    ) -> DaemonResult<()> {
+        self.send_prompt_with_chips(thread_id, prompt, chips).await
     }
     async fn resolve_approval(
         &self,

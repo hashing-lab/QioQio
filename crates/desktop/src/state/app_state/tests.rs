@@ -652,6 +652,7 @@ fn projection_recovery_backfills_runtime_committed_compaction_after_sqlite_failu
             text: "Original user message must survive".to_owned(),
             chips: Vec::new(),
             timestamp: "10:00".to_owned(),
+            target_member_handles: Vec::new(),
         },
     );
     {

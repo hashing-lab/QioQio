@@ -313,7 +313,11 @@ impl Render for DesktopShell {
         let right_dock_open = store.right_dock_open;
         let show_dev_tools = store.is_dev_mode();
         let right_dock_tab = match store.right_dock_tab {
-            RightDockTab::ChildConversation if store.selected_child().is_none() => RightDockTab::Files,
+            RightDockTab::ChildConversation
+                if store.selected_child().is_none() && store.active_room_inspector().is_none() =>
+            {
+                RightDockTab::Files
+            }
             RightDockTab::DevPanel if !show_dev_tools => RightDockTab::SurfacePicker,
             tab => tab,
         };
@@ -326,6 +330,8 @@ impl Render for DesktopShell {
         let dock_review_expanded = expanded_dock.is_some();
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
+        let room_member_modal = store.room_member_modal.clone();
+        let active_thread_id = store.active_thread_id.clone();
         let is_empty_thread = store.active_timeline().is_empty();
         let toasts = store.toasts.clone();
 
@@ -352,6 +358,22 @@ impl Render for DesktopShell {
 
         let radii = window_corner_radii(window, cx);
 
+        let room_modal_tracker =
+            window.use_keyed_state("room-modal-session-tracker", cx, |_, _| (false, 0u64));
+        let now_open = room_member_modal.is_some();
+        let (was_open, cur_seq) = *room_modal_tracker.read(cx);
+        let room_modal_gen = if now_open != was_open {
+            room_modal_tracker.update(cx, |(prev_open, seq), _| {
+                if now_open && !*prev_open {
+                    *seq = seq.wrapping_add(1);
+                }
+                *prev_open = now_open;
+                *seq
+            })
+        } else {
+            cur_seq
+        };
+
         let right_dock = self.render_right_dock(
             RightDockFrame {
                 right_dock_tab,
@@ -369,13 +391,16 @@ impl Render for DesktopShell {
         );
 
         let workspace_visible = primary_mode == PrimaryMode::Workspace && !dock_review_expanded;
+        let member_strip = workspace_visible
+            .then(|| crate::ui::room::render_member_strip(&self.app_state, &palette, window, cx))
+            .flatten();
         let now = std::time::Instant::now();
         let reduced = cx.reduce_motion();
         let [sidebar, terminal, timeline] = &mut self.panel_motion;
         let sidebar_alpha = sidebar.sample(sidebar_open.then_some("sidebar"), now, reduced);
         let terminal_alpha = terminal.sample((workspace_visible && terminal_open).then_some("terminal"), now, reduced);
         let timeline_alpha = timeline.sample(
-            store.active_thread_id.as_deref().filter(|_| workspace_visible && !is_empty_thread),
+            active_thread_id.as_deref().filter(|_| workspace_visible && !is_empty_thread),
             now,
             reduced,
         );
@@ -493,6 +518,20 @@ impl Render for DesktopShell {
                 ))
         };
 
+        let chat_pane: gpui_kit::AnyElement = if let Some(strip) = member_strip {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .h_full()
+                .overflow_hidden()
+                .child(strip)
+                .child(chat_pane)
+                .into_any_element()
+        } else {
+            chat_pane.into_any_element()
+        };
+
         let workspace_center: gpui_kit::AnyElement = if terminal_open {
             v_resizable("ws-chat-terminal-split")
                 .child(resizable_panel().child(chat_pane))
@@ -515,7 +554,7 @@ impl Render for DesktopShell {
                 )
                 .into_any_element()
         } else {
-            chat_pane.into_any_element()
+            chat_pane
         };
 
         let primary_surface: gpui_kit::AnyElement = match primary_mode {
@@ -838,6 +877,17 @@ impl Render for DesktopShell {
             .text_color(palette.text_primary)
             .track_focus(&self.focus_handle)
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && this.app_state.read(cx).store.room_member_modal.is_some()
+                {
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.close_room_member_modal();
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            }))
             .key_context("DesktopShell");
         let root_shell = with_shell_actions(root_shell, dock_review_expanded, cx)
             .when(unified_top, |this| {
@@ -865,6 +915,16 @@ impl Render for DesktopShell {
             window,
             cx,
         )
+        .when_some(room_member_modal, |this, modal| {
+            this.child(crate::ui::room::render_room_member_modal(
+                &self.app_state,
+                &modal,
+                room_modal_gen,
+                &palette,
+                window,
+                cx,
+            ))
+        })
         // Mode-aware Floating Toast Stack (top-center of chat pane in Workspace, bottom-right on Secondary views)
         .when(!toasts.is_empty(), |this| {
             let win_insets = gpui_kit::component::window_paddings(window);

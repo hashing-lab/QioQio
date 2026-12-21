@@ -17,6 +17,24 @@ pub fn spawn_live_harness_turn_in_mode(
     spawn_local_harness_action(rt, req, mode, LocalSessionAction::Turn { prompt })
 }
 
+pub fn spawn_room_session(
+    rt: &Arc<tokio::runtime::Runtime>,
+    req: LiveTurnRequest,
+    mode: WorkMode,
+    members: Vec<RoomMemberSpec>,
+    default_target_member_id: Option<String>,
+) -> (LiveTurnHandle, mpsc::UnboundedReceiver<LiveTurnEvent>) {
+    spawn_local_harness_action(
+        rt,
+        req,
+        mode,
+        LocalSessionAction::RoomSession {
+            members,
+            default_target_member_id,
+        },
+    )
+}
+
 pub fn spawn_local_harness_action(
     rt: &Arc<tokio::runtime::Runtime>,
     req: LiveTurnRequest,
@@ -26,10 +44,12 @@ pub fn spawn_local_harness_action(
     let (input, input_rx) = mpsc::unbounded_channel();
     let (tx, rx) = mpsc::unbounded_channel();
     let is_turn = matches!(action, LocalSessionAction::Turn { .. });
+    let is_room = matches!(action, LocalSessionAction::RoomSession { .. });
     let handle = LiveTurnHandle {
         input,
         turn_id: req.turn_id.clone(),
         is_turn,
+        is_room,
     };
     rt.spawn(async move {
         let thread_id = req.thread_id.clone();
@@ -153,6 +173,7 @@ async fn run_host(
         out
     });
     let is_turn = matches!(action, LocalSessionAction::Turn { .. });
+    let is_room = matches!(action, LocalSessionAction::RoomSession { .. });
     let start = LocalSessionStart {
         work_mode: match mode {
             WorkMode::Act => LocalWorkMode::Act,
@@ -171,8 +192,12 @@ async fn run_host(
     loop {
         tokio::select! {
             command = input.recv(), if start_sent && cancelled_at.is_none() => {
-                let command = command.unwrap_or(LocalSessionInput::Cancel);
-                if matches!(command, LocalSessionInput::Cancel) {
+                let command = command.unwrap_or(if is_room {
+                    LocalSessionInput::RoomClose
+                } else {
+                    LocalSessionInput::Cancel
+                });
+                if matches!(command, LocalSessionInput::Cancel | LocalSessionInput::RoomClose) {
                     cancelled_at = Some(tokio::time::Instant::now() + Duration::from_secs(3));
                 }
                 if write_frame(&mut stdin, &command).await.is_err() {
@@ -189,6 +214,25 @@ async fn run_host(
                     if matches!(output, LocalSessionOutput::LocalDone) {
                         saw_done = true;
                         break;
+                    }
+                    if let LocalSessionOutput::RoomMemberStream {
+                        member_id: _,
+                        turn_id: member_turn_id,
+                        payload,
+                    } = output
+                    {
+                        if cancelled_at.is_none()
+                            && let Some(event) = decode_room_member_stream(
+                                &req.thread_id,
+                                &member_turn_id,
+                                &payload,
+                            )
+                            && !matches!(event, LiveTurnEvent::TurnComplete { .. })
+                        {
+                            tx.send(event)
+                                .map_err(|_| "Desktop session receiver closed".to_owned())?;
+                        }
+                        continue;
                     }
                     if cancelled_at.is_none() {
                         // A status is emitted before the first tool runs. Only bind real

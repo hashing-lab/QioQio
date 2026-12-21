@@ -26,9 +26,11 @@ mod tests;
 mod tests_batch2;
 #[cfg(test)]
 mod tests_m1a;
+#[cfg(test)]
+mod tests_room_dispatch;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -115,11 +117,12 @@ pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
     CtfVerificationOutcome, DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP, DEFAULT_MAX_FRONTIER_SLOTS,
     MultiAgentOrchestratorConfig, NativeSubagentRuntime, OrchestrationRequest, OrchestrationResult,
-    OrchestrationTopology, OrchestratorRuntimeOptions, PLUGIN_ID, RosterExecutionRequest,
-    RosterExecutionResult, SliceLayoutConfig, SubagentMuxTemplate, SubtaskSpec, TeamRosterPreset,
-    WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
+    OrchestrationTopology, OrchestratorRuntimeOptions, PLUGIN_ID, RoomMemberDispatcher,
+    RosterExecutionRequest, RosterExecutionResult, SliceLayoutConfig, SubagentMuxTemplate,
+    SubtaskSpec, TeamRosterPreset, WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
 };
 
+use types::RoomDispatcherSlot;
 use comm_tools::{SteerSubagentTool, WaitSubagentTool};
 use delegate::ConcurrencyGate;
 use rosters::run_roster_preset;
@@ -134,6 +137,7 @@ pub struct MultiAgentOrchestratorPlugin {
     event_emit_lock: Arc<AsyncMutex<()>>,
     runtime_options: OrchestratorRuntimeOptions,
     comm_hub: Arc<SubagentCommHub>,
+    room_dispatcher_slot: RoomDispatcherSlot,
 }
 
 impl MultiAgentOrchestratorPlugin {
@@ -162,14 +166,41 @@ impl MultiAgentOrchestratorPlugin {
             event_emit_lock: Arc::new(AsyncMutex::new(())),
             runtime_options: OrchestratorRuntimeOptions::default(),
             comm_hub,
+            room_dispatcher_slot: Arc::new(StdRwLock::new(None)),
         }
     }
 
     pub fn with_runtime_options(mut self, options: OrchestratorRuntimeOptions) -> Self {
         self.comm_hub
             .set_parent_session(options.parent_session.clone());
+        if let Ok(mut guard) = self.room_dispatcher_slot.write() {
+            *guard = options.room_dispatcher.clone();
+        }
         self.runtime_options = options;
         self
+    }
+
+    pub fn with_room_dispatcher(mut self, dispatcher: Arc<dyn RoomMemberDispatcher>) -> Self {
+        if let Ok(mut guard) = self.room_dispatcher_slot.write() {
+            *guard = Some(Arc::clone(&dispatcher));
+        }
+        self.runtime_options.room_dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Dynamically binds or clears the room dispatcher on an already-mounted Lead plugin.
+    pub fn set_room_dispatcher(&self, dispatcher: Option<Arc<dyn RoomMemberDispatcher>>) {
+        if let Ok(mut guard) = self.room_dispatcher_slot.write() {
+            *guard = dispatcher;
+        }
+    }
+
+    fn current_room_dispatcher(&self) -> Option<Arc<dyn RoomMemberDispatcher>> {
+        self.room_dispatcher_slot
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.runtime_options.room_dispatcher.clone())
     }
 
     pub fn with_rate_limit_tracker(mut self, tracker: Arc<RateLimitTracker>) -> Self {
@@ -270,6 +301,7 @@ impl MultiAgentOrchestratorPlugin {
             self.runtime_options.clone(),
         )
         .with_comm_hub(Arc::clone(&self.comm_hub))
+        .with_room_dispatcher_slot(Arc::clone(&self.room_dispatcher_slot))
     }
 
     fn build_gate(&self) -> ConcurrencyGate {
@@ -346,16 +378,20 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
             }),
         ];
         if self.runtime_options.expose_spawn_subagent_tool {
+            let active_room_dispatcher = self.current_room_dispatcher();
             list.push(Arc::new(
                 SpawnSubagentTool::new(self.subagent_delegate())
                     .with_caps(
                         self.runtime_options.subagent_max_steps,
                         self.runtime_options.subagent_max_token_budget_pct,
                     )
-                    .with_max_wall_secs_cap(self.runtime_options.default_hypothesis_timeout_secs),
+                    .with_max_wall_secs_cap(self.runtime_options.default_hypothesis_timeout_secs)
+                    .with_room_isolation(active_room_dispatcher.is_some()),
             ));
             list.push(Arc::new(SteerSubagentTool {
                 comm_hub: Arc::clone(&self.comm_hub),
+                room_dispatcher: active_room_dispatcher,
+                room_dispatcher_slot: Some(Arc::clone(&self.room_dispatcher_slot)),
             }));
             list.push(Arc::new(WaitSubagentTool {
                 comm_hub: Arc::clone(&self.comm_hub),
@@ -393,6 +429,20 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
                 ));
             }
             model_ctx.messages.push(ChatMessage::user(lines.join("\n")));
+        }
+        if let Some(disp) = self.current_room_dispatcher() {
+            let summary = disp.members_summary();
+            let trimmed = summary.trim();
+            if !trimmed.is_empty() {
+                let block = format!(
+                    "<room_members>\n{trimmed}\n\
+Writing `@<handle>` in plain text does NOT wake up a room member — always invoke named room members via `spawn_subagent(roster_role=\"<handle>\", background=true, isolation=\"shared\"|\"worktree\", task=...)`.\n\
+Wait on completions via `wait_subagent(wait_any=true)` and steer or cancel via `steer_subagent(target=\"<handle>\", ...)`.\n\
+Omit `roster_role` (or use an unnamed role) for private ephemeral subagents.\n\
+</room_members>"
+                );
+                crate::m02_progressive_skills::append_ephemeral_tail(model_ctx.messages, &[block]);
+            }
         }
         if !self.config.multi_agent_projection {
             return Ok(HookDecision::Continue);

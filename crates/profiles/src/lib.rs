@@ -5,6 +5,7 @@ pub mod error;
 pub mod loader;
 pub mod recommender;
 pub mod schema;
+pub mod team_presets;
 
 pub use adaptive::{
     AdaptiveComplexityTier, AdaptivePluginPlan, HEAVY_COORDINATION_PLUGINS,
@@ -38,6 +39,11 @@ pub use schema::{
     SpinDetectorOverrideSpec, SpinMode, SurfaceCanonicalizationMode, TopologyKind, UserAuxConfig,
     WatermarkUnit, WebResearchToolsConfig, model_pattern_matches, resolve_merged_model_override,
     select_model_override,
+};
+pub use team_presets::{
+    TEAM_PRESETS_FILENAME, TeamPresetMemberSpec, TeamPresetSpec, TeamPresetsFile,
+    builtin_team_presets, load_team_presets, normalize_member_handle, parse_team_presets_toml,
+    validate_team_preset,
 };
 
 pub use qioqio_core::{

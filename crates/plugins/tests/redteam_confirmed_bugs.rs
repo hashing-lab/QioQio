@@ -554,6 +554,7 @@ impl Gate {
                         resume_subagent_id: None,
                         branch_group_id: None,
                         cancel_siblings_on_success: false,
+                        isolation: Default::default(),
                     },
                 )
                 .await

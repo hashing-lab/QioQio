@@ -44,6 +44,7 @@ pub mod plain_slash;
 pub mod plan_lease;
 pub mod review;
 pub mod rewind;
+mod room_host;
 pub mod seed;
 mod seed_parse;
 pub mod session_manage;

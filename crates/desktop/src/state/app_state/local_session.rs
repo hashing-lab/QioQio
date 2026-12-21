@@ -72,6 +72,85 @@ impl DesktopStore {
                     self.record_child_receipt(thread_id, &turn_id, &session_id, &request_id, delivery);
                 }
             }
+            LocalSessionOutput::RoomReady {
+                members,
+                latest_seq,
+            } => {
+                self.apply_room_ready(thread_id, members, latest_seq);
+            }
+            LocalSessionOutput::RoomMemberStatus {
+                member_id,
+                handle,
+                state,
+                active_tool,
+                turn_id,
+            } => {
+                self.apply_room_member_status(
+                    thread_id,
+                    member_id,
+                    handle,
+                    state,
+                    active_tool,
+                    turn_id,
+                );
+            }
+            LocalSessionOutput::RoomMemberTurnStarted {
+                member_id,
+                handle,
+                turn_id,
+                request_id,
+                task_worktree,
+                private,
+            } => {
+                self.apply_room_member_turn_started(
+                    thread_id,
+                    member_id,
+                    handle,
+                    turn_id,
+                    request_id,
+                    task_worktree,
+                    private,
+                );
+            }
+            LocalSessionOutput::RoomMemberStream {
+                member_id: _,
+                turn_id,
+                payload,
+            } => {
+                if let Some(event) =
+                    crate::state::live_turn::decode_room_member_stream(thread_id, &turn_id, &payload)
+                    && !matches!(event, LiveTurnEvent::TurnComplete { .. })
+                {
+                    self.apply_live_turn_event(event);
+                }
+            }
+            LocalSessionOutput::RoomMemberTurnFinished {
+                member_id,
+                handle,
+                turn_id,
+                final_text,
+                tokens_in,
+                tokens_out,
+                error,
+                task_worktree,
+                private,
+            } => {
+                self.apply_room_member_turn_finished(
+                    thread_id,
+                    member_id,
+                    handle,
+                    turn_id,
+                    final_text,
+                    tokens_in,
+                    tokens_out,
+                    error,
+                    task_worktree,
+                    private,
+                );
+            }
+            LocalSessionOutput::RoomFeedAppended { entry } => {
+                self.apply_room_feed_appended(thread_id, entry);
+            }
             LocalSessionOutput::LocalDone => {}
         }
     }
@@ -79,6 +158,12 @@ impl DesktopStore {
     fn register_local_approval(&mut self, thread_id: &str, approval: LocalApproval) {
         let id = approval.id.clone();
         let requires_approval = approval.allow_once_choice.is_some();
+        let participant = self.room_participant_tag(
+            thread_id,
+            approval.member_id.as_deref(),
+            approval.member_handle.as_deref(),
+        );
+        let member_id = approval.member_id.clone();
         let item = if requires_approval {
             TimelineItem::ApprovalCard {
                 id: id.clone(),
@@ -102,6 +187,7 @@ impl DesktopStore {
                     String::new()
                 },
                 resolution: None,
+                participant,
             }
         } else {
             TimelineItem::AskUserCard {
@@ -125,10 +211,22 @@ impl DesktopStore {
                     .collect(),
                 custom_note: String::new(),
                 submitted: false,
+                participant,
             }
         };
         self.local_approvals
             .insert(id, (thread_id.to_owned(), approval));
+        if let Some(mid) = member_id {
+            let view = self
+                .room_member_runtime
+                .entry((thread_id.to_owned(), mid))
+                .or_default();
+            view.state = if requires_approval {
+                RoomMemberState::PendingApproval
+            } else {
+                RoomMemberState::WaitingUserInput
+            };
+        }
         self.timelines
             .entry(thread_id.to_owned())
             .or_default()
@@ -194,7 +292,7 @@ impl DesktopStore {
     }
 
     fn close_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
-        let Some((thread_id, _)) = self.local_approvals.remove(card_id) else {
+        let Some((thread_id, approval)) = self.local_approvals.remove(card_id) else {
             return;
         };
         if let Some(items) = self.timelines.get_mut(&thread_id) {
@@ -206,10 +304,38 @@ impl DesktopStore {
                 }
             }
         }
+        if let Some(mid) = approval.member_id {
+            let mut remaining_state: Option<RoomMemberState> = None;
+            for (owner, other) in self.local_approvals.values() {
+                if owner == &thread_id && other.member_id.as_deref() == Some(mid.as_str()) {
+                    if other.allow_once_choice.is_some() {
+                        remaining_state = Some(RoomMemberState::PendingApproval);
+                        break;
+                    }
+                    remaining_state = Some(RoomMemberState::WaitingUserInput);
+                }
+            }
+            if let Some(view) = self
+                .room_member_runtime
+                .get_mut(&(thread_id.clone(), mid))
+            {
+                view.state = remaining_state.unwrap_or_else(|| {
+                    if view.active_turn_id.is_some() {
+                        RoomMemberState::RunningTools
+                    } else {
+                        RoomMemberState::Idle
+                    }
+                });
+            }
+        }
         self.refresh_local_approval_status(&thread_id);
     }
 
     fn refresh_local_approval_status(&mut self, thread_id: &str) {
+        if self.is_room_thread(thread_id) {
+            self.refresh_room_aggregate_status(thread_id);
+            return;
+        }
         let mut status = if self
             .local_sessions
             .get(thread_id)
@@ -239,13 +365,14 @@ impl DesktopStore {
     }
 
     pub(super) fn finish_local_session(&mut self, thread_id: &str, operation_id: &str) {
-        if !self
+        let Some(is_room) = self
             .local_sessions
             .get(thread_id)
-            .is_some_and(|handle| handle.turn_id == operation_id)
-        {
+            .filter(|handle| handle.turn_id == operation_id)
+            .map(|handle| handle.is_room)
+        else {
             return;
-        }
+        };
         self.disconnect_children(thread_id, operation_id);
         self.local_sessions.remove(thread_id);
         let pending: Vec<_> = self
@@ -256,6 +383,9 @@ impl DesktopStore {
             .collect();
         for id in pending {
             self.close_local_approval(&id, ApprovalDecision::Deny);
+        }
+        if is_room {
+            self.finish_room_runtime(thread_id);
         }
     }
 }

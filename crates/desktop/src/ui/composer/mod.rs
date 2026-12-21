@@ -256,6 +256,15 @@ pub fn render_composer(
     let inp_paste = composer_input.clone();
 
     let draft = composer_input.read(cx).value();
+    let room_ctx = store.active_thread().and_then(|t| {
+        let cfg = t.room_config.as_ref()?;
+        (cfg.participants.len() > 1).then(|| (t.id.clone(), cfg.clone()))
+    });
+    let is_room_thread = room_ctx.is_some();
+    let room_next_isolation = store.room_next_isolation;
+    let room_busy_steer_target = room_ctx.as_ref().and_then(|(tid, cfg)| {
+        crate::ui::room::resolve_room_busy_steer_target(store, tid, cfg, &draft)
+    });
     let can_send = !draft.trim().is_empty() || !chips.is_empty();
     let ghost_suggestion = if draft.is_empty() && chips.is_empty() && !is_working && popup.is_none() {
         store.active_composer_next_suggestion().map(ToOwned::to_owned)
@@ -266,16 +275,23 @@ pub fn render_composer(
     let inp_ghost_focus = composer_input.clone();
     let inp_ghost_accept = composer_input.clone();
     // Slash commands can execute immediately; don't advertise them as queued messages.
+    // Multi-agent rooms never block or queue behind busy siblings.
+    let single_agent_working = !is_room_thread && is_working;
     let can_queue = can_send && !draft.trim_start().starts_with('/');
-    let can_steer = is_working
+    let can_steer = single_agent_working
         && !compacting_active_thread
         && !draft.trim().is_empty()
         && !draft.trim_start().starts_with('/');
-    let queue_followup = can_queue && (is_working || compacting_active_thread);
-    let send_label = if queue_followup {
-        tr(locale, "Queue follow-up", "排队发送")
+    let queue_followup = !is_room_thread && can_queue && (is_working || compacting_active_thread);
+    let send_label = if let Some(ref handle) = room_busy_steer_target {
+        match locale {
+            Locale::EnUs => format!("Steer @{handle}"),
+            Locale::ZhCn => format!("插话纠偏 @{handle}"),
+        }
+    } else if queue_followup {
+        tr(locale, "Queue follow-up", "排队发送").to_owned()
     } else {
-        t(locale, UiText::ComposerSend)
+        t(locale, UiText::ComposerSend).to_owned()
     };
     let send_tip = format!("{send_label} ({})", tr(locale, "Enter", "回车"));
     let stop_tip = t(locale, UiText::ComposerStop);
@@ -338,6 +354,19 @@ pub fn render_composer(
         locale,
         cx,
     );
+    let room_target_popover = room_ctx.as_ref().map(|(tid, cfg)| {
+        crate::ui::room::build_room_target_popover(
+            app_state,
+            tid.clone(),
+            cfg.clone(),
+            &draft,
+            locale,
+            *palette,
+        )
+    });
+    let room_worktree_toggle = is_room_thread.then(|| {
+        crate::ui::room::render_room_worktree_toggle(app_state, room_next_isolation, locale, palette)
+    });
     let ctx_ring_popover = build_context_ring_popover(
         app_state,
         composer_input,
@@ -774,8 +803,10 @@ pub fn render_composer(
                                                     .detach();
                                                 }),
                                         )
-                                        .child(backend_popover)
-                                        .child(mode_popover),
+                                        .when(!is_room_thread, |row| row.child(backend_popover))
+                                        .when_some(room_target_popover, gpui_kit::ParentElement::child)
+                                        .child(mode_popover)
+                                        .when_some(room_worktree_toggle, gpui_kit::ParentElement::child),
                                 )
                                 .child(
                                     h_flex()
@@ -785,8 +816,10 @@ pub fn render_composer(
                                         .justify_end()
                                         .items_center()
                                         .gap_1()
-                                        .child(model_popover)
-                                        .when_some(effort_popover, gpui_kit::ParentElement::child)
+                                        .when(!is_room_thread, |row| {
+                                            row.child(model_popover)
+                                                .when_some(effort_popover, gpui_kit::ParentElement::child)
+                                        })
                                         .child(ctx_ring_popover)
                                         .when(is_working, |row| {
                                             row.child(
@@ -846,13 +879,25 @@ pub fn render_composer(
                                                 }),
                                             )
                                         })
-                                        .when(!is_working || queue_followup, |row| {
-                                            let id = if is_working {
+                                        .when(!single_agent_working || queue_followup, |row| {
+                                            let is_room_steer = room_busy_steer_target.is_some();
+                                            let id = if is_room_steer {
+                                                "cmp-room-steer-send"
+                                            } else if single_agent_working {
                                                 "cmp-queue-btn"
                                             } else {
                                                 "cmp-send-circle"
                                             };
-                                            let button = if is_working {
+                                            let button = if is_room_steer {
+                                                action_button(
+                                                    id,
+                                                    tr(locale, "Steer", "插话纠偏"),
+                                                    ControlTone::Primary,
+                                                    ControlSize::Default,
+                                                    palette,
+                                                )
+                                                .icon(Icon::new(LucideIcon::Send))
+                                            } else if single_agent_working {
                                                 // Text makes the second action recognizable without hover.
                                                 action_button(
                                                     id,

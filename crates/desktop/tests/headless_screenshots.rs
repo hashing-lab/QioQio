@@ -301,6 +301,7 @@ fn seed_handoff_thread(store: &mut DesktopStore) {
             text: "继续补充集成测试覆盖。".into(),
             timestamp: "10:31".into(),
             chips: vec![],
+            target_member_handles: Vec::new(),
         });
 }
 
@@ -2214,11 +2215,14 @@ fn capture_headless_showcase_screenshots() {
                         text: "hi".to_owned(),
                         chips: Vec::new(),
                         timestamp: "18:30".to_owned(),
+                        target_member_handles: Vec::new(),
                     },
                     qioqio_desktop::domain::TimelineItem::AssistantTurn {
                         id: "t-shot-wait".to_owned(),
                         model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                         agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        participant: None,
+                        task_worktree_id: None,
                         thinking: None,
                         work_log: Vec::new(),
                         work_log_collapsed: false,
@@ -2249,11 +2253,14 @@ fn capture_headless_showcase_screenshots() {
                         text: "hi".to_owned(),
                         chips: Vec::new(),
                         timestamp: "18:30".to_owned(),
+                        target_member_handles: Vec::new(),
                     },
                     qioqio_desktop::domain::TimelineItem::AssistantTurn {
                         id: "t-shot-1".to_owned(),
                         model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                         agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        participant: None,
+                        task_worktree_id: None,
                         thinking: Some(qioqio_desktop::domain::ThinkingBlock {
                             text: "正在思考...".to_owned(),
                             duration_ms: 0,
@@ -2276,11 +2283,14 @@ fn capture_headless_showcase_screenshots() {
                         text: "what's the time".to_owned(),
                         chips: Vec::new(),
                         timestamp: "18:31".to_owned(),
+                        target_member_handles: Vec::new(),
                     },
                     qioqio_desktop::domain::TimelineItem::AssistantTurn {
                         id: "t-shot-2".to_owned(),
                         model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                         agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        participant: None,
+                        task_worktree_id: None,
                         thinking: Some(qioqio_desktop::domain::ThinkingBlock {
                             text: "正在思考...The user asks \"what's the time\". The simplest way to answer is to run the `date` command. Let me do that.".to_owned(),
                             duration_ms: 1_240,
@@ -2332,12 +2342,15 @@ fn capture_headless_showcase_screenshots() {
                         text: "运行桌面端单元测试和 QA 回归套件".to_owned(),
                         chips: Vec::new(),
                         timestamp: "19:52".to_owned(),
+                        target_member_handles: Vec::new(),
                     },
                     TimelineItem::AssistantTurn {
                         id: "t-td-1".to_owned(),
                         model_id: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash"
                             .to_owned(),
                         agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        participant: None,
+                        task_worktree_id: None,
                         thinking: Some(ThinkingBlock {
                             text: "Split suites so each target reports timing independently."
                                 .to_owned(),
@@ -2562,11 +2575,14 @@ fn capture_headless_showcase_screenshots() {
                         text: "list file".to_owned(),
                         chips: Vec::new(),
                         timestamp: "20:45".to_owned(),
+                        target_member_handles: Vec::new(),
                     },
                     TimelineItem::AssistantTurn {
                         id: "t-qc-1".to_owned(),
                         model_id: "account:bigmodel-individual-coding-plan\\GLM-5.4".to_owned(),
                         agent_backend: Some(AgentBackend::AcpZcode),
+                        participant: None,
+                        task_worktree_id: None,
                         thinking: None,
                         work_log: vec![WorkLogEntry {
                             id: "e-ls".to_owned(),

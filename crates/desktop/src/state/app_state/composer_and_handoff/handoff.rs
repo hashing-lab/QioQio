@@ -182,6 +182,8 @@ impl DesktopStore {
             id: turn_id.clone(),
             model_id,
             agent_backend: Some(req.to_backend),
+            participant: None,
+            task_worktree_id: None,
             thinking: None,
             work_log: Vec::new(),
             work_log_collapsed: false,

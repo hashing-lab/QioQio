@@ -179,6 +179,28 @@ pub trait AcpSubagentDelegate: Send + Sync {
     ) -> CoreResult<SubagentOutcome>;
 }
 
+/// Optional dual-tier bridge allowing M11's Lead orchestrator to dispatch and steer
+/// persistent named Multi-Agent Room members via the existing `spawn_subagent` /
+/// `steer_subagent` / `wait_subagent` tools without introducing duplicate tool specs.
+#[async_trait]
+pub trait RoomMemberDispatcher: Send + Sync {
+    fn has_member(&self, handle_or_role: &str) -> bool;
+    fn members_summary(&self) -> String;
+    async fn dispatch_member(
+        &self,
+        handle: &str,
+        req: &SubagentRequest,
+    ) -> CoreResult<SubagentOutcome>;
+    async fn steer_member(
+        &self,
+        handle: &str,
+        message: Option<&str>,
+        cancel: bool,
+    ) -> CoreResult<bool>;
+}
+
+pub(crate) type RoomDispatcherSlot = Arc<RwLock<Option<Arc<dyn RoomMemberDispatcher>>>>;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtfCandidateDeliverable {
     pub name: String,
@@ -328,6 +350,7 @@ pub struct OrchestratorRuntimeOptions {
     pub pacing_board: Option<Arc<CampaignPacingBoard>>,
     pub native_runtime: Option<NativeSubagentRuntime>,
     pub acp_delegate: Option<Arc<dyn AcpSubagentDelegate>>,
+    pub room_dispatcher: Option<Arc<dyn RoomMemberDispatcher>>,
     pub devils_advocate: Option<Arc<dyn DevilsAdvocateVerifier>>,
     pub sandbox_provider: Option<Arc<dyn SandboxProvider>>,
     pub parent_session: Option<Arc<dyn SessionState>>,
@@ -371,6 +394,7 @@ impl Default for OrchestratorRuntimeOptions {
             pacing_board: None,
             native_runtime: None,
             acp_delegate: None,
+            room_dispatcher: None,
             devils_advocate: None,
             sandbox_provider: None,
             parent_session: None,
@@ -471,6 +495,11 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_acp_delegate(mut self, delegate: Arc<dyn AcpSubagentDelegate>) -> Self {
         self.acp_delegate = Some(delegate);
+        self
+    }
+
+    pub fn with_room_dispatcher(mut self, dispatcher: Arc<dyn RoomMemberDispatcher>) -> Self {
+        self.room_dispatcher = Some(dispatcher);
         self
     }
 

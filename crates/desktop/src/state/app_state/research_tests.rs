@@ -111,6 +111,8 @@ fn mid_run_steering_note_records_without_interrupting_active_turn() {
             id: "turn-active".to_owned(),
             model_id: "deepseek-reasoner".to_owned(),
             agent_backend: None,
+            participant: None,
+            task_worktree_id: None,
             thinking: None,
             work_log: Vec::new(),
             work_log_collapsed: false,

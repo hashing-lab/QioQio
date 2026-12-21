@@ -8,7 +8,7 @@ use super::*;
 use crate::ui::composer::popup_items::{
     ComposerPopupItem, build_popup_items, commit_composer_popup_item,
 };
-use crate::ui::controls::{style_floating_bubble};
+use crate::ui::controls::{bubble_divider, bubble_section_heading, style_floating_bubble};
 
 /// Strict height cap for the entire autocomplete popover (header + scrollable list + footer).
 pub(crate) const COMPOSER_POPUP_MAX_HEIGHT: f32 = 292.0;
@@ -82,11 +82,17 @@ fn render_keycap_hint(key: &'static str, label: &'static str, palette: &DesktopP
 
 fn popup_header_meta(
     kind: ComposerPopupKind,
+    is_room: bool,
     has_real_files: bool,
     has_commits: bool,
     locale: Locale,
 ) -> (LucideIcon, &'static str, &'static str) {
     match kind {
+        ComposerPopupKind::MentionFile if is_room => (
+            LucideIcon::AtSign,
+            tr(locale, "Room Members & Files", "房间成员与文件"),
+            "@",
+        ),
         ComposerPopupKind::MentionFile => (
             LucideIcon::FileCode,
             if has_real_files {
@@ -163,7 +169,7 @@ fn render_popup_row(
     let inp_click = composer_input.clone();
     let item_for_click = item.clone();
 
-    let primary_is_mono = kind != ComposerPopupKind::MentionFile;
+    let primary_is_mono = kind != ComposerPopupKind::MentionFile || item.is_room_member;
     let primary_weight = if is_selected {
         FontWeight::SEMIBOLD
     } else {
@@ -388,6 +394,9 @@ pub(super) fn render_composer_popup(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let query = store.composer_popup_query.trim().to_owned();
+    let is_room = store
+        .active_thread()
+        .is_some_and(crate::domain::Thread::is_multi_agent_room);
     let has_real_files = !store.workspace_files.is_empty();
     let has_commits = !store.recent_git_commits.is_empty();
 
@@ -400,7 +409,7 @@ pub(super) fn render_composer_popup(
     };
 
     let (header_icon, header_title, trigger_sym) =
-        popup_header_meta(kind, has_real_files, has_commits, locale);
+        popup_header_meta(kind, is_room, has_real_files, has_commits, locale);
 
     let counter_text = if item_count == 0 {
         format!("0 / {}", catalog.total_available)
@@ -496,12 +505,17 @@ pub(super) fn render_composer_popup(
             )
             .into_any_element()
     } else {
+        let show_room_groups = kind == ComposerPopupKind::MentionFile
+            && catalog.items.iter().any(|item| item.is_room_member);
+        let first_file_idx = show_room_groups
+            .then(|| catalog.items.iter().position(|item| !item.is_room_member))
+            .flatten();
         let rows: Vec<AnyElement> = catalog
             .items
             .into_iter()
             .enumerate()
             .map(|(idx, item)| {
-                render_popup_row(
+                let row = render_popup_row(
                     idx,
                     idx == selected,
                     kind,
@@ -510,7 +524,31 @@ pub(super) fn render_composer_popup(
                     composer_input,
                     palette,
                     hints,
-                )
+                );
+                if show_room_groups && idx == 0 {
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.0))
+                        .child(bubble_section_heading(
+                            tr(locale, "Room Members", "房间成员"),
+                            palette,
+                        ))
+                        .child(row)
+                        .into_any_element()
+                } else if first_file_idx == Some(idx) {
+                    v_flex()
+                        .w_full()
+                        .gap(px(2.0))
+                        .child(bubble_divider(palette))
+                        .child(bubble_section_heading(
+                            tr(locale, "Workspace Files", "工作区文件"),
+                            palette,
+                        ))
+                        .child(row)
+                        .into_any_element()
+                } else {
+                    row
+                }
             })
             .collect();
 

@@ -41,7 +41,8 @@ pub use subagent::{
     DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,
     MAX_CONFIGURABLE_SUBAGENT_STEPS, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT,
     MAX_SUBAGENT_MAX_STEPS, MAX_SUBAGENT_TOKEN_BUDGET_PCT, SpawnSubagentTool, SubagentDelegate,
-    SubagentOutcome, SubagentRequest, SubagentStrategy, validate_subagent_executor,
+    SubagentIsolation, SubagentOutcome, SubagentRequest, SubagentStrategy,
+    validate_subagent_executor,
 };
 pub use test_guard::{
     TestTamperFinding, TestTamperKind, detect_apply_patch_test_tampering,

@@ -176,6 +176,11 @@ pub enum DiffScope {
     Uncommitted,
     Checkpoint(usize),
     BranchVsMain,
+    TaskWorktree {
+        task_id: String,
+        branch: String,
+        path: String,
+    },
 }
 
 impl DiffScope {
@@ -191,6 +196,19 @@ impl DiffScope {
                 Locale::ZhCn => format!("检查点 #{n}"),
             },
             Self::BranchVsMain => tr(locale, "Branch vs main", "分支与 main 差异").to_owned(),
+            Self::TaskWorktree {
+                task_id, branch, ..
+            } => {
+                let label = if branch.trim().is_empty() {
+                    task_id.as_str()
+                } else {
+                    branch.as_str()
+                };
+                match locale {
+                    Locale::EnUs => format!("Task · {label}"),
+                    Locale::ZhCn => format!("任务 · {label}"),
+                }
+            }
         }
     }
 }
@@ -573,9 +591,28 @@ pub struct Thread {
     /// `None` defers to timeline `switch_scenario` history, project `.qioqio/profile.toml`, or `"minimal"`.
     #[serde(default)]
     pub scenario_id: Option<String>,
+    /// Multi-agent Room configuration (`None` = standard single-agent thread).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_config: Option<super::RoomConfig>,
 }
 
 impl Thread {
+    /// Returns `true` when this thread is configured as a multi-agent Room.
+    #[must_use]
+    pub fn is_multi_agent_room(&self) -> bool {
+        self.room_config
+            .as_ref()
+            .is_some_and(|cfg| !cfg.participants.is_empty())
+    }
+
+    /// Returns the configured multi-agent Room participants (empty for single-agent threads).
+    #[must_use]
+    pub fn room_participants(&self) -> &[super::RoomParticipant] {
+        self.room_config
+            .as_ref()
+            .map_or(&[], |cfg| cfg.participants.as_slice())
+    }
+
     /// Localize the app-generated draft title without mutating its persisted sentinel.
     #[must_use]
     pub fn display_title(&self, locale: Locale) -> &str {
@@ -926,6 +963,8 @@ pub enum TimelineItem {
         text: String,
         chips: Vec<ContextChip>,
         timestamp: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_member_handles: Vec<String>,
     },
     /// Structured system-generated session handoff event emitted when switching Agent Runtimes
     /// mid-conversation (kept separate from authentic user messages; payload is collapsed by default).
@@ -951,6 +990,10 @@ pub enum TimelineItem {
         model_id: String,
         #[serde(default)]
         agent_backend: Option<crate::infra::service::AgentBackend>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant: Option<super::ParticipantTag>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_worktree_id: Option<String>,
         thinking: Option<ThinkingBlock>,
         work_log: Vec<WorkLogEntry>,
         work_log_collapsed: bool,
@@ -981,6 +1024,8 @@ pub enum TimelineItem {
         preview: String,
         reason: String,
         resolution: Option<ApprovalDecision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant: Option<super::ParticipantTag>,
     },
     AskUserCard {
         id: String,
@@ -990,6 +1035,8 @@ pub enum TimelineItem {
         selected_ids: Vec<String>,
         custom_note: String,
         submitted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant: Option<super::ParticipantTag>,
     },
     ProposedPlanCard {
         id: String,

@@ -24,7 +24,10 @@ use crate::m08_clean_critic::CitationVerifier;
 
 use super::super::comm::{LiveSubagentTransport, SubagentCommHub, SubagentStatus};
 use super::super::comm_tools::MessageLeaderTool;
-use super::super::types::{MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID};
+use super::super::types::{
+    MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID, RoomDispatcherSlot,
+    RoomMemberDispatcher,
+};
 use super::gate::ConcurrencyGate;
 use super::resume::{
     SubagentHistoryPlugin, open_subagent_persistent_log, update_subagent_meta_status,
@@ -101,6 +104,7 @@ pub struct OrchestratorSubagentDelegate {
     pub(super) options: OrchestratorRuntimeOptions,
     pub(super) gate: ConcurrencyGate,
     pub(super) comm_hub: Arc<SubagentCommHub>,
+    pub(super) room_dispatcher_slot: RoomDispatcherSlot,
 }
 
 impl OrchestratorSubagentDelegate {
@@ -121,6 +125,7 @@ impl OrchestratorSubagentDelegate {
             config.leader_to_subagent_steering,
             options.parent_session.clone(),
         ));
+        let room_dispatcher_slot = Arc::new(RwLock::new(options.room_dispatcher.clone()));
         Self {
             config,
             executor_registry,
@@ -128,12 +133,38 @@ impl OrchestratorSubagentDelegate {
             options,
             gate,
             comm_hub,
+            room_dispatcher_slot,
         }
     }
 
     pub fn with_comm_hub(mut self, comm_hub: Arc<SubagentCommHub>) -> Self {
         self.comm_hub = comm_hub;
         self
+    }
+
+    pub(crate) fn with_room_dispatcher_slot(mut self, slot: RoomDispatcherSlot) -> Self {
+        self.room_dispatcher_slot = slot;
+        self
+    }
+
+    fn resolve_room_member(
+        &self,
+        req: &SubagentRequest,
+    ) -> Option<(Arc<dyn RoomMemberDispatcher>, String)> {
+        let raw = req.roster_role.as_deref()?.trim();
+        let handle = raw.strip_prefix('@').unwrap_or(raw).trim();
+        if handle.is_empty() {
+            return None;
+        }
+        let dispatcher = self
+            .room_dispatcher_slot
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| self.options.room_dispatcher.clone())?;
+        dispatcher
+            .has_member(handle)
+            .then(|| (dispatcher, handle.to_owned()))
     }
 
     pub fn comm_hub(&self) -> Arc<SubagentCommHub> {
@@ -1184,6 +1215,24 @@ fn format_salvaged_summary(headline: String, salvaged: &SalvagedLogProgress) -> 
 #[async_trait]
 impl SubagentDelegate for OrchestratorSubagentDelegate {
     async fn spawn(&self, ctx: &ToolContext, req: SubagentRequest) -> CoreResult<SubagentOutcome> {
+        if let Some((dispatcher, handle)) = self.resolve_room_member(&req) {
+            if ctx.is_cancelled() {
+                return Ok(SubagentOutcome {
+                    summary: format!("Room member @{handle} dispatch cancelled before start."),
+                    evidence_event_ids: Vec::new(),
+                    file_line_refs: Vec::new(),
+                    used_steps: 0,
+                    used_tokens: 0,
+                    serialized_due_to_429: false,
+                    aborted: true,
+                    subagent_id: None,
+                    effective_model_tier: req.model_tier,
+                    frontier_slot_busy: false,
+                    branch_group_id: req.branch_group_id.clone(),
+                });
+            }
+            return dispatcher.dispatch_member(&handle, &req).await;
+        }
         let subagent_id = self.prepare_spawn_registration(&req)?;
         self.run_spawn_with_id(subagent_id, ctx, req).await
     }
@@ -1195,6 +1244,53 @@ impl SubagentDelegate for OrchestratorSubagentDelegate {
     ) -> CoreResult<String> {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
+        }
+        if let Some((dispatcher, handle)) = self.resolve_room_member(&req) {
+            let subagent_id = self.comm_hub.allocate_id(&handle);
+            let preview: String = req.task.chars().take(120).collect();
+            self.comm_hub.pre_register_pending(
+                subagent_id.clone(),
+                handle.clone(),
+                "room_member".to_owned(),
+                preview,
+            );
+            let comm_hub = Arc::clone(&self.comm_hub);
+            let bg_id = subagent_id.clone();
+            let bg_handle = handle.clone();
+            tokio::spawn(async move {
+                let mut finish_guard =
+                    SubagentFinishGuard::new(Arc::clone(&comm_hub), bg_id.clone());
+                match dispatcher.dispatch_member(&bg_handle, &req).await {
+                    Ok(mut outcome) => {
+                        if outcome.subagent_id.is_none() {
+                            outcome.subagent_id = Some(bg_id.clone());
+                        }
+                        let status = if outcome.aborted {
+                            SubagentStatus::Aborted
+                        } else {
+                            SubagentStatus::Completed
+                        };
+                        finish_guard.settle(status, Some(outcome));
+                    }
+                    Err(err) => {
+                        let salvaged = SubagentOutcome {
+                            summary: format!("Room member @{bg_handle} failed: {err}"),
+                            evidence_event_ids: Vec::new(),
+                            file_line_refs: Vec::new(),
+                            used_steps: 0,
+                            used_tokens: 0,
+                            serialized_due_to_429: false,
+                            aborted: true,
+                            subagent_id: Some(bg_id.clone()),
+                            effective_model_tier: req.model_tier,
+                            frontier_slot_busy: false,
+                            branch_group_id: req.branch_group_id.clone(),
+                        };
+                        finish_guard.settle(SubagentStatus::Failed, Some(salvaged));
+                    }
+                }
+            });
+            return Ok(subagent_id);
         }
         if ctx.read_only && req.strategy == SubagentStrategy::CompileExec {
             return Err(CoreError::SafetyViolation(

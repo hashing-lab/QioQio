@@ -1,4 +1,5 @@
 mod hunks;
+mod task_worktrees;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
@@ -54,6 +55,11 @@ pub fn render_diff_panel(
     let filter_q = store.diff_filter.trim().to_ascii_lowercase();
     let selected_id = store.selected_diff_file_id.clone();
     let highlighter = store.highlighter.clone();
+    let worktree_op_in_flight = store.worktree_op_in_flight;
+    let room_task_worktrees = store.active_thread().and_then(|t| {
+        let wts = t.room_config.as_ref()?.task_worktrees.clone();
+        (!wts.is_empty()).then(|| (t.id.clone(), wts))
+    });
 
     let latest_checkpoint = all_files.iter().filter_map(|f| f.checkpoint_turn).max();
     let mut scoped_files = all_files;
@@ -162,7 +168,10 @@ pub fn render_diff_panel(
                                                     .map(DiffScope::Checkpoint)
                                                     .unwrap_or(DiffScope::BranchVsMain),
                                                 DiffScope::Checkpoint(_) => DiffScope::BranchVsMain,
-                                                DiffScope::BranchVsMain => DiffScope::Uncommitted,
+                                                DiffScope::BranchVsMain
+                                                | DiffScope::TaskWorktree { .. } => {
+                                                    DiffScope::Uncommitted
+                                                }
                                             };
                                             cx.notify();
                                         });
@@ -262,6 +271,18 @@ pub fn render_diff_panel(
                         ),
                 ),
         )
+        // Task-scoped Room Worktrees switcher + Merge/Discard controls
+        .when_some(room_task_worktrees, |col, (tid, wts)| {
+            col.child(task_worktrees::render_task_worktrees_bar(
+                app_state,
+                tid,
+                wts,
+                &scope,
+                worktree_op_in_flight,
+                locale,
+                palette,
+            ))
+        })
         // Diff Filter Row
         .child(
             div()

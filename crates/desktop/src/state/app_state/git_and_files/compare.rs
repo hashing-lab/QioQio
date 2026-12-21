@@ -116,6 +116,7 @@ impl AppState {
                     .store
                     .active_thread()
                     .and_then(|t| t.scenario_id.clone()),
+                room_config: None,
             };
             let turn_model_id = thread.model_id.clone();
             let race_scenario_id = thread.scenario_id.clone();
@@ -129,11 +130,14 @@ impl AppState {
                     text: prompt.clone(),
                     chips: Vec::new(),
                     timestamp: now,
+                    target_member_handles: Vec::new(),
                 },
                 TimelineItem::AssistantTurn {
                     id: turn_id.clone(),
                     model_id: turn_model_id,
                     agent_backend: Some(backend),
+                    participant: None,
+                    task_worktree_id: None,
                     thinking: None,
                     work_log: Vec::new(),
                     work_log_collapsed: false,

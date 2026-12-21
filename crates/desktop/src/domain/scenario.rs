@@ -274,6 +274,7 @@ mod tests {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: scenario_id.map(str::to_owned),
+            room_config: None,
         }
     }
 
@@ -282,6 +283,8 @@ mod tests {
             id: "turn-1".into(),
             model_id: "claude-sonnet-4-5".into(),
             agent_backend: Some(crate::infra::service::AgentBackend::Native),
+            participant: None,
+            task_worktree_id: None,
             is_streaming: false,
             thinking: None,
             work_log: vec![WorkLogEntry {

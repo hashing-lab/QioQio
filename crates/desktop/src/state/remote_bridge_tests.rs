@@ -69,6 +69,7 @@ fn sync_from_store_projects_threads_approvals_scenario_and_deltas() {
             preview: String::new(),
             reason: "Force push".to_owned(),
             resolution: None,
+            participant: None,
         },
     );
     bridge.sync_from_store(&store);
@@ -408,6 +409,7 @@ fn remote_commands_never_hijack_desktop_focus_or_composer(cx: &mut gpui_kit::Tes
                 preview: String::new(),
                 reason: "test".to_owned(),
                 resolution: None,
+                participant: None,
             });
         state
             .store

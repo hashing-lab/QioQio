@@ -48,6 +48,8 @@ pub(super) fn render_user_message(
     id: &str,
     text: &str,
     chips: &[ContextChip],
+    target_member_handles: &[String],
+    room_config: Option<&RoomConfig>,
     project_root: Option<&str>,
     timestamp: &str,
     palette: &DesktopPalette,
@@ -69,6 +71,34 @@ pub(super) fn render_user_message(
         .w_full()
         .items_end()
         .gap_1()
+        .when(!target_member_handles.is_empty(), |col| {
+            col.child(
+                h_flex()
+                    .id(ElementId::Name(format!("usr-targets-{id}").into()))
+                    .w_full()
+                    .flex_wrap()
+                    .justify_end()
+                    .items_center()
+                    .gap_1()
+                    .children(target_member_handles.iter().enumerate().map(|(idx, handle)| {
+                        let tag = room_config
+                            .and_then(|cfg| cfg.participant_tag_by_handle(handle))
+                            .unwrap_or_else(|| ParticipantTag {
+                                member_id: handle.clone(),
+                                handle: handle.clone(),
+                                display_name: handle.clone(),
+                                accent_slot: participant_accent_slot(idx),
+                            });
+                        crate::ui::room::render_participant_badge(
+                            &tag,
+                            ElementId::Name(format!("usr-target-{id}-{handle}").into()),
+                            false,
+                            palette,
+                        )
+                    }))
+                    .test_support(),
+            )
+        })
         .child(
             // Row wrapper ensures Taffy resolves the bubble's clamped width on the main axis
             // BEFORE measuring wrapped `TextView::markdown` height on the cross axis (prevents
@@ -777,6 +807,10 @@ pub(super) fn render_assistant_turn(
     id: &str,
     model_id: &str,
     agent_backend: Option<AgentBackend>,
+    participant: Option<&ParticipantTag>,
+    task_worktree_id: Option<&str>,
+    active_thread_id: Option<&str>,
+    room_config: Option<&RoomConfig>,
     thinking: Option<ThinkingBlock>,
     work_log: Vec<WorkLogEntry>,
     work_log_collapsed: bool,
@@ -848,11 +882,91 @@ pub(super) fn render_assistant_turn(
     let show_stream_cursor =
         show_working_state && !waiting_first_chunk && !active_thinking && !active_tool_running;
 
+    let participant_header = participant.map(|tag| {
+        let wt_pill = task_worktree_id.map(|wt_id| {
+            let wt_label = room_config
+                .and_then(|cfg| cfg.task_worktrees.iter().find(|w| w.task_id == wt_id))
+                .map(|w| {
+                    if w.branch.trim().is_empty() {
+                        w.task_id.clone()
+                    } else {
+                        w.branch.clone()
+                    }
+                })
+                .unwrap_or_else(|| wt_id.to_owned());
+            (wt_id.to_owned(), wt_label)
+        });
+        let st_wt = app_state.clone();
+        let tid_wt = active_thread_id.map(str::to_owned);
+        h_flex()
+            .id(ElementId::Name(format!("asst-participant-hdr-{id}").into()))
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .pb_0p5()
+            .when_some(agent_backend, |row, backend| {
+                row.child(render_agent_runtime_icon(
+                    backend,
+                    palette.icon(13.0),
+                    palette,
+                ))
+            })
+            .child(crate::ui::room::render_participant_badge(
+                tag,
+                ElementId::Name(format!("asst-participant-{id}").into()),
+                true,
+                palette,
+            ))
+            .when_some(wt_pill, |row, (wt_id, wt_label)| {
+                let wt_tip = tr(
+                    locale,
+                    "Inspect task worktree diff",
+                    "查看任务工作树差异",
+                );
+                row.child(
+                    h_flex()
+                        .id(ElementId::Name(format!("asst-worktree-{id}").into()))
+                        .cursor_pointer()
+                        .px_1p5()
+                        .py(px(1.0))
+                        .gap_1()
+                        .items_center()
+                        .rounded(palette.controls.radius_sm)
+                        .bg(palette.bg_surface)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .hover(|s| s.border_color(palette.accent))
+                        .tooltip(move |window, cx| Tooltip::new(wt_tip).build(window, cx))
+                        .on_click(move |_, _, cx| {
+                            if let Some(tid) = tid_wt.clone() {
+                                let wt = wt_id.clone();
+                                st_wt.update(cx, |s, cx| {
+                                    s.select_task_worktree_diff(tid, wt, cx);
+                                });
+                            }
+                        })
+                        .child(
+                            Icon::new(LucideIcon::GitBranch)
+                                .size(palette.icon(10.5))
+                                .text_color(palette.accent),
+                        )
+                        .child(
+                            inline_label(wt_label, palette.fonts.micro, palette)
+                                .text_color(palette.text_secondary),
+                        )
+                        .test_support(),
+                )
+            })
+            .test_support()
+    });
+
     v_flex()
         .id(ElementId::Name(format!("asst-{id}").into()))
         .group(action_group.clone())
         .w_full()
         .gap_1p5()
+        .when_some(participant_header, gpui_kit::ParentElement::child)
         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
             let md = ctx_copy_text.clone();

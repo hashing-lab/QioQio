@@ -391,12 +391,13 @@ async fn dispatch_authenticated(
             thread_id,
             prompt,
             chips,
+            target_member_ids,
         } => {
             if !role.can_interact() {
                 return vec![forbidden(req_id, role, "sending prompts")];
             }
             match bridge
-                .send_prompt_with_chips(&thread_id, prompt, chips)
+                .send_prompt_with_targets(&thread_id, prompt, chips, target_member_ids)
                 .await
             {
                 Ok(()) => vec![RemoteMuxServerMsg::Ack { req_id, ok: true }],
@@ -643,4 +644,146 @@ pub(crate) fn host_display_name() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "QioQio Host".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::error::DaemonResult;
+    use crate::multi_session::MultiSessionManager;
+    use crate::remote_hub::bridge::{
+        RemoteApprovalDecision, RemoteBridgeEvent, RemoteContextChip, RemoteProjectSummary,
+        RemoteThreadSnapshot, RemoteThreadSummary, RemoteWorkspaceBridge,
+    };
+    use crate::remote_hub::{RemoteHubConfig, RemotePairingStore};
+
+    struct TargetCaptureBridge {
+        captured: Mutex<Vec<(String, String, Vec<String>)>>,
+        events_tx: broadcast::Sender<RemoteBridgeEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteWorkspaceBridge for TargetCaptureBridge {
+        async fn list_projects(&self) -> Vec<RemoteProjectSummary> {
+            Vec::new()
+        }
+        async fn list_threads(&self) -> Vec<RemoteThreadSummary> {
+            Vec::new()
+        }
+        async fn get_thread_snapshot(&self, _thread_id: &str) -> Option<RemoteThreadSnapshot> {
+            None
+        }
+        async fn create_thread(
+            &self,
+            _req: RemoteCreateThreadRequest,
+        ) -> DaemonResult<RemoteThreadSummary> {
+            Ok(RemoteThreadSummary::default())
+        }
+        async fn send_prompt(&self, _thread_id: &str, _prompt: String) -> DaemonResult<()> {
+            Ok(())
+        }
+        async fn send_prompt_with_targets(
+            &self,
+            thread_id: &str,
+            prompt: String,
+            _chips: Vec<RemoteContextChip>,
+            target_member_ids: Vec<String>,
+        ) -> DaemonResult<()> {
+            self.captured
+                .lock()
+                .unwrap()
+                .push((thread_id.to_owned(), prompt, target_member_ids));
+            Ok(())
+        }
+        async fn resolve_approval(
+            &self,
+            _thread_id: &str,
+            _card_id: &str,
+            _decision: RemoteApprovalDecision,
+        ) -> DaemonResult<()> {
+            Ok(())
+        }
+        async fn answer_question(
+            &self,
+            _thread_id: &str,
+            _card_id: &str,
+            _selected_ids: Vec<String>,
+            _custom_note: String,
+        ) -> DaemonResult<()> {
+            Ok(())
+        }
+        async fn cancel_turn(&self, _thread_id: &str) -> DaemonResult<()> {
+            Ok(())
+        }
+        async fn compact_thread(&self, _thread_id: &str) -> DaemonResult<()> {
+            Ok(())
+        }
+        fn subscribe_events(&self) -> broadcast::Receiver<RemoteBridgeEvent> {
+            self.events_tx.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn send_prompt_forwards_target_member_ids_and_enforces_rbac() {
+        let (events_tx, _) = broadcast::channel(8);
+        let bridge = Arc::new(TargetCaptureBridge {
+            captured: Mutex::new(Vec::new()),
+            events_tx,
+        });
+        let state = RemoteHubState::with_components(
+            Arc::new(MultiSessionManager::new()),
+            Arc::new(RemotePairingStore::new()),
+            RemoteHubConfig::loopback(0),
+            None,
+            Some(bridge.clone()),
+        );
+
+        let mut viewer = MuxPeerSession::authenticated("dev-v".to_owned(), DeviceRole::Viewer);
+        let denied = dispatch_mux_message(
+            &state,
+            &mut viewer,
+            RemoteMuxClientMsg::SendPrompt {
+                req_id: "r1".to_owned(),
+                thread_id: "t1".to_owned(),
+                prompt: "@coder check".to_owned(),
+                chips: Vec::new(),
+                target_member_ids: vec!["m-coder".to_owned()],
+            },
+        )
+        .await;
+        assert!(matches!(
+            denied.as_slice(),
+            [RemoteMuxServerMsg::Error { code, .. }] if code == "forbidden"
+        ));
+
+        let mut op = MuxPeerSession::authenticated("dev-op".to_owned(), DeviceRole::Operator);
+        let ok = dispatch_mux_message(
+            &state,
+            &mut op,
+            RemoteMuxClientMsg::SendPrompt {
+                req_id: "r2".to_owned(),
+                thread_id: "t1".to_owned(),
+                prompt: "@coder check".to_owned(),
+                chips: Vec::new(),
+                target_member_ids: vec!["m-coder".to_owned(), "m-rev".to_owned()],
+            },
+        )
+        .await;
+        assert!(matches!(
+            ok.as_slice(),
+            [RemoteMuxServerMsg::Ack { req_id, ok: true }] if req_id == "r2"
+        ));
+        assert_eq!(
+            *bridge.captured.lock().unwrap(),
+            vec![(
+                "t1".to_owned(),
+                "@coder check".to_owned(),
+                vec!["m-coder".to_owned(), "m-rev".to_owned()]
+            )]
+        );
+    }
 }

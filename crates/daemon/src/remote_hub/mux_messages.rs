@@ -167,6 +167,8 @@ pub enum RemoteMuxClientMsg {
         prompt: String,
         #[serde(default)]
         chips: Vec<RemoteContextChip>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_member_ids: Vec<String>,
     },
     ResolveApproval {
         #[serde(default)]

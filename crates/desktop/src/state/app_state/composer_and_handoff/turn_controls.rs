@@ -209,9 +209,31 @@ impl DesktopStore {
     fn stop_thread_inner(&mut self, thread_id: &str, notify_toast: bool) {
         self.sim_generation += 1;
         if let Some(handle) = self.local_sessions.get(thread_id) {
-            let turn_id = handle.turn_id.clone();
-            handle.cancel();
-            self.disconnect_children(thread_id, &turn_id);
+            if handle.is_room {
+                let active_members: Vec<String> = self
+                    .room_member_runtime
+                    .iter()
+                    .filter(|((tid, _), view)| {
+                        tid == thread_id && (view.is_active_work() || view.needs_attention())
+                    })
+                    .map(|((_, mid), _)| mid.clone())
+                    .collect();
+                for mid in &active_members {
+                    handle.cancel_room_member(mid);
+                    if let Some(view) = self
+                        .room_member_runtime
+                        .get_mut(&(thread_id.to_owned(), mid.clone()))
+                    {
+                        view.state = RoomMemberState::Idle;
+                        view.active_tool = None;
+                        view.active_turn_id = None;
+                    }
+                }
+            } else {
+                let turn_id = handle.turn_id.clone();
+                handle.cancel();
+                self.disconnect_children(thread_id, &turn_id);
+            }
         }
         if self.active_thread_id.as_deref() == Some(thread_id)
             && let Some(bridge) = &self.active_harness_bridge

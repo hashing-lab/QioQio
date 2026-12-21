@@ -84,6 +84,12 @@ pub fn render_chat_header(
     let summary_tip = tr(locale, "Summary Panel · right-click for modes", "摘要面板 · 右键切换模式");
     let pending_approvals = store.pending_approvals_count();
     let approvals_open = store.approvals_drawer_open;
+    let active_thread_id = store.active_thread_id.clone();
+    let active_room_member_count = store
+        .active_thread()
+        .map_or(0, |t| t.room_participants().len());
+    let show_header_add_collaborator =
+        primary_mode == PrimaryMode::Workspace && active_room_member_count <= 1;
     let remote_hub_badge = store.desktop_remote_hub.as_ref().map(|hub| {
         let pending_pairings = hub
             .pending_pairings()
@@ -186,6 +192,7 @@ pub fn render_chat_header(
     let st_new_in_proj = app_state.clone();
     let new_thread_tip = t(locale, UiText::HeaderNewThread);
     let st_appr = app_state.clone();
+    let st_add_collab = app_state.clone();
     let st_remote_hub = app_state.clone();
     let st_summary = app_state.clone();
     let st_summary_ctx = app_state.clone();
@@ -597,6 +604,30 @@ pub fn render_chat_header(
                                             cx.notify();
                                         });
                                     }),
+                            )
+                        })
+                        .when(show_header_add_collaborator, |row| {
+                            let collab_tip = tr(locale, "Add Collaborator", "添加协作成员");
+                            let tid_opt = active_thread_id.clone();
+                            row.child(
+                                icon_button(
+                                    "hdr-add-collaborator",
+                                    LucideIcon::UserPlus,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .accessibility_label(collab_tip)
+                                .tooltip(collab_tip)
+                                .on_click(move |_, _, cx| {
+                                    let existing_tid = tid_opt.clone();
+                                    st_add_collab.update(cx, |s, cx| {
+                                        let tid = existing_tid.unwrap_or_else(|| {
+                                            s.store.create_thread(None, None)
+                                        });
+                                        s.store.open_add_room_member_modal(&tid);
+                                        cx.notify();
+                                    });
+                                }),
                             )
                         })
                         .when(primary_mode == PrimaryMode::Workspace, |this| {

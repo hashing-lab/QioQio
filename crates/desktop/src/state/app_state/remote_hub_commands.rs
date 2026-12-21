@@ -659,6 +659,7 @@ impl AppState {
             module_overrides: Default::default(),
             module_option_overrides: Default::default(),
             scenario_id: Some(scenario),
+            room_config: None,
         };
         let _ = self.store.db.upsert_thread(&thread);
         if let Some(proj) = self.store.projects.iter_mut().find(|p| p.id == proj_id) {

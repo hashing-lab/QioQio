@@ -89,6 +89,7 @@ impl MockDesktopBridge {
                     reason: "Destructive command".to_owned(),
                     supports_session: false,
                     resolution: None,
+                    participant_handle: None,
                 },
                 RemoteTimelineItem::ApprovalCard {
                     id: "card-std".to_owned(),
@@ -99,11 +100,13 @@ impl MockDesktopBridge {
                     reason: "Edit workspace file".to_owned(),
                     supports_session: true,
                     resolution: None,
+                    participant_handle: None,
                 },
             ],
             diffs: Vec::new(),
             queued_messages: Vec::new(),
             next_suggestion: None,
+            room_members: Vec::new(),
         };
         Arc::new(Self {
             threads: Mutex::new(vec![snap]),
@@ -181,6 +184,7 @@ impl RemoteWorkspaceBridge for MockDesktopBridge {
             diffs: Vec::new(),
             queued_messages: Vec::new(),
             next_suggestion: None,
+            room_members: Vec::new(),
         });
         Ok(summary)
     }
@@ -600,6 +604,7 @@ async fn relay_v2_e2ee_pairing_persistence_multi_device_unicast_rbac_and_kick() 
             thread_id: "thread-alpha".to_owned(),
             prompt: "mutate".to_owned(),
             chips: Vec::new(),
+            target_member_ids: Vec::new(),
         },
     )
     .await;
@@ -617,6 +622,7 @@ async fn relay_v2_e2ee_pairing_persistence_multi_device_unicast_rbac_and_kick() 
             thread_id: "thread-alpha".to_owned(),
             prompt: "deploy fix".to_owned(),
             chips: Vec::new(),
+            target_member_ids: Vec::new(),
         },
     )
     .await;

@@ -11,6 +11,87 @@ pub enum LocalWorkMode {
     Auto,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMemberSpec {
+    pub id: String,
+    pub handle: String,
+    pub display_name: String,
+    /// Executor string: `"native"`, `"acp:claude_code"`, `"acp:codex"`, `"acp:antigravity"`, `"acp:zcode"`, `"acp:pi"`.
+    pub executor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_prompt: Option<String>,
+    /// Honest read-only flag honored strictly by Native members (external ACP follows its own mode).
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub is_lead: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomMemberState {
+    #[default]
+    Idle,
+    Thinking,
+    Streaming,
+    RunningTools,
+    PendingApproval,
+    WaitingUserInput,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomTaskIsolation {
+    #[default]
+    Shared,
+    Worktree,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomTaskWorktree {
+    pub task_id: String,
+    pub branch: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_handle: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomFeedKind {
+    User,
+    MemberReply,
+    LeaderUpdate,
+}
+
+/// Minimal append-only entry stored in `<session_dir>/room_feed.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomFeedEntry {
+    pub seq: u64,
+    pub kind: RoomFeedKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_handles: Vec<String>,
+    pub text: String,
+    pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_worktree: Option<RoomTaskWorktree>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LocalSessionAction {
@@ -18,6 +99,12 @@ pub enum LocalSessionAction {
     SwitchScenario { scenario: String },
     ReadBlackboard,
     WriteBlackboard { key: String, value: String },
+    /// Starts a thin persistent multi-agent Room loop reusing the same desktop-stdio pipe.
+    RoomSession {
+        members: Vec<RoomMemberSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_target_member_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,6 +133,37 @@ pub enum LocalSessionInput {
         choice: Option<usize>,
     },
     Cancel,
+    RoomSend {
+        request_id: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_member_ids: Vec<String>,
+        #[serde(default)]
+        isolation: RoomTaskIsolation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_label: Option<String>,
+        /// When true, routes a private DM directly to target member(s) without posting to the
+        /// shared `room_feed.jsonl` or leaking to sibling members' `<room_delta>`.
+        #[serde(default)]
+        private: bool,
+    },
+    RoomSteer {
+        member_id: String,
+        prompt: String,
+    },
+    RoomCancelMember {
+        member_id: String,
+    },
+    RoomUpsertMember {
+        member: RoomMemberSpec,
+    },
+    RoomRemoveMember {
+        member_id: String,
+    },
+    RoomResetMember {
+        member_id: String,
+    },
+    RoomClose,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +176,10 @@ pub struct LocalApproval {
     pub options: Vec<String>,
     pub default_choice: Option<usize>,
     pub allow_once_choice: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_handle: Option<String>,
 }
 
 impl LocalApproval {
@@ -127,6 +249,53 @@ pub enum LocalSessionOutput {
     LocalNotice {
         message: String,
     },
+    RoomReady {
+        members: Vec<RoomMemberSpec>,
+        latest_seq: u64,
+    },
+    RoomMemberStatus {
+        member_id: String,
+        handle: String,
+        state: RoomMemberState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+    RoomMemberTurnStarted {
+        member_id: String,
+        handle: String,
+        turn_id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_worktree: Option<RoomTaskWorktree>,
+        #[serde(default)]
+        private: bool,
+    },
+    /// Reuses the exact `stream-json` event payload shape (`text_delta`, `reasoning_delta`,
+    /// `tool_call`, `tool_result`, `plan_update`) scoped to a room member turn.
+    RoomMemberStream {
+        member_id: String,
+        turn_id: String,
+        payload: serde_json::Value,
+    },
+    RoomMemberTurnFinished {
+        member_id: String,
+        handle: String,
+        turn_id: String,
+        final_text: String,
+        tokens_in: u64,
+        tokens_out: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_worktree: Option<RoomTaskWorktree>,
+        #[serde(default)]
+        private: bool,
+    },
+    RoomFeedAppended {
+        entry: RoomFeedEntry,
+    },
     LocalDone,
 }
 
@@ -158,5 +327,48 @@ mod tests {
         );
         let decoded: LocalSessionInput = serde_json::from_str(&encoded).expect("deserialize steer");
         assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn room_session_wire_frames_roundtrip() {
+        let start = LocalSessionStart {
+            work_mode: LocalWorkMode::Act,
+            previous_scenario: None,
+            action: LocalSessionAction::RoomSession {
+                members: vec![RoomMemberSpec {
+                    id: "m-lead".into(),
+                    handle: "lead".into(),
+                    display_name: "Lead".into(),
+                    executor: "native".into(),
+                    provider: None,
+                    model_id: Some("claude-sonnet-4".into()),
+                    effort: Some("high".into()),
+                    role_prompt: Some("Coordinate tasks".into()),
+                    read_only: false,
+                    is_lead: true,
+                }],
+                default_target_member_id: Some("m-lead".into()),
+            },
+        };
+        let encoded_start = serde_json::to_string(&start).expect("serialize room start");
+        let decoded_start: LocalSessionStart =
+            serde_json::from_str(&encoded_start).expect("deserialize room start");
+        assert!(matches!(
+            decoded_start.action,
+            LocalSessionAction::RoomSession { ref members, .. } if members.len() == 1
+        ));
+
+        let send = LocalSessionInput::RoomSend {
+            request_id: "req-1".into(),
+            prompt: "@coder fix auth".into(),
+            target_member_ids: vec!["m-coder".into()],
+            isolation: RoomTaskIsolation::Worktree,
+            task_label: Some("oauth-refresh".into()),
+            private: false,
+        };
+        let decoded_send: LocalSessionInput =
+            serde_json::from_str(&serde_json::to_string(&send).expect("encode send"))
+                .expect("decode send");
+        assert_eq!(decoded_send, send);
     }
 }

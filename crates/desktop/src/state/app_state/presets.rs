@@ -22,6 +22,8 @@ impl DesktopStore {
                 id: format!("inj-md-{}", &Uuid::new_v4().to_string()[..6]),
                 model_id,
                 agent_backend: Some(active_backend),
+                participant: None,
+                task_worktree_id: None,
                 thinking: Some(ThinkingBlock {
                     text: "Injected via Developer Panel: verifying pulldown-cmark GFM tables and Tree-sitter syntax tokens.".into(),
                     duration_ms: 1_240,
@@ -117,6 +119,8 @@ impl DesktopStore {
                 id: format!("inj-wl-{}", &Uuid::new_v4().to_string()[..6]),
                 model_id: "claude-sonnet-4-5".into(),
                 agent_backend: Some(active_backend),
+                participant: None,
+                task_worktree_id: None,
                 thinking: None,
                 work_log: vec![entry],
                 work_log_collapsed: false,
@@ -161,6 +165,7 @@ impl DesktopStore {
                 preview,
                 reason,
                 resolution: None,
+                participant: None,
             });
         self.set_active_status(SessionStatus::PendingApproval);
     }
@@ -189,6 +194,7 @@ impl DesktopStore {
                 selected_ids: vec!["unified".into()],
                 custom_note: String::new(),
                 submitted: false,
+                participant: None,
             });
         self.set_active_status(SessionStatus::WaitingUserInput);
     }

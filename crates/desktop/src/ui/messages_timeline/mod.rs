@@ -340,6 +340,7 @@ fn compute_active_dot_index(
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_messages_timeline(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
@@ -352,6 +353,10 @@ pub fn render_messages_timeline(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
+    let active_thread_id = store.active_thread_id.clone();
+    let active_room_config = store
+        .active_thread()
+        .and_then(|t| t.room_config.clone());
     let project_root = store.active_project().map(|p| p.root_path.clone());
     let items: Vec<TimelineItem> = store.active_timeline().to_vec();
     let highlighter = store.highlighter.clone();
@@ -747,6 +752,8 @@ pub fn render_messages_timeline(
                                     composer_input,
                                     item,
                                     awaiting_action,
+                                    active_thread_id.as_deref(),
+                                    active_room_config.as_ref(),
                                     project_root.as_deref(),
                                     research_source_count,
                                     last_completed_assistant_id.as_deref(),
@@ -1020,6 +1027,8 @@ fn render_timeline_item(
     composer_input: &Entity<TextareaState>,
     item: TimelineItem,
     awaiting_action: bool,
+    active_thread_id: Option<&str>,
+    room_config: Option<&RoomConfig>,
     project_root: Option<&str>,
     research_source_count: usize,
     report_cta_turn_id: Option<&str>,
@@ -1044,12 +1053,15 @@ fn render_timeline_item(
             text,
             chips,
             timestamp,
+            target_member_handles,
         } => render_user_message(
             app_state,
             composer_input,
             &id,
             &text,
             &chips,
+            &target_member_handles,
+            room_config,
             project_root,
             &timestamp,
             palette,
@@ -1088,6 +1100,8 @@ fn render_timeline_item(
             id,
             model_id,
             agent_backend,
+            participant,
+            task_worktree_id,
             thinking,
             work_log,
             work_log_collapsed,
@@ -1104,6 +1118,10 @@ fn render_timeline_item(
             &id,
             &model_id,
             agent_backend,
+            participant.as_ref(),
+            task_worktree_id.as_deref(),
+            active_thread_id,
+            room_config,
             thinking,
             work_log,
             work_log_collapsed,
@@ -1153,8 +1171,18 @@ fn render_timeline_item(
             preview,
             reason,
             resolution,
-        } => render_approval_card(
-            app_state, &id, tier, &tool_name, &target, &preview, &reason, resolution, palette,
+            participant,
+        } => render_approval_card_item(
+            app_state,
+            &id,
+            tier,
+            &tool_name,
+            &target,
+            &preview,
+            &reason,
+            resolution,
+            participant.as_ref(),
+            palette,
             locale,
         )
         .into_any_element(),
@@ -1164,6 +1192,7 @@ fn render_timeline_item(
             options,
             selected_ids,
             submitted,
+            participant,
             ..
         } => render_ask_user_card(
             app_state,
@@ -1172,6 +1201,7 @@ fn render_timeline_item(
             &options,
             &selected_ids,
             submitted,
+            participant.as_ref(),
             palette,
             locale,
         )

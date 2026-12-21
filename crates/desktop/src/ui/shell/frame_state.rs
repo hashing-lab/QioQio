@@ -350,23 +350,40 @@ impl DesktopShell {
             self.last_applied_locale = Some(active_locale);
             self.apply_locale_placeholders(active_locale, window, cx);
         }
-        let composer_ghost_active = {
+        let (composer_ghost_active, composer_is_room) = {
             let store = &self.app_state.read(cx).store;
-            self.composer_input.read(cx).value().is_empty()
+            let ghost = self.composer_input.read(cx).value().is_empty()
                 && store.composer_chips.is_empty()
                 && store.composer_popup.is_none()
-                && store.active_composer_next_suggestion().is_some()
+                && store.active_composer_next_suggestion().is_some();
+            let is_room = store
+                .active_thread()
+                .is_some_and(crate::domain::Thread::is_multi_agent_room);
+            (ghost, is_room)
         };
-        if composer_ghost_active != self.last_composer_ghost_active
-            || (locale_changed && composer_ghost_active)
+        let desired_ph = if composer_ghost_active {
+            ""
+        } else if composer_is_room {
+            tr(
+                active_locale,
+                "Message room. @ members or files, $ skills, / commands",
+                "输入消息，@ 提及成员或文件，$ 调用技能，/ 执行命令",
+            )
+        } else {
+            t(active_locale, UiText::ComposerPlaceholder)
+        };
+        let room_ph_state = window.use_keyed_state("shell-cmp-room-ph", cx, |_, _| {
+            (false, false, Locale::EnUs)
+        });
+        let desired_key = (composer_ghost_active, composer_is_room, active_locale);
+        if *room_ph_state.read(cx) != desired_key
+            || composer_ghost_active != self.last_composer_ghost_active
+            || locale_changed
         {
             self.last_composer_ghost_active = composer_ghost_active;
+            room_ph_state.update(cx, |k, _| *k = desired_key);
             self.composer_input.update(cx, |i, cx| {
-                if composer_ghost_active {
-                    i.set_placeholder("", window, cx);
-                } else {
-                    i.set_placeholder(t(active_locale, UiText::ComposerPlaceholder), window, cx);
-                }
+                i.set_placeholder(desired_ph, window, cx);
             });
         }
         if terminal_open_now {

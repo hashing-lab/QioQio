@@ -562,15 +562,39 @@ impl ActorState {
 
     pub(super) async fn handle_observation(&mut self, observation: SessionObservation) -> bool {
         match observation {
-            SessionObservation::Persisted(env) => self.handle_observed_event(env),
+            SessionObservation::Persisted(env) => {
+                if matches!(
+                    env.payload,
+                    EventPayload::ModelResponse { .. } | EventPayload::ToolCall { .. }
+                ) {
+                    for (request_id, update) in self
+                        .stream_previews
+                        .flush_all(
+                            &self.secret_redactor,
+                            self.safety_guard.as_ref().map(|guard| guard.redactor()),
+                        )
+                        .await
+                    {
+                        self.emit(ControllerEvent::ModelStream { request_id, update });
+                    }
+                }
+                self.handle_observed_event(env)
+            }
             SessionObservation::ModelStream { request_id, update } => {
-                if let Some(update) = self.stream_previews.redact(
-                    &request_id,
-                    update,
-                    &self.secret_redactor,
-                    self.safety_guard.as_ref().map(|guard| guard.redactor()),
-                ).await {
-                    self.emit(ControllerEvent::ModelStream { request_id, update });
+                for update in self
+                    .stream_previews
+                    .redact(
+                        &request_id,
+                        update,
+                        &self.secret_redactor,
+                        self.safety_guard.as_ref().map(|guard| guard.redactor()),
+                    )
+                    .await
+                {
+                    self.emit(ControllerEvent::ModelStream {
+                        request_id: request_id.clone(),
+                        update,
+                    });
                 }
                 false
             }

@@ -143,7 +143,56 @@ impl DesktopStore {
             tracing::error!(%err, path = %db_path.display(), "workspace unavailable; recovery mode");
         }
         let snapshot = match loaded_workspace {
-            Some(loaded) => loaded,
+            Some(mut loaded) => {
+                // On cold startup against a persisted on-disk DB, no local streaming subprocesses
+                // are running yet; settle any stale `is_streaming: true` turns left by a previous
+                // interrupted run and drop empty dangling placeholders.
+                if !wanted_memory && explicit_preset_env.is_none() {
+                    for (tid, items) in &mut loaded.timelines {
+                        let mut changed = false;
+                        items.retain_mut(|item| {
+                            if let TimelineItem::AssistantTurn {
+                                is_streaming,
+                                thinking,
+                                work_log,
+                                markdown,
+                                segments,
+                                ..
+                            } = item
+                                && *is_streaming
+                            {
+                                *is_streaming = false;
+                                if let Some(tb) = thinking.as_mut() {
+                                    tb.is_active = false;
+                                }
+                                for seg in segments.iter_mut() {
+                                    if let TurnSegment::Thinking(tb) = seg {
+                                        tb.is_active = false;
+                                    }
+                                }
+                                changed = true;
+                                let has_visible = !markdown.trim().is_empty()
+                                    || !work_log.is_empty()
+                                    || thinking
+                                        .as_ref()
+                                        .is_some_and(|tb| !tb.text.trim().is_empty());
+                                return has_visible;
+                            }
+                            true
+                        });
+                        if changed {
+                            let _ = db.replace_thread_timeline(tid, items);
+                        }
+                    }
+                    for thread in &mut loaded.threads {
+                        if thread.status.is_active_work() {
+                            thread.status = SessionStatus::Idle;
+                            let _ = db.upsert_thread(thread);
+                        }
+                    }
+                }
+                loaded
+            }
             _ => {
                 if in_memory_db || config.use_in_memory_db || explicit_preset_env.is_some() {
                     let snap = build_preset_snapshot(config.default_preset);
@@ -432,6 +481,11 @@ impl DesktopStore {
             local_approvals: HashMap::new(),
             local_session_status: HashMap::new(),
             local_blackboard: HashMap::new(),
+            room_member_runtime: HashMap::new(),
+            private_room_turns: HashMap::new(),
+            selected_room_inspector: None,
+            room_next_isolation: RoomTaskIsolation::Shared,
+            room_member_modal: None,
             remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool::default(),
             remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState::default(),
             desktop_remote_hub: None,
@@ -646,6 +700,7 @@ impl DesktopStore {
                     text: "继续补充集成测试覆盖。".into(),
                     chips: Vec::new(),
                     timestamp: "10:31".into(),
+                    target_member_handles: Vec::new(),
                 },
             );
             store.timelines.entry(new_tid).or_default().push(
@@ -653,6 +708,8 @@ impl DesktopStore {
                     id: "a-handoff-followup".into(),
                     model_id: "gpt-5.3-codex".into(),
                     agent_backend: Some(AgentBackend::AcpCodex),
+                    participant: None,
+                    task_worktree_id: None,
                     thinking: None,
                     work_log: Vec::new(),
                     work_log_collapsed: false,

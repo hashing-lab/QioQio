@@ -169,6 +169,13 @@ impl DesktopStore {
             }
         };
 
+        // Multi-agent rooms never queue behind a busy sibling; direct store calls route via Room.
+        if self.is_room_thread(&thread_id) {
+            let effective_body = agent_prompt_override.unwrap_or(text);
+            let _ = self.prepare_room_message(&thread_id, effective_body);
+            return None;
+        }
+
         // If already streaming OR compacting, queue the follow-up message so a new turn cannot
         // race with an in-flight context compaction on the same session log.
         let compacting_this_thread =
@@ -223,11 +230,14 @@ impl DesktopStore {
             text: text.to_string(),
             chips,
             timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            target_member_handles: Vec::new(),
         });
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),
             model_id,
             agent_backend: Some(backend),
+            participant: None,
+            task_worktree_id: None,
             thinking: None,
             work_log: Vec::new(),
             work_log_collapsed: false,
@@ -302,11 +312,14 @@ impl DesktopStore {
             text: text.to_owned(),
             chips: Vec::new(),
             timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            target_member_handles: Vec::new(),
         });
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),
             model_id,
             agent_backend: Some(backend),
+            participant: None,
+            task_worktree_id: None,
             thinking: None,
             work_log: Vec::new(),
             work_log_collapsed: false,
@@ -415,11 +428,14 @@ impl DesktopStore {
             text: text.to_owned(),
             chips,
             timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            target_member_handles: Vec::new(),
         });
         timeline.push(TimelineItem::AssistantTurn {
             id: turn_id.clone(),
             model_id,
             agent_backend: Some(backend),
+            participant: None,
+            task_worktree_id: None,
             thinking: None,
             work_log: Vec::new(),
             work_log_collapsed: false,

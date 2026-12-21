@@ -112,6 +112,7 @@ impl ExtMockBridge {
             diffs: Vec::new(),
             queued_messages: Vec::new(),
             next_suggestion: None,
+            room_members: Vec::new(),
         };
         Arc::new(Self {
             allowed_roots,
@@ -186,6 +187,7 @@ impl RemoteWorkspaceBridge for ExtMockBridge {
             diffs: Vec::new(),
             queued_messages: Vec::new(),
             next_suggestion: None,
+            room_members: Vec::new(),
         });
         Ok(summary)
     }

@@ -128,6 +128,8 @@ pub(super) fn render_orca_thread_row(
     let is_pinned = thread.pinned;
     let is_archived = thread.archived;
     let is_working = thread.status.is_active_work();
+    let room_member_count = thread.room_participants().len();
+    let is_room_thread = thread.is_multi_agent_room() && room_member_count > 1;
     let st_sel = app_state.clone();
     let st_mid = app_state.clone();
     let st_archive_btn = app_state.clone();
@@ -152,8 +154,16 @@ pub(super) fn render_orca_thread_row(
     } else {
         String::new()
     };
+    let room_hint = if is_room_thread {
+        match locale {
+            Locale::EnUs => format!(" · {room_member_count} agents"),
+            Locale::ZhCn => format!(" · {room_member_count} 个协作成员"),
+        }
+    } else {
+        String::new()
+    };
     let tooltip_text = format!(
-        "{title_copy}\n{agent_name} · {status_label} · {age_tooltip}\n{proj_name} · {strategy}{diff_hint}"
+        "{title_copy}\n{agent_name}{room_hint} · {status_label} · {age_tooltip}\n{proj_name} · {strategy}{diff_hint}"
     );
 
     let row_group: SharedString = format!("wb-card-grp-{prefix}-{}", thread.id).into();
@@ -550,9 +560,10 @@ pub(super) fn render_orca_thread_row(
                 .gap(px(2.0))
                 .child({
                     let title = thread.display_title(locale).to_owned();
-                    optical_text_align(
+                    let title_el = optical_text_align(
                         div()
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(palette.fonts.sm)
                             .line_height(gpui_kit::relative(1.22))
                             .font_weight(if is_active {
@@ -573,7 +584,44 @@ pub(super) fn render_orca_thread_row(
                         palette.fonts.sm,
                         palette,
                     )
-                    .child(title)
+                    .child(title);
+                    if is_room_thread {
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .child(title_el)
+                            .child(
+                                h_flex()
+                                    .id(ElementId::Name(
+                                        format!("wb-room-count-{prefix}-{}", thread.id).into(),
+                                    ))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .px_1()
+                                    .py(px(0.5))
+                                    .rounded_full()
+                                    .bg(palette.accent_soft)
+                                    .child(
+                                        Icon::new(LucideIcon::Users)
+                                            .size(palette.icon(9.5))
+                                            .text_color(palette.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.accent)
+                                            .child(room_member_count.to_string()),
+                                    )
+                                    .test_support(),
+                            )
+                            .into_any_element()
+                    } else {
+                        title_el.w_full().into_any_element()
+                    }
                 })
                 .when(show_project_subtitle, |col| {
                     col.child(
