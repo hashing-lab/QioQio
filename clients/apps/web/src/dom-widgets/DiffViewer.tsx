@@ -184,7 +184,7 @@ export function DiffViewer({
             >
               {file.hunks.map((hunk, hIdx) => (
                 <div key={hIdx} className="border-b last:border-b-0 border-[var(--qio-line)]">
-                  <div className="px-3 py-1 bg-[var(--qio-selection)]/60 text-[var(--qio-secondary)] text-[11px]">
+                  <div title={hunk.header} className="truncate px-3 py-1 bg-[var(--qio-selection)]/60 text-[var(--qio-secondary)] text-[11px]">
                     {hunk.header}
                   </div>
                   {activeMode === "unified" ? (
