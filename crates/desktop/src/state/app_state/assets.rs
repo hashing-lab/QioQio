@@ -1,7 +1,7 @@
 //! Live state & native SQLite operations for the 3-layer pure-Rust GPUI
 //! Asset Space Explorer (`PrimaryMode::Assets`) and Composer `@asset` mentions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use qioqio_assets::{
@@ -15,6 +15,7 @@ use crate::domain::{ToastLevel, is_image_path};
 use crate::i18n::{Locale, tr};
 use crate::infra::git::resolve_existing_dir;
 
+use super::fact_cloud::GraphDragState;
 use super::{DesktopStore, PrimaryMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +60,13 @@ pub struct AssetSpaceState {
     pub kind_filter: Option<AssetKind>,
     pub view_mode: AssetViewMode,
     pub graph_subview: AssetGraphSubView,
+    pub graph_pan: (f32, f32),
+    pub graph_zoom: f32,
+    pub graph_node_offsets: HashMap<String, (f32, f32)>,
+    pub graph_drag: GraphDragState,
+    pub graph_hovered_node: Option<String>,
+    pub graph_state_filter: Option<LinkState>,
+    pub graph_rel_filter: Option<String>,
     pub search_query: String,
     pub items: Vec<AssetRecord>,
     pub graph_snapshot: Option<AssetGraphResult>,
@@ -81,6 +89,13 @@ impl Default for AssetSpaceState {
             kind_filter: None,
             view_mode: AssetViewMode::Card,
             graph_subview: AssetGraphSubView::Topology,
+            graph_pan: (32.0, 36.0),
+            graph_zoom: 1.0,
+            graph_node_offsets: HashMap::new(),
+            graph_drag: GraphDragState::Idle,
+            graph_hovered_node: None,
+            graph_state_filter: None,
+            graph_rel_filter: None,
             search_query: String::new(),
             items: Vec::new(),
             graph_snapshot: None,
@@ -95,6 +110,71 @@ impl Default for AssetSpaceState {
             session_dir_override: None,
             last_error: None,
         }
+    }
+}
+
+impl AssetSpaceState {
+    pub fn reset_graph_layout(&mut self) {
+        self.graph_node_offsets.clear();
+        self.graph_pan = (16.0, 24.0);
+        self.graph_zoom = 1.0;
+        self.graph_drag = GraphDragState::Idle;
+    }
+
+    /// Auto-fits zoom and pan so multi-layer topologies remain visible alongside the detail drawer.
+    pub fn fit_graph_layout(&mut self) {
+        self.graph_node_offsets.clear();
+        self.graph_pan = (16.0, 24.0);
+        self.graph_drag = GraphDragState::Idle;
+        let layer_count = self
+            .graph_snapshot
+            .as_ref()
+            .map(|g| {
+                g.nodes
+                    .iter()
+                    .map(|n| n.depth)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            })
+            .unwrap_or(1);
+        self.graph_zoom = match layer_count {
+            0..=2 => 1.0,
+            3 => 0.78,
+            4 => 0.68,
+            _ => 0.58,
+        };
+    }
+
+    /// Computes upstream and downstream connected nodes from `anchor_id` for live hover highlighting.
+    #[must_use]
+    pub fn connected_neighborhood(&self, anchor_id: &str) -> HashSet<String> {
+        let mut visited = HashSet::new();
+        visited.insert(anchor_id.to_owned());
+        let Some(graph) = self.graph_snapshot.as_ref() else {
+            return visited;
+        };
+        let mut queue = VecDeque::new();
+        queue.push_back(anchor_id.to_owned());
+        while let Some(cur) = queue.pop_front() {
+            for e in &graph.edges {
+                if let Some(st) = self.graph_state_filter
+                    && e.state != st
+                {
+                    continue;
+                }
+                if let Some(rf) = self.graph_rel_filter.as_deref()
+                    && e.rel != rf
+                {
+                    continue;
+                }
+                if e.src_id == cur && visited.insert(e.dst_id.clone()) {
+                    queue.push_back(e.dst_id.clone());
+                } else if e.dst_id == cur && visited.insert(e.src_id.clone()) {
+                    queue.push_back(e.src_id.clone());
+                }
+            }
+        }
+        visited
     }
 }
 
@@ -165,6 +245,10 @@ impl DesktopStore {
             self.assets.editing_asset_id = None;
             self.assets.path_source_id = None;
             self.assets.path_result = None;
+            self.assets.graph_hovered_node = None;
+            self.assets.graph_state_filter = None;
+            self.assets.graph_rel_filter = None;
+            self.assets.reset_graph_layout();
         }
         self.refresh_assets_snapshot();
     }
@@ -175,9 +259,13 @@ impl DesktopStore {
     }
 
     pub fn set_assets_view_mode(&mut self, mode: AssetViewMode) {
+        let entering_graph = self.assets.view_mode != AssetViewMode::Graph && mode == AssetViewMode::Graph;
         self.assets.view_mode = mode;
         if mode == AssetViewMode::Graph && self.assets.graph_snapshot.is_none() {
             self.refresh_assets_snapshot();
+        }
+        if entering_graph && self.assets.graph_node_offsets.is_empty() {
+            self.assets.fit_graph_layout();
         }
     }
 

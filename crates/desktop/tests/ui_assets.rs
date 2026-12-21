@@ -674,7 +674,24 @@ fn ui_dev_panel_asset_graph_matrix_and_cards_showcase(cx: &mut TestAppContext) {
     );
     ui.assert_visible(cx, "assets-dev-showcase-banner");
     ui.assert_visible(cx, "assets-graph-topology");
+    ui.assert_visible(cx, "assets-graph-canvas-viewport");
     ui.assert_visible(cx, "assets-graph-path-banner");
+
+    // Interactive zoom in / zoom out / reset layout + link state filter on the 2D vector canvas.
+    let zoom_initial = ui.store_read(cx, |s| s.assets.graph_zoom);
+    ui.click(cx, "assets-graph-zoom-in");
+    assert!(ui.store_read(cx, |s| s.assets.graph_zoom) > zoom_initial);
+    ui.click(cx, "assets-graph-zoom-out");
+    ui.click(cx, "assets-graph-state-verified");
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_state_filter),
+        Some(LinkState::Verified)
+    );
+    ui.click(cx, "assets-graph-state-all");
+    assert_eq!(ui.store_read(cx, |s| s.assets.graph_state_filter), None);
+    ui.click(cx, "assets-graph-reset-layout");
+    assert!((ui.store_read(cx, |s| s.assets.graph_zoom) - 1.0).abs() < 0.01);
+
     let hops = ui.store_read(cx, |s| {
         s.assets
             .path_result

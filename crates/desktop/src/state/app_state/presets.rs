@@ -446,7 +446,7 @@ impl DesktopStore {
 
         // 1. Session scope: 4-layer multi-hop topology + all LinkStates + secret isolation + runbook.
         if let Ok(sess) = AssetStore::open(&session_dir, AssetScope::Session) {
-            let mut mk_entity = |title: &str,
+            let mk_entity = |title: &str,
                                  summary: &str,
                                  host: &str,
                                  port: u16,
@@ -604,12 +604,19 @@ impl DesktopStore {
         self.assets.search_query.clear();
         self.assets.view_mode = view_mode;
         self.assets.graph_subview = subview;
+        self.assets.graph_state_filter = None;
+        self.assets.graph_rel_filter = None;
+        self.assets.graph_hovered_node = None;
+        self.assets.reset_graph_layout();
         self.assets.path_source_id = None;
         self.assets.path_result = None;
         self.assets.selected_asset_id = None;
         self.assets.selected_detail = None;
 
         self.open_assets_explorer(0.0);
+        if view_mode == AssetViewMode::Graph {
+            self.assets.fit_graph_layout();
+        }
 
         match scope {
             AssetScope::Session => {
