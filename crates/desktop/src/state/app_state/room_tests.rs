@@ -177,11 +177,33 @@ fn single_agent_smooth_promotion_and_collaborate_pending_agent_switch() {
     assert_eq!(thread.room_participants().len(), 2);
     assert_eq!(thread.room_participants()[0].backend, AgentBackend::Native);
     assert_eq!(thread.room_participants()[0].handle, "qioqio");
+    assert!(
+        thread.room_participants()[0].is_lead,
+        "promoted original single-agent member should automatically become Lead"
+    );
     assert_eq!(
         thread.room_participants()[1].backend,
         AgentBackend::AcpCodex
     );
     assert_eq!(thread.room_participants()[1].handle, "codex");
+    assert!(!thread.room_participants()[1].is_lead);
+
+    // If the newly added member explicitly requests `is_lead = true`, it takes Lead instead.
+    let tid_explicit = store.create_thread(None, Some("1v1 explicit lead".into()));
+    store.set_thread_agent_backend(&tid_explicit, AgentBackend::Native);
+    store
+        .add_room_member(
+            &tid_explicit,
+            sample_participant("", "lead2", "Lead 2", AgentBackend::Native, true, false),
+        )
+        .expect("promote with explicit lead");
+    let th_exp = store
+        .threads
+        .iter()
+        .find(|t| t.id == tid_explicit)
+        .expect("explicit thread");
+    assert!(!th_exp.room_participants()[0].is_lead);
+    assert!(th_exp.room_participants()[1].is_lead);
 
     // Test `collaborate_pending_agent_switch` on a fresh non-empty 1v1 thread.
     let tid2 = store.create_thread(None, Some("Switchable thread".into()));
@@ -211,7 +233,9 @@ fn single_agent_smooth_promotion_and_collaborate_pending_agent_switch() {
         th2.room_participants()[0].backend,
         AgentBackend::AcpClaudeCode
     );
+    assert!(th2.room_participants()[0].is_lead);
     assert_eq!(th2.room_participants()[1].backend, AgentBackend::AcpCodex);
+    assert!(!th2.room_participants()[1].is_lead);
 }
 
 #[test]

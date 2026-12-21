@@ -74,9 +74,7 @@ fn insert_trigger_and_open_popup(
     if trigger == '/' && !next.trim().is_empty() {
         // Slash commands only activate at the start of the composer input.
         next = format!("/{next}");
-    } else if next.is_empty() {
-        next.push(trigger);
-    } else if next.ends_with(char::is_whitespace) {
+    } else if next.is_empty() || next.ends_with(char::is_whitespace) {
         next.push(trigger);
     } else {
         next.push(' ');

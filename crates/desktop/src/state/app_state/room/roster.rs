@@ -167,7 +167,7 @@ impl DesktopStore {
                     reasoning_effort: Some(fallback_effort),
                     role_prompt: None,
                     read_only: false,
-                    is_lead: false,
+                    is_lead: !participant.is_lead,
                 };
                 promoted_first = Some(first.clone());
                 RoomConfig {
@@ -505,7 +505,7 @@ impl DesktopStore {
                 reasoning_effort: Some(fallback_effort),
                 role_prompt: None,
                 read_only: false,
-                is_lead: false,
+                is_lead: true,
             };
             let to_handle = unique_room_handle(
                 default_handle_for_backend(req.to_backend),

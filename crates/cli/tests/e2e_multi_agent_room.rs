@@ -734,3 +734,138 @@ async fn room_shared_blackboard_deletion_never_resurrects_from_stale_member_file
         "deleted working:temp_note must stay deleted in shared blackboard"
     );
 }
+
+#[tokio::test]
+async fn room_injects_room_context_and_carries_over_prior_single_agent_events() {
+    let ws = RoomWorkspace::new("room-context-seed");
+
+    // Pre-populate a single-agent `events.jsonl` in the session dir (simulating a 1:1
+    // conversation that was upgraded to a Multi-Agent Room).
+    std::fs::create_dir_all(ws.session()).unwrap();
+    let e1 = qioqio_core::EventEnvelope::new(
+        None,
+        qioqio_core::AgentId::new(),
+        qioqio_core::ExecutorKind::Native,
+        qioqio_core::EventPayload::UserInput {
+            content: "Prior 1:1 question: inspect browser capability".to_owned(),
+            metadata: Default::default(),
+        },
+    );
+    let e2 = qioqio_core::EventEnvelope::new(
+        Some(e1.id.clone()),
+        qioqio_core::AgentId::new(),
+        qioqio_core::ExecutorKind::Native,
+        qioqio_core::EventPayload::ModelResponse {
+            model: "mock-model".to_owned(),
+            content: "Prior 1:1 answer: headless screenshot is available".to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: Default::default(),
+            finish_reason: qioqio_core::FinishReason::Stop,
+            opaque_state: None,
+        },
+    );
+    let mut raw_events = String::new();
+    raw_events.push_str(&serde_json::to_string(&e1).unwrap());
+    raw_events.push('\n');
+    raw_events.push_str(&serde_json::to_string(&e2).unwrap());
+    raw_events.push('\n');
+    std::fs::write(ws.session().join("events.jsonl"), raw_events).unwrap();
+    std::fs::write(
+        ws.session().join("events.jsonl.head"),
+        serde_json::to_string(&json!({ "head": e2.id })).unwrap(),
+    )
+    .unwrap();
+
+    let script = ws.write_script(
+        "mock_ctx.json",
+        vec![
+            mock_response("qioqio", "LEAD_SEES_ROOM_AND_HISTORY", Vec::new()),
+            mock_response("qioqio2", "PEER_SEES_ROOM_AND_HISTORY", Vec::new()),
+        ],
+    );
+
+    let mut proc = RoomProcess::spawn(&ws, &script, 0).await;
+    proc.send_json(&LocalSessionStart {
+        work_mode: LocalWorkMode::Act,
+        previous_scenario: None,
+        action: LocalSessionAction::RoomSession {
+            members: vec![
+                member_spec("member-qioqio", "qioqio", true),
+                member_spec("member-qioqio2", "qioqio2", false),
+            ],
+            default_target_member_id: Some("member-qioqio".to_owned()),
+        },
+    })
+    .await;
+
+    let ready = proc.next_frame().await.expect("RoomReady");
+    assert_eq!(ready["type"], "room_ready");
+    assert_eq!(
+        ready["latest_seq"], 2,
+        "expected 2 seeded entries from prior single-agent events.jsonl: {ready}"
+    );
+
+    // First room turn to promoted Lead @qioqio.
+    proc.send_json(&LocalSessionInput::RoomSend {
+        request_id: "r-ctx-1".to_owned(),
+        prompt: "Who is in this room and what did we discuss before?".to_owned(),
+        target_member_ids: vec!["member-qioqio".to_owned()],
+        isolation: RoomTaskIsolation::Shared,
+        task_label: None,
+        private: false,
+    })
+    .await;
+    let lead_done = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "member-qioqio")
+        .await;
+    assert!(lead_done.last().unwrap()["error"].is_null());
+
+    // First room turn to peer @qioqio2.
+    proc.send_json(&LocalSessionInput::RoomSend {
+        request_id: "r-ctx-2".to_owned(),
+        prompt: "Join the conversation".to_owned(),
+        target_member_ids: vec!["member-qioqio2".to_owned()],
+        isolation: RoomTaskIsolation::Shared,
+        task_label: None,
+        private: false,
+    })
+    .await;
+    let peer_done = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "member-qioqio2")
+        .await;
+    assert!(peer_done.last().unwrap()["error"].is_null());
+
+    proc.send_json(&LocalSessionInput::RoomClose).await;
+    let _ = proc.read_until(|f| f["type"] == "local_done").await;
+    let stderr = proc.finish_and_assert_ok().await;
+    assert!(!stderr.contains("prefix_mutation"), "unexpected prefix mutation: {stderr}");
+
+    let lead_log =
+        std::fs::read_to_string(ws.session().join("members/member-qioqio/events.jsonl")).unwrap();
+    assert!(lead_log.contains("<room_context>"), "lead missing <room_context>: {lead_log}");
+    assert!(lead_log.contains("You are @qioqio"), "lead missing self identity: {lead_log}");
+    assert!(lead_log.contains("@qioqio2"), "lead missing peer roster entry: {lead_log}");
+    assert!(
+        lead_log.contains("spawn_subagent"),
+        "lead missing delegation hint: {lead_log}"
+    );
+    assert!(
+        lead_log.contains("Prior 1:1 question: inspect browser capability"),
+        "lead missing seeded prior user turn: {lead_log}"
+    );
+    assert!(
+        lead_log.contains("Prior 1:1 answer: headless screenshot is available"),
+        "lead missing seeded prior assistant turn: {lead_log}"
+    );
+
+    let peer_log =
+        std::fs::read_to_string(ws.session().join("members/member-qioqio2/events.jsonl")).unwrap();
+    assert!(peer_log.contains("<room_context>"), "peer missing <room_context>: {peer_log}");
+    assert!(peer_log.contains("You are @qioqio2"), "peer missing self identity: {peer_log}");
+    assert!(peer_log.contains("@qioqio"), "peer missing lead roster entry: {peer_log}");
+    assert!(
+        peer_log.contains("Prior 1:1 question: inspect browser capability"),
+        "peer missing seeded prior single-agent history: {peer_log}"
+    );
+}

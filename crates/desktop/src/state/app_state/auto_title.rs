@@ -15,7 +15,8 @@
 use super::next_suggestion::{AuxLlmEndpoint, request_aux_llm_text, resolve_aux_llm_endpoint};
 use super::*;
 
-const AUTO_TITLE_TIMEOUT_SECS: u64 = 10;
+const AUTO_TITLE_TIMEOUT_SECS: u64 = 25;
+const AUTO_TITLE_MAX_TOKENS: u32 = 256;
 const AUTO_TITLE_MAX_CHARS: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,7 +153,7 @@ impl AppState {
                 &endpoint,
                 prompt,
                 &payload,
-                48,
+                AUTO_TITLE_MAX_TOKENS,
                 AUTO_TITLE_TIMEOUT_SECS,
             )
             .await;
@@ -266,7 +267,10 @@ fn prepare_auto_title_context(
         return None;
     }
 
-    let endpoint = resolve_aux_llm_endpoint(store, thread)?;
+    let Some(endpoint) = resolve_aux_llm_endpoint(store, thread) else {
+        tracing::debug!(thread_id, "skipping auto thread title: no aux llm endpoint resolved");
+        return None;
+    };
     let combined_user = user_msgs.join("\n");
     let prefer_zh = contains_cjk(&combined_user)
         || (combined_user.trim().is_empty() && store.active_locale() == Locale::ZhCn);
@@ -384,7 +388,7 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
         }
     }
     text = text
-        .trim_end_matches(|c: char| matches!(c, '.' | '。' | '!' | '！' | '?' | '？' | ':' | '：'))
+        .trim_end_matches(['.', '。', '!', '！', '?', '？', ':', '：'])
         .trim()
         .to_owned();
     let upper = text.to_ascii_uppercase();

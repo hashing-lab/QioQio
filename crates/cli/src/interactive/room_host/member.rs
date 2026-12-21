@@ -405,9 +405,12 @@ pub(super) async fn run_member_turn(
     };
     slot.last_seen_seq.fetch_max(advance_seq_to, Ordering::SeqCst);
 
-    let composed_prompt = match delta {
-        Some(delta_block) => format!("{delta_block}\n\n{prompt}"),
-        None => prompt,
+    let room_ctx = shared.room_context_header(&spec, private).await;
+    let composed_prompt = match (room_ctx, delta) {
+        (Some(ctx), Some(delta_block)) => format!("{ctx}\n\n{delta_block}\n\n{prompt}"),
+        (Some(ctx), None) => format!("{ctx}\n\n{prompt}"),
+        (None, Some(delta_block)) => format!("{delta_block}\n\n{prompt}"),
+        (None, None) => prompt,
     };
 
     let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnStarted {

@@ -647,32 +647,16 @@ pub(super) fn resolve_aux_llm_endpoint(
 
     if let (Some(base), Some(key)) = (find_env("ANTHROPIC_BASE_URL"), find_env("ANTHROPIC_API_KEY"))
     {
-        let base = base.trim_end_matches('/');
-        let url = if base.ends_with("/messages") {
-            base.to_owned()
-        } else if base.ends_with("/v1") {
-            format!("{base}/messages")
-        } else {
-            format!("{base}/v1/messages")
-        };
         return Some(AuxLlmEndpoint {
-            url,
+            url: normalize_anthropic_messages_url(&base),
             protocol: AuxLlmProtocol::AnthropicMessages,
             api_key: Some(key),
             model: model_id,
         });
     }
     if let (Some(base), Some(key)) = (find_env("OPENAI_BASE_URL"), find_env("OPENAI_API_KEY")) {
-        let base = base.trim_end_matches('/');
-        let url = if base.ends_with("/chat/completions") {
-            base.to_owned()
-        } else if base.ends_with("/v1") {
-            format!("{base}/chat/completions")
-        } else {
-            format!("{base}/v1/chat/completions")
-        };
         return Some(AuxLlmEndpoint {
-            url,
+            url: normalize_openai_chat_url(&base),
             protocol: AuxLlmProtocol::OpenAiChatCompletions,
             api_key: Some(key),
             model: model_id,
@@ -680,45 +664,239 @@ pub(super) fn resolve_aux_llm_endpoint(
     }
 
     // 2. Direct environment provider fallback (no Gateway running).
-    match route.provider.as_deref() {
-        Some("anthropic") => {
-            let key = find_env("ANTHROPIC_API_KEY").or_else(|| find_env("ANTHROPIC_AUTH_TOKEN"))?;
-            Some(AuxLlmEndpoint {
+    let direct_env = match route.provider.as_deref() {
+        Some("anthropic") => find_env("ANTHROPIC_API_KEY")
+            .or_else(|| find_env("ANTHROPIC_AUTH_TOKEN"))
+            .map(|key| AuxLlmEndpoint {
                 url: "https://api.anthropic.com/v1/messages".to_owned(),
                 protocol: AuxLlmProtocol::AnthropicMessages,
                 api_key: Some(key),
-                model: model_id,
-            })
-        }
-        Some("openai") => {
-            let key = find_env("OPENAI_API_KEY")?;
-            Some(AuxLlmEndpoint {
-                url: "https://api.openai.com/v1/chat/completions".to_owned(),
-                protocol: AuxLlmProtocol::OpenAiChatCompletions,
-                api_key: Some(key),
-                model: model_id,
-            })
-        }
-        Some("openrouter") => {
-            let key = find_env("OPENROUTER_API_KEY")?;
-            Some(AuxLlmEndpoint {
-                url: "https://openrouter.ai/api/v1/chat/completions".to_owned(),
-                protocol: AuxLlmProtocol::OpenAiChatCompletions,
-                api_key: Some(key),
-                model: model_id,
-            })
-        }
-        Some("deepseek") => {
-            let key = find_env("DEEPSEEK_API_KEY")?;
-            Some(AuxLlmEndpoint {
-                url: "https://api.deepseek.com/v1/chat/completions".to_owned(),
-                protocol: AuxLlmProtocol::OpenAiChatCompletions,
-                api_key: Some(key),
-                model: model_id,
-            })
-        }
+                model: model_id.clone(),
+            }),
+        Some("openai") => find_env("OPENAI_API_KEY").map(|key| AuxLlmEndpoint {
+            url: "https://api.openai.com/v1/chat/completions".to_owned(),
+            protocol: AuxLlmProtocol::OpenAiChatCompletions,
+            api_key: Some(key),
+            model: model_id.clone(),
+        }),
+        Some("openrouter") => find_env("OPENROUTER_API_KEY").map(|key| AuxLlmEndpoint {
+            url: "https://openrouter.ai/api/v1/chat/completions".to_owned(),
+            protocol: AuxLlmProtocol::OpenAiChatCompletions,
+            api_key: Some(key),
+            model: model_id.clone(),
+        }),
+        Some("deepseek") => find_env("DEEPSEEK_API_KEY").map(|key| AuxLlmEndpoint {
+            url: "https://api.deepseek.com/v1/chat/completions".to_owned(),
+            protocol: AuxLlmProtocol::OpenAiChatCompletions,
+            api_key: Some(key),
+            model: model_id.clone(),
+        }),
         _ => None,
+    };
+    if direct_env.is_some() {
+        return direct_env;
     }
+
+    // 3. Fallback to `$QIOQIO_HOME/credentials.toml` (or `~/.qioqio/credentials.toml`),
+    // matching `qioqio-harness` CLI credential resolution when Gateway has no Keychain entries.
+    let mut cred_paths = vec![DesktopConfig::qioqio_home_dir().join("credentials.toml")];
+    if let Some(home) = std::env::var_os("HOME") {
+        let dot_qio = std::path::PathBuf::from(home).join(".qioqio/credentials.toml");
+        if !cred_paths.contains(&dot_qio) {
+            cred_paths.push(dot_qio);
+        }
+    }
+    for path in cred_paths {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Some(ep) = resolve_aux_endpoint_from_credentials_toml(
+                &raw,
+                route.provider.as_deref(),
+                &model_id,
+            )
+        {
+            return Some(ep);
+        }
+    }
+    None
+}
+
+fn normalize_anthropic_messages_url(base: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if base.ends_with("/messages") {
+        base.to_owned()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+fn normalize_openai_chat_url(base: &str) -> String {
+    let base = base.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_owned()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+pub(super) fn resolve_aux_endpoint_from_credentials_toml(
+    raw: &str,
+    preferred_provider: Option<&str>,
+    preferred_model: &str,
+) -> Option<AuxLlmEndpoint> {
+    let doc = toml::from_str::<toml::Value>(raw).ok()?;
+    let providers = doc.get("providers")?.as_table()?;
+
+    struct CredCandidate {
+        id: String,
+        api_key: String,
+        base_url: Option<String>,
+        adapter_kind: Option<String>,
+        model: Option<String>,
+    }
+
+    let mut candidates: Vec<CredCandidate> = Vec::new();
+    for (prov_key, val) in providers {
+        let key_low = prov_key.trim().to_ascii_lowercase();
+        // Hard compliance redline: never use Antigravity credentials for proxy/direct API calls.
+        if key_low.contains("antigravity") || key_low == "agy" {
+            continue;
+        }
+        let Some(tbl) = val.as_table() else {
+            continue;
+        };
+        let Some(api_key) = tbl
+            .get("api_key")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let base_url = tbl
+            .get("base_url")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let adapter_kind = tbl
+            .get("adapter_kind")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let model = tbl
+            .get("model")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        candidates.push(CredCandidate {
+            id: key_low,
+            api_key,
+            base_url,
+            adapter_kind,
+            model,
+        });
+    }
+
+    let build_endpoint = |c: &CredCandidate, keep_preferred_model: bool| -> Option<AuxLlmEndpoint> {
+        let is_anthropic = c
+            .adapter_kind
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("anthropic"))
+            || (c.adapter_kind.is_none() && c.id == "anthropic");
+        let (url, protocol) = if is_anthropic {
+            let base = c
+                .base_url
+                .as_deref()
+                .unwrap_or("https://api.anthropic.com");
+            (
+                normalize_anthropic_messages_url(base),
+                AuxLlmProtocol::AnthropicMessages,
+            )
+        } else {
+            let base = match c.base_url.as_deref() {
+                Some(b) => b,
+                None => match c.id.as_str() {
+                    "openai" => "https://api.openai.com/v1",
+                    "openrouter" => "https://openrouter.ai/api/v1",
+                    "deepseek" => "https://api.deepseek.com/v1",
+                    _ => return None,
+                },
+            };
+            (
+                normalize_openai_chat_url(base),
+                AuxLlmProtocol::OpenAiChatCompletions,
+            )
+        };
+        let trimmed_pref = preferred_model.trim();
+        let model = if keep_preferred_model && !trimmed_pref.is_empty() {
+            trimmed_pref.to_owned()
+        } else if let Some(m) = c.model.as_deref() {
+            m.to_owned()
+        } else if !trimmed_pref.is_empty() {
+            trimmed_pref.to_owned()
+        } else {
+            return None;
+        };
+        Some(AuxLlmEndpoint {
+            url,
+            protocol,
+            api_key: Some(c.api_key.clone()),
+            model,
+        })
+    };
+
+    // 1. Exact provider match
+    if let Some(pref) = preferred_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        && let Some(c) = candidates.iter().find(|c| c.id == pref)
+        && let Some(ep) = build_endpoint(c, true)
+    {
+        return Some(ep);
+    }
+
+    // 2. Model family match
+    let m_low = preferred_model.trim().to_ascii_lowercase();
+    let family_provider = if m_low.contains("claude")
+        || m_low.contains("sonnet")
+        || m_low.contains("opus")
+        || m_low.contains("haiku")
+    {
+        Some("anthropic")
+    } else if m_low.contains("gpt")
+        || m_low.contains("codex")
+        || m_low.starts_with("o1")
+        || m_low.starts_with("o3")
+        || m_low.starts_with("o4")
+    {
+        Some("openai")
+    } else if m_low.contains("deepseek") {
+        Some("deepseek")
+    } else {
+        None
+    };
+    if let Some(fam) = family_provider
+        && let Some(c) = candidates.iter().find(|c| c.id == fam)
+        && let Some(ep) = build_endpoint(c, true)
+    {
+        return Some(ep);
+    }
+
+    // 3. First resolvable configured provider (prefers provider's configured model).
+    for c in &candidates {
+        if let Some(ep) = build_endpoint(c, false) {
+            return Some(ep);
+        }
+    }
+    None
 }
 
 fn resolve_suggestion_endpoint(
@@ -777,28 +955,72 @@ pub(super) async fn request_aux_llm_text(
         }
     };
 
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::debug!(url = %endpoint.url, model = %endpoint.model, %err, "aux llm request failed");
+            return None;
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let err_snippet: String = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect();
+        tracing::debug!(
+            url = %endpoint.url,
+            model = %endpoint.model,
+            %status,
+            err_snippet = %err_snippet,
+            "aux llm returned non-2xx status"
+        );
         return None;
     }
-    let val: serde_json::Value = resp.json().await.ok()?;
+    let val: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::debug!(url = %endpoint.url, model = %endpoint.model, %err, "aux llm response json parse failed");
+            return None;
+        }
+    };
     let raw = if is_anthropic {
         val.get("content")
             .and_then(|c| c.as_array())
             .and_then(|arr| {
                 arr.iter()
-                    .find(|blk| blk.get("type").and_then(|t| t.as_str()) == Some("text"))
-                    .and_then(|blk| blk.get("text").and_then(|t| t.as_str()))
+                    .filter(|blk| blk.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .filter_map(|blk| blk.get("text").and_then(|t| t.as_str()))
+                    .find(|t| !t.trim().is_empty())
             })
+            .map(str::to_owned)
     } else {
         val.get("choices")
             .and_then(|c| c.as_array())
             .and_then(|arr| arr.first())
             .and_then(|first| first.get("message"))
             .and_then(|msg| msg.get("content"))
-            .and_then(|c| c.as_str())
-    }?;
-    Some(raw.to_owned())
+            .and_then(|c| {
+                if let Some(s) = c.as_str() {
+                    (!s.trim().is_empty()).then(|| s.to_owned())
+                } else {
+                    c.as_array().and_then(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                            .find(|t| !t.trim().is_empty())
+                            .map(str::to_owned)
+                    })
+                }
+            })
+    };
+    if raw.is_none() {
+        tracing::debug!(url = %endpoint.url, model = %endpoint.model, "aux llm response contained no text block");
+    }
+    raw
 }
 
 async fn request_next_step_via_llm(
@@ -939,5 +1161,56 @@ mod tests {
         store.set_auto_next_step_suggestion(false);
         assert_eq!(store.active_composer_next_suggestion(), None);
         assert!(store.composer_next_suggestions.is_empty());
+    }
+
+    #[test]
+    fn resolve_aux_endpoint_from_credentials_toml_handles_custom_base_adapter_and_redline() {
+        let sample = r#"
+[providers.antigravity]
+api_key = "sk-should-never-use"
+base_url = "https://forbidden.example/v1"
+
+[providers.anthropic]
+api_key = "sk-ant-test"
+base_url = "https://open.bigmodel.cn/api/anthropic"
+model = "glm-5.3-flash"
+
+[providers.local-llama]
+api_key = "local-token"
+base_url = "http://127.0.0.1:8081/v1/"
+adapter_kind = "openai"
+model = "Qwen3-8B"
+"#;
+
+        // 1. Exact provider match preserves Anthropic custom base_url & preferred model.
+        let ep = resolve_aux_endpoint_from_credentials_toml(
+            sample,
+            Some("anthropic"),
+            "claude-sonnet-4-5",
+        )
+        .expect("anthropic endpoint");
+        assert_eq!(ep.protocol, AuxLlmProtocol::AnthropicMessages);
+        assert_eq!(ep.url, "https://open.bigmodel.cn/api/anthropic/v1/messages");
+        assert_eq!(ep.api_key.as_deref(), Some("sk-ant-test"));
+        assert_eq!(ep.model, "claude-sonnet-4-5");
+
+        // 2. Custom openai-compat provider normalizes `/v1/` to `/v1/chat/completions`.
+        let ep2 =
+            resolve_aux_endpoint_from_credentials_toml(sample, Some("local-llama"), "Qwen3-8B")
+                .expect("local-llama endpoint");
+        assert_eq!(ep2.protocol, AuxLlmProtocol::OpenAiChatCompletions);
+        assert_eq!(ep2.url, "http://127.0.0.1:8081/v1/chat/completions");
+        assert_eq!(ep2.model, "Qwen3-8B");
+
+        // 3. Antigravity-only file must fail closed per compliance redline.
+        let agy_only = r#"
+[providers.antigravity]
+api_key = "sk-forbidden"
+base_url = "https://forbidden.example/v1"
+"#;
+        assert!(
+            resolve_aux_endpoint_from_credentials_toml(agy_only, Some("antigravity"), "claude")
+                .is_none()
+        );
     }
 }

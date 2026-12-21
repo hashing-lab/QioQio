@@ -16,17 +16,19 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use qioqio_core::{BlackboardLayer, BlackboardQuery, BlackboardStore, SessionId};
+use qioqio_core::{
+    BlackboardLayer, BlackboardQuery, BlackboardStore, EventEnvelope, EventPayload, SessionId,
+};
 use qioqio_daemon::local_session::{
-    LocalApproval, LocalSessionInput, LocalSessionOutput, LocalWorkMode, RoomMemberSpec,
-    RoomMemberState,
+    LocalApproval, LocalSessionInput, LocalSessionOutput, LocalWorkMode, RoomFeedKind,
+    RoomMemberSpec, RoomMemberState,
 };
 use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
 use qioqio_plugins::m11_multi_agent_orchestrator::RoomMemberDispatcher;
@@ -50,6 +52,8 @@ use feed::RoomFeedStore;
 use member::{MemberSlot, shutdown_slot_runtime};
 
 const ROOM_SHUTDOWN_DRAIN_SECS: u64 = 5;
+const PRIOR_SINGLE_AGENT_MAX_ENTRIES: usize = 12;
+const PRIOR_SINGLE_AGENT_MAX_ENTRY_CHARS: usize = 600;
 
 /// Mutex-guarded NDJSON stdout emitter ensuring concurrent member streams never interleave.
 #[derive(Clone)]
@@ -141,6 +145,86 @@ impl RoomShared {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *idx = snapshot;
+    }
+
+    /// Builds a compact per-turn `<room_context>` header describing the member's identity,
+    /// full room roster, and coordination primitives. Placed in the user turn prefix (never
+    /// in the static system prefix) so `PrefixStabilityGuard` remains immutable even as
+    /// members join, leave, or change roles dynamically.
+    pub(super) async fn room_context_header(
+        &self,
+        spec: &RoomMemberSpec,
+        private: bool,
+    ) -> Option<String> {
+        let roster = self.roster_snapshot().await;
+        if roster.len() < 2 {
+            return None;
+        }
+        let self_handle = spec.handle.trim().trim_start_matches('@');
+        let self_role = match (spec.is_lead, spec.read_only) {
+            (true, true) => "Lead, read-only",
+            (true, false) => "Lead",
+            (false, true) => "Member, read-only",
+            (false, false) => "Member",
+        };
+
+        let mut lines = Vec::with_capacity(roster.len() + 6);
+        lines.push("<room_context>".to_owned());
+        lines.push(format!(
+            "This session is a Multi-Agent Collaborative Room ({} members). You are @{} ({}, {}).",
+            roster.len(),
+            self_handle,
+            spec.display_name,
+            self_role,
+        ));
+        lines.push("Members:".to_owned());
+        for m in &roster {
+            let h = m.handle.trim().trim_start_matches('@');
+            let mut tags = vec![
+                format!("executor={}", m.executor),
+                if m.is_lead { "lead" } else { "member" }.to_owned(),
+            ];
+            if m.read_only {
+                tags.push("read-only".to_owned());
+            }
+            if m.id == spec.id {
+                tags.push("you".to_owned());
+            }
+            let role_hint = m
+                .role_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    let clip: String = s.chars().take(120).collect();
+                    format!(" — {clip}")
+                })
+                .unwrap_or_default();
+            lines.push(format!(
+                "- @{h} ({}, {}){role_hint}",
+                m.display_name,
+                tags.join(", ")
+            ));
+        }
+        if spec.is_lead {
+            lines.push(
+                "Coordination: As the Room Lead, you can delegate tasks to named members via `spawn_subagent(role=\"<handle>\", task=\"...\", isolation=\"shared\"|\"worktree\")`, coordinate via `@<handle>` mentions, and share structured state on the room blackboard (`bb_*`)."
+                    .to_owned(),
+            );
+        } else {
+            lines.push(
+                "Coordination: Public messages from the user and other members appear in `<room_delta>` and shared state is stored on the room blackboard (`bb_*`)."
+                    .to_owned(),
+            );
+        }
+        if private {
+            lines.push(
+                "Channel: Private 1:1 message to you. Your reply is visible only to the user and is not posted to the public room feed."
+                    .to_owned(),
+            );
+        }
+        lines.push("</room_context>".to_owned());
+        Some(lines.join("\n"))
     }
 
     pub(super) async fn blackboard_summary_for_delta(&self) -> Option<String> {
@@ -355,11 +439,19 @@ pub(super) async fn serve_room(
     let bb_path = bb_dir.join("blackboard.sqlite");
     let blackboard = open_blackboard_store(BlackboardBackend::SqliteWal, &bb_path)?;
 
-    let feed_store = RoomFeedStore::open(session_dir.join("room_feed.jsonl"))?;
-    let latest_seq = feed_store.latest_seq();
-
     let workspace_secrets = collect_workspace_env_secrets(&workdir);
     let redactor = SecretRedactor::from_profile(&config.profile, workspace_secrets);
+
+    let mut feed_store = RoomFeedStore::open(session_dir.join("room_feed.jsonl"))?;
+    if feed_store.latest_seq() == 0 {
+        seed_room_feed_from_single_agent_events(
+            &mut feed_store,
+            &session_dir.join("events.jsonl"),
+            &initial_members,
+            &redactor,
+        );
+    }
+    let latest_seq = feed_store.latest_seq();
 
     let mut members_map = HashMap::new();
     let mut member_order = Vec::new();
@@ -507,4 +599,131 @@ pub(super) async fn serve_room(
         return Err(err);
     }
     shared.output.emit(&LocalSessionOutput::LocalDone)
+}
+
+fn clip_seed_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    const SUFFIX: &str = "...[truncated]";
+    let keep = max_chars.saturating_sub(SUFFIX.len());
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push_str(SUFFIX);
+    out
+}
+
+/// Carries over recent prior single-agent exchanges from `<session_dir>/events.jsonl`
+/// into a freshly created `room_feed.jsonl` when a 1:1 thread is promoted to a Room.
+///
+/// Seeded assistant entries intentionally leave `member_id = None` (while setting `handle`
+/// to the promoted lead/first member) so that EVERY room member — including the promoted
+/// first member whose isolated `members/<id>/events.jsonl` starts empty — receives the
+/// pre-upgrade context once via `<room_delta>`.
+fn seed_room_feed_from_single_agent_events(
+    feed_store: &mut RoomFeedStore,
+    events_path: &Path,
+    initial_members: &[RoomMemberSpec],
+    redactor: &SecretRedactor,
+) {
+    if feed_store.latest_seq() > 0 || !events_path.is_file() {
+        return;
+    }
+    let Ok(file) = fs::File::open(events_path) else {
+        return;
+    };
+    let mut ordered: Vec<EventEnvelope> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(env) = serde_json::from_str::<EventEnvelope>(trimmed) {
+            by_id.insert(env.id.to_string(), ordered.len());
+            ordered.push(env);
+        }
+    }
+    if ordered.is_empty() {
+        return;
+    }
+
+    let head_path = events_path.with_extension("jsonl.head");
+    let active_indices: Vec<usize> = if let Ok(raw_head) = fs::read_to_string(&head_path)
+        && let Some(head_id) = serde_json::from_str::<serde_json::Value>(&raw_head)
+            .ok()
+            .and_then(|v| v.get("head").and_then(|h| h.as_str()).map(str::to_owned))
+            .or_else(|| {
+                let t = raw_head.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            })
+        && by_id.contains_key(&head_id)
+    {
+        let mut chain = Vec::new();
+        let mut cursor = Some(head_id);
+        let mut steps = 0usize;
+        while let Some(id) = cursor {
+            steps += 1;
+            if steps > ordered.len() {
+                break;
+            }
+            let Some(&idx) = by_id.get(&id) else {
+                break;
+            };
+            chain.push(idx);
+            cursor = ordered[idx].parent_id.as_ref().map(ToString::to_string);
+        }
+        chain.reverse();
+        chain
+    } else {
+        (0..ordered.len()).collect()
+    };
+
+    let promoted_handle = initial_members
+        .iter()
+        .find(|m| m.is_lead)
+        .or_else(|| initial_members.first())
+        .map(|m| m.handle.trim().trim_start_matches('@').to_owned())
+        .filter(|h| !h.is_empty());
+
+    let mut extracted: Vec<(RoomFeedKind, Option<String>, String)> = Vec::new();
+    for idx in active_indices {
+        match &ordered[idx].payload {
+            EventPayload::UserInput { content, .. } => {
+                let text = clip_seed_text(
+                    &redactor.redact_str(content),
+                    PRIOR_SINGLE_AGENT_MAX_ENTRY_CHARS,
+                );
+                if !text.is_empty() {
+                    extracted.push((RoomFeedKind::User, None, text));
+                }
+            }
+            EventPayload::ModelResponse { content, .. } => {
+                let text = clip_seed_text(
+                    &redactor.redact_str(content),
+                    PRIOR_SINGLE_AGENT_MAX_ENTRY_CHARS,
+                );
+                if !text.is_empty() {
+                    extracted.push((RoomFeedKind::MemberReply, promoted_handle.clone(), text));
+                }
+            }
+            _ => {}
+        }
+    }
+    if extracted.is_empty() {
+        return;
+    }
+
+    let start = extracted
+        .len()
+        .saturating_sub(PRIOR_SINGLE_AGENT_MAX_ENTRIES);
+    for (kind, handle, text) in extracted.into_iter().skip(start) {
+        if let Err(err) = feed_store.append(kind, None, handle, Vec::new(), text, None) {
+            tracing::warn!(
+                %err,
+                "failed seeding prior single-agent history into room_feed.jsonl"
+            );
+            break;
+        }
+    }
 }
