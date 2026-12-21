@@ -359,6 +359,7 @@ pub fn render_composer(
             app_state,
             tid.clone(),
             cfg.clone(),
+            &draft,
             locale,
             *palette,
         )

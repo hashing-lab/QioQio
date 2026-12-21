@@ -68,32 +68,80 @@ pub fn resolve_room_busy_steer_target(
     None
 }
 
-/// Compact default-routing target selector (`→ @lead` / `→ @claude`) in the Composer footer.
+/// Compact routing target selector (`→ @lead` / `→ @coder` / `→ @all`) in the Composer footer.
+/// Dynamically reflects any explicit `@handle` / `@all` mentions in `draft`, while clicking the
+/// pill still opens the popover to change the session's default routing target.
 pub fn build_room_target_popover(
     app_state: &Entity<AppState>,
     thread_id: String,
     cfg: RoomConfig,
+    draft: &str,
     locale: Locale,
     palette: DesktopPalette,
 ) -> FloatingPopover {
-    let default_member = cfg.default_target().cloned();
-    let default_idx = default_member
-        .as_ref()
-        .and_then(|m| cfg.participant_index(&m.id))
-        .unwrap_or(0);
-    let accent = room_accent_colors(participant_accent_slot(default_idx), &palette);
-    let label = default_member
-        .as_ref()
-        .map(|m| format!("→ @{}", m.handle))
-        .unwrap_or_else(|| "→ @all".to_owned());
-    let leading = default_member.as_ref().map(|m| {
-        render_agent_runtime_icon(m.backend, palette.controls.icon_sm, &palette).into_any_element()
-    });
-    let trigger_tip = tr(
-        locale,
-        "Default recipient when no @handle is mentioned",
-        "未 @ 指定成员时的默认路由目标",
-    );
+    let parsed = parse_room_mentions(draft.trim(), &cfg.participants);
+    let (label, leading, accent, trigger_tip) = if parsed.broadcast_all {
+        let count = cfg.participants.len();
+        let accent = room_accent_colors(0, &palette);
+        let tip = tr(
+            locale,
+            "This message will broadcast to @all members (click to change default target)",
+            "本次消息将同时发送给 @all 全员（点击可切换默认路由目标）",
+        )
+        .to_owned();
+        (format!("→ @all ({count})"), None, accent, tip)
+    } else if !parsed.member_ids.is_empty() {
+        let first_id = &parsed.member_ids[0];
+        let first_idx = cfg.participant_index(first_id).unwrap_or(0);
+        let first_member = cfg.participants.get(first_idx);
+        let accent = room_accent_colors(participant_accent_slot(first_idx), &palette);
+        let leading = first_member.map(|m| {
+            render_agent_runtime_icon(m.backend, palette.controls.icon_sm, &palette)
+                .into_any_element()
+        });
+        let label = if parsed.handles.len() == 1 {
+            format!("→ @{}", parsed.handles[0])
+        } else {
+            format!("→ @{} +{}", parsed.handles[0], parsed.handles.len() - 1)
+        };
+        let joined: String = parsed
+            .handles
+            .iter()
+            .map(|h| format!("@{h}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tip = match locale {
+            Locale::EnUs => {
+                format!("Sending to {joined} (click to change default target)")
+            }
+            Locale::ZhCn => {
+                format!("本次将发送给 {joined}（点击可切换默认路由目标）")
+            }
+        };
+        (label, leading, accent, tip)
+    } else {
+        let default_member = cfg.default_target().cloned();
+        let default_idx = default_member
+            .as_ref()
+            .and_then(|m| cfg.participant_index(&m.id))
+            .unwrap_or(0);
+        let accent = room_accent_colors(participant_accent_slot(default_idx), &palette);
+        let label = default_member
+            .as_ref()
+            .map(|m| format!("→ @{}", m.handle))
+            .unwrap_or_else(|| "→ @all".to_owned());
+        let leading = default_member.as_ref().map(|m| {
+            render_agent_runtime_icon(m.backend, palette.controls.icon_sm, &palette)
+                .into_any_element()
+        });
+        let tip = tr(
+            locale,
+            "Default recipient when no @handle is mentioned",
+            "未 @ 指定成员时的默认路由目标",
+        )
+        .to_owned();
+        (label, leading, accent, tip)
+    };
 
     let trigger_btn = toolbar_select_trigger(
         "cmp-room-target-btn",
@@ -102,7 +150,7 @@ pub fn build_room_target_popover(
         None,
         Some(accent.bg),
         accent.fg,
-        Some(px(148.0)),
+        Some(px(164.0)),
         &palette,
     )
     .tooltip(trigger_tip);
