@@ -188,7 +188,7 @@ export function DiffViewer({
                     {hunk.header}
                   </div>
                   {activeMode === "unified" ? (
-                    <table className="w-full border-collapse">
+                    <table className="w-full table-fixed border-collapse [&_td]:align-top">
                       <tbody>
                         {hunk.lines.map((line, lIdx) => {
                           const prefix =
@@ -204,14 +204,14 @@ export function DiffViewer({
                               <td className="select-none w-4 pl-2 text-center font-semibold">
                                 {prefix}
                               </td>
-                              <td className="pr-3 py-0.5 whitespace-pre">{line.content}</td>
+                              <td className="pr-3 py-0.5 whitespace-pre-wrap [overflow-wrap:anywhere]">{line.content}</td>
                             </tr>
                           );
                         })}
                       </tbody>
                     </table>
                   ) : (
-                    <table className="w-max min-w-full border-collapse">
+                    <table className="w-full table-fixed border-collapse [&_td]:align-top">
                       <tbody>
                         {buildSideBySideRows(hunk.lines).map((row, rIdx) => (
                           <tr key={rIdx}>
@@ -219,7 +219,7 @@ export function DiffViewer({
                               {row.left?.old_line ?? ""}
                             </td>
                             <td
-                              className={`px-2 py-0.5 whitespace-pre border-r border-[var(--qio-line)] ${
+                              className={`px-2 py-0.5 whitespace-pre-wrap [overflow-wrap:anywhere] border-r border-[var(--qio-line)] ${
                                 row.left ? lineBgClass(row.left.kind) : "bg-[var(--qio-sunken)]/30"
                               }`}
                             >
@@ -229,7 +229,7 @@ export function DiffViewer({
                               {row.right?.new_line ?? ""}
                             </td>
                             <td
-                              className={`px-2 py-0.5 whitespace-pre ${
+                              className={`px-2 py-0.5 whitespace-pre-wrap [overflow-wrap:anywhere] ${
                                 row.right ? lineBgClass(row.right.kind) : "bg-[var(--qio-sunken)]/30"
                               }`}
                             >
