@@ -94,6 +94,17 @@ impl NativeStreamObserver {
                         }
                     }
                     SessionObservation::Persisted(env) => {
+                        if matches!(
+                            env.payload,
+                            qioqio_core::EventPayload::ModelResponse { .. }
+                                | qioqio_core::EventPayload::ToolCall { .. }
+                        ) {
+                            for (request_id, update) in
+                                previews.flush_all(redactor, Some(safety_redactor)).await
+                            {
+                                emit(request_id, update)?;
+                            }
+                        }
                         on_persisted(env)?;
                     }
                 },

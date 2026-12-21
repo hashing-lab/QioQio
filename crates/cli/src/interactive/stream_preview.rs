@@ -21,6 +21,46 @@ impl StreamPreviews {
         self.requests.clear();
     }
 
+    /// Flushes any trailing buffered reasoning/text held back for whitespace-bounded secret
+    /// redaction once a model step finishes (`ModelResponse` / `ToolCall`), so non-whitespace
+    /// CJK suffixes and final words are never clipped before tool execution.
+    pub(super) async fn flush_all(
+        &mut self,
+        redactor: &SecretRedactor,
+        safety_redactor: Option<&Redactor>,
+    ) -> Vec<(EventId, ModelStreamUpdate)> {
+        let mut out = Vec::new();
+        for (request_id, preview) in self.requests.drain() {
+            if !preview.reasoning.is_empty() {
+                let safe = redact_with_safety_guard(
+                    redactor.redact_str(&preview.reasoning),
+                    safety_redactor,
+                )
+                .await;
+                if !safe.is_empty() {
+                    out.push((
+                        request_id.clone(),
+                        ModelStreamUpdate::Delta(LlmStreamChunk::ReasoningDelta(safe)),
+                    ));
+                }
+            }
+            if !preview.text.is_empty() {
+                let safe = redact_with_safety_guard(
+                    redactor.redact_str(&preview.text),
+                    safety_redactor,
+                )
+                .await;
+                if !safe.is_empty() {
+                    out.push((
+                        request_id,
+                        ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(safe)),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     pub(super) async fn redact(
         &mut self,
         request_id: &EventId,
@@ -290,5 +330,43 @@ mod tests {
                 )),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn flush_all_drains_cjk_suffix_before_tool_call_without_done_chunk() {
+        let profile = qioqio_profiles::ProfileConfig::default();
+        let redactor = SecretRedactor::from_profile(&profile, Vec::new());
+        let guard = Redactor::new(&[]);
+        let mut previews = StreamPreviews::default();
+        let request = EventId::new();
+
+        let partial = previews
+            .redact(
+                &request,
+                ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(
+                    "另外我再把黑板清理一下（`core:plan` 之前被误写入聊天内容）：".into(),
+                )),
+                &redactor,
+                Some(&guard),
+            )
+            .await;
+        assert_eq!(
+            partial,
+            vec![ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(
+                "另外我再把黑板清理一下（`core:plan` ".into()
+            ))]
+        );
+
+        let drained = previews.flush_all(&redactor, Some(&guard)).await;
+        assert_eq!(
+            drained,
+            vec![(
+                request,
+                ModelStreamUpdate::Delta(LlmStreamChunk::TextDelta(
+                    "之前被误写入聊天内容）：".into()
+                ))
+            )]
+        );
+        assert!(previews.flush_all(&redactor, Some(&guard)).await.is_empty());
     }
 }

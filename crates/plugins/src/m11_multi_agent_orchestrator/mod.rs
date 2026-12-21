@@ -436,7 +436,7 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
             if !trimmed.is_empty() {
                 let block = format!(
                     "<room_members>\n{trimmed}\n\
-Dispatch named room members via `spawn_subagent(roster_role=\"<handle>\", background=true, isolation=\"shared\"|\"worktree\", task=...)`.\n\
+Writing `@<handle>` in plain text does NOT wake up a room member — always invoke named room members via `spawn_subagent(roster_role=\"<handle>\", background=true, isolation=\"shared\"|\"worktree\", task=...)`.\n\
 Wait on completions via `wait_subagent(wait_any=true)` and steer or cancel via `steer_subagent(target=\"<handle>\", ...)`.\n\
 Omit `roster_role` (or use an unnamed role) for private ephemeral subagents.\n\
 </room_members>"
