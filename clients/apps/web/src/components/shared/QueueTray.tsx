@@ -37,10 +37,10 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
             key={qm.id}
             className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 py-1.5 flex items-center justify-between gap-2 text-[var(--qio-font-xs)]"
           >
-            <div className="min-w-0 flex-1 truncate text-[var(--qio-text)]">
-              <span>{qm.text}</span>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[var(--qio-text)]">
+              <span className="min-w-0 truncate" title={qm.text}>{qm.text}</span>
               {(qm.chip_count ?? 0) > 0 && (
-                <span className="ml-1.5 font-mono text-[10.5px] text-[var(--qio-muted)]">
+                <span className="shrink-0 whitespace-nowrap font-mono text-[10.5px] text-[var(--qio-muted)]">
                   +{qm.chip_count} {t("chips", "附件")}
                 </span>
               )}
