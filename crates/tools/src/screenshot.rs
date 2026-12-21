@@ -337,6 +337,7 @@ async fn run_capture_cmd(
     args: &[String],
     out_path: &Path,
     timeout_secs: u64,
+    strip_dbus: bool,
 ) -> Result<(), String> {
     let _ = tokio::fs::remove_file(out_path).await;
     let mut cmd = Command::new(program);
@@ -345,6 +346,9 @@ async fn run_capture_cmd(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if strip_dbus {
+        cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    }
 
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
@@ -429,6 +433,14 @@ async fn capture_web(
             "no headless Chromium/Chrome/Edge browser found in PATH (set QIOQIO_SCREENSHOT_BROWSER or install google-chrome / chromium)".to_owned(),
         );
     };
+    // Always use an isolated ephemeral profile + basic password store + stripped D-Bus so
+    // headless Chromium never collides with an open browser profile or hangs waiting for
+    // KDE KWallet / GNOME Keyring unlock prompts.
+    let profile_dir = tempfile::Builder::new()
+        .prefix("qioqio-shot-chrome-")
+        .tempdir()
+        .map_err(|err| format!("failed to create temporary browser profile dir: {err}"))?;
+    let user_data_arg = format!("--user-data-dir={}", profile_dir.path().display());
     let out_arg = format!("--screenshot={}", out_path.display());
     let size_arg = format!("--window-size={width},{height}");
     let mut args = vec![
@@ -437,6 +449,12 @@ async fn capture_web(
         "--no-sandbox".to_owned(),
         "--hide-scrollbars".to_owned(),
         "--disable-dev-shm-usage".to_owned(),
+        "--password-store=basic".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-networking".to_owned(),
+        "--disable-sync".to_owned(),
+        user_data_arg,
         size_arg,
     ];
     if delay_ms > 0 {
@@ -445,7 +463,7 @@ async fn capture_web(
     args.push(out_arg);
     args.push(url.to_owned());
 
-    run_capture_cmd(&browser, &args, out_path, WEB_TIMEOUT_SECS).await?;
+    run_capture_cmd(&browser, &args, out_path, WEB_TIMEOUT_SECS, true).await?;
     Ok(CaptureResult {
         mode_label: "web",
         backend: Path::new(&browser)
@@ -503,15 +521,8 @@ async fn capture_desktop(active_window: bool, out_path: &Path) -> Result<Capture
         attempts.push(("maim", vec![out.clone()], "screen"));
         attempts.push((
             "import",
-            vec!["-window".into(), "root".into(), out.clone()],
+            vec!["-window".into(), "root".into(), out],
             "screen",
-        ));
-        // On KDE virtual Wayland/RDP displays, fullscreen capture may fail with
-        // "Invalid screen requested" while active-window capture succeeds cleanly.
-        attempts.push((
-            "spectacle",
-            vec!["-b".into(), "-n".into(), "-a".into(), "-o".into(), out],
-            "window",
         ));
     }
 
@@ -520,7 +531,7 @@ async fn capture_desktop(active_window: bool, out_path: &Path) -> Result<Capture
         if !binary_exists(program) {
             continue;
         }
-        match run_capture_cmd(program, &args, out_path, DESKTOP_TIMEOUT_SECS).await {
+        match run_capture_cmd(program, &args, out_path, DESKTOP_TIMEOUT_SECS, false).await {
             Ok(()) => {
                 return Ok(CaptureResult {
                     mode_label,
@@ -545,7 +556,7 @@ async fn capture_desktop(active_window: bool, out_path: &Path) -> Result<Capture
 async fn capture_desktop(active_window: bool, out_path: &Path) -> Result<CaptureResult, String> {
     let out = out_path.to_string_lossy().into_owned();
     let args = vec!["-x".into(), out];
-    run_capture_cmd("screencapture", &args, out_path, DESKTOP_TIMEOUT_SECS).await?;
+    run_capture_cmd("screencapture", &args, out_path, DESKTOP_TIMEOUT_SECS, false).await?;
     Ok(CaptureResult {
         mode_label: if active_window { "window" } else { "screen" },
         backend: "screencapture".to_owned(),
@@ -570,7 +581,7 @@ async fn capture_desktop(_active_window: bool, out_path: &Path) -> Result<Captur
         "-Command".into(),
         script,
     ];
-    run_capture_cmd("powershell", &args, out_path, DESKTOP_TIMEOUT_SECS).await?;
+    run_capture_cmd("powershell", &args, out_path, DESKTOP_TIMEOUT_SECS, false).await?;
     Ok(CaptureResult {
         mode_label: "screen",
         backend: "powershell".to_owned(),
