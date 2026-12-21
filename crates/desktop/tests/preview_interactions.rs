@@ -11,7 +11,7 @@ use qioqio_desktop::domain::{
 use ui_harness::UiDriver;
 
 #[gpui_kit::test]
-fn preview_unified_and_split_rows_reach_the_last_column(cx: &mut TestAppContext) {
+fn preview_unified_and_split_rows_soft_wrap_within_panel(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let ui = UiDriver::launch_with_size(cx, size(px(1120.), px(760.)));
     ui.store_update(cx, |s| {
@@ -23,7 +23,7 @@ fn preview_unified_and_split_rows_reach_the_last_column(cx: &mut TestAppContext)
                 path: "sample.rs".into(),
                 staged: false,
                 language: "rust".into(),
-                added: 0,
+                added: 1,
                 removed: 0,
                 checkpoint_turn: None,
                 status: FileChangeStatus::Modified,
@@ -31,12 +31,20 @@ fn preview_unified_and_split_rows_reach_the_last_column(cx: &mut TestAppContext)
                     id: "start".into(),
                     staged: false,
                     header: "@@".into(),
-                    lines: vec![DiffLine {
-                        kind: DiffLineKind::Context,
-                        old_line: Some(17),
-                        new_line: Some(17),
-                        content: format!("let end = \"{} END\";", "x".repeat(210)),
-                    }],
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Context,
+                            old_line: Some(17),
+                            new_line: Some(17),
+                            content: "let short = 1;".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(18),
+                            content: format!("let end = \"{} END\";", "x".repeat(210)),
+                        },
+                    ],
                 }],
             }],
         );
@@ -46,108 +54,53 @@ fn preview_unified_and_split_rows_reach_the_last_column(cx: &mut TestAppContext)
         s.right_dock_tab = RightDockTab::Diff;
         s.selected_diff_file_id = Some("wide".into());
     });
-    let scroll = |cx: &mut TestAppContext, row: &'static str, left: bool| {
-        let panel = ui.bounds(cx, "ws-right-dock");
-        let initial = ui.bounds(cx, row);
-        let right_edge = if left {
-            panel.center().x
-        } else {
-            panel.right()
-        };
-        assert!(
-            initial.right() > right_edge + px(150.),
-            "{row} must have overflow: {initial:?}"
-        );
-        let pos = point(initial.left() + px(32.), initial.center().y);
-        cx.update_window(ui.handle.into(), |_, window, cx| {
-            window.dispatch_event(
-                ScrollEvent {
-                    position: pos,
-                    delta: ScrollDelta::Pixels(point(px(-6000.), px(0.))),
-                    ..Default::default()
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.render_frame(cx);
-        })
-        .unwrap();
-        ui.render(cx);
-        let moved = ui.bounds(cx, row);
-        assert!(
-            moved.left() < initial.left() && moved.right() <= right_edge + px(2.),
-            "{row} end inaccessible: {initial:?} -> {moved:?} panel={panel:?}"
-        );
-    };
-    scroll(cx, "diff-uline-wide-start-0", false);
-    // The idle thumb has a wider hit target than the thin painted strip.
-    // Drag the unified viewport back to the first column after wheel scrolling.
-    {
-        use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
-        let panel = ui.bounds(cx, "ws-right-dock");
-        let row = ui.bounds(cx, "diff-uline-wide-start-0");
-        let from = point(panel.right() - px(20.), row.bottom() + px(6.));
-        let to = point(panel.left() + px(1.), from.y);
-        cx.update_window(ui.handle.into(), |_, window, cx| {
-            window.dispatch_event(
-                MouseMoveEvent {
-                    position: from,
-                    ..Default::default()
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.render_frame(cx);
-            window.dispatch_event(
-                MouseDownEvent {
-                    position: from,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                MouseMoveEvent {
-                    position: to,
-                    pressed_button: Some(MouseButton::Left),
-                    ..Default::default()
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                MouseUpEvent {
-                    position: to,
-                    button: MouseButton::Left,
-                    click_count: 1,
-                    ..Default::default()
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.render_frame(cx);
-        })
-        .unwrap();
-        ui.render(cx);
-        let reset = ui.bounds(cx, "diff-uline-wide-start-0");
-        assert!(
-            (reset.left() - panel.left()).abs() < px(3.),
-            "drag: {row:?} -> {reset:?}"
-        );
-    }
+    let panel = ui.bounds(cx, "ws-right-dock");
+    let short_row = ui.bounds(cx, "diff-uline-wide-start-0");
+    let wrapped_row = ui.bounds(cx, "diff-uline-wide-start-1");
+    assert!(
+        wrapped_row.right() <= panel.right() + px(1.),
+        "unified row must wrap inside dock: {wrapped_row:?} vs panel={panel:?}"
+    );
+    assert!(
+        wrapped_row.size.height > short_row.size.height * 2.,
+        "unified wide line must wrap onto multiple lines: short={short_row:?}, wrapped={wrapped_row:?}"
+    );
+
+    // Split mode must wrap within each 50% column and keep blank/populated sibling cells aligned.
     ui.click(cx, "diff-mode-split");
-    let right = ui.bounds(cx, "diff-code-wide-start-new-0");
-    scroll(cx, "diff-code-wide-start-old-0", true);
-    assert_eq!(right, ui.bounds(cx, "diff-code-wide-start-new-0"));
-    scroll(cx, "diff-code-wide-start-new-0", false);
-    // Ordinary vertical wheel input still scrolls the surrounding list, not code columns.
+    let split_short_old = ui.bounds(cx, "diff-code-wide-start-old-0");
+    let split_short_new = ui.bounds(cx, "diff-code-wide-start-new-0");
+    let split_old = ui.bounds(cx, "diff-code-wide-start-old-1");
+    let split_new = ui.bounds(cx, "diff-code-wide-start-new-1");
+    assert!(
+        split_old.right() <= panel.center().x + px(2.),
+        "split old cell must fit in left half: {split_old:?} vs panel={panel:?}"
+    );
+    assert!(
+        split_new.right() <= panel.right() + px(1.),
+        "split new cell must wrap inside right half: {split_new:?} vs panel={panel:?}"
+    );
+    assert!(
+        split_new.size.height > split_short_new.size.height * 2.,
+        "split wide line must wrap onto multiple lines: short={split_short_new:?}, wrapped={split_new:?}"
+    );
+    assert!(
+        (split_old.top() - split_new.top()).abs() <= px(1.)
+            && (split_old.size.height - split_new.size.height).abs() <= px(1.),
+        "split sibling cells must share row height when one side wraps: old={split_old:?}, new={split_new:?}"
+    );
+    assert!(
+        (split_short_old.top() - split_short_new.top()).abs() <= px(1.),
+        "split short row must align: old={split_short_old:?}, new={split_short_new:?}"
+    );
+
+    // Ordinary vertical wheel input still scrolls the surrounding diff list cleanly.
     ui.store_update(cx, |s| {
         s.diff_view_mode = DiffViewMode::Unified;
         let thread = s.active_thread_id.clone().unwrap();
         let lines = &mut s.diffs.get_mut(&thread).unwrap()[0].hunks[0].lines;
-        lines.resize(50, lines[0].clone());
+        let sample_line = lines[0].clone();
+        lines.resize(50, sample_line);
     });
     let sample = "diff-uline-wide-start-4";
     let before = ui.bounds(cx, sample);

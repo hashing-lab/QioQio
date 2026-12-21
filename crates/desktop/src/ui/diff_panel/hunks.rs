@@ -18,8 +18,6 @@ use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
-use crate::ui::preview_scroll::code_viewport;
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_diff_file_hunks(
     app_state: &Entity<AppState>,
@@ -33,6 +31,8 @@ pub(super) fn render_diff_file_hunks(
     palette: &DesktopPalette,
 ) -> impl IntoElement {
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_3()
         .children(file.hunks.iter().map(|hunk| {
             let fid = file.id.clone();
@@ -137,10 +137,12 @@ pub(super) fn render_diff_file_hunks(
                         ),
                 )
                 .child(match mode {
-                    DiffViewMode::Unified => {
-                        code_viewport(ElementId::Name(format!("{view_id}-unified").into()), palette, false,
-                            v_flex().min_w_full().flex_none().pb_3().pt_1()
-                            .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
+                    DiffViewMode::Unified => v_flex()
+                        .id(ElementId::Name(format!("{view_id}-unified").into()))
+                        .w_full()
+                        .min_w_0()
+                        .py_1()
+                        .children(hunk.lines.iter().enumerate().map(|(line_idx, line)| {
                             let (bg, sign, sign_color) = match line.kind {
                                 DiffLineKind::Added => {
                                     (palette.diff_add_bg.opacity(0.78), "+", palette.diff_add_fg)
@@ -169,10 +171,14 @@ pub(super) fn render_diff_file_hunks(
                                     )
                                     .into(),
                                 ))
+                                .w_full()
+                                .min_w_0()
+                                .min_h(palette.fs(18.0))
+                                .items_start()
                                 .px_2()
                                 .py(px(1.0))
                                 .gap_1()
-                                .whitespace_nowrap().flex_shrink_0().bg(bg)
+                                .bg(bg)
                                 .font_family(palette.mono_font_family)
                                 .text_size(palette.fs(11.5))
                                 .line_height(gpui_kit::relative(1.55))
@@ -247,6 +253,7 @@ pub(super) fn render_diff_file_hunks(
                                     div()
                                         .w(palette.fs(23.0))
                                         .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .text_right()
                                         .text_color(palette.text_muted)
                                         .child(
@@ -259,6 +266,7 @@ pub(super) fn render_diff_file_hunks(
                                     div()
                                         .w(palette.fs(23.0))
                                         .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .text_right()
                                         .text_color(palette.text_muted)
                                         .child(
@@ -269,47 +277,90 @@ pub(super) fn render_diff_file_hunks(
                                 )
                                 .child(
                                     div()
-                                        .w(palette.fs(16.0)).pl_1()
+                                        .w(palette.fs(16.0))
+                                        .pl_1()
                                         .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .text_color(sign_color)
                                         .child(sign),
                                 )
-                                .child(div().flex_shrink_0().child(code_line(line)))
-                        }))).into_any_element()
-                    }
+                                .child(div().flex_1().min_w_0().child(code_line(line)))
+                        }))
+                        .into_any_element(),
                     DiffViewMode::Split => {
-                        // One independent horizontal viewport per side; each logical line
-                        // reserves the same height on both sides, including blank cells.
-                        h_flex().w_full().min_w_0().items_start().children(
-                            [false, true].into_iter().map(|right| {
-                                let side = if right { "new" } else { "old" };
-                                div().flex_1().min_w_0()
-                                    .when(right, |v| v.border_l_1().border_color(palette.border_subtle))
-                                    .child(code_viewport(ElementId::Name(format!("{view_id}-{side}").into()), palette, false,
-                                        v_flex().min_w_full().flex_none().pt_1().pb_3()
-                                    .children(hunk.lines.iter().enumerate().map(|(index, line)| {
-                                        let visible = !matches!((right, line.kind),
-                                            (false, DiffLineKind::Added) | (true, DiffLineKind::Removed));
-                                        let number = if right { line.new_line } else { line.old_line };
+                        // Render paired rows so soft-wrapped code keeps both sides vertically aligned.
+                        v_flex()
+                            .id(ElementId::Name(format!("{view_id}-split").into()))
+                            .w_full()
+                            .min_w_0()
+                            .py_1()
+                            .children(hunk.lines.iter().enumerate().map(|(index, line)| {
+                                h_flex().w_full().min_w_0().items_stretch().children(
+                                    [false, true].into_iter().map(|right| {
+                                        let side = if right { "new" } else { "old" };
+                                        let visible = !matches!(
+                                            (right, line.kind),
+                                            (false, DiffLineKind::Added)
+                                                | (true, DiffLineKind::Removed)
+                                        );
+                                        let number = if right {
+                                            line.new_line
+                                        } else {
+                                            line.old_line
+                                        };
                                         let bg = match (right, line.kind) {
-                                            (true, DiffLineKind::Added) => palette.diff_add_bg.opacity(0.78),
-                                            (false, DiffLineKind::Removed) => palette.diff_del_bg.opacity(0.78),
+                                            (true, DiffLineKind::Added) => {
+                                                palette.diff_add_bg.opacity(0.78)
+                                            }
+                                            (false, DiffLineKind::Removed) => {
+                                                palette.diff_del_bg.opacity(0.78)
+                                            }
                                             _ => gpui_kit::transparent_black(),
                                         };
                                         h_flex()
-                                            .id(ElementId::Name(format!("{view_id}-{side}-{index}").into()))
+                                            .id(ElementId::Name(
+                                                format!("{view_id}-{side}-{index}").into(),
+                                            ))
                                             .test_support()
-                                            .h(palette.fs(20.0)).flex_shrink_0()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h(palette.fs(20.0))
+                                            .items_start()
+                                            .when(right, |v| {
+                                                v.border_l_1().border_color(palette.border_subtle)
+                                            })
                                             .font_family(palette.mono_font_family)
-                                            .text_size(palette.fs(11.5)).whitespace_nowrap()
-                                            .bg(bg).px_2().gap_1p5()
-                                            .child(div().w(palette.fs(23.)).text_right().flex_shrink_0()
-                                                .text_color(palette.text_muted)
-                                                .child(number.map(|n| n.to_string()).unwrap_or_default()))
-                                            .when(visible, |row| row.child(div().flex_shrink_0().child(code_line(line))))
-                                    }))))
-                            })
-                        ).into_any_element()
+                                            .text_size(palette.fs(11.5))
+                                            .line_height(gpui_kit::relative(1.55))
+                                            .bg(bg)
+                                            .px_2()
+                                            .py(px(1.0))
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w(palette.fs(23.0))
+                                                    .text_right()
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_color(palette.text_muted)
+                                                    .child(
+                                                        number
+                                                            .map(|n| n.to_string())
+                                                            .unwrap_or_default(),
+                                                    ),
+                                            )
+                                            .when(visible, |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(code_line(line)),
+                                                )
+                                            })
+                                    }),
+                                )
+                            }))
+                            .into_any_element()
                     }
                 })
         }))

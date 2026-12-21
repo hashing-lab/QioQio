@@ -19,15 +19,6 @@ struct CodeViewport {
     scroll: Option<ScrollHandle>,
 }
 
-pub(super) fn code_viewport(
-    id: impl Into<ElementId>,
-    palette: &DesktopPalette,
-    document: bool,
-    body: impl IntoElement,
-) -> impl IntoElement {
-    code_viewport_with_handle(id, palette, document, body, None)
-}
-
 pub(super) fn code_viewport_with_handle(
     id: impl Into<ElementId>,
     palette: &DesktopPalette,
