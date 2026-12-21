@@ -17,7 +17,7 @@ pub use app_state::{
     ResearchChannelReadiness, ResearchUiState, ResourcesTab, RevertedPrompt, ScheduleDraftState,
     ScheduleScope, ScheduleTriggerKind, SessionCompactionCapability, SettingsTab,
     SummaryPanelExpandState, SummaryQuickAddTarget, SummarySectionKind, ThreadCopyTargets,
-    TraceInspectorState, UndoChangedFile, fact_version_drift_warning, local_tz_offset_secs,
+    ThreadRenameState, ThreadRenameSurface, TraceInspectorState, UndoChangedFile, fact_version_drift_warning, local_tz_offset_secs,
     resolve_desktop_facts_dir, sanitize_thinking_text, supported_reasoning_efforts,
 };
 pub use blackboard::{

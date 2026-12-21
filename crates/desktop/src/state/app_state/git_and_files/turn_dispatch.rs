@@ -665,6 +665,7 @@ impl AppState {
                                     }
                                     if is_complete {
                                         this.schedule_next_step_suggestion(&completed_tid, cx);
+                                        this.schedule_auto_thread_title(&completed_tid, false, cx);
                                     }
                                 }
                                 cx.notify();
@@ -722,6 +723,7 @@ impl AppState {
                                 return;
                             }
                             this.schedule_next_step_suggestion(&mock_tid, cx);
+                            this.schedule_auto_thread_title(&mock_tid, false, cx);
                         }
                         cx.notify();
                     });

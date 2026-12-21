@@ -482,6 +482,7 @@ impl DesktopStore {
                     t.project_id = pid;
                 }
                 t.title = "New thread".to_string();
+                t.title_source = ThreadTitleSource::Provisional;
                 t.updated_at = "just now".to_string();
                 t.last_activity_ms = Utc::now().timestamp_millis();
                 let proj_to_expand = t.project_id.clone();
@@ -519,10 +520,17 @@ impl DesktopStore {
             self.effective_turn_model_id(&id, self.active_agent_backend)
         };
         let initial_limit = self.known_model_context_limit(&initial_model_id);
+        let resolved_title = title.unwrap_or_else(|| "New thread".to_string());
+        let title_source = if is_draft_request {
+            ThreadTitleSource::Provisional
+        } else {
+            ThreadTitleSource::UserLocked
+        };
         let thread = Thread {
             id: id.clone(),
             project_id: proj_id,
-            title: title.unwrap_or_else(|| "New thread".to_string()),
+            title: resolved_title,
+            title_source,
             pinned: false,
             status: SessionStatus::Idle,
             work_mode: self.config.default_work_mode,

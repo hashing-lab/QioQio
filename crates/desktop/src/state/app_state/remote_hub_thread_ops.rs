@@ -167,7 +167,9 @@ impl AppState {
                         "thread title must not be empty".to_owned(),
                     ));
                 }
-                t.title = trimmed.chars().take(120).collect();
+                let normalized = crate::domain::normalize_single_line_title(trimmed, 80);
+                t.title = normalized;
+                t.title_source = crate::domain::ThreadTitleSource::UserLocked;
             }
             if let Some(pinned) = update.pinned {
                 t.pinned = pinned;

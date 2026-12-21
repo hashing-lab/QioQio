@@ -1,16 +1,18 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Selectable as _, Icon, TitleBar, h_flex, window_paddings};
+use gpui_kit::component::{Icon, Selectable as _, TitleBar, h_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, AppContext as _, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 
-use crate::domain::RightDockTab;
-use crate::i18n::{UiText, t, tr};
-use crate::state::{AppState, PrimaryMode};
+use crate::domain::{RightDockTab, ThreadTitleSource};
+use crate::i18n::{Locale, UiText, t, tr};
+use crate::state::{AppState, PrimaryMode, ThreadRenameSurface};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_brand_wordmark;
 use crate::ui::context_menu::open_context_menu;
@@ -18,6 +20,141 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, 
 use crate::ui::sidebar::project_folder_icon;
 use crate::ui::summary_panel::build_summary_context_menu;
 use crate::ui::window_drag::use_unified_top_titlebar;
+
+struct InlineRenameKeyedState {
+    input: Entity<InputState>,
+    synced_generation: u64,
+    _sub: Subscription,
+}
+
+/// Reusable native GPUI inline thread rename input shared by the top chat header and sidebar rows.
+/// Submitting (`Enter` or blur when edited) locks the thread title (`ThreadTitleSource::UserLocked`)
+/// so background AI title generation never overwrites it again.
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct InlineThreadRenameInput {
+    pub app_state: Entity<AppState>,
+    pub seed: String,
+    pub generation: u64,
+    pub element_key: SharedString,
+    pub palette: DesktopPalette,
+    pub locale: Locale,
+}
+
+impl gpui_kit::RenderOnce for InlineThreadRenameInput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            app_state,
+            seed,
+            generation,
+            element_key,
+            palette,
+            locale,
+        } = self;
+
+        let st_sub = app_state.clone();
+        let placeholder = tr(locale, "Conversation title…", "输入会话标题…");
+        let keyed = window.use_keyed_state(
+            ElementId::Name(format!("{element_key}-state").into()),
+            cx,
+            move |window, cx| {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+                let st_ev = st_sub.clone();
+                let sub = cx.subscribe_in(&input, window, move |_this, inp, event, _window, cx| {
+                    match event {
+                        InputEvent::PressEnter { .. } => {
+                            let val = inp.read(cx).value().to_string();
+                            st_ev.update(cx, |s, cx| {
+                                if let Some(tid) = s
+                                    .store
+                                    .thread_rename
+                                    .as_ref()
+                                    .map(|r| r.thread_id.clone())
+                                {
+                                    if val.trim().is_empty() {
+                                        s.store.cancel_renaming_thread();
+                                    } else {
+                                        s.store.rename_thread_manually(&tid, &val);
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        InputEvent::Blur => {
+                            let val = inp.read(cx).value().to_string();
+                            st_ev.update(cx, |s, cx| {
+                                if let Some(rename) = s.store.thread_rename.clone() {
+                                    let trimmed = val.trim();
+                                    if !trimmed.is_empty() && trimmed != rename.seed.trim() {
+                                        s.store.rename_thread_manually(&rename.thread_id, trimmed);
+                                    } else {
+                                        s.store.cancel_renaming_thread();
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                });
+                InlineRenameKeyedState {
+                    input,
+                    synced_generation: 0,
+                    _sub: sub,
+                }
+            },
+        );
+
+        let input_entity = keyed.update(cx, |state, cx| {
+            if state.synced_generation != generation {
+                state.synced_generation = generation;
+                state.input.update(cx, |inp, cx| {
+                    inp.set_value(seed.clone(), window, cx);
+                    inp.focus(window, cx);
+                });
+            }
+            state.input.clone()
+        });
+
+        let st_esc = app_state;
+        div()
+            .id(ElementId::Name(element_key))
+            .flex_1()
+            .min_w(px(96.0))
+            .max_w(px(360.0))
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .px_1p5()
+            .rounded_md()
+            .bg(palette.bg_surface)
+            .border_1()
+            .border_color(palette.accent)
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(move |ev, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    st_esc.update(cx, |s, cx| {
+                        s.store.cancel_renaming_thread();
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                Input::new(&input_entity)
+                    .appearance(false)
+                    .w_full()
+                    .text_size(palette.fonts.sm)
+                    .text_color(palette.text_primary),
+            )
+            .test_support()
+    }
+}
 
 /// Workspace location on the left; explicit actions and panel toggles on the right.
 pub fn render_chat_header(
@@ -182,6 +319,14 @@ pub fn render_chat_header(
         .active_thread()
         .map(|th| th.display_title(locale).to_owned())
         .unwrap_or_else(|| t(locale, UiText::HeaderNewThread).to_owned());
+    let thread_title_locked = store
+        .active_thread()
+        .is_some_and(|th| th.title_source == ThreadTitleSource::UserLocked);
+    let header_rename = store.thread_rename.as_ref().and_then(|r| {
+        (active_thread_id.as_deref() == Some(r.thread_id.as_str())
+            && matches!(r.surface, ThreadRenameSurface::Header))
+        .then(|| (r.seed.clone(), r.generation))
+    });
 
     let st_sb = app_state.clone();
     let st_page_back = app_state.clone();
@@ -457,14 +602,78 @@ pub fn render_chat_header(
                                     .text_color(palette.text_muted)
                                     .child("/"),
                             )
-                            .child(
-                                inline_label(thread_title.clone(), palette.fonts.sm, palette)
+                            .child(if let Some((seed, generation)) = header_rename.clone() {
+                                InlineThreadRenameInput {
+                                    app_state: app_state.clone(),
+                                    seed,
+                                    generation,
+                                    element_key: "hdr-thread-rename-input".into(),
+                                    palette: *palette,
+                                    locale,
+                                }
+                                .into_any_element()
+                            } else {
+                                let st_rename = app_state.clone();
+                                let rename_tid = active_thread_id.clone();
+                                let title_tip = if thread_title_locked {
+                                    tr(
+                                        locale,
+                                        "Custom title (locked from AI updates) · Click to rename",
+                                        "已手动命名（AI 不再修改）· 点击重命名",
+                                    )
+                                } else {
+                                    tr(
+                                        locale,
+                                        "Click to rename (locks title from AI updates)",
+                                        "点击重命名（手动设置后 AI 不再自动修改）",
+                                    )
+                                };
+                                h_flex()
+                                    .id("hdr-thread-title")
                                     .flex_1()
                                     .min_w(px(72.0))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .truncate(),
-                            )
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .when(rename_tid.is_some(), |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(palette.bg_row_hover))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(title_tip).build(window, cx)
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                window.prevent_default();
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                if let Some(ref tid) = rename_tid {
+                                                    st_rename.update(cx, |s, cx| {
+                                                        s.store.start_renaming_thread(
+                                                            tid,
+                                                            ThreadRenameSurface::Header,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            })
+                                    })
+                                    .child(
+                                        inline_label(
+                                            crate::domain::normalize_single_line_title(&thread_title, 96),
+                                            palette.fonts.sm,
+                                            palette,
+                                        )
+                                        .w_full()
+                                        .min_w_0()
+                                        .whitespace_nowrap()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .truncate(),
+                                    )
+                                    .test_support()
+                                    .into_any_element()
+                            })
                             .when_some(scenario, |crumb, label| {
                                 crumb.child(div().id("hdr-session-scenario").flex_shrink_0().test_support()
                                     .child(inline_label(label, palette.fonts.xs, palette)

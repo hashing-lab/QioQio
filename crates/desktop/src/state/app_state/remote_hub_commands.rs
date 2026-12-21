@@ -630,10 +630,16 @@ impl AppState {
             };
         }
 
+        let title_source = if super::DesktopStore::is_default_draft_title(&title) {
+            crate::domain::ThreadTitleSource::Provisional
+        } else {
+            crate::domain::ThreadTitleSource::UserLocked
+        };
         let thread = Thread {
             id: tid.clone(),
             project_id: proj_id.clone(),
             title,
+            title_source,
             pinned: false,
             status: SessionStatus::Idle,
             work_mode: requested_mode.unwrap_or(self.store.config.default_work_mode),

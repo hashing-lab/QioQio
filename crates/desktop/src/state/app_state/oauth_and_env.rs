@@ -1096,6 +1096,7 @@ impl AppState {
                         return;
                     } else if let Some(done_tid) = live_turn_done_tid {
                         this.schedule_next_step_suggestion(&done_tid, cx);
+                        this.schedule_auto_thread_title(&done_tid, false, cx);
                     }
                     cx.notify();
                 });

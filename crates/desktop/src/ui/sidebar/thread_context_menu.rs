@@ -133,9 +133,11 @@ pub(super) fn open_thread_copy_menu(
 pub(super) fn build_thread_context_menu(
     app_state: &Entity<AppState>,
     thread_id: String,
+    prefix: String,
     is_working: bool,
     is_pinned: bool,
     is_archived: bool,
+    has_completed_turns: bool,
     session_mod_overrides: usize,
     timeline_scroll_y: f32,
     locale: Locale,
@@ -144,6 +146,8 @@ pub(super) fn build_thread_context_menu(
 ) -> ContextMenuBuilder {
     let targets = app_state.read(cx).store.thread_copy_targets(&thread_id);
     let st_open = app_state.clone();
+    let st_rename = app_state.clone();
+    let st_retitle = app_state.clone();
     let st_mods = app_state.clone();
     let st_trace = app_state.clone();
     let st_stop = app_state.clone();
@@ -153,6 +157,8 @@ pub(super) fn build_thread_context_menu(
     let st_del = app_state.clone();
 
     let id_open = thread_id.clone();
+    let id_rename = thread_id.clone();
+    let id_retitle = thread_id.clone();
     let id_mods = thread_id.clone();
     let id_trace = thread_id.clone();
     let id_stop = thread_id.clone();
@@ -180,6 +186,36 @@ pub(super) fn build_thread_context_menu(
                 });
             },
         )
+        .item(
+            "thread-rename",
+            tr(locale, "Rename", "重命名"),
+            Some(LucideIcon::Pencil),
+            move |_, cx| {
+                let id = id_rename.clone();
+                let pref = prefix.clone();
+                st_rename.update(cx, |s, cx| {
+                    s.store.start_renaming_thread(
+                        &id,
+                        crate::state::ThreadRenameSurface::Sidebar { prefix: pref },
+                    );
+                    cx.notify();
+                });
+            },
+        )
+        .when(has_completed_turns && !is_archived, |m| {
+            m.item(
+                "thread-retitle",
+                tr(locale, "Regenerate title", "AI 重新命名"),
+                Some(LucideIcon::Sparkles),
+                move |_, cx| {
+                    let id = id_retitle.clone();
+                    st_retitle.update(cx, |s, cx| {
+                        s.schedule_auto_thread_title(&id, true, cx);
+                        cx.notify();
+                    });
+                },
+            )
+        })
         .item(
             "thread-modules",
             mods_label,

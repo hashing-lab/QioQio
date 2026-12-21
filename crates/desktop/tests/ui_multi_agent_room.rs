@@ -548,3 +548,57 @@ fn inline_markdown_images_and_screenshot_tool_cards_render_and_open_lightbox(
         "clicking inline image card must open full-resolution lightbox preview"
     );
 }
+
+#[gpui_kit::test]
+fn inline_thread_rename_in_header_and_sidebar_locks_against_ai_overwrites(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::ThreadTitleSource;
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    // 1. Clicking header breadcrumb title opens the inline rename input.
+    driver.assert_visible(cx, "hdr-thread-title");
+    driver.click(cx, "hdr-thread-title");
+    driver.assert_visible(cx, "hdr-thread-rename-input");
+
+    // 2. Manual rename normalizes newlines, locks ThreadTitleSource::UserLocked, and blocks AI updates.
+    driver.store_update(cx, |s| {
+        assert!(s.rename_thread_manually(&tid, "自定义\n项目标题"));
+    });
+    driver.assert_absent(cx, "hdr-thread-rename-input");
+    driver.assert_visible(cx, "hdr-thread-title");
+    let (title, source) = driver.store_read(cx, |s| {
+        let t = s.threads.iter().find(|t| t.id == tid).unwrap();
+        (t.title.clone(), t.title_source)
+    });
+    assert_eq!(title, "自定义 项目标题");
+    assert_eq!(source, ThreadTitleSource::UserLocked);
+
+    driver.store_update(cx, |s| {
+        assert!(
+            !s.apply_ai_generated_title(&tid, "AI不应覆盖", false),
+            "AI auto-title must never overwrite a user-locked title"
+        );
+    });
+    assert_eq!(
+        driver.store_read(cx, |s| s.threads.iter().find(|t| t.id == tid).unwrap().title.clone()),
+        "自定义 项目标题"
+    );
+
+    // 3. Opening sidebar inline rename renders the row input cleanly.
+    driver.store_update(cx, |s| {
+        s.start_renaming_thread(
+            &tid,
+            qioqio_desktop::state::ThreadRenameSurface::Sidebar {
+                prefix: "recent".into(),
+            },
+        );
+    });
+    driver.assert_visible(
+        cx,
+        gpui_kit::ElementId::Name(format!("wb-rename-input-recent-{tid}").into()),
+    );
+}

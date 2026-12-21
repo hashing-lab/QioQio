@@ -254,8 +254,14 @@ impl DesktopStore {
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
-            if Self::is_default_draft_title(&t.title) {
-                t.title = text.chars().take(54).collect();
+            if Self::is_default_draft_title(&t.title)
+                && t.title_source == ThreadTitleSource::Provisional
+                && !text.is_empty()
+            {
+                let provisional = derive_provisional_thread_title(text);
+                if !provisional.is_empty() {
+                    t.title = provisional;
+                }
             }
             t.status = SessionStatus::Streaming;
             t.agent_backend = backend;
@@ -337,8 +343,14 @@ impl DesktopStore {
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
-            if Self::is_default_draft_title(&t.title) {
-                t.title = text.chars().take(54).collect();
+            if Self::is_default_draft_title(&t.title)
+                && t.title_source == ThreadTitleSource::Provisional
+                && !text.is_empty()
+            {
+                let provisional = derive_provisional_thread_title(text);
+                if !provisional.is_empty() {
+                    t.title = provisional;
+                }
             }
             t.status = SessionStatus::Streaming;
             t.updated_at = "now".to_string();
@@ -454,8 +466,14 @@ impl DesktopStore {
         let is_active = self.active_thread_id.as_deref() == Some(thread_id);
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
-            if Self::is_default_draft_title(&t.title) && !text.is_empty() {
-                t.title = text.chars().take(54).collect();
+            if Self::is_default_draft_title(&t.title)
+                && t.title_source == ThreadTitleSource::Provisional
+                && !text.is_empty()
+            {
+                let provisional = derive_provisional_thread_title(text);
+                if !provisional.is_empty() {
+                    t.title = provisional;
+                }
             }
             t.status = SessionStatus::Streaming;
             t.agent_backend = backend;

@@ -119,10 +119,35 @@ pub(super) fn render_orca_thread_row(
     let tid_archive_btn = thread.id.clone();
     let tid_more_stop = thread.id.clone();
     let tid_more_pin = thread.id.clone();
+    let tid_more_rename = thread.id.clone();
+    let tid_more_retitle = thread.id.clone();
     let tid_more_modules = thread.id.clone();
     let tid_more_trace = thread.id.clone();
     let tid_more_archive = thread.id.clone();
     let tid_more_del = thread.id.clone();
+    let (sidebar_rename_active, has_completed_turns) = {
+        let store = &app_state.read(cx).store;
+        let renaming = store.thread_rename.as_ref().and_then(|r| {
+            (r.thread_id == thread.id
+                && matches!(
+                    &r.surface,
+                    crate::state::ThreadRenameSurface::Sidebar { prefix: p } if p == prefix
+                ))
+            .then(|| (r.seed.clone(), r.generation))
+        });
+        let has_turns = store.timelines.get(&thread.id).is_some_and(|tl| {
+            tl.iter().any(|it| {
+                matches!(
+                    it,
+                    crate::domain::TimelineItem::AssistantTurn {
+                        is_streaming: false,
+                        ..
+                    }
+                )
+            })
+        });
+        (renaming, has_turns)
+    };
     let session_mod_overrides = thread.module_overrides.len();
     let title_copy = thread.display_title(locale).to_owned();
     let is_pinned = thread.pinned;
@@ -169,6 +194,7 @@ pub(super) fn render_orca_thread_row(
     let row_group: SharedString = format!("wb-card-grp-{prefix}-{}", thread.id).into();
     let pal_more = *palette;
     let prefix_owned = prefix.to_string();
+    let prefix_for_ctx = prefix_owned.clone();
 
     let base_row_h = match (density, show_project_subtitle) {
         (UiDensity::Comfortable, true) => 44.0,
@@ -217,6 +243,8 @@ pub(super) fn render_orca_thread_row(
     )
     .content(move |_, _, cx| {
         let pop = cx.entity();
+        let pop_rename = pop.clone();
+        let pop_retitle = pop.clone();
         let pop_mod = pop.clone();
         let pop_trace = pop.clone();
         let pop_stop = pop.clone();
@@ -224,6 +252,8 @@ pub(super) fn render_orca_thread_row(
         let pop_copy = pop.clone();
         let pop_del = pop.clone();
         let st_p = st_more.clone();
+        let st_rn = st_more.clone();
+        let st_rt = st_more.clone();
         let st_m = st_more.clone();
         let st_t = st_more.clone();
         let st_s = st_more.clone();
@@ -231,12 +261,15 @@ pub(super) fn render_orca_thread_row(
         let st_c = st_more.clone();
         let st_d = st_more.clone();
         let id_p = tid_more_pin.clone();
+        let id_rn = tid_more_rename.clone();
+        let id_rt = tid_more_retitle.clone();
         let id_m = tid_more_modules.clone();
         let id_t = tid_more_trace.clone();
         let id_s = tid_more_stop.clone();
         let id_a = tid_more_archive.clone();
         let id_c = tid_more_del.clone();
         let id_d = tid_more_del.clone();
+        let prefix_for_rename = prefix_owned.clone();
         let anim_id = ElementId::Name(format!("anim-wb-more-{prefix_owned}-{id_p}").into());
 
         motion::animate_popover(
@@ -316,6 +349,78 @@ pub(super) fn render_orca_thread_row(
                                         .text_color(pal_more.text_primary)
                                         .child(tr(locale, "Stop", "停止")),
                                 ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .id(ElementId::Name(format!("wb-act-rename-{id_rn}").into()))
+                            .cursor_pointer()
+                            .min_h(pal_more.controls.compact_h)
+                            .px(px(9.0))
+                            .py(px(4.5))
+                            .gap(px(9.0))
+                            .items_center()
+                            .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                            .hover(|s| s.bg(pal_more.action_hover()))
+                            .active(|s| s.bg(pal_more.bg_row_active))
+                            .on_click(move |_, window, cx| {
+                                let id = id_rn.clone();
+                                let pref = prefix_for_rename.clone();
+                                st_rn.update(cx, |s, cx| {
+                                    s.store.start_renaming_thread(
+                                        &id,
+                                        crate::state::ThreadRenameSurface::Sidebar { prefix: pref },
+                                    );
+                                    cx.notify();
+                                });
+                                pop_rename.update(cx, |p, cx| p.dismiss(window, cx));
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Pencil)
+                                    .size(pal_more.icon(14.0))
+                                    .text_color(pal_more.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal_more.fonts.xs)
+                                    .text_color(pal_more.text_primary)
+                                    .child(tr(locale, "Rename", "重命名")),
+                            )
+                            .test_support(),
+                    )
+                    .when(has_completed_turns && !is_archived, |col| {
+                        col.child(
+                            h_flex()
+                                .id(ElementId::Name(format!("wb-act-retitle-{id_rt}").into()))
+                                .cursor_pointer()
+                                .min_h(pal_more.controls.compact_h)
+                                .px(px(9.0))
+                                .py(px(4.5))
+                                .gap(px(9.0))
+                                .items_center()
+                                .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                                .hover(|s| s.bg(pal_more.action_hover()))
+                                .active(|s| s.bg(pal_more.bg_row_active))
+                                .on_click(move |_, window, cx| {
+                                    let id = id_rt.clone();
+                                    st_rt.update(cx, |s, cx| {
+                                        s.schedule_auto_thread_title(&id, true, cx);
+                                        cx.notify();
+                                    });
+                                    pop_retitle.update(cx, |p, cx| p.dismiss(window, cx));
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Sparkles)
+                                        .size(pal_more.icon(14.0))
+                                        .text_color(pal_more.text_secondary),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(pal_more.fonts.xs)
+                                        .text_color(pal_more.text_primary)
+                                        .child(tr(locale, "Regenerate title", "AI 重新命名")),
+                                )
+                                .test_support(),
                         )
                     })
                     .child(
@@ -575,68 +680,83 @@ pub(super) fn render_orca_thread_row(
                 .justify_center()
                 .gap(px(2.0))
                 .child({
-                    let title = thread.display_title(locale).to_owned();
-                    let title_el = optical_text_align(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(palette.fonts.sm)
-                            .line_height(gpui_kit::relative(1.22))
-                            .font_weight(if is_active {
-                                gpui_kit::FontWeight::MEDIUM
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(if is_active {
-                                palette.text_primary
-                            } else if is_archived {
-                                palette.text_muted
-                            } else {
-                                palette.text_secondary
-                            })
-                            .whitespace_nowrap()
-                            .truncate(),
-                        &title,
-                        palette.fonts.sm,
-                        palette,
-                    )
-                    .child(title);
-                    if is_room_thread {
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .child(title_el)
-                            .child(
-                                h_flex()
-                                    .id(ElementId::Name(
-                                        format!("wb-room-count-{prefix}-{}", thread.id).into(),
-                                    ))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .px_1()
-                                    .py(px(0.5))
-                                    .rounded_full()
-                                    .bg(palette.accent_soft)
-                                    .child(
-                                        Icon::new(LucideIcon::Users)
-                                            .size(palette.icon(9.5))
-                                            .text_color(palette.accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.micro)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(palette.accent)
-                                            .child(room_member_count.to_string()),
-                                    )
-                                    .test_support(),
-                            )
-                            .into_any_element()
+                    if let Some((seed, generation)) = sidebar_rename_active {
+                        crate::ui::chat_header::InlineThreadRenameInput {
+                            app_state: app_state.clone(),
+                            seed,
+                            generation,
+                            element_key: format!("wb-rename-input-{prefix}-{}", thread.id).into(),
+                            palette: *palette,
+                            locale,
+                        }
+                        .into_any_element()
                     } else {
-                        title_el.w_full().into_any_element()
+                        let title = crate::domain::normalize_single_line_title(
+                            thread.display_title(locale),
+                            96,
+                        );
+                        let title_el = optical_text_align(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fonts.sm)
+                                .line_height(gpui_kit::relative(1.22))
+                                .font_weight(if is_active {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    palette.text_primary
+                                } else if is_archived {
+                                    palette.text_muted
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .whitespace_nowrap()
+                                .truncate(),
+                            &title,
+                            palette.fonts.sm,
+                            palette,
+                        )
+                        .child(title);
+                        if is_room_thread {
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1()
+                                .child(title_el)
+                                .child(
+                                    h_flex()
+                                        .id(ElementId::Name(
+                                            format!("wb-room-count-{prefix}-{}", thread.id).into(),
+                                        ))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .rounded_full()
+                                        .bg(palette.accent_soft)
+                                        .child(
+                                            Icon::new(LucideIcon::Users)
+                                                .size(palette.icon(9.5))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.micro)
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(palette.accent)
+                                                .child(room_member_count.to_string()),
+                                        )
+                                        .test_support(),
+                                )
+                                .into_any_element()
+                        } else {
+                            title_el.w_full().into_any_element()
+                        }
                     }
                 })
                 .when(show_project_subtitle, |col| {
@@ -775,9 +895,11 @@ pub(super) fn render_orca_thread_row(
             let menu = build_thread_context_menu(
                 &st_ctx,
                 tid_ctx.clone(),
+                prefix_for_ctx.clone(),
                 is_working,
                 is_pinned,
                 is_archived,
+                has_completed_turns,
                 session_mod_overrides,
                 timeline_scroll_y,
                 locale,

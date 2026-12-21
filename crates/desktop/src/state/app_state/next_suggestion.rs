@@ -24,17 +24,17 @@ pub struct ComposerNextSuggestion {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum SuggestionProtocol {
+pub(super) enum AuxLlmProtocol {
     AnthropicMessages,
     OpenAiChatCompletions,
 }
 
 #[derive(Clone, Debug)]
-struct SuggestionEndpoint {
-    url: String,
-    protocol: SuggestionProtocol,
-    api_key: Option<String>,
-    model: String,
+pub(super) struct AuxLlmEndpoint {
+    pub url: String,
+    pub protocol: AuxLlmProtocol,
+    pub api_key: Option<String>,
+    pub model: String,
 }
 
 struct SuggestionContext {
@@ -43,7 +43,7 @@ struct SuggestionContext {
     prefer_zh: bool,
     user_payload: String,
     heuristic_fallback: Option<String>,
-    endpoint: Option<SuggestionEndpoint>,
+    endpoint: Option<AuxLlmEndpoint>,
 }
 
 impl DesktopStore {
@@ -610,10 +610,10 @@ pub(crate) fn sanitize_suggestion_text(raw: &str) -> Option<String> {
     Some(text)
 }
 
-fn resolve_suggestion_endpoint(
+pub(super) fn resolve_aux_llm_endpoint(
     store: &DesktopStore,
     thread: &Thread,
-) -> Option<SuggestionEndpoint> {
+) -> Option<AuxLlmEndpoint> {
     // 1. Prefer existing Gateway/Harness route (reuses OS Keychain / OAuth inside `qioqiod`).
     let candidate_model = if !thread.model_id.trim().is_empty() {
         thread.model_id.as_str()
@@ -655,9 +655,9 @@ fn resolve_suggestion_endpoint(
         } else {
             format!("{base}/v1/messages")
         };
-        return Some(SuggestionEndpoint {
+        return Some(AuxLlmEndpoint {
             url,
-            protocol: SuggestionProtocol::AnthropicMessages,
+            protocol: AuxLlmProtocol::AnthropicMessages,
             api_key: Some(key),
             model: model_id,
         });
@@ -671,9 +671,9 @@ fn resolve_suggestion_endpoint(
         } else {
             format!("{base}/v1/chat/completions")
         };
-        return Some(SuggestionEndpoint {
+        return Some(AuxLlmEndpoint {
             url,
-            protocol: SuggestionProtocol::OpenAiChatCompletions,
+            protocol: AuxLlmProtocol::OpenAiChatCompletions,
             api_key: Some(key),
             model: model_id,
         });
@@ -683,36 +683,36 @@ fn resolve_suggestion_endpoint(
     match route.provider.as_deref() {
         Some("anthropic") => {
             let key = find_env("ANTHROPIC_API_KEY").or_else(|| find_env("ANTHROPIC_AUTH_TOKEN"))?;
-            Some(SuggestionEndpoint {
+            Some(AuxLlmEndpoint {
                 url: "https://api.anthropic.com/v1/messages".to_owned(),
-                protocol: SuggestionProtocol::AnthropicMessages,
+                protocol: AuxLlmProtocol::AnthropicMessages,
                 api_key: Some(key),
                 model: model_id,
             })
         }
         Some("openai") => {
             let key = find_env("OPENAI_API_KEY")?;
-            Some(SuggestionEndpoint {
+            Some(AuxLlmEndpoint {
                 url: "https://api.openai.com/v1/chat/completions".to_owned(),
-                protocol: SuggestionProtocol::OpenAiChatCompletions,
+                protocol: AuxLlmProtocol::OpenAiChatCompletions,
                 api_key: Some(key),
                 model: model_id,
             })
         }
         Some("openrouter") => {
             let key = find_env("OPENROUTER_API_KEY")?;
-            Some(SuggestionEndpoint {
+            Some(AuxLlmEndpoint {
                 url: "https://openrouter.ai/api/v1/chat/completions".to_owned(),
-                protocol: SuggestionProtocol::OpenAiChatCompletions,
+                protocol: AuxLlmProtocol::OpenAiChatCompletions,
                 api_key: Some(key),
                 model: model_id,
             })
         }
         Some("deepseek") => {
             let key = find_env("DEEPSEEK_API_KEY")?;
-            Some(SuggestionEndpoint {
+            Some(AuxLlmEndpoint {
                 url: "https://api.deepseek.com/v1/chat/completions".to_owned(),
-                protocol: SuggestionProtocol::OpenAiChatCompletions,
+                protocol: AuxLlmProtocol::OpenAiChatCompletions,
                 api_key: Some(key),
                 model: model_id,
             })
@@ -721,22 +721,30 @@ fn resolve_suggestion_endpoint(
     }
 }
 
-async fn request_next_step_via_llm(
-    endpoint: &SuggestionEndpoint,
-    prefer_zh: bool,
+fn resolve_suggestion_endpoint(
+    store: &DesktopStore,
+    thread: &Thread,
+) -> Option<AuxLlmEndpoint> {
+    resolve_aux_llm_endpoint(store, thread)
+}
+
+pub(super) async fn request_aux_llm_text(
+    endpoint: &AuxLlmEndpoint,
+    system_prompt: &str,
     user_payload: &str,
+    max_tokens: u32,
+    timeout_secs: u64,
 ) -> Option<String> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(SUGGESTION_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .ok()?;
-    let system_prompt = suggestion_system_prompt(prefer_zh);
 
     let (req, is_anthropic) = match endpoint.protocol {
-        SuggestionProtocol::AnthropicMessages => {
+        AuxLlmProtocol::AnthropicMessages => {
             let body = serde_json::json!({
                 "model": endpoint.model,
-                "max_tokens": 160,
+                "max_tokens": max_tokens,
                 "temperature": 0.2,
                 "system": system_prompt,
                 "messages": [{ "role": "user", "content": user_payload }],
@@ -750,10 +758,10 @@ async fn request_next_step_via_llm(
             }
             (r, true)
         }
-        SuggestionProtocol::OpenAiChatCompletions => {
+        AuxLlmProtocol::OpenAiChatCompletions => {
             let body = serde_json::json!({
                 "model": endpoint.model,
-                "max_tokens": 160,
+                "max_tokens": max_tokens,
                 "temperature": 0.2,
                 "stream": false,
                 "messages": [
@@ -790,7 +798,24 @@ async fn request_next_step_via_llm(
             .and_then(|msg| msg.get("content"))
             .and_then(|c| c.as_str())
     }?;
-    sanitize_suggestion_text(raw)
+    Some(raw.to_owned())
+}
+
+async fn request_next_step_via_llm(
+    endpoint: &AuxLlmEndpoint,
+    prefer_zh: bool,
+    user_payload: &str,
+) -> Option<String> {
+    let system_prompt = suggestion_system_prompt(prefer_zh);
+    let raw = request_aux_llm_text(
+        endpoint,
+        system_prompt,
+        user_payload,
+        160,
+        SUGGESTION_TIMEOUT_SECS,
+    )
+    .await?;
+    sanitize_suggestion_text(&raw)
 }
 
 #[cfg(test)]

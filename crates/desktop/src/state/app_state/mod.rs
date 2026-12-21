@@ -683,6 +683,10 @@ pub struct DesktopStore {
     pub composer_next_suggestions: HashMap<ThreadId, ComposerNextSuggestion>,
     pub composer_suggestion_generation: u64,
     pub composer_suggestion_in_flight: HashMap<ThreadId, u64>,
+    /// Background AI thread title generation tracking + active inline manual rename state.
+    pub thread_title_generation: u64,
+    pub thread_title_in_flight: HashMap<ThreadId, u64>,
+    pub thread_rename: Option<ThreadRenameState>,
     pub active_agent_backend: AgentBackend,
     /// Per-thread bound execution agent (a live session cannot switch agents mid-thread).
     pub thread_backends: HashMap<ThreadId, AgentBackend>,
@@ -854,6 +858,7 @@ pub struct AppState {
 
 
 mod assets;
+mod auto_title;
 mod blackboard;
 mod bootstrap;
 mod call_trace;
@@ -884,6 +889,7 @@ pub(crate) use turn_projection::*;
 pub use turn_projection::sanitize_thinking_text;
 
 pub use assets::{AssetSpaceState, AssetViewMode};
+pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
 pub use fact_cloud::{

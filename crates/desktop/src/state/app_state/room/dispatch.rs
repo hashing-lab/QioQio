@@ -250,8 +250,14 @@ impl DesktopStore {
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
-            if Self::is_default_draft_title(&t.title) && !text.is_empty() {
-                t.title = text.chars().take(54).collect();
+            if Self::is_default_draft_title(&t.title)
+                && t.title_source == ThreadTitleSource::Provisional
+                && !text.is_empty()
+            {
+                let provisional = derive_provisional_thread_title(text);
+                if !provisional.is_empty() {
+                    t.title = provisional;
+                }
             }
             t.updated_at = "now".to_owned();
             t.last_activity_ms = Utc::now().timestamp_millis();
@@ -591,21 +597,30 @@ impl AppState {
                 }
                 cx.notify();
 
+                let room_tid = thread_id.clone();
                 let weak = cx.entity().downgrade();
                 cx.spawn(async move |_, cx| {
                     while let Some(ev) = rx.recv().await {
-                        let refresh_diff = matches!(
-                            &ev,
+                        let (refresh_diff, public_ok_done) = match &ev {
                             LiveTurnEvent::LocalOutput {
-                                output: qioqio_daemon::local_session::LocalSessionOutput::RoomMemberTurnFinished { .. },
+                                output:
+                                    qioqio_daemon::local_session::LocalSessionOutput::RoomMemberTurnFinished {
+                                        private,
+                                        error,
+                                        ..
+                                    },
                                 ..
-                            }
-                        );
+                            } => (true, !*private && error.is_none()),
+                            _ => (false, false),
+                        };
                         if weak
                             .update(cx, |this, cx| {
                                 this.store.apply_live_turn_event(ev);
                                 if refresh_diff {
                                     this.refresh_live_git_diff(cx);
+                                }
+                                if public_ok_done {
+                                    this.schedule_auto_thread_title(&room_tid, false, cx);
                                 }
                                 cx.notify();
                             })
