@@ -10,8 +10,9 @@ use tempfile::TempDir;
 
 use crate::error::AssetError;
 use crate::model::{
-    AssetKind, AssetMatrixQuery, AssetQuery, AssetScope, AssetSpacePaths, AssetStoreConfig,
-    LinkAssetInput, LinkState, NewAssetInput, Sensitivity, StorageMode, UpdateAssetInput,
+    AssetGraphDirection, AssetGraphQuery, AssetKind, AssetMatrixQuery, AssetPathQuery, AssetQuery,
+    AssetScope, AssetSpacePaths, AssetStoreConfig, LinkAssetInput, LinkState, NewAssetInput,
+    Sensitivity, StorageMode, UpdateAssetInput,
 };
 use crate::store::AssetStore;
 
@@ -749,4 +750,134 @@ fn update_forbids_downgrading_secret_to_normal() {
         sess.export_for_fact_cloud(&secret.id),
         Err(AssetError::SecretPromotionForbidden { .. })
     ));
+}
+
+#[test]
+fn graph_subgraph_and_shortest_path_handle_multihop_cycles_and_filters() {
+    let store = AssetStore::open_in_memory(AssetScope::Session).unwrap();
+    let a = store
+        .put(NewAssetInput::inline(AssetKind::Entity, "Node A", "entry"))
+        .unwrap();
+    let b = store
+        .put(NewAssetInput::inline(AssetKind::Entity, "Node B", "mid-1"))
+        .unwrap();
+    let c = store
+        .put(NewAssetInput::inline(AssetKind::Entity, "Node C", "mid-2"))
+        .unwrap();
+    let d = store
+        .put(NewAssetInput::inline(AssetKind::Entity, "Node D", "target"))
+        .unwrap();
+
+    // A -> B (verified) -> C (discovered) -> D (verified)
+    // Plus a failed shortcut A -> D (failed) and cycle C -> A (obsolete)
+    store
+        .link(LinkAssetInput {
+            src_id: a.id.clone(),
+            rel: "connects_to".to_owned(),
+            dst_id: b.id.clone(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: "hop 1".to_owned(),
+        })
+        .unwrap();
+    store
+        .link(LinkAssetInput {
+            src_id: b.id.clone(),
+            rel: "routes_to".to_owned(),
+            dst_id: c.id.clone(),
+            state: LinkState::Discovered,
+            evidence_asset_id: None,
+            note: "hop 2".to_owned(),
+        })
+        .unwrap();
+    store
+        .link(LinkAssetInput {
+            src_id: c.id.clone(),
+            rel: "accesses".to_owned(),
+            dst_id: d.id.clone(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: "hop 3".to_owned(),
+        })
+        .unwrap();
+    store
+        .link(LinkAssetInput {
+            src_id: a.id.clone(),
+            rel: "direct_shortcut".to_owned(),
+            dst_id: d.id.clone(),
+            state: LinkState::Failed,
+            evidence_asset_id: None,
+            note: "blocked".to_owned(),
+        })
+        .unwrap();
+    store
+        .link(LinkAssetInput {
+            src_id: c.id.clone(),
+            rel: "loops_back".to_owned(),
+            dst_id: a.id.clone(),
+            state: LinkState::Obsolete,
+            evidence_asset_id: None,
+            note: "cycle".to_owned(),
+        })
+        .unwrap();
+
+    // 1. Rooted subgraph excluding Failed/Obsolete respects max_depth and detects truncation.
+    let sub = store
+        .graph(&AssetGraphQuery {
+            root_id: Some(a.id.clone()),
+            direction: AssetGraphDirection::Outbound,
+            max_depth: 2,
+            max_nodes: 16,
+            exclude_states: vec![LinkState::Failed, LinkState::Obsolete],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(sub.root_id.as_deref(), Some(a.id.as_str()));
+    let ids: Vec<&str> = sub.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, vec![a.id.as_str(), b.id.as_str(), c.id.as_str()]);
+    assert!(sub.truncated, "depth 2 stops before Node D");
+    assert_eq!(sub.edges.len(), 2);
+
+    // 2. Full-store topology assigns topological layer depths cleanly.
+    let full = store
+        .graph(&AssetGraphQuery {
+            exclude_states: vec![LinkState::Failed, LinkState::Obsolete],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(full.nodes.len(), 4);
+    assert_eq!(full.edges.len(), 3);
+    assert!(!full.truncated);
+    assert_eq!(full.nodes[0].id, a.id);
+    assert_eq!(full.nodes[0].depth, 0);
+    assert_eq!(full.nodes[3].id, d.id);
+    assert_eq!(full.nodes[3].depth, 3);
+
+    // 3. Shortest path excluding Failed/Obsolete traverses A -> B -> C -> D (3 hops).
+    let mut pq = AssetPathQuery::new(&a.id, &d.id);
+    pq.exclude_states = vec![LinkState::Failed, LinkState::Obsolete];
+    let path = store.shortest_path(&pq).unwrap();
+    assert!(path.found);
+    assert_eq!(path.hop_count, 3);
+    let path_ids: Vec<&str> = path.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        path_ids,
+        vec![a.id.as_str(), b.id.as_str(), c.id.as_str(), d.id.as_str()]
+    );
+    assert_eq!(path.steps[0].rel, "connects_to");
+    assert_eq!(path.steps[1].rel, "routes_to");
+    assert_eq!(path.steps[2].rel, "accesses");
+
+    // 4. Shortest path without state exclusions takes 1-hop direct edge A -> D.
+    let direct = store.shortest_path(&AssetPathQuery::new(&a.id, &d.id)).unwrap();
+    assert!(direct.found);
+    assert_eq!(direct.hop_count, 1);
+    assert_eq!(direct.steps[0].rel, "direct_shortcut");
+
+    // 5. Reverse direction D -> A with Outbound only and Obsolete excluded is unreachable.
+    let mut rev = AssetPathQuery::new(&d.id, &a.id);
+    rev.exclude_states = vec![LinkState::Obsolete];
+    let unreach = store.shortest_path(&rev).unwrap();
+    assert!(!unreach.found);
+    assert!(unreach.steps.is_empty());
 }

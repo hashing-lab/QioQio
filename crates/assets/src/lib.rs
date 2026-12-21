@@ -13,9 +13,10 @@ mod tests;
 
 pub use error::{AssetError, AssetResult};
 pub use model::{
-    AssetDetail, AssetKind, AssetLink, AssetMatrixMissingPair, AssetMatrixQuery,
-    AssetMatrixResult, AssetMatrixRow, AssetMatrixSummary, AssetQuery, AssetRecord, AssetScope,
-    AssetSearchHit, AssetSpacePaths, AssetStoreConfig, DEFAULT_MAX_BLOB_BYTES,
+    AssetDetail, AssetGraphDirection, AssetGraphNode, AssetGraphQuery, AssetGraphResult,
+    AssetKind, AssetLink, AssetMatrixMissingPair, AssetMatrixQuery, AssetMatrixResult,
+    AssetMatrixRow, AssetMatrixSummary, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord,
+    AssetScope, AssetSearchHit, AssetSpacePaths, AssetStoreConfig, DEFAULT_MAX_BLOB_BYTES,
     FactCloudExportRecord, LinkAssetInput, LinkState, NewAssetInput, Sensitivity, StorageMode,
     UpdateAssetInput,
 };

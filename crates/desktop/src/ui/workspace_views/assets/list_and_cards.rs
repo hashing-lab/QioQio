@@ -686,7 +686,7 @@ pub(super) fn render_assets_collection(
             }))
             .test_support()
             .into_any_element(),
-        AssetViewMode::List => v_flex()
+        AssetViewMode::List | AssetViewMode::Graph => v_flex()
             .id("assets-list-view")
             .w_full()
             .gap_1p5()

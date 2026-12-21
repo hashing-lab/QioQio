@@ -273,7 +273,7 @@ impl HarnessPlugin for AssetSpacePlugin {
 
         // Keep `static_system_prefix` 100% static and deterministic so concurrent subagents
         // sharing a `PrefixStabilityGuard` never drift or mutate prefix hashes.
-        let hint = "\n\n[AssetSpace M16] 3-layer scoped Asset Space (`session`, `project`, `global`). Use `asset_write` (`put|update|link|promote|delete`) to index files, images, documents, snippets, notes, entities, and directed `AssetLink` coverage; use `asset_search` (`query|get|links|matrix`) for progressive disclosure via bounded previews and `local_path` (inspect large payloads with `read`). `sensitivity=\"secret\"` assets stay strictly confined to `session` scope and cannot be promoted.";
+        let hint = "\n\n[AssetSpace M16] 3-layer scoped Asset Space (`session`, `project`, `global`). Use `asset_write` (`put|update|link|promote|delete`) to index discovered entities, files, images, documents, snippets, notes, and directed `AssetLink` relations as multi-step work progresses; use `asset_search` (`query|get|links|matrix|graph|path`) for progressive disclosure, uncovered pair matrices, multi-hop subgraphs, and BFS shortest paths (inspect large payloads with `read`). `sensitivity=\"secret\"` assets stay strictly confined to `session` scope and cannot be promoted.";
         let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
         start.static_system_prefix.push_str(&clipped);
         Ok(HookDecision::Continue)

@@ -319,6 +319,7 @@ impl DesktopStore {
         self.timeline_scrolled_up = false;
         self.nav_history.clear();
         self.nav_index = 0;
+        self.clear_asset_showcase_overrides();
         self.refresh_db_stats();
         self.push_toast(
             ToastLevel::Info,

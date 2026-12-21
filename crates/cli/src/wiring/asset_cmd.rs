@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use qioqio_assets::{
-    AssetError, AssetKind, AssetMatrixQuery, AssetMatrixSummary, AssetQuery, AssetRecord,
-    AssetScope, AssetSpacePaths, AssetStore, LinkAssetInput, LinkState, NewAssetInput,
-    Sensitivity,
+    AssetError, AssetGraphDirection, AssetGraphQuery, AssetKind, AssetMatrixQuery,
+    AssetMatrixSummary, AssetPathQuery, AssetQuery, AssetRecord, AssetScope, AssetSpacePaths,
+    AssetStore, LinkAssetInput, LinkState, NewAssetInput, Sensitivity,
 };
 use qioqio_facts::{
     AnalysisAspect, EvidenceKind, EvidenceRelation, FactKind, FactStore, NewEvidenceInput,
@@ -336,6 +336,74 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 "rows": rows,
                 "missing_pairs": missing_pairs,
             }))
+        }
+        AssetCommand::Graph {
+            root,
+            direction,
+            max_depth,
+            max_nodes,
+            kind,
+            rel,
+            exclude_states,
+            scope,
+        } => {
+            let sc = AssetScope::parse_strict(&scope)?;
+            let dir = dir_for_scope(&paths, sc)?;
+            if !AssetSpacePaths::db_path(&dir).is_file() {
+                return Ok(json!({
+                    "scope": sc,
+                    "nodes": [],
+                    "edges": [],
+                    "truncated": false,
+                }));
+            }
+            let store = AssetStore::open(&dir, sc)?;
+            let parsed_excl: Vec<LinkState> = exclude_states
+                .iter()
+                .map(|s| LinkState::parse_strict(s))
+                .collect::<Result<_, _>>()?;
+            let res = store.graph(&AssetGraphQuery {
+                root_id: root,
+                direction: AssetGraphDirection::parse_strict(&direction)?,
+                max_depth,
+                max_nodes,
+                kind: kind.as_deref().map(AssetKind::parse_strict).transpose()?,
+                rel,
+                states: Vec::new(),
+                exclude_states: parsed_excl,
+            })?;
+            Ok(json!({
+                "scope": sc,
+                "root_id": res.root_id,
+                "truncated": res.truncated,
+                "summary": res.summary,
+                "nodes": res.nodes,
+                "edges": res.edges,
+            }))
+        }
+        AssetCommand::Path {
+            from,
+            to,
+            direction,
+            max_depth,
+            exclude_states,
+            scope,
+        } => {
+            let sc = AssetScope::parse_strict(&scope)?;
+            let dir = dir_for_scope(&paths, sc)?;
+            if !AssetSpacePaths::db_path(&dir).is_file() {
+                return Err(AssetError::NotFound(from).into());
+            }
+            let store = AssetStore::open(&dir, sc)?;
+            let mut query = AssetPathQuery::new(from, to);
+            query.direction = AssetGraphDirection::parse_strict(&direction)?;
+            query.max_depth = max_depth;
+            query.exclude_states = exclude_states
+                .iter()
+                .map(|s| LinkState::parse_strict(s))
+                .collect::<Result<_, _>>()?;
+            let res = store.shortest_path(&query)?;
+            Ok(serde_json::to_value(res)?)
         }
         AssetCommand::Promote {
             asset_id,

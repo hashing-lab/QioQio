@@ -897,7 +897,7 @@ mod turn_projection;
 pub(crate) use turn_projection::*;
 pub use turn_projection::sanitize_thinking_text;
 
-pub use assets::{AssetSpaceState, AssetViewMode};
+pub use assets::{AssetGraphSubView, AssetSpaceState, AssetViewMode};
 pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};

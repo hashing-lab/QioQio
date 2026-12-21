@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::domain::*;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::http_client::MockHttpMode;
-use crate::state::AppState;
+use crate::state::{AppState, AssetGraphSubView, AssetViewMode};
 use crate::theme::{DesktopPalette, apply_desktop_theme};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
@@ -136,6 +136,109 @@ fn section_title(text: &str, palette: &DesktopPalette) -> gpui_kit::Div {
         .child(text.to_string())
 }
 
+fn render_asset_showcase_section(
+    app_state: &Entity<AppState>,
+    id_prefix: &'static str,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> impl IntoElement {
+    let st_topo = app_state.clone();
+    let st_matrix = app_state.clone();
+    let st_cards = app_state.clone();
+    let st_exit = app_state.clone();
+
+    v_flex()
+        .gap_1p5()
+        .child(section_title(
+            tr(
+                locale,
+                "ASSET SPACE & GRAPH SHOWCASE",
+                "资产空间与图谱效果展示",
+            ),
+            palette,
+        ))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_1p5()
+                .child(
+                    action_button(
+                        ElementId::Name(format!("{id_prefix}-topology").into()),
+                        tr(locale, "Asset Topology & Path", "资产拓扑图与最短路径"),
+                        ControlTone::Primary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .icon(Icon::new(LucideIcon::GitFork))
+                    .on_click(move |_, _, cx| {
+                        st_topo.update(cx, |s, cx| {
+                            s.store.load_asset_graph_showcase(
+                                qioqio_assets::AssetScope::Session,
+                                AssetViewMode::Graph,
+                                AssetGraphSubView::Topology,
+                            );
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        ElementId::Name(format!("{id_prefix}-matrix").into()),
+                        tr(locale, "Coverage Matrix", "关系矩阵与未测组合"),
+                        ControlTone::Secondary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .icon(Icon::new(LucideIcon::Layers))
+                    .on_click(move |_, _, cx| {
+                        st_matrix.update(cx, |s, cx| {
+                            s.store.load_asset_graph_showcase(
+                                qioqio_assets::AssetScope::Session,
+                                AssetViewMode::Graph,
+                                AssetGraphSubView::Matrix,
+                            );
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        ElementId::Name(format!("{id_prefix}-cards").into()),
+                        tr(locale, "Cards & Image Preview", "资产卡片与图片预览"),
+                        ControlTone::Secondary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .icon(Icon::new(LucideIcon::LayoutGrid))
+                    .on_click(move |_, _, cx| {
+                        st_cards.update(cx, |s, cx| {
+                            s.store.load_asset_graph_showcase(
+                                qioqio_assets::AssetScope::Project,
+                                AssetViewMode::Card,
+                                AssetGraphSubView::Topology,
+                            );
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        ElementId::Name(format!("{id_prefix}-exit").into()),
+                        tr(locale, "Restore Live Assets", "还原真实资产路径"),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_exit.update(cx, |s, cx| {
+                            s.store.clear_asset_showcase_overrides();
+                            cx.notify();
+                        });
+                    }),
+                ),
+        )
+}
+
 fn render_presets_tab(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
@@ -237,6 +340,12 @@ fn render_presets_tab(
                         }),
                 ),
         )
+        .child(render_asset_showcase_section(
+            app_state,
+            "dev-asset-showcase",
+            palette,
+            locale,
+        ))
         .child(section_title(t(locale, UiText::DevPresetsTitle), palette))
         .children(PresetId::ALL.into_iter().map(|preset| {
                     let active = preset == current;
@@ -877,6 +986,12 @@ fn render_inject_tab(
                         ),
                 ),
         )
+        .child(render_asset_showcase_section(
+            app_state,
+            "inj-asset-showcase",
+            palette,
+            locale,
+        ))
         .child(
             v_flex()
                 .gap_1p5()

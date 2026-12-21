@@ -5,8 +5,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use qioqio_assets::{
-    AssetDetail, AssetKind, AssetQuery, AssetRecord, AssetScope, AssetSpacePaths, AssetStore,
-    NewAssetInput, Sensitivity, StorageMode, UpdateAssetInput,
+    AssetDetail, AssetGraphQuery, AssetGraphResult, AssetKind, AssetMatrixQuery,
+    AssetMatrixResult, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord, AssetScope,
+    AssetSpacePaths, AssetStore, LinkState, NewAssetInput, Sensitivity, StorageMode,
+    UpdateAssetInput,
 };
 
 use crate::domain::{ToastLevel, is_image_path};
@@ -20,6 +22,7 @@ pub enum AssetViewMode {
     #[default]
     Card,
     List,
+    Graph,
 }
 
 impl AssetViewMode {
@@ -28,6 +31,24 @@ impl AssetViewMode {
         match self {
             Self::Card => tr(locale, "Card", "卡片"),
             Self::List => tr(locale, "List", "列表"),
+            Self::Graph => tr(locale, "Graph", "图谱"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssetGraphSubView {
+    #[default]
+    Topology,
+    Matrix,
+}
+
+impl AssetGraphSubView {
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Topology => tr(locale, "Topology", "拓扑"),
+            Self::Matrix => tr(locale, "Matrix", "矩阵"),
         }
     }
 }
@@ -37,8 +58,13 @@ pub struct AssetSpaceState {
     pub scope: AssetScope,
     pub kind_filter: Option<AssetKind>,
     pub view_mode: AssetViewMode,
+    pub graph_subview: AssetGraphSubView,
     pub search_query: String,
     pub items: Vec<AssetRecord>,
+    pub graph_snapshot: Option<AssetGraphResult>,
+    pub matrix_snapshot: Option<AssetMatrixResult>,
+    pub path_source_id: Option<String>,
+    pub path_result: Option<AssetPathResult>,
     pub selected_asset_id: Option<String>,
     pub selected_detail: Option<AssetDetail>,
     pub editing_asset_id: Option<String>,
@@ -54,8 +80,13 @@ impl Default for AssetSpaceState {
             scope: AssetScope::Global,
             kind_filter: None,
             view_mode: AssetViewMode::Card,
+            graph_subview: AssetGraphSubView::Topology,
             search_query: String::new(),
             items: Vec::new(),
+            graph_snapshot: None,
+            matrix_snapshot: None,
+            path_source_id: None,
+            path_result: None,
             selected_asset_id: None,
             selected_detail: None,
             editing_asset_id: None,
@@ -132,6 +163,8 @@ impl DesktopStore {
             self.assets.selected_asset_id = None;
             self.assets.selected_detail = None;
             self.assets.editing_asset_id = None;
+            self.assets.path_source_id = None;
+            self.assets.path_result = None;
         }
         self.refresh_assets_snapshot();
     }
@@ -143,6 +176,42 @@ impl DesktopStore {
 
     pub fn set_assets_view_mode(&mut self, mode: AssetViewMode) {
         self.assets.view_mode = mode;
+        if mode == AssetViewMode::Graph && self.assets.graph_snapshot.is_none() {
+            self.refresh_assets_snapshot();
+        }
+    }
+
+    pub fn set_assets_graph_subview(&mut self, subview: AssetGraphSubView) {
+        self.assets.graph_subview = subview;
+    }
+
+    pub fn set_assets_path_source(&mut self, asset_id: Option<String>) {
+        self.assets.path_source_id = asset_id;
+        self.recompute_assets_path();
+    }
+
+    pub fn recompute_assets_path(&mut self) {
+        let (Some(src), Some(dst)) = (
+            self.assets.path_source_id.as_deref(),
+            self.assets.selected_asset_id.as_deref(),
+        ) else {
+            self.assets.path_result = None;
+            return;
+        };
+        let scope = self.assets.scope;
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            self.assets.path_result = None;
+            return;
+        };
+        if !AssetSpacePaths::db_path(&dir).exists() {
+            self.assets.path_result = None;
+            return;
+        }
+        let mut q = AssetPathQuery::new(src, dst);
+        q.exclude_states = vec![LinkState::Failed, LinkState::Obsolete];
+        self.assets.path_result = AssetStore::open(&dir, scope)
+            .and_then(|store| store.shortest_path(&q))
+            .ok();
     }
 
     pub fn set_assets_search_query(&mut self, query: impl Into<String>) {
@@ -180,6 +249,15 @@ impl DesktopStore {
         AssetSpacePaths::resolve(project_root.as_deref(), project_id, session_dir.as_deref())
             .ok()
             .and_then(|paths| paths.dir_for(scope).map(Path::to_path_buf))
+    }
+
+    #[must_use]
+    pub fn is_asset_showcase_active(&self) -> bool {
+        self.assets
+            .session_dir_override
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .is_some_and(|s| s.contains("qioqio-dev-asset-showcase-"))
     }
 
     #[must_use]
@@ -235,12 +313,18 @@ impl DesktopStore {
         let scope = self.assets.scope;
         let Some(dir) = self.resolved_asset_dir(scope) else {
             self.assets.items.clear();
+            self.assets.graph_snapshot = None;
+            self.assets.matrix_snapshot = None;
+            self.assets.path_result = None;
             self.assets.selected_detail = None;
             self.assets.last_error = None;
             return;
         };
         if !AssetSpacePaths::db_path(&dir).exists() {
             self.assets.items.clear();
+            self.assets.graph_snapshot = None;
+            self.assets.matrix_snapshot = None;
+            self.assets.path_result = None;
             self.assets.selected_detail = None;
             self.assets.last_error = None;
             return;
@@ -253,19 +337,41 @@ impl DesktopStore {
             sensitivity: None,
             limit: 250,
         };
-        match AssetStore::open(&dir, scope).and_then(|store| store.search(&query)) {
-            Ok(items) => {
+        let graph_query = AssetGraphQuery {
+            kind: self.assets.kind_filter,
+            ..Default::default()
+        };
+        let matrix_query = AssetMatrixQuery {
+            src_kind: self.assets.kind_filter,
+            dst_kind: self.assets.kind_filter,
+            rel: None,
+            state: None,
+            include_unlinked_pairs: true,
+        };
+        match AssetStore::open(&dir, scope).and_then(|store| {
+            let items = store.search(&query)?;
+            let graph = store.graph(&graph_query)?;
+            let matrix = store.matrix(&matrix_query)?;
+            Ok((items, graph, matrix))
+        }) {
+            Ok((items, graph, matrix)) => {
                 self.assets.items = items;
+                self.assets.graph_snapshot = Some(graph);
+                self.assets.matrix_snapshot = Some(matrix);
                 self.assets.last_error = None;
                 let keep_id = self.assets.selected_asset_id.clone();
                 if let Some(id) = keep_id {
                     self.select_asset(Some(id));
                 } else {
                     self.assets.selected_detail = None;
+                    self.assets.path_result = None;
                 }
             }
             Err(err) => {
                 self.assets.items.clear();
+                self.assets.graph_snapshot = None;
+                self.assets.matrix_snapshot = None;
+                self.assets.path_result = None;
                 self.assets.selected_detail = None;
                 self.assets.last_error = Some(err.to_string());
             }
@@ -295,9 +401,11 @@ impl DesktopStore {
             Ok(detail) => {
                 self.assets.selected_detail = Some(detail);
                 self.assets.last_error = None;
+                self.recompute_assets_path();
             }
             Err(err) => {
                 self.assets.selected_detail = None;
+                self.assets.path_result = None;
                 self.assets.last_error = Some(err.to_string());
             }
         }

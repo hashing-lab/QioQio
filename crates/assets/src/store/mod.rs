@@ -1,6 +1,7 @@
 //! Transactional SQLite WAL + Contentless FTS5 storage layer for `qioqio-assets`.
 
 pub(crate) mod blobs;
+pub(crate) mod graph;
 pub(crate) mod query;
 pub(crate) mod schema;
 pub(crate) mod write;
@@ -12,9 +13,10 @@ use rusqlite::Connection;
 
 use crate::error::{AssetError, AssetResult};
 use crate::model::{
-    AssetDetail, AssetKind, AssetLink, AssetMatrixQuery, AssetMatrixResult, AssetQuery,
-    AssetRecord, AssetScope, AssetSearchHit, AssetSpacePaths, AssetStoreConfig,
-    FactCloudExportRecord, LinkAssetInput, NewAssetInput, UpdateAssetInput,
+    AssetDetail, AssetGraphQuery, AssetGraphResult, AssetKind, AssetLink, AssetMatrixQuery,
+    AssetMatrixResult, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord, AssetScope,
+    AssetSearchHit, AssetSpacePaths, AssetStoreConfig, FactCloudExportRecord, LinkAssetInput,
+    NewAssetInput, UpdateAssetInput,
 };
 
 pub use schema::DB_SCHEMA_VERSION;
@@ -200,6 +202,18 @@ impl AssetStore {
     pub fn matrix(&self, query_spec: &AssetMatrixQuery) -> AssetResult<AssetMatrixResult> {
         let conn = self.lock_conn()?;
         query::query_matrix(&conn, query_spec)
+    }
+
+    /// Queries a bounded multi-hop subgraph (rooted at `root_id`) or full-store topology snapshot.
+    pub fn graph(&self, query_spec: &AssetGraphQuery) -> AssetResult<AssetGraphResult> {
+        let conn = self.lock_conn()?;
+        graph::query_graph(&conn, query_spec)
+    }
+
+    /// Finds the deterministic shortest path between `src_id` and `dst_id` via BFS over `asset_links`.
+    pub fn shortest_path(&self, query_spec: &AssetPathQuery) -> AssetResult<AssetPathResult> {
+        let conn = self.lock_conn()?;
+        graph::find_shortest_path(&conn, query_spec)
     }
 
     /// Rebuilds the Contentless FTS5 index losslessly from canonical `assets` rows.

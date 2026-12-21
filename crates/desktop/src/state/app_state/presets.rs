@@ -409,4 +409,323 @@ impl DesktopStore {
             None,
         );
     }
+
+    /// Populates an isolated temporary 3-layer Asset Space sandbox (never touching real user
+    /// Global/Project/Session stores) and opens `PrimaryMode::Assets` in the requested view mode
+    /// so developers can inspect multi-hop Topology Layers, Shortest-Path highlighting, Coverage
+    /// Matrix, Secret isolation, and native Image/Markdown detail previews in one click.
+    pub fn load_asset_graph_showcase(
+        &mut self,
+        scope: qioqio_assets::AssetScope,
+        view_mode: AssetViewMode,
+        subview: AssetGraphSubView,
+    ) {
+        use qioqio_assets::{
+            AssetKind, AssetScope, AssetStore, LinkAssetInput, LinkState, NewAssetInput,
+            Sensitivity,
+        };
+        use serde_json::json;
+
+        let sandbox_root =
+            std::env::temp_dir().join(format!("qioqio-dev-asset-showcase-{}", std::process::id()));
+        let global_dir = sandbox_root.join("global");
+        let project_dir = sandbox_root.join("project");
+        let session_dir = sandbox_root.join("session");
+        let _ = std::fs::remove_dir_all(&sandbox_root);
+        let _ = std::fs::create_dir_all(&global_dir);
+        let _ = std::fs::create_dir_all(&project_dir);
+        let _ = std::fs::create_dir_all(&session_dir);
+
+        self.assets.global_dir_override = Some(global_dir.clone());
+        self.assets.project_dir_override = Some(project_dir.clone());
+        self.assets.session_dir_override = Some(session_dir.clone());
+
+        let mut focus_src_id: Option<String> = None;
+        let mut focus_dst_id: Option<String> = None;
+        let mut focus_project_id: Option<String> = None;
+
+        // 1. Session scope: 4-layer multi-hop topology + all LinkStates + secret isolation + runbook.
+        if let Ok(sess) = AssetStore::open(&session_dir, AssetScope::Session) {
+            let mut mk_entity = |title: &str,
+                                 summary: &str,
+                                 host: &str,
+                                 port: u16,
+                                 role: &str,
+                                 tags: &[&str]| {
+                let mut inp = NewAssetInput::inline(AssetKind::Entity, title, summary);
+                inp.summary = summary.to_owned();
+                inp.attrs_json.insert("host".into(), json!(host));
+                inp.attrs_json.insert("port".into(), json!(port));
+                inp.attrs_json.insert("tier".into(), json!(role));
+                inp.tags = tags.iter().map(|s| (*s).to_owned()).collect();
+                sess.put(inp).ok()
+            };
+
+            let edge = mk_entity(
+                "Edge Ingress Gateway",
+                "Public TLS terminator & reverse-proxy entrypoint (L0).",
+                "10.10.0.10",
+                443,
+                "edge",
+                &["ingress", "tls"],
+            );
+            let auth = mk_entity(
+                "Auth Service",
+                "Token issuer & RBAC verifier behind ingress (L1).",
+                "10.10.1.20",
+                8443,
+                "auth",
+                &["identity", "rust"],
+            );
+            let api = mk_entity(
+                "App API Worker",
+                "Stateless business API server handling client traffic (L1).",
+                "10.10.1.21",
+                8080,
+                "app",
+                &["api", "http"],
+            );
+            let broker = mk_entity(
+                "Internal Queue Broker",
+                "Async event queue connecting API workers and storage jobs (L2).",
+                "10.10.2.30",
+                6379,
+                "queue",
+                &["broker", "internal"],
+            );
+            let cfg_store = mk_entity(
+                "Config Store",
+                "Distributed cluster configuration & key-value store (L2).",
+                "10.10.2.31",
+                2379,
+                "config",
+                &["kv", "internal"],
+            );
+            let vault_db = mk_entity(
+                "Primary Vault DB",
+                "Isolated PostgreSQL primary database holding master records (L3).",
+                "10.10.3.40",
+                5432,
+                "database",
+                &["postgres", "core"],
+            );
+
+            let mut runbook_in = NewAssetInput::inline(
+                AssetKind::Document,
+                "Architecture Runbook.md",
+                "## Service Topology\n\n- **L0**: `Edge Ingress Gateway` terminates TLS\n- **L1**: `Auth Service` + `App API Worker`\n- **L2**: `Config Store` + `Internal Queue Broker`\n- **L3**: `Primary Vault DB`\n",
+            );
+            runbook_in.summary =
+                "## Topology Notes\n\nVerified multi-hop path: `Edge -> Auth -> Config -> Vault DB`.\n"
+                    .to_owned();
+            runbook_in.tags = vec!["runbook".into(), "architecture".into()];
+            let runbook = sess.put(runbook_in).ok();
+
+            let mut secret_in = NewAssetInput::inline(
+                AssetKind::Note,
+                "Ephemeral Session Token",
+                "tok_demo_session_only_cannot_promote",
+            );
+            secret_in.summary =
+                "Session-only secret fixture demonstrating hard Rust & UI promotion lock.".to_owned();
+            secret_in.sensitivity = Sensitivity::Secret;
+            secret_in.tags = vec!["secret".into(), "session-only".into()];
+            let _ = sess.put(secret_in);
+
+            let link = |src: &Option<qioqio_assets::AssetRecord>,
+                        dst: &Option<qioqio_assets::AssetRecord>,
+                        rel: &str,
+                        state: LinkState,
+                        note: &str| {
+                if let (Some(s), Some(d)) = (src, dst) {
+                    let _ = sess.link(LinkAssetInput {
+                        src_id: s.id.clone(),
+                        rel: rel.to_owned(),
+                        dst_id: d.id.clone(),
+                        state,
+                        evidence_asset_id: None,
+                        note: note.to_owned(),
+                    });
+                }
+            };
+
+            link(&edge, &auth, "routes_to", LinkState::Verified, "mTLS verified");
+            link(&edge, &api, "forwards_to", LinkState::Verified, "HTTP/2 upstream");
+            link(&auth, &cfg_store, "reads_config", LinkState::Verified, "ACL scoped read");
+            link(&api, &broker, "publishes", LinkState::Discovered, "async job enqueue");
+            link(&broker, &vault_db, "persists_to", LinkState::Untested, "pending worker check");
+            link(&cfg_store, &vault_db, "authorizes", LinkState::Verified, "rotated DB role");
+            link(&edge, &vault_db, "direct_access", LinkState::Failed, "blocked by network policy");
+            link(&api, &runbook, "documented_by", LinkState::Verified, "spec cross-checked");
+
+            focus_src_id = edge.map(|r| r.id);
+            focus_dst_id = vault_db.map(|r| r.id);
+        }
+
+        // 2. Project scope: native PNG diagram + Markdown spec for Card/Detail preview showcase.
+        if let Ok(proj) = AssetStore::open(&project_dir, AssetScope::Project) {
+            let png_bytes = make_dev_showcase_diagram_png();
+            let mut img_in = NewAssetInput::managed_blob_bytes(
+                AssetKind::Image,
+                "Topology Preview.png",
+                png_bytes,
+            );
+            img_in.mime_type = Some("image/png".into());
+            img_in.summary =
+                "Native GPUI `ManagedBlob` image preview generated locally in the Dev Panel sandbox."
+                    .to_owned();
+            img_in.tags = vec!["diagram".into(), "showcase".into()];
+            focus_project_id = proj.put(img_in).ok().map(|r| r.id);
+
+            let mut spec_in = NewAssetInput::inline(
+                AssetKind::Document,
+                "Release Spec.md",
+                "# Asset Space Showcase\n\nDemonstrates `Project` scope Markdown & attribute previews.\n",
+            );
+            spec_in.summary = "Project-scoped specification document.".to_owned();
+            spec_in.tags = vec!["spec".into(), "project".into()];
+            let _ = proj.put(spec_in);
+        }
+
+        // 3. Global scope: reusable template asset.
+        if let Ok(glob) = AssetStore::open(&global_dir, AssetScope::Global) {
+            let mut tpl_in = NewAssetInput::inline(
+                AssetKind::Document,
+                "Standard Audit Checklist.md",
+                "1. Entrypoint routes\n2. Middleware order\n3. AuthN/AuthZ\n4. Sensitive sinks\n",
+            );
+            tpl_in.summary = "Reusable cross-project global checklist.".to_owned();
+            tpl_in.tags = vec!["template".into(), "global".into()];
+            let _ = glob.put(tpl_in);
+        }
+
+        self.assets.scope = scope;
+        self.assets.kind_filter = None;
+        self.assets.search_query.clear();
+        self.assets.view_mode = view_mode;
+        self.assets.graph_subview = subview;
+        self.assets.path_source_id = None;
+        self.assets.path_result = None;
+        self.assets.selected_asset_id = None;
+        self.assets.selected_detail = None;
+
+        self.open_assets_explorer(0.0);
+
+        match scope {
+            AssetScope::Session => {
+                if let Some(src) = focus_src_id {
+                    self.assets.path_source_id = Some(src);
+                }
+                if let Some(dst) = focus_dst_id {
+                    self.select_asset(Some(dst));
+                }
+            }
+            AssetScope::Project => {
+                if let Some(id) = focus_project_id {
+                    self.select_asset(Some(id));
+                }
+            }
+            AssetScope::Global => {}
+        }
+
+        let locale = self.active_locale();
+        self.push_toast(
+            ToastLevel::Info,
+            crate::i18n::tr(
+                locale,
+                "Loaded Asset Space Dev Showcase",
+                "已载入资产空间演示样例（隔离临时目录）",
+            ),
+            Some(sandbox_root.display().to_string()),
+        );
+    }
+
+    /// Clears temporary Dev Panel Asset Space sandbox overrides and restores live stores.
+    pub fn clear_asset_showcase_overrides(&mut self) {
+        self.assets.global_dir_override = None;
+        self.assets.project_dir_override = None;
+        self.assets.session_dir_override = None;
+        self.assets.path_source_id = None;
+        self.assets.path_result = None;
+        self.assets.selected_asset_id = None;
+        self.assets.selected_detail = None;
+        self.refresh_assets_snapshot();
+    }
+}
+
+/// Generates a crisp 160x96 multi-band PNG diagram purely in Rust for Dev Panel image preview.
+fn make_dev_showcase_diagram_png() -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: [u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(payload);
+        let mut crc_in = Vec::with_capacity(4 + payload.len());
+        crc_in.extend_from_slice(&kind);
+        crc_in.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+    }
+
+    let (w, h) = (160u32, 96u32);
+    let mut raw = Vec::with_capacity(((1 + w * 4) * h) as usize);
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            let in_box1 = (12..46).contains(&x) && (28..68).contains(&y);
+            let in_box2 = (64..98).contains(&x) && (28..68).contains(&y);
+            let in_box3 = (116..150).contains(&x) && (28..68).contains(&y);
+            let in_line = (46..116).contains(&x) && (46..50).contains(&y);
+            let rgba: [u8; 4] = if in_box1 {
+                [0x32, 0x6D, 0xA0, 0xFF]
+            } else if in_box2 {
+                [0x3B, 0x8C, 0x6E, 0xFF]
+            } else if in_box3 {
+                [0xC2, 0x7A, 0x2C, 0xFF]
+            } else if in_line {
+                [0x78, 0xB4, 0xE5, 0xFF]
+            } else {
+                [0x19, 0x1C, 0x21, 0xFF]
+            };
+            raw.extend_from_slice(&rgba);
+        }
+    }
+
+    let mut zlib = vec![0x78, 0x01];
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let is_final = offset + chunk_len == raw.len();
+        zlib.push(u8::from(is_final));
+        let len16 = chunk_len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in &raw {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, *b"IHDR", &ihdr);
+    push_chunk(&mut png, *b"IDAT", &zlib);
+    push_chunk(&mut png, *b"IEND", &[]);
+    png
 }

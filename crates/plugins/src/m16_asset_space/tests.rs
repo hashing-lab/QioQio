@@ -627,3 +627,107 @@ async fn asset_write_update_forbids_downgrading_secret_to_normal() {
     assert!(promote_out.is_error);
     assert!(promote_out.content.contains("forbidden"));
 }
+
+#[tokio::test]
+async fn asset_search_graph_and_path_modes_traverse_multihop_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(tmp.path().join("global")),
+        project_dir: Some(tmp.path().join("project")),
+        session_dir: Some(tmp.path().join("session")),
+        ..AssetSpaceConfig::default()
+    });
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let search_tool = tools
+        .iter()
+        .find(|t| t.spec().name == "asset_search")
+        .unwrap();
+    let ctx = tool_ctx(&ws, &[]);
+
+    let mut ids = Vec::new();
+    for title in ["Gateway", "App Tier", "Data Vault"] {
+        let out = write_tool
+            .execute(
+                json!({
+                    "action": "put",
+                    "scope": "session",
+                    "kind": "entity",
+                    "title": title,
+                    "content": title
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "put failed: {}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        ids.push(parsed["asset_id"].as_str().unwrap().to_owned());
+    }
+
+    for (src, dst, rel, state) in [
+        (&ids[0], &ids[1], "forwards_to", "verified"),
+        (&ids[1], &ids[2], "queries", "discovered"),
+        (&ids[0], &ids[2], "direct_blocked", "failed"),
+    ] {
+        let out = write_tool
+            .execute(
+                json!({
+                    "action": "link",
+                    "scope": "session",
+                    "src_id": src,
+                    "dst_id": dst,
+                    "rel": rel,
+                    "link_state": state
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error, "link failed: {}", out.content);
+    }
+
+    let graph_out = search_tool
+        .execute(
+            json!({
+                "mode": "graph",
+                "scope": "session",
+                "asset_id": ids[0],
+                "direction": "outbound",
+                "max_depth": 3,
+                "exclude_states": ["failed"]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!graph_out.is_error, "graph failed: {}", graph_out.content);
+    let graph_json: Value = serde_json::from_str(&graph_out.content).unwrap();
+    assert_eq!(graph_json["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(graph_json["edges"].as_array().unwrap().len(), 2);
+    assert_eq!(graph_json["topology_lines"].as_array().unwrap().len(), 2);
+
+    let path_out = search_tool
+        .execute(
+            json!({
+                "mode": "path",
+                "scope": "session",
+                "asset_id": ids[0],
+                "dst_id": ids[2],
+                "exclude_states": ["failed"]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!path_out.is_error, "path failed: {}", path_out.content);
+    let path_json: Value = serde_json::from_str(&path_out.content).unwrap();
+    assert_eq!(path_json["found"], true);
+    assert_eq!(path_json["hop_count"], 2);
+    let chain = path_json["path_chain"].as_str().unwrap();
+    assert!(chain.contains("Gateway --(forwards_to:verified)--> App Tier"));
+    assert!(chain.contains("--(queries:discovered)--> Data Vault"));
+}

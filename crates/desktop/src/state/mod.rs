@@ -9,7 +9,8 @@ pub mod research;
 pub(crate) mod sidebar_selection;
 
 pub use app_state::{
-    AppState, AssetSpaceState, AssetViewMode, AttachmentPreviewTarget, BlackboardUiState,
+    AppState, AssetGraphSubView, AssetSpaceState, AssetViewMode, AttachmentPreviewTarget,
+    BlackboardUiState,
     CompactionSupport, ComposerNextSuggestion, ComposerPopupKind, DeleteConfirmTarget,
     DesktopStore, FEEDBACK_MAX_ATTACHMENTS, FactCloudExplorerState, FactCloudTab,
     FeedbackAttachment, FeedbackCategory, FeedbackModalState, FileTreeSearchMode, GraphDragState,

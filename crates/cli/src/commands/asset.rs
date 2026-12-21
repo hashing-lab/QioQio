@@ -94,6 +94,45 @@ pub enum AssetCommand {
         #[arg(long, default_value = "session")]
         scope: String,
     },
+    /// Inspect a bounded multi-hop directed subgraph or whole-scope topology
+    Graph {
+        /// Optional root asset ID (omit for whole-scope topology)
+        #[arg(long)]
+        root: Option<String>,
+        /// Traversal direction: outbound | inbound | both
+        #[arg(long, default_value = "both")]
+        direction: String,
+        #[arg(long = "max-depth", default_value_t = 3)]
+        max_depth: usize,
+        #[arg(long = "max-nodes", default_value_t = 64)]
+        max_nodes: usize,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        rel: Option<String>,
+        #[arg(long = "exclude-state")]
+        exclude_states: Vec<String>,
+        /// Scope to inspect: session | project | global
+        #[arg(long, default_value = "session")]
+        scope: String,
+    },
+    /// Find the deterministic BFS shortest path between two linked assets
+    Path {
+        #[arg(long = "from")]
+        from: String,
+        #[arg(long = "to")]
+        to: String,
+        /// Traversal direction: outbound | inbound | both
+        #[arg(long, default_value = "outbound")]
+        direction: String,
+        #[arg(long = "max-depth", default_value_t = 6)]
+        max_depth: usize,
+        #[arg(long = "exclude-state")]
+        exclude_states: Vec<String>,
+        /// Scope to inspect: session | project | global
+        #[arg(long, default_value = "session")]
+        scope: String,
+    },
     /// Promote a normal-sensitivity asset across scopes (rejects sensitivity=secret)
     Promote {
         asset_id: String,

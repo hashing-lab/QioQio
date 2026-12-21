@@ -741,3 +741,160 @@ pub struct AssetMatrixResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_pairs: Vec<AssetMatrixMissingPair>,
 }
+
+/// Traversal direction for multi-hop graph and shortest-path queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetGraphDirection {
+    Outbound,
+    Inbound,
+    #[default]
+    Both,
+}
+
+impl AssetGraphDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Outbound => "outbound",
+            Self::Inbound => "inbound",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> AssetResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "outbound" | "out" => Ok(Self::Outbound),
+            "inbound" | "in" => Ok(Self::Inbound),
+            "both" | "any" => Ok(Self::Both),
+            other => Err(AssetError::Validation(format!(
+                "invalid graph direction '{other}': expected one of outbound, inbound, both"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for AssetGraphDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Query parameters for bounded multi-hop subgraph or whole-store graph snapshots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetGraphQuery {
+    #[serde(default)]
+    pub root_id: Option<String>,
+    #[serde(default)]
+    pub direction: AssetGraphDirection,
+    #[serde(default = "default_graph_max_depth")]
+    pub max_depth: usize,
+    #[serde(default = "default_graph_max_nodes")]
+    pub max_nodes: usize,
+    #[serde(default)]
+    pub kind: Option<AssetKind>,
+    #[serde(default)]
+    pub rel: Option<String>,
+    #[serde(default)]
+    pub states: Vec<LinkState>,
+    #[serde(default)]
+    pub exclude_states: Vec<LinkState>,
+}
+
+const fn default_graph_max_depth() -> usize {
+    3
+}
+
+const fn default_graph_max_nodes() -> usize {
+    64
+}
+
+impl Default for AssetGraphQuery {
+    fn default() -> Self {
+        Self {
+            root_id: None,
+            direction: AssetGraphDirection::Both,
+            max_depth: default_graph_max_depth(),
+            max_nodes: default_graph_max_nodes(),
+            kind: None,
+            rel: None,
+            states: Vec::new(),
+            exclude_states: Vec::new(),
+        }
+    }
+}
+
+/// Compact node representation inside a graph or shortest-path result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetGraphNode {
+    pub id: String,
+    pub title: String,
+    pub kind: AssetKind,
+    pub status: String,
+    pub sensitivity: Sensitivity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub depth: usize,
+    pub in_degree: usize,
+    pub out_degree: usize,
+}
+
+/// Bounded directed-graph snapshot returned by `AssetStore::graph`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetGraphResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    pub nodes: Vec<AssetGraphNode>,
+    pub edges: Vec<AssetLink>,
+    pub truncated: bool,
+    pub summary: AssetMatrixSummary,
+}
+
+/// Query parameters for deterministic BFS shortest-path traversal between two assets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetPathQuery {
+    pub src_id: String,
+    pub dst_id: String,
+    #[serde(default = "default_path_direction")]
+    pub direction: AssetGraphDirection,
+    #[serde(default = "default_path_max_depth")]
+    pub max_depth: usize,
+    #[serde(default)]
+    pub rels: Vec<String>,
+    #[serde(default)]
+    pub states: Vec<LinkState>,
+    #[serde(default)]
+    pub exclude_states: Vec<LinkState>,
+}
+
+const fn default_path_direction() -> AssetGraphDirection {
+    AssetGraphDirection::Outbound
+}
+
+const fn default_path_max_depth() -> usize {
+    6
+}
+
+impl AssetPathQuery {
+    pub fn new(src_id: impl Into<String>, dst_id: impl Into<String>) -> Self {
+        Self {
+            src_id: src_id.into(),
+            dst_id: dst_id.into(),
+            direction: default_path_direction(),
+            max_depth: default_path_max_depth(),
+            rels: Vec::new(),
+            states: Vec::new(),
+            exclude_states: Vec::new(),
+        }
+    }
+}
+
+/// Deterministic shortest-path output returned by `AssetStore::shortest_path`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetPathResult {
+    pub found: bool,
+    pub src_id: String,
+    pub dst_id: String,
+    pub hop_count: usize,
+    pub nodes: Vec<AssetGraphNode>,
+    pub steps: Vec<AssetLink>,
+}

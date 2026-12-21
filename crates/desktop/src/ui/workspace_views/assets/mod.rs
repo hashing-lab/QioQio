@@ -8,6 +8,7 @@
 
 mod detail_drawer;
 mod edit_form;
+mod graph_view;
 mod list_and_cards;
 
 use gpui_kit::{ExternalPaths, Hsla, PathPromptOptions};
@@ -85,6 +86,8 @@ pub fn render_assets_explorer_view(
     let view_mode = assets_state.view_mode;
     let last_error = assets_state.last_error.clone();
     let has_detail = assets_state.selected_detail.is_some();
+    let is_dev_showcase = store.is_asset_showcase_active();
+    let st_exit_demo = app_state.clone();
     let scope_dir_disp = store
         .resolved_asset_dir(active_scope)
         .map(|p| p.display().to_string())
@@ -107,6 +110,7 @@ pub fn render_assets_explorer_view(
     let view_selected_idx = match view_mode {
         AssetViewMode::Card => 0,
         AssetViewMode::List => 1,
+        AssetViewMode::Graph => 2,
     };
 
     let st_scope = app_state.clone();
@@ -228,15 +232,20 @@ pub fn render_assets_explorer_view(
                                             label: AssetViewMode::List.label_for(locale).into(),
                                             icon: Some(LucideIcon::List),
                                         },
+                                        SegmentedOption {
+                                            id: "assets-view-graph".into(),
+                                            label: AssetViewMode::Graph.label_for(locale).into(),
+                                            icon: Some(LucideIcon::GitFork),
+                                        },
                                     ],
                                     view_selected_idx,
                                     ControlSize::Compact,
                                     palette,
                                     move |idx, _, cx| {
-                                        let mode = if idx == 0 {
-                                            AssetViewMode::Card
-                                        } else {
-                                            AssetViewMode::List
+                                        let mode = match idx {
+                                            0 => AssetViewMode::Card,
+                                            1 => AssetViewMode::List,
+                                            _ => AssetViewMode::Graph,
                                         };
                                         st_view.update(cx, |s, cx| {
                                             s.store.set_assets_view_mode(mode);
@@ -403,6 +412,50 @@ pub fn render_assets_explorer_view(
                 )
 
         )
+        // Optional Dev Panel sandbox banner (keeps live user stores untouched)
+        .when(is_dev_showcase, |col| {
+            col.child(
+                h_flex()
+                    .id("assets-dev-showcase-banner")
+                    .mx_5()
+                    .mt_3()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded_lg()
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent.opacity(0.35))
+                    .child(
+                        div()
+                            .text_size(pal.fonts.xs)
+                            .text_color(pal.accent)
+                            .child(tr(
+                                locale,
+                                "Developer Showcase Sandbox (isolated temp DB; your real Global/Project/Session assets are untouched)",
+                                "开发者演示沙盒（独立临时库；不会修改你的真实 全局 / 项目 / 会话 资产）",
+                            )),
+                    )
+                    .child(
+                        action_button(
+                            "assets-exit-demo-banner-btn",
+                            tr(locale, "Restore Live Assets", "还原真实资产"),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            st_exit_demo.update(cx, |s, cx| {
+                                s.store.clear_asset_showcase_overrides();
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .test_support(),
+            )
+        })
         // Optional error banner
         .when_some(last_error, |col, err| {
             col.child(
@@ -428,11 +481,11 @@ pub fn render_assets_explorer_view(
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .child(list_and_cards::render_assets_collection(
-                    app_state,
-                    palette,
-                    cx,
-                ))
+                .child(if view_mode == AssetViewMode::Graph {
+                    graph_view::render_assets_graph_view(app_state, palette, cx)
+                } else {
+                    list_and_cards::render_assets_collection(app_state, palette, cx)
+                })
                 .when(has_detail, |row| {
                     row.child(detail_drawer::render_asset_detail_drawer(
                         app_state,

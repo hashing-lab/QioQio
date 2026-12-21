@@ -2,7 +2,7 @@
 //!
 //! Mounts exactly 2 tools:
 //! - `asset_write` (`put | update | link | promote | delete`)
-//! - `asset_search` (`query | get | links | matrix`)
+//! - `asset_search` (`query | get | links | matrix | graph | path`)
 //!
 //! Resolves scope store paths dynamically per call from `ToolContext::env` FIRST so concurrent
 //! subagents remain isolated by `QIOQIO_ASSET_SESSION_DIR` / `QIOQIO_ASSETS_PROJECT_DIR` /
@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use qioqio_assets::{
-    AssetDetail, AssetError, AssetKind, AssetMatrixMissingPair, AssetMatrixQuery,
-    AssetMatrixResult, AssetMatrixRow, AssetMatrixSummary, AssetQuery, AssetRecord, AssetScope,
-    AssetStore, AssetStoreConfig, FactCloudExportRecord, LinkAssetInput, LinkState, NewAssetInput,
-    Sensitivity, StorageMode, UpdateAssetInput,
+    AssetDetail, AssetError, AssetGraphDirection, AssetGraphQuery, AssetKind,
+    AssetMatrixMissingPair, AssetMatrixQuery, AssetMatrixResult, AssetMatrixRow,
+    AssetMatrixSummary, AssetPathQuery, AssetQuery, AssetRecord, AssetScope, AssetStore,
+    AssetStoreConfig, FactCloudExportRecord, LinkAssetInput, LinkState, NewAssetInput, Sensitivity,
+    StorageMode, UpdateAssetInput,
 };
 use qioqio_core::{CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use qioqio_facts::{
@@ -982,8 +983,8 @@ impl Tool for AssetSearchTool {
             "mode".to_owned(),
             json!({
                 "type": "string",
-                "enum": ["query", "get", "links", "matrix"],
-                "description": "Search mode (default: query)"
+                "enum": ["query", "get", "links", "matrix", "graph", "path"],
+                "description": "Search mode (default: query). Use 'graph' for multi-hop topology and 'path' for BFS shortest path."
             }),
         );
         params.insert(
@@ -1012,7 +1013,34 @@ impl Tool for AssetSearchTool {
         );
         params.insert(
             "asset_id".to_owned(),
-            json!({"type": "string", "description": "Asset UUID for mode='get' or mode='links'"}),
+            json!({"type": "string", "description": "Asset ID for mode='get', 'links', 'graph' (optional root), or 'path' (source node)"}),
+        );
+        params.insert(
+            "dst_id".to_owned(),
+            json!({"type": "string", "description": "Destination asset ID for mode='path'"}),
+        );
+        params.insert(
+            "direction".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["outbound", "inbound", "both"],
+                "description": "Traversal direction for mode='graph' (default: both) or mode='path' (default: outbound)"
+            }),
+        );
+        params.insert(
+            "max_depth".to_owned(),
+            json!({"type": "integer", "minimum": 1, "maximum": 12, "description": "Maximum hop depth for mode='graph' (1..8) or mode='path' (1..12)"}),
+        );
+        params.insert(
+            "exclude_states".to_owned(),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": ["discovered", "untested", "verified", "failed", "obsolete"]
+                },
+                "description": "Optional link states to exclude during mode='graph' or mode='path' traversal"
+            }),
         );
         params.insert(
             "src_kind".to_owned(),
@@ -1047,7 +1075,7 @@ impl Tool for AssetSearchTool {
 
         ToolSpec::new(
             "asset_search",
-            "Search, inspect, traverse links, or query the AssetLink coverage matrix across scoped Asset Space stores (`session`, `project`, `global`, or `all`). Uses progressive disclosure (bounded previews + `local_path`).",
+            "Search, inspect, traverse links, query multi-hop subgraphs (`graph`), find shortest paths (`path`), or query the AssetLink coverage matrix (`matrix`) across scoped Asset Space stores (`session`, `project`, `global`, or `all`). Uses progressive disclosure (bounded previews + `local_path`).",
             build_object_schema(params, &[]),
         )
         .with_read_only(true)
@@ -1066,6 +1094,8 @@ impl Tool for AssetSearchTool {
             "get" => self.exec_get(&args, &scope_raw, ctx),
             "links" => self.exec_links(&args, &scope_raw, ctx),
             "matrix" => self.exec_matrix(&args, &scope_raw, ctx),
+            "graph" => self.exec_graph(&args, &scope_raw, ctx),
+            "path" => self.exec_path(&args, &scope_raw, ctx),
             other => Ok(ToolOutput::err(format!("unsupported search mode '{other}'"))),
         }
     }
@@ -1320,6 +1350,219 @@ impl AssetSearchTool {
             .unwrap_or_default(),
         ))
     }
+
+    fn exec_graph(
+        &self,
+        args: &Value,
+        scope_raw: &str,
+        ctx: &ToolContext,
+    ) -> CoreResult<ToolOutput> {
+        let stores = match self.resolve_target_stores(scope_raw, ctx) {
+            Ok(s) => s,
+            Err(e) => return Ok(ToolOutput::err(e)),
+        };
+        let direction = match opt_str(args, "direction") {
+            Some(raw) => match AssetGraphDirection::parse_strict(&raw) {
+                Ok(d) => d,
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            },
+            None => AssetGraphDirection::Both,
+        };
+        let kind = match opt_str(args, "kind") {
+            Some(k) => match AssetKind::parse_strict(&k) {
+                Ok(val) => Some(val),
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            },
+            None => None,
+        };
+        let states = match opt_str(args, "link_state") {
+            Some(s) => match LinkState::parse_strict(&s) {
+                Ok(val) => vec![val],
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            },
+            None => Vec::new(),
+        };
+        let mut exclude_states = Vec::new();
+        for raw in opt_str_vec(args, "exclude_states") {
+            match LinkState::parse_strict(&raw) {
+                Ok(val) => exclude_states.push(val),
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            }
+        }
+        let query = AssetGraphQuery {
+            root_id: opt_str(args, "asset_id"),
+            direction,
+            max_depth: args
+                .get("max_depth")
+                .and_then(Value::as_u64)
+                .map_or(3, |v| v.clamp(1, 8) as usize),
+            max_nodes: args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(64, |v| v.clamp(1, 256) as usize),
+            kind,
+            rel: opt_str(args, "rel"),
+            states,
+            exclude_states,
+        };
+
+        if let Some(ref root_id) = query.root_id {
+            for (scope, store) in &stores {
+                match store.graph(&query) {
+                    Ok(res) => {
+                        let topology_lines = format_graph_lines(&res);
+                        return Ok(ToolOutput::ok(
+                            serde_json::to_string_pretty(&json!({
+                                "mode": "graph",
+                                "scope": scope,
+                                "root_id": res.root_id,
+                                "truncated": res.truncated,
+                                "summary": res.summary,
+                                "nodes": res.nodes,
+                                "edges": res.edges,
+                                "topology_lines": topology_lines,
+                            }))
+                            .unwrap_or_default(),
+                        ));
+                    }
+                    Err(AssetError::NotFound(_)) => continue,
+                    Err(e) => return Ok(ToolOutput::err(e.to_string())),
+                }
+            }
+            return Ok(ToolOutput::err(format!("asset not found: {root_id}")));
+        }
+
+        let mut graphs = Vec::new();
+        for (scope, store) in &stores {
+            let res = match store.graph(&query) {
+                Ok(r) => r,
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            };
+            let topology_lines = format_graph_lines(&res);
+            graphs.push(json!({
+                "scope": scope,
+                "truncated": res.truncated,
+                "summary": res.summary,
+                "nodes": res.nodes,
+                "edges": res.edges,
+                "topology_lines": topology_lines,
+            }));
+        }
+        let scopes_searched: Vec<&str> = stores.iter().map(|(s, _)| s.as_str()).collect();
+        Ok(ToolOutput::ok(
+            serde_json::to_string_pretty(&json!({
+                "mode": "graph",
+                "scopes_searched": scopes_searched,
+                "graphs": graphs,
+            }))
+            .unwrap_or_default(),
+        ))
+    }
+
+    fn exec_path(
+        &self,
+        args: &Value,
+        scope_raw: &str,
+        ctx: &ToolContext,
+    ) -> CoreResult<ToolOutput> {
+        let Some(src_id) = opt_str(args, "asset_id") else {
+            return Ok(ToolOutput::err("mode='path' requires 'asset_id' (source node)"));
+        };
+        let Some(dst_id) = opt_str(args, "dst_id") else {
+            return Ok(ToolOutput::err("mode='path' requires 'dst_id' (destination node)"));
+        };
+        let stores = match self.resolve_target_stores(scope_raw, ctx) {
+            Ok(s) => s,
+            Err(e) => return Ok(ToolOutput::err(e)),
+        };
+        let direction = match opt_str(args, "direction") {
+            Some(raw) => match AssetGraphDirection::parse_strict(&raw) {
+                Ok(d) => d,
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            },
+            None => AssetGraphDirection::Outbound,
+        };
+        let states = match opt_str(args, "link_state") {
+            Some(s) => match LinkState::parse_strict(&s) {
+                Ok(val) => vec![val],
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            },
+            None => Vec::new(),
+        };
+        let mut exclude_states = Vec::new();
+        for raw in opt_str_vec(args, "exclude_states") {
+            match LinkState::parse_strict(&raw) {
+                Ok(val) => exclude_states.push(val),
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            }
+        }
+        let mut query = AssetPathQuery::new(&src_id, &dst_id);
+        query.direction = direction;
+        query.max_depth = args
+            .get("max_depth")
+            .and_then(Value::as_u64)
+            .map_or(6, |v| v.clamp(1, 12) as usize);
+        if let Some(rel) = opt_str(args, "rel") {
+            query.rels.push(rel);
+        }
+        query.states = states;
+        query.exclude_states = exclude_states;
+
+        for (scope, store) in &stores {
+            match store.shortest_path(&query) {
+                Ok(res) => {
+                    let path_chain = format_path_chain(&res);
+                    return Ok(ToolOutput::ok(
+                        serde_json::to_string_pretty(&json!({
+                            "mode": "path",
+                            "scope": scope,
+                            "found": res.found,
+                            "src_id": res.src_id,
+                            "dst_id": res.dst_id,
+                            "hop_count": res.hop_count,
+                            "path_chain": path_chain,
+                            "nodes": res.nodes,
+                            "steps": res.steps,
+                        }))
+                        .unwrap_or_default(),
+                    ));
+                }
+                Err(AssetError::NotFound(_)) => continue,
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            }
+        }
+        Ok(ToolOutput::err(format!(
+            "assets '{src_id}' and '{dst_id}' were not found in the same scope"
+        )))
+    }
+}
+
+fn format_graph_lines(res: &qioqio_assets::AssetGraphResult) -> Vec<String> {
+    let titles: BTreeMap<&str, &str> = res
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.title.as_str()))
+        .collect();
+    res.edges
+        .iter()
+        .take(64)
+        .map(|e| {
+            let src = titles.get(e.src_id.as_str()).copied().unwrap_or(&e.src_id);
+            let dst = titles.get(e.dst_id.as_str()).copied().unwrap_or(&e.dst_id);
+            format!("{src} --({}:{})--> {dst}", e.rel, e.state)
+        })
+        .collect()
+}
+
+fn format_path_chain(res: &qioqio_assets::AssetPathResult) -> Option<String> {
+    if !res.found || res.nodes.is_empty() {
+        return None;
+    }
+    let mut parts = vec![res.nodes[0].title.clone()];
+    for (step, node) in res.steps.iter().zip(res.nodes.iter().skip(1)) {
+        parts.push(format!("--({}:{})--> {}", step.rel, step.state, node.title));
+    }
+    Some(parts.join(" "))
 }
 
 fn matrix_row_with_scope(scope: AssetScope, row: AssetMatrixRow) -> Value {

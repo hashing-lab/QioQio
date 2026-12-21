@@ -20,7 +20,7 @@ use qioqio_assets::{
 use serde_json::json;
 
 use qioqio_desktop::domain::{ContextChipKind, ThemePreference};
-use qioqio_desktop::state::{AssetViewMode, PrimaryMode};
+use qioqio_desktop::state::{AssetGraphSubView, AssetViewMode, PrimaryMode};
 
 use ui_harness::UiDriver;
 
@@ -580,4 +580,138 @@ fn ui_assets_delete_edit_and_copy_operations(cx: &mut TestAppContext) {
 
     let session_store = AssetStore::open(&dirs.session_dir, AssetScope::Session).unwrap();
     assert!(session_store.list(None, None, 20).unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn ui_assets_graph_topology_matrix_and_shortest_path(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    // Seed a 3-node multi-hop directed topology in Session scope.
+    let store = AssetStore::open(&dirs.session_dir, AssetScope::Session).unwrap();
+    let n1 = store
+        .put(NewAssetInput::inline(AssetKind::Entity, "Edge Proxy", "L0 entry"))
+        .unwrap();
+    let n2 = store
+        .put(NewAssetInput::inline(AssetKind::Entity, "App Worker", "L1 tier"))
+        .unwrap();
+    let n3 = store
+        .put(NewAssetInput::inline(AssetKind::Entity, "Primary DB", "L2 store"))
+        .unwrap();
+    store
+        .link(LinkAssetInput {
+            src_id: n1.id.clone(),
+            rel: "routes_to".to_owned(),
+            dst_id: n2.id.clone(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: "verified hop".to_owned(),
+        })
+        .unwrap();
+    store
+        .link(LinkAssetInput {
+            src_id: n2.id.clone(),
+            rel: "queries".to_owned(),
+            dst_id: n3.id.clone(),
+            state: LinkState::Discovered,
+            evidence_asset_id: None,
+            note: "second hop".to_owned(),
+        })
+        .unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+    ui.click(cx, "assets-view-graph");
+    assert_eq!(ui.store_read(cx, |s| s.assets.view_mode), AssetViewMode::Graph);
+    ui.assert_visible(cx, "assets-graph-root");
+    ui.assert_visible(cx, "assets-graph-topology");
+
+    // Pin n1 as path source and select n3 -> shortest path banner computes 2-hop chain.
+    ui.click(cx, ElementId::Name(format!("asset-graph-node-{}", n1.id).into()));
+    ui.click(cx, "assets-graph-pin-source");
+    ui.click(cx, ElementId::Name(format!("asset-graph-node-{}", n3.id).into()));
+    ui.assert_visible(cx, "assets-graph-path-banner");
+    let path_hops = ui.store_read(cx, |s| {
+        s.assets
+            .path_result
+            .as_ref()
+            .filter(|p| p.found)
+            .map(|p| p.hop_count)
+    });
+    assert_eq!(path_hops, Some(2));
+
+    // Switch to Matrix subview and verify matrix rows + uncovered pairs render cleanly.
+    ui.click(cx, "assets-graph-subview-matrix");
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_subview),
+        AssetGraphSubView::Matrix
+    );
+    ui.assert_visible(cx, "assets-graph-matrix");
+}
+
+#[gpui_kit::test]
+fn ui_dev_panel_asset_graph_matrix_and_cards_showcase(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // Enable Developer Panel and open it on the Presets tab.
+    ui.store_update(cx, |s| {
+        s.dev_mock_mode = true;
+        s.right_dock_open = true;
+        s.right_dock_tab = qioqio_desktop::domain::RightDockTab::DevPanel;
+        s.dev_panel_tab = qioqio_desktop::domain::DevPanelTab::Presets;
+    });
+
+    // 1. Click "Asset Topology & Path" in Developer Panel -> enters Assets Graph Topology with 3-hop path.
+    ui.assert_visible(cx, "dev-asset-showcase-topology");
+    ui.click(cx, "dev-asset-showcase-topology");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Assets);
+    assert_eq!(ui.store_read(cx, |s| s.assets.scope), AssetScope::Session);
+    assert_eq!(ui.store_read(cx, |s| s.assets.view_mode), AssetViewMode::Graph);
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_subview),
+        AssetGraphSubView::Topology
+    );
+    ui.assert_visible(cx, "assets-dev-showcase-banner");
+    ui.assert_visible(cx, "assets-graph-topology");
+    ui.assert_visible(cx, "assets-graph-path-banner");
+    let hops = ui.store_read(cx, |s| {
+        s.assets
+            .path_result
+            .as_ref()
+            .filter(|p| p.found)
+            .map(|p| p.hop_count)
+    });
+    assert_eq!(
+        hops,
+        Some(3),
+        "failed direct shortcut must be skipped in favor of 3-hop verified path"
+    );
+
+    // 2. Navigate back to Workspace (Dev Panel stays open) -> click "Coverage Matrix".
+    ui.click(cx, "hdr-page-back");
+    ui.assert_visible(cx, "dev-asset-showcase-matrix");
+    ui.click(cx, "dev-asset-showcase-matrix");
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_subview),
+        AssetGraphSubView::Matrix
+    );
+    ui.assert_visible(cx, "assets-graph-matrix");
+
+    // 3. Navigate back -> click "Cards & Image Preview" -> opens Project scope Card view with PNG preview.
+    ui.click(cx, "hdr-page-back");
+    ui.assert_visible(cx, "dev-asset-showcase-cards");
+    ui.click(cx, "dev-asset-showcase-cards");
+    assert_eq!(ui.store_read(cx, |s| s.assets.scope), AssetScope::Project);
+    assert_eq!(ui.store_read(cx, |s| s.assets.view_mode), AssetViewMode::Card);
+    ui.assert_visible(cx, "assets-card-grid");
+    ui.assert_visible(cx, "assets-detail-drawer");
+    ui.assert_visible(cx, "assets-drawer-image-preview");
+
+    // 4. Inline "Restore Live Assets" button exits showcase sandbox cleanly.
+    ui.click(cx, "assets-exit-demo-banner-btn");
+    assert!(ui.store_read(cx, |s| !s.is_asset_showcase_active()));
+    assert!(ui.store_read(cx, |s| s.assets.session_dir_override.is_none()));
+    assert!(ui.store_read(cx, |s| s.assets.project_dir_override.is_none()));
+    assert!(ui.store_read(cx, |s| s.assets.global_dir_override.is_none()));
 }

@@ -279,6 +279,39 @@ fn cli_asset_full_lifecycle_link_matrix_promote_and_secret_gate() {
     assert_eq!(matrix["rows"].as_array().unwrap().len(), 1);
     assert_eq!(matrix["missing_pairs"].as_array().unwrap().len(), 1);
 
+    // 4b. Graph & Path CLI subcommands
+    let graph = run_asset_json(
+        &env,
+        &[
+            "graph",
+            "--scope",
+            "session",
+            "--root",
+            &entity_id,
+            "--direction",
+            "outbound",
+            "--max-depth",
+            "2",
+        ],
+    );
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
+
+    let path = run_asset_json(
+        &env,
+        &[
+            "path",
+            "--scope",
+            "session",
+            "--from",
+            &entity_id,
+            "--to",
+            &ext_id,
+        ],
+    );
+    assert_eq!(path["found"], true);
+    assert_eq!(path["hop_count"], 1);
+
     // 5. Hard Secret Promotion Gate: MUST exit non-zero and NOT create target DBs
     for target in ["project", "global", "fact_cloud"] {
         let out = run_asset_raw(
