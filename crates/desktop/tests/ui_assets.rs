@@ -518,7 +518,7 @@ fn ui_assets_delete_edit_and_copy_operations(cx: &mut TestAppContext) {
             .expect("import managed blob")
     });
     let blob_local_path = ui
-        .store_read(cx, |s| s.selected_asset_local_path())
+        .store_read(cx, qioqio_desktop::state::DesktopStore::selected_asset_local_path)
         .expect("managed blob path");
     assert!(blob_local_path.is_file());
 

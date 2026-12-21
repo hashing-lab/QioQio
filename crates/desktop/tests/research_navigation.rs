@@ -150,7 +150,7 @@ fn research_entry_uses_slash_and_keeps_question_unsent(cx: &mut TestAppContext) 
     ui.focus_composer(cx);
     ui.input(cx, "/deep-research");
     ui.press(cx, "enter");
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Deep);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Deep);
     assert!(ui.composer_text(cx).is_empty());
 
     ui.input(cx, "/quick-re");
@@ -163,23 +163,23 @@ fn research_entry_uses_slash_and_keeps_question_unsent(cx: &mut TestAppContext) 
     ui.assert_visible(cx, "sc-/quick-research");
     ui.press(cx, "tab");
     assert_eq!(ui.composer_text(cx).trim_end(), "/quick-research");
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Deep);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Deep);
     assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
 
     ui.set_composer_text(cx, "");
     ui.input(cx, "/quick-research");
     ui.click(cx, "sc-/quick-research");
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Fast);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Fast);
 
     ui.set_composer_text(cx, "/deep-research 研究这个问题");
     ui.press(cx, "enter");
     assert_eq!(ui.composer_text(cx), "研究这个问题");
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Deep);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Deep);
     assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
 
     ui.set_composer_text(cx, "/research-off");
     ui.press(cx, "enter");
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Off);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Off);
 }
 
 #[gpui_kit::test]
@@ -210,7 +210,7 @@ fn research_slash_enter_waits_for_composer_ime_to_commit(cx: &mut TestAppContext
     ui.assert_visible(cx, "sc-/deep-research");
     ui.press(cx, "enter");
     assert_eq!(ui.composer_text(cx), format!("{slash}{preedit}"));
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Off);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Off);
     ui.assert_absent(cx, "cmp-capability-research");
     assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
 
@@ -226,7 +226,7 @@ fn research_slash_enter_waits_for_composer_ime_to_commit(cx: &mut TestAppContext
     })
     .expect("commit simulated Chinese input");
     ui.press(cx, "enter");
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Deep);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Deep);
     assert_eq!(ui.composer_text(cx), question);
     ui.assert_visible(cx, "cmp-capability-research");
     assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
@@ -239,7 +239,7 @@ fn research_slash_tiers_stay_in_their_own_unsent_conversations(cx: &mut TestAppC
     let ui = UiDriver::launch_empty_thread(cx);
     let first = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
     let assert_mode = |cx: &mut TestAppContext, tier| {
-        assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), tier);
+        assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), tier);
         assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
         ui.assert_absent(cx, "cmp-research-btn");
         ui.assert_absent(cx, "empty-quick-research-deep");
@@ -287,19 +287,19 @@ fn research_prethread_slash_choice_transfers_once_without_starting_turn(cx: &mut
     ui.input(cx, "/deep-research");
     ui.press(cx, "enter");
     assert!(ui.store_read(cx, |s| s.active_thread_id.is_none()));
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Deep);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Deep);
 
     ui.store_update(cx, |s| s.create_thread(None, Some("First research fixture".into())));
     let first = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Deep);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Deep);
     assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
     ui.store_update(cx, |s| s.create_thread(None, Some("Second research fixture".into())));
     assert_ne!(ui.store_read(cx, |s| s.active_thread_id.clone().unwrap()), first);
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Off);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Off);
     assert!(ui.store_read(cx, |s| s.active_timeline().is_empty()));
 
     ui.store_update(cx, |s| s.select_thread(&first));
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Deep);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Deep);
 }
 
 #[gpui_kit::test]
@@ -406,7 +406,7 @@ fn research_and_local_skill_capabilities_are_removable_composer_blocks(cx: &mut 
     ui.click(cx, ElementId::Name(format!("cmp-capability-skill-remove-{}", second.id).into()));
     assert!(ui.store_read(cx, |s| s.composer_chips.is_empty()));
     ui.assert_absent(cx, "cmp-capability-blocks");
-    assert_eq!(ui.store_read(cx, |s| s.active_research_tier()), ResearchTier::Off);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier), ResearchTier::Off);
     assert_eq!(ui.composer_text(cx), "问题🙂");
     ui.input(cx, "继续");
     assert!(ui.composer_text(cx).contains("继续"));
@@ -588,7 +588,7 @@ fn research_scrolled_skill_label_preview_preserves_draft_and_block_position(
     assert_eq!(ui.bounds(cx, preview), scrolled);
     assert_eq!(ui.store_read(cx, |s| s.composer_chips.clone()), chips);
     assert_eq!(
-        ui.store_read(cx, |s| s.active_research_tier()),
+        ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier),
         ResearchTier::Deep
     );
     assert_eq!(ui.composer_text(cx), draft);

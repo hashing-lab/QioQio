@@ -412,7 +412,7 @@ pub(super) fn render_asset_detail_drawer(
                     v_flex()
                         .w_full()
                         .gap_3()
-                        .when_some(edit_form, |col, form| col.child(form))
+                        .when_some(edit_form, gpui_kit::ParentElement::child)
                         .child(
                             h_flex()
                                 .flex_wrap()
@@ -784,7 +784,7 @@ pub(super) fn render_asset_detail_drawer(
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .when(target_promote_scope.is_none(), |btn| btn.w_full())
+                            .when(target_promote_scope.is_none(), gpui_kit::Styled::w_full)
                             .icon(Icon::new(LucideIcon::Trash))
                             .on_click(move |_, _, cx| {
                                 let target = del_target.clone();

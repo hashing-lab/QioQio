@@ -798,7 +798,7 @@ pub(super) fn render_orca_thread_row(
                 .items_center()
                 .justify_end()
                 .gap(px(4.0))
-                .when_some(status_dot, |r, dot| r.child(dot))
+                .when_some(status_dot, gpui_kit::ParentElement::child)
                 .child(
                     div()
                         .relative()

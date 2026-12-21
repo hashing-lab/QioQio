@@ -8,7 +8,7 @@ use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, div, px, rgb,
+    Styled as _, div, px,
 };
 
 use crate::domain::{ParticipantTag, ROOM_ACCENT_SLOT_COUNT, RoomMemberState};
@@ -33,13 +33,7 @@ pub fn room_accent_colors(slot: u8, palette: &DesktopPalette) -> RoomAccentColor
         2 => palette.purple,
         3 => palette.warning,
         4 => palette.danger,
-        _ => {
-            if palette.is_dark {
-                rgb(0x5EEAD4).into()
-            } else {
-                rgb(0x0F766E).into()
-            }
-        }
+        _ => palette.room_teal_accent(),
     };
     let bg = fg.opacity(if palette.is_dark { 0.16 } else { 0.11 });
     let border = fg.opacity(if palette.is_dark { 0.36 } else { 0.26 });

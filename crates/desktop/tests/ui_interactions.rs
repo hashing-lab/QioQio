@@ -7354,7 +7354,7 @@ fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
     // Expand System Prefix in Request tab
     ui.click(cx, "trace-sys-prefix-toggle");
     ui.assert_visible(cx, "trace-sys-prefix-body");
-    ui.store_update(cx, |s| s.clear_toasts());
+    ui.store_update(cx, qioqio_desktop::state::DesktopStore::clear_toasts);
     ui.click(cx, "trace-copy-sys-prefix");
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),

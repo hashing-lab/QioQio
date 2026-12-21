@@ -222,7 +222,7 @@ fn qa_term_header_has_no_directory_label(cx: &mut gpui_kit::TestAppContext) {
     for count in [1, 2] {
         if count == 2 {
             // Store-only fixture; the live "+" action would start a PTY.
-            ui.store_update(cx, |s| s.add_terminal_tab());
+            ui.store_update(cx, qioqio_desktop::state::DesktopStore::add_terminal_tab);
         }
         for language in [LanguagePreference::ZhCn, LanguagePreference::EnUs] {
             ui.store_update(cx, |s| s.set_language(language));

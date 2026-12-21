@@ -566,7 +566,7 @@ async fn read_tool_enforces_output_byte_cap_and_large_file_early_stop() {
     assert_eq!(out.metadata["total_lines"], json!(200));
     assert_eq!(out.metadata["self_bounded"], json!(true));
     let end_line = out.metadata["end_line"].as_u64().unwrap();
-    assert!(end_line < 200 && end_line >= 50, "end_line={end_line}");
+    assert!((50..200).contains(&end_line), "end_line={end_line}");
     assert_eq!(out.metadata["next_offset"], json!(end_line + 1));
     assert!(
         out.content.contains(&format!("offset={}", end_line + 1)),

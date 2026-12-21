@@ -910,6 +910,7 @@ pub fn activate_selected_quick_search_item(
 }
 
 /// ChatGPT / Codex-style centered Quick Search & Command Palette (`Ctrl+K` / `⌘K` / Sidebar `🔍`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_command_palette(
     app_state: &Entity<AppState>,
     palette_input: &Entity<InputState>,

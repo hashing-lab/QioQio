@@ -717,6 +717,11 @@ impl DesktopPalette {
     }
 
     #[must_use]
+    pub fn room_teal_accent(&self) -> Hsla {
+        rgb(if self.is_dark { 0x5EEAD4 } else { 0x0F766E }).into()
+    }
+
+    #[must_use]
     pub fn session_dot_color(&self, status: SessionStatus) -> Option<Hsla> {
         match status {
             SessionStatus::Thinking

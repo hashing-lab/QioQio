@@ -178,7 +178,7 @@ impl RenderOnce for DocumentPreview {
                 .id(id("document"))
                 .w_full()
                 .min_w_0()
-                .when(rendered_scroll.is_some(), |content| content.flex_shrink_0())
+                .when(rendered_scroll.is_some(), gpui_kit::Styled::flex_shrink_0)
                 .text_color(palette.text_primary)
                 .text_size(palette.fonts.sm)
                 .child(view)

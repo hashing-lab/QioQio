@@ -646,7 +646,7 @@ fn composer_plus_button_opens_add_context_and_capabilities_popover(cx: &mut Test
     driver.click(cx, "cmp-attach-btn");
     driver.click(cx, "cmp-add-research");
     assert_eq!(
-        driver.store_read(cx, |s| s.active_research_tier()),
+        driver.store_read(cx, qioqio_desktop::state::DesktopStore::active_research_tier),
         qioqio_desktop::domain::ResearchTier::Deep
     );
 }

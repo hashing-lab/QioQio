@@ -257,7 +257,7 @@ pub fn render_room_member_modal(
             }),
         palette,
     )
-    .rounded(px(16.0))
+    .rounded(palette.controls.radius_lg * 2.0)
     // Header
     .child(
         h_flex()
