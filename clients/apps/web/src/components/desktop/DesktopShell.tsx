@@ -268,7 +268,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
                     showToolLogsExpanded={showToolLogsExpanded}
                     onResolveApproval={(cid, dec) => void activeThread.resolveApproval(cid, dec)}
                     onAnswerQuestion={(cid, ids, note) =>
-                      void activeThread.answerQuestion(cid, ids, note)
+                      activeThread.answerQuestion(cid, ids, note)
                     }
                     onResolvePlan={(cid, ok) => void activeThread.resolvePlan(cid, ok)}
                     onRewind={(mid, revert) => void activeThread.rewindThread(mid, revert)}

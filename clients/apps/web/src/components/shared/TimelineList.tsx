@@ -7,6 +7,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
+import { PendingQuestionCard, type PendingQuestion } from "./PendingQuestionCard";
 import { TimelineItemView } from "./TimelineItemView";
 
 const SESSION_GAP_MS = 15 * 60 * 1000;
@@ -41,7 +42,7 @@ export interface TimelineListProps {
   isMobile: boolean;
   showToolLogsExpanded?: boolean;
   onResolveApproval: (cardId: string, decision: RemoteApprovalDecision) => void;
-  onAnswerQuestion: (cardId: string, selectedIds: string[], customNote: string) => void;
+  onAnswerQuestion: (cardId: string, selectedIds: string[], customNote: string) => void | Promise<boolean>;
   onResolvePlan: (cardId: string, approve: boolean) => void;
   onRewind?: (messageId: string, revertFiles: boolean) => void;
   onOpenRewindDialog?: (targetMessageId?: string) => void;
@@ -65,7 +66,16 @@ export function TimelineList({
   const scrollRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
   const [scrolledUp, setScrolledUp] = useState(false);
-  const boundaries = useMemo(() => messageBoundaries(items), [items]);
+  const { questions, history } = useMemo(() => {
+    const questions: PendingQuestion[] = [];
+    const history = items.filter((item) => {
+      if (item.kind !== "ask_user_card" || item.submitted || item.id.startsWith("local-hitl-")) return true;
+      questions.push(item);
+      return false;
+    });
+    return { questions, history };
+  }, [items]);
+  const boundaries = useMemo(() => messageBoundaries(history), [history]);
   const now = new Date();
   const today = day(now);
   now.setDate(now.getDate() - 1);
@@ -73,20 +83,20 @@ export function TimelineList({
   const jumpLabel = t("Jump to latest", "回到底部");
 
   const virtualizer = useVirtualizer({
-    count: items.length,
+    count: history.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => boundaries.has(index) ? 168 : 136,
     overscan: 6,
-    getItemKey: (idx) => items[idx]?.id ?? idx,
+    getItemKey: (idx) => history[idx]?.id ?? idx,
   });
 
   useEffect(() => {
-    if (items.length > 0 && nearBottomRef.current) {
-      virtualizer.scrollToIndex(items.length - 1, { align: "end" });
+    if (history.length > 0 && nearBottomRef.current) {
+      virtualizer.scrollToIndex(history.length - 1, { align: "end" });
     }
-  }, [items, virtualizer]);
+  }, [history, virtualizer]);
 
-  const hasItems = items.length > 0;
+  const hasItems = history.length > 0;
   useEffect(() => {
     const timeline = scrollRef.current;
     if (!hasItems || !timeline) return;
@@ -116,76 +126,89 @@ export function TimelineList({
   const virtualItems = virtualizer.getVirtualItems();
 
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1">
-      <div
-        ref={scrollRef}
-        tabIndex={0}
-        role="region"
-        aria-label={t("Conversation history", "会话记录")}
-        onScroll={({ currentTarget: el }) => {
-          const next = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-          nearBottomRef.current = next;
-          setScrolledUp(!next);
-        }}
-        className="min-h-0 min-w-0 flex-1 overflow-y-auto qio-scrollbar px-4 pr-[42px] sm:pl-[42px] pt-4 pb-9 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
-      >
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 min-w-0 flex-1">
         <div
-          className="relative w-full max-w-[var(--qio-chat-max-width)] mx-auto"
-          style={{ height: `${virtualizer.getTotalSize()}px` }}
-        >
-          {virtualItems.map((vRow) => {
-            const item = items[vRow.index]!;
-            const boundary = boundaries.get(vRow.index);
-            const date = boundary && day(boundary);
-            return (
-              <div
-                key={vRow.key}
-                data-index={vRow.index}
-                ref={virtualizer.measureElement}
-                className="absolute top-0 left-0 w-full pb-5"
-                style={{ transform: `translateY(${vRow.start}px)` }}
-              >
-                {boundary && (
-                  <div className="w-full pb-4 text-center text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
-                    <time dateTime={boundary.toISOString()}>
-                      {date === today ? t("Today", "今天") : date === yesterday ? t("Yesterday", "昨天") : date} {clock(boundary)}
-                    </time>
-                  </div>
-                )}
-                <TimelineItemView
-                  item={item}
-                  role={role}
-                  isMobile={isMobile}
-                  showToolLogsExpanded={showToolLogsExpanded}
-                  onResolveApproval={onResolveApproval}
-                  onAnswerQuestion={onAnswerQuestion}
-                  onResolvePlan={onResolvePlan}
-                  onRewind={onRewind}
-                  onOpenRewindDialog={onOpenRewindDialog}
-                  onDismissErrorBanner={onDismissErrorBanner}
-                />
-              </div>
-            );
-          })}
-        </div>
-      </div>
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-9 bg-linear-to-b from-transparent to-[var(--qio-canvas)]"
-      />
-      {scrolledUp && items.length > 0 && (
-        <button
-          type="button"
-          title={jumpLabel}
-          aria-label={jumpLabel}
-          className="absolute bottom-2 right-2 z-10 inline-flex size-8 items-center justify-center rounded-full border border-[var(--qio-line)] bg-[var(--qio-surface)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-accent)] sm:bottom-3 sm:right-4 sm:size-6 cursor-pointer"
-          onClick={() => {
-            virtualizer.scrollToIndex(items.length - 1, { align: "end" });
-            scrollRef.current?.focus({ preventScroll: true });
+          ref={scrollRef}
+          tabIndex={hasItems ? 0 : -1}
+          role="region"
+          aria-label={t("Conversation history", "会话记录")}
+          onScroll={({ currentTarget: el }) => {
+            const next = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+            nearBottomRef.current = next;
+            setScrolledUp(!next);
           }}
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto qio-scrollbar px-4 pr-[42px] sm:pl-[42px] pt-4 pb-9 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
         >
-          <ArrowDown aria-hidden="true" className="size-3.5" />
-        </button>
+          <div
+            className="relative w-full max-w-[var(--qio-chat-max-width)] mx-auto"
+            style={{ height: `${virtualizer.getTotalSize()}px` }}
+          >
+            {virtualItems.map((vRow) => {
+              const item = history[vRow.index]!;
+              const boundary = boundaries.get(vRow.index);
+              const date = boundary && day(boundary);
+              return (
+                <div
+                  key={vRow.key}
+                  data-index={vRow.index}
+                  ref={virtualizer.measureElement}
+                  className="absolute top-0 left-0 w-full pb-5"
+                  style={{ transform: `translateY(${vRow.start}px)` }}
+                >
+                  {boundary && (
+                    <div className="w-full pb-4 text-center text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
+                      <time dateTime={boundary.toISOString()}>
+                        {date === today ? t("Today", "今天") : date === yesterday ? t("Yesterday", "昨天") : date} {clock(boundary)}
+                      </time>
+                    </div>
+                  )}
+                  <TimelineItemView
+                    item={item}
+                    role={role}
+                    isMobile={isMobile}
+                    showToolLogsExpanded={showToolLogsExpanded}
+                    onResolveApproval={onResolveApproval}
+                    onAnswerQuestion={onAnswerQuestion}
+                    onResolvePlan={onResolvePlan}
+                    onRewind={onRewind}
+                    onOpenRewindDialog={onOpenRewindDialog}
+                    onDismissErrorBanner={onDismissErrorBanner}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-9 bg-linear-to-b from-transparent to-[var(--qio-canvas)]"
+        />
+        {scrolledUp && history.length > 0 && (
+          <button
+            type="button"
+            title={jumpLabel}
+            aria-label={jumpLabel}
+            className="absolute bottom-2 right-2 z-10 inline-flex size-8 items-center justify-center rounded-full border border-[var(--qio-line)] bg-[var(--qio-surface)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-accent)] sm:bottom-3 sm:right-4 sm:size-6 cursor-pointer"
+            onClick={() => {
+              virtualizer.scrollToIndex(history.length - 1, { align: "end" });
+              scrollRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            <ArrowDown aria-hidden="true" className="size-3.5" />
+          </button>
+        )}
+      </div>
+      {questions.length > 0 && (
+        <section aria-label={t("Pending questions", "待处理问题")}
+          className="mx-auto mb-2 max-h-[min(45dvh,28rem)] w-full max-w-[var(--qio-chat-max-width)] shrink-0 overflow-y-auto overscroll-contain px-4"
+        >
+          {questions.map((question, index) => (
+            <div key={question.id} hidden={index !== 0}>
+              <PendingQuestionCard item={question} role={role} queuedCount={questions.length} onAnswer={onAnswerQuestion} />
+            </div>
+          ))}
+        </section>
       )}
     </div>
   );
