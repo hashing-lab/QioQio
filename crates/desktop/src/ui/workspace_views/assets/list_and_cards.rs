@@ -621,6 +621,9 @@ pub(super) fn render_assets_collection(
     let view_mode = assets_state.view_mode;
 
     if assets_state.items.is_empty() {
+        let has_active_filter =
+            assets_state.kind_filter.is_some() || !assets_state.search_query.trim().is_empty();
+        let st_reset = app_state.clone();
         return v_flex()
             .flex_1()
             .h_full()
@@ -635,31 +638,64 @@ pub(super) fn render_assets_collection(
                     .items_center()
                     .map(|s| crate::ui::controls::style_surface_card(s, &pal))
                     .child(
-                        Icon::new(LucideIcon::Layers)
-                            .size(pal.icon(28.0))
-                            .text_color(pal.accent),
+                        Icon::new(if has_active_filter {
+                            LucideIcon::Search
+                        } else {
+                            LucideIcon::Layers
+                        })
+                        .size(pal.icon(28.0))
+                        .text_color(pal.accent),
                     )
                     .child(
                         div()
                             .text_size(pal.fonts.sm)
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
-                            .child(tr(
-                                locale,
-                                "No assets in this scope yet",
-                                "当前作用域暂无资产",
-                            )),
+                            .child(if has_active_filter {
+                                tr(locale, "No matching assets", "未找到匹配的资产")
+                            } else {
+                                tr(locale, "No assets in this scope yet", "当前作用域暂无资产")
+                            }),
                     )
                     .child(
                         div()
                             .text_size(pal.fonts.xs)
                             .text_color(pal.text_muted)
-                            .child(tr(
-                                locale,
-                                "Import files or images, drag & drop items here, or switch Global / Project / Session scope.",
-                                "点击“导入文件”、直接拖入本地文件/图片，或切换 全局 / 项目 / 会话 作用域。",
-                            )),
-                    ),
+                            .child(if has_active_filter {
+                                tr(
+                                    locale,
+                                    "Try a different search query or reset the active kind/search filters.",
+                                    "请调整搜索关键词，或重置当前类型与搜索筛选条件。",
+                                )
+                            } else {
+                                tr(
+                                    locale,
+                                    "Click 'New' to create an inline asset, import or drag & drop files here, or switch Global / Project / Session scope.",
+                                    "点击“新建”创建内联资产、点击“导入文件”或直接拖入本地文件/图片，或切换 全局 / 项目 / 会话 作用域。",
+                                )
+                            }),
+                    )
+                    .when(has_active_filter, |col| {
+                        col.child(
+                            action_button(
+                                "assets-empty-reset-filters",
+                                tr(locale, "Reset Filters", "重置筛选"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_reset.update(cx, |s, cx| {
+                                    s.store.assets.kind_filter = None;
+                                    s.store.assets.search_query.clear();
+                                    s.store.assets.search_sync_gen =
+                                        s.store.assets.search_sync_gen.wrapping_add(1);
+                                    s.store.refresh_assets_snapshot();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    }),
             )
             .into_any_element();
     }

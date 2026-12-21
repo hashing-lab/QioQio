@@ -9,11 +9,12 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
-use gpui_kit::{ClipboardItem, ObjectFit, StyledImage as _, img};
+use gpui_kit::{ClipboardItem, MouseButton, ObjectFit, StyledImage as _, img};
 use qioqio_assets::{AssetKind, AssetLink, AssetScope, LinkState, Sensitivity};
 
 use super::super::*;
 use super::edit_form::render_asset_edit_form;
+use super::link_form::render_add_link_form;
 use super::{badge_pill, kind_label, scope_label, storage_mode_label};
 use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
 use crate::state::DeleteConfirmTarget;
@@ -84,11 +85,14 @@ fn link_state_colors(state: LinkState, pal: &DesktopPalette) -> (gpui_kit::Hsla,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_link_row(
     app_state: &Entity<AppState>,
     id_prefix: &str,
     link: &AssetLink,
+    peer_title: &str,
     outbound: bool,
+    locale: Locale,
     pal: &DesktopPalette,
 ) -> AnyElement {
     let target_id = if outbound {
@@ -98,11 +102,13 @@ fn render_link_row(
     };
     let target_click = target_id.clone();
     let st_nav = app_state.clone();
+    let st_unlink = app_state.clone();
+    let link_id_del = link.id.clone();
     let (state_fg, state_bg) = link_state_colors(link.state, pal);
     let direction_label = if outbound {
-        format!("--({})--> {}", link.rel, target_id)
+        format!("--({})--> {}", link.rel, peer_title)
     } else {
-        format!("{} --({})-->", target_id, link.rel)
+        format!("{} --({})-->", peer_title, link.rel)
     };
 
     v_flex()
@@ -128,7 +134,7 @@ fn render_link_row(
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .child(
                     div()
                         .flex_1()
@@ -139,7 +145,33 @@ fn render_link_row(
                         .truncate()
                         .child(direction_label),
                 )
-                .child(badge_pill(link.state.as_str(), state_fg, state_bg, pal)),
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(badge_pill(link.state.as_str(), state_fg, state_bg, pal))
+                        .child(
+                            icon_button(
+                                ElementId::Name(format!("{id_prefix}-del-{}", link.id).into()),
+                                LucideIcon::X,
+                                ControlSize::Compact,
+                                pal,
+                            )
+                            .tooltip(tr(locale, "Remove link", "删除关联"))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let id = link_id_del.clone();
+                                st_unlink.update(cx, |s, cx| {
+                                    let _ = s.store.delete_asset_link(&id);
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                ),
         )
         .when(!link.note.trim().is_empty(), |col| {
             col.child(
@@ -160,7 +192,17 @@ pub(super) fn render_asset_detail_drawer(
     cx: &mut App,
 ) -> AnyElement {
     let pal = *palette;
-    let (locale, detail, local_path, is_editing, highlighter) = {
+    let (
+        locale,
+        detail,
+        local_path,
+        is_editing,
+        link_draft_open,
+        highlighter,
+        outbound_titled,
+        inbound_titled,
+        link_candidates,
+    ) = {
         let store = &app_state.read(cx).store;
         let locale = store.active_locale();
         let Some(detail) = store.assets.selected_detail.clone() else {
@@ -168,7 +210,58 @@ pub(super) fn render_asset_detail_drawer(
         };
         let local_path = store.selected_asset_local_path();
         let is_editing = store.assets.editing_asset_id.as_deref() == Some(detail.asset.id.as_str());
-        (locale, detail, local_path, is_editing, store.highlighter.clone())
+        let link_draft_open = store.assets.link_draft_open;
+        let outbound_titled: Vec<(AssetLink, String)> = detail
+            .outbound_links
+            .iter()
+            .map(|lnk| {
+                let title = store
+                    .asset_title_by_id(&lnk.dst_id)
+                    .unwrap_or_else(|| lnk.dst_id.clone());
+                (lnk.clone(), title)
+            })
+            .collect();
+        let inbound_titled: Vec<(AssetLink, String)> = detail
+            .inbound_links
+            .iter()
+            .map(|lnk| {
+                let title = store
+                    .asset_title_by_id(&lnk.src_id)
+                    .unwrap_or_else(|| lnk.src_id.clone());
+                (lnk.clone(), title)
+            })
+            .collect();
+        let link_candidates: Vec<(String, String)> = store
+            .assets
+            .graph_snapshot
+            .as_ref()
+            .map(|g| {
+                g.nodes
+                    .iter()
+                    .filter(|n| n.id != detail.asset.id)
+                    .map(|n| (n.id.clone(), n.title.clone()))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                store
+                    .assets
+                    .items
+                    .iter()
+                    .filter(|r| r.id != detail.asset.id)
+                    .map(|r| (r.id.clone(), r.title.clone()))
+                    .collect()
+            });
+        (
+            locale,
+            detail,
+            local_path,
+            is_editing,
+            link_draft_open,
+            store.highlighter.clone(),
+            outbound_titled,
+            inbound_titled,
+            link_candidates,
+        )
     };
     let asset = detail.asset.clone();
     let is_secret = asset.sensitivity == Sensitivity::Secret;
@@ -267,6 +360,19 @@ pub(super) fn render_asset_detail_drawer(
 
     let edit_form: Option<AnyElement> = is_editing
         .then(|| render_asset_edit_form(app_state, &asset, locale, palette, window, cx));
+    let add_link_form: Option<AnyElement> = link_draft_open.then(|| {
+        render_add_link_form(
+            app_state,
+            &asset.id,
+            &link_candidates,
+            locale,
+            palette,
+            window,
+            cx,
+        )
+    });
+    let st_add_link_toggle = app_state.clone();
+    let asset_id_for_link_toggle = asset.id.clone();
 
     let open_path_btn = local_path.clone().filter(|p| p.exists());
     let reveal_path_btn = local_path.clone().filter(|p| p.exists());
@@ -554,8 +660,44 @@ pub(super) fn render_asset_detail_drawer(
                                                             locale,
                                                         )
                                                     }
-                                                    MarkdownSegment::Table { .. } => {
-                                                        div().into_any_element()
+                                                    MarkdownSegment::Table { headers, rows } => {
+                                                        let mut md = String::new();
+                                                        if !headers.is_empty() {
+                                                            md.push_str("| ");
+                                                            md.push_str(&headers.join(" | "));
+                                                            md.push_str(" |\n| ");
+                                                            md.push_str(
+                                                                &headers
+                                                                    .iter()
+                                                                    .map(|_| "---")
+                                                                    .collect::<Vec<_>>()
+                                                                    .join(" | "),
+                                                            );
+                                                            md.push_str(" |\n");
+                                                        }
+                                                        for row in rows {
+                                                            md.push_str("| ");
+                                                            md.push_str(&row.join(" | "));
+                                                            md.push_str(" |\n");
+                                                        }
+                                                        div()
+                                                            .id(("asset-md-tbl", idx))
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .child(render_selectable_markdown_chunk(
+                                                                app_state,
+                                                                &format!(
+                                                                    "asset-tbl-{}-{idx}",
+                                                                    asset.id
+                                                                ),
+                                                                md,
+                                                                pal.fonts.xs,
+                                                                pal.text_primary,
+                                                                gpui_kit::relative(1.5),
+                                                                palette,
+                                                                locale,
+                                                            ))
+                                                            .into_any_element()
                                                     }
                                                 }
                                             }))
@@ -679,27 +821,78 @@ pub(super) fn render_asset_detail_drawer(
                                     col.child(format!("{}: {}", tr(locale, "Path", "路径"), path.display()))
                                 }),
                         )
-                        // Connected records only; empty detail sections add no action.
-                        .when(!detail.outbound_links.is_empty() || !detail.inbound_links.is_empty(), |body| {
-                            body.child(v_flex()
+                        // Links section with human-readable titles, unlink actions, and inline + Add Link form
+                        .child(
+                            v_flex()
                                 .id("assets-drawer-links")
                                 .w_full()
                                 .gap_1p5()
                                 .child(
-                                    div()
-                                        .text_size(pal.fonts.micro)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_muted)
-                                        .child(tr(locale, "Links", "关联")),
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(pal.fonts.micro)
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(pal.text_muted)
+                                                .child(format!(
+                                                    "{} ({})",
+                                                    tr(locale, "Links", "关联"),
+                                                    outbound_titled.len() + inbound_titled.len()
+                                                )),
+                                        )
+                                        .child(
+                                            action_button(
+                                                "assets-drawer-add-link-btn",
+                                                if link_draft_open {
+                                                    tr(locale, "Close", "收起")
+                                                } else {
+                                                    tr(locale, "+ Add Link", "+ 添加关联")
+                                                },
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                let src = asset_id_for_link_toggle.clone();
+                                                st_add_link_toggle.update(cx, |s, cx| {
+                                                    s.store.assets.link_draft_open =
+                                                        !s.store.assets.link_draft_open;
+                                                    s.store.assets.link_draft_src_id =
+                                                        s.store.assets.link_draft_open.then_some(src);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ),
                                 )
-                                .children(detail.outbound_links.iter().map(|lnk| {
-                                    render_link_row(app_state, "assets-link-out", lnk, true, &pal)
+                                .when_some(add_link_form, gpui_kit::ParentElement::child)
+                                .children(outbound_titled.iter().map(|(lnk, title)| {
+                                    render_link_row(
+                                        app_state,
+                                        "assets-link-out",
+                                        lnk,
+                                        title,
+                                        true,
+                                        locale,
+                                        &pal,
+                                    )
                                 }))
-                                .children(detail.inbound_links.iter().map(|lnk| {
-                                    render_link_row(app_state, "assets-link-in", lnk, false, &pal)
+                                .children(inbound_titled.iter().map(|(lnk, title)| {
+                                    render_link_row(
+                                        app_state,
+                                        "assets-link-in",
+                                        lnk,
+                                        title,
+                                        false,
+                                        locale,
+                                        &pal,
+                                    )
                                 }))
-                                .test_support())
-                        }),
+                                .test_support(),
+                        ),
                 ),
         )
         // Actions Footer

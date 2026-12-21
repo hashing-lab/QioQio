@@ -2,6 +2,7 @@ use super::*;
 
 mod about;
 mod appearance;
+mod asset_space_inspector;
 mod environment_and_models;
 mod fact_cloud_inspector;
 mod font_picker;

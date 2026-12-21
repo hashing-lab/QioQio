@@ -1,16 +1,16 @@
 //! Live state & native SQLite operations for the 3-layer pure-Rust GPUI
 //! Asset Space Explorer (`PrimaryMode::Assets`) and Composer `@asset` mentions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use qioqio_assets::{
-    AssetDetail, AssetGraphQuery, AssetGraphResult, AssetKind, AssetMatrixQuery,
+    AssetDetail, AssetGraphQuery, AssetGraphResult, AssetKind, AssetLink, AssetMatrixQuery,
     AssetMatrixResult, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord, AssetScope,
-    AssetSpacePaths, AssetStore, LinkState, NewAssetInput, Sensitivity, StorageMode,
-    UpdateAssetInput,
+    AssetSpacePaths, AssetStore, LinkAssetInput, LinkState, NewAssetInput, Sensitivity,
+    StorageMode, UpdateAssetInput,
 };
 
 use crate::domain::{ToastLevel, is_image_path};
@@ -56,6 +56,13 @@ impl AssetGraphSubView {
     }
 }
 
+pub const ASSET_GRAPH_NODE_W: f32 = 192.0;
+pub const ASSET_GRAPH_NODE_H: f32 = 72.0;
+pub const ASSET_GRAPH_COL_GAP: f32 = 76.0;
+pub const ASSET_GRAPH_ROW_GAP: f32 = 30.0;
+pub const ASSET_GRAPH_ORIGIN_X: f32 = 16.0;
+pub const ASSET_GRAPH_ORIGIN_Y: f32 = 38.0;
+
 #[derive(Clone, Debug)]
 pub struct AssetSpaceState {
     pub scope: AssetScope,
@@ -64,13 +71,18 @@ pub struct AssetSpaceState {
     pub graph_subview: AssetGraphSubView,
     pub graph_pan: (f32, f32),
     pub graph_zoom: f32,
+    pub graph_viewport_size: (f32, f32),
     pub graph_node_offsets: HashMap<String, (f32, f32)>,
     pub graph_drag: GraphDragState,
     pub graph_hovered_node: Option<String>,
+    pub graph_selected_link_id: Option<String>,
     pub graph_state_filter: Option<LinkState>,
     pub graph_rel_filter: Option<String>,
     pub search_query: String,
     pub search_sync_gen: u64,
+    pub creating_asset_open: bool,
+    pub link_draft_open: bool,
+    pub link_draft_src_id: Option<String>,
     pub items: Vec<AssetRecord>,
     pub graph_snapshot: Option<AssetGraphResult>,
     pub matrix_snapshot: Option<AssetMatrixResult>,
@@ -94,13 +106,18 @@ impl Default for AssetSpaceState {
             graph_subview: AssetGraphSubView::Topology,
             graph_pan: (32.0, 36.0),
             graph_zoom: 1.0,
+            graph_viewport_size: (760.0, 460.0),
             graph_node_offsets: HashMap::new(),
             graph_drag: GraphDragState::Idle,
             graph_hovered_node: None,
+            graph_selected_link_id: None,
             graph_state_filter: None,
             graph_rel_filter: None,
             search_query: String::new(),
             search_sync_gen: 0,
+            creating_asset_open: false,
+            link_draft_open: false,
+            link_draft_src_id: None,
             items: Vec::new(),
             graph_snapshot: None,
             matrix_snapshot: None,
@@ -123,30 +140,95 @@ impl AssetSpaceState {
         self.graph_pan = (16.0, 24.0);
         self.graph_zoom = 1.0;
         self.graph_drag = GraphDragState::Idle;
+        self.graph_selected_link_id = None;
     }
 
-    /// Auto-fits zoom and pan so multi-layer topologies remain visible alongside the detail drawer.
+    /// Fits all graph nodes (preserving any custom drag offsets) into `graph_viewport_size`.
     pub fn fit_graph_layout(&mut self) {
-        self.graph_node_offsets.clear();
-        self.graph_pan = (16.0, 24.0);
         self.graph_drag = GraphDragState::Idle;
-        let layer_count = self
-            .graph_snapshot
-            .as_ref()
-            .map(|g| {
-                g.nodes
-                    .iter()
-                    .map(|n| n.depth)
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-            })
-            .unwrap_or(1);
-        self.graph_zoom = match layer_count {
-            0..=2 => 1.0,
-            3 => 0.78,
-            4 => 0.68,
-            _ => 0.58,
+        let Some(graph) = self.graph_snapshot.as_ref() else {
+            self.graph_pan = (16.0, 24.0);
+            self.graph_zoom = 1.0;
+            return;
         };
+        if graph.nodes.is_empty() {
+            self.graph_pan = (16.0, 24.0);
+            self.graph_zoom = 1.0;
+            return;
+        }
+        let mut by_col: BTreeMap<usize, Vec<&qioqio_assets::AssetGraphNode>> = BTreeMap::new();
+        for node in &graph.nodes {
+            by_col.entry(node.depth).or_default().push(node);
+        }
+        let max_rows = by_col.values().map(Vec::len).max().unwrap_or(1);
+        let total_h = max_rows as f32 * (ASSET_GRAPH_NODE_H + ASSET_GRAPH_ROW_GAP)
+            - ASSET_GRAPH_ROW_GAP;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (col_idx, (_depth, col_nodes)) in by_col.into_iter().enumerate() {
+            let col_x = ASSET_GRAPH_ORIGIN_X
+                + col_idx as f32 * (ASSET_GRAPH_NODE_W + ASSET_GRAPH_COL_GAP);
+            let col_h = col_nodes.len() as f32 * (ASSET_GRAPH_NODE_H + ASSET_GRAPH_ROW_GAP)
+                - ASSET_GRAPH_ROW_GAP;
+            let y_pad = ((total_h - col_h) * 0.5).max(0.0);
+            // Include band header space
+            min_x = min_x.min(col_x - 14.0);
+            min_y = min_y.min(ASSET_GRAPH_ORIGIN_Y - 26.0);
+            max_x = max_x.max(col_x + ASSET_GRAPH_NODE_W + 14.0);
+            max_y = max_y.max(ASSET_GRAPH_ORIGIN_Y - 26.0 + (total_h + 36.0).max(ASSET_GRAPH_NODE_H + 40.0));
+            for (row_idx, node) in col_nodes.into_iter().enumerate() {
+                let (dx, dy) = self.graph_node_offsets.get(&node.id).copied().unwrap_or((0.0, 0.0));
+                let x = col_x + dx;
+                let y = ASSET_GRAPH_ORIGIN_Y + y_pad + row_idx as f32 * (ASSET_GRAPH_NODE_H + ASSET_GRAPH_ROW_GAP) + dy;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + ASSET_GRAPH_NODE_W);
+                max_y = max_y.max(y + ASSET_GRAPH_NODE_H);
+            }
+        }
+        let world_w = (max_x - min_x).max(ASSET_GRAPH_NODE_W);
+        let world_h = (max_y - min_y).max(ASSET_GRAPH_NODE_H);
+        let vw = self.graph_viewport_size.0.max(280.0);
+        let vh = self.graph_viewport_size.1.max(240.0);
+        let margin = 28.0;
+        let zx = (vw - margin * 2.0).max(120.0) / world_w;
+        let zy = (vh - margin * 2.0).max(120.0) / world_h;
+        let next_zoom = zx.min(zy).clamp(0.45, 1.25);
+        self.graph_zoom = next_zoom;
+        let fitted_w = world_w * next_zoom;
+        let fitted_h = world_h * next_zoom;
+        let offset_x = ((vw - fitted_w) * 0.5).max(margin);
+        let offset_y = ((vh - fitted_h) * 0.5).max(margin);
+        self.graph_pan = (offset_x - min_x * next_zoom, offset_y - min_y * next_zoom);
+    }
+
+    /// Zooms the 2D topology canvas around `anchor_local` (relative to canvas viewport origin).
+    pub fn zoom_graph_at(&mut self, factor: f32, anchor_local: (f32, f32)) {
+        let old_zoom = self.graph_zoom.clamp(0.45, 1.85);
+        let new_zoom = (old_zoom * factor).clamp(0.45, 1.85);
+        if (new_zoom - old_zoom).abs() < 1e-4 {
+            return;
+        }
+        let wx = (anchor_local.0 - self.graph_pan.0) / old_zoom;
+        let wy = (anchor_local.1 - self.graph_pan.1) / old_zoom;
+        self.graph_zoom = new_zoom;
+        self.graph_pan = (
+            anchor_local.0 - wx * new_zoom,
+            anchor_local.1 - wy * new_zoom,
+        );
+    }
+
+    /// Zooms the 2D topology canvas by an additive `delta` anchored at the viewport center.
+    pub fn zoom_graph_center(&mut self, delta: f32) {
+        let old_zoom = self.graph_zoom.clamp(0.45, 1.85);
+        let target_zoom = (old_zoom + delta).clamp(0.45, 1.85);
+        let anchor = (
+            self.graph_viewport_size.0.max(280.0) * 0.5,
+            self.graph_viewport_size.1.max(240.0) * 0.5,
+        );
+        self.zoom_graph_at(target_zoom / old_zoom, anchor);
     }
 
     /// Computes upstream and downstream connected nodes from `anchor_id` for live hover highlighting.
@@ -245,9 +327,13 @@ impl DesktopStore {
         self.assets.selected_asset_id = None;
         self.assets.selected_detail = None;
         self.assets.editing_asset_id = None;
+        self.assets.creating_asset_open = false;
+        self.assets.link_draft_open = false;
+        self.assets.link_draft_src_id = None;
         self.assets.path_source_id = None;
         self.assets.path_result = None;
         self.assets.graph_hovered_node = None;
+        self.assets.graph_selected_link_id = None;
         self.assets.graph_drag = GraphDragState::Idle;
         self.assets.graph_node_offsets.clear();
         self.assets.last_error = None;
@@ -289,6 +375,16 @@ impl DesktopStore {
         self.recompute_assets_path();
     }
 
+    pub fn set_assets_graph_state_filter(&mut self, state: Option<LinkState>) {
+        self.assets.graph_state_filter = state;
+        self.recompute_assets_path();
+    }
+
+    pub fn set_assets_graph_rel_filter(&mut self, rel: Option<String>) {
+        self.assets.graph_rel_filter = rel;
+        self.recompute_assets_path();
+    }
+
     pub fn recompute_assets_path(&mut self) {
         let (Some(src), Some(dst)) = (
             self.assets.path_source_id.as_deref(),
@@ -307,10 +403,223 @@ impl DesktopStore {
             return;
         }
         let mut q = AssetPathQuery::new(src, dst);
-        q.exclude_states = vec![LinkState::Failed, LinkState::Obsolete];
+        if let Some(st) = self.assets.graph_state_filter {
+            q.states = vec![st];
+        } else {
+            q.exclude_states = vec![LinkState::Failed, LinkState::Obsolete];
+        }
+        if let Some(ref rel) = self.assets.graph_rel_filter {
+            q.rels = vec![rel.clone()];
+        }
         self.assets.path_result = AssetStore::open(&dir, scope)
             .and_then(|store| store.shortest_path(&q))
             .ok();
+    }
+
+    #[must_use]
+    pub fn asset_title_by_id(&self, asset_id: &str) -> Option<String> {
+        if let Some(graph) = self.assets.graph_snapshot.as_ref()
+            && let Some(node) = graph.nodes.iter().find(|n| n.id == asset_id)
+        {
+            return Some(node.title.clone());
+        }
+        if let Some(rec) = self.assets.items.iter().find(|r| r.id == asset_id) {
+            return Some(rec.title.clone());
+        }
+        if let Some(detail) = self.assets.selected_detail.as_ref()
+            && detail.asset.id == asset_id
+        {
+            return Some(detail.asset.title.clone());
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_inline_asset(
+        &mut self,
+        kind: AssetKind,
+        title: String,
+        summary: String,
+        content: String,
+        tags: Vec<String>,
+        sensitivity: Sensitivity,
+    ) -> Result<AssetRecord, String> {
+        let locale = self.active_locale();
+        let trimmed_title = title.trim().to_owned();
+        if trimmed_title.is_empty() {
+            let msg = tr(locale, "Asset title cannot be empty", "资产标题不能为空").to_owned();
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(locale, "Failed to create asset", "创建资产失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+        let scope = self.assets.scope;
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            let msg = format!("no asset directory available for scope '{scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Failed to create asset", "创建资产失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        };
+        let mut input = NewAssetInput::inline(kind, &trimmed_title, content);
+        input.summary = summary.trim().to_owned();
+        input.tags = tags;
+        input.sensitivity = sensitivity;
+        match AssetStore::open(&dir, scope).and_then(|store| store.put(input)) {
+            Ok(record) => {
+                self.assets.last_error = None;
+                self.assets.creating_asset_open = false;
+                self.assets.selected_asset_id = Some(record.id.clone());
+                self.refresh_assets_snapshot();
+                self.select_asset(Some(record.id.clone()));
+                self.push_toast(
+                    ToastLevel::Success,
+                    tr(locale, "Asset created", "资产已创建"),
+                    Some(record.title.clone()),
+                );
+                Ok(record)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Failed to create asset", "创建资产失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn upsert_asset_link(
+        &mut self,
+        src_id: &str,
+        rel: &str,
+        dst_id: &str,
+        state: LinkState,
+        note: String,
+    ) -> Result<AssetLink, String> {
+        let locale = self.active_locale();
+        let clean_rel = rel.trim();
+        if clean_rel.is_empty() {
+            let msg = tr(locale, "Relation label cannot be empty", "关系类型不能为空").to_owned();
+            self.assets.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let scope = self.assets.scope;
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            let msg = format!("no asset directory available for scope '{scope}'");
+            self.assets.last_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let input = LinkAssetInput {
+            src_id: src_id.to_owned(),
+            rel: clean_rel.to_owned(),
+            dst_id: dst_id.to_owned(),
+            state,
+            evidence_asset_id: None,
+            note: note.trim().to_owned(),
+        };
+        match AssetStore::open(&dir, scope).and_then(|store| store.link(input)) {
+            Ok(link) => {
+                self.assets.last_error = None;
+                self.assets.link_draft_open = false;
+                self.assets.link_draft_src_id = None;
+                self.refresh_assets_snapshot();
+                self.recompute_assets_path();
+                self.push_toast(
+                    ToastLevel::Success,
+                    tr(locale, "Asset link saved", "资产关联已保存"),
+                    Some(format!("{} · {}", link.rel, link.state.as_str())),
+                );
+                Ok(link)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Failed to save link", "保存关联失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn update_asset_link_state(
+        &mut self,
+        link_id: &str,
+        next_state: LinkState,
+    ) -> Result<AssetLink, String> {
+        let existing = self
+            .assets
+            .graph_snapshot
+            .as_ref()
+            .and_then(|g| g.edges.iter().find(|e| e.id == link_id).cloned())
+            .or_else(|| {
+                self.assets.selected_detail.as_ref().and_then(|d| {
+                    d.outbound_links
+                        .iter()
+                        .chain(d.inbound_links.iter())
+                        .find(|e| e.id == link_id)
+                        .cloned()
+                })
+            });
+        let Some(link) = existing else {
+            let msg = format!("asset link '{link_id}' not found in active snapshot");
+            self.assets.last_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let updated =
+            self.upsert_asset_link(&link.src_id, &link.rel, &link.dst_id, next_state, link.note)?;
+        if self.assets.graph_selected_link_id.as_deref() == Some(link_id) {
+            self.assets.graph_selected_link_id = Some(updated.id.clone());
+        }
+        Ok(updated)
+    }
+
+    pub fn delete_asset_link(&mut self, link_id: &str) -> Result<(), String> {
+        let locale = self.active_locale();
+        let scope = self.assets.scope;
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            let msg = format!("no asset directory available for scope '{scope}'");
+            self.assets.last_error = Some(msg.clone());
+            return Err(msg);
+        };
+        match AssetStore::open(&dir, scope).and_then(|store| store.delete_link(link_id)) {
+            Ok(()) => {
+                self.assets.last_error = None;
+                if self.assets.graph_selected_link_id.as_deref() == Some(link_id) {
+                    self.assets.graph_selected_link_id = None;
+                }
+                self.refresh_assets_snapshot();
+                self.recompute_assets_path();
+                self.push_toast(
+                    ToastLevel::Info,
+                    tr(locale, "Asset link removed", "已删除资产关联"),
+                    None,
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Failed to remove link", "删除关联失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
     }
 
     pub fn set_assets_search_query(&mut self, query: impl Into<String>) {
@@ -456,6 +765,16 @@ impl DesktopStore {
         }) {
             Ok((items, graph, matrix)) => {
                 let valid_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+                let valid_edge_ids: HashSet<&str> =
+                    graph.edges.iter().map(|e| e.id.as_str()).collect();
+                if self
+                    .assets
+                    .graph_selected_link_id
+                    .as_deref()
+                    .is_some_and(|lid| !valid_edge_ids.contains(lid))
+                {
+                    self.assets.graph_selected_link_id = None;
+                }
                 if self
                     .assets
                     .path_source_id
@@ -1065,357 +1384,5 @@ impl DesktopStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::domain::ContextChipKind;
-    use crate::infra::logging::TracingRingBuffer;
-    use qioqio_assets::{LinkAssetInput, LinkState};
-
-    fn test_store(temp: &tempfile::TempDir) -> DesktopStore {
-        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
-        let cfg_path = temp.path().join("desktop.toml");
-        let db_path = temp.path().join("desktop.db");
-        let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, true, TracingRingBuffer::new());
-        store.assets.global_dir_override = Some(temp.path().join("assets-global"));
-        store.assets.project_dir_override = Some(temp.path().join("assets-project"));
-        store.assets.session_dir_override = Some(temp.path().join("assets-session"));
-        store
-    }
-
-    #[test]
-    fn three_layer_dir_overrides_and_default_resolution() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = test_store(&temp);
-
-        assert_eq!(
-            store.resolved_asset_dir(AssetScope::Global),
-            Some(temp.path().join("assets-global"))
-        );
-        assert_eq!(
-            store.resolved_asset_dir(AssetScope::Project),
-            Some(temp.path().join("assets-project"))
-        );
-        assert_eq!(
-            store.resolved_asset_dir(AssetScope::Session),
-            Some(temp.path().join("assets-session"))
-        );
-
-        // Clearing session override falls back to active thread's `<session_dir>/assets`
-        store.assets.session_dir_override = None;
-        let expected_session = store.active_thread_session_dir().map(|d| d.join("assets"));
-        assert_eq!(store.resolved_asset_dir(AssetScope::Session), expected_session);
-    }
-
-    #[test]
-    fn refresh_search_filter_and_clickable_link_selection() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = test_store(&temp);
-
-        let global_dir = store.resolved_asset_dir(AssetScope::Global).unwrap();
-        let asset_store = AssetStore::open(&global_dir, AssetScope::Global).unwrap();
-
-        let mut doc = NewAssetInput::inline(AssetKind::Document, "API Contract", "GET /v1/health");
-        doc.tags = vec!["api".to_owned(), "spec".to_owned()];
-        let doc_rec = asset_store.put(doc).unwrap();
-
-        let note = NewAssetInput::inline(AssetKind::Note, "Followup Note", "Verify schema");
-        let note_rec = asset_store.put(note).unwrap();
-
-        asset_store
-            .link(LinkAssetInput {
-                src_id: doc_rec.id.clone(),
-                rel: "documents".to_owned(),
-                dst_id: note_rec.id.clone(),
-                state: LinkState::Verified,
-                evidence_asset_id: None,
-                note: "linked".to_owned(),
-            })
-            .unwrap();
-
-        store.open_assets_explorer(0.0);
-        assert_eq!(store.primary_mode, PrimaryMode::Assets);
-        assert_eq!(store.assets.items.len(), 2);
-
-        // Kind filter
-        store.set_assets_kind_filter(Some(AssetKind::Document));
-        assert_eq!(store.assets.items.len(), 1);
-        assert_eq!(store.assets.items[0].id, doc_rec.id);
-
-        // Search filter
-        store.set_assets_kind_filter(None);
-        store.set_assets_search_query("Followup");
-        assert_eq!(store.assets.items.len(), 1);
-        assert_eq!(store.assets.items[0].id, note_rec.id);
-
-        // Clear search & select document, then follow outbound link to note
-        store.set_assets_search_query("");
-        store.select_asset(Some(doc_rec.id.clone()));
-        let detail = store.assets.selected_detail.as_ref().expect("doc detail");
-        assert_eq!(detail.outbound_links.len(), 1);
-        let linked_target = detail.outbound_links[0].dst_id.clone();
-        store.select_asset(Some(linked_target.clone()));
-        assert_eq!(store.assets.selected_asset_id.as_deref(), Some(linked_target.as_str()));
-        assert_eq!(
-            store.assets.selected_detail.as_ref().map(|d| d.asset.title.as_str()),
-            Some("Followup Note")
-        );
-
-        store.close_assets_explorer();
-        assert_eq!(store.primary_mode, PrimaryMode::Workspace);
-    }
-
-    #[test]
-    fn import_local_asset_managed_blob_and_external_ref() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = test_store(&temp);
-        store.set_assets_scope(AssetScope::Session);
-
-        let img_path = temp.path().join("diagram.png");
-        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake-png").unwrap();
-        let doc_path = temp.path().join("notes.md");
-        std::fs::write(&doc_path, b"# Architecture Notes\nHello\n").unwrap();
-
-        let blob_rec = store
-            .import_local_asset(&img_path, StorageMode::ManagedBlob, Sensitivity::Normal)
-            .expect("import managed_blob");
-        assert_eq!(blob_rec.kind, AssetKind::Image);
-        assert_eq!(blob_rec.storage_mode, StorageMode::ManagedBlob);
-        assert_eq!(blob_rec.mime_type.as_deref(), Some("image/png"));
-        let local_blob = store.selected_asset_local_path().expect("managed blob local path");
-        assert!(local_blob.is_file());
-        assert_ne!(local_blob, img_path);
-
-        let ext_rec = store
-            .import_local_asset(&doc_path, StorageMode::ExternalRef, Sensitivity::Secret)
-            .expect("import external_ref");
-        assert_eq!(ext_rec.kind, AssetKind::Document);
-        assert_eq!(ext_rec.storage_mode, StorageMode::ExternalRef);
-        assert_eq!(ext_rec.sensitivity, Sensitivity::Secret);
-        let local_ext = store.selected_asset_local_path().expect("external_ref local path");
-        assert_eq!(local_ext, std::fs::canonicalize(&doc_path).unwrap());
-    }
-
-    #[test]
-    fn promote_selected_asset_blocks_secret_and_allows_normal() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = test_store(&temp);
-        store.set_assets_scope(AssetScope::Session);
-
-        let secret_file = temp.path().join("token.txt");
-        std::fs::write(&secret_file, b"ephemeral-secret").unwrap();
-        let secret_rec = store
-            .import_local_asset(&secret_file, StorageMode::ManagedBlob, Sensitivity::Secret)
-            .expect("import secret");
-
-        let err = store
-            .promote_selected_asset(AssetScope::Project)
-            .expect_err("secret promotion must fail");
-        assert!(err.contains("forbidden"));
-        assert!(store.assets.last_error.as_deref().is_some_and(|e| e.contains("forbidden")));
-
-        let proj_dir = store.resolved_asset_dir(AssetScope::Project).unwrap();
-        assert!(
-            !AssetSpacePaths::db_path(&proj_dir).exists(),
-            "project DB must not even be created when secret promotion is blocked"
-        );
-
-        let normal_file = temp.path().join("report.md");
-        std::fs::write(&normal_file, b"shareable finding").unwrap();
-        let _normal_rec = store
-            .import_local_asset(&normal_file, StorageMode::ManagedBlob, Sensitivity::Normal)
-            .expect("import normal");
-
-        let promoted = store
-            .promote_selected_asset(AssetScope::Project)
-            .expect("normal promotion succeeds");
-        assert_eq!(promoted.scope, AssetScope::Project);
-        assert_eq!(promoted.title, "report.md");
-        assert!(store.assets.last_error.is_none());
-
-        // Verify project store has promoted normal asset and NOT secret asset
-        let proj_store = AssetStore::open(&proj_dir, AssetScope::Project).unwrap();
-        let proj_items = proj_store.list(None, None, 20).unwrap();
-        assert_eq!(proj_items.len(), 1);
-        assert_eq!(proj_items[0].title, "report.md");
-        assert!(proj_store.get(&secret_rec.id).is_err());
-    }
-
-    #[test]
-    fn active_composer_asset_candidates_aggregates_three_scopes() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&temp);
-
-        let global_dir = store.resolved_asset_dir(AssetScope::Global).unwrap();
-        let proj_dir = store.resolved_asset_dir(AssetScope::Project).unwrap();
-        let sess_dir = store.resolved_asset_dir(AssetScope::Session).unwrap();
-
-        AssetStore::open(&global_dir, AssetScope::Global)
-            .unwrap()
-            .put(NewAssetInput::inline(AssetKind::Note, "Global Guideline", "g"))
-            .unwrap();
-        AssetStore::open(&proj_dir, AssetScope::Project)
-            .unwrap()
-            .put(NewAssetInput::inline(AssetKind::Document, "Project Spec", "p"))
-            .unwrap();
-        AssetStore::open(&sess_dir, AssetScope::Session)
-            .unwrap()
-            .put(NewAssetInput::inline(AssetKind::Snippet, "Session Snippet", "s"))
-            .unwrap();
-
-        let candidates = store.active_composer_asset_candidates();
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(candidates[0].0, AssetScope::Session);
-        assert_eq!(candidates[0].1.title, "Session Snippet");
-        assert_eq!(candidates[1].0, AssetScope::Project);
-        assert_eq!(candidates[1].1.title, "Project Spec");
-        assert_eq!(candidates[2].0, AssetScope::Global);
-        assert_eq!(candidates[2].1.title, "Global Guideline");
-    }
-
-    #[test]
-    fn composer_asset_chip_attachment_and_submission_headers() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = test_store(&temp);
-        store.set_assets_scope(AssetScope::Session);
-
-        let img_path = temp.path().join("arch.png");
-        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
-        let img_rec = store
-            .import_local_asset(&img_path, StorageMode::ManagedBlob, Sensitivity::Normal)
-            .expect("import image");
-        let img_local = store.selected_asset_local_path();
-        assert!(img_local.is_some());
-
-        let doc_path = temp.path().join("design.md");
-        std::fs::write(&doc_path, b"# Design\n").unwrap();
-        let doc_rec = store
-            .import_local_asset(&doc_path, StorageMode::ExternalRef, Sensitivity::Normal)
-            .expect("import doc");
-        let doc_local = store.selected_asset_local_path();
-
-        let second_img_path = temp.path().join("snapshot.png");
-        std::fs::write(&second_img_path, b"\x89PNG\r\n\x1a\nother").unwrap();
-
-        store.add_composer_asset_chip(&img_rec, img_local.as_deref());
-        // Re-adding the same asset is deduplicated by detail path.
-        store.add_composer_asset_chip(&img_rec, img_local.as_deref());
-        store.add_composer_asset_chip(&doc_rec, doc_local.as_deref());
-        // Also attach a distinct image-backed ContextChipKind::Asset explicitly to verify Asset image header branch.
-        store.add_composer_chip(
-            ContextChipKind::Asset,
-            "snapshot.png",
-            second_img_path.to_str().unwrap(),
-        );
-        assert_eq!(store.composer_chips.len(), 3);
-        assert_eq!(store.composer_chips[0].kind, ContextChipKind::Image);
-        assert_eq!(store.composer_chips[1].kind, ContextChipKind::Asset);
-        assert_eq!(store.composer_chips[2].kind, ContextChipKind::Asset);
-
-        let (tid, _turn_id, prompt) = store
-            .submit_composer_text("Inspect these assets")
-            .expect("submit composer");
-        assert!(prompt.contains("Image arch.png ("));
-        assert!(prompt.contains("@asset:design.md (session | document | "));
-        assert!(prompt.contains("Image snapshot.png ("));
-
-        // Ensure prepare_turn_for_thread_with_chips uses the same header rules.
-        if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
-            t.status = crate::domain::SessionStatus::Idle;
-        }
-        let queued_chips = vec![
-            crate::domain::ContextChip {
-                id: "c1".to_owned(),
-                kind: ContextChipKind::Asset,
-                label: "spec.md".to_owned(),
-                detail: "global | document | a1 | path: /tmp/spec.md".to_owned(),
-            },
-            crate::domain::ContextChip {
-                id: "c2".to_owned(),
-                kind: ContextChipKind::Asset,
-                label: "plot.png".to_owned(),
-                detail: "/tmp/plot.png".to_owned(),
-            },
-        ];
-        let (_, _, prep_prompt) = store
-            .prepare_turn_for_thread_with_chips(&tid, "Follow up", queued_chips)
-            .expect("prepare ok")
-            .expect("dispatched");
-        assert!(prep_prompt.contains("@asset:spec.md (global | document | a1 | path: /tmp/spec.md)"));
-        assert!(prep_prompt.contains("Image plot.png (/tmp/plot.png)"));
-    }
-
-    #[test]
-    fn project_asset_dir_stays_stable_and_env_vars_match_resolved_dirs() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let mut store = test_store(&temp);
-        let repo = temp.path().join("fresh-repo");
-        std::fs::create_dir_all(&repo).unwrap();
-
-        // Clear overrides to exercise default path resolution.
-        store.assets.global_dir_override = None;
-        store.assets.project_dir_override = None;
-        store.assets.session_dir_override = None;
-
-        // Before `.qioqio/` exists, local repo must already resolve to `<repo>/.qioqio/assets`.
-        let vars_before = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
-        let proj_before = vars_before
-            .iter()
-            .find(|(k, _)| k == "QIOQIO_ASSETS_PROJECT_DIR")
-            .map(|(_, v)| PathBuf::from(v))
-            .expect("QIOQIO_ASSETS_PROJECT_DIR present");
-        assert_eq!(proj_before, repo.join(".qioqio/assets"));
-        // Must not force-enable m16 via QIOQIO_ASSET_SESSION_DIR when no override is set.
-        assert!(
-            !vars_before
-                .iter()
-                .any(|(k, _)| k == "QIOQIO_ASSET_SESSION_DIR")
-        );
-
-        // Creating `.qioqio/sessions/...` on the first turn must not change the resolved project dir.
-        std::fs::create_dir_all(repo.join(".qioqio/sessions/desktop-t1")).unwrap();
-        let vars_after = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
-        let proj_after = vars_after
-            .iter()
-            .find(|(k, _)| k == "QIOQIO_ASSETS_PROJECT_DIR")
-            .map(|(_, v)| PathBuf::from(v))
-            .expect("QIOQIO_ASSETS_PROJECT_DIR present");
-        assert_eq!(proj_after, proj_before);
-
-        // Explicit overrides are propagated verbatim.
-        let custom_global = temp.path().join("custom-global");
-        let custom_proj = temp.path().join("custom-proj");
-        store.assets.global_dir_override = Some(custom_global.clone());
-        store.assets.project_dir_override = Some(custom_proj.clone());
-        let vars_override = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
-        assert!(vars_override.contains(&(
-            "QIOQIO_ASSETS_GLOBAL_DIR".to_owned(),
-            custom_global.display().to_string(),
-        )));
-        assert!(vars_override.contains(&(
-            "QIOQIO_ASSETS_PROJECT_DIR".to_owned(),
-            custom_proj.display().to_string(),
-        )));
-
-        // Active Dev Showcase temp sandbox overrides must NEVER leak into live harness env vars.
-        let showcase_root = temp.path().join("qioqio-dev-asset-showcase-9999");
-        store.assets.global_dir_override = Some(showcase_root.join("global"));
-        store.assets.project_dir_override = Some(showcase_root.join("project"));
-        store.assets.session_dir_override = Some(showcase_root.join("session"));
-        assert!(store.is_asset_showcase_active());
-        let vars_showcase = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
-        assert!(
-            !vars_showcase
-                .iter()
-                .any(|(k, _)| k == "QIOQIO_ASSET_SESSION_DIR"),
-            "showcase sandbox must not export QIOQIO_ASSET_SESSION_DIR into live turns"
-        );
-        let proj_live = vars_showcase
-            .iter()
-            .find(|(k, _)| k == "QIOQIO_ASSETS_PROJECT_DIR")
-            .map(|(_, v)| PathBuf::from(v))
-            .expect("real project asset dir resolved during showcase");
-        assert_eq!(proj_live, repo.join(".qioqio/assets"));
-    }
-}
+#[path = "assets_tests.rs"]
+mod tests;

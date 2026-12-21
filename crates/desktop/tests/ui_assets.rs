@@ -732,3 +732,120 @@ fn ui_dev_panel_asset_graph_matrix_and_cards_showcase(cx: &mut TestAppContext) {
     assert!(ui.store_read(cx, |s| s.assets.project_dir_override.is_none()));
     assert!(ui.store_read(cx, |s| s.assets.global_dir_override.is_none()));
 }
+
+#[gpui_kit::test]
+fn ui_assets_inline_creator_link_editor_edge_inspector_and_m16_settings(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let _dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    // 1. Open Asset Explorer -> toggle "+ New" inline creator form -> create two entities
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+    ui.assert_visible(cx, "assets-new-btn");
+    ui.click(cx, "assets-new-btn");
+    ui.assert_visible(cx, "assets-create-form");
+    ui.click(cx, "assets-create-cancel");
+    ui.assert_absent(cx, "assets-create-form");
+
+    let n1 = ui
+        .store_update(cx, |s| {
+            s.create_inline_asset(
+                AssetKind::Entity,
+                "Ingress Proxy".into(),
+                "Public entry".into(),
+                "10.0.0.10".into(),
+                vec!["edge".into()],
+                Sensitivity::Normal,
+            )
+        })
+        .expect("create n1");
+    let n2 = ui
+        .store_update(cx, |s| {
+            s.create_inline_asset(
+                AssetKind::Entity,
+                "Internal Admin".into(),
+                "Admin panel".into(),
+                "10.0.1.20".into(),
+                vec!["admin".into()],
+                Sensitivity::Normal,
+            )
+        })
+        .expect("create n2");
+
+    // 2. Open "+ Add Link" inside detail drawer and create link n2 -> n1
+    ui.assert_visible(cx, "assets-detail-drawer");
+    ui.scroll(cx, "assets-detail-drawer", -400.0);
+    ui.assert_visible(cx, "assets-drawer-add-link-btn");
+    ui.click(cx, "assets-drawer-add-link-btn");
+    ui.assert_visible(cx, "assets-link-create-form");
+    ui.click(cx, "assets-link-create-submit");
+    ui.assert_absent(cx, "assets-link-create-form");
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_snapshot.as_ref().map(|g| g.edges.len())),
+        Some(1)
+    );
+    let edge_id = ui
+        .store_read(cx, |s| {
+            s.assets
+                .graph_snapshot
+                .as_ref()
+                .and_then(|g| g.edges.first())
+                .map(|e| e.id.clone())
+        })
+        .expect("edge created");
+
+    // 3. Switch to Graph Topology -> click edge pill -> Edge Inspector flips state & deletes link
+    ui.click(cx, "assets-view-graph");
+    ui.assert_visible(cx, "assets-graph-topology");
+    // Preserve drag offsets across Fit View
+    ui.store_update(cx, |s| {
+        s.assets.graph_node_offsets.insert(n1.id.clone(), (22.0, -14.0));
+    });
+    ui.click(cx, "assets-graph-fit-view");
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_node_offsets.get(&n1.id).copied()),
+        Some((22.0, -14.0))
+    );
+
+    ui.click(cx, ElementId::Name(format!("asset-canvas-edge-{edge_id}").into()));
+    ui.assert_visible(cx, "assets-graph-edge-inspector");
+    ui.click(cx, "assets-edge-state-verified");
+    assert_eq!(
+        ui.store_read(cx, |s| {
+            s.assets
+                .graph_snapshot
+                .as_ref()
+                .and_then(|g| g.edges.first())
+                .map(|e| e.state)
+        }),
+        Some(LinkState::Verified)
+    );
+    ui.click(cx, "assets-edge-insp-delete");
+    ui.assert_absent(cx, "assets-graph-edge-inspector");
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_snapshot.as_ref().map(|g| g.edges.len())),
+        Some(0)
+    );
+
+    // 4. Switch to Matrix -> click "+ Link" on uncovered candidate pair to recreate link
+    ui.click(cx, "assets-graph-subview-matrix");
+    ui.assert_visible(cx, "assets-matrix-link-0");
+    ui.click(cx, "assets-matrix-link-0");
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.graph_snapshot.as_ref().map(|g| g.edges.len())),
+        Some(1)
+    );
+
+    // 5. Open Settings -> Modules -> select m16_asset_space -> verify live inspector & "Open Assets"
+    ui.store_update(cx, |s| {
+        s.navigate_to_mode(PrimaryMode::Settings, 0.0, false);
+        s.settings_tab = qioqio_desktop::state::SettingsTab::Modules;
+        s.modules_expanded_id = Some("m16_asset_space".to_owned());
+    });
+    ui.assert_visible(cx, "set-mod-m16-asset-space-live");
+    ui.assert_visible(cx, "m16-open-asset-explorer");
+    ui.click(cx, "m16-open-asset-explorer");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Assets);
+    assert!(!n2.id.is_empty());
+}

@@ -821,6 +821,7 @@ pub(super) fn render_settings_modules_tab(
                 target_thread_id.clone(),
                 locale,
                 palette,
+                cx,
             )
         })
     } else {

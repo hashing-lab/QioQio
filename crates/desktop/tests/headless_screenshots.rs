@@ -3677,6 +3677,36 @@ fn capture_headless_showcase_screenshots() {
             h.capture_png(&out_dir.join(format!("assets_{suffix}.png")));
         }
     }
+
+    if should_run(&filter, "assets_graph") {
+        use qioqio_desktop::state::{AssetGraphSubView, AssetViewMode};
+        for (theme, suffix) in [
+            (ThemePreference::QioQioCream, "cream"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+            (ThemePreference::Light, "light"),
+            (ThemePreference::Dark, "night"),
+        ] {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.runtime_consistency = None;
+                s.set_language(LanguagePreference::ZhCn);
+                s.load_asset_graph_showcase(
+                    qioqio_assets::AssetScope::Session,
+                    AssetViewMode::Graph,
+                    AssetGraphSubView::Topology,
+                );
+                s.clear_toasts();
+            });
+            h.cx.advance_clock(Duration::from_millis(260));
+            h.update_store(|s| {
+                s.runtime_consistency = None;
+                s.assets.graph_viewport_size = (760.0, 560.0);
+                s.assets.fit_graph_layout();
+            });
+            h.capture_png(&out_dir.join(format!("assets_graph_{suffix}.png")));
+        }
+    }
 }
 
 struct ControlMatrixView {

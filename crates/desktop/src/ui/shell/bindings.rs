@@ -251,28 +251,6 @@ pub(super) fn with_shell_actions(
         .on_action(cx.listener(|this, _: &CycleWorkModeAction, _, cx| {
             if this.app_state.read(cx).store.command_palette_open {
                 // Let GPUI Kit's modal scope handle reverse Tab instead.
-                if this.app_state.read(cx).store.primary_mode == PrimaryMode::Assets {
-                    let handled = this.app_state.update(cx, |s, cx| {
-                        if s.store.assets.editing_asset_id.is_some() {
-                            s.store.cancel_editing_asset();
-                            cx.notify();
-                            true
-                        } else if s.store.assets.selected_asset_id.is_some() {
-                            s.store.select_asset(None);
-                            cx.notify();
-                            true
-                        } else if s.store.assets.path_source_id.is_some() {
-                            s.store.set_assets_path_source(None);
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if handled {
-                        return;
-                    }
-                }
                 cx.propagate();
                 return;
             }
@@ -350,6 +328,7 @@ pub(super) fn with_shell_actions(
                     || store.attachment_preview.is_some()
                     || store.modules_popup_target.is_some()
                     || store.modules_active_popover.is_some()
+                    || store.room_member_modal.is_some()
                     || store.pending_agent_switch.is_some()
                     || store.pending_undo_confirm.is_some()
                     || store.composer_popup.is_some()
@@ -427,8 +406,21 @@ pub(super) fn with_shell_actions(
                 }
                 if this.app_state.read(cx).store.primary_mode == PrimaryMode::Assets {
                     let handled = this.app_state.update(cx, |s, cx| {
-                        if s.store.assets.editing_asset_id.is_some() {
+                        if s.store.assets.creating_asset_open {
+                            s.store.assets.creating_asset_open = false;
+                            cx.notify();
+                            true
+                        } else if s.store.assets.link_draft_open {
+                            s.store.assets.link_draft_open = false;
+                            s.store.assets.link_draft_src_id = None;
+                            cx.notify();
+                            true
+                        } else if s.store.assets.editing_asset_id.is_some() {
                             s.store.cancel_editing_asset();
+                            cx.notify();
+                            true
+                        } else if s.store.assets.graph_selected_link_id.is_some() {
+                            s.store.assets.graph_selected_link_id = None;
                             cx.notify();
                             true
                         } else if s.store.assets.selected_asset_id.is_some() {
@@ -480,6 +472,7 @@ pub(super) fn with_shell_actions(
                 s.store.attachment_preview = None;
                 s.store.modules_popup_target = None;
                 s.store.modules_active_popover = None;
+                s.store.room_member_modal = None;
                 s.store.pending_agent_switch = None;
                 s.store.pending_undo_confirm = None;
                 s.store.dismiss_composer_popup();

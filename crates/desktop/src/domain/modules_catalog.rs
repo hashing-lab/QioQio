@@ -532,6 +532,30 @@ pub const MODULE_OPTIONS: &[ModuleOptionSpec] = &[
         badge_zh: Some("M14 桥接"),
         default_value: false,
     },
+    ModuleOptionSpec {
+        key: "m16_asset_space.inject_session_hint",
+        module_id: "m16_asset_space",
+        toml_key: "inject_session_hint",
+        title_en: "Cold-Start Asset Catalog Hint",
+        title_zh: "冷启动资产目录轻量提示",
+        desc_en: "Inject a compact KV-cache-safe count summary of active Global, Project, and Session assets at session start.",
+        desc_zh: "会话启动时注入不破坏 KV 缓存的三层资产概览，引导按需查询与连线。",
+        badge_en: Some("KV-Safe"),
+        badge_zh: Some("KV 安全"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m16_asset_space.allow_agent_writes",
+        module_id: "m16_asset_space",
+        toml_key: "allow_agent_writes",
+        title_en: "Allow Agent Asset Writes & Linking",
+        title_zh: "允许 Agent 写入与建立关联",
+        desc_en: "Expose asset_write for creating entities, blobs, and directed AssetLinks with automatic secret redaction and scope locks.",
+        desc_zh: "开放 asset_write 工具供智能体写入实体、附件与有向关系边（保留敏感资产跨层隔离）；关闭后为只读检索模式。",
+        badge_en: Some("Scoped"),
+        badge_zh: Some("分层隔离"),
+        default_value: true,
+    },
 ];
 
 /// Authoritative catalog of all 13 hot-pluggable Harness modules (`M01`–`M13`).

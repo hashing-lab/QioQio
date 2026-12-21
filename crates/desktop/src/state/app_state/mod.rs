@@ -865,7 +865,7 @@ pub struct AppState {
 }
 
 
-mod assets;
+pub(crate) mod assets;
 mod auto_title;
 mod blackboard;
 mod bootstrap;

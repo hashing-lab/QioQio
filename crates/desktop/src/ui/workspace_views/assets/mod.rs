@@ -6,9 +6,11 @@
 //! (`ManagedBlob` copy or `ExternalRef` link), Composer chip insertion, and a strict
 //! UI + Rust-enforced promotion gate blocking `Sensitivity::Secret` assets.
 
+mod create_form;
 mod detail_drawer;
 mod edit_form;
 mod graph_view;
+mod link_form;
 mod list_and_cards;
 
 use gpui_kit::{ExternalPaths, Hsla, PathPromptOptions};
@@ -86,10 +88,13 @@ pub fn render_assets_explorer_view(
     let view_mode = assets_state.view_mode;
     let last_error = assets_state.last_error.clone();
     let has_detail = assets_state.selected_detail.is_some();
+    let creating_open = assets_state.creating_asset_open;
     let is_dev_showcase = store.is_asset_showcase_active();
     let st_exit_demo = app_state.clone();
-    let scope_dir_disp = store
-        .resolved_asset_dir(active_scope)
+    let st_new = app_state.clone();
+    let scope_dir = store.resolved_asset_dir(active_scope);
+    let session_unavailable = active_scope == AssetScope::Session && scope_dir.is_none();
+    let scope_dir_disp = scope_dir
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| tr(locale, "Unavailable for current thread/project", "当前会话或项目不可用").to_owned());
 
@@ -279,6 +284,33 @@ pub fn render_assets_explorer_view(
                                 )
                                 .child(
                                     action_button(
+                                        "assets-new-btn",
+                                        tr(locale, "New", "新建"),
+                                        if creating_open {
+                                            ControlTone::Secondary
+                                        } else {
+                                            ControlTone::Ghost
+                                        },
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::Plus))
+                                    .disabled(session_unavailable)
+                                    .tooltip(tr(
+                                        locale,
+                                        "Create a structured Entity, Note, Snippet, or Document in this scope",
+                                        "在当前作用域新建实体、笔记、代码片段或文档资产",
+                                    ))
+                                    .on_click(move |_, _, cx| {
+                                        st_new.update(cx, |s, cx| {
+                                            s.store.assets.creating_asset_open =
+                                                !s.store.assets.creating_asset_open;
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    action_button(
                                         "assets-import-btn",
                                         tr(locale, "Import File", "导入文件"),
                                         ControlTone::Primary,
@@ -456,6 +488,38 @@ pub fn render_assets_explorer_view(
                     .test_support(),
             )
         })
+        // Optional inline asset creator card
+        .when(creating_open && !session_unavailable, |col| {
+            col.child(create_form::render_asset_create_form(
+                app_state,
+                active_scope,
+                locale,
+                palette,
+                window,
+                cx,
+            ))
+        })
+        // Optional subtle notice when Session scope has no active thread directory
+        .when(session_unavailable, |col| {
+            col.child(
+                div()
+                    .mx_5()
+                    .mt_3()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(pal.warning_soft)
+                    .border_1()
+                    .border_color(pal.warning.opacity(0.35))
+                    .text_size(pal.fonts.xs)
+                    .text_color(pal.warning)
+                    .child(tr(
+                        locale,
+                        "Select or start a thread first to use Session-scoped assets.",
+                        "请先选择或新建一个对话会话，再使用会话级资产空间。",
+                    )),
+            )
+        })
         // Optional error banner
         .when_some(last_error, |col, err| {
             col.child(
@@ -482,7 +546,7 @@ pub fn render_assets_explorer_view(
                 .min_h_0()
                 .overflow_hidden()
                 .child(if view_mode == AssetViewMode::Graph {
-                    graph_view::render_assets_graph_view(app_state, palette, cx)
+                    graph_view::render_assets_graph_view(app_state, palette, window, cx)
                 } else {
                     list_and_cards::render_assets_collection(app_state, palette, cx)
                 })

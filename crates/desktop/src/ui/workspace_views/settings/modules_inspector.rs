@@ -290,6 +290,7 @@ pub(super) fn render_module_inspector(
     target_thread_id: Option<String>,
     locale: Locale,
     palette: &DesktopPalette,
+    cx: &App,
 ) -> AnyElement {
     let pal = *palette;
     let spec = state.spec;
@@ -678,11 +679,18 @@ pub(super) fn render_module_inspector(
                             )
                         })),
                 )
-                // 2.5 Native GPUI Live Inspector for M15 Local Fact Cloud
+                // 2.5 Native GPUI Live Inspector for M15 Local Fact Cloud & M16 Asset Space
                 .when(spec.id == "m15_fact_cloud", |col| {
                     col.child(super::fact_cloud_inspector::render_fact_cloud_live_section(
                         app_state, locale, palette,
                     ))
+                })
+                .when(spec.id == "m16_asset_space", |col| {
+                    col.child(
+                        super::asset_space_inspector::render_asset_space_live_section(
+                            app_state, locale, palette, cx,
+                        ),
+                    )
                 })
                 // 3. Technical Specs & Effective TOML Preview
                 .child(

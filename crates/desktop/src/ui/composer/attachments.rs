@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
@@ -145,13 +148,37 @@ pub(crate) fn attachment_icon_for_path(path: Option<&Path>, chip: &ContextChip) 
     }
 }
 
-/// Zero-dependency image header sniffer for PNG, GIF, BMP, WebP, and JPEG dimensions.
+/// Zero-dependency image header sniffer for PNG, GIF, BMP, WebP, and JPEG dimensions,
+/// cached by `(path, mtime, len)` so GPUI repaints avoid per-frame 64KB disk reads.
 pub(crate) fn sniff_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    type DimCacheEntry = (Option<SystemTime>, u64, Option<(u32, u32)>);
+    static DIM_CACHE: OnceLock<Mutex<HashMap<PathBuf, DimCacheEntry>>> = OnceLock::new();
+
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+    let cache = DIM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&(cached_mtime, cached_len, cached_dims)) = guard.get(path)
+        && cached_mtime == mtime
+        && cached_len == len
+    {
+        return cached_dims;
+    }
+
     let mut file = File::open(path).ok()?;
     let mut buf = vec![0u8; 64 * 1024];
     let n = file.read(&mut buf).ok()?;
     buf.truncate(n);
-    sniff_image_dimensions_from_bytes(&buf)
+    let dims = sniff_image_dimensions_from_bytes(&buf);
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (mtime, len, dims));
+    }
+    dims
 }
 
 fn sniff_image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
