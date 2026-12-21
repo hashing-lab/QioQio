@@ -28,14 +28,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
     let st_sess = app_state.clone();
     let st_deny = app_state.clone();
 
-    v_flex()
-        .w_full()
-        .p_4()
-        .gap_2p5()
-        .rounded_2xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(accent)
+    interaction_surface(palette)
         .child(
             h_flex()
                 .items_center()
@@ -68,7 +61,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                                 palette,
                             )
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(accent),
+                            .text_color(palette.text_primary),
                         )
                         .child(
                             div()
@@ -98,7 +91,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
             div()
                 .px_3()
                 .py_2()
-                .rounded_lg()
+                .rounded(palette.controls.radius_sm)
                 .bg(palette.bg_code)
                 .border_1()
                 .border_color(palette.border)
@@ -120,15 +113,13 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
         )
         .when(resolution.is_none(), |this| {
             this.child(
-                h_flex()
-                    .pt_1()
-                    .gap_2()
+                interaction_footer()
                     .child(if is_high {
                         action_button(
                             ElementId::Name(format!("appr-deny-{id}").into()),
                             tr(locale, "Deny (Safe default)", "拒绝（安全默认）"),
                             ControlTone::Secondary,
-                            ControlSize::Default,
+                            ControlSize::Compact,
                             palette,
                         )
                         .on_click(move |_, _, cx| {
@@ -143,7 +134,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                             ElementId::Name(format!("appr-deny-{id}").into()),
                             tr(locale, "Deny", "拒绝"),
                             ControlTone::Secondary,
-                            ControlSize::Default,
+                            ControlSize::Compact,
                             palette,
                         )
                         .on_click(move |_, _, cx| {
@@ -159,7 +150,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                             ElementId::Name(format!("appr-once-{id}").into()),
                             tr(locale, "Confirm High-Risk Allow", "确认允许高风险操作"),
                             ControlTone::Danger,
-                            ControlSize::Default,
+                            ControlSize::Compact,
                             palette,
                         )
                         .on_click(move |_, _, cx| {
@@ -174,7 +165,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                             ElementId::Name(format!("appr-once-{id}").into()),
                             tr(locale, "Allow Once", "仅允许本次"),
                             ControlTone::Primary,
-                            ControlSize::Default,
+                            ControlSize::Compact,
                             palette,
                         )
                         .on_click(move |_, _, cx| {
@@ -191,7 +182,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                                 ElementId::Name(format!("appr-sess-{id}").into()),
                                 tr(locale, "Allow for Session", "本会话均允许"),
                                 ControlTone::Secondary,
-                                ControlSize::Default,
+                                ControlSize::Compact,
                                 palette,
                             )
                             .on_click(move |_, _, cx| {

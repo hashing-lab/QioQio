@@ -24,7 +24,7 @@ use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_
 use crate::ui::controls::{
     ControlSize, ControlTone, action_button, icon_button, toolbar_select_trigger,
 };
-use crate::ui::messages_timeline::{CHAT_MAX_WIDTH, compute_chat_column_gutters};
+use crate::ui::messages_timeline::{CHAT_MAX_WIDTH, compute_chat_column_gutters, render_pending_dock};
 use crate::ui::motion;
 use crate::ui::popover::FloatingPopover;
 
@@ -75,6 +75,7 @@ pub fn render_composer(
     branch_search_input: &Entity<InputState>,
     new_branch_input: &Entity<InputState>,
     popup_scroll: &ScrollHandle,
+    pending_dock_state: Entity<(bool, Option<(String, usize)>)>,
     timeline_scroll_y: f32,
     palette: &DesktopPalette,
     window: &mut Window,
@@ -416,6 +417,7 @@ pub fn render_composer(
         )
     });
 
+    let pending_dock = render_pending_dock(app_state, palette, locale, pending_dock_state, window, cx);
     let composer_wrap = v_flex()
         .w_full()
         .flex_shrink_0()
@@ -463,6 +465,7 @@ pub fn render_composer(
                             )),
                     )
                 })
+                .when_some(pending_dock, gpui_kit::ParentElement::child)
                 // Clean vertical stack: the horizontally inset Codex-style Top Context Shelf is
                 // mounted ONLY on new/empty threads before a conversation starts; once started,
                 // workspace/branch/worktree context is locked and surfaced in the Summary Panel.

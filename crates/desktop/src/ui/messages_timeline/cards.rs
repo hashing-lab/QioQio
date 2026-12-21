@@ -1,6 +1,9 @@
 use super::*;
 
 mod approval;
+mod interaction_surface;
+pub(crate) use interaction_surface::{is_pending_dock_item, render_pending_dock};
+use interaction_surface::{interaction_footer, interaction_surface};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_approval_card_item(
@@ -209,14 +212,7 @@ pub(super) fn render_ask_user_card(
     let cid_sub = id.to_string();
     let st_sub = app_state.clone();
 
-    v_flex()
-        .w_full()
-        .p_4()
-        .gap_3()
-        .rounded_2xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_focus)
+    interaction_surface(palette)
         .child(
             h_flex()
                 .items_center()
@@ -226,6 +222,7 @@ pub(super) fn render_ask_user_card(
                     h_flex()
                         .items_center()
                         .gap_2()
+                        .min_w_0()
                         .flex_wrap()
                         .when_some(participant, |row, tag| {
                             row.child(crate::ui::room::render_participant_badge(
@@ -240,7 +237,7 @@ pub(super) fn render_ask_user_card(
                                 .text_size(palette.fonts.sm)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child(tr(locale, "Clarifying Question", "需要确认的问题")),
+                                .child(question.to_owned()),
                         ),
                 )
                 .when(submitted, |this| {
@@ -256,13 +253,7 @@ pub(super) fn render_ask_user_card(
                     )
                 }),
         )
-        .child(
-            div()
-                .text_size(palette.fonts.sm)
-                .text_color(palette.text_secondary)
-                .child(question.to_string()),
-        )
-        .child(v_flex().gap_1p5().children(options.iter().map(|opt| {
+        .child(v_flex().gap_0p5().children(options.iter().map(|opt| {
             let selected = selected_ids.iter().any(|s| s == &opt.id);
             let cid = id.to_string();
             let oid = opt.id.clone();
@@ -270,35 +261,27 @@ pub(super) fn render_ask_user_card(
 
             h_flex()
                 .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
-                .cursor_pointer()
-                .p_2p5()
-                .gap_2p5()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .gap_2()
                 .items_start()
-                .rounded_xl()
-                .bg(if selected {
-                    palette.bg_row_active
-                } else {
-                    palette.bg_canvas
-                })
-                .border_1()
-                .border_color(if selected {
-                    palette.accent
-                } else {
-                    palette.border
-                })
-                .on_click(move |_, _, cx| {
+                .rounded(palette.controls.radius_sm)
+                .when(selected, |row| row.bg(palette.bg_row_active))
+                .when(!submitted, |row| row.cursor_pointer().on_click(move |_, _, cx| {
                     let c = cid.clone();
                     let o = oid.clone();
                     st.update(cx, |s, cx| {
                         s.store.toggle_ask_user_option(&c, &o);
                         cx.notify();
                     });
-                })
+                }))
                 .child(
                     div()
                         .mt_0p5()
                         .size(px(14.0))
-                        .rounded_full()
+                        .rounded_sm()
                         .border_1()
                         .border_color(if selected {
                             palette.accent
@@ -331,7 +314,7 @@ pub(super) fn render_ask_user_card(
         })))
         .when(!submitted, |this| {
             this.child(
-                h_flex().justify_end().child(
+                interaction_footer().child(
                     action_button(
                         ElementId::Name(format!("ask-submit-{id}").into()),
                         tr(locale, "Submit Answer", "提交回答"),
@@ -369,14 +352,7 @@ pub(super) fn render_plan_card(
     let st_ok = app_state.clone();
     let st_rev = app_state.clone();
 
-    v_flex()
-        .w_full()
-        .p_4()
-        .gap_3()
-        .rounded_2xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_focus)
+    interaction_surface(palette)
         .child(
             h_flex()
                 .items_center()
@@ -469,9 +445,7 @@ pub(super) fn render_plan_card(
         )
         .when(status == PlanStatus::Pending, |this| {
             this.child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
+                interaction_footer()
                     .child(
                         action_button(
                             ElementId::Name(format!("plan-rev-{id}").into()),

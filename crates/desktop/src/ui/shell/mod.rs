@@ -390,6 +390,11 @@ impl Render for DesktopShell {
             cx,
         );
 
+        let pending_dock_state = window.use_keyed_state(
+            ElementId::Name(format!("pending-dock-collapsed-{}", active_thread_id.as_deref().unwrap_or_default()).into()),
+            cx,
+            |_, _| (false, None),
+        );
         let workspace_visible = primary_mode == PrimaryMode::Workspace && !dock_review_expanded;
         let member_strip = workspace_visible
             .then(|| crate::ui::room::render_member_strip(&self.app_state, &palette, window, cx))
@@ -453,6 +458,7 @@ impl Render for DesktopShell {
                     &self.branch_search_input,
                     &self.new_branch_input,
                     &self.composer_popup_scroll,
+                    pending_dock_state.clone(),
                     timeline_scroll_y,
                     &palette,
                     window,
@@ -511,6 +517,7 @@ impl Render for DesktopShell {
                     &self.branch_search_input,
                     &self.new_branch_input,
                     &self.composer_popup_scroll,
+                    pending_dock_state.clone(),
                     timeline_scroll_y,
                     &palette,
                     window,

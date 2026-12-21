@@ -34,6 +34,7 @@ use crate::ui::summary_panel::{
 };
 
 mod cards;
+pub(crate) use cards::render_pending_dock;
 pub(crate) mod code_block;
 pub(crate) mod inline_image;
 mod message_time;
@@ -363,10 +364,15 @@ pub fn render_messages_timeline(
         .active_thread()
         .and_then(|t| t.room_config.clone());
     let project_root = store.active_project().map(|p| p.root_path.clone());
-    let items: Vec<TimelineItem> = store.active_timeline().to_vec();
+    let all_items = store.active_timeline();
+    let awaiting_action = timeline_has_turn_action(all_items);
+    let items: Vec<TimelineItem> = all_items
+        .iter()
+        .filter(|item| !cards::is_pending_dock_item(item))
+        .cloned()
+        .collect();
     let highlighter = store.highlighter.clone();
     let focused_id = store.focused_timeline_item_id.clone();
-    let awaiting_action = timeline_has_turn_action(&items);
 
     // Shared horizontal gutter geometry (keeps timeline & composer strictly vertically aligned)
     let gutters = compute_chat_column_gutters(store, window);
