@@ -171,19 +171,18 @@ pub fn render_assets_explorer_view(
         .child(
             v_flex()
                 .w_full()
-                .px_5()
-                .py_3()
-                .gap_2p5()
+                .when(view_mode == AssetViewMode::Graph, |b| b.px_4().py_2().gap_1p5())
+                .when(view_mode != AssetViewMode::Graph, |b| b.px_5().py_3().gap_2p5())
                 .bg(pal.bg_surface)
                 .border_b_1()
                 .border_color(pal.border_subtle)
-                // Row 1: Scope, view and import controls
+                // Row 1: Scope, view, actions (and inline compact search in Graph mode to maximize canvas height)
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap_3()
+                        .gap_2()
                         .flex_wrap()
                         .child(
                             h_flex()
@@ -375,73 +374,119 @@ pub fn render_assets_explorer_view(
                                         });
                                     }),
                                 ),
-                        ),
-                )
-                // Row 2: Live FTS5 search input + Kind filter pills
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .id("assets-search-input")
-                                .flex_1()
-                                .min_w(px(220.0))
-                                .child(with_input_edit_context_menu(
-                                    Input::new(search_input).cleanable(true),
-                                    search_input,
-                                    app_state,
-                                ))
-                                .test_support(),
                         )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .flex_wrap()
-                                .children(kind_pills.into_iter().map(|(kind_opt, id, label)| {
-                                    let is_active = kind_filter == kind_opt;
-                                    let st_kind = app_state.clone();
-                                    action_button(
-                                        id,
-                                        label,
-                                        if is_active {
-                                            ControlTone::Primary
-                                        } else {
-                                            ControlTone::Ghost
-                                        },
-                                        ControlSize::Compact,
-                                        palette,
+                        .when(view_mode == AssetViewMode::Graph, |row| {
+                            let search_for_reset_g = search_for_reset.clone();
+                            let st_reset_g = st_reset.clone();
+                            row.child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .max_w(px(280.0))
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("assets-search-input")
+                                            .flex_1()
+                                            .min_w(px(120.0))
+                                            .child(with_input_edit_context_menu(
+                                                Input::new(search_input).cleanable(true),
+                                                search_input,
+                                                app_state,
+                                            ))
+                                            .test_support(),
                                     )
-                                    .when_some(kind_opt, |btn, k| btn.icon(Icon::new(kind_icon(k))))
-                                    .on_click(move |_, _, cx| {
-                                        st_kind.update(cx, |s, cx| {
-                                            s.store.set_assets_kind_filter(kind_opt);
-                                            cx.notify();
-                                        });
-                                    })
-                                })),
-                        )
-                        .child(
-                            action_button(
-                                "assets-reset-filters",
-                                tr(locale, "Reset", "重置"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
+                                    .child(
+                                        action_button(
+                                            "assets-reset-filters",
+                                            tr(locale, "Reset", "重置"),
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            search_for_reset_g
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            st_reset_g.update(cx, |s, cx| {
+                                                s.store.set_assets_kind_filter(None);
+                                                s.store.set_assets_search_query("");
+                                                s.store.set_assets_graph_state_filter(None);
+                                                s.store.set_assets_graph_rel_filter(None);
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ),
                             )
-                            .on_click(move |_, window, cx| {
-                                search_for_reset.update(cx, |i, cx| i.set_value("", window, cx));
-                                st_reset.update(cx, |s, cx| {
-                                    s.store.set_assets_kind_filter(None);
-                                    s.store.set_assets_search_query("");
-                                    cx.notify();
-                                });
-                            }),
-                        ),
+                        }),
                 )
+                // Row 2: Live FTS5 search input + Kind filter pills (Card & List views only)
+                .when(view_mode != AssetViewMode::Graph, |bar| {
+                    bar.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .id("assets-search-input")
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .child(with_input_edit_context_menu(
+                                        Input::new(search_input).cleanable(true),
+                                        search_input,
+                                        app_state,
+                                    ))
+                                    .test_support(),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(kind_pills.into_iter().map(|(kind_opt, id, label)| {
+                                        let is_active = kind_filter == kind_opt;
+                                        let st_kind = app_state.clone();
+                                        action_button(
+                                            id,
+                                            label,
+                                            if is_active {
+                                                ControlTone::Primary
+                                            } else {
+                                                ControlTone::Ghost
+                                            },
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .when_some(kind_opt, |btn, k| btn.icon(Icon::new(kind_icon(k))))
+                                        .on_click(move |_, _, cx| {
+                                            st_kind.update(cx, |s, cx| {
+                                                s.store.set_assets_kind_filter(kind_opt);
+                                                cx.notify();
+                                            });
+                                        })
+                                    })),
+                            )
+                            .child(
+                                action_button(
+                                    "assets-reset-filters",
+                                    tr(locale, "Reset", "重置"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, window, cx| {
+                                    search_for_reset.update(cx, |i, cx| i.set_value("", window, cx));
+                                    st_reset.update(cx, |s, cx| {
+                                        s.store.set_assets_kind_filter(None);
+                                        s.store.set_assets_search_query("");
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                })
 
         )
         // Optional Dev Panel sandbox banner (keeps live user stores untouched)
@@ -449,19 +494,22 @@ pub fn render_assets_explorer_view(
             col.child(
                 h_flex()
                     .id("assets-dev-showcase-banner")
-                    .mx_5()
-                    .mt_3()
+                    .mx_4()
+                    .mt_1p5()
                     .px_3()
-                    .py_2()
+                    .py_1()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .rounded_lg()
+                    .rounded_md()
                     .bg(pal.accent_soft)
                     .border_1()
                     .border_color(pal.accent.opacity(0.35))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(pal.fonts.xs)
                             .text_color(pal.accent)
                             .child(tr(

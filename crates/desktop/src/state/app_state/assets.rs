@@ -72,6 +72,9 @@ pub struct AssetSpaceState {
     pub graph_pan: (f32, f32),
     pub graph_zoom: f32,
     pub graph_viewport_size: (f32, f32),
+    pub graph_auto_fit_pending: bool,
+    pub graph_user_transformed: bool,
+    pub graph_rel_bar_open: bool,
     pub graph_node_offsets: HashMap<String, (f32, f32)>,
     pub graph_drag: GraphDragState,
     pub graph_hovered_node: Option<String>,
@@ -107,6 +110,9 @@ impl Default for AssetSpaceState {
             graph_pan: (32.0, 36.0),
             graph_zoom: 1.0,
             graph_viewport_size: (760.0, 420.0),
+            graph_auto_fit_pending: true,
+            graph_user_transformed: false,
+            graph_rel_bar_open: false,
             graph_node_offsets: HashMap::new(),
             graph_drag: GraphDragState::Idle,
             graph_hovered_node: None,
@@ -139,6 +145,8 @@ impl AssetSpaceState {
         self.graph_node_offsets.clear();
         self.graph_pan = (16.0, 24.0);
         self.graph_zoom = 1.0;
+        self.graph_auto_fit_pending = false;
+        self.graph_user_transformed = true;
         self.graph_drag = GraphDragState::Idle;
         self.graph_selected_link_id = None;
     }
@@ -146,6 +154,7 @@ impl AssetSpaceState {
     /// Fits all graph nodes (preserving any custom drag offsets) into `graph_viewport_size`.
     pub fn fit_graph_layout(&mut self) {
         self.graph_drag = GraphDragState::Idle;
+        self.graph_user_transformed = false;
         let Some(graph) = self.graph_snapshot.as_ref() else {
             self.graph_pan = (16.0, 24.0);
             self.graph_zoom = 1.0;
@@ -190,9 +199,9 @@ impl AssetSpaceState {
         }
         let world_w = (max_x - min_x).max(ASSET_GRAPH_NODE_W);
         let world_h = (max_y - min_y).max(ASSET_GRAPH_NODE_H);
-        let vw = self.graph_viewport_size.0.max(280.0);
-        let vh = self.graph_viewport_size.1.max(240.0);
-        let margin = 28.0;
+        let vw = self.graph_viewport_size.0.max(260.0);
+        let vh = self.graph_viewport_size.1.max(200.0);
+        let margin = 20.0;
         let zx = (vw - margin * 2.0).max(120.0) / world_w;
         let zy = (vh - margin * 2.0).max(120.0) / world_h;
         let next_zoom = zx.min(zy).clamp(0.45, 1.25);
@@ -214,6 +223,7 @@ impl AssetSpaceState {
         let wx = (anchor_local.0 - self.graph_pan.0) / old_zoom;
         let wy = (anchor_local.1 - self.graph_pan.1) / old_zoom;
         self.graph_zoom = new_zoom;
+        self.graph_user_transformed = true;
         self.graph_pan = (
             anchor_local.0 - wx * new_zoom,
             anchor_local.1 - wy * new_zoom,
@@ -346,6 +356,7 @@ impl DesktopStore {
             self.assets.graph_state_filter = None;
             self.assets.graph_rel_filter = None;
             self.assets.reset_graph_layout();
+            self.assets.graph_auto_fit_pending = true;
         }
         self.refresh_assets_snapshot();
     }
@@ -362,12 +373,18 @@ impl DesktopStore {
             self.refresh_assets_snapshot();
         }
         if entering_graph && self.assets.graph_node_offsets.is_empty() {
+            self.assets.graph_auto_fit_pending = true;
             self.assets.fit_graph_layout();
         }
     }
 
     pub fn set_assets_graph_subview(&mut self, subview: AssetGraphSubView) {
+        let entering_topology = self.assets.graph_subview != AssetGraphSubView::Topology
+            && subview == AssetGraphSubView::Topology;
         self.assets.graph_subview = subview;
+        if entering_topology && self.assets.graph_node_offsets.is_empty() {
+            self.assets.graph_auto_fit_pending = true;
+        }
     }
 
     pub fn set_assets_path_source(&mut self, asset_id: Option<String>) {

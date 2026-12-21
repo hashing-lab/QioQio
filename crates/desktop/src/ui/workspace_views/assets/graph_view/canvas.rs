@@ -187,6 +187,7 @@ pub(super) fn render_topology_canvas(
     let zoom = assets_state.graph_zoom.clamp(0.45, 1.85);
     let state_filter = assets_state.graph_state_filter;
     let rel_filter = assets_state.graph_rel_filter.clone();
+    let rel_bar_open = assets_state.graph_rel_bar_open || rel_filter.is_some();
     let has_search = !assets_state.search_query.trim().is_empty();
     let search_matched_ids: HashSet<String> = if has_search {
         assets_state.items.iter().map(|r| r.id.clone()).collect()
@@ -327,11 +328,13 @@ pub(super) fn render_topology_canvas(
     let extra_rel_count = all_rels.len().saturating_sub(6);
 
     let st_state_all = app_state.clone();
+    let st_rel_toggle = app_state.clone();
     let st_rel_all = app_state.clone();
     let st_zoom_out = app_state.clone();
     let st_zoom_in = app_state.clone();
     let st_fit_layout = app_state.clone();
     let st_reset_layout = app_state.clone();
+    let st_prepaint = app_state.clone();
 
     let st_bg_down = app_state.clone();
     let st_move = app_state.clone();
@@ -347,91 +350,136 @@ pub(super) fn render_topology_canvas(
 
     let bands_for_paint = layer_bands.clone();
     let bands_for_labels = layer_bands;
-    let compact_nodes = zoom < 0.72;
+    let show_gesture_hint = assets_state.graph_viewport_size.0 >= 540.0;
+    let compact_nodes = zoom < 0.60;
+    let tight_nodes = !compact_nodes && zoom < 0.82;
 
     v_flex()
         .id("assets-graph-topology")
         .flex_1()
         .w_full()
         .min_w_0()
-        .min_h(px(420.0))
-        .gap_2()
-        // Compact filter & viewport toolbar
+        .min_h_0()
+        .h_full()
+        .gap_1p5()
+        // Compact 1-row state filter strip + collapsible relation filter toggle
         .child(
-            h_flex()
+            v_flex()
                 .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .flex_wrap()
+                .gap_1()
                 .child(
                     h_flex()
+                        .w_full()
                         .items_center()
+                        .justify_between()
                         .gap_1()
-                        .flex_wrap()
                         .child(
-                            action_button(
-                                "assets-graph-state-all",
-                                format!(
-                                    "{} ({})",
-                                    tr(locale, "All States", "全部状态"),
-                                    graph.edges.len()
-                                ),
-                                if state_filter.is_none() {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Ghost
-                                },
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                st_state_all.update(cx, |s, cx| {
-                                    s.store.set_assets_graph_state_filter(None);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .children(state_filters.into_iter().map(|(st_val, btn_id, count)| {
-                            let active = state_filter == Some(st_val);
-                            let st_c = app_state.clone();
-                            let label = if count > 0 {
-                                format!("{} ({count})", link_state_label(st_val, locale))
-                            } else {
-                                link_state_label(st_val, locale).to_owned()
-                            };
-                            action_button(
-                                btn_id,
-                                label,
-                                if active {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Ghost
-                                },
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                st_c.update(cx, |s, cx| {
-                                    let next = if s.store.assets.graph_state_filter == Some(st_val)
-                                    {
-                                        None
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .child(
+                                    action_button(
+                                        "assets-graph-state-all",
+                                        format!(
+                                            "{} ({})",
+                                            tr(locale, "All", "全部"),
+                                            graph.edges.len()
+                                        ),
+                                        if state_filter.is_none() {
+                                            ControlTone::Primary
+                                        } else {
+                                            ControlTone::Ghost
+                                        },
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_state_all.update(cx, |s, cx| {
+                                            s.store.set_assets_graph_state_filter(None);
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .children(state_filters.into_iter().map(|(st_val, btn_id, count)| {
+                                    let active = state_filter == Some(st_val);
+                                    let st_c = app_state.clone();
+                                    let label = if count > 0 {
+                                        format!("{} ({count})", link_state_label(st_val, locale))
                                     } else {
-                                        Some(st_val)
+                                        link_state_label(st_val, locale).to_owned()
                                     };
-                                    s.store.set_assets_graph_state_filter(next);
-                                    cx.notify();
-                                });
-                            })
-                        }))
+                                    action_button(
+                                        btn_id,
+                                        label,
+                                        if active {
+                                            ControlTone::Primary
+                                        } else {
+                                            ControlTone::Ghost
+                                        },
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_c.update(cx, |s, cx| {
+                                            let next = if s.store.assets.graph_state_filter
+                                                == Some(st_val)
+                                            {
+                                                None
+                                            } else {
+                                                Some(st_val)
+                                            };
+                                            s.store.set_assets_graph_state_filter(next);
+                                            cx.notify();
+                                        });
+                                    })
+                                })),
+                        )
                         .when(!all_rels.is_empty(), |row| {
+                            let rel_btn_label = match rel_filter.as_deref() {
+                                Some(rf) => format!("{}: {rf}", tr(locale, "Rel", "关系")),
+                                None => format!(
+                                    "{} ({})",
+                                    tr(locale, "Rels", "关系"),
+                                    all_rels.len()
+                                ),
+                            };
                             row.child(
-                                div()
-                                    .h(px(14.0))
-                                    .w(px(1.0))
-                                    .mx_1()
-                                    .bg(pal.border_subtle),
+                                action_button(
+                                    "assets-graph-rel-toggle",
+                                    rel_btn_label,
+                                    if rel_filter.is_some() || rel_bar_open {
+                                        ControlTone::Secondary
+                                    } else {
+                                        ControlTone::Ghost
+                                    },
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(if rel_bar_open {
+                                    LucideIcon::ChevronUp
+                                } else {
+                                    LucideIcon::ChevronDown
+                                }))
+                                .on_click(move |_, _, cx| {
+                                    st_rel_toggle.update(cx, |s, cx| {
+                                        s.store.assets.graph_rel_bar_open =
+                                            !s.store.assets.graph_rel_bar_open;
+                                        cx.notify();
+                                    });
+                                }),
                             )
+                        }),
+                )
+                .when(rel_bar_open && !all_rels.is_empty(), |col| {
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
                             .child(
                                 action_button(
                                     "assets-graph-rel-all",
@@ -488,101 +536,11 @@ pub(super) fn render_topology_canvas(
                                     pal.bg_canvas,
                                     &pal,
                                 ))
-                            })
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_muted)
-                                .child(tr(
-                                    locale,
-                                    "Drag nodes · Pan · Scroll zoom · Double-click fit",
-                                    "拖拽节点 · 平移 · 滚轮缩放 · 双击适配",
-                                )),
-                        )
-                        .child(
-                            action_button(
-                                "assets-graph-zoom-out",
-                                "−",
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                let b = bounds_for_zoom_out.get();
-                                st_zoom_out.update(cx, |s, cx| {
-                                    sync_viewport_size(&mut s.store, b);
-                                    s.store.assets.zoom_graph_center(-0.15);
-                                    cx.notify();
-                                });
                             }),
-                        )
-                        .child(
-                            div()
-                                .id("assets-graph-zoom-label")
-                                .font_family(pal.mono_font_family)
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_secondary)
-                                .child(format!("{}%", (zoom * 100.0).round() as i32))
-                                .test_support(),
-                        )
-                        .child(
-                            action_button(
-                                "assets-graph-zoom-in",
-                                "+",
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                let b = bounds_for_zoom_in.get();
-                                st_zoom_in.update(cx, |s, cx| {
-                                    sync_viewport_size(&mut s.store, b);
-                                    s.store.assets.zoom_graph_center(0.15);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "assets-graph-fit-view",
-                                tr(locale, "Fit", "适配"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                let b = bounds_for_fit.get();
-                                st_fit_layout.update(cx, |s, cx| {
-                                    sync_viewport_size(&mut s.store, b);
-                                    s.store.assets.fit_graph_layout();
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "assets-graph-reset-layout",
-                                tr(locale, "Reset Layout", "重置布局"),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                st_reset_layout.update(cx, |s, cx| {
-                                    s.store.assets.reset_graph_layout();
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                ),
+                    )
+                }),
         )
-        // Interactive 2D Vector GPUI Canvas Viewport
+        // Interactive Full-Bleed 2D Vector GPUI Canvas Viewport
         .child(
             div()
                 .id("assets-graph-canvas-viewport")
@@ -590,7 +548,7 @@ pub(super) fn render_topology_canvas(
                 .flex_1()
                 .w_full()
                 .min_w_0()
-                .min_h(px(400.0))
+                .min_h(px(180.0))
                 .overflow_hidden()
                 .rounded_xl()
                 .bg(pal.bg_sidebar)
@@ -633,6 +591,7 @@ pub(super) fn render_topology_canvas(
                                 start_mouse,
                                 orig_pan,
                             } => {
+                                s.store.assets.graph_user_transformed = true;
                                 s.store.assets.graph_pan = (
                                     orig_pan.0 + (pos.0 - start_mouse.0),
                                     orig_pan.1 + (pos.1 - start_mouse.1),
@@ -696,8 +655,38 @@ pub(super) fn render_topology_canvas(
                 // Layer 0: GPU Vector Canvas (dot grid + layer bands + cubic Bezier edges + arrowheads)
                 .child(
                     canvas(
-                        move |bounds, _, _| {
+                        move |bounds, window, cx| {
                             bounds_for_prepaint.set(bounds);
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            if bw > 80.0 && bh > 80.0 {
+                                let (needs_sync, should_refit) = {
+                                    let a = &st_prepaint.read(cx).store.assets;
+                                    let size_changed = (a.graph_viewport_size.0 - bw).abs() > 2.0
+                                        || (a.graph_viewport_size.1 - bh).abs() > 2.0;
+                                    let major_resize = (a.graph_viewport_size.0 - bw).abs() > 16.0
+                                        || (a.graph_viewport_size.1 - bh).abs() > 16.0;
+                                    let refit = a.graph_auto_fit_pending
+                                        || (major_resize
+                                            && !a.graph_user_transformed
+                                            && matches!(a.graph_drag, GraphDragState::Idle));
+                                    (a.graph_auto_fit_pending || size_changed, refit)
+                                };
+                                if needs_sync {
+                                    let st_defer = st_prepaint.clone();
+                                    window.defer(cx, move |_window, cx| {
+                                        st_defer.update(cx, |s, cx| {
+                                            s.store.assets.graph_viewport_size = (bw, bh);
+                                            if should_refit || s.store.assets.graph_auto_fit_pending
+                                            {
+                                                s.store.assets.graph_auto_fit_pending = false;
+                                                s.store.assets.fit_graph_layout();
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }
+                            }
                         },
                         move |bounds: Bounds<Pixels>, (), window, _| {
                             let ox = f32::from(bounds.origin.x);
@@ -939,7 +928,10 @@ pub(super) fn render_topology_canvas(
                             .h(px(NODE_H * zoom))
                             .overflow_hidden()
                             .when(compact_nodes, |c| c.px_1p5().py_1().justify_center())
-                            .when(!compact_nodes, |c| c.px_2p5().py_2().justify_between().gap_1())
+                            .when(tight_nodes, |c| c.px_2().py_1().justify_between().gap_0p5())
+                            .when(!compact_nodes && !tight_nodes, |c| {
+                                c.px_2p5().py_2().justify_between().gap_1()
+                            })
                             .cursor_grab()
                             .rounded_lg()
                             .bg(bg_col)
@@ -1234,6 +1226,129 @@ pub(super) fn render_topology_canvas(
                         )
                         .collect::<Vec<_>>()
                 })
+                // Layer 2: Floating Canvas Controls HUD (bottom-left gesture hint + bottom-right zoom/fit/reset)
+                .when(show_gesture_hint, |vp| {
+                    vp.child(
+                        div()
+                            .absolute()
+                            .left(px(10.0))
+                            .bottom(px(10.0))
+                            .px_2()
+                            .py(px(3.0))
+                            .rounded_md()
+                            .bg(pal.bg_surface.opacity(0.88))
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .text_size(pal.fonts.micro)
+                            .text_color(pal.text_muted)
+                            .child(tr(
+                                locale,
+                                "Drag · Pan · Scroll zoom · Double-click fit",
+                                "拖拽节点 · 平移 · 滚轮缩放 · 双击适配",
+                            )),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .id("assets-graph-hud")
+                        .absolute()
+                        .right(px(10.0))
+                        .bottom(px(10.0))
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py(px(3.0))
+                        .rounded_lg()
+                        .bg(pal.bg_surface.opacity(0.95))
+                        .border_1()
+                        .border_color(pal.border)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            action_button(
+                                "assets-graph-zoom-out",
+                                "−",
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let b = bounds_for_zoom_out.get();
+                                st_zoom_out.update(cx, |s, cx| {
+                                    sync_viewport_size(&mut s.store, b);
+                                    s.store.assets.zoom_graph_center(-0.15);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("assets-graph-zoom-label")
+                                .font_family(pal.mono_font_family)
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_secondary)
+                                .child(format!("{}%", (zoom * 100.0).round() as i32))
+                                .test_support(),
+                        )
+                        .child(
+                            action_button(
+                                "assets-graph-zoom-in",
+                                "+",
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let b = bounds_for_zoom_in.get();
+                                st_zoom_in.update(cx, |s, cx| {
+                                    sync_viewport_size(&mut s.store, b);
+                                    s.store.assets.zoom_graph_center(0.15);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            div()
+                                .h(px(12.0))
+                                .w(px(1.0))
+                                .mx(px(2.0))
+                                .bg(pal.border_subtle),
+                        )
+                        .child(
+                            action_button(
+                                "assets-graph-fit-view",
+                                tr(locale, "Fit", "适配"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let b = bounds_for_fit.get();
+                                st_fit_layout.update(cx, |s, cx| {
+                                    sync_viewport_size(&mut s.store, b);
+                                    s.store.assets.fit_graph_layout();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "assets-graph-reset-layout",
+                                tr(locale, "Reset", "重置"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_reset_layout.update(cx, |s, cx| {
+                                    s.store.assets.reset_graph_layout();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .test_support(),
+                )
                 .test_support(),
         )
         .test_support()

@@ -382,9 +382,26 @@ pub(super) fn render_asset_detail_drawer(
     let open_path_btn = local_path.clone().filter(|p| p.exists());
     let reveal_path_btn = local_path.clone().filter(|p| p.exists());
 
+    let win_w = f32::from(window.viewport_size().width);
+    let in_graph_mode =
+        app_state.read(cx).store.assets.view_mode == crate::state::AssetViewMode::Graph;
+    let drawer_w = if in_graph_mode {
+        if win_w < 1260.0 {
+            px(284.0)
+        } else if win_w < 1480.0 {
+            px(320.0)
+        } else {
+            px(368.0)
+        }
+    } else if win_w < 1260.0 {
+        px(340.0)
+    } else {
+        px(420.0)
+    };
+
     v_flex()
         .id("assets-detail-drawer")
-        .w(px(420.0))
+        .w(drawer_w)
         .flex_shrink_0()
         .h_full()
         .bg(pal.bg_surface)

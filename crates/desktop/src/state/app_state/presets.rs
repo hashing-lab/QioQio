@@ -616,6 +616,7 @@ impl DesktopStore {
 
         self.open_assets_explorer(0.0);
         if view_mode == AssetViewMode::Graph {
+            self.assets.graph_auto_fit_pending = true;
             self.assets.fit_graph_layout();
         }
 

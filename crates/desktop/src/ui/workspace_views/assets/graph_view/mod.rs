@@ -322,21 +322,23 @@ pub(super) fn render_assets_graph_view(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .p_4()
-        .gap_2p5()
-        // Top summary + Topology/Matrix toggle + Shortest-Path controls
+        .px_4()
+        .py_2()
+        .gap_1p5()
+        // Single-line compact summary + Topology/Matrix toggle + Shortest-Path controls
         .child(
             h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .flex_wrap()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .gap_1p5()
-                        .flex_wrap()
+                        .overflow_hidden()
                         .child(segmented_control(
                             "assets-graph-subview-toggle",
                             vec![
@@ -366,69 +368,35 @@ pub(super) fn render_assets_graph_view(
                                 });
                             },
                         ))
-                        .child(badge_pill(
-                            &format!("{}: {}", tr(locale, "Nodes", "节点"), graph.nodes.len()),
-                            pal.text_primary,
-                            pal.bg_surface,
-                            &pal,
-                        ))
-                        .child(badge_pill(
-                            &format!("{}: {}", tr(locale, "Edges", "关系"), graph.edges.len()),
-                            pal.accent,
-                            pal.accent_soft,
-                            &pal,
-                        ))
-                        .child(badge_pill(
-                            &format!(
-                                "{}: {}",
-                                tr(locale, "Verified", "已验证"),
-                                graph.summary.verified
-                            ),
-                            pal.success,
-                            pal.success_soft,
-                            &pal,
-                        ))
-                        .when(graph.summary.untested > 0, |row| {
-                            row.child(badge_pill(
-                                &format!(
-                                    "{}: {}",
-                                    tr(locale, "Untested", "待验证"),
-                                    graph.summary.untested
-                                ),
-                                pal.warning,
-                                pal.warning_soft,
-                                &pal,
-                            ))
-                        })
-                        .when(graph.summary.failed > 0, |row| {
-                            row.child(badge_pill(
-                                &format!(
-                                    "{}: {}",
-                                    tr(locale, "Failed", "失败"),
-                                    graph.summary.failed
-                                ),
-                                pal.danger,
-                                pal.danger_soft,
-                                &pal,
-                            ))
-                        })
-                        .when(graph.summary.obsolete > 0, |row| {
-                            row.child(badge_pill(
-                                &format!(
-                                    "{}: {}",
-                                    tr(locale, "Obsolete", "已过时"),
-                                    graph.summary.obsolete
-                                ),
-                                pal.text_muted,
-                                pal.bg_canvas,
-                                &pal,
-                            ))
-                        }),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_md()
+                                .bg(pal.bg_surface)
+                                .border_1()
+                                .border_color(pal.border_subtle)
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_secondary)
+                                .child(format!(
+                                    "{} {} · {} {} ({}✓{}?{}✗)",
+                                    graph.nodes.len(),
+                                    tr(locale, "nodes", "节点"),
+                                    graph.edges.len(),
+                                    tr(locale, "edges", "关系"),
+                                    graph.summary.verified,
+                                    graph.summary.untested,
+                                    graph.summary.failed,
+                                )),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .child(
                             action_button(
                                 "assets-graph-pin-source",
@@ -530,15 +498,20 @@ pub(super) fn render_assets_graph_view(
                 div()
                     .id("assets-graph-path-banner")
                     .w_full()
-                    .px_3()
-                    .py_2()
+                    .px_2p5()
+                    .py_1()
                     .rounded_md()
                     .bg(bg)
                     .border_1()
                     .border_color(fg.opacity(0.4))
                     .font_family(pal.mono_font_family)
-                    .text_size(pal.fonts.xs)
+                    .text_size(pal.fonts.micro)
                     .text_color(fg)
+                    .truncate()
+                    .tooltip({
+                        let full = chain_text.clone();
+                        move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+                    })
                     .child(chain_text)
                     .test_support(),
             )

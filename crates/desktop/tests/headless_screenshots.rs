@@ -3701,11 +3701,28 @@ fn capture_headless_showcase_screenshots() {
             h.cx.advance_clock(Duration::from_millis(260));
             h.update_store(|s| {
                 s.runtime_consistency = None;
-                s.assets.graph_viewport_size = (760.0, 390.0);
-                s.assets.fit_graph_layout();
             });
             h.capture_png(&out_dir.join(format!("assets_graph_{suffix}.png")));
         }
+        // Compact 1200x720 laptop/RDP viewport verification (real auto-fit with zero clipping)
+        let compact_size = size(px(1200.0), px(720.0));
+        let mut h = HeadlessHarness::launch(compact_size, ThemePreference::Light, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.load_asset_graph_showcase(
+                qioqio_assets::AssetScope::Session,
+                AssetViewMode::Graph,
+                AssetGraphSubView::Topology,
+            );
+            s.clear_toasts();
+        });
+        h.cx.advance_clock(Duration::from_millis(260));
+        h.update_store(|s| {
+            s.runtime_consistency = None;
+        });
+        h.capture_png(&out_dir.join("assets_graph_compact_light.png"));
     }
 }
 
