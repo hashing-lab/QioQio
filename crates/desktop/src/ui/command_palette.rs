@@ -681,7 +681,7 @@ fn execute_quick_search_action(
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 s.store
-                    .navigate_to_settings_tab(SettingsTab::Extensions, 0.0, false);
+                    .navigate_to_settings_tab(SettingsTab::Extensions, timeline_scroll_y, false);
                 if s.store.http_client.gateway_config().is_some() {
                     s.refresh_gateway_integrations(cx);
                 }
@@ -691,7 +691,8 @@ fn execute_quick_search_action(
         QuickSearchAction::OpenSettings => {
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
-                s.store.navigate_to_mode(PrimaryMode::Settings, 0.0, false);
+                s.store
+                    .navigate_to_mode(PrimaryMode::Settings, timeline_scroll_y, false);
                 cx.notify();
             });
         }
@@ -706,7 +707,7 @@ fn execute_quick_search_action(
         QuickSearchAction::OpenFactCloud => {
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
-                s.store.open_fact_cloud_explorer(0.0);
+                s.store.open_fact_cloud_explorer(timeline_scroll_y);
                 cx.notify();
             });
         }

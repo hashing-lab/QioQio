@@ -2500,6 +2500,9 @@ fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestApp
     // Unprobed ACP backend -> popover shows honest Unknown state without fake compact button
     ui.store_update(cx, |s| {
         s.active_agent_backend = AgentBackend::AcpClaudeCode;
+        if let Some(tid) = s.active_thread_id.clone() {
+            s.set_thread_agent_backend(&tid, AgentBackend::AcpClaudeCode);
+        }
         s.set_context_usage_percent(50);
     });
     ui.click(cx, "cmp-ctx-ring-btn");
@@ -3980,9 +3983,23 @@ fn ui_settings_about_tab_displays_version_and_sidebar_omits_it(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn ui_worktree_badge_deduplicated_to_single_composer_control(cx: &mut TestAppContext) {
-    // 1. Empty new thread: TitleBar duplicate is removed; unified Branch & Worktree Switcher
-    // lives in the Composer Top Context Shelf (and Summary Panel is hidden).
+    // 1. Empty new thread bound to a real Git checkout: TitleBar duplicate is removed; unified
+    // Branch & Worktree Switcher lives in the Composer Top Context Shelf (and Summary Panel is hidden).
+    let git_dir = tempfile::TempDir::new().expect("temp git repo");
+    std::fs::create_dir_all(git_dir.path().join(".git")).expect("create .git marker");
     let ui = UiDriver::launch_empty_thread(cx);
+    let git_root = git_dir.path().to_string_lossy().into_owned();
+    ui.store_update(cx, |s| {
+        if let Some(pid) = s.active_thread().map(|t| t.project_id.clone())
+            && let Some(p) = s.projects.iter_mut().find(|p| p.id == pid)
+        {
+            p.root_path = git_root.clone();
+            if p.default_branch.trim().is_empty() {
+                p.default_branch = "main".to_owned();
+            }
+        }
+    });
+    ui.render(cx);
     ui.assert_absent(cx, "hdr-branch-badge");
     ui.assert_absent(cx, "summary-branch-row");
     ui.assert_visible(cx, "cmp-workspace-shelf");
@@ -6755,11 +6772,12 @@ fn ui_thread_archive_restore_and_animated_agent_icon(cx: &mut TestAppContext) {
     });
     ui.render(cx);
 
-    // 1. Initially 0 archived threads -> bottom Archived section is hidden; right-side Agent icons visible
+    // 1. Initially 0 archived threads -> bottom Archived section is hidden; semantic status dots
+    // appear ONLY on active/attention rows (idle rows stay uncluttered).
     ui.assert_absent(cx, "sb-group-archived");
-    ui.assert_visible(cx, "wb-agent-recent-th-daemon-ws");
-    ui.assert_visible(cx, "wb-agent-recent-th-hitl-guard");
-    ui.assert_visible(cx, "wb-agent-pinned-th-desktop-ui");
+    ui.assert_visible(cx, "wb-status-recent-th-daemon-ws");
+    ui.assert_visible(cx, "wb-status-recent-th-hitl-guard");
+    ui.assert_absent(cx, "wb-status-pinned-th-desktop-ui");
 
     // 2. Quick-archive the running thread `th-daemon-ws`
     ui.click(cx, "wb-archive-recent-th-daemon-ws");
@@ -6782,10 +6800,10 @@ fn ui_thread_archive_restore_and_animated_agent_icon(cx: &mut TestAppContext) {
     // Collapsed by default
     ui.assert_absent(cx, "wb-card-archived-th-daemon-ws");
 
-    // 3. Expand bottom Archived section -> archived row & its Agent icon become visible
+    // 3. Expand bottom Archived section -> archived row becomes visible (stopped -> no active dot)
     ui.click(cx, "sb-archived-toggle");
     ui.assert_visible(cx, "wb-card-archived-th-daemon-ws");
-    ui.assert_visible(cx, "wb-agent-archived-th-daemon-ws");
+    ui.assert_absent(cx, "wb-status-archived-th-daemon-ws");
 
     // 4. Quick Search hides archived thread on empty query, surfaces it when typing a matching query
     ui.click(cx, "sb-search-toggle");
