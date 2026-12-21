@@ -251,7 +251,9 @@ fn ui_assets_navigation_themes_scopes_filters_fts5_search_and_view_toggle(cx: &m
     ui.assert_visible(cx, "assets-card-grid");
 
     // 7. Back button returns to Workspace
-    ui.click(cx, "assets-nav-back");
+    ui.assert_visible(cx, "hdr-assets-title");
+    ui.assert_absent(cx, "assets-nav-back");
+    ui.click(cx, "hdr-page-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
 }
 

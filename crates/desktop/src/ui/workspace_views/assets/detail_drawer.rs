@@ -205,33 +205,15 @@ pub(super) fn render_asset_detail_drawer(
         AssetScope::Global => None,
     };
     let promote_disabled = is_secret || target_promote_scope.is_none();
-    let promote_label = if is_secret {
-        tr(locale, "Promote (Blocked: Secret)", "晋升 (已禁用: 机密)")
-    } else {
-        match target_promote_scope {
-            Some(AssetScope::Project) => tr(locale, "Promote -> Project", "晋升至 Project"),
-            Some(AssetScope::Global) => tr(locale, "Promote -> Global", "晋升至 Global"),
-            Some(AssetScope::Session) | None => tr(locale, "Global Scope", "已处于全局作用域"),
-        }
+    let promote_label = match target_promote_scope {
+        Some(AssetScope::Project) => tr(locale, "Promote to project", "提升至项目"),
+        Some(AssetScope::Global) => tr(locale, "Promote to global", "提升至全局"),
+        _ => tr(locale, "Promote", "提升"),
     };
     let promote_tooltip = if is_secret {
-        tr(
-            locale,
-            "Secret assets cannot be promoted out of their owning scope",
-            "敏感资产禁止晋升到更高作用域",
-        )
-    } else if target_promote_scope.is_none() {
-        tr(
-            locale,
-            "Asset is already in Global scope",
-            "资产已位于全局作用域",
-        )
+        tr(locale, "Secret assets stay in their current scope", "机密资产仅保留在当前作用域")
     } else {
-        tr(
-            locale,
-            "Promote asset to the next higher scope",
-            "将资产晋升至上一级作用域",
-        )
+        promote_label
     };
 
     let st_close = app_state.clone();
@@ -263,10 +245,10 @@ pub(super) fn render_asset_detail_drawer(
                     div()
                         .min_w_0()
                         .truncate()
-                        .font_family(pal.mono_font_family)
-                        .text_size(pal.fonts.micro)
-                        .text_color(pal.text_muted)
-                        .child(asset.id.clone()),
+                        .text_size(pal.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                        .child(asset.title.clone()),
                 )
                 .child(
                     icon_button(
@@ -275,6 +257,7 @@ pub(super) fn render_asset_detail_drawer(
                         ControlSize::Compact,
                         palette,
                     )
+                    .tooltip(tr(locale, "Close asset details", "关闭资产详情"))
                     .on_click(move |_, _, cx| {
                         st_close.update(cx, |s, cx| {
                             s.store.select_asset(None);
@@ -295,73 +278,26 @@ pub(super) fn render_asset_detail_drawer(
                     v_flex()
                         .w_full()
                         .gap_3()
-                        // Title + metadata badges
-                        .child(
-                            div()
-                                .text_size(pal.fonts.sm)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(pal.text_primary)
-                                .line_height(gpui_kit::relative(1.35))
-                                .child(asset.title.clone()),
-                        )
                         .child(
                             h_flex()
-                                .w_full()
-                                .gap_1()
                                 .flex_wrap()
-                                .child(badge_pill(
+                                .gap_2()
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_muted)
+                                .child(format!("{} · {} · {}",
                                     scope_label(asset.scope, locale),
-                                    pal.accent,
-                                    pal.accent_soft,
-                                    &pal,
-                                ))
-                                .child(badge_pill(
                                     kind_label(asset.kind, locale),
-                                    pal.text_secondary,
-                                    pal.bg_canvas,
-                                    &pal,
-                                ))
-                                .child(badge_pill(
                                     storage_mode_label(asset.storage_mode, locale),
-                                    pal.text_secondary,
-                                    pal.bg_canvas,
-                                    &pal,
                                 ))
                                 .when(is_secret, |row| {
                                     row.child(badge_pill(
-                                        tr(locale, "SECRET · NO PROMOTE", "机密 · 禁止晋升"),
+                                        tr(locale, "Secret", "机密"),
                                         pal.danger,
                                         pal.danger_soft,
                                         &pal,
                                     ))
                                 }),
                         )
-                        // Local path & MIME/size
-                        .when(local_path.is_some() || asset.mime_type.is_some() || asset.size_bytes > 0, |col| {
-                            let mut meta_lines = Vec::new();
-                            if let Some(ref mime) = asset.mime_type {
-                                meta_lines.push(format!("mime: {mime}"));
-                            }
-                            if asset.size_bytes > 0 {
-                                meta_lines.push(format!("size: {}", format_file_size(asset.size_bytes)));
-                            }
-                            if let Some(ref p) = local_path {
-                                meta_lines.push(format!("path: {}", p.display()));
-                            }
-                            col.child(
-                                div()
-                                    .w_full()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(pal.bg_canvas)
-                                    .border_1()
-                                    .border_color(pal.border_subtle)
-                                    .font_family(pal.mono_font_family)
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_muted)
-                                    .child(meta_lines.join("\n")),
-                            )
-                        })
                         // Native image rendering
                         .when_some(image_preview, |col, (img_path, (w, h), bytes)| {
                             let fb_bg = pal.bg_canvas;
@@ -377,8 +313,7 @@ pub(super) fn render_asset_detail_drawer(
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(pal.text_muted)
                                             .child(format!(
-                                                "{} ({w}×{h} · {})",
-                                                tr(locale, "Image Preview", "图片预览"),
+                                                "{w} × {h} · {}",
                                                 format_file_size(bytes)
                                             )),
                                     )
@@ -574,9 +509,32 @@ pub(super) fn render_asset_detail_drawer(
                                     ),
                             )
                         })
-                        // Clickable AssetLink relations (outbound + inbound)
+                        // Secondary metadata stays available without competing with the preview.
                         .child(
                             v_flex()
+                                .id("assets-drawer-technical-details")
+                                .w_full()
+                                .pt_2()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(pal.border_subtle)
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_muted)
+                                .child(tr(locale, "File details", "文件详情"))
+                                .child(format!("ID: {}", asset.id))
+                                .when_some(asset.mime_type.clone(), |col, mime| {
+                                    col.child(format!("{}: {mime}", tr(locale, "Type", "类型")))
+                                })
+                                .when(asset.size_bytes > 0, |col| {
+                                    col.child(format!("{}: {}", tr(locale, "Size", "大小"), format_file_size(asset.size_bytes)))
+                                })
+                                .when_some(local_path, |col, path| {
+                                    col.child(format!("{}: {}", tr(locale, "Path", "路径"), path.display()))
+                                }),
+                        )
+                        // Connected records only; empty detail sections add no action.
+                        .when(!detail.outbound_links.is_empty() || !detail.inbound_links.is_empty(), |body| {
+                            body.child(v_flex()
                                 .id("assets-drawer-links")
                                 .w_full()
                                 .gap_1p5()
@@ -585,27 +543,7 @@ pub(super) fn render_asset_detail_drawer(
                                         .text_size(pal.fonts.micro)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(pal.text_muted)
-                                        .child(format!(
-                                            "{} ({})",
-                                            tr(locale, "Links", "关联关系"),
-                                            detail.outbound_links.len() + detail.inbound_links.len()
-                                        )),
-                                )
-                                .when(
-                                    detail.outbound_links.is_empty() && detail.inbound_links.is_empty(),
-                                    |col| {
-                                        col.child(
-                                            div()
-                                                .p_2()
-                                                .rounded_md()
-                                                .bg(pal.bg_canvas)
-                                                .border_1()
-                                                .border_color(pal.border_subtle)
-                                                .text_size(pal.fonts.micro)
-                                                .text_color(pal.text_muted)
-                                                .child(tr(locale, "No linked assets yet.", "暂无关联资产。")),
-                                        )
-                                    },
+                                        .child(tr(locale, "Links", "关联")),
                                 )
                                 .children(detail.outbound_links.iter().map(|lnk| {
                                     render_link_row(app_state, "assets-link-out", lnk, true, &pal)
@@ -613,8 +551,8 @@ pub(super) fn render_asset_detail_drawer(
                                 .children(detail.inbound_links.iter().map(|lnk| {
                                     render_link_row(app_state, "assets-link-in", lnk, false, &pal)
                                 }))
-                                .test_support(),
-                        ),
+                                .test_support())
+                        }),
                 ),
         )
         // Actions Footer
@@ -629,7 +567,7 @@ pub(super) fn render_asset_detail_drawer(
                 .child(
                     action_button(
                         "assets-drawer-insert-chat",
-                        tr(locale, "Insert Reference into Chat", "插入引用到当前对话"),
+                        tr(locale, "Reference in chat", "引用到对话"),
                         ControlTone::Primary,
                         ControlSize::Compact,
                         palette,
@@ -651,8 +589,8 @@ pub(super) fn render_asset_detail_drawer(
                         });
                     }),
                 )
-                .child(
-                    action_button(
+                .when(target_promote_scope.is_some(), |footer| {
+                    footer.child(action_button(
                         "assets-drawer-promote",
                         promote_label,
                         ControlTone::Secondary,
@@ -676,8 +614,8 @@ pub(super) fn render_asset_detail_drawer(
                                 cx.notify();
                             });
                         })
-                    }),
-                ),
+                    }))
+                }),
         )
         .test_support()
         .into_any_element()

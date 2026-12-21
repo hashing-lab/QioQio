@@ -47,7 +47,7 @@ pub(super) fn scope_label(scope: AssetScope, locale: Locale) -> &'static str {
 
 pub(super) fn storage_mode_label(mode: StorageMode, locale: Locale) -> &'static str {
     match mode {
-        StorageMode::ManagedBlob => tr(locale, "Managed Blob", "托管 Blob"),
+        StorageMode::ManagedBlob => tr(locale, "Managed copy", "托管副本"),
         StorageMode::ExternalRef => tr(locale, "External Ref", "外部引用"),
         StorageMode::Inline => tr(locale, "Inline", "内联文本"),
     }
@@ -84,7 +84,6 @@ pub fn render_assets_explorer_view(
     let view_mode = assets_state.view_mode;
     let last_error = assets_state.last_error.clone();
     let has_detail = assets_state.selected_detail.is_some();
-    let item_count = assets_state.items.len();
     let scope_dir_disp = store
         .resolved_asset_dir(active_scope)
         .map(|p| p.display().to_string())
@@ -109,7 +108,6 @@ pub fn render_assets_explorer_view(
         AssetViewMode::List => 1,
     };
 
-    let st_back = app_state.clone();
     let st_scope = app_state.clone();
     let st_view = app_state.clone();
     let st_refresh = app_state.clone();
@@ -169,7 +167,7 @@ pub fn render_assets_explorer_view(
                 .bg(pal.bg_surface)
                 .border_b_1()
                 .border_color(pal.border_subtle)
-                // Row 1: Back + Title + Scope Segmented Switcher + View Toggle + Import
+                // Row 1: Scope, view and import controls
                 .child(
                     h_flex()
                         .w_full()
@@ -177,50 +175,6 @@ pub fn render_assets_explorer_view(
                         .justify_between()
                         .gap_3()
                         .flex_wrap()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    action_button(
-                                        "assets-nav-back",
-                                        tr(locale, "Back", "返回"),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::ArrowLeft))
-                                    .on_click(move |_, _, cx| {
-                                        st_back.update(cx, |s, cx| {
-                                            s.store.close_assets_explorer();
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    Icon::new(LucideIcon::Layers)
-                                        .size(pal.icon(16.0))
-                                        .text_color(pal.accent),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.sm)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_primary)
-                                        .child(tr(locale, "Assets", "资产")),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(pal.bg_code_inline)
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_muted)
-                                        .child(format!("{item_count}")),
-                                ),
-                        )
                         .child(
                             h_flex()
                                 .items_center()
@@ -293,9 +247,9 @@ pub fn render_assets_explorer_view(
                                     action_button(
                                         "assets-import-mode-toggle",
                                         if use_external_ref {
-                                            tr(locale, "Mode: Link Ref", "模式: 外部引用")
+                                            tr(locale, "Link original", "引用原文件")
                                         } else {
-                                            tr(locale, "Mode: Copy Blob", "模式: 复制 Blob")
+                                            tr(locale, "Keep a copy", "保存副本")
                                         },
                                         ControlTone::Ghost,
                                         ControlSize::Compact,
@@ -303,8 +257,8 @@ pub fn render_assets_explorer_view(
                                     )
                                     .tooltip(tr(
                                         locale,
-                                        "Toggle import mode between ManagedBlob copy and ExternalRef link",
-                                        "切换导入模式：托管 Blob 复制或外部路径引用",
+                                        "Switch between keeping a copy and linking the original file",
+                                        "切换导入方式：保存副本或引用原文件",
                                     ))
                                     .on_click(move |_, _, cx| {
                                         import_mode_toggle_state.update(cx, |flag, cx| {
@@ -368,7 +322,10 @@ pub fn render_assets_explorer_view(
                                         ControlSize::Compact,
                                         palette,
                                     )
-                                    .tooltip(tr(locale, "Refresh", "刷新"))
+                                    .tooltip(format!(
+                                        "{} · {scope_dir_disp}",
+                                        tr(locale, "Refresh", "刷新"),
+                                    ))
                                     .on_click(move |_, _, cx| {
                                         st_refresh.update(cx, |s, cx| {
                                             s.store.refresh_assets_snapshot();
@@ -443,37 +400,7 @@ pub fn render_assets_explorer_view(
                             }),
                         ),
                 )
-                // Row 3: Active scope directory path strip
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(pal.mono_font_family)
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_muted)
-                                .child(format!(
-                                    "{}: {scope_dir_disp}",
-                                    scope_label(active_scope, locale)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_muted)
-                                .child(format!(
-                                    "{}: {}",
-                                    tr(locale, "Drop import", "拖放导入"),
-                                    storage_mode_label(import_storage_mode, locale)
-                                )),
-                        ),
-                ),
+
         )
         // Optional error banner
         .when_some(last_error, |col, err| {

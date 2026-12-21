@@ -171,9 +171,7 @@ pub fn render_chat_header(
         PrimaryMode::FactCloud => Some(
             tr(locale, "OpenFact Local Fact Cloud (M15)", "OpenFact 本地事实云 (M15)").to_owned(),
         ),
-        PrimaryMode::Assets => Some(
-            tr(locale, "3-Layer Local Asset Space", "三层本地资产空间").to_owned(),
-        ),
+        PrimaryMode::Assets => None,
     };
 
     let project_name = store
@@ -472,6 +470,15 @@ pub fn render_chat_header(
                                     .child(inline_label(label, palette.fonts.xs, palette)
                                         .text_color(palette.text_secondary)))
                             })
+                        })
+                        .when(primary_mode == PrimaryMode::Assets, |this| {
+                            this.child(
+                                div().id("hdr-assets-title").test_support().child(
+                                    inline_label(root_crumb_label, palette.fonts.sm, palette)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary),
+                                ),
+                            )
                         })
                         .when_some(sub_title, |this, sub| {
                             this.child(
