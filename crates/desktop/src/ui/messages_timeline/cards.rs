@@ -119,25 +119,29 @@ pub(super) fn render_checkpoint_marker(
         .min_w_0()
         .py_1()
         .child(
-            v_flex()
+            h_flex()
+                .id(ElementId::Name(format!("cp-card-{id}").into()))
                 .w_full()
                 .min_w_0()
-                .gap_1()
-                .px_4()
-                .py_2p5()
-                .rounded_2xl()
+                .items_center()
+                .justify_between()
+                .gap_2p5()
+                .px_3()
+                .py_1p5()
+                .rounded_xl()
                 .border_1()
                 .border_color(palette.border_subtle)
                 .bg(palette.bg_surface)
                 .child(
                     h_flex()
+                        .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .items_center()
-                        .gap_x_2()
-                        .gap_y_1()
-                        .flex_wrap()
+                        .gap_2()
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1p5()
                                 .child(
@@ -147,81 +151,96 @@ pub(super) fn render_checkpoint_marker(
                                 )
                                 .child(
                                     inline_label(heading, metadata_size, palette)
+                                        .whitespace_nowrap()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary),
                                 ),
                         )
-                        .child(inline_label(file_count, metadata_size, palette)
-                            .text_color(palette.text_secondary))
-                        .child(div().flex_1())
                         .child(
-                            h_flex()
+                            inline_label(file_count, metadata_size, palette)
                                 .flex_shrink_0()
-                                .gap_1p5()
-                                .child(inline_label(format!("+{added}"), metadata_size, palette)
-                                    .text_color(palette.diff_add_fg))
-                                .child(inline_label(format!("-{removed}"), metadata_size, palette)
-                                    .text_color(palette.diff_del_fg)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .id(ElementId::Name(format!("cp-summary-{id}").into()))
-                                .when_some(summary, |row, summary| {
-                                    let tooltip = summary.clone();
-                                    row.tooltip(move |window, cx| {
-                                            Tooltip::new(tooltip.clone()).build(window, cx)
-                                        })
-                                        .child(inline_label(summary, metadata_size, palette)
-                                            .w_full()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(palette.text_secondary))
-                                }),
+                                .whitespace_nowrap()
+                                .text_color(palette.text_secondary),
                         )
                         .child(
                             h_flex()
                                 .flex_shrink_0()
+                                .items_center()
                                 .gap_1()
                                 .child(
-                                    action_button(
-                                        ElementId::Name(format!("cp-diff-{id}").into()),
-                                        tr(locale, "View changes", "查看变更"),
-                                        ControlTone::Secondary,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        st_diff.update(cx, |s, cx| {
-                                            s.store.diff_scope = DiffScope::Checkpoint(turn_index);
-                                            s.store.right_dock_open = true;
-                                            s.store.right_dock_tab = RightDockTab::Diff;
-                                            cx.notify();
-                                        });
-                                    }),
+                                    inline_label(format!("+{added}"), metadata_size, palette)
+                                        .whitespace_nowrap()
+                                        .text_color(palette.diff_add_fg),
                                 )
                                 .child(
-                                    action_button(
-                                        ElementId::Name(format!("cp-restore-{id}").into()),
-                                        tr(locale, "Restore", "还原"),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        let gref = git_ref_owned.clone();
-                                        st_restore.update(cx, |s, cx| {
-                                            s.restore_checkpoint_live(turn_index, gref, cx);
-                                        });
-                                    }),
+                                    inline_label(format!("-{removed}"), metadata_size, palette)
+                                        .whitespace_nowrap()
+                                        .text_color(palette.diff_del_fg),
                                 ),
+                        )
+                        .when_some(summary, |row, summary| {
+                            let tooltip = summary.clone();
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(metadata_size)
+                                    .text_color(palette.text_muted)
+                                    .child("·"),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .id(ElementId::Name(format!("cp-summary-{id}").into()))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tooltip.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        inline_label(summary, metadata_size, palette)
+                                            .w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(palette.text_secondary),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            action_button(
+                                ElementId::Name(format!("cp-diff-{id}").into()),
+                                tr(locale, "View changes", "查看变更"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_diff.update(cx, |s, cx| {
+                                    s.store.diff_scope = DiffScope::Checkpoint(turn_index);
+                                    s.store.right_dock_open = true;
+                                    s.store.right_dock_tab = RightDockTab::Diff;
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                ElementId::Name(format!("cp-restore-{id}").into()),
+                                tr(locale, "Restore", "还原"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let gref = git_ref_owned.clone();
+                                st_restore.update(cx, |s, cx| {
+                                    s.restore_checkpoint_live(turn_index, gref, cx);
+                                });
+                            }),
                         ),
                 ),
         )
