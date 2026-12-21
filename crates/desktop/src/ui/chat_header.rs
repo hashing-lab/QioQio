@@ -165,6 +165,9 @@ pub fn render_chat_header(
         PrimaryMode::FactCloud => Some(
             tr(locale, "OpenFact Local Fact Cloud (M15)", "OpenFact 本地事实云 (M15)").to_owned(),
         ),
+        PrimaryMode::Assets => Some(
+            tr(locale, "3-Layer Local Asset Space", "三层本地资产空间").to_owned(),
+        ),
     };
 
     let project_name = store
@@ -373,7 +376,7 @@ pub fn render_chat_header(
                             (has_page_back
                                 || matches!(
                                     primary_mode,
-                                    PrimaryMode::CallTrace | PrimaryMode::FactCloud
+                                    PrimaryMode::CallTrace | PrimaryMode::FactCloud | PrimaryMode::Assets
                                 ))
                                 && !schedule_editor_has_parent_action
                                 && !(in_settings_shell && sidebar_open),
@@ -401,6 +404,8 @@ pub fn render_chat_header(
                                             s.store.close_call_trace();
                                         } else if s.store.primary_mode == PrimaryMode::FactCloud {
                                             s.store.close_fact_cloud_explorer();
+                                        } else if s.store.primary_mode == PrimaryMode::Assets {
+                                            s.store.close_assets_explorer();
                                         } else {
                                             s.store.navigate_page_back();
                                         }

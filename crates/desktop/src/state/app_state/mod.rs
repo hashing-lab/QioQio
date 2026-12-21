@@ -187,6 +187,7 @@ pub enum PrimaryMode {
     Schedules,
     RemoteAccess,
     FactCloud,
+    Assets,
 }
 
 impl PrimaryMode {
@@ -204,6 +205,7 @@ impl PrimaryMode {
             Self::RemoteAccess => tr(locale, "Remote Access", "远程访问"),
             Self::CallTrace => crate::i18n::tr(locale, "Call Trace", "调用轨迹"),
             Self::FactCloud => tr(locale, "Fact Cloud", "事实云"),
+            Self::Assets => tr(locale, "Assets", "资产"),
         }
     }
 }
@@ -804,6 +806,7 @@ pub struct DesktopStore {
     pub runtime_consistency_details_open: bool,
     pub resolved_harness_bin_override: Option<std::path::PathBuf>,
     pub fact_cloud: FactCloudExplorerState,
+    pub assets: AssetSpaceState,
 }
 
 
@@ -839,6 +842,7 @@ pub struct AppState {
 }
 
 
+mod assets;
 mod blackboard;
 mod bootstrap;
 mod call_trace;
@@ -867,6 +871,7 @@ mod turn_projection;
 pub(crate) use turn_projection::*;
 pub use turn_projection::sanitize_thinking_text;
 
+pub use assets::{AssetSpaceState, AssetViewMode};
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
 pub use fact_cloud::{

@@ -91,6 +91,33 @@ impl DesktopStore {
         });
     }
 
+    /// Attaches an Asset Space record into `composer_chips`, classifying local image assets as
+    /// `ContextChipKind::Image` and non-image assets as compact `ContextChipKind::Asset` handles.
+    pub fn add_composer_asset_chip(
+        &mut self,
+        asset: &qioqio_assets::AssetRecord,
+        local_path: Option<&std::path::Path>,
+    ) {
+        let is_img = asset.kind == qioqio_assets::AssetKind::Image
+            || asset
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("image/"));
+        let local_path_str = local_path
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.trim().is_empty());
+        if is_img && let Some(path_str) = local_path_str {
+            self.add_composer_chip(ContextChipKind::Image, &asset.title, &path_str);
+        } else {
+            let path_part = local_path_str.as_deref().unwrap_or("none");
+            let detail = format!(
+                "{} | {} | {} | path: {}",
+                asset.scope, asset.kind, asset.id, path_part
+            );
+            self.add_composer_chip(ContextChipKind::Asset, &asset.title, &detail);
+        }
+    }
+
     /// Attaches one or more local file/image/folder paths (from OS drag-and-drop or file picker)
     /// into `composer_chips`, classifying images automatically and deduplicating by full path.
     pub fn add_composer_files(&mut self, paths: &[PathBuf]) -> usize {

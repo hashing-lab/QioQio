@@ -3507,6 +3507,160 @@ fn capture_headless_showcase_screenshots() {
         h.cx.advance_clock(Duration::from_millis(260));
         h.capture_png(&out_dir.join("composer_popup_skill_midnight.png"));
     }
+
+    if should_run(&filter, "assets_space") {
+        use std::collections::BTreeMap;
+        use qioqio_assets::{
+            AssetKind, AssetScope, AssetStore, LinkAssetInput, LinkState, NewAssetInput,
+            Sensitivity,
+        };
+
+        fn make_asset_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+            fn crc32(data: &[u8]) -> u32 {
+                let mut crc = 0xFFFF_FFFFu32;
+                for &b in data {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        let mask = (crc & 1).wrapping_neg();
+                        crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                    }
+                }
+                !crc
+            }
+            fn push_chunk(out: &mut Vec<u8>, kind: [u8; 4], payload: &[u8]) {
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                out.extend_from_slice(&kind);
+                out.extend_from_slice(payload);
+                let mut crc_in = Vec::with_capacity(4 + payload.len());
+                crc_in.extend_from_slice(&kind);
+                crc_in.extend_from_slice(payload);
+                out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+            }
+            let mut row = Vec::with_capacity(1 + (width as usize) * 4);
+            row.push(0);
+            for _ in 0..width {
+                row.extend_from_slice(&rgba);
+            }
+            let mut raw = Vec::with_capacity(row.len() * (height as usize));
+            for _ in 0..height {
+                raw.extend_from_slice(&row);
+            }
+            let mut zlib = vec![0x78, 0x01];
+            let mut offset = 0usize;
+            while offset < raw.len() {
+                let chunk_len = (raw.len() - offset).min(65535);
+                let is_final = offset + chunk_len == raw.len();
+                zlib.push(if is_final { 0x01 } else { 0x00 });
+                let len16 = chunk_len as u16;
+                zlib.extend_from_slice(&len16.to_le_bytes());
+                zlib.extend_from_slice(&(!len16).to_le_bytes());
+                zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+                offset += chunk_len;
+            }
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in &raw {
+                s1 = (s1 + u32::from(b)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+            let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&width.to_be_bytes());
+            ihdr.extend_from_slice(&height.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            push_chunk(&mut png, *b"IHDR", &ihdr);
+            push_chunk(&mut png, *b"IDAT", &zlib);
+            push_chunk(&mut png, *b"IEND", &[]);
+            png
+        }
+
+        for (theme, suffix) in [
+            (ThemePreference::QioQioCream, "cream"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+            (ThemePreference::Light, "light"),
+            (ThemePreference::Dark, "night"),
+        ] {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            let root = h._tmp.path().join("asset-space");
+            let global_dir = root.join("global");
+            let project_dir = root.join("project");
+            let session_dir = root.join("session");
+
+            let sess_store =
+                AssetStore::open(&session_dir, AssetScope::Session).expect("open session asset store");
+            let mut attrs = BTreeMap::new();
+            attrs.insert("layer".to_owned(), serde_json::json!("session"));
+            attrs.insert("dimensions".to_owned(), serde_json::json!("320x180"));
+            attrs.insert("format".to_owned(), serde_json::json!("image/png"));
+
+            let mut img_in = NewAssetInput::managed_blob_bytes(
+                AssetKind::Image,
+                "topology-overview.png",
+                make_asset_png(320, 180, [0x32, 0x6D, 0xA0, 0xFF]),
+            );
+            img_in.mime_type = Some("image/png".to_owned());
+            img_in.summary = "## Architecture Snapshot\n\nContent-addressed **SQLite WAL + FTS5** blob preview.".to_owned();
+            img_in.attrs_json = attrs;
+            img_in.tags = vec!["diagram".to_owned(), "architecture".to_owned()];
+            let img_rec = sess_store.put(img_in).expect("seed image asset");
+
+            let mut doc_in = NewAssetInput::inline(
+                AssetKind::Document,
+                "api-contract.md",
+                "# API Contract\n\n- `GET /v1/health`\n- `POST /v1/assets`",
+            );
+            doc_in.summary = "OpenAPI 3.1 service specification.".to_owned();
+            doc_in.tags = vec!["openapi".to_owned(), "spec".to_owned()];
+            let doc_rec = sess_store.put(doc_in).expect("seed document asset");
+
+            let mut ent_in = NewAssetInput::inline(
+                AssetKind::Entity,
+                "storage-engine",
+                "qioqio-assets::AssetStore (WAL + FTS5)",
+            );
+            ent_in.summary = "Primary local asset store entity.".to_owned();
+            ent_in.tags = vec!["rust".to_owned(), "sqlite".to_owned()];
+            sess_store.put(ent_in).expect("seed entity asset");
+
+            let mut sec_in = NewAssetInput::inline(
+                AssetKind::Note,
+                "ephemeral-session-token",
+                "SECRET_TOKEN=session-only",
+            );
+            sec_in.summary = "Session-scoped ephemeral credential (promotion blocked).".to_owned();
+            sec_in.sensitivity = Sensitivity::Secret;
+            sec_in.tags = vec!["ephemeral".to_owned()];
+            sess_store.put(sec_in).expect("seed secret asset");
+
+            sess_store
+                .link(LinkAssetInput {
+                    src_id: img_rec.id.clone(),
+                    rel: "documents".to_owned(),
+                    dst_id: doc_rec.id.clone(),
+                    state: LinkState::Verified,
+                    evidence_asset_id: None,
+                    note: "Verified specification link".to_owned(),
+                })
+                .expect("link image to document");
+
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.runtime_consistency = None;
+                s.set_language(LanguagePreference::ZhCn);
+                s.assets.global_dir_override = Some(global_dir);
+                s.assets.project_dir_override = Some(project_dir);
+                s.assets.session_dir_override = Some(session_dir);
+                s.open_assets_explorer(0.0);
+                s.set_assets_scope(AssetScope::Session);
+                s.select_asset(Some(img_rec.id.clone()));
+            });
+            h.cx.advance_clock(Duration::from_millis(260));
+            h.update_store(|s| {
+                s.runtime_consistency = None;
+            });
+            h.capture_png(&out_dir.join(format!("assets_{suffix}.png")));
+        }
+    }
 }
 
 struct ControlMatrixView {

@@ -63,10 +63,8 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Resolves an attachment path from `chip.detail` (supporting absolute paths, `~/` home paths,
-/// and paths relative to the active project root).
-pub(crate) fn resolve_attachment_path(detail: &str, project_root: Option<&str>) -> Option<PathBuf> {
-    let trimmed = detail.trim();
+fn resolve_single_attachment_path(raw: &str, project_root: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -82,6 +80,21 @@ pub(crate) fn resolve_attachment_path(detail: &str, project_root: Option<&str>) 
     }
     if direct.exists() {
         return Some(direct);
+    }
+    None
+}
+
+/// Resolves an attachment path from `chip.detail` (supporting absolute paths, `~/` home paths,
+/// paths relative to the active project root, and `| path: <local_path>` asset handles).
+pub(crate) fn resolve_attachment_path(detail: &str, project_root: Option<&str>) -> Option<PathBuf> {
+    if let Some(resolved) = resolve_single_attachment_path(detail, project_root) {
+        return Some(resolved);
+    }
+    if let Some((_, path_part)) = detail.rsplit_once("| path:") {
+        let candidate = path_part.trim();
+        if !candidate.is_empty() && candidate != "none" {
+            return resolve_single_attachment_path(candidate, project_root);
+        }
     }
     None
 }
@@ -113,6 +126,7 @@ pub(crate) fn attachment_icon_for_path(path: Option<&Path>, chip: &ContextChip) 
         ContextChipKind::Skill => return LucideIcon::Sparkles,
         ContextChipKind::PullRequest => return LucideIcon::GitPullRequest,
         ContextChipKind::Image => return LucideIcon::FileImage,
+        ContextChipKind::Asset => return LucideIcon::Layers,
         _ => {}
     }
     let ext = path
@@ -798,5 +812,23 @@ mod tests {
             load_attachment_preview_data(&missing_chip, None),
             AttachmentPreviewData::Missing { .. }
         ));
+
+        // 6. Asset chip icon and structured `| path: ...` resolution
+        let asset_chip = ContextChip {
+            id: "c6".into(),
+            kind: ContextChipKind::Asset,
+            label: "demo.rs".into(),
+            detail: format!("session | snippet | a-1 | path: {}", rs_path.display()),
+        };
+        let resolved_asset = resolve_attachment_path(&asset_chip.detail, None);
+        assert_eq!(resolved_asset.as_deref(), Some(rs_path.as_path()));
+        assert_eq!(
+            attachment_icon_for_path(resolved_asset.as_deref(), &asset_chip),
+            LucideIcon::Layers
+        );
+        assert_eq!(
+            resolve_attachment_path("global | note | a-2 | path: none", None),
+            None
+        );
     }
 }

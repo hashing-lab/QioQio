@@ -28,6 +28,7 @@ pub(super) fn convert_remote_chips(chips: Vec<RemoteContextChip>) -> Vec<Context
                 "pr" | "pull_request" => ContextChipKind::PullRequest,
                 "paste" => ContextChipKind::Paste,
                 "agent" => ContextChipKind::Agent,
+                "asset" => ContextChipKind::Asset,
                 _ => ContextChipKind::File,
             };
             ContextChip {

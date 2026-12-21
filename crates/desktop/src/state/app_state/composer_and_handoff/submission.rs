@@ -4,6 +4,52 @@ use crate::i18n::tr;
 
 use super::super::*;
 
+fn format_context_chip_header(chips: &[ContextChip]) -> String {
+    if chips.is_empty() {
+        return String::new();
+    }
+    let refs: Vec<String> = chips
+        .iter()
+        .map(|c| match c.kind {
+            ContextChipKind::Image => {
+                let clean = c.label.trim_start_matches('@');
+                if c.detail.is_empty() || c.detail == clean {
+                    format!("Image {clean}")
+                } else {
+                    format!("Image {clean} ({})", c.detail)
+                }
+            }
+            ContextChipKind::Skill => {
+                let name = c.label.trim_start_matches('$');
+                format!("@skill:{name}")
+            }
+            ContextChipKind::Asset => {
+                let clean = c.label.trim_start_matches('@');
+                if crate::domain::is_image_path(&c.detail) {
+                    if c.detail.is_empty() || c.detail == clean {
+                        format!("Image {clean}")
+                    } else {
+                        format!("Image {clean} ({})", c.detail)
+                    }
+                } else if c.detail.is_empty() || c.detail == clean {
+                    format!("@asset:{clean}")
+                } else {
+                    format!("@asset:{clean} ({})", c.detail)
+                }
+            }
+            _ => {
+                let clean = c.label.trim_start_matches('@');
+                if c.detail.is_empty() || c.detail == clean || c.detail == "Workspace file" {
+                    format!("@{clean}")
+                } else {
+                    format!("@{clean} ({})", c.detail)
+                }
+            }
+        })
+        .collect();
+    format!("[Attached context: {}]\n\n", refs.join(", "))
+}
+
 impl DesktopStore {
     /// Submits composer text; returns `Some((thread_id, turn_id, prompt))` when a
     /// live stream should be started.
@@ -163,39 +209,7 @@ impl DesktopStore {
         }
 
         let chips = std::mem::take(&mut self.composer_chips);
-        let context_header = if chips.is_empty() {
-            String::new()
-        } else {
-            let refs: Vec<String> = chips
-                .iter()
-                .map(|c| match c.kind {
-                    ContextChipKind::Image => {
-                        let clean = c.label.trim_start_matches('@');
-                        if c.detail.is_empty() || c.detail == clean {
-                            format!("Image {clean}")
-                        } else {
-                            format!("Image {clean} ({})", c.detail)
-                        }
-                    }
-                    ContextChipKind::Skill => {
-                        let name = c.label.trim_start_matches('$');
-                        format!("@skill:{name}")
-                    }
-                    _ => {
-                        let clean = c.label.trim_start_matches('@');
-                        if c.detail.is_empty()
-                            || c.detail == clean
-                            || c.detail == "Workspace file"
-                        {
-                            format!("@{clean}")
-                        } else {
-                            format!("@{clean} ({})", c.detail)
-                        }
-                    }
-                })
-                .collect();
-            format!("[Attached context: {}]\n\n", refs.join(", "))
-        };
+        let context_header = format_context_chip_header(&chips);
         let effective_body = agent_prompt_override.unwrap_or(text);
         let prompt_for_agent = format!("{context_header}{effective_body}");
         let model_id = self.effective_turn_model_id(&thread_id, self.active_agent_backend);
@@ -388,39 +402,7 @@ impl DesktopStore {
             return Ok(None);
         }
 
-        let context_header = if chips.is_empty() {
-            String::new()
-        } else {
-            let refs: Vec<String> = chips
-                .iter()
-                .map(|c| match c.kind {
-                    ContextChipKind::Image => {
-                        let clean = c.label.trim_start_matches('@');
-                        if c.detail.is_empty() || c.detail == clean {
-                            format!("Image {clean}")
-                        } else {
-                            format!("Image {clean} ({})", c.detail)
-                        }
-                    }
-                    ContextChipKind::Skill => {
-                        let name = c.label.trim_start_matches('$');
-                        format!("@skill:{name}")
-                    }
-                    _ => {
-                        let clean = c.label.trim_start_matches('@');
-                        if c.detail.is_empty()
-                            || c.detail == clean
-                            || c.detail == "Workspace file"
-                        {
-                            format!("@{clean}")
-                        } else {
-                            format!("@{clean} ({})", c.detail)
-                        }
-                    }
-                })
-                .collect();
-            format!("[Attached context: {}]\n\n", refs.join(", "))
-        };
+        let context_header = format_context_chip_header(&chips);
         let prompt_for_agent = format!("{context_header}{text}");
 
         let backend = self.thread_agent_backend(thread_id);

@@ -9,17 +9,16 @@ pub mod research;
 pub(crate) mod sidebar_selection;
 
 pub use app_state::{
-    AppState, AttachmentPreviewTarget, BlackboardUiState, CompactionSupport,
-    ComposerNextSuggestion, ComposerPopupKind, DeleteConfirmTarget, DesktopStore,
-    FactCloudExplorerState, FactCloudTab, FileTreeSearchMode, GraphDragState, IntegrationsTab,
-    ModulesPopover, ModulesPopupTarget, NavSnapshot,
-    NewProjectModalState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, ProviderModalTab,
-    ReasoningEffortSupport, ResearchChannelReadiness, ResearchUiState, ResourcesTab,
-    RevertedPrompt, ScheduleDraftState, ScheduleScope, ScheduleTriggerKind,
-    SessionCompactionCapability, SettingsTab, SummaryPanelExpandState, SummaryQuickAddTarget,
-    SummarySectionKind, ThreadCopyTargets, TraceInspectorState, UndoChangedFile,
-    fact_version_drift_warning, local_tz_offset_secs, resolve_desktop_facts_dir,
-    sanitize_thinking_text, supported_reasoning_efforts,
+    AppState, AssetSpaceState, AssetViewMode, AttachmentPreviewTarget, BlackboardUiState,
+    CompactionSupport, ComposerNextSuggestion, ComposerPopupKind, DeleteConfirmTarget,
+    DesktopStore, FactCloudExplorerState, FactCloudTab, FileTreeSearchMode, GraphDragState,
+    IntegrationsTab, ModulesPopover, ModulesPopupTarget, NavSnapshot, NewProjectModalState,
+    PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, ProviderModalTab, ReasoningEffortSupport,
+    ResearchChannelReadiness, ResearchUiState, ResourcesTab, RevertedPrompt, ScheduleDraftState,
+    ScheduleScope, ScheduleTriggerKind, SessionCompactionCapability, SettingsTab,
+    SummaryPanelExpandState, SummaryQuickAddTarget, SummarySectionKind, ThreadCopyTargets,
+    TraceInspectorState, UndoChangedFile, fact_version_drift_warning, local_tz_offset_secs,
+    resolve_desktop_facts_dir, sanitize_thinking_text, supported_reasoning_efforts,
 };
 pub use blackboard::{
     BlackboardBackendKind, BlackboardKindFilter, BlackboardLayerFilter, BlackboardSnapshot,

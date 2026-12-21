@@ -58,6 +58,7 @@ pub(super) fn project_context_chip(chip: &ContextChip) -> RemoteContextChip {
         ContextChipKind::PullRequest => "pull_request",
         ContextChipKind::Paste => "paste",
         ContextChipKind::Agent => "agent",
+        ContextChipKind::Asset => "asset",
     };
     RemoteContextChip {
         id: chip.id.clone(),

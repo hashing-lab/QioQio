@@ -1,10 +1,11 @@
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Position;
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::{App, Entity, EntityInputHandler as _, Focusable as _, Keystroke, ScrollHandle, Window};
+use qioqio_assets::{AssetKind, AssetRecord, AssetScope};
 
 use crate::domain::{ContextChipKind, mention_files_for, sample_prs, slash_commands_for};
 use crate::i18n::{Locale, tr};
@@ -33,6 +34,10 @@ pub(crate) enum ComposerPopupCommit {
         kind: ContextChipKind,
         label: String,
         detail: String,
+    },
+    AttachAsset {
+        asset: Box<AssetRecord>,
+        local_path: Option<PathBuf>,
     },
     SlashCommand {
         command: String,
@@ -130,6 +135,107 @@ pub(crate) fn build_popup_items(
     }
 }
 
+fn parse_asset_mention_query(query: &str) -> (bool, &str) {
+    if let Some(prefix) = query.get(..6)
+        && (prefix.eq_ignore_ascii_case("asset:") || prefix.eq_ignore_ascii_case("asset "))
+    {
+        return (true, query[6..].trim());
+    }
+    if query.eq_ignore_ascii_case("asset") || query.eq_ignore_ascii_case("assets") {
+        return (true, "");
+    }
+    if query
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("asset"))
+    {
+        return (true, query);
+    }
+    (false, query)
+}
+
+fn asset_mention_icon(asset: &AssetRecord) -> LucideIcon {
+    let is_img = asset.kind == AssetKind::Image
+        || asset
+            .mime_type
+            .as_deref()
+            .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("image/"));
+    if is_img {
+        LucideIcon::FileImage
+    } else {
+        LucideIcon::Layers
+    }
+}
+
+fn score_asset_mention_item(
+    scope: AssetScope,
+    asset: AssetRecord,
+    local_path: Option<PathBuf>,
+    prioritize_assets: bool,
+    asset_query: &str,
+) -> Option<(i32, ComposerPopupItem)> {
+    let boost = if prioritize_assets { 200 } else { 0 };
+    let tags_text = asset.tags.join(" ");
+    let desc = if !asset.summary.trim().is_empty() {
+        asset.summary.clone()
+    } else if !tags_text.is_empty() {
+        asset
+            .tags
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        local_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    };
+
+    let (score, pri_hl, sec_hl, desc_hl) = if asset_query.is_empty() {
+        (boost, Vec::new(), Vec::new(), Vec::new())
+    } else if let Some(tm) = fuzzy_match_scored(&asset.title, asset_query) {
+        (boost + tm.score + 48, tm.ranges, Vec::new(), Vec::new())
+    } else if !tags_text.is_empty()
+        && let Some(tag_m) = fuzzy_match_scored(&tags_text, asset_query)
+    {
+        let d_hl = if asset.summary.trim().is_empty() {
+            fuzzy_match_scored(&desc, asset_query)
+                .map(|m| m.ranges)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (boost + tag_m.score + 16, Vec::new(), Vec::new(), d_hl)
+    } else if !desc.is_empty()
+        && let Some(dm) = fuzzy_match_scored(&desc, asset_query)
+    {
+        (boost + dm.score - 10, Vec::new(), Vec::new(), dm.ranges)
+    } else if let Some(km) = fuzzy_match_scored(asset.kind.as_str(), asset_query) {
+        (boost + km.score - 20, Vec::new(), km.ranges, Vec::new())
+    } else if fuzzy_match_scored(scope.as_str(), asset_query).is_some() {
+        (boost + 10, Vec::new(), Vec::new(), Vec::new())
+    } else {
+        return None;
+    };
+
+    let item = ComposerPopupItem {
+        id: format!("ma-{}", asset.id),
+        icon: asset_mention_icon(&asset),
+        primary: asset.title.clone(),
+        primary_highlights: pri_hl,
+        secondary: Some(asset.kind.as_str().to_owned()),
+        secondary_highlights: sec_hl,
+        description: desc,
+        description_highlights: desc_hl,
+        badge: Some(format!("Asset · {scope}")),
+        commit: ComposerPopupCommit::AttachAsset {
+            asset: Box::new(asset),
+            local_path,
+        },
+    };
+    Some((score, item))
+}
+
 fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> BuiltPopupCatalog {
     let raw_entries: Vec<(String, String, bool)> = if !store.workspace_files.is_empty() {
         store
@@ -143,7 +249,10 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
             .map(|(p, d)| (p.to_owned(), d.to_owned(), false))
             .collect()
     };
-    let total_available = raw_entries.len();
+    let asset_candidates = store.active_composer_asset_candidates();
+    let file_count = raw_entries.len();
+    let total_available = file_count + asset_candidates.len();
+    let (prioritize_assets, asset_query) = parse_asset_mention_query(query);
 
     let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
     for (orig_idx, (path, desc, is_real_workspace)) in raw_entries.into_iter().enumerate() {
@@ -199,6 +308,17 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
                 },
             },
         ));
+    }
+
+    for (asset_idx, (scope, asset)) in asset_candidates.into_iter().enumerate() {
+        let local_path = store
+            .resolved_asset_dir(scope)
+            .and_then(|root| asset.resolved_local_path(&root));
+        if let Some((score, item)) =
+            score_asset_mention_item(scope, asset, local_path, prioritize_assets, asset_query)
+        {
+            scored.push((score, file_count + asset_idx, item));
+        }
     }
 
     if !query.is_empty() {
@@ -556,6 +676,45 @@ fn set_textarea_value_and_focus_end(
     inp.focus_handle(cx).focus(window, cx);
 }
 
+fn strip_trigger_from_composer_input(
+    composer_input: &Entity<TextareaState>,
+    token_range: Option<&Range<usize>>,
+    fallback_ch: char,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    composer_input.update(cx, |i, cx| {
+        let cur = i.value().to_string();
+        if let Some(range) = token_range.filter(|range| cur.get((*range).clone()).is_some()) {
+            i.set_selected_range(range.clone(), cx);
+            i.replace("", window, cx);
+            i.focus_handle(cx).focus(window, cx);
+        } else {
+            let expanded = super::expanded_paste_text(&i.content());
+            let replaced = strip_active_trigger_token(&expanded, None, fallback_ch);
+            set_textarea_value_and_focus_end(i, replaced, window, cx);
+        }
+    });
+}
+
+fn apply_chip_commit_to_store(store: &mut DesktopStore, commit: &ComposerPopupCommit) {
+    match commit {
+        ComposerPopupCommit::AttachChip {
+            kind,
+            label,
+            detail,
+        } => {
+            store.add_composer_chip(kind.clone(), label, detail);
+            store.dismiss_composer_popup();
+        }
+        ComposerPopupCommit::AttachAsset { asset, local_path } => {
+            store.add_composer_asset_chip(asset, local_path.as_deref());
+            store.dismiss_composer_popup();
+        }
+        ComposerPopupCommit::SlashCommand { .. } => {}
+    }
+}
+
 /// Unified commit path for mouse click, `Enter`, and `Tab` on a composer popup item.
 pub(crate) fn commit_composer_popup_item(
     app_state: &Entity<AppState>,
@@ -567,36 +726,37 @@ pub(crate) fn commit_composer_popup_item(
 ) {
     let token_range = app_state.read(cx).store.composer_popup_token_range.clone();
     match &item.commit {
-        ComposerPopupCommit::AttachChip {
-            kind,
-            label,
-            detail,
-        } => {
+        ComposerPopupCommit::AttachChip { kind, .. } => {
             let fallback_ch = match kind {
                 ContextChipKind::Skill if item.primary.starts_with('/') => '/',
                 ContextChipKind::Skill => '$',
                 ContextChipKind::PullRequest => '#',
                 _ => '@',
             };
-            composer_input.update(cx, |i, cx| {
-                let cur = i.value().to_string();
-                if let Some(range) = token_range.as_ref().filter(|range| cur.get((*range).clone()).is_some()) {
-                    i.set_selected_range(range.clone(), cx);
-                    i.replace("", window, cx);
-                    i.focus_handle(cx).focus(window, cx);
-                } else {
-                    let expanded = super::expanded_paste_text(&i.content());
-                    let replaced = strip_active_trigger_token(&expanded, None, fallback_ch);
-                    set_textarea_value_and_focus_end(i, replaced, window, cx);
-                }
-            });
-            let chip_kind = kind.clone();
-            let chip_label = label.clone();
-            let chip_detail = detail.clone();
+            strip_trigger_from_composer_input(
+                composer_input,
+                token_range.as_ref(),
+                fallback_ch,
+                window,
+                cx,
+            );
+            let commit = item.commit.clone();
             app_state.update(cx, |s, cx| {
-                s.store
-                    .add_composer_chip(chip_kind, &chip_label, &chip_detail);
-                s.store.dismiss_composer_popup();
+                apply_chip_commit_to_store(&mut s.store, &commit);
+                cx.notify();
+            });
+        }
+        ComposerPopupCommit::AttachAsset { .. } => {
+            strip_trigger_from_composer_input(
+                composer_input,
+                token_range.as_ref(),
+                '@',
+                window,
+                cx,
+            );
+            let commit = item.commit.clone();
+            app_state.update(cx, |s, cx| {
+                apply_chip_commit_to_store(&mut s.store, &commit);
                 cx.notify();
             });
         }
@@ -835,3 +995,79 @@ pub(crate) fn handle_composer_popup_keystroke(
 #[cfg(test)]
 #[path = "popup_items_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod asset_mention_tests {
+    use std::sync::Arc;
+
+    use qioqio_assets::{AssetKind, AssetScope, AssetStore, NewAssetInput};
+
+    use super::*;
+    use crate::infra::logging::TracingRingBuffer;
+
+    fn test_store_with_assets(tmp: &tempfile::TempDir) -> DesktopStore {
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio"));
+        let mut store = DesktopStore::bootstrap(
+            rt,
+            tmp.path().join("desktop.toml"),
+            tmp.path().join("desktop.db"),
+            true,
+            TracingRingBuffer::new(),
+        );
+        store.assets.global_dir_override = Some(tmp.path().join("assets-global"));
+        store.assets.project_dir_override = Some(tmp.path().join("assets-project"));
+        store.assets.session_dir_override = Some(tmp.path().join("assets-session"));
+        store.workspace_files = vec!["src/assets_helper.rs".to_owned(), "src/main.rs".to_owned()];
+        store
+    }
+
+    #[test]
+    fn at_asset_filtering_prioritization_and_chip_creation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = test_store_with_assets(&tmp);
+
+        let img_src = tmp.path().join("arch.png");
+        std::fs::write(&img_src, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let sess_dir = store.resolved_asset_dir(AssetScope::Session).unwrap();
+        let sess_store = AssetStore::open(&sess_dir, AssetScope::Session).unwrap();
+        let img_rec = sess_store
+            .put(NewAssetInput::managed_blob_file(AssetKind::Image, "Architecture Diagram", &img_src))
+            .unwrap();
+
+        let proj_dir = store.resolved_asset_dir(AssetScope::Project).unwrap();
+        let proj_store = AssetStore::open(&proj_dir, AssetScope::Project).unwrap();
+        let mut doc_in = NewAssetInput::inline(AssetKind::Document, "API Contract", "GET /v1/health");
+        doc_in.tags = vec!["openapi".to_owned()];
+        let doc_rec = proj_store.put(doc_in).unwrap();
+
+        // `@asset` prioritizes assets ahead of matching workspace files (`assets_helper.rs`).
+        let prioritized = build_popup_items(&store, ComposerPopupKind::MentionFile, "asset", Locale::EnUs);
+        assert_eq!(prioritized.total_available, 4);
+        assert!(prioritized.items[0].id.starts_with("ma-"));
+        assert!(prioritized.items[1].id.starts_with("ma-"));
+        assert_eq!(prioritized.items[0].badge.as_deref(), Some("Asset · session"));
+        assert_eq!(prioritized.items[1].badge.as_deref(), Some("Asset · project"));
+
+        // `@asset:openapi` matches by tag and excludes non-matching assets/files.
+        let tagged = build_popup_items(&store, ComposerPopupKind::MentionFile, "asset:openapi", Locale::EnUs);
+        assert_eq!(tagged.items.len(), 1);
+        assert_eq!(tagged.items[0].id, format!("ma-{}", doc_rec.id));
+
+        // Selecting image asset with local path creates `ContextChipKind::Image`; document creates `ContextChipKind::Asset`.
+        let img_item = prioritized
+            .items
+            .iter()
+            .find(|i| i.id == format!("ma-{}", img_rec.id))
+            .expect("image asset item");
+        apply_chip_commit_to_store(&mut store, &img_item.commit);
+        apply_chip_commit_to_store(&mut store, &tagged.items[0].commit);
+
+        assert_eq!(store.composer_chips.len(), 2);
+        assert_eq!(store.composer_chips[0].kind, ContextChipKind::Image);
+        assert_eq!(store.composer_chips[0].label, "Architecture Diagram");
+        assert!(store.composer_chips[0].detail.contains("blobs"));
+        assert_eq!(store.composer_chips[1].kind, ContextChipKind::Asset);
+        assert_eq!(store.composer_chips[1].label, "API Contract");
+        assert!(store.composer_chips[1].detail.contains(&format!("project | document | {}", doc_rec.id)));
+    }
+}

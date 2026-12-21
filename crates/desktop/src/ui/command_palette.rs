@@ -57,6 +57,7 @@ enum QuickSearchAction {
     OpenSettings,
     OpenModulesSettings,
     OpenFactCloud,
+    OpenAssets,
     EnvSelfCheck,
     ToggleDiff,
     ToggleSummaryPanel,
@@ -373,6 +374,19 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         ),
         (
             QuickSearchEntry {
+                id: "act-assets".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Layers),
+                title: tr(locale, "Assets", "资产").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenAssets,
+            },
+            "assets files images documents blobs secret promote 资产 文件 图片 文档",
+            false,
+        ),
+        (
+            QuickSearchEntry {
                 id: "act-tree".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::GitBranch),
@@ -673,6 +687,13 @@ fn execute_quick_search_action(
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 s.store.open_fact_cloud_explorer(0.0);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenAssets => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.open_assets_explorer(timeline_scroll_y);
                 cx.notify();
             });
         }

@@ -82,7 +82,10 @@ pub fn render_sidebar(
     let pinned_open = store.pinned_group_open;
     let archived_open = store.archived_group_open;
     let active_thread_id =
-        if matches!(active_mode, PrimaryMode::Schedules | PrimaryMode::RemoteAccess) {
+        if matches!(
+            active_mode,
+            PrimaryMode::Schedules | PrimaryMode::RemoteAccess | PrimaryMode::Assets
+        ) {
             None
         } else {
             store.active_thread_id.clone()
@@ -169,6 +172,7 @@ pub fn render_sidebar(
     let st_back = app_state.clone();
     let st_fwd = app_state.clone();
     let st_new = app_state.clone();
+    let st_assets = app_state.clone();
     let st_schedules = app_state.clone();
     let st_set = app_state.clone();
     let st_search_top = app_state.clone();
@@ -409,6 +413,30 @@ pub fn render_sidebar(
                             )
                         })
                         .test_support(),
+                )
+                .child(
+                    crate::ui::controls::control_button("sb-assets", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)
+                    .w_full()
+                    .accessibility_label(tr(locale, "Assets", "资产"))
+                    .selected(active_mode == PrimaryMode::Assets)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2p5()
+                            .child(Icon::new(LucideIcon::Layers).size(palette.icon(15.5)))
+                            .child(inline_label(
+                                tr(locale, "Assets", "资产"),
+                                palette.fonts.sm,
+                                palette,
+                            )),
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_assets.update(cx, |s, cx| {
+                            s.store.open_assets_explorer(timeline_scroll_y);
+                            cx.notify();
+                        });
+                    }),
                 )
                 .child(
                     crate::ui::controls::control_button("sb-schedules", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)

@@ -205,6 +205,7 @@ impl PageMotion {
             PrimaryMode::Workspace
             | PrimaryMode::CallTrace
             | PrimaryMode::FactCloud
+            | PrimaryMode::Assets
             | PrimaryMode::RemoteAccess => {
                 Section::Root
             }

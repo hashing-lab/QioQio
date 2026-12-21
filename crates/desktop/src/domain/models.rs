@@ -653,6 +653,7 @@ pub enum ContextChipKind {
     PullRequest,
     Paste,
     Agent,
+    Asset,
 }
 
 /// Returns `true` when `path` has an image file extension natively renderable by GPUI `img(...)`.

@@ -509,6 +509,11 @@ impl UiDriver {
             }
             return;
         }
+        if mode == PrimaryMode::Assets {
+            self.navigate_rail(cx, PrimaryMode::Workspace);
+            self.click(cx, "sb-assets");
+            return;
+        }
         if mode == PrimaryMode::Schedules {
             self.navigate_rail(cx, PrimaryMode::Workspace);
             self.click(cx, "sb-schedules");
@@ -549,7 +554,8 @@ impl UiDriver {
             | PrimaryMode::CallTrace
             | PrimaryMode::Schedules
             | PrimaryMode::RemoteAccess
-            | PrimaryMode::FactCloud => {}
+            | PrimaryMode::FactCloud
+            | PrimaryMode::Assets => {}
         }
     }
 }

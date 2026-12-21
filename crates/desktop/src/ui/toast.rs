@@ -110,7 +110,8 @@ pub fn render_toast_stack(
         | PrimaryMode::CallTrace
         | PrimaryMode::Schedules
         | PrimaryMode::RemoteAccess
-        | PrimaryMode::FactCloud => stack
+        | PrimaryMode::FactCloud
+        | PrimaryMode::Assets => stack
             .right_4()
             .bottom_4()
             .items_end(),

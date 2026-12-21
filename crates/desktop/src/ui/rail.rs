@@ -94,7 +94,8 @@ pub fn render_primary_rail(
                             | PrimaryMode::CallTrace
                             | PrimaryMode::Schedules
                             | PrimaryMode::RemoteAccess
-                            | PrimaryMode::FactCloud => {}
+                            | PrimaryMode::FactCloud
+                            | PrimaryMode::Assets => {}
                         }
                     }
                     cx.notify();

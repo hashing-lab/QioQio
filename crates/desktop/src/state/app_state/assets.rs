@@ -1,0 +1,784 @@
+//! Live state & native SQLite operations for the 3-layer pure-Rust GPUI
+//! Asset Space Explorer (`PrimaryMode::Assets`) and Composer `@asset` mentions.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use qioqio_assets::{
+    AssetDetail, AssetKind, AssetQuery, AssetRecord, AssetScope, AssetSpacePaths, AssetStore,
+    NewAssetInput, Sensitivity, StorageMode,
+};
+
+use crate::domain::{ToastLevel, is_image_path};
+use crate::i18n::{Locale, tr};
+use crate::infra::git::resolve_existing_dir;
+
+use super::{DesktopStore, PrimaryMode};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssetViewMode {
+    #[default]
+    Card,
+    List,
+}
+
+impl AssetViewMode {
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Card => tr(locale, "Card", "卡片"),
+            Self::List => tr(locale, "List", "列表"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AssetSpaceState {
+    pub scope: AssetScope,
+    pub kind_filter: Option<AssetKind>,
+    pub view_mode: AssetViewMode,
+    pub search_query: String,
+    pub items: Vec<AssetRecord>,
+    pub selected_asset_id: Option<String>,
+    pub selected_detail: Option<AssetDetail>,
+    pub global_dir_override: Option<PathBuf>,
+    pub project_dir_override: Option<PathBuf>,
+    pub session_dir_override: Option<PathBuf>,
+    pub last_error: Option<String>,
+}
+
+impl Default for AssetSpaceState {
+    fn default() -> Self {
+        Self {
+            scope: AssetScope::Global,
+            kind_filter: None,
+            view_mode: AssetViewMode::Card,
+            search_query: String::new(),
+            items: Vec::new(),
+            selected_asset_id: None,
+            selected_detail: None,
+            global_dir_override: None,
+            project_dir_override: None,
+            session_dir_override: None,
+            last_error: None,
+        }
+    }
+}
+
+fn infer_asset_kind_from_path(path: &Path) -> AssetKind {
+    let path_str = path.display().to_string();
+    if is_image_path(&path_str) {
+        return AssetKind::Image;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("md" | "markdown" | "txt" | "pdf" | "rst" | "adoc" | "html" | "htm" | "doc" | "docx" | "rtf") => {
+            AssetKind::Document
+        }
+        _ => AssetKind::File,
+    }
+}
+
+fn infer_mime_type_from_path(path: &Path) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" | "rst" => "text/plain",
+        "json" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "pdf" => "application/pdf",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        _ => return None,
+    };
+    Some(mime.to_owned())
+}
+
+impl DesktopStore {
+    pub fn open_assets_explorer(&mut self, timeline_scroll_y: f32) {
+        self.refresh_assets_snapshot();
+        if self.primary_mode != PrimaryMode::Assets {
+            self.navigate_to_mode(PrimaryMode::Assets, timeline_scroll_y, false);
+        }
+    }
+
+    pub fn close_assets_explorer(&mut self) {
+        if self.primary_mode == PrimaryMode::Assets && self.navigate_page_back().is_none() {
+            self.primary_mode = PrimaryMode::Workspace;
+        }
+    }
+
+    pub fn set_assets_scope(&mut self, scope: AssetScope) {
+        if self.assets.scope != scope {
+            self.assets.scope = scope;
+            self.assets.selected_asset_id = None;
+            self.assets.selected_detail = None;
+        }
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_kind_filter(&mut self, kind: Option<AssetKind>) {
+        self.assets.kind_filter = kind;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_view_mode(&mut self, mode: AssetViewMode) {
+        self.assets.view_mode = mode;
+    }
+
+    pub fn set_assets_search_query(&mut self, query: impl Into<String>) {
+        self.assets.search_query = query.into();
+        self.refresh_assets_snapshot();
+    }
+
+    #[must_use]
+    pub fn resolved_asset_dir(&self, scope: AssetScope) -> Option<PathBuf> {
+        match scope {
+            AssetScope::Global => {
+                if let Some(ref dir) = self.assets.global_dir_override {
+                    return Some(dir.clone());
+                }
+            }
+            AssetScope::Project => {
+                if let Some(ref dir) = self.assets.project_dir_override {
+                    return Some(dir.clone());
+                }
+            }
+            AssetScope::Session => {
+                if let Some(ref dir) = self.assets.session_dir_override {
+                    return Some(dir.clone());
+                }
+            }
+        }
+
+        let active_proj = self.active_project();
+        let project_root = active_proj
+            .filter(|p| !p.is_remote())
+            .and_then(|p| resolve_existing_dir(&p.root_path));
+        let project_id = active_proj.map(|p| p.id.as_str());
+        let session_dir = self.active_thread_session_dir();
+
+        AssetSpacePaths::resolve(project_root.as_deref(), project_id, session_dir.as_deref())
+            .ok()
+            .and_then(|paths| paths.dir_for(scope).map(Path::to_path_buf))
+    }
+
+    #[must_use]
+    pub fn selected_asset_local_path(&self) -> Option<PathBuf> {
+        let detail = self.assets.selected_detail.as_ref()?;
+        if let Some(ref resolved) = detail.resolved_local_path {
+            return Some(resolved.clone());
+        }
+        let root = self.resolved_asset_dir(detail.asset.scope)?;
+        detail.asset.resolved_local_path(&root)
+    }
+
+    pub fn refresh_assets_snapshot(&mut self) {
+        let scope = self.assets.scope;
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            self.assets.items.clear();
+            self.assets.selected_detail = None;
+            self.assets.last_error = None;
+            return;
+        };
+        if !AssetSpacePaths::db_path(&dir).exists() {
+            self.assets.items.clear();
+            self.assets.selected_detail = None;
+            self.assets.last_error = None;
+            return;
+        }
+        let query = AssetQuery {
+            query: self.assets.search_query.clone(),
+            kind: self.assets.kind_filter,
+            status: None,
+            tags: Vec::new(),
+            sensitivity: None,
+            limit: 250,
+        };
+        match AssetStore::open(&dir, scope).and_then(|store| store.search(&query)) {
+            Ok(items) => {
+                self.assets.items = items;
+                self.assets.last_error = None;
+                let keep_id = self.assets.selected_asset_id.clone();
+                if let Some(id) = keep_id {
+                    self.select_asset(Some(id));
+                } else {
+                    self.assets.selected_detail = None;
+                }
+            }
+            Err(err) => {
+                self.assets.items.clear();
+                self.assets.selected_detail = None;
+                self.assets.last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn select_asset(&mut self, asset_id: Option<String>) {
+        self.assets.selected_asset_id = asset_id.clone();
+        let Some(id) = asset_id else {
+            self.assets.selected_detail = None;
+            return;
+        };
+        let scope = self.assets.scope;
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            self.assets.selected_detail = None;
+            return;
+        };
+        if !AssetSpacePaths::db_path(&dir).exists() {
+            self.assets.selected_detail = None;
+            return;
+        }
+        match AssetStore::open(&dir, scope).and_then(|store| store.get_detail(&id)) {
+            Ok(detail) => {
+                self.assets.selected_detail = Some(detail);
+                self.assets.last_error = None;
+            }
+            Err(err) => {
+                self.assets.selected_detail = None;
+                self.assets.last_error = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn import_local_asset(
+        &mut self,
+        path: &Path,
+        storage_mode: StorageMode,
+        sensitivity: Sensitivity,
+    ) -> Result<AssetRecord, String> {
+        let locale = self.active_locale();
+        let scope = self.assets.scope;
+        let Some(dir) = self.resolved_asset_dir(scope) else {
+            let msg = format!("no asset directory available for scope '{scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Asset import failed", "资产导入失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        };
+
+        let kind = infer_asset_kind_from_path(path);
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("imported-asset")
+            .to_owned();
+        let mime_type = infer_mime_type_from_path(path);
+
+        let mut input = match storage_mode {
+            StorageMode::ManagedBlob => NewAssetInput::managed_blob_file(kind, &title, path),
+            StorageMode::ExternalRef => NewAssetInput::external_ref(kind, &title, path),
+            StorageMode::Inline => {
+                let msg =
+                    "import_local_asset requires ManagedBlob or ExternalRef storage mode".to_owned();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Asset import failed", "资产导入失败"),
+                    Some(msg.clone()),
+                );
+                return Err(msg);
+            }
+        };
+        input.mime_type = mime_type;
+        input.sensitivity = sensitivity;
+
+        match AssetStore::open(&dir, scope).and_then(|store| store.put(input)) {
+            Ok(record) => {
+                self.assets.last_error = None;
+                self.assets.selected_asset_id = Some(record.id.clone());
+                self.refresh_assets_snapshot();
+                self.select_asset(Some(record.id.clone()));
+                self.push_toast(
+                    ToastLevel::Success,
+                    tr(locale, "Asset imported", "资产已导入"),
+                    Some(record.title.clone()),
+                );
+                Ok(record)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Asset import failed", "资产导入失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn promote_selected_asset(&mut self, target_scope: AssetScope) -> Result<AssetRecord, String> {
+        let locale = self.active_locale();
+        let source_scope = self.assets.scope;
+        let Some(asset_id) = self.assets.selected_asset_id.clone() else {
+            let msg = "no asset selected for promotion".to_owned();
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Asset promotion failed", "资产晋升失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        };
+
+        let Some(source_dir) = self.resolved_asset_dir(source_scope) else {
+            let msg = format!("no asset directory available for source scope '{source_scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Asset promotion failed", "资产晋升失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        };
+        if !AssetSpacePaths::db_path(&source_dir).exists() {
+            let msg = format!("asset store not initialized for scope '{source_scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Asset promotion failed", "资产晋升失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+
+        let source_store = match AssetStore::open(&source_dir, source_scope) {
+            Ok(store) => store,
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Asset promotion failed", "资产晋升失败"),
+                    Some(msg.clone()),
+                );
+                return Err(msg);
+            }
+        };
+
+        let asset = match self
+            .assets
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.asset.id == asset_id)
+            .map(|d| d.asset.clone())
+        {
+            Some(record) => record,
+            None => match source_store.get(&asset_id) {
+                Ok(record) => record,
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.assets.last_error = Some(msg.clone());
+                    self.push_toast(
+                        ToastLevel::Error,
+                        tr(locale, "Asset promotion failed", "资产晋升失败"),
+                        Some(msg.clone()),
+                    );
+                    return Err(msg);
+                }
+            },
+        };
+
+        // Hard UI/state-layer safety gate mirroring `AssetStore::promote_to`:
+        // Secret assets are strictly confined to their owning scope and never promoted.
+        if asset.sensitivity == Sensitivity::Secret {
+            let msg = format!(
+                "promotion of secret asset '{}' to '{}' is strictly forbidden",
+                asset.id,
+                target_scope.as_str()
+            );
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(
+                    locale,
+                    "Cannot promote secret asset",
+                    "禁止将敏感资产晋升到更高作用域",
+                ),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+
+        if !source_scope.can_promote_to(target_scope) {
+            let msg = format!(
+                "cannot promote asset '{}' from scope '{}' to '{}'",
+                asset.id, source_scope, target_scope
+            );
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Asset promotion failed", "资产晋升失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+
+        let Some(target_dir) = self.resolved_asset_dir(target_scope) else {
+            let msg = format!("no asset directory available for target scope '{target_scope}'");
+            self.assets.last_error = Some(msg.clone());
+            self.push_toast(
+                ToastLevel::Error,
+                tr(locale, "Asset promotion failed", "资产晋升失败"),
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        };
+
+        let res = AssetStore::open(&target_dir, target_scope)
+            .and_then(|target_store| source_store.promote_to(&asset.id, &target_store));
+        match res {
+            Ok(promoted) => {
+                self.assets.last_error = None;
+                self.push_toast(
+                    ToastLevel::Success,
+                    tr(locale, "Asset promoted", "资产已晋升"),
+                    Some(format!("{} -> {target_scope}", promoted.title)),
+                );
+                Ok(promoted)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.assets.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Asset promotion failed", "资产晋升失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn active_composer_asset_candidates(&self) -> Vec<(AssetScope, AssetRecord)> {
+        let mut out = Vec::new();
+        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+        for scope in [AssetScope::Session, AssetScope::Project, AssetScope::Global] {
+            let Some(dir) = self.resolved_asset_dir(scope) else {
+                continue;
+            };
+            let canonical_or_raw = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !seen_dirs.insert(canonical_or_raw) {
+                continue;
+            }
+            if !AssetSpacePaths::db_path(&dir).exists() {
+                continue;
+            }
+            if let Ok(store) = AssetStore::open(&dir, scope)
+                && let Ok(records) = store.list(None, None, 100)
+            {
+                for rec in records {
+                    out.push((scope, rec));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::domain::ContextChipKind;
+    use crate::infra::logging::TracingRingBuffer;
+    use qioqio_assets::{LinkAssetInput, LinkState};
+
+    fn test_store(temp: &tempfile::TempDir) -> DesktopStore {
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let cfg_path = temp.path().join("desktop.toml");
+        let db_path = temp.path().join("desktop.db");
+        let mut store = DesktopStore::bootstrap(rt, cfg_path, db_path, true, TracingRingBuffer::new());
+        store.assets.global_dir_override = Some(temp.path().join("assets-global"));
+        store.assets.project_dir_override = Some(temp.path().join("assets-project"));
+        store.assets.session_dir_override = Some(temp.path().join("assets-session"));
+        store
+    }
+
+    #[test]
+    fn three_layer_dir_overrides_and_default_resolution() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = test_store(&temp);
+
+        assert_eq!(
+            store.resolved_asset_dir(AssetScope::Global),
+            Some(temp.path().join("assets-global"))
+        );
+        assert_eq!(
+            store.resolved_asset_dir(AssetScope::Project),
+            Some(temp.path().join("assets-project"))
+        );
+        assert_eq!(
+            store.resolved_asset_dir(AssetScope::Session),
+            Some(temp.path().join("assets-session"))
+        );
+
+        // Clearing session override falls back to active thread's `<session_dir>/assets`
+        store.assets.session_dir_override = None;
+        let expected_session = store.active_thread_session_dir().map(|d| d.join("assets"));
+        assert_eq!(store.resolved_asset_dir(AssetScope::Session), expected_session);
+    }
+
+    #[test]
+    fn refresh_search_filter_and_clickable_link_selection() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = test_store(&temp);
+
+        let global_dir = store.resolved_asset_dir(AssetScope::Global).unwrap();
+        let asset_store = AssetStore::open(&global_dir, AssetScope::Global).unwrap();
+
+        let mut doc = NewAssetInput::inline(AssetKind::Document, "API Contract", "GET /v1/health");
+        doc.tags = vec!["api".to_owned(), "spec".to_owned()];
+        let doc_rec = asset_store.put(doc).unwrap();
+
+        let note = NewAssetInput::inline(AssetKind::Note, "Followup Note", "Verify schema");
+        let note_rec = asset_store.put(note).unwrap();
+
+        asset_store
+            .link(LinkAssetInput {
+                src_id: doc_rec.id.clone(),
+                rel: "documents".to_owned(),
+                dst_id: note_rec.id.clone(),
+                state: LinkState::Verified,
+                evidence_asset_id: None,
+                note: "linked".to_owned(),
+            })
+            .unwrap();
+
+        store.open_assets_explorer(0.0);
+        assert_eq!(store.primary_mode, PrimaryMode::Assets);
+        assert_eq!(store.assets.items.len(), 2);
+
+        // Kind filter
+        store.set_assets_kind_filter(Some(AssetKind::Document));
+        assert_eq!(store.assets.items.len(), 1);
+        assert_eq!(store.assets.items[0].id, doc_rec.id);
+
+        // Search filter
+        store.set_assets_kind_filter(None);
+        store.set_assets_search_query("Followup");
+        assert_eq!(store.assets.items.len(), 1);
+        assert_eq!(store.assets.items[0].id, note_rec.id);
+
+        // Clear search & select document, then follow outbound link to note
+        store.set_assets_search_query("");
+        store.select_asset(Some(doc_rec.id.clone()));
+        let detail = store.assets.selected_detail.as_ref().expect("doc detail");
+        assert_eq!(detail.outbound_links.len(), 1);
+        let linked_target = detail.outbound_links[0].dst_id.clone();
+        store.select_asset(Some(linked_target.clone()));
+        assert_eq!(store.assets.selected_asset_id.as_deref(), Some(linked_target.as_str()));
+        assert_eq!(
+            store.assets.selected_detail.as_ref().map(|d| d.asset.title.as_str()),
+            Some("Followup Note")
+        );
+
+        store.close_assets_explorer();
+        assert_eq!(store.primary_mode, PrimaryMode::Workspace);
+    }
+
+    #[test]
+    fn import_local_asset_managed_blob_and_external_ref() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = test_store(&temp);
+        store.set_assets_scope(AssetScope::Session);
+
+        let img_path = temp.path().join("diagram.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake-png").unwrap();
+        let doc_path = temp.path().join("notes.md");
+        std::fs::write(&doc_path, b"# Architecture Notes\nHello\n").unwrap();
+
+        let blob_rec = store
+            .import_local_asset(&img_path, StorageMode::ManagedBlob, Sensitivity::Normal)
+            .expect("import managed_blob");
+        assert_eq!(blob_rec.kind, AssetKind::Image);
+        assert_eq!(blob_rec.storage_mode, StorageMode::ManagedBlob);
+        assert_eq!(blob_rec.mime_type.as_deref(), Some("image/png"));
+        let local_blob = store.selected_asset_local_path().expect("managed blob local path");
+        assert!(local_blob.is_file());
+        assert_ne!(local_blob, img_path);
+
+        let ext_rec = store
+            .import_local_asset(&doc_path, StorageMode::ExternalRef, Sensitivity::Secret)
+            .expect("import external_ref");
+        assert_eq!(ext_rec.kind, AssetKind::Document);
+        assert_eq!(ext_rec.storage_mode, StorageMode::ExternalRef);
+        assert_eq!(ext_rec.sensitivity, Sensitivity::Secret);
+        let local_ext = store.selected_asset_local_path().expect("external_ref local path");
+        assert_eq!(local_ext, std::fs::canonicalize(&doc_path).unwrap());
+    }
+
+    #[test]
+    fn promote_selected_asset_blocks_secret_and_allows_normal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = test_store(&temp);
+        store.set_assets_scope(AssetScope::Session);
+
+        let secret_file = temp.path().join("token.txt");
+        std::fs::write(&secret_file, b"ephemeral-secret").unwrap();
+        let secret_rec = store
+            .import_local_asset(&secret_file, StorageMode::ManagedBlob, Sensitivity::Secret)
+            .expect("import secret");
+
+        let err = store
+            .promote_selected_asset(AssetScope::Project)
+            .expect_err("secret promotion must fail");
+        assert!(err.contains("forbidden"));
+        assert!(store.assets.last_error.as_deref().is_some_and(|e| e.contains("forbidden")));
+
+        let proj_dir = store.resolved_asset_dir(AssetScope::Project).unwrap();
+        assert!(
+            !AssetSpacePaths::db_path(&proj_dir).exists(),
+            "project DB must not even be created when secret promotion is blocked"
+        );
+
+        let normal_file = temp.path().join("report.md");
+        std::fs::write(&normal_file, b"shareable finding").unwrap();
+        let _normal_rec = store
+            .import_local_asset(&normal_file, StorageMode::ManagedBlob, Sensitivity::Normal)
+            .expect("import normal");
+
+        let promoted = store
+            .promote_selected_asset(AssetScope::Project)
+            .expect("normal promotion succeeds");
+        assert_eq!(promoted.scope, AssetScope::Project);
+        assert_eq!(promoted.title, "report.md");
+        assert!(store.assets.last_error.is_none());
+
+        // Verify project store has promoted normal asset and NOT secret asset
+        let proj_store = AssetStore::open(&proj_dir, AssetScope::Project).unwrap();
+        let proj_items = proj_store.list(None, None, 20).unwrap();
+        assert_eq!(proj_items.len(), 1);
+        assert_eq!(proj_items[0].title, "report.md");
+        assert!(proj_store.get(&secret_rec.id).is_err());
+    }
+
+    #[test]
+    fn active_composer_asset_candidates_aggregates_three_scopes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&temp);
+
+        let global_dir = store.resolved_asset_dir(AssetScope::Global).unwrap();
+        let proj_dir = store.resolved_asset_dir(AssetScope::Project).unwrap();
+        let sess_dir = store.resolved_asset_dir(AssetScope::Session).unwrap();
+
+        AssetStore::open(&global_dir, AssetScope::Global)
+            .unwrap()
+            .put(NewAssetInput::inline(AssetKind::Note, "Global Guideline", "g"))
+            .unwrap();
+        AssetStore::open(&proj_dir, AssetScope::Project)
+            .unwrap()
+            .put(NewAssetInput::inline(AssetKind::Document, "Project Spec", "p"))
+            .unwrap();
+        AssetStore::open(&sess_dir, AssetScope::Session)
+            .unwrap()
+            .put(NewAssetInput::inline(AssetKind::Snippet, "Session Snippet", "s"))
+            .unwrap();
+
+        let candidates = store.active_composer_asset_candidates();
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].0, AssetScope::Session);
+        assert_eq!(candidates[0].1.title, "Session Snippet");
+        assert_eq!(candidates[1].0, AssetScope::Project);
+        assert_eq!(candidates[1].1.title, "Project Spec");
+        assert_eq!(candidates[2].0, AssetScope::Global);
+        assert_eq!(candidates[2].1.title, "Global Guideline");
+    }
+
+    #[test]
+    fn composer_asset_chip_attachment_and_submission_headers() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = test_store(&temp);
+        store.set_assets_scope(AssetScope::Session);
+
+        let img_path = temp.path().join("arch.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let img_rec = store
+            .import_local_asset(&img_path, StorageMode::ManagedBlob, Sensitivity::Normal)
+            .expect("import image");
+        let img_local = store.selected_asset_local_path();
+        assert!(img_local.is_some());
+
+        let doc_path = temp.path().join("design.md");
+        std::fs::write(&doc_path, b"# Design\n").unwrap();
+        let doc_rec = store
+            .import_local_asset(&doc_path, StorageMode::ExternalRef, Sensitivity::Normal)
+            .expect("import doc");
+        let doc_local = store.selected_asset_local_path();
+
+        let second_img_path = temp.path().join("snapshot.png");
+        std::fs::write(&second_img_path, b"\x89PNG\r\n\x1a\nother").unwrap();
+
+        store.add_composer_asset_chip(&img_rec, img_local.as_deref());
+        // Re-adding the same asset is deduplicated by detail path.
+        store.add_composer_asset_chip(&img_rec, img_local.as_deref());
+        store.add_composer_asset_chip(&doc_rec, doc_local.as_deref());
+        // Also attach a distinct image-backed ContextChipKind::Asset explicitly to verify Asset image header branch.
+        store.add_composer_chip(
+            ContextChipKind::Asset,
+            "snapshot.png",
+            second_img_path.to_str().unwrap(),
+        );
+        assert_eq!(store.composer_chips.len(), 3);
+        assert_eq!(store.composer_chips[0].kind, ContextChipKind::Image);
+        assert_eq!(store.composer_chips[1].kind, ContextChipKind::Asset);
+        assert_eq!(store.composer_chips[2].kind, ContextChipKind::Asset);
+
+        let (tid, _turn_id, prompt) = store
+            .submit_composer_text("Inspect these assets")
+            .expect("submit composer");
+        assert!(prompt.contains("Image arch.png ("));
+        assert!(prompt.contains("@asset:design.md (session | document | "));
+        assert!(prompt.contains("Image snapshot.png ("));
+
+        // Ensure prepare_turn_for_thread_with_chips uses the same header rules.
+        if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+            t.status = crate::domain::SessionStatus::Idle;
+        }
+        let queued_chips = vec![
+            crate::domain::ContextChip {
+                id: "c1".to_owned(),
+                kind: ContextChipKind::Asset,
+                label: "spec.md".to_owned(),
+                detail: "global | document | a1 | path: /tmp/spec.md".to_owned(),
+            },
+            crate::domain::ContextChip {
+                id: "c2".to_owned(),
+                kind: ContextChipKind::Asset,
+                label: "plot.png".to_owned(),
+                detail: "/tmp/plot.png".to_owned(),
+            },
+        ];
+        let (_, _, prep_prompt) = store
+            .prepare_turn_for_thread_with_chips(&tid, "Follow up", queued_chips)
+            .expect("prepare ok")
+            .expect("dispatched");
+        assert!(prep_prompt.contains("@asset:spec.md (global | document | a1 | path: /tmp/spec.md)"));
+        assert!(prep_prompt.contains("Image plot.png (/tmp/plot.png)"));
+    }
+}

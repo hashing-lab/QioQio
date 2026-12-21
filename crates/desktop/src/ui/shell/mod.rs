@@ -33,8 +33,8 @@ use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::window_drag::use_unified_top_titlebar;
 use crate::ui::workspace_views::{
-    WorkspaceViewInputs, render_fact_cloud_explorer_view, render_remote_access_view,
-    render_resources_view, render_settings_view,
+    WorkspaceViewInputs, render_assets_explorer_view, render_fact_cloud_explorer_view,
+    render_remote_access_view, render_resources_view, render_settings_view,
 };
 
 mod bindings;
@@ -144,6 +144,7 @@ pub struct DesktopShell {
     trace_search_input: Entity<InputState>,
     fact_cloud_search_input: Entity<InputState>,
     fact_cloud_version_input: Entity<InputState>,
+    assets_search_input: Entity<InputState>,
     summary_quick_add_input: Entity<InputState>,
     schedule_title_input: Entity<InputState>,
     schedule_trigger_input: Entity<InputState>,
@@ -258,6 +259,11 @@ impl DesktopShell {
     #[must_use]
     pub fn new_branch_input(&self) -> Entity<InputState> {
         self.new_branch_input.clone()
+    }
+
+    #[must_use]
+    pub fn assets_search_input(&self) -> Entity<InputState> {
+        self.assets_search_input.clone()
     }
 }
 
@@ -686,6 +692,13 @@ impl Render for DesktopShell {
                 &self.fact_cloud_version_input,
                 &self.composer_input,
                 &palette,
+                cx,
+            ),
+            PrimaryMode::Assets => render_assets_explorer_view(
+                &self.app_state,
+                &self.assets_search_input,
+                &palette,
+                window,
                 cx,
             ),
         };

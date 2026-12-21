@@ -1,0 +1,494 @@
+//! Headless GPUI UI interaction & layout tests for the pure-Rust native
+//! 3-layer Asset Space Explorer (`PrimaryMode::Assets`) and Composer `@asset` mentions.
+//!
+//! Run with:
+//! ```bash
+//! cargo test --locked -p qioqio-desktop --test ui_assets
+//! ```
+
+mod ui_harness;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, ElementId, TestAppContext};
+use qioqio_assets::{
+    AssetKind, AssetScope, AssetSpacePaths, AssetStore, LinkAssetInput, LinkState, NewAssetInput,
+    Sensitivity, StorageMode,
+};
+use serde_json::json;
+
+use qioqio_desktop::domain::{ContextChipKind, ThemePreference};
+use qioqio_desktop::state::{AssetViewMode, PrimaryMode};
+
+use ui_harness::UiDriver;
+
+/// Generates a valid uncompressed RGBA PNG of `(width, height)` for GPUI image decode & sniff tests.
+fn make_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: [u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(payload);
+        let mut crc_in = Vec::with_capacity(4 + payload.len());
+        crc_in.extend_from_slice(&kind);
+        crc_in.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+    }
+
+    let mut row = Vec::with_capacity(1 + (width as usize) * 4);
+    row.push(0);
+    for _ in 0..width {
+        row.extend_from_slice(&rgba);
+    }
+    let mut raw = Vec::with_capacity(row.len() * (height as usize));
+    for _ in 0..height {
+        raw.extend_from_slice(&row);
+    }
+
+    let mut zlib = vec![0x78, 0x01];
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let is_final = offset + chunk_len == raw.len();
+        zlib.push(if is_final { 0x01 } else { 0x00 });
+        let len16 = chunk_len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in &raw {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, *b"IHDR", &ihdr);
+    push_chunk(&mut png, *b"IDAT", &zlib);
+    push_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+struct SeededScopeDirs {
+    global_dir: std::path::PathBuf,
+    project_dir: std::path::PathBuf,
+    session_dir: std::path::PathBuf,
+}
+
+fn configure_isolated_asset_scopes(ui: &UiDriver, cx: &mut TestAppContext, root: &Path) -> SeededScopeDirs {
+    let dirs = SeededScopeDirs {
+        global_dir: root.join("assets-global"),
+        project_dir: root.join("assets-project"),
+        session_dir: root.join("assets-session"),
+    };
+    ui.store_update(cx, |s| {
+        s.assets.global_dir_override = Some(dirs.global_dir.clone());
+        s.assets.project_dir_override = Some(dirs.project_dir.clone());
+        s.assets.session_dir_override = Some(dirs.session_dir.clone());
+    });
+    dirs
+}
+
+#[gpui_kit::test]
+fn ui_assets_navigation_themes_scopes_filters_fts5_search_and_view_toggle(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let global_store = AssetStore::open(&dirs.global_dir, AssetScope::Global).unwrap();
+    let project_store = AssetStore::open(&dirs.project_dir, AssetScope::Project).unwrap();
+    let session_store = AssetStore::open(&dirs.session_dir, AssetScope::Session).unwrap();
+
+    let mut g_doc = NewAssetInput::inline(
+        AssetKind::Document,
+        "Global Architecture Guide",
+        "Layered workspace architecture specification",
+    );
+    g_doc.summary = "Canonical workspace architecture guide.".to_owned();
+    g_doc.tags = vec!["arch".to_owned(), "global".to_owned()];
+    let g_doc_rec = global_store.put(g_doc).unwrap();
+
+    let mut g_ent = NewAssetInput::inline(
+        AssetKind::Entity,
+        "Payment Gateway Service",
+        "entity: payments-v2",
+    );
+    g_ent.tags = vec!["service".to_owned()];
+    let g_ent_rec = global_store.put(g_ent).unwrap();
+
+    let mut g_snip = NewAssetInput::inline(
+        AssetKind::Snippet,
+        "WAL Pragma Snippet",
+        "PRAGMA journal_mode = WAL;",
+    );
+    g_snip.tags = vec!["sqlite".to_owned()];
+    let g_snip_rec = global_store.put(g_snip).unwrap();
+
+    let mut g_img = NewAssetInput::managed_blob_bytes(
+        AssetKind::Image,
+        "Topology Diagram",
+        make_solid_png(64, 48, [0x32, 0x6D, 0xA0, 0xFF]),
+    );
+    g_img.mime_type = Some("image/png".to_owned());
+    let g_img_rec = global_store.put(g_img).unwrap();
+
+    let p_rec = project_store
+        .put(NewAssetInput::inline(
+            AssetKind::Document,
+            "Project API Schema",
+            "openapi: 3.1.0",
+        ))
+        .unwrap();
+
+    let s_rec = session_store
+        .put(NewAssetInput::inline(
+            AssetKind::Note,
+            "Session Debug Scratchpad",
+            "ephemeral findings",
+        ))
+        .unwrap();
+
+    // 1. Click sidebar "sb-assets" -> enters PrimaryMode::Assets
+    ui.assert_visible(cx, "sb-assets");
+    ui.click(cx, "sb-assets");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Assets);
+    ui.assert_visible(cx, "assets-explorer-root");
+    ui.assert_visible(cx, "assets-card-grid");
+
+    // 2. Render cleanly across all 3 brand theme families (Cream, Midnight, Light, Night/Dark)
+    for theme in [
+        ThemePreference::QioQioCream,
+        ThemePreference::QioQioMidnight,
+        ThemePreference::Light,
+        ThemePreference::Dark,
+    ] {
+        ui.store_update(cx, |s| {
+            s.set_theme_mode(theme);
+        });
+        ui.assert_visible(cx, "assets-explorer-root");
+        ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", g_doc_rec.id).into()));
+    }
+
+    // 3. Switch scopes: Global -> Project -> Session -> Global
+    ui.click(cx, "assets-scope-project");
+    assert_eq!(ui.store_read(cx, |s| s.assets.scope), AssetScope::Project);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", p_rec.id).into()));
+    ui.assert_absent(cx, ElementId::Name(format!("asset-card-{}", g_doc_rec.id).into()));
+
+    ui.click(cx, "assets-scope-session");
+    assert_eq!(ui.store_read(cx, |s| s.assets.scope), AssetScope::Session);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", s_rec.id).into()));
+    ui.assert_absent(cx, ElementId::Name(format!("asset-card-{}", p_rec.id).into()));
+
+    ui.click(cx, "assets-scope-global");
+    assert_eq!(ui.store_read(cx, |s| s.assets.scope), AssetScope::Global);
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 4);
+
+    // 4. Kind filter pills (Image, Document, Entity, Snippet, All)
+    ui.click(cx, "assets-kind-image");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", g_img_rec.id).into()));
+
+    ui.click(cx, "assets-kind-document");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", g_doc_rec.id).into()));
+
+    ui.click(cx, "assets-kind-entity");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", g_ent_rec.id).into()));
+
+    ui.click(cx, "assets-kind-snippet");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", g_snip_rec.id).into()));
+
+    ui.click(cx, "assets-kind-all");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 4);
+
+    // 5. FTS5 search via assets_search_input (focus + keyboard input fires InputEvent::Change)
+    let shell = ui.shell.clone();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let inp = shell.read(cx).assets_search_input();
+        inp.update(cx, |i, cx| {
+            i.focus(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("focus assets search input");
+    ui.input(cx, "journal_mode");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    assert_eq!(ui.store_read(cx, |s| s.assets.items[0].id.clone()), g_snip_rec.id);
+
+    // Reset filters clears both search and kind
+    ui.click(cx, "assets-reset-filters");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 4);
+
+    // 6. Toggle Card / List dual view
+    ui.click(cx, "assets-view-list");
+    assert_eq!(ui.store_read(cx, |s| s.assets.view_mode), AssetViewMode::List);
+    ui.assert_visible(cx, "assets-list-view");
+    ui.assert_visible(cx, ElementId::Name(format!("asset-row-{}", g_doc_rec.id).into()));
+
+    ui.click(cx, "assets-view-card");
+    assert_eq!(ui.store_read(cx, |s| s.assets.view_mode), AssetViewMode::Card);
+    ui.assert_visible(cx, "assets-card-grid");
+
+    // 7. Back button returns to Workspace
+    ui.click(cx, "assets-nav-back");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+}
+
+#[gpui_kit::test]
+fn ui_assets_detail_drawer_renders_image_markdown_attrs_and_clickable_links(
+    cx: &mut TestAppContext,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let store = AssetStore::open(&dirs.global_dir, AssetScope::Global).unwrap();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("resolution".to_owned(), json!("120x80"));
+    attrs.insert("owner".to_owned(), json!("platform-team"));
+
+    let mut img_in = NewAssetInput::managed_blob_bytes(
+        AssetKind::Image,
+        "System Architecture PNG",
+        make_solid_png(120, 80, [0x24, 0x68, 0xA8, 0xFF]),
+    );
+    img_in.mime_type = Some("image/png".to_owned());
+    img_in.summary = "## Overview\n\nRendered **architecture** diagram with `QioQio` storage layers.".to_owned();
+    img_in.attrs_json = attrs;
+    img_in.tags = vec!["diagram".to_owned(), "png".to_owned()];
+    let img_rec = store.put(img_in).unwrap();
+
+    let mut doc_in = NewAssetInput::inline(
+        AssetKind::Document,
+        "Design Spec Markdown",
+        "Line 1: Asset Space specification\nLine 2: WAL + FTS5",
+    );
+    doc_in.summary = "Detailed specification referenced by the architecture diagram.".to_owned();
+    let doc_rec = store.put(doc_in).unwrap();
+
+    let link = store
+        .link(LinkAssetInput {
+            src_id: img_rec.id.clone(),
+            rel: "documents".to_owned(),
+            dst_id: doc_rec.id.clone(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: "Verified design diagram link".to_owned(),
+        })
+        .unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", img_rec.id).into()));
+
+    // Image preview, Markdown summary, and (after scrolling drawer) attrs table & outbound link visible
+    ui.assert_visible(cx, "assets-detail-drawer");
+    ui.assert_visible(cx, "assets-drawer-image-preview");
+    ui.assert_visible(cx, "assets-drawer-summary-md");
+    ui.scroll(cx, "assets-detail-drawer", -360.0);
+    ui.assert_visible(cx, "assets-drawer-attrs-table");
+    ui.assert_visible(cx, "assets-drawer-links");
+    let out_link_id = ElementId::Name(format!("assets-link-out-{}", link.id).into());
+    ui.assert_visible(cx, out_link_id.clone());
+
+    // Clicking the linked asset switches selected_asset_id directly to the linked document
+    ui.click(cx, out_link_id);
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.selected_asset_id.clone()).as_deref(),
+        Some(doc_rec.id.as_str())
+    );
+    ui.scroll(cx, "assets-detail-drawer", 360.0);
+    ui.assert_visible(cx, "assets-drawer-excerpt");
+    ui.assert_visible(cx, ElementId::Name(format!("assets-link-in-{}", link.id).into()));
+
+    // Closing drawer clears detail panel
+    ui.click(cx, "assets-drawer-close");
+    ui.assert_absent(cx, "assets-detail-drawer");
+}
+
+#[gpui_kit::test]
+fn ui_assets_import_modes_and_secret_promotion_gate(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    // Prepare local files on disk
+    let png_path = tmp.path().join("snapshot.png");
+    std::fs::write(&png_path, make_solid_png(48, 32, [0x44, 0x99, 0x77, 0xFF])).unwrap();
+    let ext_doc_path = tmp.path().join("external-notes.md");
+    std::fs::write(&ext_doc_path, "# External Reference\nTracked on disk.\n").unwrap();
+    let secret_path = tmp.path().join("ephemeral-creds.txt");
+    std::fs::write(&secret_path, "API_SECRET=do-not-promote\n").unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+    assert_eq!(ui.store_read(cx, |s| s.assets.scope), AssetScope::Session);
+
+    // Toggle import mode UI button (`Copy Blob` <-> `Link Ref`) cleanly
+    ui.assert_visible(cx, "assets-import-mode-toggle");
+    ui.click(cx, "assets-import-mode-toggle");
+    ui.click(cx, "assets-import-mode-toggle");
+
+    // 1. Import ManagedBlob image + ExternalRef document
+    let blob_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&png_path, StorageMode::ManagedBlob, Sensitivity::Normal)
+            .expect("import managed blob")
+    });
+    assert_eq!(blob_rec.storage_mode, StorageMode::ManagedBlob);
+    assert_eq!(blob_rec.kind, AssetKind::Image);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", blob_rec.id).into()));
+    ui.assert_visible(cx, "assets-drawer-image-preview");
+
+    let ext_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&ext_doc_path, StorageMode::ExternalRef, Sensitivity::Normal)
+            .expect("import external ref")
+    });
+    assert_eq!(ext_rec.storage_mode, StorageMode::ExternalRef);
+    assert_eq!(ext_rec.kind, AssetKind::Document);
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", ext_rec.id).into()));
+
+    // 2. Import Sensitivity::Secret asset into Session -> Promote is disabled & blocked
+    let secret_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&secret_path, StorageMode::ManagedBlob, Sensitivity::Secret)
+            .expect("import secret")
+    });
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", secret_rec.id).into()));
+    ui.assert_visible(cx, "assets-drawer-promote");
+
+    // Attempting to click disabled Promote button must NOT create project DB or promote secret
+    ui.click(cx, "assets-drawer-promote");
+    assert!(
+        !AssetSpacePaths::db_path(&dirs.project_dir).exists(),
+        "clicking disabled Promote on a secret asset must never touch project store"
+    );
+    // Direct store call is also blocked at Rust layer
+    let err = ui
+        .store_update(cx, |s| s.promote_selected_asset(AssetScope::Project))
+        .expect_err("secret promotion must fail in DesktopStore");
+    assert!(err.contains("forbidden"));
+    assert!(!AssetSpacePaths::db_path(&dirs.project_dir).exists());
+
+    // 3. Select Normal asset in Session -> click Promote -> promotes to Project -> then Global
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", blob_rec.id).into()));
+    ui.click(cx, "assets-drawer-promote");
+
+    let project_store = AssetStore::open(&dirs.project_dir, AssetScope::Project).unwrap();
+    let proj_items = project_store.list(None, None, 20).unwrap();
+    assert_eq!(proj_items.len(), 1);
+    assert_eq!(proj_items[0].title, "snapshot.png");
+    assert!(project_store.get(&secret_rec.id).is_err());
+
+    // Switch to Project scope, select promoted item, click Promote -> promotes to Global
+    ui.click(cx, "assets-scope-project");
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", proj_items[0].id).into()));
+    ui.click(cx, "assets-drawer-promote");
+
+    let global_store = AssetStore::open(&dirs.global_dir, AssetScope::Global).unwrap();
+    let global_items = global_store.list(None, None, 20).unwrap();
+    assert_eq!(global_items.len(), 1);
+    assert_eq!(global_items[0].title, "snapshot.png");
+    assert!(global_store.get(&secret_rec.id).is_err());
+}
+
+#[gpui_kit::test]
+fn ui_assets_insert_into_chat_and_composer_asset_mention(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let session_store = AssetStore::open(&dirs.session_dir, AssetScope::Session).unwrap();
+    let mut doc_in = NewAssetInput::inline(
+        AssetKind::Document,
+        "Runbook Spec",
+        "Step 1: Verify health endpoint",
+    );
+    doc_in.summary = "Service runbook document".to_owned();
+    doc_in.tags = vec!["runbook".to_owned()];
+    let doc_rec = session_store.put(doc_in).unwrap();
+
+    let mut img_in = NewAssetInput::managed_blob_bytes(
+        AssetKind::Image,
+        "Flamegraph Capture",
+        make_solid_png(32, 32, [0xCC, 0x55, 0x22, 0xFF]),
+    );
+    img_in.mime_type = Some("image/png".to_owned());
+    img_in.summary = "CPU flamegraph".to_owned();
+    let img_rec = session_store.put(img_in).unwrap();
+
+    // 1. Insert Reference into Chat from Detail Drawer
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", doc_rec.id).into()));
+    ui.assert_visible(cx, "assets-drawer-insert-chat");
+    ui.click(cx, "assets-drawer-insert-chat");
+
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    let chips_after_insert = ui.store_read(cx, |s| s.composer_chips.clone());
+    assert_eq!(chips_after_insert.len(), 1);
+    assert_eq!(chips_after_insert[0].kind, ContextChipKind::Asset);
+    assert_eq!(chips_after_insert[0].label, "Runbook Spec");
+    ui.assert_visible(
+        cx,
+        ElementId::Name(format!("cmp-att-{}", chips_after_insert[0].id).into()),
+    );
+
+    // Clear chips and test Composer `@asset` mention popup + click attachment
+    ui.store_update(cx, |s| {
+        s.composer_chips.clear();
+    });
+
+    ui.focus_composer(cx);
+    ui.input(cx, "Inspect @asset");
+    ui.assert_visible(cx, "composer-autocomplete-popup");
+    let doc_popup_id = ElementId::Name(format!("ma-{}", doc_rec.id).into());
+    let img_popup_id = ElementId::Name(format!("ma-{}", img_rec.id).into());
+    ui.assert_visible(cx, doc_popup_id.clone());
+    ui.assert_visible(cx, img_popup_id.clone());
+
+    // Click document asset mention -> attaches structured ContextChipKind::Asset handle
+    ui.click(cx, doc_popup_id);
+    ui.assert_absent(cx, "composer-autocomplete-popup");
+
+    // Mention image asset via `@asset flame` -> click -> attaches ContextChipKind::Image
+    ui.focus_composer(cx);
+    ui.input(cx, " and @asset:Flame");
+    ui.assert_visible(cx, "composer-autocomplete-popup");
+    ui.assert_visible(cx, img_popup_id.clone());
+    ui.click(cx, img_popup_id);
+    ui.assert_absent(cx, "composer-autocomplete-popup");
+
+    let chips = ui.store_read(cx, |s| s.composer_chips.clone());
+    assert_eq!(chips.len(), 2);
+    assert_eq!(chips[0].kind, ContextChipKind::Asset);
+    assert_eq!(chips[0].label, "Runbook Spec");
+    assert!(chips[0].detail.contains(&doc_rec.id));
+    assert_eq!(chips[1].kind, ContextChipKind::Image);
+    assert_eq!(chips[1].label, "Flamegraph Capture");
+
+    let (_, _, prompt) = ui.store_update(cx, |s| {
+        s.submit_composer_text("Compare these")
+            .expect("submit composer with asset chips")
+    });
+    assert!(prompt.contains("@asset:Runbook Spec (session | document | "));
+    assert!(prompt.contains("Image Flamegraph Capture ("));
+}

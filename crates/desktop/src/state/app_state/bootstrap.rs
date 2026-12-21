@@ -44,6 +44,7 @@ impl DesktopStore {
             "resources" => PrimaryMode::Resources,
             "integrations" => PrimaryMode::Integrations,
             "settings" => PrimaryMode::Settings,
+            "assets" => PrimaryMode::Assets,
             _ => PrimaryMode::Workspace,
         };
         let initial_resources_tab = match std::env::var("QIOQIO_DESKTOP_RESOURCES_TAB")
@@ -507,6 +508,7 @@ impl DesktopStore {
             runtime_consistency_details_open: false,
             resolved_harness_bin_override: None,
             fact_cloud: FactCloudExplorerState::default(),
+            assets: AssetSpaceState::default(),
         };
         store.deduplicate_empty_draft_threads();
         store.hydrate_projects_from_profile_toml();

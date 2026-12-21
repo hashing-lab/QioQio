@@ -210,6 +210,7 @@ impl ModulePreset {
                 module_id != "m08_clean_critic"
                     && module_id != "m14_frontier_ledger"
                     && module_id != "m15_fact_cloud"
+                    && module_id != "m16_asset_space"
             }
             Self::Full => module_id != "m14_frontier_ledger",
             Self::SafetyOnly => {
@@ -727,6 +728,19 @@ pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
         desc_zh: "跨会话领域无关事实库、反假证伪边界、前置关系图与脱敏 OpenFact Pack 导入导出",
         detail_en: "Local-first SQLite WAL + Contentless FTS5 fact cloud with logical Vault isolation, explainable ScoreBreakdown ranking, and portable pack sharing.",
         detail_zh: "基于本地 SQLite WAL + Contentless FTS5 的长期研究事实库，支持 Vault 隔离、可解释排序拆解、反假证伪门禁与确定性脱敏导出分享。",
+        durability: ModuleDurability::Capability,
+        kv_impact: ModuleKvImpact::ResetPrefix,
+        default_enabled: false,
+    },
+    ModuleSpec {
+        code: "M16",
+        id: "m16_asset_space",
+        title_en: "Asset Space",
+        title_zh: "通用资产空间",
+        desc_en: "3-layer scoped asset store, deduplicated blobs, link matrix & secret isolation",
+        desc_zh: "三层作用域资产库、SHA-256 去重存储、关系矩阵与密钥隔离",
+        detail_en: "Local-first SQLite WAL + Contentless FTS5 asset space across Global, Project, and Session scopes with progressive read handles and hard secret-promotion enforcement.",
+        detail_zh: "基于本地 SQLite WAL + Contentless FTS5 的三层资产空间（Global / Project / Session），支持去重二进制存储、渐进式读取句柄与敏感资产跨层晋升硬隔离。",
         durability: ModuleDurability::Capability,
         kv_impact: ModuleKvImpact::ResetPrefix,
         default_enabled: false,

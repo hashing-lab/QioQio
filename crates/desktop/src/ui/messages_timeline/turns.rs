@@ -170,8 +170,11 @@ pub(super) fn render_user_message(
                                 resolved.as_deref(),
                                 chip,
                             );
-                            let can_preview = matches!(chip.kind, ContextChipKind::File)
-                                || resolved.is_some();
+                            let can_preview = match chip.kind {
+                                ContextChipKind::File => true,
+                                ContextChipKind::Asset if resolved.is_some() => true,
+                                _ => resolved.is_some(),
+                            };
                             h_flex()
                                 .id(ElementId::Name(format!("usr-att-{id}-{}", chip.id).into()))
                                 .items_center()

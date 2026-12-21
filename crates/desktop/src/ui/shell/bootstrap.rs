@@ -237,6 +237,13 @@ impl DesktopShell {
                 "目标版本（触发漂移预警）",
             ))
         });
+        let assets_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search assets by title, summary, tags, or attributes...",
+                "按标题、摘要、标签或属性搜索资产…",
+            ))
+        });
         let summary_quick_add_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -551,6 +558,20 @@ impl DesktopShell {
                 }
             },
         ));
+        let st_assets_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &assets_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let q = input.read(cx).value().to_string();
+                    st_assets_search.update(cx, |s, cx| {
+                        s.store.set_assets_search_query(q);
+                        cx.notify();
+                    });
+                }
+            },
+        ));
 
         let st_sum_add = app_state.clone();
         subs.push(cx.subscribe_in(
@@ -678,6 +699,7 @@ impl DesktopShell {
             trace_search_input,
             fact_cloud_search_input,
             fact_cloud_version_input,
+            assets_search_input,
             summary_quick_add_input,
             schedule_title_input,
             schedule_trigger_input,
