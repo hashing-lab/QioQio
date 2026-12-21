@@ -8,17 +8,18 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, div, px,
+    AnyElement, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Styled as _, div, px,
 };
 
 use crate::domain::{
     MemberPrivateTurn, TimelineItem, ToolStatus, TurnSegment, WorkLogEntry,
 };
 use crate::i18n::{Locale, tr};
-use crate::state::sanitize_thinking_text;
+use crate::state::{AppState, sanitize_thinking_text};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{empty_state, inline_label, style_surface_card};
+use crate::ui::messages_timeline::render_selectable_markdown_chunk_with_citations;
 
 /// Projected public turn belonging to the inspected Room member.
 pub(super) struct ProjectedMemberTurn {
@@ -309,6 +310,7 @@ fn render_scope_pill(label: &'static str, highlight: bool, palette: &DesktopPale
 /// - Private DM & steer turns (never shown in the main public room timeline)
 /// - Any standalone `recent_tools` entries not yet bound to a turn
 pub(super) fn render_member_trace_children(
+    app_state: &Entity<AppState>,
     public_turns: &[ProjectedMemberTurn],
     private_turns: &[MemberPrivateTurn],
     recent_tools: &[WorkLogEntry],
@@ -368,9 +370,17 @@ pub(super) fn render_member_trace_children(
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(palette.fonts.xs)
-                    .text_color(palette.text_primary)
-                    .child(turn.markdown.trim().to_owned()),
+                    .child(render_selectable_markdown_chunk_with_citations(
+                        app_state,
+                        &format!("room-insp-pub-md-{}", turn.id),
+                        turn.markdown.trim().to_owned(),
+                        0,
+                        palette.fonts.xs,
+                        palette.text_primary,
+                        gpui_kit::relative(1.55),
+                        palette,
+                        locale,
+                    )),
             );
         }
         children.push(card.test_support().into_any_element());
@@ -499,9 +509,17 @@ pub(super) fn render_member_trace_children(
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(palette.fonts.xs)
-                    .text_color(palette.text_primary)
-                    .child(dm.markdown.trim().to_owned()),
+                    .child(render_selectable_markdown_chunk_with_citations(
+                        app_state,
+                        &format!("room-insp-dm-md-{}", dm.id),
+                        dm.markdown.trim().to_owned(),
+                        0,
+                        palette.fonts.xs,
+                        palette.text_primary,
+                        gpui_kit::relative(1.55),
+                        palette,
+                        locale,
+                    )),
             );
         }
 

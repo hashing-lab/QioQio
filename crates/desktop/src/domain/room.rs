@@ -226,15 +226,16 @@ impl RoomConfig {
     }
 
     /// Resolves the default room target when a user message contains no explicit `@handle`:
-    /// `Lead > default_target_member_id > first participant`.
+    /// `default_target_member_id > Lead > first participant`.
+    ///
+    /// Assigning a Room Lead updates `default_target_member_id` to the Lead automatically, while
+    /// switching the default routing target later preserves the Lead's orchestration role.
     #[must_use]
     pub fn default_target(&self) -> Option<&RoomParticipant> {
-        self.lead()
-            .or_else(|| {
-                self.default_target_member_id
-                    .as_deref()
-                    .and_then(|id| self.participant(id))
-            })
+        self.default_target_member_id
+            .as_deref()
+            .and_then(|id| self.participant(id))
+            .or_else(|| self.lead())
             .or_else(|| self.participants.first())
     }
 }

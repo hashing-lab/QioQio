@@ -113,6 +113,15 @@ impl DesktopStore {
                                 .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
                             collapse_active_thinking(thinking, segments, think_ms);
                             collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
+                            let starting_new_md_seg =
+                                !matches!(segments.last(), Some(TurnSegment::Markdown { .. }));
+                            if starting_new_md_seg
+                                && !markdown.is_empty()
+                                && !markdown.ends_with('\n')
+                                && !chunk.starts_with('\n')
+                            {
+                                markdown.push_str("\n\n");
+                            }
                             markdown.push_str(&chunk);
                             append_markdown_segment(segments, &chunk);
                             *tokens_out += (chunk.len() / 4).max(1) as u64;

@@ -100,6 +100,7 @@ struct RoomShared {
     members_index: StdRwLock<Vec<RoomMemberSpec>>,
     default_target_member_id: AsyncMutex<Option<String>>,
     pending_approvals: Arc<StdMutex<HashMap<String, PendingReply>>>,
+    host_nonce: String,
     turn_seq: AtomicU64,
     room_dispatcher: OnceLock<Arc<dyn RoomMemberDispatcher>>,
 }
@@ -121,7 +122,7 @@ impl RoomShared {
             .collect();
         let slug = clean.trim_matches('-');
         let slug = if slug.is_empty() { "member" } else { slug };
-        format!("turn-{slug}-{seq}")
+        format!("turn-{slug}-{}-{seq}", self.host_nonce)
     }
 
     pub(super) async fn roster_snapshot(&self) -> Vec<RoomMemberSpec> {
@@ -364,10 +365,21 @@ pub(super) async fn serve_room(
     let mut member_order = Vec::new();
     for spec in &initial_members {
         if !members_map.contains_key(&spec.id) {
-            members_map.insert(spec.id.clone(), Arc::new(MemberSlot::new(spec.clone())));
+            let last_seen = feed_store.last_seq_for_member(&spec.id);
+            members_map.insert(
+                spec.id.clone(),
+                Arc::new(MemberSlot::with_last_seen_seq(spec.clone(), last_seen)),
+            );
             member_order.push(spec.id.clone());
         }
     }
+
+    let host_nonce: String = SessionId::new()
+        .as_str()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
 
     let shared = Arc::new(RoomShared {
         workdir,
@@ -387,6 +399,7 @@ pub(super) async fn serve_room(
         members_index: StdRwLock::new(initial_members.clone()),
         default_target_member_id: AsyncMutex::new(default_target_member_id),
         pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+        host_nonce,
         turn_seq: AtomicU64::new(0),
         room_dispatcher: OnceLock::new(),
     });

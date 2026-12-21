@@ -35,6 +35,9 @@ pub fn is_plan_excluded_tool(name: &str) -> bool {
 pub struct PlanModePlugin {
     meta: PluginMetadata,
     active: AtomicBool,
+    /// When `true`, enforces read-only tool masking & blocking without prompting the agent to
+    /// produce a `/approve` plan or auto-persisting every reply into `core:plan`.
+    read_only_only: AtomicBool,
     turn_plan_written: StdMutex<HashSet<(SessionId, String)>>,
 }
 
@@ -55,6 +58,7 @@ impl PlanModePlugin {
                 description: "Enforces read-only Plan Mode tool masking, fail-closed write blocking, and core:plan blackboard persistence.".to_owned(),
             },
             active: AtomicBool::new(false),
+            read_only_only: AtomicBool::new(false),
             turn_plan_written: StdMutex::new(HashSet::new()),
         }
     }
@@ -65,6 +69,14 @@ impl PlanModePlugin {
 
     pub fn set_active(&self, active: bool) {
         self.active.store(active, Ordering::Release);
+    }
+
+    pub fn is_read_only_only(&self) -> bool {
+        self.read_only_only.load(Ordering::Acquire)
+    }
+
+    pub fn set_read_only_only(&self, read_only_only: bool) {
+        self.read_only_only.store(read_only_only, Ordering::Release);
     }
 
     fn mark_turn_plan_written(&self, session_id: &SessionId, agent_id: &AgentId) {
@@ -136,12 +148,12 @@ impl HarnessPlugin for PlanModePlugin {
             .iter()
             .position(|m| m.role != Role::System)
             .unwrap_or(model_ctx.messages.len());
-        model_ctx.messages.insert(
-            insert_idx,
-            ChatMessage::system(
-                "[Plan Mode (Read-Only)] Mutating and execution tools (write, edit, bash_pty, code_mode, bb_delete) are masked and blocked. Perform read-only inspection only and respond with a concrete step-by-step plan (persisted to core:plan pending /approve).",
-            ),
-        );
+        let prompt = if self.is_read_only_only() {
+            "[Read-Only Mode] Mutating and execution tools (write, edit, apply_patch, bash_pty, mux_session, code_mode, bb_delete) are masked and blocked. Perform read-only inspection and analysis only."
+        } else {
+            "[Plan Mode (Read-Only)] Mutating and execution tools (write, edit, bash_pty, code_mode, bb_delete) are masked and blocked. Perform read-only inspection only and respond with a concrete step-by-step plan (persisted to core:plan pending /approve)."
+        };
+        model_ctx.messages.insert(insert_idx, ChatMessage::system(prompt));
 
         Ok(HookDecision::Continue)
     }
@@ -180,10 +192,17 @@ impl HarnessPlugin for PlanModePlugin {
                     },
                 ))
                 .await;
-            return Ok(ToolOutput::err(format!(
-                "Tool '{}' is blocked in Plan Mode (read-only). Output your plan and wait for /approve before executing writes.",
-                call.name
-            )));
+            return Ok(ToolOutput::err(if self.is_read_only_only() {
+                format!(
+                    "Tool '{}' is blocked because this member is running in read-only mode.",
+                    call.name
+                )
+            } else {
+                format!(
+                    "Tool '{}' is blocked in Plan Mode (read-only). Output your plan and wait for /approve before executing writes.",
+                    call.name
+                )
+            }));
         }
 
         if self.is_active()
@@ -197,7 +216,7 @@ impl HarnessPlugin for PlanModePlugin {
     }
 
     async fn on_stop(&self, ctx: &PluginContext, stop_ctx: &StopContext) -> CoreResult<HookDecision> {
-        if !self.is_active() {
+        if !self.is_active() || self.is_read_only_only() {
             return Ok(HookDecision::Continue);
         }
 

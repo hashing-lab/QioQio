@@ -564,13 +564,20 @@ impl ActorState {
         match observation {
             SessionObservation::Persisted(env) => self.handle_observed_event(env),
             SessionObservation::ModelStream { request_id, update } => {
-                if let Some(update) = self.stream_previews.redact(
-                    &request_id,
-                    update,
-                    &self.secret_redactor,
-                    self.safety_guard.as_ref().map(|guard| guard.redactor()),
-                ).await {
-                    self.emit(ControllerEvent::ModelStream { request_id, update });
+                for update in self
+                    .stream_previews
+                    .redact(
+                        &request_id,
+                        update,
+                        &self.secret_redactor,
+                        self.safety_guard.as_ref().map(|guard| guard.redactor()),
+                    )
+                    .await
+                {
+                    self.emit(ControllerEvent::ModelStream {
+                        request_id: request_id.clone(),
+                        update,
+                    });
                 }
                 false
             }

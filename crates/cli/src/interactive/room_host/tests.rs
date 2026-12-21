@@ -105,6 +105,9 @@ fn feed_store_appends_reloads_tolerating_truncated_tail_and_builds_sliding_delta
 
     let reloaded = RoomFeedStore::open(feed_path).unwrap();
     assert_eq!(reloaded.latest_seq(), 3);
+    assert_eq!(reloaded.last_seq_for_member("m-coder"), 2);
+    assert_eq!(reloaded.last_seq_for_member("m-reviewer"), 3);
+    assert_eq!(reloaded.last_seq_for_member("m-unknown"), 0);
 
     // Exclude m-coder: sees seq 1 and seq 3 only.
     let delta = reloaded

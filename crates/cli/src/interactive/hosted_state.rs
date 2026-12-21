@@ -19,6 +19,9 @@ pub(crate) struct HostedSessionOptions {
     pub work_mode: LocalWorkMode,
     pub previous_scenario: Option<String>,
     pub profiles: BTreeMap<String, ProfileConfig>,
+    /// True for read-only Room members (e.g. `@reviewer`): blocks mutating tools without turning
+    /// every reply into a `core:plan` pending approval on the shared blackboard.
+    pub read_only_only: bool,
 }
 
 /// Written by the current events.jsonl owner. Frontends cannot apply a scenario by changing

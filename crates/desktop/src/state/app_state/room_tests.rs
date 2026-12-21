@@ -215,7 +215,7 @@ fn single_agent_smooth_promotion_and_collaborate_pending_agent_switch() {
 }
 
 #[test]
-fn default_room_target_prefers_lead_then_explicit_default_then_first() {
+fn default_room_target_prefers_explicit_default_then_lead_then_first_without_clearing_lead() {
     let mut store = test_store();
     let tid = store.create_thread(None, Some("Routing room".into()));
     store
@@ -237,29 +237,43 @@ fn default_room_target_prefers_lead_then_explicit_default_then_first() {
         Some("reviewer")
     );
 
-    // Setting a Lead overrides explicit default_target_member_id (`Lead > default > first`).
+    // Setting a Lead automatically selects that Lead as default target.
     store
         .set_room_lead(&tid, Some("member-builder"))
         .expect("set lead");
-    store
-        .set_default_room_target(&tid, Some("member-reviewer"))
-        .expect("set default while lead active");
     assert_eq!(
         store.default_room_target(&tid).map(|p| p.handle.as_str()),
         Some("builder")
     );
 
-    // Clearing Lead falls back to explicit default_target_member_id (reviewer).
-    store.set_room_lead(&tid, None).expect("clear lead");
+    // Switching default routing target preserves Lead role intact!
+    store
+        .set_default_room_target(&tid, Some("member-reviewer"))
+        .expect("set explicit default while lead active");
     assert_eq!(
         store.default_room_target(&tid).map(|p| p.handle.as_str()),
         Some("reviewer")
     );
+    let lead_after = store
+        .threads
+        .iter()
+        .find(|t| t.id == tid)
+        .and_then(|t| t.room_config.as_ref())
+        .and_then(RoomConfig::lead)
+        .map(|p| p.handle.as_str());
+    assert_eq!(lead_after, Some("builder"));
 
-    // Clearing explicit default falls back to first participant (builder).
+    // Clearing explicit default falls back to active Lead (builder).
     store
         .set_default_room_target(&tid, None)
-        .expect("clear default");
+        .expect("clear explicit default");
+    assert_eq!(
+        store.default_room_target(&tid).map(|p| p.handle.as_str()),
+        Some("builder")
+    );
+
+    // Clearing Lead falls back to first participant (builder).
+    store.set_room_lead(&tid, None).expect("clear lead");
     assert_eq!(
         store.default_room_target(&tid).map(|p| p.handle.as_str()),
         Some("builder")
@@ -655,4 +669,112 @@ fn private_dm_streams_thinking_and_reply_into_inspector_without_polluting_main_t
     assert_eq!(view.private_turns[0].user_prompt, "Check edge cases quietly");
     assert!(view.private_turns[0].thinking.contains("Inspecting private constraints"));
     assert_eq!(view.private_turns[0].markdown, "Private answer here.");
+}
+
+#[test]
+fn colliding_legacy_turn_id_never_hijacks_completed_historical_turn() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Restart resilience".into()));
+    store.apply_team_preset(&tid, "dev-squad").expect("preset");
+    let (handle, _rx) = LiveTurnHandle::for_test_room("room-host-r1");
+    store.local_sessions.insert(tid.clone(), handle);
+
+    // Historical turn 1 ("hi" -> "Hello from lead") already completed.
+    store.timelines.entry(tid.clone()).or_default().push(TimelineItem::UserMessage {
+        id: "u-1".into(),
+        text: "hi".into(),
+        chips: Vec::new(),
+        timestamp: "11:01".into(),
+        target_member_handles: vec!["lead".into()],
+    });
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-r1".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-lead".into(),
+            handle: "lead".into(),
+            turn_id: "turn-lead-1".into(),
+            request_id: "req-1".into(),
+            task_worktree: None,
+            private: false,
+        },
+    });
+    store.apply_live_turn_event(
+        decode_room_member_stream(&tid, "turn-lead-1", &json!({"type": "text_delta", "delta": "Hello from lead"}))
+            .unwrap(),
+    );
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-r1".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-lead".into(),
+            handle: "lead".into(),
+            turn_id: "turn-lead-1".into(),
+            final_text: "Hello from lead".into(),
+            tokens_in: 10,
+            tokens_out: 5,
+            error: None,
+            task_worktree: None,
+            private: false,
+        },
+    });
+
+    // User sends a second message; simulate a legacy host emitting the same `turn-lead-1`.
+    store.timelines.entry(tid.clone()).or_default().push(TimelineItem::UserMessage {
+        id: "u-2".into(),
+        text: "What did everyone say?".into(),
+        chips: Vec::new(),
+        timestamp: "11:46".into(),
+        target_member_handles: vec!["lead".into()],
+    });
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-r1".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-lead".into(),
+            handle: "lead".into(),
+            turn_id: "turn-lead-1".into(),
+            request_id: "req-2".into(),
+            task_worktree: None,
+            private: false,
+        },
+    });
+    store.apply_live_turn_event(
+        decode_room_member_stream(
+            &tid,
+            "turn-lead-1",
+            &json!({"type": "text_delta", "delta": "Fresh reply at bottom"}),
+        )
+        .unwrap(),
+    );
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-r1".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-lead".into(),
+            handle: "lead".into(),
+            turn_id: "turn-lead-1".into(),
+            final_text: "Fresh reply at bottom".into(),
+            tokens_in: 20,
+            tokens_out: 10,
+            error: None,
+            task_worktree: None,
+            private: false,
+        },
+    });
+
+    let tl = store.timelines.get(&tid).expect("timeline");
+    assert_eq!(tl.len(), 4, "must append new turn after u-2 instead of mutating turn 1");
+    match &tl[1] {
+        TimelineItem::AssistantTurn { markdown, .. } => {
+            assert_eq!(markdown, "Hello from lead");
+        }
+        other => panic!("expected historical AssistantTurn at pos 1, got {other:?}"),
+    }
+    match &tl[3] {
+        TimelineItem::AssistantTurn { markdown, .. } => {
+            assert_eq!(markdown, "Fresh reply at bottom");
+        }
+        other => panic!("expected new AssistantTurn at pos 3, got {other:?}"),
+    }
 }

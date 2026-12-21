@@ -611,6 +611,7 @@ pub fn render_room_member_inspector(
                                 )),
                         )
                         .children(render_member_trace_children(
+                            app_state,
                             &public_turns,
                             &private_turns,
                             &recent_tools,

@@ -57,9 +57,13 @@ pub(super) struct MemberSlot {
 
 impl MemberSlot {
     pub(super) fn new(spec: RoomMemberSpec) -> Self {
+        Self::with_last_seen_seq(spec, 0)
+    }
+
+    pub(super) fn with_last_seen_seq(spec: RoomMemberSpec, last_seen_seq: u64) -> Self {
         Self {
             spec: StdRwLock::new(spec),
-            last_seen_seq: AtomicU64::new(0),
+            last_seen_seq: AtomicU64::new(last_seen_seq),
             runtime_generation: AtomicU64::new(0),
             exec_lock: AsyncMutex::new(()),
             runtime: AsyncMutex::new(None),

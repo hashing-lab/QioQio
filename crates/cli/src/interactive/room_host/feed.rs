@@ -77,6 +77,16 @@ impl RoomFeedStore {
         self.entries.last().map_or(0, |entry| entry.seq)
     }
 
+    /// Returns the highest public feed `seq` already authored by `member_id`, used on Room Host
+    /// restart so returning members do not get re-fed historical messages they already answered.
+    pub(super) fn last_seq_for_member(&self, member_id: &str) -> u64 {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.member_id.as_deref() == Some(member_id))
+            .map_or(0, |entry| entry.seq)
+    }
+
     pub(super) fn append(
         &mut self,
         kind: RoomFeedKind,

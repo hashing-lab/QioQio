@@ -69,6 +69,7 @@ pub(super) async fn serve(
         work_mode: start.work_mode,
         previous_scenario: start.previous_scenario,
         profiles,
+        read_only_only: false,
     };
     let (controller, events, hitl) = spawn_hosted_controller(config, options, hosted).await?;
     let switch = controller

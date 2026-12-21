@@ -129,7 +129,28 @@ impl DesktopStore {
         view.active_turn_id = Some(turn_id.clone());
 
         let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
-        if !timeline.iter().any(|item| item.id() == turn_id) {
+        // Guard against any legacy/colliding turn_id: never splice a newly started turn onto a
+        // previously completed historical AssistantTurn.
+        let mut already_streaming = false;
+        let mut archived_collision_seq = 0usize;
+        for item in timeline.iter_mut() {
+            if let TimelineItem::AssistantTurn {
+                id, is_streaming, ..
+            } = item
+                && *id == turn_id
+            {
+                if *is_streaming {
+                    already_streaming = true;
+                } else {
+                    archived_collision_seq += 1;
+                    *id = format!(
+                        "{turn_id}-prev-{archived_collision_seq}-{}",
+                        &Uuid::new_v4().simple().to_string()[..6]
+                    );
+                }
+            }
+        }
+        if !already_streaming {
             timeline.push(TimelineItem::AssistantTurn {
                 id: turn_id.clone(),
                 model_id,

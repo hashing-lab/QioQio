@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use qioqio_core::{
-    BlackboardEntry, BlackboardQuery, BlackboardStore, EventId, EventPayload, ExecutorKindTag,
-    SteeringMessage,
+    BlackboardEntry, BlackboardOp, BlackboardQuery, BlackboardStore, EventId, EventPayload,
+    ExecutorKindTag, SteeringMessage,
 };
 use qioqio_daemon::local_session::{
     LocalSessionOutput, LocalWorkMode, RoomMemberSpec, RoomMemberState,
@@ -194,13 +194,23 @@ pub(super) async fn execute_native_member_turn(
                         }
                     }
                     ControllerEvent::EventObserved(env) => {
-                        if let EventPayload::BlackboardMutation { ref key, .. } = env.payload {
-                            mirror_blackboard_key(
-                                native.controller.blackboard().as_ref(),
-                                shared.blackboard.as_ref(),
-                                key,
-                            )
-                            .await;
+                        if let EventPayload::BlackboardMutation {
+                            ref key,
+                            op,
+                            ref author,
+                            ..
+                        } = env.payload
+                        {
+                            if op == BlackboardOp::Delete {
+                                let _ = shared.blackboard.delete(key, author).await;
+                            } else {
+                                mirror_blackboard_key(
+                                    native.controller.blackboard().as_ref(),
+                                    shared.blackboard.as_ref(),
+                                    key,
+                                )
+                                .await;
+                            }
                         }
                         emit_observed_event_stream(
                             shared,
@@ -282,6 +292,7 @@ async fn spawn_native_member(
         work_mode: effective_work_mode,
         previous_scenario: shared.previous_scenario.clone(),
         profiles: member_profiles,
+        read_only_only: spec.read_only && shared.work_mode != LocalWorkMode::Plan,
     };
 
     let (controller, events, hitl) = spawn_hosted_controller(cfg, opts, hosted).await?;

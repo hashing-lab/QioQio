@@ -86,11 +86,11 @@ impl NativeStreamObserver {
             match ev {
                 LoopEvent::Observation(Some(obs)) => match *obs {
                     SessionObservation::ModelStream { request_id, update } => {
-                        if let Some(update) = previews
+                        for update in previews
                             .redact(&request_id, update, redactor, Some(safety_redactor))
                             .await
                         {
-                            emit(request_id, update)?;
+                            emit(request_id.clone(), update)?;
                         }
                     }
                     SessionObservation::Persisted(env) => {

@@ -332,6 +332,9 @@ async fn spawn_controller_with_role_llms(
     };
 
     let plan_plugin = Arc::new(PlanModePlugin::new());
+    let read_only_only = hosted_options
+        .as_ref()
+        .is_some_and(|hosted| hosted.read_only_only);
     let interaction_mode = hosted_options.as_ref().map_or_else(
         || saved_cli.as_ref().and_then(|saved| saved.mode.as_deref())
             .and_then(InteractionMode::parse)
@@ -341,7 +344,8 @@ async fn spawn_controller_with_role_llms(
     let pre_plan_mode = saved_cli.as_ref().and_then(|saved| saved.pre_plan_mode.as_deref())
         .and_then(InteractionMode::parse)
         .unwrap_or_else(|| InteractionMode::from_scenario_id(&profile.scenario.id));
-    plan_plugin.set_active(interaction_mode == InteractionMode::PlanMode);
+    plan_plugin.set_read_only_only(read_only_only);
+    plan_plugin.set_active(interaction_mode == InteractionMode::PlanMode || read_only_only);
     let assembled = assemble_plugins_and_tools_with_handles(
         &profile,
         &workspace_root,

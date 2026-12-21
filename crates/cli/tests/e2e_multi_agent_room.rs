@@ -497,3 +497,131 @@ async fn room_lead_dispatches_named_member_via_m11_dual_tier_bridge() {
     assert_eq!(closing.last().unwrap()["type"], "local_done");
     let _ = proc.finish_and_assert_ok().await;
 }
+
+#[tokio::test]
+async fn room_host_restart_generates_unique_turn_ids_and_readonly_member_skips_core_plan() {
+    let ws = RoomWorkspace::new("restart-readonly");
+    let script1 = ws.write_script(
+        "mock1.json",
+        vec![
+            mock_response("lead", "LEAD_FIRST_REPLY", Vec::new()),
+            mock_response("reviewer", "REVIEWER_CASUAL_REPLY", Vec::new()),
+        ],
+    );
+    let script2 = ws.write_script(
+        "mock2.json",
+        vec![mock_response("lead", "LEAD_AFTER_RESTART", Vec::new())],
+    );
+
+    let mut reviewer = member_spec("m-reviewer", "reviewer", false);
+    reviewer.read_only = true;
+    let members = vec![member_spec("m-lead", "lead", true), reviewer];
+
+    // Session 1: @lead speaks, then read-only @reviewer speaks.
+    let mut proc1 = RoomProcess::spawn(&ws, &script1, 0).await;
+    proc1
+        .send_json(&LocalSessionStart {
+            work_mode: LocalWorkMode::Act,
+            previous_scenario: None,
+            action: LocalSessionAction::RoomSession {
+                members: members.clone(),
+                default_target_member_id: Some("m-lead".to_owned()),
+            },
+        })
+        .await;
+    let _ = proc1.next_frame().await.expect("RoomReady 1");
+
+    proc1
+        .send_json(&LocalSessionInput::RoomSend {
+            request_id: "r1".to_owned(),
+            prompt: "hello lead".to_owned(),
+            target_member_ids: vec!["m-lead".to_owned()],
+            isolation: RoomTaskIsolation::Shared,
+            task_label: None,
+            private: false,
+        })
+        .await;
+    let lead1_frames = proc1
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-lead")
+        .await;
+    let lead1_turn_id = lead1_frames.last().unwrap()["turn_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    proc1
+        .send_json(&LocalSessionInput::RoomSend {
+            request_id: "r2".to_owned(),
+            prompt: "@reviewer are you idle?".to_owned(),
+            target_member_ids: vec!["m-reviewer".to_owned()],
+            isolation: RoomTaskIsolation::Shared,
+            task_label: None,
+            private: false,
+        })
+        .await;
+    let rev_frames = proc1
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-reviewer")
+        .await;
+    assert!(rev_frames.last().unwrap()["error"].is_null());
+
+    proc1.send_json(&LocalSessionInput::RoomClose).await;
+    let _ = proc1.read_until(|f| f["type"] == "local_done").await;
+    let _ = proc1.finish_and_assert_ok().await;
+
+    // Session 2 (Room Host restart on same session_dir): @lead must receive a distinct turn_id,
+    // must NOT see spurious `core:plan` from read-only @reviewer, and must NOT be re-fed seq 1.
+    let mut proc2 = RoomProcess::spawn(&ws, &script2, 0).await;
+    proc2
+        .send_json(&LocalSessionStart {
+            work_mode: LocalWorkMode::Act,
+            previous_scenario: None,
+            action: LocalSessionAction::RoomSession {
+                members,
+                default_target_member_id: Some("m-lead".to_owned()),
+            },
+        })
+        .await;
+    let ready2 = proc2.next_frame().await.expect("RoomReady 2");
+    assert_eq!(ready2["latest_seq"], 4);
+
+    proc2
+        .send_json(&LocalSessionInput::RoomSend {
+            request_id: "r3".to_owned(),
+            prompt: "what did reviewer say?".to_owned(),
+            target_member_ids: vec!["m-lead".to_owned()],
+            isolation: RoomTaskIsolation::Shared,
+            task_label: None,
+            private: false,
+        })
+        .await;
+    let lead2_frames = proc2
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-lead")
+        .await;
+    let lead2_turn_id = lead2_frames.last().unwrap()["turn_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        lead1_turn_id, lead2_turn_id,
+        "restarted Room Host must never reuse turn_id '{lead1_turn_id}'"
+    );
+
+    proc2.send_json(&LocalSessionInput::RoomClose).await;
+    let _ = proc2.read_until(|f| f["type"] == "local_done").await;
+    let _ = proc2.finish_and_assert_ok().await;
+
+    let lead_log = std::fs::read_to_string(ws.session().join("members/m-lead/events.jsonl"))
+        .expect("lead events.jsonl");
+    assert!(
+        lead_log.contains("REVIEWER_CASUAL_REPLY"),
+        "lead should see reviewer reply in delta after restart"
+    );
+    assert!(
+        !lead_log.contains("core:plan"),
+        "read-only reviewer casual reply must NOT pollute shared blackboard with core:plan: {lead_log}"
+    );
+    assert!(
+        !lead_log.contains("[#1 user -> @lead]: hello lead"),
+        "lead must NOT be re-fed seq 1 it already answered before restart: {lead_log}"
+    );
+}

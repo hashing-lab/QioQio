@@ -164,7 +164,6 @@ pub fn build_room_target_popover(
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let current_default_id = cfg.default_target().map(|p| p.id.clone());
-            let has_lead = cfg.lead().is_some();
             motion::animate_popover_for(
                 style_floating_bubble(
                     v_flex()
@@ -201,9 +200,6 @@ pub fn build_room_target_popover(
                                 &palette,
                                 move |window, cx| {
                                     st.update(cx, |s, cx| {
-                                        if has_lead {
-                                            let _ = s.store.set_room_lead(&tid, None);
-                                        }
                                         let _ = s.store.set_default_room_target(&tid, Some(&mid));
                                         cx.notify();
                                     });

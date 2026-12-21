@@ -233,13 +233,25 @@ fn composer_room_controls_at_autocomplete_and_nonblocking_busy_steer(cx: &mut Te
     driver.assert_visible(cx, "cmp-room-target-btn");
     driver.assert_visible(cx, "cmp-room-worktree-toggle");
 
-    // Changing default routing target via popover updates `default_room_target`.
+    // Changing default routing target via popover updates `default_room_target` WITHOUT clearing Lead!
     driver.click(cx, "cmp-room-target-btn");
     driver.assert_visible(cx, "pop-room-target-member-coder");
     driver.click(cx, "pop-room-target-member-coder");
     assert_eq!(
         driver.store_read(cx, |s| s.default_room_target(&tid).map(|p| p.handle.clone())),
         Some("coder".to_owned())
+    );
+    assert_eq!(
+        driver.store_read(cx, |s| {
+            s.threads
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.room_config.as_ref())
+                .and_then(|c| c.lead())
+                .map(|p| p.handle.clone())
+        }),
+        Some("lead".to_owned()),
+        "switching default routing target must preserve @lead's Lead role"
     );
 
     // Toggling Worktree isolation updates `room_next_isolation`.

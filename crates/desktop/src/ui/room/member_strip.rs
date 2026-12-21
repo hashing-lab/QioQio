@@ -96,14 +96,13 @@ fn build_member_context_menu(
                 });
             },
         )
-        .when(!is_default_target && !was_lead, |menu| {
+        .when(!is_default_target, |menu| {
             menu.item(
                 "set-default",
                 tr(locale, "Set as default target", "设为默认回复成员"),
                 Some(LucideIcon::AtSign),
                 move |_, cx| {
                     st_default.update(cx, |s, cx| {
-                        let _ = s.store.set_room_lead(&tid_default, None);
                         let _ = s
                             .store
                             .set_default_room_target(&tid_default, Some(&mid_default));
