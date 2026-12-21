@@ -95,17 +95,14 @@ pub(crate) fn search_asset_hits(
     let raw_q = query.query.trim();
 
     if raw_q.is_empty() {
-        let candidates = load_filtered_assets(conn, query, lim * 4)?;
-        let mut hits: Vec<AssetSearchHit> = candidates
+        let candidates = load_filtered_assets(conn, query, lim)?;
+        let hits: Vec<AssetSearchHit> = candidates
             .into_iter()
-            .filter(|a| matches_tags(&a.tags, &query.tags))
-            .take(lim)
             .map(|asset| AssetSearchHit {
                 asset,
                 bm25_rank: None,
             })
             .collect();
-        hits.truncate(lim);
         return Ok(hits);
     }
 
@@ -424,6 +421,16 @@ fn load_filtered_assets(
     if let Some(sens) = query.sensitivity {
         clauses.push("sensitivity = ?".to_owned());
         values.push(sens.as_str().to_owned());
+    }
+    for req_tag in &query.tags {
+        let trimmed = req_tag.trim();
+        if !trimmed.is_empty() {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM json_each(tags_json) WHERE lower(CAST(value AS TEXT)) = lower(?))"
+                    .to_owned(),
+            );
+            values.push(trimmed.to_owned());
+        }
     }
 
     let where_sql = if clauses.is_empty() {

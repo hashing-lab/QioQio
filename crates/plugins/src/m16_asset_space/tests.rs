@@ -730,4 +730,122 @@ async fn asset_search_graph_and_path_modes_traverse_multihop_links() {
     let chain = path_json["path_chain"].as_str().unwrap();
     assert!(chain.contains("Gateway --(forwards_to:verified)--> App Tier"));
     assert!(chain.contains("--(queries:discovered)--> Data Vault"));
+
+    // Inbound path must render reverse arrow `<--(rel:state)--`, never inverted `-->`.
+    let rev_out = search_tool
+        .execute(
+            json!({
+                "mode": "path",
+                "scope": "session",
+                "asset_id": ids[2],
+                "dst_id": ids[0],
+                "direction": "inbound",
+                "exclude_states": ["failed"]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!rev_out.is_error, "inbound path failed: {}", rev_out.content);
+    let rev_json: Value = serde_json::from_str(&rev_out.content).unwrap();
+    assert_eq!(rev_json["found"], true);
+    let rev_chain = rev_json["path_chain"].as_str().unwrap();
+    assert!(
+        rev_chain.contains("Data Vault <--(queries:discovered)-- App Tier <--(forwards_to:verified)-- Gateway"),
+        "expected reverse arrows in inbound path_chain, got: {rev_chain}"
+    );
+
+    // Unlink removes an individual edge cleanly.
+    let links_out = search_tool
+        .execute(
+            json!({"mode": "links", "scope": "session", "asset_id": ids[0]}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let links_json: Value = serde_json::from_str(&links_out.content).unwrap();
+    let first_link_id = links_json["links"][0]["id"].as_str().unwrap().to_owned();
+    let unlink_out = write_tool
+        .execute(
+            json!({"action": "unlink", "scope": "session", "link_id": first_link_id}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!unlink_out.is_error, "unlink failed: {}", unlink_out.content);
+}
+
+#[tokio::test]
+async fn m16_redacts_normal_inline_and_attrs_but_preserves_secret_session_assets() {
+    use super::tools::{AssetSearchTool, AssetWriteTool};
+    use qioqio_core::Tool as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secret_lit = "SUPER_SECRET_TOKEN_XYZ_987654".to_owned();
+    let cfg = AssetSpaceConfig {
+        session_dir: Some(tmp.path().join("sess")),
+        ..Default::default()
+    };
+    let plugin = AssetSpacePlugin::new(cfg)
+        .with_redactor(Arc::new(Redactor::new(std::slice::from_ref(&secret_lit))));
+    let shared = plugin.shared_handle();
+    let write_tool = AssetWriteTool::new(shared.clone());
+    let search_tool = AssetSearchTool::new(shared);
+    let ctx = tool_ctx(tmp.path(), &[]);
+
+    // Normal put redacts inline content and attrs strings.
+    let norm_out = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "Public Note",
+                "content": format!("body has {secret_lit}"),
+                "attrs": {"token": secret_lit, "nested": [secret_lit]}
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!norm_out.is_error, "normal put failed: {}", norm_out.content);
+    let norm_id = serde_json::from_str::<Value>(&norm_out.content).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let norm_get = search_tool
+        .execute(json!({"mode": "get", "scope": "session", "asset_id": norm_id}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        !norm_get.content.contains(&secret_lit),
+        "normal asset content/attrs must be redacted: {}",
+        norm_get.content
+    );
+
+    // Secret put stays verbatim inside isolated session scope.
+    let sec_out = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "Session Cred",
+                "content": format!("raw={secret_lit}"),
+                "sensitivity": "secret"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!sec_out.is_error);
+    let sec_id = serde_json::from_str::<Value>(&sec_out.content).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sec_get = search_tool
+        .execute(json!({"mode": "get", "scope": "session", "asset_id": sec_id}), &ctx)
+        .await
+        .unwrap();
+    assert!(sec_get.content.contains(&secret_lit));
 }

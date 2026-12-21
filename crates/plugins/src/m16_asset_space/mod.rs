@@ -64,7 +64,7 @@ impl Default for AssetSpaceConfig {
 pub struct AssetSpacePlugin {
     metadata: PluginMetadata,
     config: AssetSpaceConfig,
-    stores: Arc<StdMutex<BTreeMap<PathBuf, AssetStore>>>,
+    stores: Arc<StdMutex<BTreeMap<(PathBuf, AssetScope), AssetStore>>>,
     redactor: Arc<Redactor>,
 }
 
@@ -171,37 +171,39 @@ pub(crate) fn resolve_facts_dir(
     non_empty_ctx_env_path(ctx_env, "QIOQIO_FACTS_DIR")
         .or_else(|| config.facts_dir.clone())
         .or_else(|| non_empty_proc_env_path("QIOQIO_FACTS_DIR"))
+        .or_else(|| Some(resolve_qioqio_home(ctx_env).join("facts")))
 }
 
 pub(crate) fn open_or_get_cached_store(
-    stores: &StdMutex<BTreeMap<PathBuf, AssetStore>>,
+    stores: &StdMutex<BTreeMap<(PathBuf, AssetScope), AssetStore>>,
     dir: &Path,
     scope: AssetScope,
     store_config: &AssetStoreConfig,
     create_if_missing: bool,
 ) -> Result<Option<AssetStore>, String> {
-    let key = canonicalize_store_key(dir)?;
+    let key_path = canonicalize_store_key(dir)?;
+    let cache_key = (key_path.clone(), scope);
     {
         let guard = stores
             .lock()
             .map_err(|_| "asset store cache mutex poisoned".to_owned())?;
-        if let Some(existing) = guard.get(&key) {
+        if let Some(existing) = guard.get(&cache_key) {
             return Ok(Some(existing.clone()));
         }
     }
 
-    if !create_if_missing && !AssetSpacePaths::db_path(&key).is_file() {
+    if !create_if_missing && !AssetSpacePaths::db_path(&key_path).is_file() {
         return Ok(None);
     }
 
-    let opened = AssetStore::open_with_config(&key, scope, store_config.clone())
+    let opened = AssetStore::open_with_config(&key_path, scope, store_config.clone())
         .map_err(|e| e.to_string())?;
-    let canon_key = std::fs::canonicalize(&key).unwrap_or(key);
+    let canon_path = std::fs::canonicalize(&key_path).unwrap_or(key_path);
 
     let mut guard = stores
         .lock()
         .map_err(|_| "asset store cache mutex poisoned".to_owned())?;
-    let store = guard.entry(canon_key).or_insert(opened).clone();
+    let store = guard.entry((canon_path, scope)).or_insert(opened).clone();
     Ok(Some(store))
 }
 

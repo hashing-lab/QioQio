@@ -40,7 +40,7 @@ pub const MAX_SUMMARY_PREVIEW_CHARS: usize = 512;
 #[derive(Clone)]
 pub(crate) struct AssetToolShared {
     pub config: AssetSpaceConfig,
-    pub stores: Arc<StdMutex<BTreeMap<PathBuf, AssetStore>>>,
+    pub stores: Arc<StdMutex<BTreeMap<(PathBuf, AssetScope), AssetStore>>>,
     pub redactor: Arc<Redactor>,
 }
 
@@ -148,6 +148,38 @@ impl AssetToolShared {
         let mut out = Vec::with_capacity(tags.len());
         for tag in tags {
             out.push(self.redact(&tag).await);
+        }
+        out
+    }
+
+    async fn redact_json_value(&self, val: Value) -> Value {
+        match val {
+            Value::String(s) => Value::String(self.redact(&s).await),
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(Box::pin(self.redact_json_value(item)).await);
+                }
+                Value::Array(out)
+            }
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k, Box::pin(self.redact_json_value(v)).await);
+                }
+                Value::Object(out)
+            }
+            other => other,
+        }
+    }
+
+    async fn redact_attrs(
+        &self,
+        attrs: BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        for (k, v) in attrs {
+            out.insert(k, self.redact_json_value(v).await);
         }
         out
     }
@@ -479,6 +511,7 @@ impl Tool for AssetWriteTool {
         params.insert("src_id".to_owned(), json!({"type": "string"}));
         params.insert("rel".to_owned(), json!({"type": "string"}));
         params.insert("dst_id".to_owned(), json!({"type": "string"}));
+        params.insert("link_id".to_owned(), json!({"type": "string", "description": "Link ID for action='unlink'"}));
         params.insert(
             "link_state".to_owned(),
             json!({
@@ -517,6 +550,7 @@ impl Tool for AssetWriteTool {
             "put" => self.exec_put(&args, scope, ctx).await,
             "update" => self.exec_update(&args, scope, ctx).await,
             "link" => self.exec_link(&args, scope, ctx).await,
+            "unlink" => self.exec_unlink(&args, scope, ctx),
             "promote" => self.exec_promote(&args, scope, ctx).await,
             "delete" => self.exec_delete(&args, scope, ctx),
             other => Ok(ToolOutput::err(format!("unsupported action '{other}'"))),
@@ -603,15 +637,22 @@ impl AssetWriteTool {
 
         let raw_summary = opt_str(args, "summary").unwrap_or_default();
         let raw_tags = opt_str_vec(args, "tags");
-        let (title, summary, tags) = if sensitivity == Sensitivity::Secret {
-            (title_raw, raw_summary, raw_tags)
-        } else {
-            (
-                self.shared.redact(&title_raw).await,
-                self.shared.redact(&raw_summary).await,
-                self.shared.redact_tags(raw_tags).await,
-            )
-        };
+        let (title, summary, tags, attrs_json, content_redacted) =
+            if sensitivity == Sensitivity::Secret {
+                (title_raw, raw_summary, raw_tags, attrs_json, content_raw)
+            } else {
+                let c_red = match content_raw {
+                    Some(txt) => Some(self.shared.redact(&txt).await),
+                    None => None,
+                };
+                (
+                    self.shared.redact(&title_raw).await,
+                    self.shared.redact(&raw_summary).await,
+                    self.shared.redact_tags(raw_tags).await,
+                    self.shared.redact_attrs(attrs_json).await,
+                    c_red,
+                )
+            };
 
         let (source_bytes, source_path, external_path, inline_text) = match storage_mode {
             StorageMode::ManagedBlob => {
@@ -619,7 +660,7 @@ impl AssetWriteTool {
                     (None, Some(resolve_tool_path(sp, &ctx.work_dir)), None, None)
                 } else if let Some(ref ep) = external_path_raw {
                     (None, Some(resolve_tool_path(ep, &ctx.work_dir)), None, None)
-                } else if let Some(txt) = content_raw {
+                } else if let Some(txt) = content_redacted {
                     (Some(txt.into_bytes()), None, None, None)
                 } else {
                     return Ok(ToolOutput::err(
@@ -637,7 +678,7 @@ impl AssetWriteTool {
                 (None, None, Some(resolve_tool_path(&rp, &ctx.work_dir)), None)
             }
             StorageMode::Inline => {
-                let Some(txt) = content_raw else {
+                let Some(txt) = content_redacted else {
                     return Ok(ToolOutput::err("inline storage_mode requires 'content'"));
                 };
                 (None, None, None, Some(txt))
@@ -736,13 +777,17 @@ impl AssetWriteTool {
             None
         };
         let attrs_json = match opt_attrs_map(args, "attrs") {
+            Ok(Some(m)) if eff_sensitivity != Sensitivity::Secret => {
+                Some(self.shared.redact_attrs(m).await)
+            }
             Ok(m) => m,
             Err(e) => return Ok(ToolOutput::err(e)),
         };
-        let inline_text = args
-            .get("content")
-            .and_then(Value::as_str)
-            .map(|s| Some(s.to_owned()));
+        let inline_text = match args.get("content").and_then(Value::as_str) {
+            Some(s) if eff_sensitivity == Sensitivity::Secret => Some(Some(s.to_owned())),
+            Some(s) => Some(Some(self.shared.redact(s).await)),
+            None => None,
+        };
         let mime_type = opt_str(args, "mime_type").map(Some);
 
         let input = UpdateAssetInput {
@@ -863,6 +908,10 @@ impl AssetWriteTool {
             exported.title = self.shared.redact(&exported.title).await;
             exported.summary = self.shared.redact(&exported.summary).await;
             exported.tags = self.shared.redact_tags(exported.tags).await;
+            if let Some(txt) = exported.inline_text.take() {
+                exported.inline_text = Some(self.shared.redact(&txt).await);
+            }
+            exported.attrs_json = self.shared.redact_attrs(exported.attrs_json).await;
 
             let fact_store = match FactStore::open_dir(&facts_dir) {
                 Ok(s) => s,
@@ -931,6 +980,32 @@ impl AssetWriteTool {
                         None,
                         MAX_SUMMARY_PREVIEW_CHARS,
                     ),
+                }))
+                .unwrap_or_default(),
+            )),
+            Err(e) => Ok(ToolOutput::err(e.to_string())),
+        }
+    }
+
+    fn exec_unlink(
+        &self,
+        args: &Value,
+        scope: AssetScope,
+        ctx: &ToolContext,
+    ) -> CoreResult<ToolOutput> {
+        let Some(link_id) = opt_str(args, "link_id") else {
+            return Ok(ToolOutput::err("unlink requires 'link_id'"));
+        };
+        let store = match self.shared.open_required_scope_store(scope, ctx, false) {
+            Ok(s) => s,
+            Err(e) => return Ok(ToolOutput::err(e)),
+        };
+        match store.delete_link(&link_id) {
+            Ok(()) => Ok(ToolOutput::ok(
+                serde_json::to_string_pretty(&json!({
+                    "unlinked": true,
+                    "link_id": link_id,
+                    "scope": scope,
                 }))
                 .unwrap_or_default(),
             )),
@@ -1069,6 +1144,14 @@ impl Tool for AssetSearchTool {
             json!({"type": "boolean"}),
         );
         params.insert(
+            "sensitivity".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["normal", "secret"],
+                "description": "Optional sensitivity filter for mode='query'"
+            }),
+        );
+        params.insert(
             "limit".to_owned(),
             json!({"type": "integer", "minimum": 1, "maximum": 100}),
         );
@@ -1149,13 +1232,20 @@ impl AssetSearchTool {
             .and_then(Value::as_u64)
             .unwrap_or(20)
             .clamp(1, 100) as usize;
+        let sensitivity = match opt_str(args, "sensitivity") {
+            Some(s) => match Sensitivity::parse_strict(&s) {
+                Ok(val) => Some(val),
+                Err(e) => return Ok(ToolOutput::err(e.to_string())),
+            },
+            None => None,
+        };
         let query_text = opt_str(args, "query").unwrap_or_default();
         let query_spec = AssetQuery {
             query: query_text.clone(),
             kind,
             status: opt_str(args, "status"),
             tags: opt_str_vec(args, "tags"),
-            sensitivity: None,
+            sensitivity,
             limit,
         };
 
@@ -1559,8 +1649,17 @@ fn format_path_chain(res: &qioqio_assets::AssetPathResult) -> Option<String> {
         return None;
     }
     let mut parts = vec![res.nodes[0].title.clone()];
-    for (step, node) in res.steps.iter().zip(res.nodes.iter().skip(1)) {
-        parts.push(format!("--({}:{})--> {}", step.rel, step.state, node.title));
+    for ((prev, next), step) in res
+        .nodes
+        .iter()
+        .zip(res.nodes.iter().skip(1))
+        .zip(res.steps.iter())
+    {
+        if step.src_id == prev.id {
+            parts.push(format!("--({}:{})--> {}", step.rel, step.state, next.title));
+        } else {
+            parts.push(format!("<--({}:{})-- {}", step.rel, step.state, next.title));
+        }
     }
     Some(parts.join(" "))
 }

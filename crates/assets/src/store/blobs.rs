@@ -107,8 +107,12 @@ fn write_blob_from_reader<R: Read>(
 
         if dest.exists() {
             let _ = fs::remove_file(&tmp_path);
-        } else {
-            fs::rename(&tmp_path, &dest)?;
+        } else if let Err(err) = fs::rename(&tmp_path, &dest) {
+            if err.kind() == std::io::ErrorKind::AlreadyExists || dest.exists() {
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                return Err(err.into());
+            }
         }
         Ok((hex, total))
     })();

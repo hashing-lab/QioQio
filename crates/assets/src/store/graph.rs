@@ -130,6 +130,9 @@ fn compute_topological_depths(
         in_deg.insert(id.as_str(), 0);
     }
     for e in edges {
+        if e.src_id == e.dst_id {
+            continue;
+        }
         if in_deg.contains_key(e.src_id.as_str()) && in_deg.contains_key(e.dst_id.as_str()) {
             *in_deg.entry(e.dst_id.as_str()).or_insert(0) += 1;
             out_adj
@@ -167,8 +170,10 @@ fn compute_topological_depths(
 
     run_topo_bfs(&mut queue, &mut depths, &out_adj);
 
-    // Handle pure-cycle components deterministically by seeding the lexicographically first unvisited node.
-    for id in node_ids {
+    // Handle pure-cycle components deterministically by seeding minimal in-degree unvisited nodes first.
+    let mut cycle_candidates: Vec<&String> = node_ids.iter().collect();
+    cycle_candidates.sort_by_key(|id| (in_deg.get(id.as_str()).copied().unwrap_or(0), id.as_str()));
+    for id in cycle_candidates {
         if !depths.contains_key(id.as_str()) {
             depths.insert(id.clone(), 0);
             queue.push_back((id.as_str(), 0));
@@ -240,33 +245,42 @@ pub(crate) fn query_graph(
 
         let mut records: BTreeMap<String, AssetRecord> = BTreeMap::new();
         let mut depths: BTreeMap<String, usize> = BTreeMap::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
         records.insert(root_id.clone(), root_rec);
         depths.insert(root_id.clone(), 0);
+        seen.insert(root_id.clone());
         queue.push_back((root_id.clone(), 0));
 
         while let Some((cur_id, depth)) = queue.pop_front() {
             if depth >= max_depth {
-                if neighbor_steps(&cur_id, query.direction, &out_adj, &in_adj)
-                    .into_iter()
-                    .any(|(nxt, _)| !depths.contains_key(nxt))
-                {
-                    truncated = true;
+                for (nxt, _) in neighbor_steps(&cur_id, query.direction, &out_adj, &in_adj) {
+                    if seen.contains(nxt) {
+                        continue;
+                    }
+                    let matches_kind = match query.kind {
+                        None => true,
+                        Some(k) => load_asset_by_id(conn, nxt)?.is_some_and(|r| r.kind == k),
+                    };
+                    if matches_kind {
+                        truncated = true;
+                        break;
+                    }
                 }
                 continue;
             }
             for (nxt_id, _edge) in neighbor_steps(&cur_id, query.direction, &out_adj, &in_adj) {
-                if depths.contains_key(nxt_id) {
-                    continue;
-                }
-                if records.len() >= max_nodes {
-                    truncated = true;
+                if !seen.insert(nxt_id.to_owned()) {
                     continue;
                 }
                 if let Some(rec) = load_asset_by_id(conn, nxt_id)? {
                     if let Some(kind_filter) = query.kind
                         && rec.kind != kind_filter
                     {
+                        continue;
+                    }
+                    if records.len() >= max_nodes {
+                        truncated = true;
                         continue;
                     }
                     depths.insert(rec.id.clone(), depth + 1);

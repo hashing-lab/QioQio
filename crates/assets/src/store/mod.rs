@@ -58,8 +58,8 @@ impl AssetStore {
         std::fs::create_dir_all(&root)?;
         std::fs::create_dir_all(AssetSpacePaths::blobs_dir(&root))?;
         let db_path = AssetSpacePaths::db_path(&root);
-        let conn = Connection::open(&db_path)?;
-        schema::init_and_migrate(&conn, Some(&db_path))?;
+        let mut conn = Connection::open(&db_path)?;
+        schema::init_and_migrate(&mut conn, Some(&db_path))?;
         Ok(Self {
             scope,
             root_dir: Some(root),
@@ -79,8 +79,8 @@ impl AssetStore {
         scope: AssetScope,
         config: AssetStoreConfig,
     ) -> AssetResult<Self> {
-        let conn = Connection::open_in_memory()?;
-        schema::init_and_migrate(&conn, None)?;
+        let mut conn = Connection::open_in_memory()?;
+        schema::init_and_migrate(&mut conn, None)?;
         Ok(Self {
             scope,
             root_dir: None,
@@ -141,6 +141,12 @@ impl AssetStore {
     pub fn link(&self, input: LinkAssetInput) -> AssetResult<AssetLink> {
         let mut conn = self.lock_conn()?;
         write::upsert_link(&mut conn, input)
+    }
+
+    /// Deletes a single directed `AssetLink` by link ID.
+    pub fn delete_link(&self, link_id: &str) -> AssetResult<()> {
+        let mut conn = self.lock_conn()?;
+        write::delete_link(&mut conn, link_id)
     }
 
     /// Promotes a `Sensitivity::Normal` asset to a broader scope store (`Session -> Project`,

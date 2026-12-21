@@ -24,6 +24,8 @@ pub struct AssetArgs {
 pub enum AssetCommand {
     /// Create/store a new asset in Global, Project, or Session Asset Space
     Put(Box<AssetPutArgs>),
+    /// Update metadata, tags, attrs, status, inline content, or sensitivity on an existing asset
+    Update(Box<AssetUpdateArgs>),
     /// List assets in one or all scopes
     List {
         /// Scope to list: all | global | project | session
@@ -50,6 +52,9 @@ pub enum AssetCommand {
         status: Option<String>,
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Optional sensitivity filter: normal | secret
+        #[arg(long)]
+        sensitivity: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -75,6 +80,13 @@ pub enum AssetCommand {
         #[arg(long, default_value = "")]
         note: String,
         /// Scope containing the linked assets: session | project | global
+        #[arg(long, default_value = "session")]
+        scope: String,
+    },
+    /// Remove a single directed AssetLink by link ID
+    Unlink {
+        link_id: String,
+        /// Scope containing the link: session | project | global
         #[arg(long, default_value = "session")]
         scope: String,
     },
@@ -110,6 +122,8 @@ pub enum AssetCommand {
         kind: Option<String>,
         #[arg(long)]
         rel: Option<String>,
+        #[arg(long = "state")]
+        states: Vec<String>,
         #[arg(long = "exclude-state")]
         exclude_states: Vec<String>,
         /// Scope to inspect: session | project | global
@@ -127,6 +141,10 @@ pub enum AssetCommand {
         direction: String,
         #[arg(long = "max-depth", default_value_t = 6)]
         max_depth: usize,
+        #[arg(long = "rel")]
+        rels: Vec<String>,
+        #[arg(long = "state")]
+        states: Vec<String>,
         #[arg(long = "exclude-state")]
         exclude_states: Vec<String>,
         /// Scope to inspect: session | project | global
@@ -153,6 +171,33 @@ pub enum AssetCommand {
         #[arg(long, default_value = "session")]
         scope: String,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct AssetUpdateArgs {
+    pub asset_id: String,
+    /// Scope containing the asset: session | project | global
+    #[arg(long, default_value = "session")]
+    pub scope: String,
+    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long)]
+    pub summary: Option<String>,
+    #[arg(long)]
+    pub content: Option<String>,
+    #[arg(long = "mime")]
+    pub mime_type: Option<String>,
+    /// JSON object of structured attributes
+    #[arg(long)]
+    pub attrs: Option<String>,
+    /// Replaces tags when provided (repeatable)
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Optional sensitivity upgrade (`secret` only allowed in session scope; downgrades blocked)
+    #[arg(long)]
+    pub sensitivity: Option<String>,
 }
 
 #[derive(Debug, Args)]

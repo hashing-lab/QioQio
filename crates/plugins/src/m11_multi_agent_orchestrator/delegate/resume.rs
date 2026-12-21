@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,8 @@ pub(crate) struct SubagentMeta {
     pub work_dir: String,
     pub status: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 pub(crate) struct PersistentSubagentSession {
@@ -26,6 +29,7 @@ pub(crate) struct PersistentSubagentSession {
     pub meta_path: PathBuf,
     pub prior_history: Vec<ChatMessage>,
     pub persisted_work_dir: Option<PathBuf>,
+    pub persisted_env: BTreeMap<String, String>,
 }
 
 pub(crate) fn validate_resume_subagent_id(raw: &str) -> CoreResult<String> {
@@ -70,6 +74,11 @@ pub(crate) fn write_subagent_meta_atomic(meta_path: &Path, meta: &SubagentMeta) 
         let _ = std::fs::remove_file(&tmp_path);
         return Err(CoreError::Io(err));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(meta_path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 
@@ -85,12 +94,27 @@ pub(crate) fn update_subagent_meta_status(
     work_dir: &Path,
     status: &str,
 ) {
+    let existing_env = read_subagent_meta(meta_path)
+        .map(|m| m.env)
+        .unwrap_or_default();
+    update_subagent_meta_status_with_env(meta_path, subagent_id, role, work_dir, status, existing_env);
+}
+
+pub(crate) fn update_subagent_meta_status_with_env(
+    meta_path: &Path,
+    subagent_id: &str,
+    role: &str,
+    work_dir: &Path,
+    status: &str,
+    env: BTreeMap<String, String>,
+) {
     let meta = SubagentMeta {
         subagent_id: subagent_id.to_owned(),
         role: role.to_owned(),
         work_dir: work_dir.to_string_lossy().into_owned(),
         status: status.to_owned(),
         updated_at: Utc::now().to_rfc3339(),
+        env,
     };
     let _ = write_subagent_meta_atomic(meta_path, &meta);
 }
@@ -132,12 +156,16 @@ pub(crate) async fn open_subagent_persistent_log(
         Vec::new()
     };
 
-    let persisted_work_dir = if is_resume {
-        read_subagent_meta(&meta_path)
-            .map(|m| PathBuf::from(m.work_dir))
-            .filter(|p| p.is_dir())
+    let (persisted_work_dir, persisted_env) = if is_resume {
+        match read_subagent_meta(&meta_path) {
+            Some(m) => {
+                let wd = PathBuf::from(&m.work_dir);
+                (wd.is_dir().then_some(wd), m.env)
+            }
+            None => (None, BTreeMap::new()),
+        }
     } else {
-        None
+        (None, BTreeMap::new())
     };
 
     Ok(PersistentSubagentSession {
@@ -145,6 +173,7 @@ pub(crate) async fn open_subagent_persistent_log(
         meta_path,
         prior_history,
         persisted_work_dir,
+        persisted_env,
     })
 }
 

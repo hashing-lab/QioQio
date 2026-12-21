@@ -79,7 +79,12 @@ pub(super) fn resolve_redaction_secrets(
     if !enabled {
         return (Vec::new(), Vec::new());
     }
-    let env_secrets = crate::policy::collect_workspace_env_secrets(workspace_root);
+    let mut env_secrets = crate::policy::collect_workspace_env_secrets(workspace_root);
+    for s in crate::wiring::llm_chain::collect_env_llm_chain_secrets() {
+        if !env_secrets.contains(&s) {
+            env_secrets.push(s);
+        }
+    }
     let explicit_creds = if load_active_creds {
         let scan_env = crate::auth::scanner::ScannerEnv::from_env();
         crate::auth::store::collect_active_secret_literals(Some(qioqio_home), &scan_env)

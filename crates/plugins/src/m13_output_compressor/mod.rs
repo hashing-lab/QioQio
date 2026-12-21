@@ -34,12 +34,33 @@ pub use html_frontier::{
 pub use rtk_bridge::HostRtkBridge;
 pub use spill_valve::{
     DEFAULT_MAX_LINE_BYTES, DEFAULT_PASSTHROUGH_MAX_BYTES, VALVE_HEAD_LINES, VALVE_TAIL_LINES,
-    contains_binary_garbage, detect_structural_hint, needs_physical_spill,
-    render_lossless_head_tail, render_lossless_head_tail_with_lines,
+    contains_binary_garbage, detect_structural_hint, detect_structural_hint_with_limit,
+    needs_physical_spill, render_lossless_head_tail, render_lossless_head_tail_with_lines,
 };
 pub use types::{
     CommandKind, OutputCompressorConfig, PLUGIN_ID, RtkBridge, RtkRewriteRequest, SlotClockConfig,
 };
+
+async fn write_spill_with_fallback(
+    primary_dir: &std::path::Path,
+    filename: &str,
+    bytes: &[u8],
+    session_id: &str,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    if tokio::fs::create_dir_all(primary_dir).await.is_ok() {
+        let primary_path = primary_dir.join(filename);
+        if tokio::fs::write(&primary_path, bytes).await.is_ok() {
+            return Ok((primary_dir.to_path_buf(), primary_path));
+        }
+    }
+    let fallback_dir = std::env::temp_dir()
+        .join("qioqio-spills")
+        .join(sanitize_call_id(session_id));
+    tokio::fs::create_dir_all(&fallback_dir).await?;
+    let fallback_path = fallback_dir.join(filename);
+    tokio::fs::write(&fallback_path, bytes).await?;
+    Ok((fallback_dir, fallback_path))
+}
 
 fn sanitize_call_id(raw: &str) -> String {
     let clean: String = raw
@@ -339,12 +360,19 @@ impl HarnessPlugin for OutputCompressorPlugin {
             } else {
                 &ctx.workspace_root
             };
-            let spill_abs_dir = spill_base.join(&spill_rel_dir);
-            tokio::fs::create_dir_all(&spill_abs_dir).await?;
-            let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
-            let spill_abs_path = spill_abs_dir.join(&filename);
+            let seq = self.compressed_calls.load(Ordering::Relaxed).saturating_add(1);
+            let sid_short: String = sanitize_call_id(ctx.session_id.as_str())
+                .chars()
+                .take(12)
+                .collect();
+            let filename = format!("{sid_short}_{seq:04}_{}.raw.log", sanitize_call_id(call_id.as_str()));
+            let primary_dir = spill_base.join(&spill_rel_dir);
+            let (spill_abs_dir, spill_abs_path) =
+                match write_spill_with_fallback(&primary_dir, &filename, raw_content.as_bytes(), ctx.session_id.as_str()).await {
+                    Ok(pair) => pair,
+                    Err(_) => (primary_dir.clone(), primary_dir.join(&filename)),
+                };
             let spill_rel_path = spill_rel_dir.join(&filename);
-            tokio::fs::write(&spill_abs_path, raw_content.as_bytes()).await?;
             let _ = enforce_spills_dir_quota(
                 &spill_abs_dir,
                 self.config.storage_quota.session_spills_quota_bytes,
@@ -357,7 +385,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
 
             let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
             let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
-            let hint = detect_structural_hint(&raw_content);
+            let hint = detect_structural_hint_with_limit(&raw_content, self.config.max_line_bytes);
             let preview = render_lossless_head_tail_with_lines(
                 &raw_content,
                 self.config.max_line_bytes,
@@ -503,12 +531,19 @@ impl HarnessPlugin for OutputCompressorPlugin {
             } else {
                 &ctx.workspace_root
             };
-            let spill_abs_dir = spill_base.join(&spill_rel_dir);
-            tokio::fs::create_dir_all(&spill_abs_dir).await?;
-            let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
-            let spill_abs_path = spill_abs_dir.join(&filename);
+            let seq = self.compressed_calls.load(Ordering::Relaxed).saturating_add(1);
+            let sid_short: String = sanitize_call_id(ctx.session_id.as_str())
+                .chars()
+                .take(12)
+                .collect();
+            let filename = format!("{sid_short}_{seq:04}_{}.raw.log", sanitize_call_id(call_id.as_str()));
+            let primary_dir = spill_base.join(&spill_rel_dir);
+            let (spill_abs_dir, spill_abs_path) =
+                match write_spill_with_fallback(&primary_dir, &filename, raw_content.as_bytes(), ctx.session_id.as_str()).await {
+                    Ok(pair) => pair,
+                    Err(_) => (primary_dir.clone(), primary_dir.join(&filename)),
+                };
             let spill_rel_path = spill_rel_dir.join(&filename);
-            tokio::fs::write(&spill_abs_path, raw_content.as_bytes()).await?;
             let _ = enforce_spills_dir_quota(
                 &spill_abs_dir,
                 self.config.storage_quota.session_spills_quota_bytes,
@@ -521,7 +556,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
 
             let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
             let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
-            let hint = detect_structural_hint(&raw_content);
+            let hint = detect_structural_hint_with_limit(&raw_content, self.config.max_line_bytes);
             if let Some(reg) = &self.spill_registry {
                 reg.register(SpillRecord {
                     tool_call_id: call_id.as_str().to_owned(),

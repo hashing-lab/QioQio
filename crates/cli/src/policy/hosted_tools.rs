@@ -183,6 +183,10 @@ impl HostedTools {
                         | "bb_list"
                         | "bb_write"
                         | "bb_record_fact"
+                        | "fact_search"
+                        | "fact_get"
+                        | "fact_graph"
+                        | "asset_search"
                 );
             }
             !matches!(

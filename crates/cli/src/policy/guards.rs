@@ -111,6 +111,18 @@ pub fn effective_role_visible_tools(
                         }
                     }
                 }
+                "m16_asset_space" => {
+                    set.insert("asset_search".to_owned());
+                    if profile
+                        .plugins
+                        .config
+                        .m16_asset_space
+                        .as_ref()
+                        .is_none_or(|c| c.allow_agent_writes)
+                    {
+                        set.insert("asset_write".to_owned());
+                    }
+                }
                 "m07_deterministic_verifier" => {
                     set.insert("deterministic_verify".to_owned());
                 }

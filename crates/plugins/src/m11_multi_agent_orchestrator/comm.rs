@@ -95,6 +95,8 @@ pub enum SubagentMessageKind {
     Question,
     Finding,
     Alert,
+    Converged,
+    DeadEnd,
 }
 
 impl SubagentMessageKind {
@@ -103,6 +105,8 @@ impl SubagentMessageKind {
             "question" | "ask" => Self::Question,
             "finding" | "result" => Self::Finding,
             "alert" | "warning" | "error" | "blocker" => Self::Alert,
+            "converged" | "solved" | "breakthrough" => Self::Converged,
+            "dead_end" | "inconclusive" | "no_finding" => Self::DeadEnd,
             _ => Self::Progress,
         }
     }
@@ -113,6 +117,8 @@ impl SubagentMessageKind {
             Self::Question => "question",
             Self::Finding => "finding",
             Self::Alert => "alert",
+            Self::Converged => "converged",
+            Self::DeadEnd => "dead_end",
         }
     }
 }
@@ -235,6 +241,8 @@ struct SubagentEntry {
     frontier_slot_busy: bool,
     branch_group_id: Option<String>,
     cancel_siblings_on_success: bool,
+    branch_opt_out_converge: bool,
+    converge_cancelled: bool,
 }
 
 impl SubagentEntry {
@@ -570,6 +578,7 @@ impl SubagentCommHub {
             if let Ok(mut groups) = self.branch_groups.lock() {
                 let grp = groups.entry(gid.to_owned()).or_default();
                 grp.converged = false;
+                grp.winner_subagent_id = None;
                 if !grp.members.contains(&subagent_id) {
                     grp.members.push(subagent_id.clone());
                 }
@@ -603,6 +612,8 @@ impl SubagentCommHub {
                 frontier_slot_busy: false,
                 branch_group_id,
                 cancel_siblings_on_success,
+                branch_opt_out_converge: false,
+                converge_cancelled: false,
             },
         );
         self.record_lifecycle_event(
@@ -690,6 +701,7 @@ impl SubagentCommHub {
                 LiveSubagentTransport::Closed => false,
             };
             if signalled {
+                entry.converge_cancelled = true;
                 entry.last_event_at = now;
                 cancelled.push(entry.subagent_id.clone());
                 self.record_lifecycle_event(
@@ -832,6 +844,12 @@ impl SubagentCommHub {
                 (!task_preview.trim().is_empty()).then(|| task_preview.clone())
             };
 
+            let branch_opt_out_converge = map
+                .get(&subagent_id)
+                .is_some_and(|existing| existing.branch_opt_out_converge);
+            let converge_cancelled = map
+                .get(&subagent_id)
+                .is_some_and(|existing| existing.converge_cancelled);
             map.insert(
                 subagent_id.clone(),
                 SubagentEntry {
@@ -856,6 +874,8 @@ impl SubagentCommHub {
                     frontier_slot_busy,
                     branch_group_id,
                     cancel_siblings_on_success,
+                    branch_opt_out_converge,
+                    converge_cancelled,
                 },
             );
             self.record_lifecycle_event(
@@ -911,28 +931,37 @@ impl SubagentCommHub {
                 }
                 let should_converge = status == SubagentStatus::Completed
                     && outcome.as_ref().is_some_and(|o| !o.aborted)
-                    && entry.cancel_siblings_on_success;
+                    && entry.cancel_siblings_on_success
+                    && !entry.branch_opt_out_converge;
                 let converge_gid = if should_converge {
                     entry.branch_group_id.clone()
                 } else {
                     None
                 };
+                let skip_dup_abort =
+                    status == SubagentStatus::Aborted && entry.converge_cancelled;
                 entry.outcome = outcome;
                 entry.last_event_at = now;
                 if status.is_terminal() {
                     entry.finished_at = Some(now);
                 }
                 let role = entry.role.clone();
-                let ev_seq = self.record_lifecycle_event(
-                    subagent_id,
-                    &role,
-                    ev_kind,
-                    Some(status),
-                    None,
-                    detail,
-                );
-                if status.is_terminal() {
-                    entry.completed_seq = Some(ev_seq);
+                if skip_dup_abort {
+                    if status.is_terminal() && entry.completed_seq.is_none() {
+                        entry.completed_seq = Some(self.seq.load(Ordering::Relaxed));
+                    }
+                } else {
+                    let ev_seq = self.record_lifecycle_event(
+                        subagent_id,
+                        &role,
+                        ev_kind,
+                        Some(status),
+                        None,
+                        detail,
+                    );
+                    if status.is_terminal() {
+                        entry.completed_seq = Some(ev_seq);
+                    }
                 }
                 (
                     Some(Arc::clone(&entry.finished_notify)),
@@ -1028,10 +1057,23 @@ impl SubagentCommHub {
         let now = Instant::now();
         let msg_preview: String = msg.content.chars().take(120).collect();
         let detail = Some(format!("[{}] {msg_preview}", msg.kind.as_str()));
+        let mut immediate_converge_gid: Option<String> = None;
         if let Ok(mut map) = self.entries.lock() {
             let status = if let Some(entry) = map.get_mut(from_subagent_id) {
                 entry.message_count = entry.message_count.saturating_add(1);
                 entry.last_event_at = now;
+                match msg.kind {
+                    SubagentMessageKind::DeadEnd => {
+                        entry.branch_opt_out_converge = true;
+                    }
+                    SubagentMessageKind::Converged => {
+                        entry.branch_opt_out_converge = false;
+                        if entry.cancel_siblings_on_success {
+                            immediate_converge_gid = entry.branch_group_id.clone();
+                        }
+                    }
+                    _ => {}
+                }
                 Some(entry.status)
             } else {
                 None
@@ -1044,6 +1086,9 @@ impl SubagentCommHub {
                 None,
                 detail,
             );
+        }
+        if let Some(gid) = immediate_converge_gid {
+            let _ = self.converge_branch_group(&gid, Some(from_subagent_id));
         }
         if let Ok(mut inbox) = self.inbox.lock() {
             inbox.push_back(LeaderInboxItem {

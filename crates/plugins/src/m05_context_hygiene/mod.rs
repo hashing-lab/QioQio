@@ -274,22 +274,33 @@ impl HarnessPlugin for ContextHygienePlugin {
             return Ok(out);
         }
 
-        let spill_root = match &self.config.spill_dir {
+        let primary_root = match &self.config.spill_dir {
             Some(dir) => dir.clone(),
             None => tool_ctx
                 .work_dir
                 .join(".qioqio/spill")
                 .join(sanitize_filename_segment(ctx.session_id.as_str())),
         };
-        tokio::fs::create_dir_all(&spill_root).await?;
-
         let seq = self.spill_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let call_seg = sanitize_filename_segment(call.call_id.as_str());
         let tool_seg = sanitize_filename_segment(&call.name);
         let file_name = format!("{seq:04}_{call_seg}_{tool_seg}.txt");
-        let spill_path = spill_root.join(file_name);
-
-        tokio::fs::write(&spill_path, out.content.as_bytes()).await?;
+        let (spill_root, spill_path) = if tokio::fs::create_dir_all(&primary_root).await.is_ok()
+            && tokio::fs::write(primary_root.join(&file_name), out.content.as_bytes())
+                .await
+                .is_ok()
+        {
+            let p = primary_root.join(&file_name);
+            (primary_root, p)
+        } else {
+            let fallback_root = std::env::temp_dir()
+                .join("qioqio-spills")
+                .join(sanitize_filename_segment(ctx.session_id.as_str()));
+            tokio::fs::create_dir_all(&fallback_root).await?;
+            let p = fallback_root.join(&file_name);
+            tokio::fs::write(&p, out.content.as_bytes()).await?;
+            (fallback_root, p)
+        };
         let _ = enforce_spills_dir_quota(&spill_root, DEFAULT_SESSION_SPILLS_QUOTA_BYTES);
         let _ = enforce_local_storage_quota(
             &ctx.workspace_root.join(".qioqio"),

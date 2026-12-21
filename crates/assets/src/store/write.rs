@@ -332,6 +332,22 @@ pub(crate) fn upsert_link(conn: &mut Connection, input: LinkAssetInput) -> Asset
     Ok(link)
 }
 
+pub(crate) fn delete_link(conn: &mut Connection, link_id: &str) -> AssetResult<()> {
+    let trimmed = link_id.trim();
+    if trimmed.is_empty() {
+        return Err(AssetError::Validation(
+            "link_id must not be empty".to_owned(),
+        ));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let affected = tx.execute("DELETE FROM asset_links WHERE id = ?1", params![trimmed])?;
+    if affected == 0 {
+        return Err(AssetError::NotFound(trimmed.to_owned()));
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn promote_asset_to(
     source: &AssetStore,
     asset_id: &str,

@@ -792,3 +792,85 @@ async fn m11_sticky_resume_prior_history_participates_in_compaction() {
     );
 }
 
+#[test]
+fn m11_subagent_scope_allows_asset_search_and_asset_write() {
+    let static_tools = super::delegate::scope::static_search_allowed_tools();
+    let exec_tools = super::delegate::scope::compile_exec_allowed_tools();
+    assert!(static_tools.contains("asset_search"));
+    assert!(!static_tools.contains("asset_write"));
+    assert!(exec_tools.contains("asset_search"));
+    assert!(exec_tools.contains("asset_write"));
+}
+
+#[tokio::test]
+async fn m11_branch_dead_end_opt_out_preserves_siblings_and_converged_cancels() {
+    use super::comm::{SubagentCommHub, SubagentMessageKind, SubagentStatus};
+    use qioqio_tools::SubagentOutcome;
+    let hub = Arc::new(SubagentCommHub::new(true, true, None));
+    hub.pre_register_branch_pending(
+        "br-a".into(),
+        "worker".into(),
+        "native".into(),
+        "hyp A".into(),
+        Some("grp-1".into()),
+        true,
+        3,
+    )
+    .unwrap();
+    hub.pre_register_branch_pending(
+        "br-b".into(),
+        "worker".into(),
+        "native".into(),
+        "hyp B".into(),
+        Some("grp-1".into()),
+        true,
+        3,
+    )
+    .unwrap();
+    // Branch A reports dead_end before clean exit -> Branch B must stay Running.
+    hub.send_to_leader("br-a", "worker", SubagentMessageKind::DeadEnd, "hypothesis falsified")
+        .await
+        .unwrap();
+    hub.finish(
+        "br-a",
+        SubagentStatus::Completed,
+        Some(SubagentOutcome {
+            summary: "no finding".into(),
+            evidence_event_ids: Vec::new(),
+            file_line_refs: Vec::new(),
+            used_steps: 1,
+            used_tokens: 10,
+            serialized_due_to_429: false,
+            aborted: false,
+            subagent_id: Some("br-a".into()),
+            effective_model_tier: None,
+            frontier_slot_busy: false,
+            branch_group_id: Some("grp-1".into()),
+        }),
+    );
+    let snap_b = hub.snapshot(Some("br-b")).pop().unwrap();
+    assert_eq!(snap_b.status, SubagentStatus::Running);
+
+    // Register Branch C; when Branch B signals Converged, Branch C is cancelled immediately.
+    hub.pre_register_branch_pending(
+        "br-c".into(),
+        "worker".into(),
+        "native".into(),
+        "hyp C".into(),
+        Some("grp-1".into()),
+        true,
+        3,
+    )
+    .unwrap();
+    hub.send_to_leader("br-b", "worker", SubagentMessageKind::Converged, "breakthrough")
+        .await
+        .unwrap();
+    let events = hub.events_since(0).events;
+    assert!(events.iter().any(|ev| {
+        ev.subagent_id == "br-c"
+            && ev.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("branch_group_converged:grp-1:winner=br-b"))
+    }));
+}
+

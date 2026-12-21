@@ -23,6 +23,7 @@ pub(crate) fn static_search_allowed_tools() -> BTreeSet<String> {
         "fact_search",
         "fact_get",
         "fact_graph",
+        "asset_search",
         "tool_search",
         "list_available_executors",
         "web_search",
@@ -48,6 +49,7 @@ pub(crate) fn compile_exec_allowed_tools() -> BTreeSet<String> {
         "fact_record",
         "fact_revise",
         "fact_feedback",
+        "asset_write",
     ] {
         set.insert(t.to_owned());
     }

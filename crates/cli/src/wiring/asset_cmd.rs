@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use qioqio_assets::{
     AssetError, AssetGraphDirection, AssetGraphQuery, AssetKind, AssetMatrixQuery,
     AssetMatrixSummary, AssetPathQuery, AssetQuery, AssetRecord, AssetScope, AssetSpacePaths,
-    AssetStore, LinkAssetInput, LinkState, NewAssetInput, Sensitivity,
+    AssetStore, LinkAssetInput, LinkState, NewAssetInput, Sensitivity, UpdateAssetInput,
 };
 use qioqio_facts::{
     AnalysisAspect, EvidenceKind, EvidenceRelation, FactKind, FactStore, NewEvidenceInput,
@@ -15,7 +15,7 @@ use qioqio_facts::{
 };
 use serde_json::{Value, json};
 
-use crate::commands::{AssetArgs, AssetCommand, AssetPutArgs};
+use crate::commands::{AssetArgs, AssetCommand, AssetPutArgs, AssetUpdateArgs};
 
 fn resolve_paths(args: &AssetArgs) -> Result<AssetSpacePaths> {
     let workdir = if args.workdir.as_os_str().is_empty() {
@@ -80,10 +80,14 @@ fn open_target_scopes(
 }
 
 fn resolve_input_file_path(raw: &Path, workdir: &Path) -> PathBuf {
-    if raw.is_absolute() || raw.exists() {
-        raw.to_path_buf()
+    if raw.is_absolute() {
+        return raw.to_path_buf();
+    }
+    let joined = workdir.join(raw);
+    if joined.exists() || !raw.exists() {
+        joined
     } else {
-        workdir.join(raw)
+        raw.to_path_buf()
     }
 }
 
@@ -142,11 +146,15 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
 
             let mut input = if let Some(file_path) = file {
                 let resolved = resolve_input_file_path(&file_path, &workdir);
-                if external {
+                let mut inp = if external {
                     NewAssetInput::external_ref(kind, title, resolved)
                 } else {
                     NewAssetInput::managed_blob_file(kind, title, resolved)
+                };
+                if let Some(text) = content {
+                    inp.inline_text = Some(text);
                 }
+                inp
             } else if let Some(text) = content {
                 NewAssetInput::inline(kind, title, text)
             } else {
@@ -167,6 +175,61 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
             let created = store.put(input)?;
             Ok(json!({
                 "asset": asset_json_with_path(&created, &store),
+                "store_dir": dir,
+            }))
+        }
+        AssetCommand::Update(boxed) => {
+            let AssetUpdateArgs {
+                asset_id,
+                scope: scope_raw,
+                title,
+                summary,
+                content,
+                mime_type,
+                attrs,
+                tags,
+                status,
+                sensitivity: sens_raw,
+            } = *boxed;
+            let scope = AssetScope::parse_strict(&scope_raw)?;
+            let sensitivity = sens_raw
+                .as_deref()
+                .map(Sensitivity::parse_strict)
+                .transpose()?;
+            if sensitivity == Some(Sensitivity::Secret) && scope != AssetScope::Session {
+                bail!(
+                    "sensitivity='secret' assets are strictly confined to 'session' scope (got '{scope}')"
+                );
+            }
+            let attrs_json = match attrs {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let val: Value =
+                        serde_json::from_str(&raw).context("parse --attrs as JSON object")?;
+                    let obj = val
+                        .as_object()
+                        .ok_or_else(|| anyhow::anyhow!("--attrs must be a JSON object"))?;
+                    Some(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                }
+                _ => None,
+            };
+            let dir = dir_for_scope(&paths, scope)?;
+            if !AssetSpacePaths::db_path(&dir).is_file() {
+                return Err(AssetError::NotFound(asset_id).into());
+            }
+            let store = AssetStore::open(&dir, scope)?;
+            let updated = store.update(UpdateAssetInput {
+                id: asset_id,
+                title,
+                summary,
+                inline_text: content.map(Some),
+                mime_type: mime_type.map(Some),
+                attrs_json,
+                tags: (!tags.is_empty()).then_some(tags),
+                status,
+                sensitivity,
+            })?;
+            Ok(json!({
+                "asset": asset_json_with_path(&updated, &store),
                 "store_dir": dir,
             }))
         }
@@ -191,7 +254,8 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                     .cmp(&a.0.updated_at)
                     .then_with(|| a.0.id.cmp(&b.0.id))
             });
-            records.truncate(limit.max(1));
+            let eff_limit = if limit == 0 { 20 } else { limit.min(500) };
+            records.truncate(eff_limit);
             let assets: Vec<Value> = records.into_iter().map(|(_, v)| v).collect();
             Ok(json!({
                 "scopes": scopes_searched,
@@ -205,9 +269,14 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
             kind,
             status,
             tags,
+            sensitivity,
             limit,
         } => {
             let kind_filter = kind.as_deref().map(AssetKind::parse_strict).transpose()?;
+            let sens_filter = sensitivity
+                .as_deref()
+                .map(Sensitivity::parse_strict)
+                .transpose()?;
             let stores = open_target_scopes(&paths, &scope)?;
             let scopes_searched: Vec<&str> = stores.iter().map(|(s, _)| s.as_str()).collect();
             let q = AssetQuery {
@@ -215,7 +284,7 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 kind: kind_filter,
                 status,
                 tags,
-                sensitivity: None,
+                sensitivity: sens_filter,
                 limit,
             };
             let mut merged: Vec<(Option<f64>, AssetRecord, Value)> = Vec::new();
@@ -243,7 +312,8 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                         .then_with(|| a.1.id.cmp(&b.1.id))
                 });
             }
-            merged.truncate(limit.max(1));
+            let eff_limit = if limit == 0 { 20 } else { limit.min(500) };
+            merged.truncate(eff_limit);
             let results: Vec<Value> = merged.into_iter().map(|(_, _, v)| v).collect();
             Ok(json!({
                 "scopes": scopes_searched,
@@ -286,6 +356,20 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 note,
             })?;
             Ok(serde_json::to_value(link)?)
+        }
+        AssetCommand::Unlink { link_id, scope } => {
+            let sc = AssetScope::parse_strict(&scope)?;
+            let dir = dir_for_scope(&paths, sc)?;
+            if !AssetSpacePaths::db_path(&dir).is_file() {
+                return Err(AssetError::NotFound(link_id).into());
+            }
+            let store = AssetStore::open(&dir, sc)?;
+            store.delete_link(&link_id)?;
+            Ok(json!({
+                "unlinked": true,
+                "link_id": link_id,
+                "scope": sc,
+            }))
         }
         AssetCommand::Matrix {
             src_kind,
@@ -344,20 +428,30 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
             max_nodes,
             kind,
             rel,
+            states,
             exclude_states,
             scope,
         } => {
             let sc = AssetScope::parse_strict(&scope)?;
             let dir = dir_for_scope(&paths, sc)?;
             if !AssetSpacePaths::db_path(&dir).is_file() {
+                if let Some(root_id) = root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    return Err(AssetError::NotFound(root_id.to_owned()).into());
+                }
                 return Ok(json!({
                     "scope": sc,
+                    "root_id": null,
+                    "truncated": false,
+                    "summary": AssetMatrixSummary::default(),
                     "nodes": [],
                     "edges": [],
-                    "truncated": false,
                 }));
             }
             let store = AssetStore::open(&dir, sc)?;
+            let parsed_states: Vec<LinkState> = states
+                .iter()
+                .map(|s| LinkState::parse_strict(s))
+                .collect::<Result<_, _>>()?;
             let parsed_excl: Vec<LinkState> = exclude_states
                 .iter()
                 .map(|s| LinkState::parse_strict(s))
@@ -369,7 +463,7 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 max_nodes,
                 kind: kind.as_deref().map(AssetKind::parse_strict).transpose()?,
                 rel,
-                states: Vec::new(),
+                states: parsed_states,
                 exclude_states: parsed_excl,
             })?;
             Ok(json!({
@@ -386,6 +480,8 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
             to,
             direction,
             max_depth,
+            rels,
+            states,
             exclude_states,
             scope,
         } => {
@@ -398,6 +494,11 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
             let mut query = AssetPathQuery::new(from, to);
             query.direction = AssetGraphDirection::parse_strict(&direction)?;
             query.max_depth = max_depth;
+            query.rels = rels;
+            query.states = states
+                .iter()
+                .map(|s| LinkState::parse_strict(s))
+                .collect::<Result<_, _>>()?;
             query.exclude_states = exclude_states
                 .iter()
                 .map(|s| LinkState::parse_strict(s))

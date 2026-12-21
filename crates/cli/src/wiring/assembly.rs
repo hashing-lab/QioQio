@@ -383,15 +383,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     } else {
         Vec::new()
     };
+    let mut enabled_ids = enabled_ids;
+    if env_enables_asset_space() && !enabled_ids.iter().any(|id| id == "m16_asset_space") {
+        enabled_ids.push("m16_asset_space".to_owned());
+    }
     let mut mount_plan: Vec<(String, bool)> = enabled_ids
         .iter()
         .cloned()
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
-    if env_enables_asset_space() && !mount_plan.iter().any(|(id, _)| id == "m16_asset_space") {
-        mount_plan.push(("m16_asset_space".to_owned(), false));
-    }
     // Mount M04/M14 first (bridge handles), then M10/M13 before M11 so cold probes inherit them.
     mount_plan.sort_by_key(|(id, _)| match id.as_str() {
         "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
@@ -401,14 +402,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     });
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
-            .chain(
-                [
-                    "m04_state_blackboard",
-                    "m14_frontier_ledger",
-                    "m15_fact_cloud",
-                    "m16_asset_space",
-                ],
-            )
+            .chain([
+                "m10_safety_guard",
+                "m04_state_blackboard",
+                "m14_frontier_ledger",
+                "m15_fact_cloud",
+                "m16_asset_space",
+            ])
             .chain(
                 crate::policy::telemetry::KNOWN_MODULE_IDS
                     .iter()
@@ -417,6 +417,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         !matches!(
                             *id,
                             "m13_output_compressor"
+                                | "m10_safety_guard"
                                 | "m04_state_blackboard"
                                 | "m14_frontier_ledger"
                                 | "m15_fact_cloud"
@@ -613,7 +614,29 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             "m16_asset_space" => {
                 let untrusted_repo = effective_untrusted
                     || std::env::var_os("QIOQIO_UNTRUSTED_REPO").is_some();
-                let plugin = build_m16_plugin(profile, untrusted_repo, session_dir);
+                let m16_redactor = if profile.plugins.config.m10_safety_guard.redact_secrets_in_output {
+                    let mut lits = collect_workspace_env_secrets(workspace_root);
+                    for s in &secret_literals {
+                        if !lits.contains(s) {
+                            lits.push(s.clone());
+                        }
+                    }
+                    for s in super::llm_chain::collect_env_llm_chain_secrets() {
+                        if !lits.contains(&s) {
+                            lits.push(s);
+                        }
+                    }
+                    Some(Arc::new(qioqio_plugins::m10_safety_guard::Redactor::new(&lits)))
+                } else {
+                    None
+                };
+                let plugin = build_m16_plugin(
+                    profile,
+                    untrusted_repo,
+                    workspace_root,
+                    session_dir,
+                    m16_redactor,
+                );
                 asset_space_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
@@ -990,10 +1013,26 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         },
                     );
                     if let Some(fact_cloud) = &fact_cloud_opt {
-                        runtime.base_plugins.push(Arc::clone(fact_cloud) as Arc<dyn HarnessPlugin>);
+                        let p: Arc<dyn HarnessPlugin> = if is_hosted {
+                            Arc::new(DynamicEnabledPlugin::new(
+                                Arc::clone(fact_cloud) as Arc<dyn HarnessPlugin>,
+                                Arc::clone(&runtime_policy),
+                            ))
+                        } else {
+                            Arc::clone(fact_cloud) as Arc<dyn HarnessPlugin>
+                        };
+                        runtime.base_plugins.push(p);
                     }
                     if let Some(asset_space) = &asset_space_opt {
-                        runtime.base_plugins.push(Arc::clone(asset_space) as Arc<dyn HarnessPlugin>);
+                        let p: Arc<dyn HarnessPlugin> = if is_hosted {
+                            Arc::new(DynamicEnabledPlugin::new(
+                                Arc::clone(asset_space) as Arc<dyn HarnessPlugin>,
+                                Arc::clone(&runtime_policy),
+                            ))
+                        } else {
+                            Arc::clone(asset_space) as Arc<dyn HarnessPlugin>
+                        };
+                        runtime.base_plugins.push(p);
                     }
                     if let Some(hygiene) = &context_hygiene_opt {
                         runtime.base_plugins.push(Arc::clone(hygiene) as Arc<dyn HarnessPlugin>);
@@ -1642,7 +1681,12 @@ mod web_research_mount_tests {
                 .get_registered("frontier_record_evidence")
                 .expect("deep-research mounts frontier_record_evidence");
             assert!(
-                rec_ev.spec.parameters_schema.contains_key("provenance"),
+                rec_ev
+                    .spec
+                    .parameters_schema
+                    .get("properties")
+                    .and_then(|p| p.get("provenance"))
+                    .is_some(),
                 "deep-research must expose provenance schema on frontier_record_evidence"
             );
         }
@@ -1659,7 +1703,12 @@ mod web_research_mount_tests {
                 .get_registered("frontier_record_evidence")
                 .expect("cyber-tsecbench mounts frontier_record_evidence");
             assert!(
-                !rec_ev.spec.parameters_schema.contains_key("provenance"),
+                rec_ev
+                    .spec
+                    .parameters_schema
+                    .get("properties")
+                    .and_then(|p| p.get("provenance"))
+                    .is_none(),
                 "cyber-tsecbench frontier_record_evidence schema must remain bit-for-bit identical without provenance"
             );
         }

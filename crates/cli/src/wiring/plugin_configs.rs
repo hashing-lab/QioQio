@@ -617,7 +617,9 @@ pub(crate) fn build_m15_plugin(
 pub(crate) fn build_m16_plugin(
     profile: &ProfileConfig,
     untrusted_repo: bool,
+    workspace_root: &Path,
     session_dir: Option<&Path>,
+    redactor: Option<Arc<qioqio_plugins::m10_safety_guard::Redactor>>,
 ) -> Arc<AssetSpacePlugin> {
     let m16 = profile.plugins.config.m16_asset_space.as_ref();
     let non_empty_path = |raw: Option<&str>| -> Option<PathBuf> {
@@ -641,9 +643,32 @@ pub(crate) fn build_m16_plugin(
         .or_else(|| non_empty_env("QIOQIO_ASSETS_GLOBAL_DIR"));
     let project_dir = non_empty_path(m16.and_then(|c| c.project_dir.as_deref()))
         .or_else(|| non_empty_env("QIOQIO_ASSETS_PROJECT_DIR"));
-    let resolved_session_dir = non_empty_path(m16.and_then(|c| c.session_dir.as_deref()))
-        .or_else(|| non_empty_env("QIOQIO_ASSET_SESSION_DIR"))
-        .or_else(|| session_dir.map(|d| d.join("assets")));
+    let explicit_session_dir = non_empty_path(m16.and_then(|c| c.session_dir.as_deref()))
+        .or_else(|| non_empty_env("QIOQIO_ASSET_SESSION_DIR"));
+    let resolved_session_dir = explicit_session_dir.or_else(|| {
+        session_dir.map(|d| {
+            let candidate = d.join("assets");
+            if untrusted_repo && !workspace_root.as_os_str().is_empty() {
+                let norm_ws = std::fs::canonicalize(workspace_root)
+                    .unwrap_or_else(|_| workspace_root.to_path_buf());
+                let norm_cand = std::fs::canonicalize(&candidate)
+                    .or_else(|_| std::fs::canonicalize(d).map(|p| p.join("assets")))
+                    .unwrap_or_else(|_| candidate.clone());
+                if norm_cand == norm_ws || norm_cand.starts_with(&norm_ws) {
+                    let leaf = d
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("default-session");
+                    return qioqio_profiles::QioqioHome::resolve(None)
+                        .join("sessions")
+                        .join(leaf)
+                        .join("assets");
+                }
+            }
+            candidate
+        })
+    });
     let facts_dir = non_empty_path(m16.and_then(|c| c.facts_dir.as_deref())).or_else(|| {
         if profile
             .plugins
@@ -682,7 +707,11 @@ pub(crate) fn build_m16_plugin(
             .unwrap_or(qioqio_assets::DEFAULT_MAX_BLOB_BYTES),
         allowed_external_roots,
     };
-    Arc::new(AssetSpacePlugin::new(cfg))
+    let mut plugin = AssetSpacePlugin::new(cfg);
+    if let Some(r) = redactor {
+        plugin = plugin.with_redactor(r);
+    }
+    Arc::new(plugin)
 }
 
 fn parse_bool_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<bool> {
@@ -894,14 +923,47 @@ pub(crate) fn build_m11_runtime_options_with(
     if let Some(m14) = frontier_ledger {
         opts = opts.with_frontier_ledger(m14);
     }
-    if let Ok((worker_llm, _)) = super::llm::build_llm_for_role_with_guard_and_tracker(
+    if let Ok((worker_llm, worker_guard)) = super::llm::build_llm_for_role_with_guard_and_tracker(
         profile,
         "worker",
         mock_script,
         Some(Arc::clone(&rate_limit_tracker)),
     ) {
+        let guard_cfg =
+            super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+                profile,
+                reasoning_prohibitions,
+            );
+        let worker_sup_opt = if guard_cfg.enabled && mock_script.is_none() {
+            let fallback_sup = worker_guard
+                .as_ref()
+                .map(|g| Arc::clone(g.inner()))
+                .unwrap_or_else(|| Arc::clone(&worker_llm));
+            let raw_sup = super::llm_chain::build_supervisor_llm_provider(
+                profile,
+                Arc::clone(&fallback_sup),
+                false,
+                Some(Arc::clone(&rate_limit_tracker)),
+            )
+            .unwrap_or(fallback_sup);
+            Some(crate::policy::TracingLlmProvider::wrap_optional(
+                raw_sup,
+                "reasoning-supervisor",
+                llm_trace,
+            ))
+        } else {
+            None
+        };
+        let guarded_worker: Arc<dyn qioqio_core::LlmProvider> = if let Some(ref sup) = worker_sup_opt {
+            Arc::new(
+                qioqio_llm::ReasoningPhaseGuardProvider::new(worker_llm, guard_cfg.clone())
+                    .with_supervisor_provider(Arc::clone(sup)),
+            )
+        } else {
+            worker_llm
+        };
         let traced_worker = crate::policy::TracingLlmProvider::wrap_optional(
-            worker_llm,
+            guarded_worker,
             "subagent-worker",
             llm_trace,
         );
@@ -926,8 +988,20 @@ pub(crate) fn build_m11_runtime_options_with(
                         Some(Arc::clone(&rate_limit_tracker)),
                     ) {
                         Ok((tier_llm, _guard)) => {
+                            let guarded_tier: Arc<dyn qioqio_core::LlmProvider> =
+                                if let Some(ref sup) = worker_sup_opt {
+                                    Arc::new(
+                                        qioqio_llm::ReasoningPhaseGuardProvider::new(
+                                            tier_llm,
+                                            guard_cfg.clone(),
+                                        )
+                                        .with_supervisor_provider(Arc::clone(sup)),
+                                    )
+                                } else {
+                                    tier_llm
+                                };
                             let traced_tier = crate::policy::TracingLlmProvider::wrap_optional(
-                                tier_llm,
+                                guarded_tier,
                                 format!("subagent-tier-{tier_name}"),
                                 llm_trace,
                             );

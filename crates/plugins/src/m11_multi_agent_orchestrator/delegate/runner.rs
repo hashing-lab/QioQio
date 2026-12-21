@@ -355,12 +355,20 @@ impl OrchestratorSubagentDelegate {
             tier_detail,
         );
 
-        let (log, meta_path, prior_history, persisted_work_dir): (
-            Arc<dyn EventLog>,
-            Option<PathBuf>,
-            Vec<qioqio_core::ChatMessage>,
-            Option<PathBuf>,
-        ) = if let Some(ref resume_id) = req.resume_subagent_id {
+        struct OpenedSubagentLog {
+            log: Arc<dyn EventLog>,
+            meta_path: Option<PathBuf>,
+            prior_history: Vec<qioqio_core::ChatMessage>,
+            persisted_work_dir: Option<PathBuf>,
+            persisted_env: BTreeMap<String, String>,
+        }
+        let OpenedSubagentLog {
+            log,
+            meta_path,
+            prior_history,
+            persisted_work_dir,
+            persisted_env,
+        } = if let Some(ref resume_id) = req.resume_subagent_id {
             if !self.options.sticky_resume_enabled {
                 return Err(CoreError::SafetyViolation(
                     "sticky resume is disabled in M11 configuration".to_owned(),
@@ -372,19 +380,30 @@ impl OrchestratorSubagentDelegate {
                 ));
             };
             let resumed = open_subagent_persistent_log(logs_dir, resume_id, true).await?;
-            let log: Arc<dyn EventLog> = resumed.log;
-            (
-                log,
-                Some(resumed.meta_path),
-                resumed.prior_history,
-                resumed.persisted_work_dir,
-            )
+            OpenedSubagentLog {
+                log: resumed.log,
+                meta_path: Some(resumed.meta_path),
+                prior_history: resumed.prior_history,
+                persisted_work_dir: resumed.persisted_work_dir,
+                persisted_env: resumed.persisted_env,
+            }
         } else if let Some(logs_dir) = &rt.subagent_logs_dir {
             let persistent = open_subagent_persistent_log(logs_dir, subagent_id, false).await?;
-            let log: Arc<dyn EventLog> = persistent.log;
-            (log, Some(persistent.meta_path), Vec::new(), None)
+            OpenedSubagentLog {
+                log: persistent.log,
+                meta_path: Some(persistent.meta_path),
+                prior_history: Vec::new(),
+                persisted_work_dir: None,
+                persisted_env: BTreeMap::new(),
+            }
         } else {
-            (Arc::new(InMemoryEventLog::new()), None, Vec::new(), None)
+            OpenedSubagentLog {
+                log: Arc::new(InMemoryEventLog::new()),
+                meta_path: None,
+                prior_history: Vec::new(),
+                persisted_work_dir: None,
+                persisted_env: BTreeMap::new(),
+            }
         };
 
         let session_id = SessionId::new();
@@ -420,8 +439,10 @@ impl OrchestratorSubagentDelegate {
             resolve_subagent_work_dir(ctx, req)?
         } else if let Some(saved_wd) = persisted_work_dir {
             let canon = std::fs::canonicalize(&saved_wd).unwrap_or(saved_wd);
-            let ws_root = if canon.starts_with(&ctx.workspace_root) {
-                ctx.workspace_root.clone()
+            let canon_ws = std::fs::canonicalize(&ctx.workspace_root)
+                .unwrap_or_else(|_| ctx.workspace_root.clone());
+            let ws_root = if canon.starts_with(&canon_ws) {
+                canon_ws
             } else {
                 canon.clone()
             };
@@ -429,8 +450,19 @@ impl OrchestratorSubagentDelegate {
         } else {
             resolve_subagent_work_dir(ctx, req)?
         };
+        let mut effective_req_env = persisted_env;
+        for (k, v) in &req.env {
+            effective_req_env.insert(k.clone(), v.clone());
+        }
         if let Some(ref mp) = meta_path {
-            update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "running");
+            super::resume::update_subagent_meta_status_with_env(
+                mp,
+                subagent_id,
+                &role,
+                &sub_work_dir,
+                "running",
+                effective_req_env.clone(),
+            );
         }
         let _sub_grants =
             SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id, &sub_work_dir);
@@ -531,7 +563,7 @@ impl OrchestratorSubagentDelegate {
         }
 
         let mut merged_env = ctx.env.clone();
-        for (k, v) in &req.env {
+        for (k, v) in &effective_req_env {
             merged_env.insert(k.clone(), v.clone());
         }
 
@@ -982,6 +1014,16 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     "sticky resume is disabled in M11 configuration".to_owned(),
                 ));
             }
+            let exec_norm = req.executor.trim().to_ascii_lowercase();
+            if !exec_norm.is_empty() && exec_norm != "native" {
+                return Err(CoreError::tool(
+                    "spawn_subagent",
+                    format!(
+                        "resume_subagent_id is only supported for the 'native' executor (got '{}')",
+                        req.executor
+                    ),
+                ));
+            }
             let _ = validate_resume_subagent_id(resume_id)?;
         }
         if req.branch_group_id.is_some() && !self.options.hypothesis_branching_enabled {
@@ -1068,8 +1110,10 @@ pub(super) fn resolve_subagent_work_dir(
         ));
     }
     let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let ws_root = if canon.starts_with(&ctx.workspace_root) {
-        ctx.workspace_root.clone()
+    let canon_ws =
+        std::fs::canonicalize(&ctx.workspace_root).unwrap_or_else(|_| ctx.workspace_root.clone());
+    let ws_root = if canon.starts_with(&canon_ws) {
+        canon_ws
     } else {
         canon.clone()
     };
@@ -1236,14 +1280,22 @@ impl SubagentDelegate for OrchestratorSubagentDelegate {
             return Err(CoreError::Cancelled);
         }
         if let Some((dispatcher, handle)) = self.resolve_room_member(&req) {
+            if req.branch_group_id.is_some() && !self.options.hypothesis_branching_enabled {
+                return Err(CoreError::SafetyViolation(
+                    "hypothesis branching is disabled in M11 configuration".to_owned(),
+                ));
+            }
             let subagent_id = self.comm_hub.allocate_id(&handle);
             let preview: String = req.task.chars().take(120).collect();
-            self.comm_hub.pre_register_pending(
+            self.comm_hub.pre_register_branch_pending(
                 subagent_id.clone(),
                 handle.clone(),
                 "room_member".to_owned(),
                 preview,
-            );
+                req.branch_group_id.clone(),
+                req.cancel_siblings_on_success,
+                self.options.max_active_branches_per_group,
+            )?;
             let comm_hub = Arc::clone(&self.comm_hub);
             let bg_id = subagent_id.clone();
             let bg_handle = handle.clone();

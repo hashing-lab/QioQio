@@ -2,7 +2,7 @@ mod acp_runner;
 mod gate;
 mod resume;
 mod runner;
-mod scope;
+pub(crate) mod scope;
 
 pub use runner::OrchestratorSubagentDelegate;
 pub(crate) use gate::ConcurrencyGate;

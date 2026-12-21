@@ -53,6 +53,10 @@ pub fn needs_physical_spill(raw: &str, max_bytes: usize, max_line_bytes: usize) 
 /// Passively inspects purely physical properties of `raw` (binary bytes, single-line length)
 /// with zero mutation and zero domain-specific keyword/HTML/API sniffing.
 pub fn detect_structural_hint(raw: &str) -> String {
+    detect_structural_hint_with_limit(raw, DEFAULT_MAX_LINE_BYTES)
+}
+
+pub fn detect_structural_hint_with_limit(raw: &str, max_line_bytes: usize) -> String {
     let sample_end = raw.floor_char_boundary(raw.len().min(65_536));
     let sample = &raw[..sample_end];
 
@@ -60,7 +64,12 @@ pub fn detect_structural_hint(raw: &str) -> String {
     if contains_binary_garbage(sample) {
         hints.push("binary");
     }
-    if raw.lines().any(|l| l.len() > DEFAULT_MAX_LINE_BYTES) {
+    let line_limit = if max_line_bytes == 0 {
+        DEFAULT_MAX_LINE_BYTES
+    } else {
+        max_line_bytes
+    };
+    if raw.lines().any(|l| l.len() > line_limit) {
         hints.push("minified/long-line");
     }
 
@@ -96,6 +105,12 @@ pub fn render_lossless_head_tail_with_lines(
     head_lines: usize,
     tail_lines: usize,
 ) -> String {
+    if contains_binary_garbage(raw) {
+        return format!(
+            "[binary/non-text output omitted ({} bytes); inspect spill file with appropriate binary/file tools]",
+            raw.len()
+        );
+    }
     let has_long_line = max_line_bytes > 0 && raw.lines().any(|l| l.len() > max_line_bytes);
     if has_long_line {
         let total_chars = raw.chars().count();

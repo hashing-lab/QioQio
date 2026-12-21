@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::error::{AssetError, AssetResult};
@@ -73,63 +74,102 @@ CREATE INDEX IF NOT EXISTS idx_asset_links_src ON asset_links(src_id, rel, state
 CREATE INDEX IF NOT EXISTS idx_asset_links_dst ON asset_links(dst_id, rel, state);
 "#;
 
-pub(crate) fn init_and_migrate(conn: &Connection, db_path: Option<&Path>) -> AssetResult<()> {
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
-    )?;
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
 
-    let has_meta: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta')",
-        [],
-        |r| r.get(0),
-    )?;
+pub(crate) fn init_and_migrate(conn: &mut Connection, db_path: Option<&Path>) -> AssetResult<()> {
+    conn.busy_timeout(Duration::from_millis(5000))?;
 
-    if !has_meta {
-        conn.execute_batch(DDL_V1)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('db_schema_version', ?1)",
-            params![DB_SCHEMA_VERSION.to_string()],
-        )?;
-        return Ok(());
-    }
-
-    let current_ver: u32 = conn
-        .query_row(
-            "SELECT value FROM schema_meta WHERE key = 'db_schema_version'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-
-    if current_ver > DB_SCHEMA_VERSION {
-        return Err(AssetError::Storage(format!(
-            "database schema version {} is newer than supported version {}; upgrade qioqio-assets",
-            current_ver, DB_SCHEMA_VERSION
-        )));
-    }
-
-    if current_ver < DB_SCHEMA_VERSION {
-        if let Some(path) = db_path
-            && path.exists()
-        {
-            let bak = path.with_extension(format!("db.bak-v{current_ver}"));
-            if !bak.exists() {
-                let _ = std::fs::copy(path, &bak);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut attempt: u64 = 0;
+    loop {
+        let setup_res = (|| -> AssetResult<()> {
+            if db_path.is_some() {
+                let mode: String =
+                    conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+                if !mode.eq_ignore_ascii_case("wal") {
+                    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+                }
             }
-        }
-        conn.execute_batch(DDL_V1)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('db_schema_version', ?1)",
-            params![DB_SCHEMA_VERSION.to_string()],
-        )?;
-    }
+            conn.execute_batch(
+                "PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;",
+            )?;
 
-    Ok(())
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let has_meta: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta')",
+                [],
+                |r| r.get(0),
+            )?;
+
+            if !has_meta {
+                tx.execute_batch(DDL_V1)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('db_schema_version', ?1)",
+                    params![DB_SCHEMA_VERSION.to_string()],
+                )?;
+                tx.commit()?;
+                return Ok(());
+            }
+
+            let current_ver: u32 = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'db_schema_version'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+
+            if current_ver > DB_SCHEMA_VERSION {
+                return Err(AssetError::Storage(format!(
+                    "database schema version {} is newer than supported version {}; upgrade qioqio-assets",
+                    current_ver, DB_SCHEMA_VERSION
+                )));
+            }
+
+            if current_ver < DB_SCHEMA_VERSION {
+                if let Some(path) = db_path
+                    && path.exists()
+                {
+                    let bak = path.with_extension(format!("db.bak-v{current_ver}"));
+                    if !bak.exists() {
+                        let _ = std::fs::copy(path, &bak);
+                    }
+                }
+                tx.execute_batch(DDL_V1)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('db_schema_version', ?1)",
+                    params![DB_SCHEMA_VERSION.to_string()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+
+        match setup_res {
+            Ok(()) => return Ok(()),
+            Err(AssetError::Sqlite(err))
+                if is_sqlite_busy(&err) && Instant::now() < deadline =>
+            {
+                let jitter = (attempt
+                    .wrapping_mul(7)
+                    .wrapping_add(u64::from(std::process::id()) % 13))
+                    % 25;
+                let backoff_ms = 5 + jitter;
+                attempt = attempt.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 pub(crate) const ASSET_SELECT_COLS: &str = "

@@ -881,3 +881,100 @@ fn graph_subgraph_and_shortest_path_handle_multihop_cycles_and_filters() {
     assert!(!unreach.found);
     assert!(unreach.steps.is_empty());
 }
+
+#[test]
+fn concurrent_cold_open_delete_link_tag_sql_and_graph_edge_cases() {
+    use std::sync::{Arc, Barrier};
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("cold-concurrent");
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let b = Arc::clone(&barrier);
+        let d = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let st = AssetStore::open(&d, AssetScope::Session).expect("cold concurrent open");
+            st.put(NewAssetInput::inline(
+                AssetKind::Note,
+                format!("cold-{idx}"),
+                format!("payload-{idx}"),
+            ))
+            .expect("concurrent put");
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    let store = AssetStore::open(&dir, AssetScope::Session).unwrap();
+    assert_eq!(store.list(None, None, 20).unwrap().len(), 8);
+
+    // SQL tag filtering works even when target tag is older than `limit * 4` recent rows.
+    let mut tagged = NewAssetInput::inline(AssetKind::Entity, "Rare Tagged Root", "root");
+    tagged.tags = vec!["needle-tag".to_owned()];
+    let root = store.put(tagged).unwrap();
+    for i in 0..12 {
+        store
+            .put(NewAssetInput::inline(
+                AssetKind::Note,
+                format!("filler-{i}"),
+                "noise",
+            ))
+            .unwrap();
+    }
+    let found_tagged = store
+        .search(&AssetQuery {
+            query: String::new(),
+            tags: vec!["needle-tag".to_owned()],
+            limit: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(found_tagged.len(), 1);
+    assert_eq!(found_tagged[0].id, root.id);
+
+    // Self-loop on root does not push root below depth 0; kind-mismatched neighbor does not falsely set truncated.
+    let doc_neighbor = store
+        .put(NewAssetInput::inline(AssetKind::Document, "Doc Leaf", "doc"))
+        .unwrap();
+    let self_link = store
+        .link(LinkAssetInput {
+            src_id: root.id.clone(),
+            rel: "self_ref".to_owned(),
+            dst_id: root.id.clone(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: String::new(),
+        })
+        .unwrap();
+    store
+        .link(LinkAssetInput {
+            src_id: root.id.clone(),
+            rel: "documented_by".to_owned(),
+            dst_id: doc_neighbor.id.clone(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: String::new(),
+        })
+        .unwrap();
+    let g = store
+        .graph(&AssetGraphQuery {
+            root_id: Some(root.id.clone()),
+            kind: Some(AssetKind::Entity),
+            max_depth: 1,
+            max_nodes: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(g.nodes.len(), 1);
+    assert!(!g.truncated, "kind-mismatched neighbor must not trigger false truncation");
+
+    // delete_link removes only the targeted link.
+    store.delete_link(&self_link.id).unwrap();
+    assert!(matches!(
+        store.delete_link(&self_link.id),
+        Err(AssetError::NotFound(_))
+    ));
+}
