@@ -5,13 +5,19 @@ pub(super) fn interaction_surface(palette: &DesktopPalette) -> gpui_kit::Div {
     v_flex()
         .w_full()
         .min_w_0()
-        .px_3()
-        .py_2()
-        .gap_2()
-        .rounded(palette.controls.radius_md)
+        .px_4()
+        .py_3()
+        .gap_2p5()
+        .rounded_2xl()
         .bg(palette.bg_surface)
         .border_1()
         .border_color(palette.border_subtle)
+}
+
+/// Borderless body used when an interactive card is hosted inside `pending-dock` so it never
+/// renders a double nested frame.
+pub(super) fn interaction_body() -> gpui_kit::Div {
+    v_flex().w_full().min_w_0().px_4().py_3().gap_2p5()
 }
 
 pub(super) fn interaction_footer() -> gpui_kit::Div {
@@ -108,8 +114,9 @@ pub(crate) fn render_pending_dock(
             .id("pending-dock")
             .w_full()
             .min_w_0()
-            .mb_2()
-            .rounded(palette.controls.radius_md)
+            .mb_2p5()
+            .rounded_2xl()
+            .overflow_hidden()
             .bg(palette.bg_surface)
             .border_1()
             .border_color(palette.border_subtle)
@@ -117,12 +124,16 @@ pub(crate) fn render_pending_dock(
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .px_3()
-                    .py_1()
+                    .px_4()
+                    .py_1p5()
                     .gap_2()
                     .bg(palette.bg_surface_elevated)
+                    .when(!is_collapsed, |hdr| {
+                        hdr.border_b_1().border_color(palette.border_subtle)
+                    })
                     .child(
                         inline_label(heading, palette.fonts.xs, palette)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(palette.text_secondary),
                     )
                     .when(count > 1 && !is_collapsed, |row| {
@@ -188,7 +199,7 @@ pub(crate) fn render_pending_dock(
                                     reason,
                                     resolution,
                                     participant,
-                                } => Some(render_approval_card_item(
+                                } => Some(render_approval_card_item_ex(
                                     app_state,
                                     id,
                                     *tier,
@@ -198,6 +209,7 @@ pub(crate) fn render_pending_dock(
                                     reason,
                                     *resolution,
                                     participant.as_ref(),
+                                    true,
                                     palette,
                                     locale,
                                 )),
@@ -210,7 +222,7 @@ pub(crate) fn render_pending_dock(
                                     participant,
                                     ..
                                 } => Some(
-                                    render_ask_user_card(
+                                    render_ask_user_card_ex(
                                         app_state,
                                         id,
                                         question,
@@ -218,6 +230,7 @@ pub(crate) fn render_pending_dock(
                                         selected_ids,
                                         *submitted,
                                         participant.as_ref(),
+                                        true,
                                         palette,
                                         locale,
                                     )

@@ -389,11 +389,17 @@ fn timeline_attribution_diff_task_worktrees_and_all_themes(cx: &mut TestAppConte
         });
     });
 
-    // Named attribution badges on ApprovalCard & AskUserCard (visible at bottom of timeline),
-    // then scroll up to verify UserMessage target pills & AssistantTurn (+ worktree pill).
+    // Unresolved ApprovalCard & AskUserCard dock above the Composer with pagination & named attribution.
+    driver.assert_visible(cx, "pending-dock");
     driver.assert_visible(cx, "appr-participant-appr-room-1");
+    driver.click(cx, "pending-dock-next");
     driver.assert_visible(cx, "ask-participant-ask-room-1");
-    driver.scroll(cx, "ask-participant-ask-room-1", 2000.0);
+    driver.click(cx, "pending-dock-toggle");
+    driver.assert_absent(cx, "ask-participant-ask-room-1");
+    driver.click(cx, "pending-dock-toggle");
+    driver.assert_visible(cx, "ask-participant-ask-room-1");
+
+    // Verify UserMessage target pills & AssistantTurn (+ worktree pill) in the main timeline.
     driver.assert_visible(cx, "usr-targets-u-room-1");
     driver.assert_visible(cx, "asst-participant-turn-room-1");
     driver.assert_visible(cx, "asst-worktree-turn-room-1");

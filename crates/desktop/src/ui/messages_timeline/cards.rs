@@ -3,7 +3,7 @@ use super::*;
 mod approval;
 mod interaction_surface;
 pub(crate) use interaction_surface::{is_pending_dock_item, render_pending_dock};
-use interaction_surface::{interaction_footer, interaction_surface};
+use interaction_surface::{interaction_body, interaction_footer, interaction_surface};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_approval_card_item(
@@ -19,21 +19,53 @@ pub(super) fn render_approval_card_item(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
+    render_approval_card_item_ex(
+        app_state,
+        id,
+        tier,
+        tool_name,
+        target,
+        preview,
+        reason,
+        resolution,
+        participant,
+        false,
+        palette,
+        locale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_approval_card_item_ex(
+    app_state: &Entity<AppState>,
+    id: &str,
+    tier: ApprovalTier,
+    tool_name: &str,
+    target: &str,
+    preview: &str,
+    reason: &str,
+    resolution: Option<ApprovalDecision>,
+    participant: Option<&ParticipantTag>,
+    docked: bool,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
     let card = approval::render_approval_card(
-        app_state, id, tier, tool_name, target, preview, reason, resolution, palette, locale,
+        app_state, id, tier, tool_name, target, preview, reason, resolution, docked, palette, locale,
     );
     let Some(tag) = participant else {
         return card.into_any_element();
     };
     v_flex()
         .w_full()
-        .gap_1()
+        .when(!docked, gpui_kit::Styled::gap_1)
         .child(
             h_flex()
                 .id(ElementId::Name(format!("appr-participant-{id}").into()))
                 .items_center()
                 .gap_1p5()
-                .px_1()
+                .when(docked, |row| row.px_4().pt_2p5())
+                .when(!docked, gpui_kit::Styled::px_1)
                 .child(crate::ui::room::render_participant_badge(
                     tag,
                     ElementId::Name(format!("appr-participant-badge-{id}").into()),
@@ -85,17 +117,15 @@ pub(super) fn render_checkpoint_marker(
     h_flex()
         .w_full()
         .min_w_0()
-        .justify_center()
         .py_1()
         .child(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .max_w(px(560.0))
                 .gap_1()
-                .px_3()
-                .py_2()
-                .rounded(palette.controls.radius_md)
+                .px_4()
+                .py_2p5()
+                .rounded_2xl()
                 .border_1()
                 .border_color(palette.border_subtle)
                 .bg(palette.bg_surface)
@@ -209,10 +239,43 @@ pub(super) fn render_ask_user_card(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
+    render_ask_user_card_ex(
+        app_state,
+        id,
+        question,
+        options,
+        selected_ids,
+        submitted,
+        participant,
+        false,
+        palette,
+        locale,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_ask_user_card_ex(
+    app_state: &Entity<AppState>,
+    id: &str,
+    question: &str,
+    options: &[QuestionOption],
+    selected_ids: &[String],
+    submitted: bool,
+    participant: Option<&ParticipantTag>,
+    docked: bool,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> impl IntoElement {
     let cid_sub = id.to_string();
     let st_sub = app_state.clone();
 
-    interaction_surface(palette)
+    let surface = if docked {
+        interaction_body()
+    } else {
+        interaction_surface(palette)
+    };
+
+    surface
         .child(
             h_flex()
                 .items_center()
@@ -306,7 +369,7 @@ pub(super) fn render_ask_user_card(
                         )
                         .child(
                             div()
-                                .text_size(palette.fs(11.0))
+                                .text_size(palette.fonts.micro)
                                 .text_color(palette.text_muted)
                                 .child(opt.description.clone()),
                         ),
@@ -319,7 +382,7 @@ pub(super) fn render_ask_user_card(
                         ElementId::Name(format!("ask-submit-{id}").into()),
                         tr(locale, "Submit Answer", "提交回答"),
                         ControlTone::Primary,
-                        ControlSize::Default,
+                        ControlSize::Compact,
                         palette,
                     )
                     .on_click(move |_, _, cx| {

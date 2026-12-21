@@ -10,6 +10,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
     preview: &str,
     reason: &str,
     resolution: Option<ApprovalDecision>,
+    docked: bool,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -28,7 +29,13 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
     let st_sess = app_state.clone();
     let st_deny = app_state.clone();
 
-    interaction_surface(palette)
+    let surface = if docked {
+        interaction_body()
+    } else {
+        interaction_surface(palette)
+    };
+
+    surface
         .child(
             h_flex()
                 .items_center()
@@ -69,7 +76,8 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                                 .py(px(1.0))
                                 .rounded_sm()
                                 .bg(soft)
-                                .text_size(palette.fs(11.0))
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fonts.micro)
                                 .text_color(accent)
                                 .child(tool_name.to_string()),
                         ),
@@ -89,12 +97,15 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .px_3()
                 .py_2()
-                .rounded(palette.controls.radius_sm)
-                .bg(palette.bg_code)
+                .rounded_lg()
+                .bg(palette.bg_terminal)
                 .border_1()
-                .border_color(palette.border)
+                .border_color(palette.border_subtle)
+                .font_family(palette.mono_font_family)
                 .text_size(palette.fonts.xs)
                 .text_color(palette.text_primary)
                 .child(target.to_string()),
@@ -107,7 +118,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
         )
         .child(
             div()
-                .text_size(palette.fs(11.0))
+                .text_size(palette.fonts.micro)
                 .text_color(palette.text_muted)
                 .child(reason.to_string()),
         )
