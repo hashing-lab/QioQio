@@ -513,6 +513,9 @@ pub(super) fn render_tool_group(
     awaiting_action: bool,
     project_root: Option<&str>,
     dedup_image_paths: &std::collections::HashSet<std::path::PathBuf>,
+    id_prefix: &str,
+    max_image_w: f32,
+    max_image_h: f32,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -543,7 +546,7 @@ pub(super) fn render_tool_group(
                 ToolStatus::Unconfirmed => (LucideIcon::Ellipsis, palette.text_secondary),
             };
             crate::ui::controls::control_button(
-                ElementId::Name(format!("child-open-{turn}-{call}").into()),
+                ElementId::Name(format!("{id_prefix}child-open-{turn}-{call}").into()),
                 ControlTone::Ghost,
                 ControlSize::Default,
                 palette,
@@ -562,7 +565,7 @@ pub(super) fn render_tool_group(
                     .child(div().min_w_0().flex_1().whitespace_nowrap().text_ellipsis().text_size(palette.fonts.sm).child(task))
                     .child(
                         h_flex()
-                            .id(ElementId::Name(format!("child-open-status-{turn}-{call}").into()))
+                            .id(ElementId::Name(format!("{id_prefix}child-open-status-{turn}-{call}").into()))
                             .test_support()
                             .gap_1()
                             .items_center()
@@ -628,15 +631,15 @@ pub(super) fn render_tool_group(
         }
     }
     let hdr_id: SharedString = if is_primary_group {
-        format!("wl-hdr-{turn_id}").into()
+        format!("{id_prefix}wl-hdr-{turn_id}").into()
     } else {
-        format!("wl-grp-{turn_id}-{}", group_id.unwrap_or("0")).into()
+        format!("{id_prefix}wl-grp-{turn_id}-{}", group_id.unwrap_or("0")).into()
     };
     let turn_id_toggle = turn_id.to_owned();
     let group_id_toggle = group_id.map(str::to_owned);
     let st_toggle = app_state.clone();
     let body_anim_id: SharedString =
-        format!("anim-wl-body-{turn_id}-{}", group_id.unwrap_or("primary")).into();
+        format!("{id_prefix}anim-wl-body-{turn_id}-{}", group_id.unwrap_or("primary")).into();
 
     column
         .child(
@@ -673,8 +676,11 @@ pub(super) fn render_tool_group(
                             .size(palette.icon(13.0))
                             .text_color(palette.accent),
                         ElementId::Name(
-                            format!("anim-wl-run-{turn_id}-{}", group_id.unwrap_or("primary"))
-                                .into(),
+                            format!(
+                                "{id_prefix}anim-wl-run-{turn_id}-{}",
+                                group_id.unwrap_or("primary")
+                            )
+                            .into(),
                         ),
                         0.3,
                         1100,
@@ -722,7 +728,15 @@ pub(super) fn render_tool_group(
                     .border_color(palette.border_subtle)
                     .gap(px(2.0))
                     .children(entries.into_iter().map(|entry| {
-                        render_tool_step_row(app_state, turn_id, entry.clone(), palette, locale)
+                        render_tool_step_row(
+                            app_state,
+                            turn_id,
+                            entry.clone(),
+                            id_prefix,
+                            None,
+                            palette,
+                            locale,
+                        )
                     })),
                 ElementId::Name(body_anim_id),
             ))
@@ -736,12 +750,12 @@ pub(super) fn render_tool_group(
                     .children(inline_tool_images.into_iter().map(|(call_id, caption, path)| {
                         inline_image::render_inline_image_card(
                             app_state,
-                            format!("wl-img-{turn_id}-{call_id}"),
+                            format!("{id_prefix}wl-img-{turn_id}-{call_id}"),
                             &caption,
                             &path,
                             project_root,
-                            560.0,
-                            380.0,
+                            max_image_w,
+                            max_image_h,
                             palette,
                             locale,
                         )
@@ -750,10 +764,32 @@ pub(super) fn render_tool_group(
         })
 }
 
+pub(crate) fn render_standalone_tool_step_row(
+    app_state: &Entity<AppState>,
+    turn_id: &str,
+    entry: WorkLogEntry,
+    explicit_row_id: String,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
+    render_tool_step_row(
+        app_state,
+        turn_id,
+        entry,
+        "insp-standalone-",
+        Some(explicit_row_id),
+        palette,
+        locale,
+    )
+    .into_any_element()
+}
+
 fn render_tool_step_row(
     app_state: &Entity<AppState>,
     turn_id: &str,
     entry: WorkLogEntry,
+    id_prefix: &str,
+    explicit_row_id: Option<String>,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -789,14 +825,15 @@ fn render_tool_step_row(
         palette.text_secondary
     };
 
+    let row_id = explicit_row_id
+        .unwrap_or_else(|| format!("{id_prefix}wl-row-{turn_id}-{}", entry.id));
+
     v_flex()
         .w_full()
         .gap_1()
         .child(
             h_flex()
-                .id(ElementId::Name(
-                    format!("wl-row-{turn_id}-{}", entry.id).into(),
-                ))
+                .id(ElementId::Name(row_id.into()))
                 .when(has_detail, gpui_kit::Styled::cursor_pointer)
                 .w_full()
                 .min_w_0()
@@ -834,7 +871,7 @@ fn render_tool_step_row(
                     row.child(motion::animate_pulse(
                         div().size(px(5.0)).rounded_full().bg(palette.accent),
                         ElementId::Name(
-                            format!("anim-wl-step-{turn_id}-{}", entry.id).into(),
+                            format!("{id_prefix}anim-wl-step-{turn_id}-{}", entry.id).into(),
                         ),
                         0.3,
                         1000,
@@ -919,7 +956,7 @@ fn render_tool_step_row(
             let has_target = !entry.target.trim().is_empty();
             let is_bash = entry.kind == ToolKind::Bash;
             let is_file_step = matches!(entry.kind, ToolKind::Read | ToolKind::Edit | ToolKind::Write);
-            let key = format!("{turn_id}-{}", entry.id);
+            let key = format!("{id_prefix}{turn_id}-{}", entry.id);
             let card_bg = palette.bg_terminal;
             let card_border = if is_failed {
                 palette.danger.opacity(0.42)
@@ -1037,7 +1074,9 @@ fn render_tool_step_row(
                         card.child(
                             h_flex().pt_0p5().justify_end().child(
                                 action_button(
-                                    ElementId::Name(format!("wl-open-bb-{}", entry.id).into()),
+                                    ElementId::Name(
+                                        format!("{id_prefix}wl-open-bb-{}", entry.id).into(),
+                                    ),
                                     tr(locale, "Open in Blackboard", "在黑板中查看"),
                                     ControlTone::Ghost,
                                     ControlSize::Compact,
@@ -1059,7 +1098,9 @@ fn render_tool_step_row(
                         card.child(
                             h_flex().pt_0p5().justify_end().child(
                                 action_button(
-                                    ElementId::Name(format!("wl-open-diff-{}", entry.id).into()),
+                                    ElementId::Name(
+                                        format!("{id_prefix}wl-open-diff-{}", entry.id).into(),
+                                    ),
                                     tr(locale, "View in Diff", "查看变更"),
                                     ControlTone::Ghost,
                                     ControlSize::Compact,

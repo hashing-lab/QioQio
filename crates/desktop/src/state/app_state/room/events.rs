@@ -56,6 +56,19 @@ impl DesktopStore {
             self.record_task_worktree(thread_id, wt);
         }
         if private {
+            let member_model_id = self
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map(|t| {
+                    t.room_config
+                        .as_ref()
+                        .and_then(|c| c.participant(&member_id))
+                        .and_then(|m| m.model_id.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| t.model_id.clone())
+                })
+                .unwrap_or_else(|| self.config.default_model_id.clone());
             let view = self
                 .room_member_runtime
                 .entry((thread_id.to_owned(), member_id.clone()))
@@ -70,21 +83,18 @@ impl DesktopStore {
                 .find(|t| !t.is_steer_note && t.request_id == request_id)
             {
                 existing.id = turn_id.clone();
+                if existing.model_id.trim().is_empty() {
+                    existing.model_id = member_model_id;
+                }
                 existing.is_streaming = true;
             } else {
                 view.private_turns.push(MemberPrivateTurn {
                     id: turn_id.clone(),
                     request_id,
-                    user_prompt: String::new(),
-                    is_steer_note: false,
-                    thinking: String::new(),
-                    thinking_active: false,
-                    thinking_duration_ms: 0,
-                    tools: Vec::new(),
-                    markdown: String::new(),
+                    model_id: member_model_id,
                     is_streaming: true,
-                    error: None,
                     timestamp: local_hhmm_now(),
+                    ..Default::default()
                 });
             }
             self.private_room_turns
@@ -222,20 +232,74 @@ impl DesktopStore {
         if was_private {
             if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
                 turn.is_streaming = false;
-                turn.thinking_active = false;
-                if let Some(ref mut tm) = timing
-                    && turn.thinking_duration_ms == 0
-                {
-                    turn.thinking_duration_ms = tm.finish_thinking_ms();
+                if let Some(ref mut tm) = timing {
+                    if turn.duration_ms == 0 {
+                        turn.duration_ms = tm.elapsed_ms();
+                    }
+                    let think_ms = tm.finish_thinking_ms();
+                    if turn.thinking_duration_ms == 0 {
+                        turn.thinking_duration_ms = think_ms;
+                    }
+                    let mut top_thinking = (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
+                        text: turn.thinking.clone(),
+                        duration_ms: turn.thinking_duration_ms,
+                        expanded: turn.thinking_expanded,
+                        is_active: turn.thinking_active,
+                    });
+                    collapse_active_thinking(&mut top_thinking, &mut turn.segments, Some(think_ms));
+                    finalize_turn_segments(
+                        &mut top_thinking,
+                        &mut turn.tools,
+                        &mut turn.work_log_collapsed,
+                        &mut turn.segments,
+                        ToolStatus::Unconfirmed,
+                    );
+                    turn.thinking_active = false;
+                    turn.thinking_expanded = false;
+                    if let Some(tb) = top_thinking {
+                        turn.thinking = tb.text;
+                        turn.thinking_duration_ms = tb.duration_ms;
+                    }
+                } else {
+                    let mut top_thinking = (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
+                        text: turn.thinking.clone(),
+                        duration_ms: turn.thinking_duration_ms,
+                        expanded: turn.thinking_expanded,
+                        is_active: turn.thinking_active,
+                    });
+                    finalize_turn_segments(
+                        &mut top_thinking,
+                        &mut turn.tools,
+                        &mut turn.work_log_collapsed,
+                        &mut turn.segments,
+                        ToolStatus::Unconfirmed,
+                    );
+                    turn.thinking_active = false;
+                    turn.thinking_expanded = false;
                 }
                 if !final_text.is_empty() {
-                    if let Some(missing) = final_text.strip_prefix(turn.markdown.as_str())
+                    let streamed_tail = match turn.segments.last() {
+                        Some(TurnSegment::Markdown { text, .. }) => text.as_str(),
+                        Some(_) => "",
+                        None => turn.markdown.as_str(),
+                    };
+                    if let Some(missing) = final_text.strip_prefix(streamed_tail)
                         && !missing.is_empty()
                     {
                         turn.markdown.push_str(missing);
+                        if !turn.segments.is_empty() {
+                            append_markdown_segment(&mut turn.segments, missing);
+                        }
                     } else if turn.markdown.is_empty() {
-                        turn.markdown = final_text;
+                        turn.markdown = final_text.clone();
+                        append_markdown_segment(&mut turn.segments, &final_text);
                     }
+                }
+                if tokens_in > 0 {
+                    turn.tokens_in = tokens_in;
+                }
+                if tokens_out > 0 {
+                    turn.tokens_out = tokens_out;
                 }
                 turn.error = error;
             }
@@ -505,9 +569,15 @@ impl DesktopStore {
         if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
             view.state = RoomMemberState::Thinking;
             if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
+                collapse_finished_tool_groups(
+                    &turn.tools,
+                    &mut turn.work_log_collapsed,
+                    &mut turn.segments,
+                );
                 turn.thinking = cleaned.to_owned();
                 turn.thinking_active = true;
                 turn.thinking_duration_ms = duration_ms;
+                upsert_thinking_segment(&mut turn.segments, cleaned.to_owned(), duration_ms);
             }
         }
         true
@@ -528,13 +598,36 @@ impl DesktopStore {
         if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
             view.state = RoomMemberState::Streaming;
             if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
+                let mut top_thinking = (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
+                    text: turn.thinking.clone(),
+                    duration_ms: turn.thinking_duration_ms,
+                    expanded: turn.thinking_expanded,
+                    is_active: turn.thinking_active,
+                });
+                collapse_active_thinking(&mut top_thinking, &mut turn.segments, think_ms);
+                collapse_finished_tool_groups(
+                    &turn.tools,
+                    &mut turn.work_log_collapsed,
+                    &mut turn.segments,
+                );
                 turn.thinking_active = false;
+                turn.thinking_expanded = false;
                 if let Some(ms) = think_ms
                     && ms > 0
                 {
                     turn.thinking_duration_ms = ms;
                 }
+                let starting_new_md_seg =
+                    !matches!(turn.segments.last(), Some(TurnSegment::Markdown { .. }));
+                if starting_new_md_seg
+                    && !turn.markdown.is_empty()
+                    && !turn.markdown.ends_with('\n')
+                    && !chunk.starts_with('\n')
+                {
+                    turn.markdown.push_str("\n\n");
+                }
                 turn.markdown.push_str(chunk);
+                append_markdown_segment(&mut turn.segments, chunk);
             }
         }
         true
@@ -548,14 +641,28 @@ impl DesktopStore {
         let Some((tid, mid)) = self.private_room_turns.get(turn_id).cloned() else {
             return false;
         };
-        if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
-            if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
-                if let Some(existing) = turn.tools.iter_mut().find(|e| e.id == entry.id) {
-                    merge_work_log_entry(existing, entry.clone());
-                } else {
-                    turn.tools.push(entry.clone());
-                }
+        let think_ms = self
+            .active_turn_timings
+            .get_mut(turn_id)
+            .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+        if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid))
+            && let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id)
+        {
+            let mut top_thinking = (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
+                text: turn.thinking.clone(),
+                duration_ms: turn.thinking_duration_ms,
+                expanded: turn.thinking_expanded,
+                is_active: turn.thinking_active,
+            });
+            collapse_active_thinking(&mut top_thinking, &mut turn.segments, think_ms);
+            turn.thinking_active = false;
+            turn.thinking_expanded = false;
+            if let Some(ms) = think_ms
+                && ms > 0
+            {
+                turn.thinking_duration_ms = ms;
             }
+            upsert_work_log_and_segment(&mut turn.tools, &mut turn.segments, entry.clone());
         }
         true
     }
@@ -574,6 +681,27 @@ impl DesktopStore {
                 }
                 view.active_tool = None;
                 view.active_turn_id = None;
+                for turn in &mut view.private_turns {
+                    if turn.is_streaming {
+                        turn.is_streaming = false;
+                        let mut top_thinking =
+                            (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
+                                text: turn.thinking.clone(),
+                                duration_ms: turn.thinking_duration_ms,
+                                expanded: turn.thinking_expanded,
+                                is_active: turn.thinking_active,
+                            });
+                        finalize_turn_segments(
+                            &mut top_thinking,
+                            &mut turn.tools,
+                            &mut turn.work_log_collapsed,
+                            &mut turn.segments,
+                            ToolStatus::Unconfirmed,
+                        );
+                        turn.thinking_active = false;
+                        turn.thinking_expanded = false;
+                    }
+                }
             }
         }
         if let Some(items) = self.timelines.get_mut(thread_id) {

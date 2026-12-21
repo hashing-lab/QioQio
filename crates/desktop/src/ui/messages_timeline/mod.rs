@@ -43,7 +43,11 @@ use cards::*;
 use code_block::*;
 pub(crate) use code_block::render_selectable_markdown_chunk_with_citations;
 use turns::*;
+pub(crate) use turns::{
+    AssistantTurnRenderOptions, render_assistant_turn_with_options, render_simple_user_bubble,
+};
 use work_log::*;
+pub(crate) use work_log::render_standalone_tool_step_row;
 
 /// Unified desktop chat & composer content max width (`800px`), giving generous editorial
 /// side margins on wide displays while remaining fluid on narrower or docked layouts.

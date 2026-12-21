@@ -35,17 +35,10 @@ impl DesktopStore {
             view.draft_steer.clear();
             view.private_turns.push(MemberPrivateTurn {
                 id: format!("steer-{}", &Uuid::new_v4().simple().to_string()[..8]),
-                request_id: String::new(),
                 user_prompt: prompt,
                 is_steer_note: true,
-                thinking: String::new(),
-                thinking_active: false,
-                thinking_duration_ms: 0,
-                tools: Vec::new(),
-                markdown: String::new(),
-                is_streaming: false,
-                error: None,
                 timestamp: local_hhmm_now(),
+                ..Default::default()
             });
             if view.private_turns.len() > 64 {
                 let drop_n = view.private_turns.len() - 64;
@@ -340,6 +333,19 @@ impl DesktopStore {
         if !member_exists {
             return None;
         }
+        let member_model_id = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| {
+                t.room_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.participant(member_id))
+                    .and_then(|p| p.model_id.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| t.model_id.clone())
+            })
+            .unwrap_or_default();
         let request_id = format!("room-dm-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let pending_id = format!("pending-{request_id}");
         let view = self
@@ -353,15 +359,10 @@ impl DesktopStore {
             id: pending_id,
             request_id: request_id.clone(),
             user_prompt: text.to_owned(),
-            is_steer_note: false,
-            thinking: String::new(),
-            thinking_active: false,
-            thinking_duration_ms: 0,
-            tools: Vec::new(),
-            markdown: String::new(),
+            model_id: member_model_id,
             is_streaming: true,
-            error: None,
             timestamp: local_hhmm_now(),
+            ..Default::default()
         });
         if view.private_turns.len() > 64 {
             let drop_n = view.private_turns.len() - 64;

@@ -354,6 +354,162 @@ pub(super) fn render_user_message(
         )
 }
 
+/// Renders a right-aligned user message bubble visually identical to `render_user_message`
+/// for docked/private conversations (with optional subtle badge above for mid-flight steers,
+/// selectable markdown at `palette.fonts.body`, hover clock + Copy button, and right-click Copy).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_simple_user_bubble(
+    app_state: &Entity<AppState>,
+    id: &str,
+    text: &str,
+    timestamp: &str,
+    top_badge: Option<(&'static str, bool)>,
+    max_width: f32,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
+    let copy_user = text.to_owned();
+    let copy_btn_text = text.to_owned();
+    let menu_id = format!("insp-user-msg-menu-{id}");
+    let st_copy = app_state.clone();
+    let st_copy_btn = app_state.clone();
+    let group: SharedString = format!("insp-usr-actions-{id}").into();
+    let is_warn = top_badge.is_some_and(|(_, warn)| warn);
+
+    v_flex()
+        .id(ElementId::Name(format!("insp-usr-{id}").into()))
+        .group(group.clone())
+        .w_full()
+        .items_end()
+        .gap_1()
+        .when_some(top_badge, |col, (label, warn)| {
+            col.child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(palette.controls.radius_sm)
+                            .bg(if warn {
+                                palette.warning_soft
+                            } else {
+                                palette.accent_soft
+                            })
+                            .text_size(palette.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(if warn {
+                                palette.warning
+                            } else {
+                                palette.accent
+                            })
+                            .child(label),
+                    ),
+            )
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .justify_end()
+                .child(
+                    v_flex()
+                        .id(ElementId::Name(format!("insp-usr-bubble-{id}").into()))
+                        .max_w(px(max_width))
+                        .min_w_0()
+                        .px_4()
+                        .py_3()
+                        .rounded_2xl()
+                        .bg(if is_warn {
+                            palette.warning_soft
+                        } else {
+                            palette.bg_message_user
+                        })
+                        .border_1()
+                        .border_color(if is_warn {
+                            palette.warning.opacity(0.5)
+                        } else {
+                            palette.border_subtle
+                        })
+                        .child(
+                            TextView::markdown(
+                                ElementId::Name(format!("insp-usr-sel-{id}").into()),
+                                text.to_owned(),
+                            )
+                            .selectable(true)
+                            .style(markdown_text_view_style(palette))
+                            .inline_code_style(markdown_inline_code_refinement(palette))
+                            .blockquote_style(markdown_blockquote_refinement(palette))
+                            .line_height(gpui_kit::relative(1.65))
+                            .text_size(palette.fonts.body)
+                            .text_color(palette.text_primary),
+                        )
+                        .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            let msg = copy_user.clone();
+                            let st = st_copy.clone();
+                            let menu = ContextMenuBuilder::new(menu_id.clone())
+                                .item(
+                                    "insp-user-copy-msg",
+                                    tr(locale, "Copy", "复制"),
+                                    Some(LucideIcon::Copy),
+                                    move |_, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            msg.clone(),
+                                        ));
+                                        st.update(cx, |s, cx| {
+                                            s.store.push_toast(
+                                                ToastLevel::Info,
+                                                tr(locale, "Copied message", "已复制消息"),
+                                                None,
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                );
+                            open_context_menu(&st_copy, ev.position, menu, window, cx);
+                        })
+                        .test_support(),
+                ),
+        )
+        .child(
+            h_flex()
+                .pr_1()
+                .items_center()
+                .gap_1()
+                .when(!timestamp.trim().is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_muted)
+                            .opacity(0.0)
+                            .group_hover(group.clone(), |s| s.opacity(1.0))
+                            .child(message_time::clock_label(timestamp)),
+                    )
+                })
+                .child(turn_action(
+                    format!("insp-usr-copy-btn-{id}"),
+                    group,
+                    LucideIcon::Copy,
+                    tr(locale, "Copy prompt", "复制提示词"),
+                    palette,
+                    move |cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_btn_text.clone()));
+                        st_copy_btn.update(cx, |s, cx| {
+                            s.store.push_toast(
+                                ToastLevel::Info,
+                                tr(locale, "Copied message", "已复制消息"),
+                                None,
+                            );
+                            cx.notify();
+                        });
+                    },
+                )),
+        )
+        .test_support()
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_session_handoff_card(
     app_state: &Entity<AppState>,
@@ -651,6 +807,7 @@ fn render_thinking_disclosure(
     is_primary: bool,
     tb: &ThinkingBlock,
     clean_text: String,
+    id_prefix: &str,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -660,18 +817,21 @@ fn render_thinking_disclosure(
         tr(locale, "Reasoning", "思考过程")
     };
     let hdr_id: SharedString = if is_primary {
-        format!("think-hdr-{turn_id}").into()
+        format!("{id_prefix}think-hdr-{turn_id}").into()
     } else {
-        format!("think-hdr-{turn_id}-{}", seg_idx.unwrap_or(0)).into()
+        format!("{id_prefix}think-hdr-{turn_id}-{}", seg_idx.unwrap_or(0)).into()
     };
     let sel_id: SharedString = if is_primary {
-        format!("think-sel-{turn_id}").into()
+        format!("{id_prefix}think-sel-{turn_id}").into()
     } else {
-        format!("think-sel-{turn_id}-{}", seg_idx.unwrap_or(0)).into()
+        format!("{id_prefix}think-sel-{turn_id}-{}", seg_idx.unwrap_or(0)).into()
     };
-    let anim_id: SharedString = format!("anim-think-{turn_id}-{}", seg_idx.unwrap_or(0)).into();
+    let anim_id: SharedString =
+        format!("{id_prefix}anim-think-{turn_id}-{}", seg_idx.unwrap_or(0)).into();
+    let body_id: SharedString =
+        format!("{id_prefix}think-body-{turn_id}-{}", seg_idx.unwrap_or(0)).into();
     let body_anim_id: SharedString =
-        format!("anim-think-body-{turn_id}-{}", seg_idx.unwrap_or(0)).into();
+        format!("{id_prefix}anim-think-body-{turn_id}-{}", seg_idx.unwrap_or(0)).into();
     let tid = turn_id.to_owned();
     let st_think = app_state.clone();
 
@@ -735,6 +895,7 @@ fn render_thinking_disclosure(
         .when(tb.expanded, |box_el| {
             box_el.child(motion::animate_expand_reveal(
                 div()
+                    .id(ElementId::Name(body_id))
                     .w_full()
                     .min_w_0()
                     .ml(px(10.0))
@@ -751,7 +912,8 @@ fn render_thinking_disclosure(
                             .line_height(gpui_kit::relative(1.6))
                             .text_size(palette.fonts.body)
                             .text_color(palette.text_secondary),
-                    ),
+                    )
+                    .test_support(),
                 ElementId::Name(body_anim_id),
             ))
         })
@@ -764,6 +926,8 @@ fn render_markdown_chunk_group(
     markdown: &str,
     project_root: Option<&str>,
     research_source_count: usize,
+    max_image_w: f32,
+    max_image_h: f32,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -804,13 +968,32 @@ fn render_markdown_chunk_group(
                 &alt,
                 &src,
                 project_root,
-                560.0,
-                380.0,
+                max_image_w,
+                max_image_h,
                 palette,
                 locale,
             ),
             MarkdownSegment::Table { .. } => div().into_any_element(),
         }))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AssistantTurnRenderOptions<'a> {
+    pub id_prefix: &'a str,
+    pub show_fork_action: bool,
+    pub max_image_w: f32,
+    pub max_image_h: f32,
+}
+
+impl Default for AssistantTurnRenderOptions<'static> {
+    fn default() -> Self {
+        Self {
+            id_prefix: "",
+            show_fork_action: true,
+            max_image_w: 560.0,
+            max_image_h: 380.0,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,6 +1025,68 @@ pub(super) fn render_assistant_turn(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
+    render_assistant_turn_with_options(
+        app_state,
+        id,
+        model_id,
+        agent_backend,
+        participant,
+        task_worktree_id,
+        active_thread_id,
+        room_config,
+        thinking,
+        work_log,
+        work_log_collapsed,
+        markdown,
+        segments,
+        project_root,
+        is_streaming,
+        awaiting_action,
+        duration_ms,
+        tokens_in,
+        tokens_out,
+        cached_tokens,
+        cost_usd,
+        research_source_count,
+        show_report_cta,
+        highlighter,
+        palette,
+        locale,
+        AssistantTurnRenderOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_assistant_turn_with_options(
+    app_state: &Entity<AppState>,
+    id: &str,
+    model_id: &str,
+    agent_backend: Option<AgentBackend>,
+    participant: Option<&ParticipantTag>,
+    task_worktree_id: Option<&str>,
+    active_thread_id: Option<&str>,
+    room_config: Option<&RoomConfig>,
+    thinking: Option<ThinkingBlock>,
+    work_log: Vec<WorkLogEntry>,
+    work_log_collapsed: bool,
+    markdown: &str,
+    segments: Vec<TurnSegment>,
+    project_root: Option<&str>,
+    is_streaming: bool,
+    awaiting_action: bool,
+    duration_ms: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    cached_tokens: u64,
+    cost_usd: f64,
+    research_source_count: usize,
+    show_report_cta: bool,
+    highlighter: &SyntaxHighlighter,
+    palette: &DesktopPalette,
+    locale: Locale,
+    opts: AssistantTurnRenderOptions<'_>,
+) -> impl IntoElement {
+    let pfx = opts.id_prefix;
     let mut thinking = thinking;
     let mut segments = segments;
     if is_streaming && awaiting_action {
@@ -859,7 +1104,7 @@ pub(super) fn render_assistant_turn(
     let ctx_turn_id = id.to_string();
     let ctx_has_work_log = !work_log.is_empty();
     let st_ctx = app_state.clone();
-    let action_group: SharedString = format!("asst-actions-{id}").into();
+    let action_group: SharedString = format!("{pfx}asst-actions-{id}").into();
 
     let cleaned_thinking: Option<(ThinkingBlock, String)> = thinking.and_then(|tb| {
         let clean = crate::state::sanitize_thinking_text(&tb.text).to_owned();
@@ -924,7 +1169,7 @@ pub(super) fn render_assistant_turn(
         let st_wt = app_state.clone();
         let tid_wt = active_thread_id.map(str::to_owned);
         h_flex()
-            .id(ElementId::Name(format!("asst-participant-hdr-{id}").into()))
+            .id(ElementId::Name(format!("{pfx}asst-participant-hdr-{id}").into()))
             .w_full()
             .flex_wrap()
             .items_center()
@@ -939,7 +1184,7 @@ pub(super) fn render_assistant_turn(
             })
             .child(crate::ui::room::render_participant_badge(
                 tag,
-                ElementId::Name(format!("asst-participant-{id}").into()),
+                ElementId::Name(format!("{pfx}asst-participant-{id}").into()),
                 true,
                 palette,
             ))
@@ -951,7 +1196,7 @@ pub(super) fn render_assistant_turn(
                 );
                 row.child(
                     h_flex()
-                        .id(ElementId::Name(format!("asst-worktree-{id}").into()))
+                        .id(ElementId::Name(format!("{pfx}asst-worktree-{id}").into()))
                         .cursor_pointer()
                         .px_1p5()
                         .py(px(1.0))
@@ -986,8 +1231,10 @@ pub(super) fn render_assistant_turn(
             .test_support()
     });
 
+    let ctx_menu_id = format!("{pfx}asst-turn-{ctx_turn_id}");
+
     v_flex()
-        .id(ElementId::Name(format!("asst-{id}").into()))
+        .id(ElementId::Name(format!("{pfx}asst-{id}").into()))
         .group(action_group.clone())
         .w_full()
         .gap_1p5()
@@ -998,7 +1245,7 @@ pub(super) fn render_assistant_turn(
             let st_cp = st_ctx.clone();
             let st_tog = st_ctx.clone();
             let tid = ctx_turn_id.clone();
-            let menu = ContextMenuBuilder::new(format!("asst-turn-{tid}"))
+            let menu = ContextMenuBuilder::new(ctx_menu_id.clone())
                 .item_full(
                     "asst-copy-md",
                     tr(locale, "Copy", "复制"),
@@ -1039,12 +1286,12 @@ pub(super) fn render_assistant_turn(
         .when(waiting_first_chunk, |this| {
             this.child(
                 h_flex()
-                    .id(ElementId::Name(format!("stream-status-{id}").into()))
+                    .id(ElementId::Name(format!("{pfx}stream-status-{id}").into()))
                     .items_center()
                     .gap_1p5()
                     .child(render_thinking_indicator(
                         palette,
-                        Some(ElementId::Name(format!("anim-wait-{id}").into())),
+                        Some(ElementId::Name(format!("{pfx}anim-wait-{id}").into())),
                     ))
                     .child(
                         inline_label(
@@ -1080,6 +1327,7 @@ pub(super) fn render_assistant_turn(
                                 is_primary,
                                 &tb,
                                 clean_text,
+                                pfx,
                                 palette,
                                 locale,
                             )
@@ -1112,6 +1360,9 @@ pub(super) fn render_assistant_turn(
                                 is_streaming && awaiting_action,
                                 project_root,
                                 &md_image_paths,
+                                pfx,
+                                opts.max_image_w,
+                                opts.max_image_h,
                                 palette,
                                 locale,
                             )
@@ -1131,10 +1382,12 @@ pub(super) fn render_assistant_turn(
                                 .when(needs_breathing, gpui_kit::Styled::pt_2)
                                 .child(render_markdown_chunk_group(
                                     app_state,
-                                    &format!("{id}-{seg_id}"),
+                                    &format!("{pfx}{id}-{seg_id}"),
                                     &text,
                                     project_root,
                                     research_source_count,
+                                    opts.max_image_w,
+                                    opts.max_image_h,
                                     highlighter,
                                     palette,
                                     locale,
@@ -1150,7 +1403,7 @@ pub(super) fn render_assistant_turn(
             let has_process_prefix = cleaned_thinking.is_some() || has_work_log;
             this.when_some(cleaned_thinking, |col, (tb, clean_text)| {
                 col.child(render_thinking_disclosure(
-                    app_state, id, None, true, &tb, clean_text, palette, locale,
+                    app_state, id, None, true, &tb, clean_text, pfx, palette, locale,
                 ))
             })
             .when(has_work_log, |col| {
@@ -1165,6 +1418,9 @@ pub(super) fn render_assistant_turn(
                     is_streaming && awaiting_action,
                     project_root,
                     &md_image_paths,
+                    pfx,
+                    opts.max_image_w,
+                    opts.max_image_h,
                     palette,
                     locale,
                 ))
@@ -1177,10 +1433,12 @@ pub(super) fn render_assistant_turn(
                         .when(has_process_prefix, gpui_kit::Styled::pt_2)
                         .child(render_markdown_chunk_group(
                             app_state,
-                            id,
+                            &format!("{pfx}{id}"),
                             markdown,
                             project_root,
                             research_source_count,
+                            opts.max_image_w,
+                            opts.max_image_h,
                             highlighter,
                             palette,
                             locale,
@@ -1191,7 +1449,7 @@ pub(super) fn render_assistant_turn(
         .when(show_stream_cursor, |this| {
             this.child(motion::animate_pulse(
                 div().w(px(6.0)).h(px(14.0)).rounded_xs().bg(palette.accent),
-                ElementId::Name(format!("anim-stream-cur-{id}").into()),
+                ElementId::Name(format!("{pfx}anim-stream-cur-{id}").into()),
                 0.2,
                 900,
             ))
@@ -1201,13 +1459,13 @@ pub(super) fn render_assistant_turn(
             let st_open_src = app_state.clone();
             this.child(
                 h_flex()
-                    .id(ElementId::Name(format!("turn-research-cta-{id}").into()))
+                    .id(ElementId::Name(format!("{pfx}turn-research-cta-{id}").into()))
                     .pt_1()
                     .gap_2()
                     .items_center()
                     .child(
                         action_button(
-                            ElementId::Name(format!("turn-open-report-{id}").into()),
+                            ElementId::Name(format!("{pfx}turn-open-report-{id}").into()),
                             tr(locale, "Open Research Report", "打开研究报告"),
                             ControlTone::Secondary,
                             ControlSize::Compact,
@@ -1225,7 +1483,7 @@ pub(super) fn render_assistant_turn(
                     .when(research_source_count > 0, |row| {
                         row.child(
                             action_button(
-                                ElementId::Name(format!("turn-open-sources-{id}").into()),
+                                ElementId::Name(format!("{pfx}turn-open-sources-{id}").into()),
                                 match locale {
                                     Locale::ZhCn => format!("查看来源 ({research_source_count})"),
                                     Locale::EnUs => format!("Sources ({research_source_count})"),
@@ -1282,7 +1540,7 @@ pub(super) fn render_assistant_turn(
                     .overflow_hidden()
                     .child(
                         h_flex()
-                            .id(ElementId::Name(format!("turn-meta-{id}").into()))
+                            .id(ElementId::Name(format!("{pfx}turn-meta-{id}").into()))
                             .flex_1()
                             .min_w_0()
                             .justify_start()
@@ -1332,7 +1590,7 @@ pub(super) fn render_assistant_turn(
                                 )
                             })
                             .child(turn_action(
-                                format!("copy-turn-{id}"),
+                                format!("{pfx}copy-turn-{id}"),
                                 action_group.clone(),
                                 LucideIcon::Copy,
                                 t(locale, UiText::ActionCopy),
@@ -1345,19 +1603,21 @@ pub(super) fn render_assistant_turn(
                                     });
                                 },
                             ))
-                            .child(turn_action(
-                                format!("fork-turn-{id}"),
-                                action_group,
-                                LucideIcon::GitFork,
-                                t(locale, UiText::ActionFork),
-                                palette,
-                                move |cx| {
-                                    st_fork.update(cx, |s, cx| {
-                                        s.store.fork_thread_at_item(&fork_turn_id);
-                                        cx.notify();
-                                    });
-                                },
-                            )),
+                            .when(opts.show_fork_action, |row| {
+                                row.child(turn_action(
+                                    format!("{pfx}fork-turn-{id}"),
+                                    action_group,
+                                    LucideIcon::GitFork,
+                                    t(locale, UiText::ActionFork),
+                                    palette,
+                                    move |cx| {
+                                        st_fork.update(cx, |s, cx| {
+                                            s.store.fork_thread_at_item(&fork_turn_id);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                            }),
                     ),
             )
         })

@@ -30,24 +30,39 @@ impl DesktopStore {
     }
 
     pub fn toggle_thinking_expanded(&mut self, item_id: &str) {
-        if let Some(tid) = self.active_thread_id.clone()
-            && let Some(items) = self.timelines.get_mut(&tid)
-        {
-            for item in items {
-                if let TimelineItem::AssistantTurn {
-                    id,
-                    thinking,
-                    segments,
-                    ..
-                } = item
-                    && id == item_id
-                {
-                    if let Some(tb) = thinking.as_mut() {
-                        tb.expanded = !tb.expanded;
-                    }
-                    for seg in segments.iter_mut() {
-                        if let TurnSegment::Thinking(tb) = seg {
+        if let Some(tid) = self.active_thread_id.clone() {
+            if let Some(items) = self.timelines.get_mut(&tid) {
+                for item in items {
+                    if let TimelineItem::AssistantTurn {
+                        id,
+                        thinking,
+                        segments,
+                        ..
+                    } = item
+                        && id == item_id
+                    {
+                        if let Some(tb) = thinking.as_mut() {
                             tb.expanded = !tb.expanded;
+                        }
+                        for seg in segments.iter_mut() {
+                            if let TurnSegment::Thinking(tb) = seg {
+                                tb.expanded = !tb.expanded;
+                            }
+                        }
+                    }
+                }
+            }
+            for ((rt_tid, _), view) in &mut self.room_member_runtime {
+                if rt_tid != &tid {
+                    continue;
+                }
+                for turn in &mut view.private_turns {
+                    if turn.id == item_id {
+                        turn.thinking_expanded = !turn.thinking_expanded;
+                        for seg in &mut turn.segments {
+                            if let TurnSegment::Thinking(tb) = seg {
+                                tb.expanded = !tb.expanded;
+                            }
                         }
                     }
                 }
@@ -56,25 +71,40 @@ impl DesktopStore {
     }
 
     pub fn toggle_thinking_segment_expanded(&mut self, turn_id: &str, seg_idx: usize) {
-        if let Some(tid) = self.active_thread_id.clone()
-            && let Some(items) = self.timelines.get_mut(&tid)
-        {
-            for item in items {
-                if let TimelineItem::AssistantTurn {
-                    id,
-                    thinking,
-                    segments,
-                    ..
-                } = item
-                    && id == turn_id
-                {
-                    if let Some(TurnSegment::Thinking(tb)) = segments.get_mut(seg_idx) {
-                        tb.expanded = !tb.expanded;
-                        if let Some(top) = thinking.as_mut() {
-                            top.expanded = tb.expanded;
+        if let Some(tid) = self.active_thread_id.clone() {
+            if let Some(items) = self.timelines.get_mut(&tid) {
+                for item in items {
+                    if let TimelineItem::AssistantTurn {
+                        id,
+                        thinking,
+                        segments,
+                        ..
+                    } = item
+                        && id == turn_id
+                    {
+                        if let Some(TurnSegment::Thinking(tb)) = segments.get_mut(seg_idx) {
+                            tb.expanded = !tb.expanded;
+                            if let Some(top) = thinking.as_mut() {
+                                top.expanded = tb.expanded;
+                            }
+                        } else if let Some(tb) = thinking.as_mut() {
+                            tb.expanded = !tb.expanded;
                         }
-                    } else if let Some(tb) = thinking.as_mut() {
-                        tb.expanded = !tb.expanded;
+                    }
+                }
+            }
+            for ((rt_tid, _), view) in &mut self.room_member_runtime {
+                if rt_tid != &tid {
+                    continue;
+                }
+                for turn in &mut view.private_turns {
+                    if turn.id == turn_id {
+                        if let Some(TurnSegment::Thinking(tb)) = turn.segments.get_mut(seg_idx) {
+                            tb.expanded = !tb.expanded;
+                            turn.thinking_expanded = tb.expanded;
+                        } else {
+                            turn.thinking_expanded = !turn.thinking_expanded;
+                        }
                     }
                 }
             }
@@ -112,22 +142,37 @@ impl DesktopStore {
     }
 
     pub fn toggle_work_log_collapsed(&mut self, turn_id: &str) {
-        if let Some(tid) = self.active_thread_id.clone()
-            && let Some(items) = self.timelines.get_mut(&tid)
-        {
-            for item in items {
-                if let TimelineItem::AssistantTurn {
-                    id,
-                    work_log_collapsed,
-                    segments,
-                    ..
-                } = item
-                    && id == turn_id
-                {
-                    *work_log_collapsed = !*work_log_collapsed;
-                    for seg in segments.iter_mut() {
-                        if let TurnSegment::ToolGroup { collapsed, .. } = seg {
-                            *collapsed = *work_log_collapsed;
+        if let Some(tid) = self.active_thread_id.clone() {
+            if let Some(items) = self.timelines.get_mut(&tid) {
+                for item in items {
+                    if let TimelineItem::AssistantTurn {
+                        id,
+                        work_log_collapsed,
+                        segments,
+                        ..
+                    } = item
+                        && id == turn_id
+                    {
+                        *work_log_collapsed = !*work_log_collapsed;
+                        for seg in segments.iter_mut() {
+                            if let TurnSegment::ToolGroup { collapsed, .. } = seg {
+                                *collapsed = *work_log_collapsed;
+                            }
+                        }
+                    }
+                }
+            }
+            for ((rt_tid, _), view) in &mut self.room_member_runtime {
+                if rt_tid != &tid {
+                    continue;
+                }
+                for turn in &mut view.private_turns {
+                    if turn.id == turn_id {
+                        turn.work_log_collapsed = !turn.work_log_collapsed;
+                        for seg in &mut turn.segments {
+                            if let TurnSegment::ToolGroup { collapsed, .. } = seg {
+                                *collapsed = turn.work_log_collapsed;
+                            }
                         }
                     }
                 }
@@ -136,33 +181,58 @@ impl DesktopStore {
     }
 
     pub fn toggle_tool_group_collapsed(&mut self, turn_id: &str, group_id: &str) {
-        if let Some(tid) = self.active_thread_id.clone()
-            && let Some(items) = self.timelines.get_mut(&tid)
-        {
-            for item in items {
-                if let TimelineItem::AssistantTurn {
-                    id,
-                    work_log_collapsed,
-                    segments,
-                    ..
-                } = item
-                    && id == turn_id
-                {
-                    let mut toggled = false;
-                    for seg in segments.iter_mut() {
-                        if let TurnSegment::ToolGroup {
-                            id: gid,
-                            collapsed,
-                            ..
-                        } = seg
-                            && gid == group_id
-                        {
-                            *collapsed = !*collapsed;
-                            toggled = true;
+        if let Some(tid) = self.active_thread_id.clone() {
+            if let Some(items) = self.timelines.get_mut(&tid) {
+                for item in items {
+                    if let TimelineItem::AssistantTurn {
+                        id,
+                        work_log_collapsed,
+                        segments,
+                        ..
+                    } = item
+                        && id == turn_id
+                    {
+                        let mut toggled = false;
+                        for seg in segments.iter_mut() {
+                            if let TurnSegment::ToolGroup {
+                                id: gid,
+                                collapsed,
+                                ..
+                            } = seg
+                                && gid == group_id
+                            {
+                                *collapsed = !*collapsed;
+                                toggled = true;
+                            }
+                        }
+                        if !toggled {
+                            *work_log_collapsed = !*work_log_collapsed;
                         }
                     }
-                    if !toggled {
-                        *work_log_collapsed = !*work_log_collapsed;
+                }
+            }
+            for ((rt_tid, _), view) in &mut self.room_member_runtime {
+                if rt_tid != &tid {
+                    continue;
+                }
+                for turn in &mut view.private_turns {
+                    if turn.id == turn_id {
+                        let mut toggled = false;
+                        for seg in &mut turn.segments {
+                            if let TurnSegment::ToolGroup {
+                                id: gid,
+                                collapsed,
+                                ..
+                            } = seg
+                                && gid == group_id
+                            {
+                                *collapsed = !*collapsed;
+                                toggled = true;
+                            }
+                        }
+                        if !toggled {
+                            turn.work_log_collapsed = !turn.work_log_collapsed;
+                        }
                     }
                 }
             }
@@ -170,17 +240,36 @@ impl DesktopStore {
     }
 
     pub fn toggle_work_log_entry_expanded(&mut self, turn_id: &str, entry_id: &str) {
-        if let Some(tid) = self.active_thread_id.clone()
-            && let Some(items) = self.timelines.get_mut(&tid)
-        {
-            for item in items {
-                if let TimelineItem::AssistantTurn { id, work_log, .. } = item
-                    && id == turn_id
-                {
-                    for entry in work_log {
-                        if entry.id == entry_id {
-                            entry.expanded = !entry.expanded;
+        if let Some(tid) = self.active_thread_id.clone() {
+            if let Some(items) = self.timelines.get_mut(&tid) {
+                for item in items {
+                    if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                        && id == turn_id
+                    {
+                        for entry in work_log {
+                            if entry.id == entry_id {
+                                entry.expanded = !entry.expanded;
+                            }
                         }
+                    }
+                }
+            }
+            for ((rt_tid, _), view) in &mut self.room_member_runtime {
+                if rt_tid != &tid {
+                    continue;
+                }
+                for turn in &mut view.private_turns {
+                    if turn.id == turn_id {
+                        for entry in &mut turn.tools {
+                            if entry.id == entry_id {
+                                entry.expanded = !entry.expanded;
+                            }
+                        }
+                    }
+                }
+                for entry in &mut view.recent_tools {
+                    if entry.id == entry_id {
+                        entry.expanded = !entry.expanded;
                     }
                 }
             }

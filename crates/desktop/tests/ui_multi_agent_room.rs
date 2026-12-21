@@ -644,3 +644,139 @@ fn composer_plus_button_opens_add_context_and_capabilities_popover(cx: &mut Test
         qioqio_desktop::domain::ResearchTier::Deep
     );
 }
+
+#[gpui_kit::test]
+fn member_inspector_matches_normal_chat_with_collapsed_thinking_and_tools(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::{MemberPrivateTurn, ThinkingBlock, TurnSegment};
+
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    driver.store_update(cx, |s| {
+        s.apply_team_preset(&tid, "dev-squad")
+            .expect("apply dev-squad");
+        let lead_tag = s
+            .room_participant_tag(&tid, Some("member-lead"), Some("lead"))
+            .expect("lead tag");
+        // Seed one public room turn (rendered in main chat AND right drawer simultaneously)
+        s.timelines
+            .entry(tid.clone())
+            .or_default()
+            .push(TimelineItem::AssistantTurn {
+                id: "turn-pub-1".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                agent_backend: Some(AgentBackend::Native),
+                participant: Some(lead_tag),
+                task_worktree_id: None,
+                thinking: Some(ThinkingBlock {
+                    text: "Public reasoning trace".into(),
+                    duration_ms: 1200,
+                    expanded: false,
+                    is_active: false,
+                }),
+                work_log: Vec::new(),
+                work_log_collapsed: true,
+                markdown: "Public room update.".into(),
+                segments: Vec::new(),
+                is_streaming: false,
+                duration_ms: 1500,
+                tokens_in: 80,
+                tokens_out: 40,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            });
+        // Seed one completed private DM with thinking + tool call (both collapsed by default)
+        s.room_member_runtime.insert(
+            (tid.clone(), "member-lead".into()),
+            MemberRuntimeView {
+                state: RoomMemberState::Idle,
+                active_tool: None,
+                active_turn_id: None,
+                draft_steer: String::new(),
+                recent_tools: Vec::new(),
+                private_turns: vec![MemberPrivateTurn {
+                    id: "dm-1".into(),
+                    request_id: "req-dm-1".into(),
+                    user_prompt: "hello privately".into(),
+                    is_steer_note: false,
+                    model_id: "claude-sonnet-4-5".into(),
+                    thinking: "Internal private reasoning block".into(),
+                    thinking_active: false,
+                    thinking_expanded: false,
+                    thinking_duration_ms: 2100,
+                    tools: vec![WorkLogEntry {
+                        id: "call-dm-1".into(),
+                        kind: ToolKind::Read,
+                        title: "read".into(),
+                        target: "Cargo.toml".into(),
+                        status: ToolStatus::Success,
+                        duration_ms: 45,
+                        summary: "Read Cargo.toml".into(),
+                        detail_output: "[workspace]".into(),
+                        expanded: false,
+                        diff_stats: None,
+                        delegated_agent: None,
+                    }],
+                    work_log_collapsed: true,
+                    markdown: "Private reply with `inline code`.".into(),
+                    segments: vec![
+                        TurnSegment::Thinking(ThinkingBlock {
+                            text: "Internal private reasoning block".into(),
+                            duration_ms: 2100,
+                            expanded: false,
+                            is_active: false,
+                        }),
+                        TurnSegment::ToolGroup {
+                            id: "grp-dm-1".into(),
+                            entry_ids: vec!["call-dm-1".into()],
+                            collapsed: true,
+                        },
+                        TurnSegment::Markdown {
+                            id: "md-dm-1".into(),
+                            text: "Private reply with `inline code`.".into(),
+                        },
+                    ],
+                    is_streaming: false,
+                    duration_ms: 2400,
+                    tokens_in: 120,
+                    tokens_out: 60,
+                    error: None,
+                    timestamp: "23:31".into(),
+                }],
+            },
+        );
+    });
+
+    // Open @lead in the Right Dock Member Inspector.
+    driver.click(cx, "room-member-pill-member-lead");
+    driver.assert_visible(cx, "room-member-inspector");
+
+    // Main timeline AND right drawer render the public turn simultaneously with distinct IDs.
+    driver.assert_visible(cx, "turn-meta-turn-pub-1");
+    driver.assert_visible(cx, "insp-turn-meta-turn-pub-1");
+
+    // Private DM bubble, assistant turn, and footer render with normal-chat widgets.
+    driver.assert_visible(cx, "insp-usr-bubble-dm-1");
+    driver.assert_visible(cx, "room-insp-dm-dm-1");
+    driver.assert_visible(cx, "insp-turn-meta-dm-1");
+
+    // Thinking disclosure and tool group start COLLAPSED by default, matching normal chat.
+    driver.assert_visible(cx, "insp-think-hdr-dm-1");
+    driver.assert_absent(cx, "insp-think-body-dm-1-0");
+    driver.assert_visible(cx, "insp-wl-hdr-dm-1");
+    driver.assert_absent(cx, "insp-wl-row-dm-1-call-dm-1");
+
+    // Clicking thinking header expands reasoning; clicking again collapses it.
+    driver.click(cx, "insp-think-hdr-dm-1");
+    driver.assert_visible(cx, "insp-think-body-dm-1-0");
+    driver.click(cx, "insp-think-hdr-dm-1");
+    driver.assert_absent(cx, "insp-think-body-dm-1-0");
+
+    // Clicking tool group header expands step row cleanly.
+    driver.click(cx, "insp-wl-hdr-dm-1");
+    driver.assert_visible(cx, "insp-wl-row-dm-1-call-dm-1");
+}

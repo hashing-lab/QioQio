@@ -27,8 +27,9 @@ use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_agent_runtime_icon;
 use crate::ui::composer::clean_model_display_label;
 use crate::ui::controls::{
-    ControlSize, ControlTone, action_button, inline_label, send_button, status_label,
+    ControlSize, icon_button, inline_label, send_button, status_label,
 };
+use crate::ui::messages_timeline::CHAT_MAX_WIDTH;
 
 use super::accents::{member_state_dot_color, member_state_label, render_participant_badge};
 use super::member_inspector_stream::{
@@ -38,6 +39,7 @@ use super::member_inspector_stream::{
 struct SteerComposerState {
     input: Entity<TextareaState>,
     synced_target: Option<(String, String)>,
+    last_item_count: usize,
     scroll: ScrollHandle,
     _sub: Subscription,
 }
@@ -156,8 +158,12 @@ pub fn render_room_member_inspector(
         recent_tools,
         private_turns,
         public_turns,
+        room_config,
+        fallback_model_id,
         member_worktrees,
         active_workdir,
+        expanded_wide,
+        highlighter,
         storage_blocked,
         locale,
     ) = {
@@ -194,6 +200,11 @@ pub fn render_room_member_inspector(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let public_turns = collect_public_member_turns(timeline, &member.id, &member.handle);
+        let fallback_model = member
+            .model_id
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| thread.model_id.clone());
         let worktrees: Vec<RoomTaskWorktree> = cfg
             .task_worktrees
             .iter()
@@ -216,10 +227,14 @@ pub fn render_room_member_inspector(
             recent_tools,
             private_turns,
             public_turns,
+            cfg.clone(),
+            fallback_model,
             worktrees,
             store
                 .active_workdir()
                 .map(|p| p.to_string_lossy().into_owned()),
+            store.child_review_expanded,
+            store.highlighter.clone(),
             store.workspace_storage_error.is_some(),
             store.active_locale(),
         )
@@ -264,6 +279,7 @@ pub fn render_room_member_inspector(
         SteerComposerState {
             input,
             synced_target: None,
+            last_item_count: 0,
             scroll: ScrollHandle::new(),
             _sub: sub,
         }
@@ -274,12 +290,16 @@ pub fn render_room_member_inspector(
         RoomMemberState::Thinking | RoomMemberState::Streaming | RoomMemberState::RunningTools
     );
     let target_key = (thread_id.clone(), member.id.clone());
-    let (steer_input, tools_scroll, needs_sync) = {
+    let total_items = public_turns.len() + private_turns.len();
+    let (steer_input, tools_scroll, needs_sync, should_scroll_bottom) = {
         let r = steer_state.read(cx);
+        let target_changed = r.synced_target.as_ref() != Some(&target_key);
+        let grew = total_items > r.last_item_count;
         (
             r.input.clone(),
             r.scroll.clone(),
-            r.synced_target.as_ref() != Some(&target_key),
+            target_changed,
+            target_changed || grew,
         )
     };
     let placeholder_text = match (locale, is_active_work) {
@@ -293,7 +313,10 @@ pub fn render_room_member_inspector(
             inp.set_placeholder(placeholder_text.clone(), window, cx);
             inp.set_value(draft_steer.clone(), window, cx);
         });
-        steer_state.update(cx, |st, _| st.synced_target = Some(target_key));
+        steer_state.update(cx, |st, _| {
+            st.synced_target = Some(target_key);
+            st.last_item_count = total_items;
+        });
     } else {
         steer_input.update(cx, |inp, cx| {
             inp.set_placeholder(placeholder_text.clone(), window, cx);
@@ -301,6 +324,12 @@ pub fn render_room_member_inspector(
                 inp.set_value("", window, cx);
             }
         });
+        if should_scroll_bottom {
+            steer_state.update(cx, |st, _| st.last_item_count = total_items);
+        }
+    }
+    if should_scroll_bottom && total_items > 0 {
+        tools_scroll.scroll_to_bottom();
     }
 
     let model_text = member
@@ -342,6 +371,10 @@ pub fn render_room_member_inspector(
         tr(locale, "Send private DM to this member", "向该成员发送私聊消息")
     };
 
+    let cancel_tip = tr(locale, "Stop current turn", "中断当前回合");
+    let reset_tip = tr(locale, "Reset member context", "重置成员上下文");
+    let edit_tip = tr(locale, "Edit member settings", "编辑成员设置");
+
     let panel = v_flex()
         .id("room-member-inspector")
         .flex_1()
@@ -350,16 +383,15 @@ pub fn render_room_member_inspector(
         .size_full()
         .overflow_hidden()
         .bg(palette.bg_canvas)
-        // Header
+        // Compact 2-row header matching the main chat header's visual restraint
         .child(
             v_flex()
                 .w_full()
                 .flex_shrink_0()
                 .min_w_0()
                 .px_4()
-                .pt_3p5()
-                .pb_3()
-                .gap_2()
+                .py_2p5()
+                .gap_1p5()
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .child(
@@ -377,7 +409,7 @@ pub fn render_room_member_inspector(
                                 .gap_1p5()
                                 .child(render_agent_runtime_icon(
                                     member.backend,
-                                    palette.icon(15.0),
+                                    palette.icon(14.5),
                                     palette,
                                 ))
                                 .child(render_participant_badge(
@@ -423,13 +455,75 @@ pub fn render_room_member_inspector(
                                             .child(tr(locale, "Read-only", "只读")),
                                     )
                                 }),
+                        )
+                        // Compact header icon actions: Cancel / Reset / Edit
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    icon_button(
+                                        "room-insp-cancel",
+                                        LucideIcon::Square,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(cancel_tip)
+                                    .tooltip(cancel_tip)
+                                    .disabled(!is_active_work)
+                                    .on_click(move |_, _, cx| {
+                                        st_cancel.update(cx, |s, cx| {
+                                            s.store.cancel_room_member(&tid_cancel, &mid_cancel);
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    icon_button(
+                                        "room-insp-reset",
+                                        LucideIcon::RotateCcw,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(reset_tip)
+                                    .tooltip(reset_tip)
+                                    .on_click(move |_, _, cx| {
+                                        st_reset.update(cx, |s, cx| {
+                                            s.store.reset_room_member(&tid_reset, &mid_reset);
+                                            let loc = s.store.active_locale();
+                                            s.store.push_toast(
+                                                ToastLevel::Info,
+                                                tr(loc, "Member context reset", "成员上下文已重置"),
+                                                None,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    icon_button(
+                                        "room-insp-edit",
+                                        LucideIcon::Pencil,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(edit_tip)
+                                    .tooltip(edit_tip)
+                                    .on_click(move |_, _, cx| {
+                                        st_edit.update(cx, |s, cx| {
+                                            s.store
+                                                .open_edit_room_member_modal(&tid_edit, &mid_edit);
+                                            cx.notify();
+                                        });
+                                    }),
+                                ),
                         ),
                 )
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
-                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
@@ -439,9 +533,10 @@ pub fn render_room_member_inspector(
                         )
                         .child(
                             div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
+                                .min_w_0()
                                 .truncate()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_muted)
                                 .child(format!("{} · {model_text}", member.backend.display_name())),
                         ),
                 )
@@ -452,18 +547,20 @@ pub fn render_room_member_inspector(
                         .map(str::trim)
                         .filter(|s| !s.is_empty()),
                     |hdr, role| {
+                        let localized = localize_builtin_role_prompt(role, locale);
+                        let full_tip = localized.clone();
                         hdr.child(
                             div()
+                                .id("room-insp-role-caption")
                                 .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(palette.controls.radius_md)
-                                .bg(palette.bg_surface)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_secondary)
-                                .child(localize_builtin_role_prompt(role, locale)),
+                                .min_w_0()
+                                .truncate()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_muted)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(full_tip.clone()).build(window, cx)
+                                })
+                                .child(localized),
                         )
                     },
                 )
@@ -520,71 +617,9 @@ pub fn render_room_member_inspector(
                                 .test_support()
                         }),
                     ))
-                })
-                // Action bar: Cancel / Reset / Edit
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            action_button(
-                                "room-insp-cancel",
-                                tr(locale, "Cancel", "中断"),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::Square))
-                            .disabled(!is_active_work)
-                            .on_click(move |_, _, cx| {
-                                st_cancel.update(cx, |s, cx| {
-                                    s.store.cancel_room_member(&tid_cancel, &mid_cancel);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "room-insp-reset",
-                                tr(locale, "Reset", "重置"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::RotateCcw))
-                            .on_click(move |_, _, cx| {
-                                st_reset.update(cx, |s, cx| {
-                                    s.store.reset_room_member(&tid_reset, &mid_reset);
-                                    let loc = s.store.active_locale();
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(loc, "Member context reset", "成员上下文已重置"),
-                                        None,
-                                    );
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "room-insp-edit",
-                                tr(locale, "Edit", "编辑"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::Pencil))
-                            .on_click(move |_, _, cx| {
-                                st_edit.update(cx, |s, cx| {
-                                    s.store.open_edit_room_member_modal(&tid_edit, &mid_edit);
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                ),
+                }),
         )
-        // Internal thinking trace, tool calls & private DM conversation stream
+        // Conversation stream (reusing normal chat timeline components 1:1)
         .child(
             v_flex()
                 .relative()
@@ -601,50 +636,54 @@ pub fn render_room_member_inspector(
                         .overflow_y_scroll()
                         .track_scroll(&tools_scroll)
                         .px_4()
-                        .py_3()
-                        .gap_2p5()
+                        .py_4()
+                        .items_center()
                         .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.text_muted)
-                                .child(tr(
+                            v_flex()
+                                .w_full()
+                                .when(expanded_wide, |c| c.max_w(px(CHAT_MAX_WIDTH)))
+                                .min_w_0()
+                                .gap_5()
+                                .children(render_member_trace_children(
+                                    app_state,
+                                    &thread_id,
+                                    member.backend,
+                                    &fallback_model_id,
+                                    Some(&room_config),
+                                    &public_turns,
+                                    &private_turns,
+                                    &recent_tools,
+                                    active_workdir.as_deref(),
+                                    expanded_wide,
+                                    &highlighter,
+                                    palette,
                                     locale,
-                                    "INTERNAL TRACE & PRIVATE CHAT",
-                                    "内部思考、工具轨迹与私聊",
                                 )),
                         )
-                        .children(render_member_trace_children(
-                            app_state,
-                            &public_turns,
-                            &private_turns,
-                            &recent_tools,
-                            active_workdir.as_deref(),
-                            palette,
-                            locale,
-                        ))
                         .test_support(),
                 )
                 .vertical_scrollbar(&tools_scroll),
         )
-        // Independent Steer box
+        // Floating private DM / mid-flight steer composer matching main Composer styling
         .child(
             v_flex()
                 .flex_shrink_0()
                 .w_full()
+                .items_center()
                 .px_4()
                 .pt_2()
                 .pb_3()
-                .border_t_1()
-                .border_color(palette.border_subtle)
                 .child(
                     v_flex()
                         .id("room-insp-steer-box")
                         .w_full()
+                        .when(expanded_wide, |c| c.max_w(px(CHAT_MAX_WIDTH)))
                         .min_w_0()
-                        .p_2()
+                        .px_3p5()
+                        .pt_2p5()
+                        .pb_2()
                         .gap_1p5()
-                        .rounded_lg()
+                        .rounded_2xl()
                         .bg(palette.bg_surface)
                         .border_1()
                         .border_color(if focused {
@@ -652,12 +691,17 @@ pub fn render_room_member_inspector(
                         } else {
                             palette.border_subtle
                         })
-                        .child(
+                        .when(!focused, |card| {
+                            card.hover(|s| s.border_color(palette.border))
+                        })
+                        .child(crate::ui::context_menu::with_textarea_edit_context_menu(
                             Textarea::new(&steer_input)
                                 .appearance(false)
                                 .bordered(false)
                                 .readonly(storage_blocked),
-                        )
+                            &steer_input,
+                            app_state,
+                        ))
                         .child(
                             h_flex()
                                 .w_full()
@@ -669,7 +713,7 @@ pub fn render_room_member_inspector(
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(palette.fonts.micro)
+                                        .text_size(palette.fonts.xs)
                                         .text_color(palette.text_muted)
                                         .child(match (locale, is_active_work) {
                                             (Locale::EnUs, true) => {
@@ -679,7 +723,7 @@ pub fn render_room_member_inspector(
                                                 format!("中途插话纠偏 → @{}", member.handle)
                                             }
                                             (Locale::EnUs, false) => {
-                                                format!("Private DM → @{} (not posted to room)", member.handle)
+                                                format!("Private chat → @{} (not shared)", member.handle)
                                             }
                                             (Locale::ZhCn, false) => {
                                                 format!("私聊 → @{}（不发到群聊）", member.handle)

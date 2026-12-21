@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
 
-use super::{ReasoningEffort, WorkLogEntry};
+use super::{ReasoningEffort, TurnSegment, WorkLogEntry};
 
 /// Number of deterministic UI accent slots cycled across room participants.
 pub const ROOM_ACCENT_SLOT_COUNT: u8 = 6;
@@ -258,12 +258,19 @@ pub struct MemberPrivateTurn {
     pub request_id: String,
     pub user_prompt: String,
     pub is_steer_note: bool,
+    pub model_id: String,
     pub thinking: String,
     pub thinking_active: bool,
+    pub thinking_expanded: bool,
     pub thinking_duration_ms: u64,
     pub tools: Vec<WorkLogEntry>,
+    pub work_log_collapsed: bool,
     pub markdown: String,
+    pub segments: Vec<TurnSegment>,
     pub is_streaming: bool,
+    pub duration_ms: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
     pub error: Option<String>,
     pub timestamp: String,
 }
