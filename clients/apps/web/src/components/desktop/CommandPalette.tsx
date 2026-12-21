@@ -35,6 +35,8 @@ function OpenCommandPalette({
   const listRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
+  const [query, setQuery] = useState("");
+  const visibleThreads = query.trim() ? threads : threads.slice(0, 20);
 
   const [modifiers, setModifiers] = useState({ ctrl: false, shift: false });
   useLayoutEffect(() => {
@@ -123,6 +125,8 @@ function OpenCommandPalette({
           <div className="shrink-0 border-b border-[var(--qio-line)] px-3 py-2.5">
             <Command.Input
               ref={searchRef}
+              value={query}
+              onValueChange={setQuery}
               onCompositionStart={() => { composing.current = true; }}
               onCompositionEnd={() => { composing.current = false; }}
               placeholder="Type a command or search threads…"
@@ -187,7 +191,7 @@ function OpenCommandPalette({
 
             {threads.length > 0 && (
               <Command.Group heading="Threads" className="text-[11px] font-medium text-[var(--qio-muted)] px-2 py-1 mt-1">
-                {threads.slice(0, 20).map((t) => (
+                {visibleThreads.map((t) => (
                   <Command.Item
                     key={t.id}
                     value={`${t.title} ${t.project_name} ${t.id}`}
