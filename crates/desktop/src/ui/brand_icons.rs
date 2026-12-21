@@ -423,6 +423,160 @@ pub fn render_agent_runtime_icon_with_activity(
         .into_any_element()
 }
 
+/// Minimal semantic status indicator for sidebar thread rows (Plan B: zero static brand icons).
+/// Returns `None` for `Idle` / `Completed` threads so resting rows stay clean text + age only.
+pub fn render_sidebar_session_status_dot(
+    status: SessionStatus,
+    status_id: SharedString,
+    reduce_motion: bool,
+    surface_bg: Hsla,
+    palette: &DesktopPalette,
+) -> Option<AnyElement> {
+    if matches!(status, SessionStatus::Idle | SessionStatus::Completed) {
+        return None;
+    }
+
+    let inner: AnyElement = if status.is_active_work() {
+        let dot_color = palette.status_running;
+        let dot_sz = px(7.5);
+        if reduce_motion {
+            div()
+                .id(ElementId::Name(format!("{status_id}-still").into()))
+                .size(dot_sz)
+                .rounded_full()
+                .bg(dot_color)
+                .test_support()
+                .into_any_element()
+        } else {
+            let pulse = div()
+                .id(ElementId::Name(format!("{status_id}-pulse").into()))
+                .absolute()
+                .rounded_full()
+                .bg(dot_color)
+                .test_support()
+                .with_animation(
+                    ElementId::Name(format!("{status_id}-pulse-anim").into()),
+                    Animation::new(Duration::from_millis(1600))
+                        .repeat()
+                        .with_max_fps(24.0),
+                    move |this, phase| {
+                        let spread = px(3.2 * phase);
+                        this.size(dot_sz + spread * 2.0)
+                            .bg(dot_color.opacity(0.42 * (1.0 - phase)))
+                    },
+                );
+            div()
+                .relative()
+                .size(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pulse)
+                .child(div().size(dot_sz).rounded_full().bg(dot_color))
+                .into_any_element()
+        }
+    } else if status == SessionStatus::Error {
+        let mark = div()
+            .id(ElementId::Name(format!("{status_id}-error-mark").into()))
+            .relative()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(0.9))
+            .child(div().w(px(1.8)).h(px(4.1)).rounded_full().bg(surface_bg))
+            .child(div().size(px(1.8)).rounded_full().bg(surface_bg))
+            .test_support();
+        let mark = if reduce_motion {
+            mark.into_any_element()
+        } else {
+            mark.with_animation(
+                ElementId::Name(format!("{status_id}-error-nudge").into()),
+                Animation::new(Duration::from_millis(2100))
+                    .repeat()
+                    .with_max_fps(24.0),
+                |this, phase| {
+                    let nudge = (phase / 0.32).min(1.0);
+                    this.top(px(-1.8 * (std::f32::consts::PI * nudge).sin().max(0.0)))
+                },
+            )
+            .into_any_element()
+        };
+        div()
+            .id(ElementId::Name(format!("{status_id}-error").into()))
+            .size(px(12.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(palette.danger)
+            .child(mark)
+            .test_support()
+            .into_any_element()
+    } else {
+        let waiting = palette.session_waiting_accent();
+        let badge_size = px(12.0);
+        let ripple = || {
+            div()
+                .id(ElementId::Name(format!("{status_id}-waiting-ripple").into()))
+                .absolute()
+                .rounded_full()
+                .border_1()
+                .test_support()
+                .with_animation(
+                    ElementId::Name(format!("{status_id}-waiting-motion").into()),
+                    Animation::new(Duration::from_millis(1700))
+                        .repeat()
+                        .with_max_fps(24.0),
+                    move |this, phase| {
+                        let spread = px(2.5 * phase);
+                        this.size(badge_size + spread * 2.0)
+                            .border_color(waiting.opacity(0.38 * (1.0 - phase)))
+                    },
+                )
+        };
+        div()
+            .id(ElementId::Name(format!("{status_id}-waiting").into()))
+            .relative()
+            .size(badge_size)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(waiting)
+            .children((!reduce_motion).then(ripple))
+            .child(
+                div()
+                    .id(ElementId::Name(
+                        format!("{status_id}-waiting-question").into(),
+                    ))
+                    .size(px(9.0))
+                    .child(
+                        svg()
+                            .data(AGENT_WAITING_QUESTION_SVG)
+                            .size(px(9.0))
+                            .text_color(surface_bg),
+                    )
+                    .test_support(),
+            )
+            .test_support()
+            .into_any_element()
+    };
+
+    Some(
+        div()
+            .id(ElementId::Name(status_id))
+            .w(px(14.0))
+            .h(px(20.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(inner)
+            .test_support()
+            .into_any_element(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

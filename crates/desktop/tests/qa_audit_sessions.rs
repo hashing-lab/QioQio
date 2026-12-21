@@ -80,9 +80,10 @@ fn qa_sessions_thread_rows_render_with_groups(cx: &mut gpui_kit::TestAppContext)
     // Pinned seed thread renders in the pinned group; a recent seed thread renders in recent.
     assert_in_viewport(&ui, cx, card("pinned", "th-desktop-ui"), VP, "pinned thread card");
     ui.assert_visible(cx, card("recent", "th-ctrl-term"));
-    // Agent runtime badge is registered per row.
-    ui.assert_visible(cx, eid("wb-agent-recent-th-ctrl-term".to_owned()));
-    // RunningTools seed thread renders the animated status dot (not the age text).
+    // Plan B minimal sidebar hides static per-row Agent logos; only active/attention/error rows
+    // render semantic status dots.
+    ui.assert_absent(cx, eid("wb-agent-recent-th-ctrl-term".to_owned()));
+    // RunningTools seed thread renders the semantic status dot alongside age.
     ui.assert_visible(cx, eid("wb-status-recent-th-daemon-ws".to_owned()));
     qa.pass();
 }

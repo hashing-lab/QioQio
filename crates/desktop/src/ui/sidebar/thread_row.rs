@@ -178,9 +178,25 @@ pub(super) fn render_orca_thread_row(
     };
     let row_scale = 1.0 + (palette.ui_scale - (16.0 / 14.0)).max(0.0) * 0.95;
     let row_h = (base_row_h * row_scale).round();
-    // The 22px archive and menu buttons share the age slot, not the Agent logo's slot.
+    let status_dot = crate::ui::brand_icons::render_sidebar_session_status_dot(
+        thread.status,
+        format!("wb-status-{prefix}-{}", thread.id).into(),
+        reduce_motion,
+        if is_active {
+            palette.bg_row_active
+        } else {
+            palette.bg_sidebar
+        },
+        palette,
+    );
+    // Idle/completed rows reserve ONLY the age/actions slot (zero static agent icon clutter);
+    // active/attention/error rows prepend a compact 14px semantic status dot that stays visible on hover.
     let age_slot_w = (30.0 * palette.ui_scale).round().max(46.0);
-    let right_slot_w = (22.0 + 4.0 + age_slot_w).max(54.0);
+    let right_slot_w = if status_dot.is_some() {
+        14.0 + 4.0 + age_slot_w
+    } else {
+        age_slot_w
+    };
 
     let more_popover = FloatingPopover::new(ElementId::Name(
         format!("wb-more-pop-{prefix}-{}", thread.id).into(),
@@ -651,57 +667,31 @@ pub(super) fn render_orca_thread_row(
                     .test_support(),
             )
         })
-        // Right scaled slot: rest shows [Agent icon with status] + [Age],
-        // hover swaps cleanly in-place to [Quick Archive/Restore] + [···] with zero title layout jitter or `...` age clipping.
+        // Right scaled slot: Plan B — zero static Agent icons; idle rows show clean [Age],
+        // active/waiting/error rows show [Status dot] + [Age], and hover swaps ONLY the age cell
+        // in-place to [Quick Archive/Restore] + [···] without hiding the status indicator.
         .when(!is_multi_selected, |row| row.child(
-            div()
-                .relative()
+            h_flex()
                 .w(px(right_slot_w))
                 .h(px(24.0))
                 .flex_shrink_0()
-                .flex()
                 .items_center()
                 .justify_end()
+                .gap(px(4.0))
+                .when_some(status_dot, |r, dot| r.child(dot))
                 .child(
-                    h_flex()
-                        .w_full()
+                    div()
+                        .relative()
+                        .w(px(age_slot_w))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .flex()
                         .items_center()
                         .justify_end()
-                        .gap(px(4.0))
                         .child(
                             div()
-                                .id(ElementId::Name(
-                                    format!("wb-agent-{prefix}-{}", thread.id).into(),
-                                ))
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(if is_active || is_working || thread.status.needs_attention() {
-                                    1.0
-                                } else if is_archived {
-                                    0.62
-                                } else {
-                                    0.84
-                                })
-                                .child(crate::ui::brand_icons::render_agent_runtime_icon_with_activity(
-                                    agent_backend,
-                                    thread.status,
-                                    px(14.5),
-                                    format!("wb-status-{prefix}-{}", thread.id).into(),
-                                    reduce_motion,
-                                    if is_active { palette.bg_row_active } else { palette.bg_sidebar },
-                                    palette,
-                                ))
-                                .test_support(),
-                        )
-                        .child(
-                            div()
-                                .w(px(age_slot_w))
+                                .w_full()
                                 .group_hover(row_group.clone(), |s| s.opacity(0.0))
-                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_end()
@@ -717,56 +707,56 @@ pub(super) fn render_orca_thread_row(
                                         .child(age_display)
                                         .test_support(),
                                 ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .absolute()
-                        .inset_0()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(2.0))
-                        .opacity(0.0)
-                        .group_hover(row_group, |s| s.opacity(1.0))
-                        .child(
-                            div()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    row_icon_button(
-                                        ElementId::Name(
-                                            format!("wb-archive-{prefix}-{}", thread.id).into(),
-                                        ),
-                                        if is_archived {
-                                            LucideIcon::ArchiveRestore
-                                        } else {
-                                            LucideIcon::Archive
-                                        },
-                                        ControlSize::Compact,
-                                        palette,
-                                        cx,
-                                    )
-                                    .w(px(22.0))
-                                    .h(px(22.0))
-                                    .tooltip(if is_archived {
-                                        tr(locale, "Unarchive", "取消归档")
-                                    } else {
-                                        tr(locale, "Archive", "归档")
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        if is_archived {
-                                            st_archive_btn.update(cx, |s, cx| {
-                                                s.store.unarchive_thread(&tid_archive_btn);
-                                                cx.notify();
-                                            });
-                                        } else {
-                                            request_thread_action(&st_archive_btn, &tid_archive_btn, ThreadAction::Archive, pal_more, window, cx);
-                                        }
-                                    }),
-                                ),
                         )
-                        .child(more_popover),
+                        .child(
+                            h_flex()
+                                .absolute()
+                                .inset_0()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(2.0))
+                                .opacity(0.0)
+                                .group_hover(row_group, |s| s.opacity(1.0))
+                                .child(
+                                    div()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            row_icon_button(
+                                                ElementId::Name(
+                                                    format!("wb-archive-{prefix}-{}", thread.id).into(),
+                                                ),
+                                                if is_archived {
+                                                    LucideIcon::ArchiveRestore
+                                                } else {
+                                                    LucideIcon::Archive
+                                                },
+                                                ControlSize::Compact,
+                                                palette,
+                                                cx,
+                                            )
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .tooltip(if is_archived {
+                                                tr(locale, "Unarchive", "取消归档")
+                                            } else {
+                                                tr(locale, "Archive", "归档")
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                if is_archived {
+                                                    st_archive_btn.update(cx, |s, cx| {
+                                                        s.store.unarchive_thread(&tid_archive_btn);
+                                                        cx.notify();
+                                                    });
+                                                } else {
+                                                    request_thread_action(&st_archive_btn, &tid_archive_btn, ThreadAction::Archive, pal_more, window, cx);
+                                                }
+                                            }),
+                                        ),
+                                )
+                                .child(more_popover),
+                        ),
                 ),
         ))
         .test_support()

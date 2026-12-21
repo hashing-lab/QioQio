@@ -1968,26 +1968,27 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
     });
     ui.render(cx);
 
-    // Active states decorate the logo without displacing the age or changing row geometry.
+    // Plan B minimal sidebar: active/waiting/error rows render a compact semantic status dot
+    // (no static brand logo clutter) without displacing the age column.
     for tid in ["th-daemon-ws", "th-hitl-guard", "th-ctrl-term", "th-acme-stripe"] {
         ui.assert_visible(cx, ElementId::Name(format!("wb-card-recent-{tid}").into()));
-        ui.assert_visible(cx, ElementId::Name(format!("wb-agent-recent-{tid}").into()));
+        ui.assert_absent(cx, ElementId::Name(format!("wb-agent-recent-{tid}").into()));
         ui.assert_visible(cx, ElementId::Name(format!("wb-status-recent-{tid}").into()));
         ui.assert_visible(cx, ElementId::Name(format!("wb-age-recent-{tid}").into()));
     }
 
-    ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-sweep");
+    ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-pulse");
     ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-still");
 
-    // 2. Pinned history rows (`th-merge-queue`, `th-desktop-ui`) show right-side Agent icon + `wb-age-pinned-*` (NOT `wb-status-*`)
+    // 2. Pinned history rows (`th-merge-queue`, `th-desktop-ui`) show ONLY clean title + age (no agent logo, no status dot)
     ui.assert_visible(cx, "wb-card-pinned-th-merge-queue");
-    ui.assert_visible(cx, "wb-agent-pinned-th-merge-queue");
+    ui.assert_absent(cx, "wb-agent-pinned-th-merge-queue");
     ui.assert_visible(cx, "wb-age-pinned-th-merge-queue");
     ui.assert_absent(cx, "wb-status-pinned-th-merge-queue");
 
     // 3. Pinned group is collapsible via `sb-pinned-toggle`
     ui.assert_visible(cx, "wb-card-pinned-th-desktop-ui");
-    ui.assert_visible(cx, "wb-agent-pinned-th-desktop-ui");
+    ui.assert_absent(cx, "wb-agent-pinned-th-desktop-ui");
     ui.assert_visible(cx, "wb-age-pinned-th-desktop-ui");
     ui.assert_absent(cx, "wb-status-pinned-th-desktop-ui");
     ui.click(cx, "sb-pinned-toggle");
@@ -1995,12 +1996,11 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
     ui.click(cx, "sb-pinned-toggle");
     ui.assert_visible(cx, "wb-card-pinned-th-desktop-ui");
 
-    // 4. Verify single-line row height, right-side Agent icon vertical alignment & status/age containment
+    // 4. Verify single-line row height, right-side status dot placement & age alignment
     let run_row = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
-    let run_agent = ui.bounds(cx, "wb-agent-recent-th-daemon-ws");
+    let run_status = ui.bounds(cx, "wb-status-recent-th-daemon-ws");
     let run_age = ui.bounds(cx, "wb-age-recent-th-daemon-ws");
     let idle_row = ui.bounds(cx, "wb-card-pinned-th-merge-queue");
-    let idle_agent = ui.bounds(cx, "wb-agent-pinned-th-merge-queue");
     let idle_age = ui.bounds(cx, "wb-age-pinned-th-merge-queue");
 
     assert!(
@@ -2009,16 +2009,8 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
         run_row.size.height
     );
     assert!(
-        f32::from(run_agent.right()) <= f32::from(run_age.left()) + 2.0,
-        "agent icon must sit cleanly to the left of the age: agent={run_agent:?}, age={run_age:?}"
-    );
-    assert!(
-        f32::from(idle_agent.right()) <= f32::from(idle_age.left()) + 2.0,
-        "agent icon must sit cleanly to the left of relative age: agent={idle_agent:?}, age={idle_age:?}"
-    );
-    assert!(
-        (f32::from(run_agent.left()) - f32::from(idle_agent.left())).abs() <= 2.0,
-        "right-side agent icons must align vertically across grouped and pinned rows: run={run_agent:?}, idle={idle_agent:?}"
+        f32::from(run_status.right()) <= f32::from(run_age.left()) + 2.0,
+        "status dot must sit cleanly to the left of the age: status={run_status:?}, age={run_age:?}"
     );
     assert!(f32::from(run_age.right()) <= f32::from(run_row.right()) + 1.0);
     assert!(f32::from(idle_age.right()) <= f32::from(idle_row.right()) + 1.0);
@@ -2111,7 +2103,7 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
             compact_row.size.height
         );
         ui.assert_visible(cx, "wb-status-recent-th-daemon-ws-still");
-        ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-sweep");
+        ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-pulse");
     }
     cx.update(|cx| cx.set_reduce_motion(false));
 }
@@ -2121,8 +2113,8 @@ fn ui_agent_status_badges_follow_all_wait_reasons_and_clear_on_completion(cx: &m
     use qioqio_desktop::domain::SessionStatus;
     let ui = UiDriver::launch_empty_thread(cx);
     let tid = "th-daemon-ws";
-    let icon = "wb-agent-recent-th-daemon-ws";
-    let initial = ui.bounds(cx, icon);
+    let status_slot = "wb-status-recent-th-daemon-ws";
+    let age_slot = "wb-age-recent-th-daemon-ws";
     for (status, badge) in [
         (SessionStatus::PendingApproval, Some("wb-status-recent-th-daemon-ws-waiting")),
         (SessionStatus::WaitingUserInput, Some("wb-status-recent-th-daemon-ws-waiting")),
@@ -2134,15 +2126,19 @@ fn ui_agent_status_badges_follow_all_wait_reasons_and_clear_on_completion(cx: &m
         ui.store_update(cx, |s| {
             s.threads.iter_mut().find(|t| t.id == tid).unwrap().status = status;
         });
-        assert_eq!(ui.bounds(cx, icon), initial);
-        ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-sweep");
+        ui.assert_absent(cx, "wb-agent-recent-th-daemon-ws");
+        ui.assert_absent(cx, "wb-status-recent-th-daemon-ws-pulse");
+        if let Some(expected_id) = badge {
+            ui.assert_visible(cx, status_slot);
+            let b = ui.bounds(cx, expected_id);
+            let age = ui.bounds(cx, age_slot);
+            assert_eq!(b.size, size(px(12.0), px(12.0)));
+            assert!(b.right() <= age.left() + px(2.0));
+        } else {
+            ui.assert_absent(cx, status_slot);
+        }
         for id in ["wb-status-recent-th-daemon-ws-waiting", "wb-status-recent-th-daemon-ws-error"] {
-            if Some(id) == badge {
-                let b = ui.bounds(cx, id);
-                assert_eq!(b.size, size(px(12.0), px(12.0)));
-                assert!(b.center().x > initial.center().x && b.center().y > initial.center().y);
-                assert!(b.right() <= initial.right() + px(1.0) && b.bottom() <= initial.bottom() + px(1.0));
-            } else {
+            if Some(id) != badge {
                 ui.assert_absent(cx, id);
             }
         }
