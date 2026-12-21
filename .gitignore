@@ -6,6 +6,7 @@ crates/desktop/target/
 /qa-output/
 infra/cyber-docker/.build/
 infra/cyber-docker/.cache/
+infra/cyber-docker/bin/
 infra/cyber-docker/.tsec-data/
 infra/cyber-docker/.tsec-data-*/
 infra/cyber-docker/.arena-data/
