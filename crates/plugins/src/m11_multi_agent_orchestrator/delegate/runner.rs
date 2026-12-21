@@ -30,8 +30,7 @@ use super::super::types::{
 };
 use super::gate::ConcurrencyGate;
 use super::resume::{
-    SubagentHistoryPlugin, open_subagent_persistent_log, update_subagent_meta_status,
-    validate_resume_subagent_id,
+    open_subagent_persistent_log, update_subagent_meta_status, validate_resume_subagent_id,
 };
 use super::scope::SubagentScopePlugin;
 
@@ -362,7 +361,7 @@ impl OrchestratorSubagentDelegate {
             Vec<qioqio_core::ChatMessage>,
             Option<PathBuf>,
         ) = if let Some(ref resume_id) = req.resume_subagent_id {
-            if !self.options.sticky_resume_enabled && rt.subagent_logs_dir.is_none() {
+            if !self.options.sticky_resume_enabled {
                 return Err(CoreError::SafetyViolation(
                     "sticky resume is disabled in M11 configuration".to_owned(),
                 ));
@@ -529,12 +528,6 @@ impl OrchestratorSubagentDelegate {
                 ),
                 &mut scope_reg,
             )?;
-            if !prior_history.is_empty() {
-                pm.mount(
-                    Arc::new(SubagentHistoryPlugin::new(prior_history)),
-                    &mut scope_reg,
-                )?;
-            }
         }
 
         let mut merged_env = ctx.env.clone();
@@ -644,7 +637,9 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                 let _ = sub_cancel_rx.changed().await;
             } => SubagentSelectOutcome::Cancelled,
             _ = tokio::time::sleep(hard_timeout) => SubagentSelectOutcome::TimedOut,
-            res = engine.run(task, &exec_ctx) => SubagentSelectOutcome::Finished(Box::new(res)),
+            res = engine.run_with_initial_messages(task, prior_history, &exec_ctx) => {
+                SubagentSelectOutcome::Finished(Box::new(res))
+            }
         };
         drop(wrapup_guard);
 
@@ -981,13 +976,8 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
     }
 
     fn prepare_spawn_registration(&self, req: &SubagentRequest) -> CoreResult<String> {
-        let subagent_logs_dir = self
-            .options
-            .native_runtime
-            .as_ref()
-            .and_then(|rt| rt.subagent_logs_dir.as_ref());
         if let Some(ref resume_id) = req.resume_subagent_id {
-            if !self.options.sticky_resume_enabled && subagent_logs_dir.is_none() {
+            if !self.options.sticky_resume_enabled {
                 return Err(CoreError::SafetyViolation(
                     "sticky resume is disabled in M11 configuration".to_owned(),
                 ));

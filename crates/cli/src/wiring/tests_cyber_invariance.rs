@@ -116,13 +116,14 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 ];
 
 // Golden baseline updated for Phase 1A `spawn_subagent` ToolSpec additions (`model_tier`,
-// `resume_subagent_id`, `branch_group_id`, `cancel_siblings_on_success`) and
-// `skills/cyber-commander/SKILL.md` orchestration updates (`profile_sha256`,
-// `worker_prefix_sha256`, and worker `static_prefix_sha256` stay identical).
+// `resume_subagent_id`, `branch_group_id`, `cancel_siblings_on_success`),
+// `skills/cyber-commander/SKILL.md` orchestration updates, and enabling
+// `sticky_resume_enabled` + `hypothesis_branching_enabled` in `cyber-commander.toml`
+// (`tool_specs_sha256`, `static_prefix_sha256`, `worker_prefix_sha256`, and worker profiles stay identical).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "17cfa34237f6ec8e7f66bf89872b6151ae4e6e05002f6138b37ba0eda28ff6a5",
+        profile_sha256: "01836c519e55d9fcae72764ba05906f64bcda89b86b52c1963b73ed57e4ef93e",
         tool_names: &[
             "audited_rg",
             "bash_pty",

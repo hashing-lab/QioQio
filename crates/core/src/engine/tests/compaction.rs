@@ -441,3 +441,126 @@ async fn compact_messages_with_keep_recent_zero_does_not_panic() {
         .unwrap();
     assert!(outcome.verified);
 }
+
+#[tokio::test]
+async fn run_with_initial_messages_accounts_for_history_and_compacts_without_dropping() {
+    struct SummaryCapturingPlugin {
+        meta: PluginMetadata,
+        seen_messages: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl HarnessPlugin for SummaryCapturingPlugin {
+        fn metadata(&self) -> &PluginMetadata {
+            &self.meta
+        }
+
+        async fn pre_compact(
+            &self,
+            _ctx: &PluginContext,
+            compact_ctx: &mut CompactContext,
+        ) -> CoreResult<HookDecision> {
+            let mut guard = self.seen_messages.lock().unwrap();
+            *guard = compact_ctx
+                .messages
+                .iter()
+                .map(|m| m.content.clone())
+                .collect();
+            compact_ctx.compacted_summary = Some("Prior foothold: token=FOO_BAR_99".to_owned());
+            Ok(HookDecision::Continue)
+        }
+    }
+
+    let seen_compact = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let plugins = Arc::new(PluginManager::new(2));
+    let mut reg = ToolRegistry::new();
+    plugins
+        .mount(
+            Arc::new(SummaryCapturingPlugin {
+                meta: PluginMetadata {
+                    id: "test-compact-capture".to_owned(),
+                    name: "test-compact-capture".to_owned(),
+                    version: "0.1.0".to_owned(),
+                    durability: Durability::Capability,
+                    description: "captures pre_compact input messages".to_owned(),
+                },
+                seen_messages: Arc::clone(&seen_compact),
+            }),
+            &mut reg,
+        )
+        .unwrap();
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        vec![],
+    ));
+    let llm = Arc::new(ScriptedMockLlm::new(vec![LlmResponse {
+        model: "mock".to_owned(),
+        content: "continued ok".to_owned(),
+        reasoning_content: None,
+        tool_calls: vec![],
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    }]));
+
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm.clone(),
+        plugins,
+        Arc::new(RwLock::new(reg)),
+    )
+    .with_config(EngineConfig {
+        compaction_token_threshold: Some(15),
+        compaction_keep_recent: 1,
+        compaction_target_tokens: 64,
+        ..Default::default()
+    });
+
+    // Prior history pushes total tokens well above threshold=15 while the new prompt alone is tiny.
+    let prior = vec![
+        ChatMessage::user("PRIOR_STEP_1: discovered foothold token=FOO_BAR_99 ".repeat(4)),
+        ChatMessage::assistant("PRIOR_REPLY_1: confirmed admin session cookie ".repeat(4)),
+    ];
+    let outcome = engine
+        .run_with_initial_messages(
+            make_task("continue", BudgetLimits::default()),
+            prior,
+            &make_ctx(session),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.verified);
+
+    // pre_compact must have received the prior_history messages (not skipped or dropped).
+    let captured = seen_compact.lock().unwrap().clone();
+    assert!(
+        captured.iter().any(|c| c.contains("PRIOR_STEP_1")),
+        "pre_compact must observe prior_history; got {captured:?}"
+    );
+    assert!(
+        captured.iter().any(|c| c.contains("PRIOR_REPLY_1")),
+        "pre_compact must observe prior assistant reply; got {captured:?}"
+    );
+
+    // The LLM request must carry the summarized prior foothold + the new prompt.
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0]
+            .messages
+            .iter()
+            .any(|m| m.role == Role::System && m.content.contains("Prior foothold: token=FOO_BAR_99")),
+        "LLM request must contain compacted prior history summary; got {:?}",
+        reqs[0].messages
+    );
+    assert!(
+        reqs[0]
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && m.content == "continue"),
+        "LLM request must retain current prompt"
+    );
+}

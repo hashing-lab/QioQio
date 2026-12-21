@@ -553,3 +553,77 @@ async fn m16_link_matrix_and_untrusted_repo_and_prefix_stability() {
     assert!(ut_res.is_error);
     assert!(ut_res.content.contains("untrusted workspace"));
 }
+
+#[tokio::test]
+async fn asset_write_update_forbids_downgrading_secret_to_normal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(tmp.path().join("global")),
+        project_dir: Some(tmp.path().join("project")),
+        session_dir: Some(tmp.path().join("session")),
+        ..AssetSpaceConfig::default()
+    });
+    let write_tool = plugin
+        .tools()
+        .into_iter()
+        .find(|t| t.spec().name == "asset_write")
+        .unwrap();
+    let ctx = tool_ctx(&ws, &[]);
+
+    let created_out = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "raw-credential",
+                "content": "Bearer eyJsecret.payload.sig",
+                "sensitivity": "secret"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!created_out.is_error, "put failed: {}", created_out.content);
+    let created: Value = serde_json::from_str(&created_out.content).unwrap();
+    let asset_id = created["asset_id"].as_str().unwrap().to_owned();
+
+    // Attempting to downgrade sensitivity from secret -> normal must fail.
+    let downgrade_out = write_tool
+        .execute(
+            json!({
+                "action": "update",
+                "scope": "session",
+                "asset_id": asset_id,
+                "sensitivity": "normal"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(downgrade_out.is_error);
+    assert!(
+        downgrade_out.content.contains("strictly forbidden"),
+        "unexpected message: {}",
+        downgrade_out.content
+    );
+
+    // Subsequent promotion must still be blocked.
+    let promote_out = write_tool
+        .execute(
+            json!({
+                "action": "promote",
+                "scope": "session",
+                "target_scope": "project",
+                "asset_id": asset_id
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(promote_out.is_error);
+    assert!(promote_out.content.contains("forbidden"));
+}

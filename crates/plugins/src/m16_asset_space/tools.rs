@@ -704,6 +704,14 @@ impl AssetWriteTool {
             Ok(rec) => rec,
             Err(e) => return Ok(ToolOutput::err(e.to_string())),
         };
+        if existing.sensitivity == Sensitivity::Secret
+            && requested_sensitivity == Some(Sensitivity::Normal)
+        {
+            return Ok(ToolOutput::err(format!(
+                "downgrading secret asset '{}' to sensitivity='normal' is strictly forbidden",
+                existing.id
+            )));
+        }
         let eff_sensitivity = requested_sensitivity.unwrap_or(existing.sensitivity);
 
         let title = match opt_str(args, "title") {

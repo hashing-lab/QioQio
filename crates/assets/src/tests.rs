@@ -44,9 +44,28 @@ fn scope_paths_resolve_three_layers_and_reject_traversal() {
     assert_eq!(paths.project_dir, Some(proj_root.join(".qioqio/assets")));
     assert_eq!(paths.session_dir, Some(sess_dir.join("assets")));
 
-    // project_id isolation when .qioqio does not exist locally
-    let paths_pid = AssetSpacePaths::resolve_with(
+    // Local project_root stays pinned to `<project_root>/.qioqio/assets` even before `.qioqio/` exists
+    // so creating `.qioqio/sessions/...` on the first turn never causes path drift.
+    let paths_local_pid = AssetSpacePaths::resolve_with(
         Some(&proj_root),
+        Some("proj-alpha"),
+        None,
+        None,
+        None,
+        None,
+        Some(home.as_os_str()),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        paths_local_pid.project_dir,
+        Some(proj_root.join(".qioqio/assets"))
+    );
+
+    // Remote / rootless projects fall back to `$QIOQIO_HOME/projects/<project_id>/assets`.
+    let paths_pid = AssetSpacePaths::resolve_with(
+        None,
         Some("proj-alpha"),
         None,
         None,
@@ -693,4 +712,41 @@ fn sqlite_wal_concurrent_multithread_reads_and_writes() {
         .unwrap();
     assert_eq!(matrix.summary.total_links, threads * items_per_thread);
     assert_eq!(matrix.summary.verified, threads * items_per_thread);
+}
+
+#[test]
+fn update_forbids_downgrading_secret_to_normal() {
+    let tmp = TempDir::new().unwrap();
+    let sess = AssetStore::open(tmp.path().join("session"), AssetScope::Session).unwrap();
+    let proj = AssetStore::open(tmp.path().join("project"), AssetScope::Project).unwrap();
+
+    let mut input = NewAssetInput::inline(AssetKind::Note, "api-key", "SECRET_TOKEN_VALUE_123");
+    input.sensitivity = Sensitivity::Secret;
+    let secret = sess.put(input).unwrap();
+    assert_eq!(secret.sensitivity, Sensitivity::Secret);
+
+    // Downgrading Secret -> Normal via update must fail with SecretPromotionForbidden.
+    let err = sess
+        .update(UpdateAssetInput {
+            id: secret.id.clone(),
+            sensitivity: Some(Sensitivity::Normal),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, AssetError::SecretPromotionForbidden { ref target, .. } if target == "normal"),
+        "expected SecretPromotionForbidden for downgrade, got {err:?}"
+    );
+
+    // Sensitivity remains Secret and cross-scope promotion / Fact Cloud export stay blocked.
+    let reloaded = sess.get(&secret.id).unwrap();
+    assert_eq!(reloaded.sensitivity, Sensitivity::Secret);
+    assert!(matches!(
+        sess.promote_to(&secret.id, &proj),
+        Err(AssetError::SecretPromotionForbidden { .. })
+    ));
+    assert!(matches!(
+        sess.export_for_fact_cloud(&secret.id),
+        Err(AssetError::SecretPromotionForbidden { .. })
+    ));
 }

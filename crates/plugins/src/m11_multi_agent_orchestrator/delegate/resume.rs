@@ -3,12 +3,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use chrono::Utc;
 use qioqio_core::{
-    ChatMessage, CoreError, CoreResult, Durability, EventEnvelope, EventLog, EventPayload,
-    HarnessPlugin, HookDecision, JsonlTreeEventLog, ModelHookContext, PluginContext,
-    PluginMetadata, Role, SessionOwnerInfo,
+    ChatMessage, CoreError, CoreResult, EventEnvelope, EventLog, EventPayload,
+    JsonlTreeEventLog, Role, SessionOwnerInfo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -260,59 +258,4 @@ pub(crate) fn rebuild_messages_from_lineage(lineage: &[EventEnvelope]) -> Vec<Ch
     }
     sanitize_unpaired_tool_calls(&mut rebuilt);
     rebuilt
-}
-
-/// Injects restored prior-turn lineage messages for resumed subagents right before the
-/// first non-system message while preserving `static_system_prefix` invariance.
-pub(crate) struct SubagentHistoryPlugin {
-    meta: PluginMetadata,
-    prior_history: Vec<ChatMessage>,
-}
-
-impl SubagentHistoryPlugin {
-    pub(crate) fn new(prior_history: Vec<ChatMessage>) -> Self {
-        Self {
-            meta: PluginMetadata {
-                id: "m11_subagent_history".to_owned(),
-                name: "subagent_history".to_owned(),
-                version: "0.1.0".to_owned(),
-                durability: Durability::Capability,
-                description: "Splices restored prior-turn subagent history before the active turn without mutating static_system_prefix.".to_owned(),
-            },
-            prior_history,
-        }
-    }
-}
-
-#[async_trait]
-impl HarnessPlugin for SubagentHistoryPlugin {
-    fn metadata(&self) -> &PluginMetadata {
-        &self.meta
-    }
-
-    async fn before_model(
-        &self,
-        _ctx: &PluginContext,
-        model_ctx: &mut ModelHookContext<'_>,
-    ) -> CoreResult<HookDecision> {
-        if self.prior_history.is_empty() {
-            return Ok(HookDecision::Continue);
-        }
-        if model_ctx
-            .messages
-            .iter()
-            .any(|m| m.role == Role::System && m.content.starts_with("Compaction summary:\n"))
-        {
-            return Ok(HookDecision::Continue);
-        }
-        let insert_at = model_ctx
-            .messages
-            .iter()
-            .position(|m| m.role != Role::System)
-            .unwrap_or(model_ctx.messages.len());
-        model_ctx
-            .messages
-            .splice(insert_at..insert_at, self.prior_history.iter().cloned());
-        Ok(HookDecision::Continue)
-    }
 }

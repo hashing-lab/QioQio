@@ -555,6 +555,15 @@ impl AppState {
                         }
                     }
                     extra_env.extend(self.store.collect_web_research_env_vars());
+                    let asset_proj_root = target_project
+                        .as_ref()
+                        .filter(|p| !p.is_remote())
+                        .and_then(|p| crate::infra::git::resolve_existing_dir(&p.root_path));
+                    let asset_proj_id = target_project.as_ref().map(|p| p.id.as_str());
+                    extra_env.extend(
+                        self.store
+                            .collect_asset_space_env_vars(asset_proj_root.as_deref(), asset_proj_id),
+                    );
                     let executor = effective_backend.executor_flag().map(str::to_string);
                     if self.store.config.auto_checkpoint
                         && detect_git_branch(&workdir).is_some()

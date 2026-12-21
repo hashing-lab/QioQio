@@ -191,6 +191,14 @@ pub(crate) fn update_asset(
         }
         None => existing.status,
     };
+    if existing.sensitivity == Sensitivity::Secret
+        && input.sensitivity == Some(Sensitivity::Normal)
+    {
+        return Err(AssetError::SecretPromotionForbidden {
+            asset_id: existing.id,
+            target: "normal".to_owned(),
+        });
+    }
     let sensitivity = input.sensitivity.unwrap_or(existing.sensitivity);
     let size_bytes = if existing.storage_mode == StorageMode::Inline {
         inline_text.as_deref().map_or(0, str::len) as u64

@@ -180,6 +180,45 @@ impl DesktopStore {
     }
 
     #[must_use]
+    pub fn collect_asset_space_env_vars(
+        &self,
+        project_root: Option<&Path>,
+        project_id: Option<&str>,
+    ) -> Vec<(String, String)> {
+        let mut vars = Vec::new();
+        let resolved = AssetSpacePaths::resolve(project_root, project_id, None).ok();
+        if let Some(global_dir) = self
+            .assets
+            .global_dir_override
+            .as_deref()
+            .or_else(|| resolved.as_ref().map(|p| p.global_dir.as_path()))
+        {
+            vars.push((
+                "QIOQIO_ASSETS_GLOBAL_DIR".to_owned(),
+                global_dir.display().to_string(),
+            ));
+        }
+        if let Some(project_dir) = self
+            .assets
+            .project_dir_override
+            .as_deref()
+            .or_else(|| resolved.as_ref().and_then(|p| p.project_dir.as_deref()))
+        {
+            vars.push((
+                "QIOQIO_ASSETS_PROJECT_DIR".to_owned(),
+                project_dir.display().to_string(),
+            ));
+        }
+        if let Some(session_dir) = self.assets.session_dir_override.as_deref() {
+            vars.push((
+                "QIOQIO_ASSET_SESSION_DIR".to_owned(),
+                session_dir.display().to_string(),
+            ));
+        }
+        vars
+    }
+
+    #[must_use]
     pub fn selected_asset_local_path(&self) -> Option<PathBuf> {
         let detail = self.assets.selected_detail.as_ref()?;
         if let Some(ref resolved) = detail.resolved_local_path {
@@ -780,5 +819,58 @@ mod tests {
             .expect("dispatched");
         assert!(prep_prompt.contains("@asset:spec.md (global | document | a1 | path: /tmp/spec.md)"));
         assert!(prep_prompt.contains("Image plot.png (/tmp/plot.png)"));
+    }
+
+    #[test]
+    fn project_asset_dir_stays_stable_and_env_vars_match_resolved_dirs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut store = test_store(&temp);
+        let repo = temp.path().join("fresh-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Clear overrides to exercise default path resolution.
+        store.assets.global_dir_override = None;
+        store.assets.project_dir_override = None;
+        store.assets.session_dir_override = None;
+
+        // Before `.qioqio/` exists, local repo must already resolve to `<repo>/.qioqio/assets`.
+        let vars_before = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
+        let proj_before = vars_before
+            .iter()
+            .find(|(k, _)| k == "QIOQIO_ASSETS_PROJECT_DIR")
+            .map(|(_, v)| PathBuf::from(v))
+            .expect("QIOQIO_ASSETS_PROJECT_DIR present");
+        assert_eq!(proj_before, repo.join(".qioqio/assets"));
+        // Must not force-enable m16 via QIOQIO_ASSET_SESSION_DIR when no override is set.
+        assert!(
+            !vars_before
+                .iter()
+                .any(|(k, _)| k == "QIOQIO_ASSET_SESSION_DIR")
+        );
+
+        // Creating `.qioqio/sessions/...` on the first turn must not change the resolved project dir.
+        std::fs::create_dir_all(repo.join(".qioqio/sessions/desktop-t1")).unwrap();
+        let vars_after = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
+        let proj_after = vars_after
+            .iter()
+            .find(|(k, _)| k == "QIOQIO_ASSETS_PROJECT_DIR")
+            .map(|(_, v)| PathBuf::from(v))
+            .expect("QIOQIO_ASSETS_PROJECT_DIR present");
+        assert_eq!(proj_after, proj_before);
+
+        // Explicit overrides are propagated verbatim.
+        let custom_global = temp.path().join("custom-global");
+        let custom_proj = temp.path().join("custom-proj");
+        store.assets.global_dir_override = Some(custom_global.clone());
+        store.assets.project_dir_override = Some(custom_proj.clone());
+        let vars_override = store.collect_asset_space_env_vars(Some(&repo), Some("proj-1"));
+        assert!(vars_override.contains(&(
+            "QIOQIO_ASSETS_GLOBAL_DIR".to_owned(),
+            custom_global.display().to_string(),
+        )));
+        assert!(vars_override.contains(&(
+            "QIOQIO_ASSETS_PROJECT_DIR".to_owned(),
+            custom_proj.display().to_string(),
+        )));
     }
 }

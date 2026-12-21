@@ -676,3 +676,119 @@ async fn m11_unconfigured_frontier_does_not_consume_frontier_slots_under_concurr
     );
 }
 
+#[tokio::test]
+async fn m11_sticky_resume_disabled_rejects_even_with_subagent_logs_dir() {
+    let ws = TempDir::new().unwrap();
+    let logs_dir = ws.path().join("subagents");
+    let llm = Arc::new(MockLlmProvider::new("mock"));
+    llm.push_text("should not run");
+
+    let reg = Arc::new(std::sync::RwLock::new(ToolRegistry::new()));
+    let rt = NativeSubagentRuntime::new(llm, reg).with_subagent_logs_dir(&logs_dir);
+    let delegate = OrchestratorSubagentDelegate::new(
+        MultiAgentOrchestratorConfig::default(),
+        Arc::new(ExecutorRegistry::new()),
+        Arc::new(InMemoryBlackboardStore::new()),
+        OrchestratorRuntimeOptions::default()
+            .with_native_runtime(rt)
+            .with_sticky_resume_enabled(false),
+    );
+    let ctx = make_tool_ctx(ws.path());
+
+    let mut req = base_req("resume attempt while disabled");
+    req.resume_subagent_id = Some("worker-01".to_owned());
+    let err = delegate.spawn(&ctx, req).await.unwrap_err();
+    assert!(
+        matches!(err, CoreError::SafetyViolation(ref msg) if msg.contains("sticky resume is disabled")),
+        "expected SafetyViolation even when subagent_logs_dir is set, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn m11_sticky_resume_prior_history_participates_in_compaction() {
+    struct SummaryPlugin(PluginMetadata);
+
+    #[async_trait]
+    impl HarnessPlugin for SummaryPlugin {
+        fn metadata(&self) -> &PluginMetadata {
+            &self.0
+        }
+
+        async fn pre_compact(
+            &self,
+            _ctx: &PluginContext,
+            compact_ctx: &mut qioqio_core::CompactContext,
+        ) -> CoreResult<HookDecision> {
+            let has_prior = compact_ctx
+                .messages
+                .iter()
+                .any(|m| m.content.contains("STAGE1_FOOTHOLD_TOKEN"));
+            compact_ctx.compacted_summary = Some(if has_prior {
+                "Compacted STAGE1_FOOTHOLD_TOKEN preserved".to_owned()
+            } else {
+                "MISSING_PRIOR".to_owned()
+            });
+            Ok(HookDecision::Continue)
+        }
+    }
+
+    let ws = TempDir::new().unwrap();
+    let logs_dir = ws.path().join("subagents");
+    let llm = Arc::new(MockLlmProvider::new("resume-compact-mock"));
+    llm.push_text("STAGE1_FOOTHOLD_TOKEN verified on target host ".repeat(12));
+    llm.push_text("stage 2 completed");
+
+    let reg = Arc::new(std::sync::RwLock::new(ToolRegistry::new()));
+    let summary_plugin: Arc<dyn HarnessPlugin> = Arc::new(SummaryPlugin(PluginMetadata {
+        id: "test-resume-compactor".to_owned(),
+        name: "test-resume-compactor".to_owned(),
+        version: "0.1.0".to_owned(),
+        durability: Durability::Capability,
+        description: "verifies prior history reaches pre_compact".to_owned(),
+    }));
+    let rt = NativeSubagentRuntime::new(llm.clone(), reg)
+        .with_subagent_logs_dir(&logs_dir)
+        .with_base_plugins(vec![summary_plugin])
+        .with_engine_config(qioqio_core::EngineConfig {
+            compaction_token_threshold: Some(40),
+            compaction_keep_recent: 1,
+            compaction_target_tokens: 64,
+            ..Default::default()
+        });
+    let delegate = OrchestratorSubagentDelegate::new(
+        MultiAgentOrchestratorConfig::default(),
+        Arc::new(ExecutorRegistry::new()),
+        Arc::new(InMemoryBlackboardStore::new()),
+        OrchestratorRuntimeOptions::default()
+            .with_native_runtime(rt)
+            .with_sticky_resume_enabled(true),
+    );
+    let ctx = make_tool_ctx(ws.path());
+
+    // Turn 1 establishes foothold and persists into subagents/<id>/events.jsonl.
+    let first = delegate
+        .spawn(&ctx, base_req("Stage 1 recon"))
+        .await
+        .unwrap();
+
+    // Turn 2 resumes with tight compaction threshold: prior history must trigger compaction
+    // and be summarized into the LLM request rather than silently dropped.
+    assert!(first.subagent_id.is_some());
+    let mut resume_req = base_req("Stage 2 follow-up");
+    resume_req.resume_subagent_id = first.subagent_id.clone();
+    let second = delegate.spawn(&ctx, resume_req).await.unwrap();
+    assert_eq!(second.summary, "stage 2 completed");
+
+    let recorded = llm.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[1].messages.iter().any(|m| {
+            m.role == qioqio_core::Role::System
+                && m.content
+                    .contains("Compacted STAGE1_FOOTHOLD_TOKEN preserved")
+        }),
+        "resumed turn must compact prior history instead of dropping it; got {:?}",
+        recorded[1].messages
+    );
+}
+

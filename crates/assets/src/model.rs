@@ -119,15 +119,7 @@ impl AssetSpacePaths {
                 validate_project_id(pid)?;
             }
             match (project_root, trimmed_id) {
-                (Some(root), Some(pid)) => {
-                    let dot_qioqio = root.join(".qioqio");
-                    if dot_qioqio.exists() {
-                        Some(dot_qioqio.join("assets"))
-                    } else {
-                        Some(qioqio_home.join("projects").join(pid).join("assets"))
-                    }
-                }
-                (Some(root), None) => Some(root.join(".qioqio").join("assets")),
+                (Some(root), _) => Some(root.join(".qioqio").join("assets")),
                 (None, Some(pid)) => Some(qioqio_home.join("projects").join(pid).join("assets")),
                 (None, None) => None,
             }

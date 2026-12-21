@@ -481,7 +481,19 @@ impl HarnessEngine {
     }
 
     pub async fn run(&self, task: AgentTask, ctx: &ExecutionContext) -> CoreResult<AgentRunOutcome> {
-        match self.run_inner(task, ctx).await {
+        self.run_with_initial_messages(task, Vec::new(), ctx).await
+    }
+
+    /// Runs `task` starting from pre-existing active conversation history (`initial_messages`)
+    /// so restored sessions participate accurately in token budgeting, pre-turn compaction,
+    /// and reactive overflow compaction without re-appending historical events.
+    pub async fn run_with_initial_messages(
+        &self,
+        task: AgentTask,
+        initial_messages: Vec<ChatMessage>,
+        ctx: &ExecutionContext,
+    ) -> CoreResult<AgentRunOutcome> {
+        match self.run_inner(task, initial_messages, ctx).await {
             Ok(outcome) => Ok(outcome),
             Err(err) => {
                 let status = if matches!(err, CoreError::Cancelled) {
@@ -499,6 +511,7 @@ impl HarnessEngine {
     async fn run_inner(
         &self,
         task: AgentTask,
+        initial_messages: Vec<ChatMessage>,
         ctx: &ExecutionContext,
     ) -> CoreResult<AgentRunOutcome> {
         let executor_kind = ExecutorKind::Native;
@@ -528,7 +541,7 @@ impl HarnessEngine {
         };
 
         match self
-            .run_agent_loop(&task, ctx, &plugin_ctx, &mut start_ctx)
+            .run_agent_loop(&task, initial_messages, ctx, &plugin_ctx, &mut start_ctx)
             .await
         {
             Ok(mut outcome) => {
@@ -637,6 +650,7 @@ impl HarnessEngine {
     async fn run_agent_loop(
         &self,
         task: &AgentTask,
+        initial_messages: Vec<ChatMessage>,
         ctx: &ExecutionContext,
         plugin_ctx: &PluginContext,
         start_ctx: &mut AgentStartContext,
@@ -708,7 +722,8 @@ impl HarnessEngine {
             ))
             .await?;
 
-        let mut messages = vec![ChatMessage::user(task.prompt.clone())];
+        let mut messages = initial_messages;
+        messages.push(ChatMessage::user(task.prompt.clone()));
         let mut total_usage = TokenUsage::default();
         let mut last_response: Option<String> = None;
         let mut stop_retry_count: usize = 0;
