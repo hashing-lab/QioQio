@@ -190,6 +190,24 @@ fn render_link_row(
         .into_any_element()
 }
 
+pub(super) fn detail_drawer_width(win_w: f32, in_graph_mode: bool) -> f32 {
+    if in_graph_mode {
+        if win_w < 1260.0 {
+            284.0
+        } else if win_w < 1480.0 {
+            320.0
+        } else {
+            368.0
+        }
+    } else if win_w < 1260.0 {
+        340.0
+    } else if win_w < 1480.0 {
+        372.0
+    } else {
+        416.0
+    }
+}
+
 pub(super) fn render_asset_detail_drawer(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
@@ -382,22 +400,13 @@ pub(super) fn render_asset_detail_drawer(
     let open_path_btn = local_path.clone().filter(|p| p.exists());
     let reveal_path_btn = local_path.clone().filter(|p| p.exists());
 
-    let win_w = f32::from(window.viewport_size().width);
+    let vp = window.viewport_size();
+    let win_w = f32::from(vp.width);
+    let win_h = f32::from(vp.height);
     let in_graph_mode =
         app_state.read(cx).store.assets.view_mode == crate::state::AssetViewMode::Graph;
-    let drawer_w = if in_graph_mode {
-        if win_w < 1260.0 {
-            px(284.0)
-        } else if win_w < 1480.0 {
-            px(320.0)
-        } else {
-            px(368.0)
-        }
-    } else if win_w < 1260.0 {
-        px(340.0)
-    } else {
-        px(420.0)
-    };
+    let drawer_w = px(detail_drawer_width(win_w, in_graph_mode));
+    let img_preview_h = if win_h < 820.0 { px(176.0) } else { px(216.0) };
 
     v_flex()
         .id("assets-detail-drawer")
@@ -584,7 +593,7 @@ pub(super) fn render_asset_detail_drawer(
                                         div()
                                             .id("assets-drawer-image-preview")
                                             .w_full()
-                                            .h(px(220.0))
+                                            .h(img_preview_h)
                                             .overflow_hidden()
                                             .rounded_lg()
                                             .bg(pal.bg_canvas)
@@ -596,7 +605,7 @@ pub(super) fn render_asset_detail_drawer(
                                             .child(
                                                 img(img_path)
                                                     .w_full()
-                                                    .h(px(220.0))
+                                                    .h(img_preview_h)
                                                     .object_fit(ObjectFit::Contain)
                                                     .with_fallback(move || {
                                                         div()
@@ -973,7 +982,7 @@ pub(super) fn render_asset_detail_drawer(
                                         .icon(Icon::new(if is_secret {
                                             LucideIcon::Lock
                                         } else {
-                                            LucideIcon::ArrowUpRight
+                                            LucideIcon::ArrowUp
                                         }))
                                         .disabled(promote_disabled)
                                         .tooltip(promote_tooltip)

@@ -11,6 +11,68 @@ use crate::state::{AssetViewMode, DeleteConfirmTarget};
 use crate::ui::composer::attachments::{format_file_size, sniff_image_dimensions};
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '['
+            && let Some(close_br) = (i + 1..chars.len()).find(|&j| chars[j] == ']')
+            && close_br + 1 < chars.len()
+            && chars[close_br + 1] == '('
+            && let Some(close_pa) = (close_br + 2..chars.len()).find(|&j| chars[j] == ')')
+        {
+            for &c in &chars[i + 1..close_br] {
+                out.push(c);
+            }
+            i = close_pa + 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Converts a Markdown summary into a clean single-paragraph plain-text snippet for cards/rows.
+fn plain_text_summary_preview(raw: &str, max_chars: usize) -> String {
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let mut s = line.trim();
+        if s.is_empty() || s.starts_with("```") {
+            continue;
+        }
+        let without_hashes = s.trim_start_matches('#');
+        if without_hashes.len() < s.len() && without_hashes.starts_with(' ') {
+            s = without_hashes.trim_start();
+        }
+        while let Some(rest) = s.strip_prefix("> ") {
+            s = rest.trim_start();
+        }
+        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+            s = rest.trim_start();
+        }
+        let unlinked = strip_markdown_links(s);
+        let stripped = unlinked
+            .replace("**", "")
+            .replace("__", "")
+            .replace("~~", "")
+            .replace('`', "");
+        let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            cleaned_lines.push(collapsed);
+        }
+    }
+    let joined = cleaned_lines.join(" · ");
+    let mut chars = joined.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
 fn is_renderable_image_asset(rec: &AssetRecord, local_path: Option<&PathBuf>) -> bool {
     let is_img = rec.kind == AssetKind::Image
         || rec
@@ -283,7 +345,7 @@ fn build_asset_context_menu(
         menu = menu.item(
             "asset-ctx-promote",
             label,
-            Some(LucideIcon::ArrowUpRight),
+            Some(LucideIcon::ArrowUp),
             move |_, cx| {
                 let id = id_promote.clone();
                 st_promote.update(cx, |s, cx| {
@@ -389,12 +451,7 @@ fn render_asset_card(
     let st_ctx = app_state.clone();
     let rec_ctx = rec.clone();
     let path_ctx = local_path.clone();
-    let summary_preview: String = rec.summary.chars().take(120).collect();
-    let summary_disp = if rec.summary.chars().count() > 120 {
-        format!("{summary_preview}…")
-    } else {
-        summary_preview
-    };
+    let summary_disp = plain_text_summary_preview(&rec.summary, 128);
     let size_text = if rec.size_bytes > 0 {
         format_file_size(rec.size_bytes)
     } else {
@@ -403,9 +460,11 @@ fn render_asset_card(
 
     v_flex()
         .id(ElementId::Name(format!("asset-card-{}", rec.id).into()))
-        .w(px(268.0))
-        .p_3()
-        .gap_2()
+        .w_full()
+        .h_full()
+        .min_w_0()
+        .p_3p5()
+        .gap_2p5()
         .cursor_pointer()
         .rounded_lg()
         .bg(if selected {
@@ -436,7 +495,7 @@ fn render_asset_card(
             h_flex()
                 .w_full()
                 .items_center()
-                .gap_2()
+                .gap_2p5()
                 .child(render_asset_thumbnail(rec, local_path, 40.0, &pal))
                 .child(
                     v_flex()
@@ -459,46 +518,71 @@ fn render_asset_card(
                                 .truncate()
                                 .child(size_text),
                         ),
-                )
-                .child(render_asset_quick_actions(app_state, rec, locale, palette)),
+                ),
         )
         .when(!summary_disp.trim().is_empty(), |col| {
             col.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(pal.fonts.micro)
                     .text_color(pal.text_secondary)
-                    .line_height(gpui_kit::relative(1.4))
+                    .line_height(gpui_kit::relative(1.45))
                     .child(summary_disp),
             )
         })
         .child(
-            h_flex()
+            v_flex()
                 .w_full()
-                .gap_1()
-                .flex_wrap()
-                .children(render_sensitivity_and_storage_badges(rec, locale, &pal)),
+                .mt_auto()
+                .pt_1()
+                .gap_2()
+                .when(!rec.tags.is_empty(), |col| {
+                    let shown_tags = rec.tags.iter().take(4);
+                    let extra = rec.tags.len().saturating_sub(4);
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(shown_tags.map(|tag| {
+                                div()
+                                    .font_family(pal.mono_font_family)
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.text_muted)
+                                    .child(format!("#{tag}"))
+                            }))
+                            .when(extra > 0, |row| {
+                                row.child(
+                                    div()
+                                        .font_family(pal.mono_font_family)
+                                        .text_size(pal.fonts.micro)
+                                        .text_color(pal.text_muted)
+                                        .child(format!("+{extra}")),
+                                )
+                            }),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .pt_1p5()
+                        .border_t_1()
+                        .border_color(pal.border_subtle.opacity(0.65))
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .flex_wrap()
+                                .children(render_sensitivity_and_storage_badges(rec, locale, &pal)),
+                        )
+                        .child(render_asset_quick_actions(app_state, rec, locale, palette)),
+                ),
         )
-        .when(!rec.tags.is_empty(), |col| {
-            let shown_tags = rec.tags.iter().take(4);
-            let extra = rec.tags.len().saturating_sub(4);
-            col.child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .flex_wrap()
-                    .children(shown_tags.map(|tag| {
-                        badge_pill(&format!("#{tag}"), pal.text_muted, pal.bg_canvas, &pal)
-                    }))
-                    .when(extra > 0, |row| {
-                        row.child(badge_pill(
-                            &format!("+{extra}"),
-                            pal.text_muted,
-                            pal.bg_canvas,
-                            &pal,
-                        ))
-                    }),
-            )
-        })
         .test_support()
         .into_any_element()
 }
@@ -585,6 +669,15 @@ fn render_asset_list_row(
                                     .join(" "),
                             ),
                     )
+                })
+                .when(rec.tags.is_empty() && !rec.summary.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .text_size(pal.fonts.micro)
+                            .text_color(pal.text_muted)
+                            .truncate()
+                            .child(plain_text_summary_preview(&rec.summary, 110)),
+                    )
                 }),
         )
         .child(
@@ -610,6 +703,7 @@ fn render_asset_list_row(
 pub(super) fn render_assets_collection(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let pal = *palette;
@@ -619,6 +713,27 @@ pub(super) fn render_assets_collection(
     let scope_root = store.resolved_asset_dir(assets_state.scope);
     let selected_id = assets_state.selected_asset_id.clone();
     let view_mode = assets_state.view_mode;
+    let win_w = f32::from(window.viewport_size().width);
+    let sidebar_w = if store.sidebar_open {
+        store.config.sidebar_width
+    } else {
+        0.0
+    };
+    let drawer_w = if assets_state.selected_detail.is_some() {
+        super::detail_drawer::detail_drawer_width(win_w, false)
+    } else {
+        0.0
+    };
+    let avail_w = (win_w - sidebar_w - drawer_w - 32.0).max(260.0);
+    let card_cols: usize = if avail_w >= 1320.0 {
+        4
+    } else if avail_w >= 900.0 {
+        3
+    } else if avail_w >= 520.0 {
+        2
+    } else {
+        1
+    };
 
     if assets_state.items.is_empty() {
         let has_active_filter =
@@ -701,24 +816,30 @@ pub(super) fn render_assets_collection(
     }
 
     let cards_or_rows: AnyElement = match view_mode {
-        AssetViewMode::Card => h_flex()
+        AssetViewMode::Card => v_flex()
             .id("assets-card-grid")
             .w_full()
-            .items_start()
             .gap_3()
-            .flex_wrap()
-            .children(assets_state.items.iter().map(|rec| {
-                let local_path = scope_root
-                    .as_deref()
-                    .and_then(|root| rec.resolved_local_path(root));
-                render_asset_card(
-                    app_state,
-                    rec,
-                    local_path,
-                    selected_id.as_deref() == Some(rec.id.as_str()),
-                    locale,
-                    palette,
-                )
+            .children(assets_state.items.chunks(card_cols).map(|row_items| {
+                let pad_slots = card_cols.saturating_sub(row_items.len());
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .gap_3()
+                    .children(row_items.iter().map(|rec| {
+                        let local_path = scope_root
+                            .as_deref()
+                            .and_then(|root| rec.resolved_local_path(root));
+                        div().flex_1().min_w_0().child(render_asset_card(
+                            app_state,
+                            rec,
+                            local_path,
+                            selected_id.as_deref() == Some(rec.id.as_str()),
+                            locale,
+                            palette,
+                        ))
+                    }))
+                    .children((0..pad_slots).map(|_| div().flex_1().min_w_0()))
             }))
             .test_support()
             .into_any_element(),
@@ -752,4 +873,28 @@ pub(super) fn render_assets_collection(
         .p_4()
         .child(cards_or_rows)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_text_summary_preview;
+
+    #[test]
+    fn plain_text_summary_strips_inline_markdown_and_keeps_snake_case() {
+        assert_eq!(
+            plain_text_summary_preview(
+                "Native GPUI `ManagedBlob` image preview generated locally.",
+                128,
+            ),
+            "Native GPUI ManagedBlob image preview generated locally."
+        );
+        assert_eq!(
+            plain_text_summary_preview(
+                "## Overview\n\nRendered **architecture** with [spec](https://example.com) and `snake_case_id`.",
+                128,
+            ),
+            "Overview · Rendered architecture with spec and snake_case_id."
+        );
+        assert_eq!(plain_text_summary_preview("abcdef", 4), "abcd…");
+    }
 }

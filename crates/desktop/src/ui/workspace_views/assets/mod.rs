@@ -596,7 +596,7 @@ pub fn render_assets_explorer_view(
                 .child(if view_mode == AssetViewMode::Graph {
                     graph_view::render_assets_graph_view(app_state, palette, window, cx)
                 } else {
-                    list_and_cards::render_assets_collection(app_state, palette, cx)
+                    list_and_cards::render_assets_collection(app_state, palette, window, cx)
                 })
                 .when(has_detail, |row| {
                     row.child(detail_drawer::render_asset_detail_drawer(
