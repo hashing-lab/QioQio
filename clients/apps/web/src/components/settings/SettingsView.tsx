@@ -1,3 +1,4 @@
+import { shellIconFocus } from "../ui/ShellIcon";
 import type { UseSchedulesAndSettingsResult } from "@qioqio/client-core";
 import type { DeviceRole } from "@qioqio/protocol";
 import {
@@ -69,7 +70,7 @@ export function SettingsView({
   ];
 
   const sectionKeywords: Record<WebSettingsTab, string> = {
-    preferences: "general appearance theme language layout 通用 外观 主题 语言 布局",
+    preferences: "general preferences appearance theme language layout 通用 偏好设置 外观 主题 语言 布局",
     models: "models providers 模型 供应商",
     extensions: "extensions integrations 扩展 集成",
     modules: "modules plugins 模块 插件",
@@ -89,12 +90,12 @@ export function SettingsView({
     <div className="flex-1 min-h-0 flex flex-col sm:flex-row bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
       {/* Reused 264px Left Sidebar on Desktop, compact header strip on Mobile */}
       {!compact ? (
-        <aside className="w-[264px] shrink-0 border-r border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] flex flex-col min-h-0 select-none">
+        <aside className="w-full max-h-[48dvh] shrink-0 border-b border-[var(--qio-line-subtle)] sm:w-[264px] sm:max-h-none sm:border-b-0 sm:border-r bg-[var(--qio-sidebar)] flex flex-col min-h-0 select-none">
           <div className="h-12 shrink-0 px-3 flex items-center gap-2">
             <button
               type="button"
               onClick={onBack}
-              className="h-8 px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-sm)] font-medium text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] cursor-pointer transition-colors"
+              className={`min-h-[34px] min-w-[84px] px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-sm)] font-medium text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] cursor-pointer transition-colors ${shellIconFocus}`}
             >
               <ArrowLeft className="w-4 h-4" />
               <span>{t("Back", "返回对话")}</span>
@@ -229,15 +230,15 @@ export function SettingsView({
           </header>
         )}
 
-        <div className={`flex-1 min-h-0 overflow-y-auto qio-scrollbar ${compact ? "p-4 sm:p-6" : "px-6 py-6 min-[1050px]:px-10"}`}>
+        <div key={tab} className={`flex-1 min-h-0 overflow-y-auto qio-scrollbar ${compact ? "p-4 sm:p-6" : "px-6 py-6 min-[1050px]:px-10"}`}>
           <div className={compact ? "max-w-[740px] mx-auto" : "max-w-[940px] mx-auto"}>
             {tab === "preferences" && (
               <div className="space-y-5 text-[var(--qio-font-xs)]">
-                <section className="space-y-2.5">
+                <section className="@container space-y-2.5">
                   <div id={themeLabelId} className="font-semibold text-[var(--qio-text)]">
                     {t("Brand Theme", "主题配色")}
                   </div>
-                  <div role="group" aria-labelledby={themeLabelId} className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <div role="group" aria-labelledby={themeLabelId} className={compact ? "grid grid-cols-2 gap-2 sm:grid-cols-3" : "grid grid-cols-1 gap-2 @[18.5rem]:grid-cols-2 @[28rem]:grid-cols-3"}>
                     {WEB_THEME_OPTIONS.map((opt) => (
                       <button
                         key={opt.id}

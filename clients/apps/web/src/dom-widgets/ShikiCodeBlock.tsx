@@ -9,6 +9,7 @@ export interface ShikiCodeBlockProps {
   language?: string;
   showLineNumbers?: boolean;
   maxHeightPx?: number;
+  viewportMaxHeight?: string;
   horizontalScroll?: { left: number };
 }
 
@@ -59,6 +60,7 @@ export function ShikiCodeBlock({
   language,
   showLineNumbers = true,
   maxHeightPx,
+  viewportMaxHeight,
   horizontalScroll,
 }: ShikiCodeBlockProps) {
   const isDark = usePrefersDark();
@@ -87,14 +89,14 @@ export function ShikiCodeBlock({
 
   return (
     <div className="min-w-0 rounded-[var(--qio-radius-lg)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] overflow-hidden my-3">
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] text-xs text-[var(--qio-secondary)]">
-        <span className="font-mono uppercase tracking-wide text-[11px]">
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--qio-line-subtle)] bg-[var(--qio-sidebar)] text-xs text-[var(--qio-secondary)]">
+        <span title={language?.trim() || "text"} className="min-w-0 flex-1 truncate font-mono uppercase tracking-wide text-[11px]">
           {language?.trim() || "text"}
         </span>
         <button
           type="button"
           onClick={() => void copy("code", code)}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--qio-radius-sm)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] hover:bg-[var(--qio-hover)] text-[var(--qio-text)] transition-colors cursor-pointer"
+          className="inline-flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-[var(--qio-radius-sm)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] hover:bg-[var(--qio-hover)] text-[var(--qio-text)] transition-colors cursor-pointer"
           aria-label={result === "failed" ? "Retry copying code" : "Copy code"}
         >
           {result === "copied" ? (
@@ -119,7 +121,7 @@ export function ShikiCodeBlock({
         aria-label={language?.trim() ? `${language.trim()} code` : "Code excerpt"}
         tabIndex={0}
         className="min-w-0 overflow-auto qio-scrollbar p-3 font-mono text-xs leading-relaxed focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
-        style={maxHeightPx ? { maxHeight: `${maxHeightPx}px` } : undefined}
+        style={viewportMaxHeight ? { maxHeight: viewportMaxHeight } : maxHeightPx ? { maxHeight: `${maxHeightPx}px` } : undefined}
       >
         <table className="w-full border-collapse">
           <tbody>

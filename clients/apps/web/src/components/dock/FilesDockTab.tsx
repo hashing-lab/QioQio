@@ -1,7 +1,8 @@
 import type { UseThreadDockResult } from "@qioqio/client-core";
-import { ArrowLeft, FileText, ChevronUp, FileCode2, Folder, Maximize2, Minimize2, Plus, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, AtSign, Check, CircleAlert, Copy, FileText, ChevronUp, FileCode2, Folder, Maximize2, Minimize2, Plus, RefreshCw, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MarkdownRenderer } from "../../dom-widgets/MarkdownRenderer";
+import { useClipboardFeedback } from "../../dom-widgets/useClipboardFeedback";
 import { ShikiCodeBlock } from "../../dom-widgets/ShikiCodeBlock";
 import { ShellIcon } from "../ui/ShellIcon";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
@@ -12,6 +13,7 @@ export interface FilesDockTabProps {
   onRememberTabs?: (snapshot: FileTabSnapshot) => void;
   fileExpanded?: boolean;
   onFileExpandedChange?: (expanded: boolean) => void;
+  onReferenceFile?: (relativePath: string) => void;
 }
 
 function formatBytes(n: number | undefined): string {
@@ -34,12 +36,27 @@ export interface FileTabSnapshot {
   selectedPath: string | null;
 }
 
+function revealFileTab(strip: HTMLDivElement | null, tab: HTMLDivElement | null) {
+  if (!strip || !tab) return;
+  const viewport = strip.getBoundingClientRect();
+  const bounds = tab.getBoundingClientRect();
+  // Reveal the whole tab without scrolling the surrounding inspector.
+  if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
+  else if (bounds.right > viewport.right) strip.scrollLeft += bounds.right - viewport.right;
+}
+
 function FilePreview({
   file, onBack, source, onSourceChange, sourceScroll,
 }: { file: OpenFile; onBack: (keyboard: boolean) => void; source: boolean; onSourceChange: (source: boolean) => void; sourceScroll: FileTab["sourceScroll"] }) {
   const { t } = useUiPrefs();
   const markdown = /\.(md|markdown|mdown)$/i.test(file.rel_path)
     || /^(md|markdown|mdown)$/i.test(file.language ?? "");
+
+  const { feedback, copy } = useClipboardFeedback();
+  const copyResult = feedback?.result;
+  const copyLabel = copyResult === "failed"
+    ? t("Retry copying preview source", "重试复制预览源码")
+    : t("Copy preview source", "复制预览源码");
 
   const sourceLanguage = markdown ? "markdown" : file.language?.trim() || (/\.html?$/i.test(file.rel_path) ? "html" : "text");
 
@@ -74,6 +91,28 @@ function FilePreview({
                 {label}
               </button>
             ))}
+            {!source && (
+              <>
+                <button
+                  type="button"
+                  aria-label={copyLabel}
+                  title={copyLabel}
+                  onClick={() => void copy("markdown-preview", file.content)}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                >
+                  {copyResult === "copied"
+                    ? <Check aria-hidden="true" className="size-3.5" />
+                    : copyResult === "failed"
+                      ? <CircleAlert aria-hidden="true" className="size-3.5" />
+                      : <Copy aria-hidden="true" className="size-3.5" />}
+                </button>
+                <span role="status" className="sr-only">
+                  {copyResult === "copied"
+                    ? t("Preview source copied.", "已复制预览源码。")
+                    : copyResult === "failed" ? t("Copy failed. Try again.", "复制失败，请重试。") : ""}
+                </span>
+              </>
+            )}
           </div>
         ) : (
           <span title={file.rel_path} className="min-w-0 truncate font-mono text-[var(--qio-font-micro)] text-[var(--qio-secondary)]">
@@ -98,13 +137,14 @@ function FilePreview({
           code={file.content}
           language={sourceLanguage}
           horizontalScroll={sourceScroll}
+          viewportMaxHeight="max(6rem, calc(100dvh - 16rem))"
         />
       )}
     </div>
   );
 }
 
-export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded, onFileExpandedChange }: FilesDockTabProps) {
+export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded, onFileExpandedChange, onReferenceFile }: FilesDockTabProps) {
   const { t } = useUiPrefs();
 
   const [openTabs, setOpenTabs] = useState<FileTab[]>(() =>
@@ -117,11 +157,12 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
   // may add its tab, but must not steal selection from a later action.
   const desiredPath = useRef<string | null | undefined>(restoredTabs?.selectedPath);
   const activeTab = openTabs.find(({ file }) => file.rel_path === selectedPath);
-  const canExpand = Boolean(activeTab && /\.(?:md|markdown|mdown|txt|text|log)$/i.test(activeTab.file.rel_path));
+  const canExpand = Boolean(activeTab && /\.(?:md|markdown|mdown|txt|text|log|html?)$/i.test(activeTab.file.rel_path));
   useLayoutEffect(() => {
     if (fileExpanded && !canExpand) onFileExpandedChange?.(false);
   }, [fileExpanded, canExpand, onFileExpandedChange]);
 
+  const keyboardOpenPath = useRef<string | null>(null);
   const tabStrip = useRef<HTMLDivElement>(null);
   const selectedTab = useRef<HTMLDivElement>(null);
   const refreshFiles = useRef<HTMLButtonElement>(null);
@@ -136,20 +177,13 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
       ? refreshFiles.current
       : selectedTab.current?.querySelector<HTMLButtonElement>("button[aria-pressed]");
     target?.focus({ preventScroll: true });
-  }, [selectedPath]);
+    revealFileTab(tabStrip.current, selectedTab.current);
+  }, [openTabs, selectedPath]);
   useLayoutEffect(() => {
     const strip = tabStrip.current;
     const tab = selectedTab.current;
     if (!strip || !tab) return;
-    function revealSelected() {
-      if (!strip || !tab) return;
-      const viewport = strip.getBoundingClientRect();
-      const bounds = tab.getBoundingClientRect();
-      // Keep the whole selected tab, including its close button, visible without
-      // scrolling the surrounding inspector or cancelling the user's own scroll.
-      if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
-      else if (bounds.right > viewport.right) strip.scrollLeft += bounds.right - viewport.right;
-    }
+    const revealSelected = () => revealFileTab(strip, tab);
     revealSelected();
     const observer = new ResizeObserver(revealSelected);
     observer.observe(strip);
@@ -166,6 +200,10 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
       return tabs.map((item) => item === previous ? { ...item, file } : item);
     });
     if (desiredPath.current === undefined || desiredPath.current === file.rel_path) {
+      if (keyboardOpenPath.current === file.rel_path) {
+        keyboardOpenPath.current = null;
+        restoreKeyboardFocus.current = true;
+      }
       setSelectedPath(file.rel_path);
     }
   }, [dock.openFile]);
@@ -174,16 +212,20 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
     onRememberTabs?.({ openTabs, selectedPath });
   }, [onRememberTabs, openTabs, selectedPath]);
 
-  function chooseFile(path: string) {
+  function chooseFile(path: string, keyboard = false) {
     desiredPath.current = path;
+    keyboardOpenPath.current = null;
     if (openTabs.some(({ file }) => file.rel_path === path)) {
+      restoreKeyboardFocus.current = keyboard && selectedPath !== path;
       setSelectedPath(path);
     } else {
+      keyboardOpenPath.current = keyboard ? path : null;
       void dock.readFile(path);
     }
   }
 
   function browseFiles(keyboard = false) {
+    keyboardOpenPath.current = null;
     restoreKeyboardFocus.current = keyboard;
     desiredPath.current = null;
     setSelectedPath(null);
@@ -195,8 +237,8 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
     if (index < 0) return;
     const remaining = openTabs.filter(({ file }) => file.rel_path !== path);
     setOpenTabs(remaining);
+    restoreKeyboardFocus.current = keyboard;
     if (selectedPath === path) {
-      restoreKeyboardFocus.current = keyboard;
       const next = remaining[Math.min(index, remaining.length - 1)]?.file.rel_path ?? null;
       desiredPath.current = next;
       setSelectedPath(next);
@@ -220,22 +262,23 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
               const active = path === selectedPath;
               const name = path.split("/").at(-1) || path;
               return (
-                <div key={path} ref={active ? selectedTab : undefined} className={`inline-flex max-w-44 shrink-0 items-center gap-0.5 rounded-[var(--qio-radius-sm)] ${active ? "bg-[var(--qio-selection)] text-[var(--qio-text)]" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)]"}`}>
+                <div key={path} ref={active ? selectedTab : undefined} className={`inline-flex max-w-44 shrink-0 items-center gap-0.5 rounded-[var(--qio-radius-sm)] ${active ? "bg-[var(--qio-selection)] text-[var(--qio-text)]" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)]"}`}
+                  onMouseDown={(event) => {
+                    if (event.button === 1) event.preventDefault();
+                  }}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) {
+                      event.preventDefault();
+                      closeTab(path);
+                    }
+                  }}
+                >
                   <button
                     type="button"
                     aria-label={path}
                     aria-pressed={active}
                     title={path}
                     onClick={() => chooseFile(path)}
-                    onMouseDown={(event) => {
-                      if (event.button === 1) event.preventDefault();
-                    }}
-                    onAuxClick={(event) => {
-                      if (event.button === 1) {
-                        event.preventDefault();
-                        closeTab(path);
-                      }
-                    }}
                     className="inline-flex min-w-0 items-center gap-1.5 rounded-[var(--qio-radius-sm)] py-1 pl-2 pr-0.5 [@media(pointer:coarse)]:min-h-11 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
                   >
                     <ShellIcon icon={FileText} className="text-[var(--qio-secondary)]" />
@@ -265,6 +308,17 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
           >
             <Plus className="h-3.5 w-3.5" />
           </button>
+          {activeTab && onReferenceFile && (
+            <button
+              type="button"
+              aria-label={t("Reference file in draft", "在草稿中引用文件")}
+              title={t("Reference file in draft", "在草稿中引用文件")}
+              onClick={() => onReferenceFile(activeTab.file.rel_path)}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+            >
+              <AtSign aria-hidden="true" className="size-3.5" />
+            </button>
+          )}
           {canExpand && onFileExpandedChange && (
             <button
               type="button"
@@ -301,19 +355,20 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
                   type="button"
                   onClick={() => void dock.listFiles(parentDir || null)}
                   title={t("Parent directory", "上一级目录")}
-                  className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] cursor-pointer shrink-0"
+                  aria-label={t("Parent directory", "上一级目录")}
+                  className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
                 >
                   <ChevronUp className="w-3.5 h-3.5" />
                 </button>
               )}
-              <span className="truncate">/{dock.currentDir || ""}</span>
+              <span title={`/${dock.currentDir || ""}`} className="truncate">/{dock.currentDir || ""}</span>
             </div>
             <button
               type="button"
               onClick={() => void dock.listFiles(dock.currentDir || null)}
               ref={refreshFiles}
               aria-label={t("Refresh files", "刷新文件列表")}
-              className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] cursor-pointer shrink-0"
+              className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
@@ -329,11 +384,15 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
                 <button
                   key={entry.rel_path}
                   type="button"
-                  onClick={() =>
-                    entry.is_dir
-                      ? void dock.listFiles(entry.rel_path)
-                      : chooseFile(entry.rel_path)
-                  }
+                  onClick={(event) => {
+                    if (entry.is_dir) {
+                      keyboardOpenPath.current = null;
+                      desiredPath.current = null;
+                      void dock.listFiles(entry.rel_path);
+                    } else {
+                      chooseFile(entry.rel_path, event.detail === 0 && document.activeElement === event.currentTarget);
+                    }
+                  }}
                   className="w-full px-2.5 py-1.5 rounded-[var(--qio-radius-md)] hover:bg-[var(--qio-hover)] flex items-center justify-between gap-2 text-left cursor-pointer transition-colors"
                 >
                   <span className="inline-flex items-center gap-2 min-w-0">
@@ -342,7 +401,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
                     ) : (
                       <FileCode2 className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
                     )}
-                    <span className="font-mono text-[var(--qio-text)] truncate">{entry.name}</span>
+                    <span title={entry.name} className="font-mono text-[var(--qio-text)] truncate">{entry.name}</span>
                   </span>
                   {!entry.is_dir && (
                     <span className="font-mono text-[10.5px] text-[var(--qio-muted)] shrink-0">

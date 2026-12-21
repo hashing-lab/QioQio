@@ -101,3 +101,20 @@ it("contains wheel defaults outside the result list without intercepting list sc
   expect(fireEvent.wheel(results, { deltaY: 150 })).toBe(true);
   expect(fireEvent.wheel(dialog, { deltaY: 150, ctrlKey: true })).toBe(true);
 });
+
+it("ignores a dialog cancel while the search input is composing", () => {
+  const { selectedThread, doNotRun } = fixture();
+  fireEvent.click(screen.getByRole("button", { name: "Open search" }));
+  const search = screen.getByRole("combobox");
+  const dialog = screen.getByRole("dialog");
+  fireEvent.compositionStart(search);
+  fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+  fireEvent(dialog, new Event("cancel", { cancelable: true }));
+  expect(search).toBeVisible();
+  expect(search).toHaveFocus();
+  expect(selectedThread).not.toHaveBeenCalled();
+  expect(doNotRun).not.toHaveBeenCalled();
+  fireEvent.compositionEnd(search);
+  fireEvent(dialog, new Event("cancel", { cancelable: true }));
+  expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+});

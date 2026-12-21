@@ -102,3 +102,13 @@ it("exposes named, keyboard-reachable code and diff viewports", () => {
     expect(viewport).toHaveFocus();
   }
 });
+
+it("keeps a diff file status and exposes the exact path when its title is truncated", () => {
+  const path = "many/segments/" + "nested/".repeat(20) + "src/main.rs";
+  render(<DiffViewer files={[{ ...SAMPLE_DIFF[0]!, path }]} compact />);
+  expect(screen.getByTitle("Modified")).toHaveTextContent("M");
+  expect(screen.getByText(path)).toHaveAttribute("title", path);
+  expect(screen.getByText("+1")).toBeVisible();
+  expect(screen.getByText("-1")).toBeVisible();
+  expect(screen.getByRole("region", { name: `Diff for ${path}` })).toBeVisible();
+});

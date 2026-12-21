@@ -137,7 +137,7 @@ export function ModelPickerPopover({
             </div>
           </div>
 
-          <div className="max-h-64 overflow-y-auto qio-scrollbar space-y-1">
+          <div className="max-h-[min(16rem,max(3rem,calc(50dvh-3rem)))] overflow-y-auto overscroll-y-contain qio-scrollbar space-y-1">
             {favItems.length > 0 && (
               <div>
                 <BubbleSectionLabel>{t("Favorites", "常用收藏")}</BubbleSectionLabel>

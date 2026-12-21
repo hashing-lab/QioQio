@@ -40,6 +40,7 @@ export interface DesktopComposerProps {
   workspace: UseWorkspaceResult;
   composer: UseComposerResult;
   centered?: boolean;
+  inputRef?: { current: HTMLTextAreaElement | null };
   onOpenRewind?: () => void;
 }
 
@@ -61,6 +62,7 @@ export function DesktopComposer({
   workspace,
   composer,
   centered = false,
+  inputRef,
   onOpenRewind,
 }: DesktopComposerProps) {
   const { t } = useUiPrefs();
@@ -78,7 +80,8 @@ export function DesktopComposer({
     };
   }, []);
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const ownInputRef = useRef<HTMLTextAreaElement>(null);
+  const textareaRef = inputRef ?? ownInputRef;
   const canInteract = role === "operator" || role === "admin";
   const summary = activeThread.snapshot?.thread;
   const catalog = workspace.catalog;

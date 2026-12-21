@@ -34,6 +34,7 @@ function OpenCommandPalette({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const composing = useRef(false);
 
   const [modifiers, setModifiers] = useState({ ctrl: false, shift: false });
   useLayoutEffect(() => {
@@ -102,11 +103,12 @@ function OpenCommandPalette({
       onClick={(event) => { if (event.target === event.currentTarget) onOpenChange(false); }}
       onCancel={(event) => {
         event.preventDefault();
-        onOpenChange(false);
+        // The dialog cancel event has no keyboard/IME metadata.
+        if (!composing.current) onOpenChange(false);
       }}
       onKeyDown={(event) => {
         if (event.key === "Tab") event.stopPropagation();
-        if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+        if (event.key === "Escape" && !composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.preventDefault();
           event.stopPropagation();
           onOpenChange(false);
@@ -121,6 +123,8 @@ function OpenCommandPalette({
           <div className="shrink-0 border-b border-[var(--qio-line)] px-3 py-2.5">
             <Command.Input
               ref={searchRef}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
               placeholder="Type a command or search threads…"
               className="w-full bg-transparent text-sm text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
             />

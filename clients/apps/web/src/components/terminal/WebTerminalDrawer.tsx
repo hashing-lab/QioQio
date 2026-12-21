@@ -102,8 +102,8 @@ export function WebTerminalDrawer({
   const heightClass = compact
     ? "h-[64dvh] max-h-[520px]"
     : expanded
-      ? "h-[380px]"
-      : "h-[236px]";
+      ? "h-[380px] max-h-[calc(100dvh-12rem)]"
+      : "h-[236px] max-h-[calc(100dvh-12rem)]";
 
   const focusClass = "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--qio-focus)]";
   const iconButtonClass = `shrink-0 inline-flex items-center justify-center rounded-[var(--qio-radius-md)] text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] active:bg-[var(--qio-selection)] cursor-pointer ${compact ? "size-11" : "size-7 pointer-coarse:size-11"} ${focusClass}`;
@@ -164,9 +164,10 @@ export function WebTerminalDrawer({
           <button
             type="button"
             onClick={terminal.clear}
+            disabled={!session.output}
             title={t("Clear output", "清空输出")}
             aria-label={t("Clear output", "清空输出")}
-            className={iconButtonClass}
+            className={`${iconButtonClass} disabled:pointer-events-none disabled:opacity-40`}
           >
             <Eraser className="w-3.5 h-3.5" />
           </button>
@@ -175,7 +176,7 @@ export function WebTerminalDrawer({
               type="button"
               onClick={() => setExpanded((e) => !e)}
               title={expanded ? t("Compact height", "收起高度") : t("Expand height", "展开高度")}
-              aria-label={t("Expand terminal height", "展开终端高度")}
+              aria-label={t("Expanded terminal height", "终端展开高度")}
               aria-pressed={expanded}
               className={`${iconButtonClass} aria-pressed:bg-[var(--qio-selection)] aria-pressed:text-[var(--qio-text)]`}
             >

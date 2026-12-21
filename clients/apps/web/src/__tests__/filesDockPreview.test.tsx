@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { FilesDockTab } from "../components/dock/FilesDockTab";
 
@@ -83,4 +83,26 @@ it.each(["Notes.HTML", "Notes.htm"])("highlights %s as source without language m
   expect(container.querySelector('[aria-label="html code"]')).toHaveTextContent("<h1>Project notes</h1>");
   expect(container.querySelector("h1")).toBeNull();
   expect(screen.queryByRole("button", { name: "Preview" })).not.toBeInTheDocument();
+});
+
+it("copies the exact displayed file content from rendered Markdown without changing views", async () => {
+  const writeText = vi.fn().mockRejectedValueOnce(new Error("not available")).mockResolvedValueOnce(undefined);
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  try {
+    render(<FilesDockTab dock={fixture(guide)} />);
+    fireEvent.click(screen.getByRole("button", { name: "Copy preview source" }));
+    expect(await screen.findByRole("button", { name: "Retry copying preview source" })).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Copy failed.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry copying preview source" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Preview source copied."));
+    expect(writeText.mock.calls).toEqual([[guide.content], [guide.content]]);
+    expect(screen.getByRole("button", { name: "Preview" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    expect(screen.queryByRole("button", { name: "Copy preview source" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy code" })).toBeVisible();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
 });

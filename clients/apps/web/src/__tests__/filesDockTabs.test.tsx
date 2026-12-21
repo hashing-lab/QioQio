@@ -215,3 +215,24 @@ it("identifies the current inspector section without losing the open file view",
   click("Files");
   expect(screen.getByRole("button", { name: "Source", pressed: true })).toBeVisible();
 });
+
+it("moves keyboard focus into a file tab when a delayed preview replaces the file list", () => {
+  const { finishRead } = fixture("guide.md");
+  const row = screen.getByRole("button", { name: "guide.md", exact: true });
+  row.focus();
+  fireEvent.click(row, { detail: 0 });
+  expect(row).toHaveFocus();
+  finishRead();
+  expect(tabs().getByRole("button", { name: "guide.md", exact: true })).toHaveFocus();
+});
+
+it("does not steal focus from another control while the preview loads", () => {
+  const { finishRead } = fixture("guide.md");
+  const row = screen.getByRole("button", { name: "guide.md", exact: true });
+  const other = screen.getByRole("button", { name: "Switch chat" });
+  row.focus();
+  fireEvent.click(row, { detail: 0 });
+  other.focus();
+  finishRead();
+  expect(other).toHaveFocus();
+});

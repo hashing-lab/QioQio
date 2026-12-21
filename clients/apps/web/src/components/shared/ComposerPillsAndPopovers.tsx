@@ -19,7 +19,7 @@ export function ContextChipsRow({ chips, onRemoveChip }: ContextChipsRowProps) {
       {chips.map((chip) => (
         <span
           key={chip.id}
-          title={chip.detail || chip.label}
+          title={chip.detail && chip.detail !== chip.label ? `${chip.label}\n${chip.detail}` : chip.label}
           className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-[var(--qio-radius-sm)] border border-[var(--qio-line-subtle)] bg-[var(--qio-raised)] px-2 py-0.5 text-xs text-[var(--qio-text)]"
         >
           {chip.kind === "skill" ? (
@@ -34,7 +34,7 @@ export function ContextChipsRow({ chips, onRemoveChip }: ContextChipsRowProps) {
               chip.id,
               event.detail === 0 && document.activeElement === event.currentTarget,
             )}
-            className="inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+            className="inline-flex size-5 shrink-0 [@media(pointer:coarse)]:size-11 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
             aria-label={`Remove ${chip.label}`}
           >
             <X className="w-3 h-3" />
@@ -114,7 +114,7 @@ export function TriggerPopover({
   kind, listId, candidates, activeIndex, onChoose, emptyMessage, label,
 }: TriggerPopoverProps) {
   return (
-    <div className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-56 overflow-y-auto qio-scrollbar rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-raised)] shadow-lg p-1.5">
+    <div className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[min(14rem,40dvh)] overflow-y-auto qio-scrollbar rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-raised)] shadow-lg p-1.5">
       <div className="px-2 py-1 text-[11px] font-medium text-[var(--qio-muted)]">
         {label}{kind === "mention" ? ` (${candidates.length})` : ""}
       </div>
@@ -149,7 +149,7 @@ export function TriggerPopover({
               {candidate.kind === "slash" ? (
                 <span className="text-[var(--qio-secondary)] truncate">{candidate.command.description}</span>
               ) : entry?.source ? (
-                <span className="text-[10px] font-mono text-[var(--qio-muted)] shrink-0">{entry.source}</span>
+                <span title={entry.source} className="max-w-[38%] shrink-0 truncate font-mono text-[10px] text-[var(--qio-muted)]">{entry.source}</span>
               ) : null}
             </button>
           );

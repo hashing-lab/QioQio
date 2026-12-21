@@ -66,6 +66,13 @@ function lineBgClass(kind: string): string {
   return "text-[var(--qio-text)]";
 }
 
+const fileStatuses: Record<string, { badge: string; label: string; color: string }> = {
+  added: { badge: "A", label: "Added", color: "text-[var(--qio-success)]" },
+  modified: { badge: "M", label: "Modified", color: "text-[var(--qio-warning)]" },
+  deleted: { badge: "D", label: "Deleted", color: "text-[var(--qio-danger)]" },
+  renamed: { badge: "R", label: "Renamed", color: "text-[var(--qio-accent)]" },
+};
+
 export function DiffViewer({
   files,
   defaultViewMode = "unified",
@@ -127,18 +134,27 @@ export function DiffViewer({
 
       {files.map((file) => {
         const result = feedback?.key === file.id ? feedback.result : undefined;
+        const status = Object.hasOwn(fileStatuses, file.status) ? fileStatuses[file.status] : undefined;
         return (
           <div
             key={file.id}
             className="rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] overflow-hidden"
           >
             <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--qio-line)] bg-[var(--qio-sunken)]">
-              <div className="min-w-0 flex items-center gap-2">
-                <span className="font-mono text-xs font-medium text-[var(--qio-text)] truncate">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                {status && (
+                  <span title={status.label} className={`shrink-0 font-mono text-[11px] font-semibold ${status.color}`}>
+                    <span aria-hidden="true">{status.badge}</span>
+                    <span className="sr-only">{status.label}</span>
+                  </span>
+                )}
+                <span title={file.path} className="min-w-0 truncate font-mono text-xs font-medium text-[var(--qio-text)]">
                   {file.path}
                 </span>
-                <span className="text-[11px] font-mono text-[var(--qio-success)]">+{file.added}</span>
-                <span className="text-[11px] font-mono text-[var(--qio-danger)]">-{file.removed}</span>
+                <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[11px]">
+                  <span className="text-[var(--qio-success)]">+{file.added}</span>
+                  <span className="text-[var(--qio-danger)]">-{file.removed}</span>
+                </span>
               </div>
               <button
                 type="button"

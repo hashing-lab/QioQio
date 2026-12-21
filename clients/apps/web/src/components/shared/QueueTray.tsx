@@ -31,7 +31,7 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
         )}
       </div>
 
-      <div className="space-y-1">
+      <div className="max-h-[min(140px,35dvh)] space-y-1 overflow-y-auto overscroll-y-contain qio-scrollbar" tabIndex={0} role="region" aria-label={t("Queued messages", "排队消息")}>
         {messages.map((qm) => (
           <div
             key={qm.id}

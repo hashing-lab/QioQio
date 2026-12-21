@@ -86,6 +86,17 @@ export function TimelineList({
     }
   }, [items, virtualizer]);
 
+  const hasItems = items.length > 0;
+  useEffect(() => {
+    const timeline = scrollRef.current;
+    if (!hasItems || !timeline) return;
+    const observer = new ResizeObserver(() => {
+      if (nearBottomRef.current) timeline.scrollTop = timeline.scrollHeight;
+    });
+    observer.observe(timeline);
+    return () => observer.disconnect();
+  }, [hasItems]);
+
   if (isLoading && items.length === 0) {
     return (
       <div className="flex-1 flex items-center justify-center text-[var(--qio-font-sm)] text-[var(--qio-muted)] p-6">
@@ -108,13 +119,15 @@ export function TimelineList({
     <div className="relative flex min-h-0 min-w-0 flex-1">
       <div
         ref={scrollRef}
-        tabIndex={-1}
+        tabIndex={0}
+        role="region"
+        aria-label={t("Conversation history", "会话记录")}
         onScroll={({ currentTarget: el }) => {
           const next = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
           nearBottomRef.current = next;
           setScrolledUp(!next);
         }}
-        className="min-h-0 min-w-0 flex-1 overflow-y-auto qio-scrollbar px-4 pr-[42px] sm:pl-[42px] pt-4 pb-9"
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto qio-scrollbar px-4 pr-[42px] sm:pl-[42px] pt-4 pb-9 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
       >
         <div
           className="relative w-full max-w-[var(--qio-chat-max-width)] mx-auto"

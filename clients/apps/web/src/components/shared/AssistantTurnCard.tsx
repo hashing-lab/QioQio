@@ -26,11 +26,12 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
   const copyKey = item.id;
   const copyResult = feedback?.key === copyKey ? feedback.result : undefined;
   const workLog = item.work_log ?? [];
+  const elapsed = item.duration_ms >= 100 ? `${(item.duration_ms / 1000).toFixed(1)}s` : null;
 
   return (
     <article className="group/answer min-w-0 py-2 space-y-2.5">
-      <div className="flex items-center justify-between gap-2 text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
-        <div className="inline-flex items-center gap-2 min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
+        <div className="inline-flex min-w-0 max-w-full items-center gap-2">
           <span className="w-5 h-5 rounded-full bg-[var(--qio-accent-soft)] text-[var(--qio-accent)] inline-flex items-center justify-center shrink-0">
             <QioQioCatIcon className="w-3.5 h-3.5" />
           </span>
@@ -38,13 +39,13 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
             {item.model_id || "QioQio"}
           </span>
           {item.agent_backend && item.agent_backend.toLowerCase() !== "qioqio" && (
-            <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--qio-sunken)] text-[11px] font-mono text-[var(--qio-secondary)] shrink-0">
+            <span className="px-1.5 py-0.5 rounded-[5px] bg-[var(--qio-sunken)] text-[11px] font-mono text-[var(--qio-secondary)] min-w-0 max-w-[50%] truncate" title={item.agent_backend}>
               {item.agent_backend}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-2 font-mono text-[var(--qio-font-micro)] text-[var(--qio-muted)] shrink-0">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[var(--qio-font-micro)] text-[var(--qio-muted)] [overflow-wrap:anywhere]">
           {item.is_streaming && (
             <span className="inline-flex items-center gap-1.5 text-[var(--qio-accent)] font-sans font-medium">
               <span className="w-1.5 h-1.5 rounded-full bg-[var(--qio-accent)] animate-pulse" />
@@ -60,7 +61,7 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
           {(item.cost_usd ?? 0) > 0 && (
             <span>${(item.cost_usd ?? 0).toFixed(4)}</span>
           )}
-          {item.duration_ms > 0 && <span>{(item.duration_ms / 1000).toFixed(1)}s</span>}
+          {(item.is_streaming || !item.markdown) && elapsed && <span>{elapsed}</span>}
         </div>
       </div>
 
@@ -71,12 +72,10 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
               <ChevronRight className="w-3.5 h-3.5 transition-transform group-open/think:rotate-90" />
               <Sparkles className="w-3.5 h-3.5 text-[var(--qio-accent)]/80" />
               <span className="font-medium">
-                {t("Thinking", "思考过程")}
+                {item.thinking_active ? t("Thinking", "思考中") : t("Reasoning", "思考过程")}
                 {item.thinking_duration_ms
                   ? ` · ${(item.thinking_duration_ms / 1000).toFixed(1)}s`
-                  : item.thinking_active
-                    ? ` · ${t("active", "进行中")}`
-                    : ""}
+                  : ""}
               </span>
             </summary>
             <div className="mt-2 ml-1.5 pl-3 border-l-2 border-[var(--qio-line)]">
@@ -149,6 +148,7 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
 
         {item.markdown && !item.is_streaming && (
           <div className="flex items-center gap-1 pt-0.5 opacity-100 pointer-fine:sm:opacity-0 group-hover/answer:opacity-100 group-focus-within/answer:opacity-100 transition-opacity">
+            {elapsed && <span className="px-1 text-[var(--qio-font-xs)] text-[var(--qio-muted)] tabular-nums">{elapsed}</span>}
             <button
               type="button"
               onClick={() => void copy(copyKey, item.markdown)}

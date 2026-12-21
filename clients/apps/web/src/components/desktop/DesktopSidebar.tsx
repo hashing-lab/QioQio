@@ -17,6 +17,21 @@ const MIN_SIDEBAR_WIDTH = 210;
 const MAX_SIDEBAR_WIDTH = 380;
 const clampSidebarWidth = (width: number) => Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, width));
 
+function threadAge(lastActivityMs: number, raw: string, justNow: string, yesterday: string) {
+  if (Number.isFinite(lastActivityMs) && lastActivityMs > 0) {
+    const minutes = Math.floor(Math.max(0, Date.now() - lastActivityMs) / 60_000);
+    if (minutes < 1) return justNow;
+    if (minutes < 60) return `${minutes}m`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+    if (minutes < 2880) return yesterday;
+    return `${Math.floor(minutes / 1440)}d`;
+  }
+  const fallback = raw?.trim() ?? "";
+  if (["now", "just now", "刚刚"].includes(fallback.toLowerCase())) return justNow;
+  if (["yesterday", "昨天"].includes(fallback.toLowerCase())) return yesterday;
+  return fallback;
+}
+
 export interface DesktopSidebarProps {
   width?: number;
   onWidthChange?: (width: number) => void;
@@ -57,6 +72,7 @@ export function DesktopSidebar({
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [onlyPending, setOnlyPending] = useState(false);
   const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
+  const [foldedProjects, setFoldedProjects] = useState<Set<string>>(() => new Set());
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -112,7 +128,7 @@ export function DesktopSidebar({
 
   // Use the rendered order, not the server collection order: pinned rows
   // appear first and project groups can reorder otherwise adjacent rows.
-  const visibleThreadIds = pinnedList.concat(grouped.flatMap(([, items]) => items)).map(({ id }) => id);
+  const visibleThreadIds = pinnedList.concat(grouped.flatMap(([name, items]) => foldedProjects.has(name) ? [] : items)).map(({ id }) => id);
   const selectionScope = JSON.stringify([canInteract, activeThreadId, visibleThreadIds]);
   const currentRange = range?.scope === selectionScope ? range : null;
   useEffect(() => {
@@ -320,8 +336,10 @@ export function DesktopSidebar({
               {thread.pending_approval_count}
             </span>
           ) : (
-            <span className="text-[var(--qio-font-micro)] text-[var(--qio-muted)] group-hover/row:hidden">
-              {thread.updated_at}
+            <span className="w-[5ch] truncate text-right tabular-nums text-[var(--qio-font-micro)] text-[var(--qio-muted)] group-hover/row:invisible group-focus-within/row:invisible"
+              title={thread.updated_at}
+            >
+              {threadAge(thread.last_activity_ms, thread.updated_at, t("now", "刚刚"), t("1d", "昨天"))}
             </span>
           )}
           {selectedIds.size === 0 && (
@@ -474,8 +492,9 @@ export function DesktopSidebar({
                 ? t("Sorted by recent activity (click for A-Z)", "按最近活跃排序（点击切换名称排序）")
                 : t("Sorted by title A-Z (click for recent)", "按标题排序（点击切换最近活跃）")
             }
-            aria-label={t("Toggle sort order", "切换排序方式")}
-            className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer"
+            aria-label={t("Sort by title A-Z", "按标题排序")}
+            aria-pressed={sortBy === "title"}
+            className={`w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer ${shellIconFocus}`}
           >
             <ArrowUpDown className="w-3.5 h-3.5" />
           </button>
@@ -611,23 +630,50 @@ export function DesktopSidebar({
             {t("No matching threads", "暂无匹配的对话")}
           </div>
         ) : (
-          grouped.map(([projectName, items]) => (
-            <div key={projectName} className="space-y-0.5">
-              <div className="px-2 py-1 flex items-center gap-1.5 text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)]">
-                <Folder className="w-3 h-3 shrink-0 opacity-80" />
-                <span className="truncate">{projectName}</span>
+          grouped.map(([projectName, items], index) => {
+            const expanded = !foldedProjects.has(projectName);
+            const groupId = `${sidebarId}-project-${index}`;
+            const Chevron = expanded ? ChevronDown : ChevronRight;
+            return (
+              <div key={projectName} className="space-y-0.5">
+                <button
+                  type="button"
+                  aria-label={projectName}
+                  aria-expanded={expanded}
+                  aria-controls={groupId}
+                  title={projectName}
+                  onClick={() => setFoldedProjects((previous) => {
+                    const next = new Set(previous);
+                    if (next.has(projectName)) next.delete(projectName); else next.add(projectName);
+                    return next;
+                  })}
+                  className={`flex w-full min-w-0 items-center justify-between gap-1.5 rounded-[var(--qio-radius-sm)] px-2 py-1 text-left text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] cursor-pointer ${shellIconFocus}`}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <Folder aria-hidden="true" className="size-3 shrink-0 opacity-80" />
+                    <span className="truncate">{projectName}</span>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1">
+                    <span className="font-mono">{items.length}</span>
+                    <Chevron aria-hidden="true" className="size-3" />
+                  </span>
+                </button>
+                <div id={groupId} hidden={!expanded} className="space-y-0.5">
+                  {expanded && items.map(renderRow)}
+                </div>
               </div>
-              {items.map(renderRow)}
-            </div>
-          ))
+            );
+          })
         )}
 
         {archivedThreads.length > 0 && (
           <div className="pt-1 border-t border-[var(--qio-line-subtle)] space-y-0.5">
             <button
               type="button"
+              aria-expanded={archivedOpen}
+              aria-controls={`${sidebarId}-archived`}
               onClick={() => setArchivedOpen((o) => !o)}
-              className="w-full px-2 py-1.5 rounded-[var(--qio-radius-md)] flex items-center justify-between text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] cursor-pointer"
+              className={`w-full px-2 py-1.5 rounded-[var(--qio-radius-md)] flex items-center justify-between text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] cursor-pointer ${shellIconFocus}`}
             >
               <span className="inline-flex items-center gap-1.5">
                 {archivedOpen ? (
@@ -640,7 +686,9 @@ export function DesktopSidebar({
               </span>
               <span className="font-mono">{archivedThreads.length}</span>
             </button>
-            {archivedOpen && archivedThreads.map(renderRow)}
+            <div id={`${sidebarId}-archived`} hidden={!archivedOpen} className="space-y-0.5">
+              {archivedOpen && archivedThreads.map(renderRow)}
+            </div>
           </div>
         )}
       </div>

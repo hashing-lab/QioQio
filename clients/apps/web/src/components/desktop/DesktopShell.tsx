@@ -22,6 +22,7 @@ import { QioQioCatIcon } from "../ui/BrandMark";
 import { CommandPalette } from "./CommandPalette";
 import { DesktopComposer } from "./DesktopComposer";
 import { DesktopHeader } from "./DesktopHeader";
+import { usePreviewFileReference } from "./usePreviewFileReference";
 import { DesktopInspector } from "./DesktopInspector";
 import { DEFAULT_SIDEBAR_WIDTH, DesktopSidebar } from "./DesktopSidebar";
 import { NewThreadDialog } from "./NewThreadDialog";
@@ -73,6 +74,9 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
   const [rewindOpen, setRewindOpen] = useState(false);
 
   const canInteract = connection.role === "operator" || connection.role === "admin";
+  const { composerInput, referencePreviewFile } = usePreviewFileReference(
+    composer, threadId, canInteract, inspectorExpanded, () => setExpandedInspectorThread(null),
+  );
 
   useEffect(() => {
     if (workspace.catalog) {
@@ -249,6 +253,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
                     activeThread={activeThread}
                     workspace={workspace}
                     composer={composer}
+                    inputRef={composerInput}
                     centered
                   />
                 </div>
@@ -279,6 +284,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
                     activeThread={activeThread}
                     workspace={workspace}
                     composer={composer}
+                    inputRef={composerInput}
                     onOpenRewind={() => {
                       setRewindTargetId(null);
                       setRewindOpen(true);
@@ -304,6 +310,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
               fileExpanded={inspectorExpanded}
               onFileExpandedChange={(expanded) => setExpandedInspectorThread(expanded ? threadId : null)}
               onClose={closeInspector}
+              onReferenceFile={referencePreviewFile}
             />
           </div>
         </div>

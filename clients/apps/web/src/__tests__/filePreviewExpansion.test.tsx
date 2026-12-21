@@ -14,11 +14,12 @@ it("keeps the same file editor and draft on expand and Escape, and collapses on 
     files: [], blackboard: [], tasks: [],
     listFiles: vi.fn(), refreshGitStatus: vi.fn(), closeFile: vi.fn(),
   } as unknown as Props["dock"];
+  const cite = vi.fn();
   function Fixture() {
     const [expanded, setExpanded] = useState(false);
     return <>
       <main hidden={expanded}><textarea aria-label="Draft" defaultValue="未发送" /></main>
-      <DesktopInspector snapshot={snapshot} dock={dock} role="operator" fileExpanded={expanded} onFileExpandedChange={setExpanded} onClose={() => {}} />
+      <DesktopInspector snapshot={snapshot} dock={dock} role="operator" fileExpanded={expanded} onFileExpandedChange={setExpanded} onClose={() => {}} onReferenceFile={(path) => { cite(path); setExpanded(false); }} />
     </>;
   }
   render(<Fixture />);
@@ -34,6 +35,13 @@ it("keeps the same file editor and draft on expand and Escape, and collapses on 
   expect(toggle).toHaveFocus();
   fireEvent.keyDown(toggle, { key: "Escape" });
   expect(screen.getByRole("textbox", { name: "Draft" })).toBe(draft);
+  expect(draft).toHaveValue("未发送");
+  expect(selected).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Source" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(toggle);
+  fireEvent.click(screen.getByRole("button", { name: "Reference file in draft" }));
+  expect(cite).toHaveBeenCalledExactlyOnceWith("guide.md");
+  expect(draft).toBeVisible();
   expect(draft).toHaveValue("未发送");
   expect(selected).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByRole("button", { name: "Source" })).toHaveAttribute("aria-pressed", "true");

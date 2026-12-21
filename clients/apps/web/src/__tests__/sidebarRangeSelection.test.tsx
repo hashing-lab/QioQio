@@ -110,7 +110,10 @@ it("does not retain the old range when visible order changes", () => {
   fixture();
   selectThrough("Alpha notes");
   expect(screen.getByRole("status")).toHaveTextContent("4 selected");
-  fireEvent.click(row("Toggle sort order"));
+  const sort = row("Sort by title A-Z");
+  expect(sort).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(sort);
+  expect(sort).toHaveAttribute("aria-pressed", "true");
   expect(screen.queryByRole("button", { name: "Clear selection" })).not.toBeInTheDocument();
   selectThrough("Alpha notes");
   expect(screen.getByRole("status")).toHaveTextContent("2 selected");
@@ -232,4 +235,23 @@ it("resizes the wide sidebar within the native range by keyboard", () => {
   fireEvent.keyDown(handle, { key: "Home" });
   fireEvent.keyDown(handle, { key: "End" });
   expect(onWidthChange.mock.calls).toEqual([[274], [210], [380]]);
+});
+
+it("folds individual project groups and excludes hidden rows from Shift selection", () => {
+  const { onSelectThread, onUpdateThreadMeta } = fixture();
+  const first = screen.getByRole("button", { name: "First" });
+  first.focus();
+  fireEvent.click(first);
+  expect(first).toHaveFocus();
+  expect(first).toHaveAttribute("aria-expanded", "false");
+  expect(row("Alpha notes")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Zeta notes" })).toBeNull();
+  selectThrough("Alpha notes");
+  expect(screen.getByRole("status")).toHaveTextContent("2 selected");
+  fireEvent.click(first);
+  expect(first).toHaveAttribute("aria-expanded", "true");
+  expect(row("Zeta notes")).toBeVisible();
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(onSelectThread).not.toHaveBeenCalled();
+  expect(onUpdateThreadMeta).not.toHaveBeenCalled();
 });

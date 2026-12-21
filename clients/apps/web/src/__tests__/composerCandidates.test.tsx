@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { DesktopInspector } from "../components/desktop/DesktopInspector";
+import { usePreviewFileReference } from "../components/desktop/usePreviewFileReference";
 import type { ComponentProps } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -139,5 +142,68 @@ it("keeps workspace information outside the message card", () => {
   expect(workspace).toContainElement(screen.getByText("demo"));
   expect(workspace).toContainElement(screen.getByText("1/3"));
   expect(input).toHaveValue("草稿🙂");
+  expect(submit).not.toHaveBeenCalled();
+});
+
+vi.mock("../components/dock/GitDiffDockTab", () => ({ GitDiffDockTab: () => null }));
+
+it("hands a preview reference to the real draft controls while preserving selection in the inspector", () => {
+  type InspectorProps = ComponentProps<typeof DesktopInspector>;
+  const submit = vi.fn();
+  const snapshot = { thread: { id: "example" }, diffs: [], timeline: [] } as unknown as InspectorProps["snapshot"];
+  const first = "one folder/guide.md";
+  const second = "two/guide.md";
+  const initial = "未发送草稿🙂";
+  function Fixture() {
+    const [expanded, setExpanded] = useState(false);
+    const [text, setText] = useState(initial);
+    const [path, setPath] = useState(first);
+    const [chips, setChips] = useState<Props["composer"]["chips"]>([]);
+    const composer = {
+      text, setText, chips, trigger: null, pills: [], submit, updateCursor: vi.fn(),
+      addChip: (chip: Parameters<Props["composer"]["addChip"]>[0]) => setChips((existing) =>
+        existing.some((item) => item.kind === chip.kind && item.label === chip.label)
+          ? existing : [...existing, { ...chip, id: chip.label }]),
+    } as Props["composer"];
+    const { composerInput, referencePreviewFile } = usePreviewFileReference(
+      composer, "example", true, expanded, () => setExpanded(false),
+    );
+    const dock = {
+      openFile: { rel_path: path, content: "# Guide", language: "markdown" },
+      files: [], blackboard: [], tasks: [], listFiles: vi.fn(), refreshGitStatus: vi.fn(), closeFile: vi.fn(),
+    } as unknown as InspectorProps["dock"];
+    return <>
+      <button type="button" onClick={() => setPath(second)}>Open other guide</button>
+      <main hidden={expanded}>
+        <DesktopComposer threadId="example" role="operator"
+          activeThread={{ snapshot: null } as Props["activeThread"]}
+          workspace={{ catalog: null } as Props["workspace"]}
+          composer={composer} inputRef={composerInput} />
+      </main>
+      <DesktopInspector snapshot={snapshot} dock={dock} role="operator"
+        onClose={() => {}} fileExpanded={expanded} onFileExpandedChange={setExpanded}
+        onReferenceFile={referencePreviewFile} />
+    </>;
+  }
+  render(<Fixture />);
+  const input = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  const button = (name: string) => screen.getByRole("button", { name });
+  fireEvent.click(button("Files"));
+  fireEvent.click(button("Source"));
+  fireEvent.click(button("Open preview in main area"));
+  expect(input).not.toBeVisible();
+  fireEvent.click(button("Reference file in draft"));
+  expect(input).toHaveValue(`${initial} @${first} `);
+  expect(input).toHaveFocus();
+  expect(input.selectionStart).toBe(input.value.length);
+  expect(button(first)).toHaveAttribute("aria-pressed", "true");
+  expect(button("Source")).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(button("Reference file in draft"));
+  fireEvent.click(button("Open other guide"));
+  fireEvent.click(button(second));
+  fireEvent.click(button("Reference file in draft"));
+  expect(input).toHaveValue(`${initial} @${first} @${first} @${second} `);
+  expect(button(`Remove ${first}`)).toBeVisible();
+  expect(button(`Remove ${second}`)).toBeVisible();
   expect(submit).not.toHaveBeenCalled();
 });

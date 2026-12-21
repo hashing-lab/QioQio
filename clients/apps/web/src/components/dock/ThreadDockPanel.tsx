@@ -34,6 +34,7 @@ export interface ThreadDockPanelProps {
   onEmpty?: () => void;
   fileExpanded?: boolean;
   onFileExpandedChange?: (expanded: boolean) => void;
+  onReferenceFile?: (relativePath: string) => void;
 }
 
 export function ThreadDockPanel({
@@ -46,6 +47,7 @@ export function ThreadDockPanel({
   onEmpty,
   fileExpanded,
   onFileExpandedChange,
+  onReferenceFile,
 }: ThreadDockPanelProps) {
   const { t } = useUiPrefs();
   const [tab, setTab] = useState<DockTabId | null>("diff");
@@ -157,6 +159,12 @@ export function ThreadDockPanel({
             const active = tab === item.id;
             return (
               <div key={item.id}
+                onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+                onAuxClick={(event) => {
+                  if (event.button !== 1) return;
+                  event.preventDefault();
+                  closeSection(id);
+                }}
                 className={`flex shrink-0 items-center gap-0.5 rounded-[var(--qio-radius-sm)] transition-colors ${active ? "bg-[var(--qio-selection)] text-[var(--qio-text)]" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"}`}
               >
                 <button
@@ -165,12 +173,6 @@ export function ThreadDockPanel({
                   aria-label={item.label}
                   aria-pressed={active}
                   onClick={() => { setAddOpen(false); selectSection(item.id); }}
-                  onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
-                  onAuxClick={(event) => {
-                    if (event.button !== 1) return;
-                    event.preventDefault();
-                    closeSection(id);
-                  }}
                   className={`inline-flex items-center gap-1 rounded-[var(--qio-radius-sm)] py-1 pl-2 pr-0.5 [@media(pointer:coarse)]:min-h-11 cursor-pointer ${shellIconFocus}`}
                 >
                   {item.id === "diff" || item.id === "files" ? <ShellIcon icon={Icon} /> : <Icon aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />}
@@ -242,6 +244,7 @@ export function ThreadDockPanel({
               onRememberTabs={rememberTabs}
               fileExpanded={fileExpanded}
               onFileExpandedChange={onFileExpandedChange}
+              onReferenceFile={onReferenceFile}
             />
           </div>
         )}

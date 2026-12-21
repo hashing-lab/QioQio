@@ -81,3 +81,13 @@ it("groups existing desktop settings and hides groups without matching entries",
   expect(within(screen.getByRole("region", { name: "运行" }))
     .getByRole("button", { name: "系统与设备" })).toBeVisible();
 });
+
+it("finds general settings using preference and appearance names across languages", () => {
+  fixture();
+  const search = screen.getByRole("searchbox");
+  for (const value of ["Preferences", "偏好设置", "Appearance", "外观"]) {
+    fireEvent.change(search, { target: { value } });
+    expect(screen.getByRole("button", { name: "通用" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "模型" })).not.toBeInTheDocument();
+  }
+});

@@ -10,9 +10,10 @@ export interface DesktopInspectorProps {
   visible?: boolean;
   fileExpanded?: boolean;
   onFileExpandedChange?: (expanded: boolean) => void;
+  onReferenceFile?: (relativePath: string) => void;
 }
 
-export function DesktopInspector({ snapshot, dock, role, onClose, visible = true, fileExpanded, onFileExpandedChange }: DesktopInspectorProps) {
+export function DesktopInspector({ snapshot, dock, role, onClose, visible = true, fileExpanded, onFileExpandedChange, onReferenceFile }: DesktopInspectorProps) {
   return (
     <aside
       hidden={!visible}
@@ -24,7 +25,7 @@ export function DesktopInspector({ snapshot, dock, role, onClose, visible = true
         onFileExpandedChange?.(false);
       }}
     >
-      <ThreadDockPanel snapshot={snapshot} dock={dock} role={role} onClose={onClose} onEmpty={onClose} visible={visible} fileExpanded={fileExpanded} onFileExpandedChange={onFileExpandedChange} />
+      <ThreadDockPanel snapshot={snapshot} dock={dock} role={role} onClose={onClose} onEmpty={onClose} visible={visible} fileExpanded={fileExpanded} onFileExpandedChange={onFileExpandedChange} onReferenceFile={onReferenceFile} />
     </aside>
   );
 }
