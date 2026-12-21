@@ -73,6 +73,7 @@ export function DesktopSidebar({
   const [onlyPending, setOnlyPending] = useState(false);
   const [sortBy, setSortBy] = useState<"recent" | "title">("recent");
   const [foldedProjects, setFoldedProjects] = useState<Set<string>>(() => new Set());
+  const [pinnedOpen, setPinnedOpen] = useState(true);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -128,7 +129,7 @@ export function DesktopSidebar({
 
   // Use the rendered order, not the server collection order: pinned rows
   // appear first and project groups can reorder otherwise adjacent rows.
-  const visibleThreadIds = pinnedList.concat(grouped.flatMap(([name, items]) => foldedProjects.has(name) ? [] : items)).map(({ id }) => id);
+  const visibleThreadIds = (pinnedOpen ? pinnedList : []).concat(grouped.flatMap(([name, items]) => foldedProjects.has(name) ? [] : items)).map(({ id }) => id);
   const selectionScope = JSON.stringify([canInteract, activeThreadId, visibleThreadIds]);
   const currentRange = range?.scope === selectionScope ? range : null;
   useEffect(() => {
@@ -621,11 +622,26 @@ export function DesktopSidebar({
       >
         {pinnedList.length > 0 && (
           <div className="space-y-0.5">
-            <div className="px-2 py-1 flex items-center gap-1.5 text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)]">
-              <Pin className="w-3 h-3 shrink-0 opacity-80" />
-              <span>{t("Pinned", "已置顶")}</span>
+            <button
+              type="button"
+              aria-label={t("Pinned", "已置顶")}
+              aria-expanded={pinnedOpen}
+              aria-controls={`${sidebarId}-pinned`}
+              onClick={() => setPinnedOpen((open) => !open)}
+              className={`flex w-full min-w-0 items-center justify-between gap-1.5 rounded-[var(--qio-radius-sm)] px-2 py-1 text-left text-[var(--qio-font-micro)] font-medium text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] cursor-pointer ${shellIconFocus}`}
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <Pin aria-hidden="true" className="size-3 shrink-0 opacity-80" />
+                <span className="truncate">{t("Pinned", "已置顶")}</span>
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-1">
+                <span className="font-mono">{pinnedList.length}</span>
+                {pinnedOpen ? <ChevronDown aria-hidden="true" className="size-3" /> : <ChevronRight aria-hidden="true" className="size-3" />}
+              </span>
+            </button>
+            <div id={`${sidebarId}-pinned`} hidden={!pinnedOpen} className="space-y-0.5">
+              {pinnedOpen && pinnedList.map(renderRow)}
             </div>
-            {pinnedList.map(renderRow)}
           </div>
         )}
 

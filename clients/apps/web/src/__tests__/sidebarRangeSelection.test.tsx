@@ -270,3 +270,22 @@ it("does not submit or cancel an inline rename during Chinese IME preedit", () =
   fireEvent.keyDown(field, { key: "Enter" });
   expect(onUpdateThreadMeta).toHaveBeenCalledExactlyOnceWith("p", { title: "新的会话名称" });
 });
+
+it("folds pinned conversations without including them in a visible Shift range", () => {
+  const { onSelectThread } = fixture();
+  const pinned = screen.getByRole("button", { name: "Pinned" });
+  pinned.focus();
+  fireEvent.click(pinned);
+  expect(pinned).toHaveFocus();
+  expect(pinned).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("button", { name: "Pinned conversation" })).toBeNull();
+  // With the current pinned conversation hidden, the first visible Shift click anchors the range.
+  selectThrough("Zeta notes");
+  selectThrough("Alpha notes");
+  expect(screen.getByRole("status")).toHaveTextContent("3 selected");
+  expect(onSelectThread).not.toHaveBeenCalled();
+  fireEvent.click(pinned);
+  expect(pinned).toHaveAttribute("aria-expanded", "true");
+  expect(row("Pinned conversation")).toBeVisible();
+  expect(screen.queryByRole("status")).toBeNull();
+});
