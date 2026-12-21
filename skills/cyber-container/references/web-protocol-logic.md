@@ -2,6 +2,16 @@
 
 Use this Stage-3 reference when auditing web applications, APIs, auth/session layers, reverse-proxy chains, JS/SSR stacks, GraphQL, WebSockets, or client/admin-bot boundaries.
 
+## 0. First-60s Fingerprinting & White-Box Audit Sequence
+- **Identify exact product/framework & version BEFORE guessing**:
+  - Combine HTTP headers, `<title>`/`<meta name="generator">`, favicon hash (`httpx -td -title -server -favicon -silent`, `observer_ward`, `whatweb`), and static frontend/API assets via `spa-recon` (`spa-recon <local_dir> --json` or `spa-recon <url> --fetch --timeout 10 --json` to extract all JS/Vite/Webpack chunks, SourceMaps, OpenAPI/Swagger paths, GraphQL operations, and custom auth headers).
+  - Whenever exact component/dependency names and versions appear (in banners, HTML/JS comments, `package.json`, `composer.json`, `requirements.txt`, `go.mod`, `pom.xml`, `Gemfile.lock`), immediately cross-check `kb-search --title "<name>"`, `grype db search <stem>`, and `searchsploit` to confirm whether an upstream version-specific bug or known configuration boundary applies before spending rounds on blind probing.
+- **Structured white-box code audit order (once source/config is available)**:
+  1. **Entrypoint & Route Map**: enumerate every HTTP route, RPC/GraphQL resolver, webhook/callback, and static/proxy rewrite rule (including reverse-proxy `location`/`alias` blocks).
+  2. **Middleware Order**: trace exact middleware execution order (auth, CSRF, tenant resolution, body parser, path normalizer, rate limiter) and check for unprotected routes, method mismatches, or normalization gaps between proxy and app.
+  3. **AuthN & AuthZ Gates**: verify per-handler authentication, role checks, object/tenant ownership (`BOLA`/`IDOR`), and mass-assignment field allowlists.
+  4. **Sensitive Sinks**: trace untrusted inputs from validated routes into file/archive writes, template/expression evaluators, document/SVG/PDF/diagram renderers, outbound URL fetchers, deserializers, DB queries, and subprocess wrappers.
+
 ## 1. Session Tokens & Signature Verification
 - **Token entropy**: Verify session IDs and one-time tokens come from a CSPRNG, never plain PRNGs, predictable counters, or timestamp concatenations.
 - **JWT / signed token validation**:
