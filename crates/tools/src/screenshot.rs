@@ -509,8 +509,18 @@ async fn capture_desktop(active_window: bool, out_path: &Path) -> Result<Capture
         }
         attempts.push((
             "spectacle",
+            vec!["-b".into(), "-n".into(), "-m".into(), "-o".into(), out.clone()],
+            "screen",
+        ));
+        attempts.push((
+            "spectacle",
             vec!["-b".into(), "-n".into(), "-f".into(), "-o".into(), out.clone()],
             "screen",
+        ));
+        attempts.push((
+            "spectacle",
+            vec!["-b".into(), "-n".into(), "-a".into(), "-o".into(), out.clone()],
+            "window",
         ));
         attempts.push((
             "gnome-screenshot",

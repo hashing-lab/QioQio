@@ -711,6 +711,9 @@ pub struct DesktopStore {
     pub acp_probe_errors: HashMap<AgentBackend, String>,
     /// Test-only guard preventing background ACP subprocess probes during headless UI tests.
     pub disable_auto_acp_probe: bool,
+    /// Test-only guard switching Feedback screenshot capture to an instant local PNG fixture
+    /// during headless UI tests (always `false` in live windows, even with `QIOQIO_DEV_MOCK=1`).
+    pub mock_feedback_capture: bool,
     pub toasts: Vec<ToastMessage>,
 
     // Developer Panel & Simulator controls

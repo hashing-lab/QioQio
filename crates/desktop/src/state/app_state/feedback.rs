@@ -14,14 +14,15 @@ pub const FEEDBACK_MAX_ATTACHMENTS: usize = 10;
 
 const DESKTOP_CAPTURE_TIMEOUT_SECS: u64 = 15;
 
-/// Minimal valid 1x1 PNG used by mock/headless capture mode so UI tests verify the
-/// full capture -> thumbnail -> lightbox -> submit flow offline with zero OS tools.
+/// Minimal valid opaque 4x4 PNG used ONLY by headless UI tests (`mock_feedback_capture = true`)
+/// so automated tests verify capture -> thumbnail -> lightbox -> submit offline with zero OS tools.
 const MOCK_CAPTURE_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-    0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
-    0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
-    0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00, 0x00, 0xA9,
+    0xF1, 0x9E, 0x7E, 0x00, 0x00, 0x00, 0x15, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x34,
+    0xCA, 0x5D, 0xF0, 0x9F, 0x01, 0x09, 0x30, 0x31, 0xA0, 0x01, 0xC2, 0x02, 0x00, 0x92, 0xE4,
+    0x02, 0x46, 0xFA, 0xC0, 0xFC, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -338,9 +339,10 @@ impl AppState {
         );
         let out_path = shot_dir.join(filename);
 
-        // In dev mock mode or headless tests, write a valid local PNG synchronously so UI
-        // tests and mock flows work deterministically without invoking external OS tools.
-        if self.store.dev_mock_mode || DesktopConfig::dev_mock_enabled() {
+        // Only use the deterministic mock PNG fixture inside headless UI tests where
+        // `mock_feedback_capture` is explicitly enabled; real GUI windows (including those
+        // launched with `QIOQIO_DEV_MOCK=1`) must always invoke real OS screen capture.
+        if self.store.mock_feedback_capture {
             self.store.feedback_modal.add_menu_open = false;
             if let Err(err) = std::fs::create_dir_all(&shot_dir)
                 .and_then(|()| std::fs::write(&out_path, MOCK_CAPTURE_PNG))
@@ -423,7 +425,12 @@ fn binary_exists(name: &str) -> bool {
 
 fn is_valid_png(bytes: &[u8]) -> bool {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    bytes.len() >= 24 && &bytes[0..8] == SIG && &bytes[12..16] == b"IHDR"
+    if bytes.len() < 24 || &bytes[0..8] != SIG || &bytes[12..16] != b"IHDR" {
+        return false;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    w >= 2 && h >= 2
 }
 
 async fn run_shot_cmd(program: &str, args: &[String], out_path: &Path) -> Result<(), String> {
@@ -501,11 +508,22 @@ async fn capture_desktop_png(out_path: &Path) -> Result<(), String> {
         if is_wayland {
             attempts.push(("grim", vec![out.clone()]));
         }
+        // Prefer current screen (`-m`) on KDE Spectacle: matches "Capture current screen",
+        // avoids giant multi-monitor panoramas, and works on virtual Wayland displays where `-f` fails.
+        attempts.push((
+            "spectacle",
+            vec!["-b".into(), "-n".into(), "-m".into(), "-o".into(), out.clone()],
+        ));
         attempts.push((
             "spectacle",
             vec!["-b".into(), "-n".into(), "-f".into(), "-o".into(), out.clone()],
         ));
+        attempts.push((
+            "spectacle",
+            vec!["-b".into(), "-n".into(), "-a".into(), "-o".into(), out.clone()],
+        ));
         attempts.push(("gnome-screenshot", vec!["-f".into(), out.clone()]));
+        attempts.push(("gnome-screenshot", vec!["-w".into(), "-f".into(), out.clone()]));
         attempts.push(("scrot", vec![out.clone()]));
         attempts.push(("maim", vec![out.clone()]));
         attempts.push(("import", vec!["-window".into(), "root".into(), out]));
@@ -596,5 +614,22 @@ mod tests {
         assert!(store.feedback_modal.error.is_some());
         assert!(store.feedback_modal.open);
         assert!(store.submitted_feedback.is_empty());
+    }
+
+    #[test]
+    fn live_store_defaults_to_real_screenshot_capture_and_png_validation_checks_dimensions() {
+        let store = test_store();
+        assert!(
+            !store.mock_feedback_capture,
+            "live windows must default to real OS screenshot capture even when dev_mock_mode is on"
+        );
+        assert!(is_valid_png(MOCK_CAPTURE_PNG));
+        // Reject tiny 1x1 PNG placeholder or corrupt bytes.
+        let tiny_1x1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        assert!(!is_valid_png(tiny_1x1));
+        assert!(!is_valid_png(b"not a png"));
     }
 }

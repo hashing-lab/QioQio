@@ -472,6 +472,7 @@ impl DesktopStore {
             acp_probe_in_flight: std::collections::HashSet::new(),
             acp_probe_errors: HashMap::new(),
             disable_auto_acp_probe: false,
+            mock_feedback_capture: false,
             toasts: Vec::new(),
             sim_generation: 1,
             sim_paused: false,
