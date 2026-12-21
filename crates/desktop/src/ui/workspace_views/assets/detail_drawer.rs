@@ -153,7 +153,12 @@ fn render_link_row(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(badge_pill(link.state.as_str(), state_fg, state_bg, pal))
+                        .child(badge_pill(
+                            super::graph_view::link_state_label(link.state, locale),
+                            state_fg,
+                            state_bg,
+                            pal,
+                        ))
                         .child(
                             icon_button(
                                 ElementId::Name(format!("{id_prefix}-del-{}", link.id).into()),

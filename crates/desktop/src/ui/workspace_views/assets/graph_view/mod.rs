@@ -13,7 +13,8 @@ use qioqio_assets::{AssetLink, LinkState};
 use super::super::*;
 use super::badge_pill;
 use crate::state::AssetGraphSubView;
-use layout::{link_state_colors, link_state_label};
+pub(super) use layout::link_state_label;
+use layout::link_state_colors;
 
 fn render_selected_edge_inspector(
     app_state: &Entity<AppState>,

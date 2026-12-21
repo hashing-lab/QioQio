@@ -58,8 +58,8 @@ impl AssetGraphSubView {
 
 pub const ASSET_GRAPH_NODE_W: f32 = 192.0;
 pub const ASSET_GRAPH_NODE_H: f32 = 72.0;
-pub const ASSET_GRAPH_COL_GAP: f32 = 76.0;
-pub const ASSET_GRAPH_ROW_GAP: f32 = 30.0;
+pub const ASSET_GRAPH_COL_GAP: f32 = 120.0;
+pub const ASSET_GRAPH_ROW_GAP: f32 = 38.0;
 pub const ASSET_GRAPH_ORIGIN_X: f32 = 16.0;
 pub const ASSET_GRAPH_ORIGIN_Y: f32 = 38.0;
 
@@ -106,7 +106,7 @@ impl Default for AssetSpaceState {
             graph_subview: AssetGraphSubView::Topology,
             graph_pan: (32.0, 36.0),
             graph_zoom: 1.0,
-            graph_viewport_size: (760.0, 460.0),
+            graph_viewport_size: (760.0, 420.0),
             graph_node_offsets: HashMap::new(),
             graph_drag: GraphDragState::Idle,
             graph_hovered_node: None,

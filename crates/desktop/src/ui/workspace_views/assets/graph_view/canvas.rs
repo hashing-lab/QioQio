@@ -883,92 +883,7 @@ pub(super) fn render_topology_canvas(
                             band.count
                         ))
                 }))
-                // Layer 1b: Opaque-backed centered edge midpoint pills (clickable for inline Edge Inspector)
-                .children(edge_labels.into_iter().map(
-                    |EdgeLabelItem {
-                         edge,
-                         mid_world,
-                         on_path,
-                         is_selected,
-                         dimmed,
-                     }| {
-                            let scr = world_to_screen(mid_world, pan, zoom);
-                            let (fg, bg) = link_state_colors(edge.state, &pal);
-                            let edge_id_click = edge.id.clone();
-                            let st_edge = app_state.clone();
-                            let text = if compact_nodes {
-                                edge.rel.clone()
-                            } else {
-                                format!(
-                                    "{} · {}",
-                                    edge.rel,
-                                    link_state_label(edge.state, locale)
-                                )
-                            };
-                            let est_w = (text.chars().count() as f32 * 6.4 + 14.0).clamp(44.0, 170.0);
-                            let pill_fg = if on_path {
-                                pal.success
-                            } else if is_selected {
-                                pal.accent
-                            } else {
-                                fg
-                            };
-                            let pill_bg = if on_path {
-                                pal.success_soft
-                            } else if is_selected {
-                                pal.accent_soft
-                            } else {
-                                bg
-                            };
-
-                            div()
-                                .id(ElementId::Name(format!("asset-canvas-edge-{}", edge.id).into()))
-                                .absolute()
-                                .left(px(scr.0 - est_w * 0.5))
-                                .top(px(scr.1 - 10.0))
-                                .rounded_sm()
-                                .bg(pal.bg_surface)
-                                .when(dimmed, |lbl| lbl.opacity(0.32))
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let id = edge_id_click.clone();
-                                    st_edge.update(cx, |s, cx| {
-                                        s.store.assets.graph_selected_link_id =
-                                            if s.store.assets.graph_selected_link_id.as_deref()
-                                                == Some(id.as_str())
-                                            {
-                                                None
-                                            } else {
-                                                Some(id)
-                                            };
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .bg(pill_bg)
-                                        .border_1()
-                                        .border_color(if on_path || is_selected {
-                                            pill_fg
-                                        } else {
-                                            pill_fg.opacity(0.55)
-                                        })
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pill_fg)
-                                        .whitespace_nowrap()
-                                        .child(text),
-                                )
-                                .test_support()
-                        }),
-                )
-                // Layer 1c: Interactive draggable native GPUI asset node cards
+                // Layer 1b: Interactive draggable native GPUI asset node cards
                 .children(graph.nodes.iter().filter_map(|node| {
                     let world = *positions.get(&node.id)?;
                     let scr = world_to_screen(world, pan, zoom);
@@ -1192,6 +1107,133 @@ pub(super) fn render_topology_canvas(
                             .test_support(),
                     )
                 }))
+                // Layer 1c: Collision-deconflicted opaque-backed edge midpoint pills (above curves & nodes)
+                .children({
+                    let mut ordered_labels = edge_labels;
+                    ordered_labels.sort_by_key(|item| {
+                        let prio = if item.is_selected {
+                            0u8
+                        } else if item.on_path {
+                            1u8
+                        } else if !item.dimmed {
+                            2u8
+                        } else {
+                            3u8
+                        };
+                        (prio, item.edge.id.clone())
+                    });
+                    let mut placed: Vec<(f32, f32, f32)> = Vec::with_capacity(ordered_labels.len());
+                    ordered_labels
+                        .into_iter()
+                        .map(
+                            move |EdgeLabelItem {
+                                      edge,
+                                      mid_world,
+                                      on_path,
+                                      is_selected,
+                                      dimmed,
+                                  }| {
+                                let base_scr = world_to_screen(mid_world, pan, zoom);
+                                let (fg, bg) = link_state_colors(edge.state, &pal);
+                                let edge_id_click = edge.id.clone();
+                                let st_edge = app_state.clone();
+                                let text = edge.rel.clone();
+                                let est_w =
+                                    (text.chars().count() as f32 * 6.6 + 24.0).clamp(48.0, 148.0);
+                                let mut cy = base_scr.1;
+                                let candidates = [0.0_f32, -22.0, 22.0, -44.0, 44.0, -66.0, 66.0];
+                                for dy in candidates {
+                                    let try_y = base_scr.1 + dy;
+                                    let collides = placed.iter().any(|(px_c, py_c, pw)| {
+                                        (base_scr.0 - *px_c).abs() < (est_w + *pw) * 0.5 + 6.0
+                                            && (try_y - *py_c).abs() < 21.0
+                                    });
+                                    if !collides {
+                                        cy = try_y;
+                                        break;
+                                    }
+                                }
+                                placed.push((base_scr.0, cy, est_w));
+
+                                let pill_fg = if on_path {
+                                    pal.success
+                                } else if is_selected {
+                                    pal.accent
+                                } else {
+                                    fg
+                                };
+                                let pill_bg = if on_path {
+                                    pal.success_soft
+                                } else if is_selected {
+                                    pal.accent_soft
+                                } else {
+                                    bg
+                                };
+
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("asset-canvas-edge-{}", edge.id).into(),
+                                    ))
+                                    .absolute()
+                                    .left(px(base_scr.0 - est_w * 0.5))
+                                    .top(px(cy - 10.0))
+                                    .rounded_sm()
+                                    .bg(pal.bg_surface)
+                                    .when(dimmed, |lbl| lbl.opacity(0.45))
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let id = edge_id_click.clone();
+                                        st_edge.update(cx, |s, cx| {
+                                            s.store.assets.graph_selected_link_id =
+                                                if s.store.assets.graph_selected_link_id.as_deref()
+                                                    == Some(id.as_str())
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(id)
+                                                };
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_1p5()
+                                            .py(px(1.5))
+                                            .rounded_sm()
+                                            .bg(pill_bg)
+                                            .border_1()
+                                            .border_color(if on_path || is_selected {
+                                                pill_fg
+                                            } else {
+                                                pill_fg.opacity(0.55)
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(pill_fg),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(pal.mono_font_family)
+                                                    .text_size(pal.fonts.micro)
+                                                    .text_color(pill_fg)
+                                                    .whitespace_nowrap()
+                                                    .child(text),
+                                            ),
+                                    )
+                                    .test_support()
+                            },
+                        )
+                        .collect::<Vec<_>>()
+                })
                 .test_support(),
         )
         .test_support()

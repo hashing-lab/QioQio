@@ -56,7 +56,10 @@ pub(super) fn link_state_colors(state: LinkState, pal: &DesktopPalette) -> (Hsla
     }
 }
 
-pub(super) fn link_state_label(state: LinkState, locale: Locale) -> &'static str {
+pub(in crate::ui::workspace_views::assets) fn link_state_label(
+    state: LinkState,
+    locale: Locale,
+) -> &'static str {
     match state {
         LinkState::Verified => tr(locale, "Verified", "已验证"),
         LinkState::Discovered => tr(locale, "Discovered", "已发现"),

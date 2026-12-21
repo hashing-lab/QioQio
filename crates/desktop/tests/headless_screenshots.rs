@@ -3701,7 +3701,7 @@ fn capture_headless_showcase_screenshots() {
             h.cx.advance_clock(Duration::from_millis(260));
             h.update_store(|s| {
                 s.runtime_consistency = None;
-                s.assets.graph_viewport_size = (760.0, 560.0);
+                s.assets.graph_viewport_size = (760.0, 390.0);
                 s.assets.fit_graph_layout();
             });
             h.capture_png(&out_dir.join(format!("assets_graph_{suffix}.png")));
