@@ -57,18 +57,20 @@ export function ConversationConfirmation({
           cancel();
         }
       }}
-      className="m-auto w-[calc(100%_-_2rem)] max-w-sm max-h-[calc(100dvh_-_2rem)] overflow-y-auto rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] p-4 text-[var(--qio-text)] shadow-[var(--qio-shadow-elevated)] backdrop:bg-black/45"
+      className="m-auto w-[calc(100%_-_2rem)] max-w-sm max-h-[calc(100dvh_-_2rem)] overflow-hidden open:flex flex-col rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] p-4 text-[var(--qio-text)] shadow-[var(--qio-shadow-elevated)] backdrop:bg-black/45"
     >
-      <h2 id={titleId} className="text-[var(--qio-font-sm)] font-semibold">
-        {headline}
-      </h2>
-      {subject && (
-        <p className="mt-2 break-words text-[var(--qio-font-sm)] font-medium">{subject}</p>
-      )}
-      <p id={descriptionId} className="mt-2 text-[var(--qio-font-xs)] text-[var(--qio-secondary)]">
-        {description}
-      </p>
-      <div className="mt-4 flex flex-wrap justify-end gap-2">
+      <div className="min-h-0 overflow-y-auto overscroll-y-contain qio-scrollbar">
+        <h2 id={titleId} className="text-[var(--qio-font-sm)] font-semibold">
+          {headline}
+        </h2>
+        {subject && (
+          <p className="mt-2 break-words text-[var(--qio-font-sm)] font-medium">{subject}</p>
+        )}
+        <p id={descriptionId} className="mt-2 text-[var(--qio-font-xs)] text-[var(--qio-secondary)]">
+          {description}
+        </p>
+      </div>
+      <div className="mt-4 flex shrink-0 flex-wrap justify-end gap-2">
         <button
           ref={cancelRef}
           type="button"

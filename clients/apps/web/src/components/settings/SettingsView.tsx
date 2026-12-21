@@ -72,7 +72,7 @@ export function SettingsView({
   const sectionKeywords: Record<WebSettingsTab, string> = {
     preferences: "general preferences appearance theme language layout 通用 偏好设置 外观 主题 语言 布局",
     models: "models providers 模型 供应商",
-    extensions: "extensions integrations 扩展 集成",
+    extensions: "extensions integrations agents skills 扩展 集成 智能体 技能",
     modules: "modules plugins 模块 插件",
     system: "system runtime devices environment 系统 运行 设备 环境 自检",
   };

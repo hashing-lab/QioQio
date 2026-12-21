@@ -8,7 +8,7 @@ vi.mock("../hooks/useThemeAndLocale", () => ({
   WEB_THEME_OPTIONS: [],
 }));
 vi.mock("../components/shared/ThreadRowMenu", () => ({
-  ThreadRowMenu: () => <button type="button">Single conversation actions</button>,
+  ThreadRowMenu: ({ onStartRename }: { onStartRename: () => void }) => <button type="button" onClick={onStartRename}>Single conversation actions</button>,
 }));
 vi.mock("../components/ui/BrandMark", () => ({ QioQioWordmark: () => null }));
 vi.mock("../components/ui/FloatingMenu", () => ({
@@ -255,4 +255,18 @@ it("folds individual project groups and excludes hidden rows from Shift selectio
   expect(screen.queryByRole("status")).toBeNull();
   expect(onSelectThread).not.toHaveBeenCalled();
   expect(onUpdateThreadMeta).not.toHaveBeenCalled();
+});
+
+it("does not submit or cancel an inline rename during Chinese IME preedit", () => {
+  const { onUpdateThreadMeta } = fixture();
+  fireEvent.click(screen.getAllByRole("button", { name: "Single conversation actions" })[0]!);
+  const field = screen.getByRole("textbox");
+  fireEvent.change(field, { target: { value: "新的会话名称" } });
+  fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+  expect(onUpdateThreadMeta).not.toHaveBeenCalled();
+  expect(field).toHaveFocus();
+  fireEvent.keyDown(field, { key: "Escape", keyCode: 229 });
+  expect(field).toHaveValue("新的会话名称");
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(onUpdateThreadMeta).toHaveBeenCalledExactlyOnceWith("p", { title: "新的会话名称" });
 });

@@ -134,12 +134,14 @@ pub fn build_room_target_popover(
             render_agent_runtime_icon(m.backend, palette.controls.icon_sm, &palette)
                 .into_any_element()
         });
-        let tip = tr(
-            locale,
-            "Default recipient when no @handle is mentioned",
-            "未 @ 指定成员时的默认路由目标",
-        )
-        .to_owned();
+        let tip = format!(
+            "{label} · {}",
+            tr(
+                locale,
+                "Default recipient when no member is mentioned",
+                "未 @ 指定成员时的默认接收人",
+            )
+        );
         (label, leading, accent, tip)
     };
 
@@ -153,6 +155,7 @@ pub fn build_room_target_popover(
         Some(px(164.0)),
         &palette,
     )
+    .accessibility_label(trigger_tip.clone())
     .tooltip(trigger_tip);
 
     let app = app_state.clone();

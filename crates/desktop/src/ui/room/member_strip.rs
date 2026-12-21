@@ -192,6 +192,8 @@ pub fn render_member_strip(
     let tid_add = thread_id.clone();
     let add_tip = tr(locale, "Add collaborator", "添加协作成员");
 
+    let roster_label = format!("{} {}", tr(locale, "Members", "成员"), participants.len());
+
     let pills = participants
         .into_iter()
         .zip(runtime_states)
@@ -232,8 +234,12 @@ pub fn render_member_strip(
                 };
                 lines.push(status_line);
                 if member.is_lead {
-                    lines.push(tr(locale, "Room Lead (default target)", "房间 Lead（默认路由）").to_owned());
-                } else if is_ro {
+                    lines.push(tr(locale, "Room lead", "群聊主持人").to_owned());
+                }
+                if is_default {
+                    lines.push(tr(locale, "Default recipient", "默认接收成员").to_owned());
+                }
+                if is_ro {
                     lines.push(tr(locale, "Read-only (Native)", "只读模式（原生）").to_owned());
                 }
                 lines.push(
@@ -314,6 +320,9 @@ pub fn render_member_strip(
                 ))
                 .child(
                     inline_label(format!("@{}", member.handle), palette.fonts.xs, palette)
+                        .min_w_0()
+                        .max_w(px(128.0))
+                        .truncate()
                         .font_weight(if is_selected || member.is_lead {
                             FontWeight::SEMIBOLD
                         } else {
@@ -341,6 +350,13 @@ pub fn render_member_strip(
                         Icon::new(LucideIcon::Crown)
                             .size(palette.icon(11.0))
                             .text_color(palette.warning),
+                    )
+                })
+                .when(is_default, |pill| {
+                    pill.child(
+                        Icon::new(LucideIcon::AtSign)
+                            .size(palette.icon(11.0))
+                            .text_color(palette.accent),
                     )
                 })
                 .when(is_ro, |pill| {
@@ -405,6 +421,11 @@ pub fn render_member_strip(
         .bg(palette.bg_canvas)
         .border_b_1()
         .border_color(palette.border_subtle)
+        .child(
+            inline_label(roster_label, palette.fonts.micro, palette)
+                .flex_shrink_0()
+                .text_color(palette.text_muted),
+        )
         .child(
             h_flex()
                 .id("room-member-strip-scroll")

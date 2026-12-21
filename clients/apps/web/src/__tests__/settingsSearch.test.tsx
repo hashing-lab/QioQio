@@ -91,3 +91,15 @@ it("finds general settings using preference and appearance names across language
     expect(screen.queryByRole("button", { name: "模型" })).not.toBeInTheDocument();
   }
 });
+
+it("finds Extensions when searching for the agents or skills shown inside it", () => {
+  fixture();
+  const search = screen.getByRole("searchbox");
+  for (const value of ["Agents", "智能体", "Skills", "技能"]) {
+    fireEvent.change(search, { target: { value } });
+    expect(screen.getByRole("button", { name: "扩展" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "模型" })).not.toBeInTheDocument();
+  }
+  fireEvent.click(screen.getByRole("button", { name: "扩展" }));
+  expect(screen.getByRole("heading", { name: "扩展" })).toBeVisible();
+});

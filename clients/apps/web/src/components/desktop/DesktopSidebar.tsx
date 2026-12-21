@@ -249,8 +249,12 @@ export function DesktopSidebar({
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (e.key !== "Enter" && e.key !== "Escape") return;
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              e.preventDefault();
               if (e.key === "Enter") commitRename(thread.id);
-              if (e.key === "Escape") setRenamingId(null);
+              else setRenamingId(null);
             }}
             className="flex-1 min-w-0 bg-transparent text-[var(--qio-font-xs)] text-[var(--qio-text)] focus:outline-none"
           />
