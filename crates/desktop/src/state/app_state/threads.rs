@@ -175,29 +175,27 @@ impl DesktopStore {
         Some(snap)
     }
 
-    /// Returns the effective local on-disk working directory for the active thread:
+    /// Returns the effective local on-disk working directory for `thread_id`:
     /// - For `"No Project"` (`NO_PROJECT_ID`) local sessions: isolated per-session directory
     ///   `~/.qioqio/workspaces/<thread_id>/`.
-    /// - For isolated Git Worktree sessions: the linked worktree path.
-    /// - For local projects: the project's root directory (returns `None` for remote SSH projects).
+    /// - For isolated Git Worktree sessions: the existing linked worktree path.
+    /// - For local projects: the tilde-expanded existing project root directory
+    ///   (returns `None` for remote SSH projects or non-existent mock/preset paths).
     #[must_use]
-    pub fn active_workdir(&self) -> Option<PathBuf> {
-        if let Some(thread) = self.active_thread()
-            && thread.project_id == NO_PROJECT_ID
-        {
+    pub fn workdir_for_thread(&self, thread_id: &str) -> Option<PathBuf> {
+        let thread = self.threads.iter().find(|t| t.id == thread_id)?;
+        if thread.project_id == NO_PROJECT_ID {
             if self.draft_execution_location == ExecutionLocationKind::RemoteSsh {
                 return None;
             }
             return Some(DesktopConfig::session_scratch_dir(&thread.id));
         }
-        let project = self.active_project()?;
+        let project = self.projects.iter().find(|p| p.id == thread.project_id)?;
         if project.is_remote() {
             return None;
         }
         let project_root = resolve_existing_dir(&project.root_path);
-        if let Some(WorkspaceStrategy::Worktree { path, .. }) =
-            self.active_thread().map(|t| &t.workspace_strategy)
-        {
+        if let WorkspaceStrategy::Worktree { path, .. } = &thread.workspace_strategy {
             if let Some(abs) = resolve_existing_dir(path) {
                 return Some(abs);
             }
@@ -209,6 +207,20 @@ impl DesktopStore {
             }
         }
         project_root
+    }
+
+    /// Returns the effective local on-disk working directory for the active thread (or active
+    /// project when no thread is selected yet).
+    #[must_use]
+    pub fn active_workdir(&self) -> Option<PathBuf> {
+        if let Some(tid) = self.active_thread_id.as_deref() {
+            return self.workdir_for_thread(tid);
+        }
+        let project = self.active_project()?;
+        if project.is_remote() {
+            return None;
+        }
+        resolve_existing_dir(&project.root_path)
     }
 
     /// Synchronizes `draft_execution_location` and `draft_remote_host` from the currently active

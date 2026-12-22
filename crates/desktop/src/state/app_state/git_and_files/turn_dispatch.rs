@@ -426,16 +426,16 @@ impl AppState {
                                 .cloned()
                         })
                         .or_else(|| self.store.active_project().cloned());
-                    let workdir = target_project
-                        .as_ref()
-                        .map(|p| std::path::PathBuf::from(&p.root_path))
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .or_else(|| self.store.active_workdir())
+                    let workdir = self
+                        .store
+                        .workdir_for_thread(&thread_id)
                         .unwrap_or_else(|| {
                             DesktopConfig::ensure_session_scratch_dir(&thread_id)
                                 .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
                         });
-                    if !workdir.exists() {
+                    if !workdir.exists()
+                        && workdir == DesktopConfig::session_scratch_dir(&thread_id)
+                    {
                         let _ = std::fs::create_dir_all(&workdir);
                     }
                     let rt = self.store.runtime.clone();

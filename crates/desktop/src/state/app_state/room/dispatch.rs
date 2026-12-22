@@ -521,20 +521,14 @@ impl AppState {
                     .iter()
                     .find(|t| t.id == thread_id)
                     .cloned();
-                let target_project = target_thread
-                    .as_ref()
-                    .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id).cloned())
-                    .or_else(|| self.store.active_project().cloned());
-                let workdir = target_project
-                    .as_ref()
-                    .map(|p| PathBuf::from(&p.root_path))
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| self.store.active_workdir())
+                let workdir = self
+                    .store
+                    .workdir_for_thread(&thread_id)
                     .unwrap_or_else(|| {
                         DesktopConfig::ensure_session_scratch_dir(&thread_id)
                             .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
                     });
-                if !workdir.exists() {
+                if !workdir.exists() && workdir == DesktopConfig::session_scratch_dir(&thread_id) {
                     let _ = std::fs::create_dir_all(&workdir);
                 }
 

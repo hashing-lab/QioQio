@@ -393,8 +393,7 @@ impl DesktopStore {
             .projects
             .iter()
             .find(|p| p.id == self.threads[t_idx].project_id && !p.is_no_project_sentinel())
-            .map(|p| PathBuf::from(&p.root_path))
-            .filter(|p| p.is_dir());
+            .and_then(|p| crate::infra::git::resolve_existing_dir(&p.root_path));
         let qioqio_home = crate::infra::service::qioqio_home_dir();
         let Some(members) = BuiltInTeamPreset::resolve_members(
             preset_id,

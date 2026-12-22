@@ -2078,6 +2078,57 @@ fn create_project_from_modal_supports_non_git_local_and_remote_projects() {
     assert!(store.active_project().is_none_or(|p| !p.is_remote()));
 }
 
+#[test]
+fn workdir_for_thread_expands_tilde_respects_worktree_and_skips_missing_paths() {
+    let mut store = test_store();
+
+    // 1. Non-existent tilde preset path (like `~/workspace/qioqio-harness`) must NOT return a
+    //    literal relative `~` path and must NOT exist as a CWD-relative directory.
+    store.projects.push(Project {
+        id: "proj-missing-tilde".into(),
+        name: "missing-preset".into(),
+        root_path: "~/workspace/__qioqio_nonexistent_preset_repo__".into(),
+        default_branch: "main".into(),
+        git_remote: String::new(),
+        collapsed: false,
+        module_overrides: Default::default(),
+        module_option_overrides: Default::default(),
+        remote_host_id: None,
+    });
+    let tid_missing = store.create_thread(Some("proj-missing-tilde".into()), Some("check".into()));
+    assert!(
+        store.workdir_for_thread(&tid_missing).is_none(),
+        "non-existent ~/... project path must resolve to None rather than a literal ~ relative path"
+    );
+
+    // 2. Real local project with an isolated Git Worktree resolves to the worktree directory,
+    //    not the base project root.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let wt_dir = tmp.path().join("repo-wt");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    std::fs::create_dir_all(&wt_dir).expect("mkdir wt");
+    store.projects.push(Project {
+        id: "proj-real".into(),
+        name: "real-repo".into(),
+        root_path: repo_dir.display().to_string(),
+        default_branch: "main".into(),
+        git_remote: String::new(),
+        collapsed: false,
+        module_overrides: Default::default(),
+        module_option_overrides: Default::default(),
+        remote_host_id: None,
+    });
+    let tid_wt = store.create_thread(Some("proj-real".into()), Some("wt-thread".into()));
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid_wt) {
+        t.workspace_strategy = WorkspaceStrategy::Worktree {
+            branch: "feat/test".into(),
+            path: wt_dir.display().to_string(),
+        };
+    }
+    assert_eq!(store.workdir_for_thread(&tid_wt), Some(wt_dir));
+}
+
 
 #[test]
 fn cancelled_desktop_turn_persists_without_fabricating_tool_success() {
