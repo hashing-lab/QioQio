@@ -1,6 +1,6 @@
 import type { UseThreadDockResult } from "@qioqio/client-core";
-import { Layers, RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { Layers, RefreshCw, Search } from "lucide-react";
+import { useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 
 export interface BlackboardDockTabProps {
@@ -9,6 +9,7 @@ export interface BlackboardDockTabProps {
 
 export function BlackboardDockTab({ dock }: BlackboardDockTabProps) {
   const { t } = useUiPrefs();
+  const searchInput = useRef<HTMLInputElement>(null);
   const [filter, setFilter] = useState("");
   const q = filter.trim().toLowerCase();
   const entries = q
@@ -20,15 +21,20 @@ export function BlackboardDockTab({ dock }: BlackboardDockTabProps) {
       )
     : dock.blackboard;
 
+  const noMatches = entries.length === 0 && dock.blackboard.length > 0;
+  const EmptyIcon = noMatches ? Search : Layers;
+
   return (
     <div className="space-y-2.5 text-[var(--qio-font-xs)]">
       <div className="flex items-center gap-1.5">
         <input
+          ref={searchInput}
           type="search"
+          aria-label={t("Filter blackboard entries", "筛选黑板记录")}
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           placeholder={t("Filter blackboard keys…", "搜索黑板键或内容…")}
-          className="flex-1 h-7 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-raised)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
+          className="min-w-0 flex-1 h-7 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-raised)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
         />
         <button
           type="button"
@@ -42,8 +48,16 @@ export function BlackboardDockTab({ dock }: BlackboardDockTabProps) {
 
       {entries.length === 0 ? (
         <div className="py-10 text-center space-y-1.5 text-[var(--qio-muted)]">
-          <Layers className="w-5 h-5 mx-auto opacity-60" />
-          <div>{t("No blackboard entries yet.", "当前会话暂无状态黑板记录。")}</div>
+          <EmptyIcon aria-hidden="true" className="w-5 h-5 mx-auto opacity-60" />
+          <div role="status">{noMatches
+            ? t("No matching entries.", "没有匹配的黑板记录。")
+            : t("No blackboard entries yet.", "当前会话暂无状态黑板记录。")}</div>
+          {noMatches && (
+            <button type="button"
+              onClick={() => { setFilter(""); searchInput.current?.focus(); }}
+              className="h-7 px-2 rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+            >{t("Clear filter", "清除筛选")}</button>
+          )}
         </div>
       ) : (
         <div className="space-y-2">
