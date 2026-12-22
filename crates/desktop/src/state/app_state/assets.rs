@@ -93,6 +93,8 @@ pub struct AssetSpaceState {
     pub path_result: Option<AssetPathResult>,
     pub selected_asset_id: Option<String>,
     pub selected_detail: Option<AssetDetail>,
+    pub selected_asset_ids: HashSet<String>,
+    pub selection_anchor_id: Option<String>,
     pub editing_asset_id: Option<String>,
     pub global_dir_override: Option<PathBuf>,
     pub project_dir_override: Option<PathBuf>,
@@ -131,6 +133,8 @@ impl Default for AssetSpaceState {
             path_result: None,
             selected_asset_id: None,
             selected_detail: None,
+            selected_asset_ids: HashSet::new(),
+            selection_anchor_id: None,
             editing_asset_id: None,
             global_dir_override: None,
             project_dir_override: None,
@@ -336,6 +340,8 @@ impl DesktopStore {
     pub fn reset_assets_transient_selection(&mut self) {
         self.assets.selected_asset_id = None;
         self.assets.selected_detail = None;
+        self.assets.selected_asset_ids.clear();
+        self.assets.selection_anchor_id = None;
         self.assets.editing_asset_id = None;
         self.assets.creating_asset_open = false;
         self.assets.link_draft_open = false;
@@ -801,6 +807,19 @@ impl DesktopStore {
                     self.assets.path_source_id = None;
                     self.assets.path_result = None;
                 }
+                let valid_item_ids: HashSet<&str> =
+                    items.iter().map(|i| i.id.as_str()).collect();
+                self.assets
+                    .selected_asset_ids
+                    .retain(|id| valid_item_ids.contains(id.as_str()));
+                if self
+                    .assets
+                    .selection_anchor_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_item_ids.contains(id))
+                {
+                    self.assets.selection_anchor_id = None;
+                }
                 let keep_id = self
                     .assets
                     .selected_asset_id
@@ -810,7 +829,11 @@ impl DesktopStore {
                 self.assets.graph_snapshot = Some(graph);
                 self.assets.matrix_snapshot = Some(matrix);
                 self.assets.last_error = None;
-                if let Some(id) = keep_id {
+                if self.assets.selected_asset_ids.len() > 1 {
+                    self.assets.selected_asset_id = None;
+                    self.assets.selected_detail = None;
+                    self.assets.editing_asset_id = None;
+                } else if let Some(id) = keep_id {
                     self.select_asset(Some(id));
                 } else {
                     self.assets.selected_asset_id = None;
@@ -835,6 +858,12 @@ impl DesktopStore {
             self.assets.editing_asset_id = None;
             self.assets.link_draft_open = false;
             self.assets.link_draft_src_id = None;
+        }
+        self.assets.selected_asset_ids.clear();
+        if let Some(ref id) = asset_id {
+            self.assets.selection_anchor_id = Some(id.clone());
+        } else {
+            self.assets.selection_anchor_id = None;
         }
         self.assets.selected_asset_id = asset_id.clone();
         let Some(id) = asset_id else {
@@ -1403,6 +1432,9 @@ impl DesktopStore {
         out
     }
 }
+
+#[path = "assets_selection.rs"]
+mod selection;
 
 #[cfg(test)]
 #[path = "assets_tests.rs"]

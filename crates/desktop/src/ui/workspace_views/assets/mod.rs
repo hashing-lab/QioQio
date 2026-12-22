@@ -89,6 +89,13 @@ pub fn render_assets_explorer_view(
     let last_error = assets_state.last_error.clone();
     let has_detail = assets_state.selected_detail.is_some();
     let creating_open = assets_state.creating_asset_open;
+    let multi_selected = if view_mode != AssetViewMode::Graph && store.is_asset_multi_select_active()
+    {
+        store.selected_visible_assets()
+    } else {
+        Vec::new()
+    };
+    let total_visible_items = assets_state.items.len();
     let is_dev_showcase = store.is_asset_showcase_active();
     let st_exit_demo = app_state.clone();
     let st_new = app_state.clone();
@@ -614,6 +621,204 @@ pub fn render_assets_explorer_view(
                     .text_size(pal.fonts.xs)
                     .text_color(pal.danger)
                     .child(err),
+            )
+        })
+        // Multi-selection bulk action bar (appears when 2+ assets are selected via Ctrl/Shift click)
+        .when(multi_selected.len() > 1, |col| {
+            let count = multi_selected.len();
+            let ids: Vec<String> = multi_selected.iter().map(|r| r.id.clone()).collect();
+            let promotable_count = multi_selected
+                .iter()
+                .filter(|r| r.sensitivity != Sensitivity::Secret)
+                .count();
+            let target_promote_scope = match active_scope {
+                AssetScope::Session => Some(AssetScope::Project),
+                AssetScope::Project => Some(AssetScope::Global),
+                AssetScope::Global => None,
+            };
+            let st_sel_all = app_state.clone();
+            let st_clear = app_state.clone();
+            let st_bulk_insert = app_state.clone();
+            let st_bulk_promote = app_state.clone();
+            let st_bulk_delete = app_state.clone();
+            let ids_insert = ids.clone();
+            let ids_promote = ids.clone();
+            let ids_delete = ids;
+            let count_label = match locale {
+                Locale::ZhCn => format!("已选 {count} 项"),
+                Locale::EnUs => format!("{count} selected"),
+            };
+            let delete_label = match locale {
+                Locale::ZhCn => format!("删除 ({count})"),
+                Locale::EnUs => format!("Delete ({count})"),
+            };
+            let promote_label = match (locale, target_promote_scope) {
+                (Locale::ZhCn, Some(AssetScope::Project)) => "提升至项目",
+                (Locale::ZhCn, Some(AssetScope::Global)) => "提升至全局",
+                (Locale::EnUs, Some(AssetScope::Project)) => "Promote to project",
+                (Locale::EnUs, Some(AssetScope::Global)) => "Promote to global",
+                _ => tr(locale, "Promote", "提升"),
+            };
+            col.child(
+                h_flex()
+                    .id("assets-bulk-action-bar")
+                    .mx_4()
+                    .mt_2()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .rounded_lg()
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent.opacity(0.45))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Icon::new(LucideIcon::Check)
+                                    .size(pal.icon(13.5))
+                                    .text_color(pal.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal.fonts.xs)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(count_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.text_muted)
+                                    .child(tr(
+                                        locale,
+                                        "Ctrl/Cmd toggle · Shift range · Esc clear",
+                                        "Ctrl 切换 · Shift 连选 · Esc 取消",
+                                    )),
+                            )
+                            .when(count < total_visible_items, |row| {
+                                row.child(
+                                    action_button(
+                                        "assets-bulk-select-all",
+                                        tr(locale, "Select all", "全选"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_sel_all.update(cx, |s, cx| {
+                                            s.store.select_all_visible_assets();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
+                                action_button(
+                                    "assets-bulk-clear",
+                                    tr(locale, "Clear", "取消选择"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_clear.update(cx, |s, cx| {
+                                        s.store.clear_asset_multi_selection();
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                action_button(
+                                    "assets-bulk-insert-chat",
+                                    tr(locale, "Reference in chat", "引用到对话"),
+                                    ControlTone::Primary,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::MessageSquare))
+                                .on_click(move |_, _, cx| {
+                                    let ids = ids_insert.clone();
+                                    st_bulk_insert.update(cx, |s, cx| {
+                                        s.store.insert_assets_into_chat_batch(&ids);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .when_some(target_promote_scope, |row, target_scope| {
+                                let disabled = promotable_count == 0;
+                                row.child(
+                                    action_button(
+                                        "assets-bulk-promote",
+                                        promote_label,
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(if disabled {
+                                        LucideIcon::Lock
+                                    } else {
+                                        LucideIcon::ArrowUp
+                                    }))
+                                    .disabled(disabled)
+                                    .tooltip(if disabled {
+                                        tr(
+                                            locale,
+                                            "Secret assets stay in their current scope",
+                                            "机密资产仅保留在当前作用域",
+                                        )
+                                    } else {
+                                        promote_label
+                                    })
+                                    .when(!disabled, |btn| {
+                                        btn.on_click(move |_, _, cx| {
+                                            let ids = ids_promote.clone();
+                                            st_bulk_promote.update(cx, |s, cx| {
+                                                let _ = s.store.promote_assets_batch(
+                                                    active_scope,
+                                                    &ids,
+                                                    target_scope,
+                                                );
+                                                cx.notify();
+                                            });
+                                        })
+                                    }),
+                                )
+                            })
+                            .child(
+                                action_button(
+                                    "assets-bulk-delete",
+                                    delete_label,
+                                    ControlTone::Danger,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::Trash))
+                                .on_click(move |_, _, cx| {
+                                    let ids = ids_delete.clone();
+                                    st_bulk_delete.update(cx, |s, cx| {
+                                        if let Some(target) =
+                                            s.store.build_assets_delete_confirm_target(&ids)
+                                        {
+                                            s.store.delete_confirm_modal = Some(target);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                            ),
+                    )
+                    .test_support(),
             )
         })
         // 2. Main Master-Detail Body

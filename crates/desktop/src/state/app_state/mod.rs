@@ -84,6 +84,12 @@ pub enum DeleteConfirmTarget {
         scope: qioqio_assets::AssetScope,
         storage_mode: qioqio_assets::StorageMode,
     },
+    AssetsBatch {
+        scope: qioqio_assets::AssetScope,
+        ids: Vec<String>,
+        titles: Vec<String>,
+        external_ref_count: usize,
+    },
     ResetConfig,
     RestoreProxy,
 }

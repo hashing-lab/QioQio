@@ -433,6 +433,10 @@ pub(super) fn with_shell_actions(
                             s.store.assets.graph_selected_link_id = None;
                             cx.notify();
                             true
+                        } else if !s.store.assets.selected_asset_ids.is_empty() {
+                            s.store.clear_asset_multi_selection();
+                            cx.notify();
+                            true
                         } else if s.store.assets.selected_asset_id.is_some() {
                             s.store.select_asset(None);
                             cx.notify();
@@ -696,6 +700,53 @@ pub(super) fn with_shell_actions(
                             cx.stop_propagation();
                         }
                     }
+                }
+            }
+            // Assets Space multi-select keyboard shortcuts: Ctrl/Cmd+A selects all visible items,
+            // Delete/Backspace opens batch delete confirmation when 2+ items are selected.
+            let assets_kb_eligible = {
+                let store = &this.app_state.read(cx).store;
+                store.primary_mode == PrimaryMode::Assets
+                    && store.assets.view_mode != crate::state::AssetViewMode::Graph
+                    && !store.assets.creating_asset_open
+                    && store.assets.editing_asset_id.is_none()
+                    && !store.assets.link_draft_open
+                    && store.delete_confirm_modal.is_none()
+                    && store.active_context_menu.is_none()
+                    && !store.settings_open
+                    && !store.feedback_modal.open
+                    && !this
+                        .assets_search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+            };
+            if assets_kb_eligible {
+                let primary_mod =
+                    (mods.control || mods.platform) && !mods.alt && !mods.shift;
+                if primary_mod && event.keystroke.key == "a" {
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.select_all_visible_assets();
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                } else if unmodified
+                    && matches!(event.keystroke.key.as_str(), "delete" | "backspace")
+                    && this.app_state.read(cx).store.is_asset_multi_select_active()
+                {
+                    this.app_state.update(cx, |s, cx| {
+                        let ids: Vec<String> = s
+                            .store
+                            .selected_visible_assets()
+                            .into_iter()
+                            .map(|r| r.id)
+                            .collect();
+                        if let Some(target) = s.store.build_assets_delete_confirm_target(&ids) {
+                            s.store.delete_confirm_modal = Some(target);
+                            cx.notify();
+                        }
+                    });
+                    cx.stop_propagation();
                 }
             }
         }))

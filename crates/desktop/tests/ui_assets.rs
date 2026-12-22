@@ -888,3 +888,125 @@ fn ui_assets_link_form_exposes_all_candidates_past_twelve_and_clears_draft_on_re
     ui.assert_absent(cx, "assets-link-create-form");
     assert!(!ui.store_read(cx, |s| s.assets.link_draft_open));
 }
+
+#[gpui_kit::test]
+fn ui_assets_ctrl_shift_multi_select_bulk_bar_and_batch_delete(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let ext_file = tmp.path().join("ext-keep.md");
+    std::fs::write(&ext_file, "# Keep external file").unwrap();
+
+    let session_store = AssetStore::open(&dirs.session_dir, AssetScope::Session).unwrap();
+    let _r0 = session_store
+        .put(NewAssetInput::inline(AssetKind::Note, "Asset Alpha", "body alpha"))
+        .unwrap();
+    let _r1 = session_store
+        .put(NewAssetInput::external_ref(
+            AssetKind::Document,
+            "Asset Beta Ext",
+            &ext_file,
+        ))
+        .unwrap();
+    let _r2 = session_store
+        .put(NewAssetInput::inline(AssetKind::Snippet, "Asset Gamma", "body gamma"))
+        .unwrap();
+    let mut secret_in = NewAssetInput::inline(AssetKind::Note, "Asset Secret", "token");
+    secret_in.sensitivity = Sensitivity::Secret;
+    let _r3 = session_store.put(secret_in).unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+    let visible_ids: Vec<String> =
+        ui.store_read(cx, |s| s.assets.items.iter().map(|i| i.id.clone()).collect());
+    assert_eq!(visible_ids.len(), 4);
+
+    let click_mod = |cx: &mut TestAppContext, id: ElementId, control: bool, shift: bool| {
+        let pos = ui.bounds(cx, id).center();
+        let modifiers = Modifiers {
+            control,
+            shift,
+            ..Default::default()
+        };
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    modifiers,
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("dispatch modified click");
+        ui.render(cx);
+    };
+
+    let card = |idx: usize| ElementId::Name(format!("asset-card-{}", visible_ids[idx]).into());
+
+    // 1. Plain click opens detail drawer; bulk action bar stays hidden.
+    ui.click(cx, card(0));
+    ui.assert_visible(cx, "assets-detail-drawer");
+    ui.assert_absent(cx, "assets-bulk-action-bar");
+
+    // 2. Ctrl+Click card(2) upgrades to multi-select {0, 2}, closes single drawer, shows bulk bar + checkboxes.
+    click_mod(cx, card(2), true, false);
+    ui.assert_absent(cx, "assets-detail-drawer");
+    ui.assert_visible(cx, "assets-bulk-action-bar");
+    ui.assert_visible(cx, ElementId::Name(format!("asset-check-{}", visible_ids[0]).into()));
+    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 2);
+
+    // 3. Shift+Click card(3) from anchor card(2) selects range {2, 3}.
+    click_mod(cx, card(3), false, true);
+    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 2);
+    assert!(ui.store_read(cx, |s| s.is_asset_selected(&visible_ids[2])));
+    assert!(ui.store_read(cx, |s| s.is_asset_selected(&visible_ids[3])));
+    assert!(!ui.store_read(cx, |s| s.is_asset_selected(&visible_ids[0])));
+
+    // 4. Switch to List view & use Select All button -> all 4 selected in list view too.
+    ui.click(cx, "assets-view-list");
+    ui.assert_visible(cx, "assets-bulk-action-bar");
+    ui.click(cx, "assets-bulk-select-all");
+    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 4);
+
+    // 5. Bulk Promote promotes 3 Normal assets to Project and skips 1 Secret asset.
+    ui.click(cx, "assets-bulk-promote");
+    let proj_store = AssetStore::open(&dirs.project_dir, AssetScope::Project).unwrap();
+    assert_eq!(proj_store.list(None, None, 20).unwrap().len(), 3);
+
+    // 6. Escape clears multi-selection and hides bulk action bar cleanly.
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "assets-bulk-action-bar");
+    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 0);
+
+    // 7. Shift+Click range in List view & batch delete via unified DeleteConfirmModal.
+    let row = |idx: usize| ElementId::Name(format!("asset-row-{}", visible_ids[idx]).into());
+    ui.click(cx, row(0));
+    click_mod(cx, row(2), false, true);
+    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 3);
+    ui.click(cx, "assets-bulk-delete");
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-ok");
+    ui.assert_absent(cx, "delete-confirm-modal");
+    ui.assert_absent(cx, "assets-bulk-action-bar");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    assert!(
+        ext_file.is_file(),
+        "external ref source file must remain on disk after batch delete"
+    );
+}

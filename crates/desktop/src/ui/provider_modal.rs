@@ -1872,6 +1872,53 @@ pub fn render_delete_confirm_modal(
                 ),
             },
         ),
+        DeleteConfirmTarget::AssetsBatch {
+            ids,
+            titles,
+            external_ref_count,
+            ..
+        } => {
+            let count = ids.len();
+            let preview = titles
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(if locale == Locale::ZhCn { "、" } else { ", " });
+            let suffix = if titles.len() > 3 {
+                match locale {
+                    Locale::ZhCn => format!(" 等 {count} 项"),
+                    Locale::EnUs => format!(" and {} more", titles.len() - 3),
+                }
+            } else {
+                String::new()
+            };
+            let subject = match locale {
+                Locale::ZhCn => format!("{count} 项资产"),
+                Locale::EnUs => format!("{count} assets"),
+            };
+            let detail = match (locale, *external_ref_count) {
+                (Locale::ZhCn, 0) => format!(
+                    "确定永久删除已选的 {count} 项资产（{preview}{suffix}）及其托管副本和关联关系吗？此操作无法撤销。"
+                ),
+                (Locale::ZhCn, ext) if ext == count => format!(
+                    "确定移除已选的 {count} 项外部引用资产（{preview}{suffix}）及其关联关系吗？不会删除磁盘上的原始文件。"
+                ),
+                (Locale::ZhCn, ext) => format!(
+                    "确定删除已选的 {count} 项资产（{preview}{suffix}）及其关联关系吗？其中 {ext} 项外部引用不会删除磁盘原始文件，其余托管副本将被永久删除。"
+                ),
+                (Locale::EnUs, 0) => format!(
+                    "Permanently delete {count} selected assets ({preview}{suffix}), their managed copies, and links? This cannot be undone."
+                ),
+                (Locale::EnUs, ext) if ext == count => format!(
+                    "Remove {count} selected external-reference assets ({preview}{suffix}) and their links? Original files on disk will not be deleted."
+                ),
+                (Locale::EnUs, ext) => format!(
+                    "Delete {count} selected assets ({preview}{suffix}) and their links? {ext} external reference(s) will keep their original files on disk; remaining managed copies will be permanently deleted."
+                ),
+            };
+            (subject, detail)
+        }
         DeleteConfirmTarget::ResetConfig => (
             tr(locale, "Desktop Config", "桌面端配置").to_owned(),
             tr(
@@ -2034,6 +2081,13 @@ pub fn render_delete_confirm_modal(
                                                 }
                                                 DeleteConfirmTarget::Asset { id, scope, .. } => {
                                                     let _ = s.store.delete_asset(scope, &id);
+                                                }
+                                                DeleteConfirmTarget::AssetsBatch {
+                                                    scope,
+                                                    ids,
+                                                    ..
+                                                } => {
+                                                    let _ = s.store.delete_assets_batch(scope, &ids);
                                                 }
                                                 DeleteConfirmTarget::ResetConfig => {
                                                     s.store.config = Default::default();

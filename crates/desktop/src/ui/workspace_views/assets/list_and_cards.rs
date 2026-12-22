@@ -377,6 +377,154 @@ fn build_asset_context_menu(
     )
 }
 
+fn build_assets_batch_context_menu(
+    app_state: &Entity<AppState>,
+    scope: AssetScope,
+    records: &[AssetRecord],
+    locale: Locale,
+) -> ContextMenuBuilder {
+    let count = records.len();
+    let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+    let ids_insert = ids.clone();
+    let st_insert = app_state.clone();
+    let st_clear = app_state.clone();
+
+    let insert_label = match locale {
+        Locale::ZhCn => format!("批量引用到对话 ({count})"),
+        Locale::EnUs => format!("Reference {count} assets in chat"),
+    };
+    let mut menu = ContextMenuBuilder::new("asset-batch-menu").item(
+        "asset-ctx-bulk-insert",
+        insert_label,
+        Some(LucideIcon::MessageSquare),
+        move |_, cx| {
+            let ids = ids_insert.clone();
+            st_insert.update(cx, |s, cx| {
+                s.store.insert_assets_into_chat_batch(&ids);
+                cx.notify();
+            });
+        },
+    );
+
+    let next_scope = match scope {
+        AssetScope::Session => Some(AssetScope::Project),
+        AssetScope::Project => Some(AssetScope::Global),
+        AssetScope::Global => None,
+    };
+    let promotable_count = records
+        .iter()
+        .filter(|r| r.sensitivity != Sensitivity::Secret)
+        .count();
+    if let Some(target_scope) = next_scope
+        && promotable_count > 0
+    {
+        let ids_promote = ids.clone();
+        let st_promote = app_state.clone();
+        let promote_label = match (locale, target_scope) {
+            (Locale::ZhCn, AssetScope::Project) => format!("批量提升至项目 ({promotable_count})"),
+            (Locale::ZhCn, AssetScope::Global) => format!("批量提升至全局 ({promotable_count})"),
+            (Locale::EnUs, AssetScope::Project) => {
+                format!("Promote {promotable_count} to project")
+            }
+            (Locale::EnUs, AssetScope::Global) => format!("Promote {promotable_count} to global"),
+            _ => tr(locale, "Promote selected", "批量提升").to_owned(),
+        };
+        menu = menu.item(
+            "asset-ctx-bulk-promote",
+            promote_label,
+            Some(LucideIcon::ArrowUp),
+            move |_, cx| {
+                let ids = ids_promote.clone();
+                st_promote.update(cx, |s, cx| {
+                    let _ = s.store.promote_assets_batch(scope, &ids, target_scope);
+                    cx.notify();
+                });
+            },
+        );
+    }
+
+    menu = menu.item(
+        "asset-ctx-bulk-clear",
+        tr(locale, "Clear selection", "取消选择"),
+        Some(LucideIcon::X),
+        move |_, cx| {
+            st_clear.update(cx, |s, cx| {
+                s.store.clear_asset_multi_selection();
+                cx.notify();
+            });
+        },
+    );
+
+    let ids_del = ids;
+    let st_del = app_state.clone();
+    let del_label = match locale {
+        Locale::ZhCn => format!("批量删除 {count} 项资产"),
+        Locale::EnUs => format!("Delete {count} assets"),
+    };
+    menu.separator().danger_item(
+        "asset-ctx-bulk-delete",
+        del_label,
+        Some(LucideIcon::Trash),
+        move |_, cx| {
+            let ids = ids_del.clone();
+            st_del.update(cx, |s, cx| {
+                if let Some(target) = s.store.build_assets_delete_confirm_target(&ids) {
+                    s.store.delete_confirm_modal = Some(target);
+                    cx.notify();
+                }
+            });
+        },
+    )
+}
+
+fn render_asset_select_checkbox(
+    app_state: &Entity<AppState>,
+    asset_id: &str,
+    checked: bool,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let pal = *palette;
+    let id = asset_id.to_owned();
+    let st = app_state.clone();
+    div()
+        .id(ElementId::Name(format!("asset-check-{asset_id}").into()))
+        .size(px(18.0))
+        .flex_shrink_0()
+        .rounded_sm()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if checked { pal.accent } else { pal.bg_canvas })
+        .border_1()
+        .border_color(if checked {
+            pal.accent
+        } else {
+            pal.text_muted.opacity(0.45)
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(move |event, _, cx| {
+            cx.stop_propagation();
+            let id = id.clone();
+            let shift = event.modifiers().shift;
+            st.update(cx, |s, cx| {
+                s.store.handle_asset_item_click(&id, true, shift);
+                cx.notify();
+            });
+        })
+        .when(checked, |box_el| {
+            box_el.child(
+                Icon::new(LucideIcon::Check)
+                    .size(pal.icon(11.5))
+                    .text_color(pal.on_accent),
+            )
+        })
+        .test_support()
+        .into_any_element()
+}
+
 fn render_asset_quick_actions(
     app_state: &Entity<AppState>,
     rec: &AssetRecord,
@@ -442,6 +590,7 @@ fn render_asset_card(
     rec: &AssetRecord,
     local_path: Option<PathBuf>,
     selected: bool,
+    show_checkbox: bool,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
@@ -479,16 +628,29 @@ fn render_asset_card(
             pal.border_subtle
         })
         .hover(|s| s.border_color(pal.accent.opacity(0.75)))
-        .on_click(move |_, _, cx| {
+        .on_click(move |event, _, cx| {
             let id = id_click.clone();
+            let mods = event.modifiers();
+            let ctrl_or_cmd = mods.control || mods.platform;
+            let shift = mods.shift;
             st_sel.update(cx, |s, cx| {
-                s.store.select_asset(Some(id));
+                s.store.handle_asset_item_click(&id, ctrl_or_cmd, shift);
                 cx.notify();
             });
         })
         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
-            let menu = build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale);
+            let menu = {
+                let store = &st_ctx.read(cx).store;
+                if store.is_asset_multi_select_active()
+                    && store.assets.selected_asset_ids.contains(&rec_ctx.id)
+                {
+                    let targets = store.selected_visible_assets();
+                    build_assets_batch_context_menu(&st_ctx, store.assets.scope, &targets, locale)
+                } else {
+                    build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale)
+                }
+            };
             open_context_menu(&st_ctx, ev.position, menu, window, cx);
         })
         .child(
@@ -518,7 +680,15 @@ fn render_asset_card(
                                 .truncate()
                                 .child(size_text),
                         ),
-                ),
+                )
+                .when(show_checkbox, |row| {
+                    row.child(render_asset_select_checkbox(
+                        app_state,
+                        &rec.id,
+                        selected,
+                        palette,
+                    ))
+                }),
         )
         .when(!summary_disp.trim().is_empty(), |col| {
             col.child(
@@ -592,6 +762,7 @@ fn render_asset_list_row(
     rec: &AssetRecord,
     local_path: Option<PathBuf>,
     selected: bool,
+    show_checkbox: bool,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
@@ -628,17 +799,38 @@ fn render_asset_list_row(
             pal.border_subtle
         })
         .hover(|s| s.border_color(pal.accent.opacity(0.75)))
-        .on_click(move |_, _, cx| {
+        .on_click(move |event, _, cx| {
             let id = id_click.clone();
+            let mods = event.modifiers();
+            let ctrl_or_cmd = mods.control || mods.platform;
+            let shift = mods.shift;
             st_sel.update(cx, |s, cx| {
-                s.store.select_asset(Some(id));
+                s.store.handle_asset_item_click(&id, ctrl_or_cmd, shift);
                 cx.notify();
             });
         })
         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
-            let menu = build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale);
+            let menu = {
+                let store = &st_ctx.read(cx).store;
+                if store.is_asset_multi_select_active()
+                    && store.assets.selected_asset_ids.contains(&rec_ctx.id)
+                {
+                    let targets = store.selected_visible_assets();
+                    build_assets_batch_context_menu(&st_ctx, store.assets.scope, &targets, locale)
+                } else {
+                    build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale)
+                }
+            };
             open_context_menu(&st_ctx, ev.position, menu, window, cx);
+        })
+        .when(show_checkbox, |row| {
+            row.child(render_asset_select_checkbox(
+                app_state,
+                &rec.id,
+                selected,
+                palette,
+            ))
         })
         .child(render_asset_thumbnail(rec, local_path, 28.0, &pal))
         .child(
@@ -711,7 +903,7 @@ pub(super) fn render_assets_collection(
     let locale = store.active_locale();
     let assets_state = &store.assets;
     let scope_root = store.resolved_asset_dir(assets_state.scope);
-    let selected_id = assets_state.selected_asset_id.clone();
+    let show_checkboxes = !assets_state.selected_asset_ids.is_empty();
     let view_mode = assets_state.view_mode;
     let win_w = f32::from(window.viewport_size().width);
     let sidebar_w = if store.sidebar_open {
@@ -835,7 +1027,8 @@ pub(super) fn render_assets_collection(
                             app_state,
                             rec,
                             local_path,
-                            selected_id.as_deref() == Some(rec.id.as_str()),
+                            store.is_asset_selected(&rec.id),
+                            show_checkboxes,
                             locale,
                             palette,
                         ))
@@ -856,7 +1049,8 @@ pub(super) fn render_assets_collection(
                     app_state,
                     rec,
                     local_path,
-                    selected_id.as_deref() == Some(rec.id.as_str()),
+                    store.is_asset_selected(&rec.id),
+                    show_checkboxes,
                     locale,
                     palette,
                 )

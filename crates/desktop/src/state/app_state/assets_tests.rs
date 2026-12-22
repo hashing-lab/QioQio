@@ -441,3 +441,95 @@ fn inline_create_link_lifecycle_and_filtered_path_and_fit_zoom() {
     assert!((wx_before - wx_after).abs() < 0.01);
     assert!((wy_before - wy_after).abs() < 0.01);
 }
+
+#[test]
+fn assets_ctrl_shift_multi_select_and_batch_operations() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut store = test_store(&temp);
+    store.set_assets_scope(AssetScope::Session);
+
+    let f1 = temp.path().join("alpha.md");
+    let f2 = temp.path().join("beta.md");
+    let f3 = temp.path().join("gamma.md");
+    let f4 = temp.path().join("secret.txt");
+    std::fs::write(&f1, "alpha").unwrap();
+    std::fs::write(&f2, "beta").unwrap();
+    std::fs::write(&f3, "gamma").unwrap();
+    std::fs::write(&f4, "top-secret").unwrap();
+
+    let _a1 = store
+        .import_local_asset(&f1, StorageMode::ManagedBlob, Sensitivity::Normal)
+        .unwrap();
+    let _a2 = store
+        .import_local_asset(&f2, StorageMode::ExternalRef, Sensitivity::Normal)
+        .unwrap();
+    let _a3 = store
+        .import_local_asset(&f3, StorageMode::ManagedBlob, Sensitivity::Normal)
+        .unwrap();
+    let _a4 = store
+        .import_local_asset(&f4, StorageMode::ManagedBlob, Sensitivity::Secret)
+        .unwrap();
+
+    store.refresh_assets_snapshot();
+    assert_eq!(store.assets.items.len(), 4);
+    let ids: Vec<String> = store.assets.items.iter().map(|i| i.id.clone()).collect();
+
+    // 1. Plain click selects single item & sets anchor
+    store.handle_asset_item_click(&ids[0], false, false);
+    assert_eq!(store.assets.selected_asset_id.as_deref(), Some(ids[0].as_str()));
+    assert!(!store.is_asset_multi_select_active());
+
+    // 2. Ctrl+Click upgrades single selection -> multi-selection `{ids[0], ids[2]}`
+    store.handle_asset_item_click(&ids[2], true, false);
+    assert!(store.is_asset_multi_select_active());
+    assert_eq!(store.multi_selection_count(), 2);
+    assert!(store.is_asset_selected(&ids[0]));
+    assert!(!store.is_asset_selected(&ids[1]));
+    assert!(store.is_asset_selected(&ids[2]));
+    assert!(store.assets.selected_detail.is_none());
+
+    // 3. Ctrl+Click again toggles `ids[2]` back off
+    store.handle_asset_item_click(&ids[2], true, false);
+    assert_eq!(store.multi_selection_count(), 1);
+    assert!(store.is_asset_selected(&ids[0]));
+    assert!(!store.is_asset_selected(&ids[2]));
+
+    // 4. Plain click `ids[1]` then Shift+Click `ids[3]` selects contiguous visual range `[1..=3]`
+    store.handle_asset_item_click(&ids[1], false, false);
+    store.handle_asset_item_click(&ids[3], false, true);
+    assert_eq!(store.multi_selection_count(), 3);
+    assert!(!store.is_asset_selected(&ids[0]));
+    assert!(store.is_asset_selected(&ids[1]));
+    assert!(store.is_asset_selected(&ids[2]));
+    assert!(store.is_asset_selected(&ids[3]));
+
+    // 5. Shift+Click back to `ids[0]` pivots around the preserved anchor `ids[1]` -> `{ids[0], ids[1]}`
+    store.handle_asset_item_click(&ids[0], false, true);
+    assert_eq!(store.multi_selection_count(), 2);
+    assert!(store.is_asset_selected(&ids[0]));
+    assert!(store.is_asset_selected(&ids[1]));
+    assert!(!store.is_asset_selected(&ids[2]));
+
+    // 6. Select all + batch promote skips Secret asset while promoting Normal assets
+    store.select_all_visible_assets();
+    assert_eq!(store.multi_selection_count(), 4);
+    let all_ids: Vec<String> = store
+        .selected_visible_assets()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    let (promoted, skipped_secret) = store
+        .promote_assets_batch(AssetScope::Session, &all_ids, AssetScope::Project)
+        .expect("batch promote");
+    assert_eq!(promoted, 3);
+    assert_eq!(skipped_secret, 1);
+
+    // 7. Batch delete removes selected assets and preserves ExternalRef file on disk
+    let del_ids = vec![ids[0].clone(), ids[1].clone()];
+    let deleted = store
+        .delete_assets_batch(AssetScope::Session, &del_ids)
+        .expect("batch delete");
+    assert_eq!(deleted, 2);
+    assert_eq!(store.assets.items.len(), 2);
+    assert!(f2.is_file(), "external ref source file must remain on disk");
+}
