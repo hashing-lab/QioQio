@@ -15,7 +15,7 @@ use super::browser_bridge::BrowserExtensionClient;
 use super::egress::WebEgressPolicy;
 use super::providers::{
     PublicAcademicFallbackProvider, SearchOutcome, SearchProvider, SearchQuery,
-    WebResearchRuntimeConfig, build_provider_by_id, ordered_api_providers,
+    WebResearchRuntimeConfig, build_provider_by_id, ordered_api_providers_for_runtime,
 };
 use super::snapshot::{SearchLogEntry, append_search_log, write_source_snapshot};
 use super::wrap_untrusted_source;
@@ -56,6 +56,7 @@ impl Tool for WebSearchTool {
                     "enum": [
                         "auto",
                         "deepseek",
+                        "bigmodel",
                         "tavily",
                         "brave",
                         "exa",
@@ -96,7 +97,7 @@ impl Tool for WebSearchTool {
 
         ToolSpec::new(
             "web_search",
-            "Searches the public web using API-first providers (DeepSeek Search, Tavily, Brave, Exa, SearXNG, Custom JSON) with automatic fallback to browser-extension SERP search and keyless public academic sources. Persists queries to session search_log.jsonl.",
+            "Searches the public web using API-first providers (DeepSeek Web Search, BigModel Web Search, Tavily, Brave, Exa, SearXNG, Custom JSON) with automatic fallback to browser-extension SERP search and keyless public academic sources. Persists queries to session search_log.jsonl.",
             schema,
         )
         .with_read_only(true)
@@ -340,8 +341,8 @@ impl WebSearchTool {
             }
         }
 
-        // 1. API-first chain (DeepSeek -> Tavily -> Brave -> Exa -> SearXNG -> Custom JSON)
-        for provider in ordered_api_providers(&pref) {
+        // 1. API-first chain (DeepSeek / BigModel -> Tavily -> Brave -> Exa -> SearXNG -> Custom JSON)
+        for provider in ordered_api_providers_for_runtime(&pref, rt) {
             if !provider.is_configured(rt) {
                 continue;
             }

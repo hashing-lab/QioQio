@@ -83,7 +83,7 @@ impl Tool for WebFetchTool {
 
         ToolSpec::new(
             "web_fetch",
-            "Fetches an HTTP/HTTPS document under strict egress policy, extracts clean GFM Markdown (via DeepSeek Fetch API, local html5ever Readability, or automatic browser-extension escalation), persists a lossless session snapshot, and returns a line-numbered window with heading outline and offloaded_path.",
+            "Fetches an HTTP/HTTPS document under strict egress policy, extracts clean GFM Markdown (via DeepSeek read_url, local html5ever Readability, or automatic browser-extension escalation), persists a lossless session snapshot, and returns a line-numbered window with heading outline and offloaded_path.",
             schema,
         )
         .with_read_only(true)

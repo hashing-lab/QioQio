@@ -26,7 +26,7 @@ use super::fetch::WebFetchTool;
 use super::html_md::{decode_html_bytes, html_to_markdown};
 use super::providers::{
     ArxivProvider, BraveProvider, DEEPSEEK_MAX_QUERY_CHARS, DeepSeekFetchProvider,
-    DeepSeekSearchProvider, SearchProvider, SearchQuery, TavilyProvider,
+    DeepSeekSearchProvider, DeepSeekWebProtocol, SearchProvider, SearchQuery, TavilyProvider,
     WebResearchRuntimeConfig, parse_credentials_provider_api_key, truncate_deepseek_query,
 };
 use super::search::WebSearchTool;
@@ -261,6 +261,7 @@ async fn deepseek_search_and_fetch_mock_end_to_end() {
     let rt = WebResearchRuntimeConfig {
         deepseek_api_key: Some("sk-ds-test".to_owned()),
         deepseek_base_url: format!("http://{addr}/v1"),
+        deepseek_protocol: DeepSeekWebProtocol::LegacyTools,
         ..WebResearchRuntimeConfig::default()
     };
 

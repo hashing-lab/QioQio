@@ -130,8 +130,10 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   `cyber_session_stage_asset_checkpoint` M16 milestone imprint (`50->51` for `cyber-session`),
 //   deterministic Commander `stall_alert`/`rate_limit_aimd`/`strategy_hint` guidance, and `TSEC_OFFLINE=0` /
 //   `agent-browser` / `route-audit` / `tunnel-check` awareness
-// (`tool_names`, `tool_specs_sha256`, `iron_rules_sha256`, `reasoning_prohibitions_sha256`, and all
-// general scenarios stay 100% unchanged).
+// - Switched built-in `web_search` / `web_fetch` tool specs to include `"bigmodel"` provider and
+//   DeepSeek conversational web tools (`deepseek_web_search` / `deepseek_read_url`) descriptions
+//   (`cyber-commander`, `cyber-session`, and `cyber-container` `tool_specs_sha256` updated;
+//   `cyber-tsecbench` remains 100% unchanged).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
@@ -153,7 +155,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "47d10ec84c9ac5aa183834550e93293b894fa4db787d87ec083ca6957840346b",
+        tool_specs_sha256: "99e531bb5ac3a7822e7721a3d954e7bc8177d70418fc6a056e0f0c9cf262f213",
         static_prefix_sha256: "0ca48a3600b1f7cdf628e19be47a2a0fd8d42bacdadcd765c32be10726d4af09",
         worker_prefix_sha256: Some(
             "f102720e1d92887af80896a2b8ed3c02384373814598c9e0115e663212c2363b",
@@ -182,7 +184,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "6d863f65a556e31076bc0dea12eb697483757fa78fba2c506a72b586f192dbcd",
+        tool_specs_sha256: "6a62633f2e39522fb945e93450f1a25e14936c60fdab2410d895d68e9001df1d",
         static_prefix_sha256: "f102720e1d92887af80896a2b8ed3c02384373814598c9e0115e663212c2363b",
         worker_prefix_sha256: Some(
             "f102720e1d92887af80896a2b8ed3c02384373814598c9e0115e663212c2363b",
@@ -255,7 +257,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "fedbf0edbe33b4bcb84f0c04f6eeacd31653391e53dd29a94f1b4f069c156b94",
+        tool_specs_sha256: "3fa82ce6aa5abb9f41ed88ebc77efa927bd040b37b35bb6e7a6daf4cf4263f4d",
         static_prefix_sha256: "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
         worker_prefix_sha256: Some(
             "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",

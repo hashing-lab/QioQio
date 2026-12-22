@@ -1,8 +1,12 @@
 //! Pluggable search provider traits, credential/env resolution, and auto-chain ordering.
 
+pub mod bigmodel;
 pub mod commercial;
 pub mod deepseek;
 pub mod public_academic;
+
+#[cfg(test)]
+mod tests_llm_web_tools;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,12 +18,18 @@ use serde::{Deserialize, Serialize};
 
 use super::egress::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_FETCH_TIMEOUT_SECS, DEFAULT_USER_AGENT};
 
+pub use bigmodel::{
+    BIGMODEL_DEFAULT_BASE_URL, BIGMODEL_DEFAULT_SEARCH_ENGINE, BIGMODEL_DEFAULT_WEB_MODEL,
+    BigModelSearchProvider, BigModelWebProtocol, derive_bigmodel_endpoint,
+    resolve_bigmodel_protocol_candidates,
+};
 pub use commercial::{
     BraveProvider, CustomJsonSearchProvider, ExaProvider, SearxngProvider, TavilyProvider,
 };
 pub use deepseek::{
-    DEEPSEEK_DEFAULT_BASE_URL, DEEPSEEK_MAX_QUERY_CHARS, DeepSeekFetchOutcome,
-    DeepSeekFetchProvider, DeepSeekSearchProvider, truncate_deepseek_query,
+    DEEPSEEK_DEFAULT_BASE_URL, DEEPSEEK_DEFAULT_WEB_MODEL, DEEPSEEK_MAX_QUERY_CHARS,
+    DeepSeekFetchOutcome, DeepSeekFetchProvider, DeepSeekSearchProvider, DeepSeekWebProtocol,
+    derive_deepseek_endpoint, resolve_deepseek_protocol_candidates, truncate_deepseek_query,
 };
 pub use public_academic::{
     ArxivProvider, CrossrefProvider, OpenAlexProvider, PublicAcademicFallbackProvider,
@@ -74,6 +84,15 @@ pub struct WebResearchRuntimeConfig {
     pub proxy_url: Option<String>,
     pub deepseek_api_key: Option<String>,
     pub deepseek_base_url: String,
+    pub deepseek_protocol: DeepSeekWebProtocol,
+    pub deepseek_protocol_hint: Option<DeepSeekWebProtocol>,
+    pub deepseek_model: String,
+    pub bigmodel_api_key: Option<String>,
+    pub bigmodel_base_url: String,
+    pub bigmodel_protocol: BigModelWebProtocol,
+    pub bigmodel_model: String,
+    pub bigmodel_search_engine: String,
+    pub active_llm_provider_hint: Option<String>,
     pub tavily_api_key: Option<String>,
     pub tavily_base_url: String,
     pub brave_api_key: Option<String>,
@@ -98,6 +117,15 @@ impl Default for WebResearchRuntimeConfig {
             proxy_url: None,
             deepseek_api_key: None,
             deepseek_base_url: DEEPSEEK_DEFAULT_BASE_URL.to_owned(),
+            deepseek_protocol: DeepSeekWebProtocol::Auto,
+            deepseek_protocol_hint: None,
+            deepseek_model: DEEPSEEK_DEFAULT_WEB_MODEL.to_owned(),
+            bigmodel_api_key: None,
+            bigmodel_base_url: BIGMODEL_DEFAULT_BASE_URL.to_owned(),
+            bigmodel_protocol: BigModelWebProtocol::Auto,
+            bigmodel_model: BIGMODEL_DEFAULT_WEB_MODEL.to_owned(),
+            bigmodel_search_engine: BIGMODEL_DEFAULT_SEARCH_ENGINE.to_owned(),
+            active_llm_provider_hint: None,
             tavily_api_key: None,
             tavily_base_url: "https://api.tavily.com".to_owned(),
             brave_api_key: None,
@@ -156,23 +184,139 @@ impl WebResearchRuntimeConfig {
             .or_else(|| lookup("HOME").map(|h| PathBuf::from(h).join(".qioqio")))
             .or_else(|| lookup("USERPROFILE").map(|h| PathBuf::from(h).join(".qioqio")));
 
-        let creds_deepseek_key = qioqio_home
-            .as_deref()
-            .and_then(|home| read_credentials_provider_api_key(&home.join("credentials.toml"), "deepseek"));
+        let creds_deepseek_key = qioqio_home.as_deref().and_then(|home| {
+            read_credentials_provider_api_key(&home.join("credentials.toml"), "deepseek")
+        });
+        let creds_bigmodel_key = qioqio_home.as_deref().and_then(|home| {
+            let path = home.join("credentials.toml");
+            read_credentials_provider_api_key(&path, "zhipu")
+                .or_else(|| read_credentials_provider_api_key(&path, "bigmodel"))
+                .or_else(|| read_credentials_provider_api_key(&path, "bigmodel-glm"))
+        });
 
-        // Priority: explicit search key -> credentials.toml [providers.deepseek] -> DEEPSEEK_API_KEY
-        let deepseek_api_key = lookup("QIOQIO_SEARCH_DEEPSEEK_API_KEY")
+        // Inspect active LLM environment so gateway runs (QIOQIO_LLM_* / ANTHROPIC_BASE_URL)
+        // seamlessly reuse their own provider key, base URL, model, and protocol hint without
+        // ever leaking credentials across unrelated providers.
+        let qioqio_llm_url = lookup("QIOQIO_LLM_URL");
+        let (active_llm_url, active_llm_key, active_llm_model, active_llm_proto) =
+            if let Some(url) = qioqio_llm_url {
+                let key = lookup("QIOQIO_LLM_KEY")
+                    .or_else(|| lookup("QIOQIO_LLM_API_KEY"))
+                    .and_then(|raw| first_non_empty_key(&raw));
+                let model = lookup("QIOQIO_LLM_MODEL");
+                let proto = lookup("QIOQIO_LLM_PROTOCOL");
+                (Some(url), key, model, proto)
+            } else if let Some(url) = lookup("ANTHROPIC_BASE_URL") {
+                let key = lookup("ANTHROPIC_AUTH_TOKEN")
+                    .or_else(|| lookup("ANTHROPIC_API_KEY"))
+                    .and_then(|raw| first_non_empty_key(&raw));
+                let model = lookup("ANTHROPIC_MODEL").or_else(|| lookup("QIOQIO_LLM_MODEL"));
+                (Some(url), key, model, Some("anthropic".to_owned()))
+            } else {
+                (None, None, lookup("QIOQIO_LLM_MODEL"), lookup("QIOQIO_LLM_PROTOCOL"))
+            };
+
+        let active_family =
+            detect_llm_provider_family(active_llm_url.as_deref(), active_llm_model.as_deref());
+        let active_is_deepseek = active_family == Some("deepseek");
+        let active_is_bigmodel = active_family == Some("bigmodel");
+
+        let explicit_ds_key = lookup("QIOQIO_SEARCH_DEEPSEEK_API_KEY");
+        let explicit_ds_url = lookup("QIOQIO_SEARCH_DEEPSEEK_BASE_URL").or_else(|| {
+            profile_deepseek_base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let inherit_active_ds =
+            active_is_deepseek && explicit_ds_key.is_none() && explicit_ds_url.is_none() && active_llm_url.is_some();
+
+        // Priority: explicit search key -> matching active LLM gateway key -> credentials.toml -> DEEPSEEK_API_KEY
+        let deepseek_api_key = explicit_ds_key
+            .clone()
+            .or_else(|| inherit_active_ds.then(|| active_llm_key.clone()).flatten())
             .or(creds_deepseek_key)
-            .or_else(|| lookup("DEEPSEEK_API_KEY"));
+            .or_else(|| lookup("DEEPSEEK_API_KEY"))
+            .or_else(|| active_is_deepseek.then(|| active_llm_key.clone()).flatten());
 
-        let deepseek_base_url = lookup("QIOQIO_SEARCH_DEEPSEEK_BASE_URL")
-            .or_else(|| {
-                profile_deepseek_base_url
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
+        let deepseek_base_url = explicit_ds_url
+            .clone()
+            .or_else(|| active_is_deepseek.then(|| active_llm_url.clone()).flatten())
+            .or_else(|| lookup("DEEPSEEK_BASE_URL"))
             .unwrap_or_else(|| DEEPSEEK_DEFAULT_BASE_URL.to_owned());
+
+        let deepseek_protocol = lookup("QIOQIO_SEARCH_DEEPSEEK_PROTOCOL")
+            .map(|v| DeepSeekWebProtocol::parse(&v))
+            .unwrap_or(DeepSeekWebProtocol::Auto);
+
+        let deepseek_protocol_hint = if explicit_ds_url.is_none() && active_is_deepseek {
+            active_llm_proto
+                .as_deref()
+                .map(DeepSeekWebProtocol::parse)
+                .filter(|&p| p != DeepSeekWebProtocol::Auto)
+        } else {
+            None
+        };
+
+        let deepseek_model = lookup("QIOQIO_SEARCH_DEEPSEEK_MODEL")
+            .or_else(|| {
+                active_is_deepseek
+                    .then(|| active_llm_model.clone())
+                    .flatten()
+                    .filter(|m| m.to_ascii_lowercase().starts_with("deepseek"))
+            })
+            .or_else(|| {
+                lookup("DEEPSEEK_MODEL")
+                    .filter(|m| m.to_ascii_lowercase().starts_with("deepseek"))
+            })
+            .unwrap_or_else(|| DEEPSEEK_DEFAULT_WEB_MODEL.to_owned());
+
+        let explicit_bm_key = lookup("QIOQIO_SEARCH_BIGMODEL_API_KEY")
+            .or_else(|| lookup("QIOQIO_SEARCH_ZHIPU_API_KEY"));
+        let explicit_bm_url = lookup("QIOQIO_SEARCH_BIGMODEL_BASE_URL")
+            .or_else(|| lookup("QIOQIO_SEARCH_ZHIPU_BASE_URL"));
+        let inherit_active_bm =
+            active_is_bigmodel && explicit_bm_key.is_none() && explicit_bm_url.is_none() && active_llm_url.is_some();
+
+        let bigmodel_api_key = explicit_bm_key
+            .clone()
+            .or_else(|| inherit_active_bm.then(|| active_llm_key.clone()).flatten())
+            .or(creds_bigmodel_key)
+            .or_else(|| lookup("BIGMODEL_API_KEY"))
+            .or_else(|| lookup("ZHIPU_API_KEY"))
+            .or_else(|| lookup("ZHIPUAI_API_KEY"))
+            .or_else(|| active_is_bigmodel.then(|| active_llm_key.clone()).flatten());
+
+        let bigmodel_base_url = explicit_bm_url
+            .or_else(|| active_is_bigmodel.then(|| active_llm_url.clone()).flatten())
+            .or_else(|| lookup("BIGMODEL_BASE_URL"))
+            .or_else(|| lookup("ZHIPU_BASE_URL"))
+            .unwrap_or_else(|| BIGMODEL_DEFAULT_BASE_URL.to_owned());
+
+        let bigmodel_protocol = lookup("QIOQIO_SEARCH_BIGMODEL_PROTOCOL")
+            .or_else(|| lookup("QIOQIO_SEARCH_ZHIPU_PROTOCOL"))
+            .map(|v| BigModelWebProtocol::parse(&v))
+            .unwrap_or(BigModelWebProtocol::Auto);
+
+        let bigmodel_model = lookup("QIOQIO_SEARCH_BIGMODEL_MODEL")
+            .or_else(|| lookup("QIOQIO_SEARCH_ZHIPU_MODEL"))
+            .or_else(|| {
+                active_is_bigmodel
+                    .then(|| active_llm_model.clone())
+                    .flatten()
+                    .filter(|m| m.to_ascii_lowercase().starts_with("glm"))
+            })
+            .unwrap_or_else(|| BIGMODEL_DEFAULT_WEB_MODEL.to_owned());
+
+        let bigmodel_search_engine = lookup("QIOQIO_SEARCH_BIGMODEL_ENGINE")
+            .unwrap_or_else(|| BIGMODEL_DEFAULT_SEARCH_ENGINE.to_owned());
+
+        let active_llm_provider_hint =
+            if explicit_ds_key.is_none() && explicit_bm_key.is_none() {
+                active_family.map(str::to_owned)
+            } else {
+                None
+            };
 
         let gateway_base_url = lookup("QIOQIO_GATEWAY_BASE_URL")
             .or_else(|| lookup("QIOQIO_GATEWAY_CONTROL_URL"))
@@ -186,6 +330,15 @@ impl WebResearchRuntimeConfig {
             proxy_url,
             deepseek_api_key,
             deepseek_base_url,
+            deepseek_protocol,
+            deepseek_protocol_hint,
+            deepseek_model,
+            bigmodel_api_key,
+            bigmodel_base_url,
+            bigmodel_protocol,
+            bigmodel_model,
+            bigmodel_search_engine,
+            active_llm_provider_hint,
             tavily_api_key: lookup("TAVILY_API_KEY"),
             tavily_base_url: lookup("TAVILY_BASE_URL")
                 .unwrap_or_else(|| "https://api.tavily.com".to_owned()),
@@ -332,6 +485,7 @@ pub trait SearchProvider: Send + Sync {
 /// Canonical auto-chain order for API-based search providers.
 pub const API_PROVIDER_ORDER: &[&str] = &[
     "deepseek",
+    "bigmodel",
     "tavily",
     "brave",
     "exa",
@@ -339,10 +493,17 @@ pub const API_PROVIDER_ORDER: &[&str] = &[
     "custom_json",
 ];
 
+fn normalize_provider_alias(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zhipu" | "glm" | "bigmodel-glm" => "bigmodel".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// Instantiates API search providers in priority order (`primary_provider` moved to front when
 /// explicitly named, followed by remaining auto-chain API providers as fallbacks).
 pub fn ordered_api_providers(primary_provider: &str) -> Vec<Box<dyn SearchProvider>> {
-    let pref = primary_provider.trim().to_ascii_lowercase();
+    let pref = normalize_provider_alias(primary_provider);
     let mut order: Vec<&'static str> = Vec::with_capacity(API_PROVIDER_ORDER.len());
     if pref != "auto"
         && let Some(&matched) = API_PROVIDER_ORDER.iter().find(|&&id| id == pref)
@@ -357,9 +518,26 @@ pub fn ordered_api_providers(primary_provider: &str) -> Vec<Box<dyn SearchProvid
     order.into_iter().filter_map(build_provider_by_id).collect()
 }
 
+/// Runtime-aware variant of [`ordered_api_providers`]: in `"auto"` mode, prioritizes the active
+/// LLM provider family (e.g. `bigmodel` when running on a BigModel gateway) so searches hit the
+/// reachable active channel first without waiting on an unreachable sibling provider.
+pub fn ordered_api_providers_for_runtime(
+    primary_provider: &str,
+    rt: &WebResearchRuntimeConfig,
+) -> Vec<Box<dyn SearchProvider>> {
+    let pref = normalize_provider_alias(primary_provider);
+    if pref == "auto"
+        && let Some(hint) = rt.active_llm_provider_hint.as_deref()
+    {
+        return ordered_api_providers(hint);
+    }
+    ordered_api_providers(&pref)
+}
+
 pub fn build_provider_by_id(id: &str) -> Option<Box<dyn SearchProvider>> {
-    match id.trim().to_ascii_lowercase().as_str() {
+    match normalize_provider_alias(id).as_str() {
         "deepseek" => Some(Box::new(DeepSeekSearchProvider)),
+        "bigmodel" => Some(Box::new(BigModelSearchProvider)),
         "tavily" => Some(Box::new(TavilyProvider)),
         "brave" => Some(Box::new(BraveProvider)),
         "exa" => Some(Box::new(ExaProvider)),
@@ -372,4 +550,33 @@ pub fn build_provider_by_id(id: &str) -> Option<Box<dyn SearchProvider>> {
         "public_academic" => Some(Box::new(PublicAcademicFallbackProvider)),
         _ => None,
     }
+}
+
+fn first_non_empty_key(raw: &str) -> Option<String> {
+    raw.split(',')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn detect_llm_provider_family(url: Option<&str>, model: Option<&str>) -> Option<&'static str> {
+    if let Some(u) = url {
+        let lower = u.to_ascii_lowercase();
+        if lower.contains("deepseek") {
+            return Some("deepseek");
+        }
+        if lower.contains("bigmodel") || lower.contains("zhipu") {
+            return Some("bigmodel");
+        }
+    }
+    if let Some(m) = model {
+        let lower = m.to_ascii_lowercase();
+        if lower.starts_with("deepseek") {
+            return Some("deepseek");
+        }
+        if lower.starts_with("glm") {
+            return Some("bigmodel");
+        }
+    }
+    None
 }

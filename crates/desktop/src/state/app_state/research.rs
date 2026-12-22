@@ -414,9 +414,25 @@ impl DesktopStore {
     #[must_use]
     pub fn research_channel_readiness(&self, locale: Locale) -> ResearchChannelReadiness {
         let deepseek_ready = self.has_deepseek_search_key_ready();
-        let other_api_ready = ["TAVILY_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY"]
+        let other_api_ready = [
+            "QIOQIO_SEARCH_BIGMODEL_API_KEY",
+            "QIOQIO_SEARCH_ZHIPU_API_KEY",
+            "BIGMODEL_API_KEY",
+            "ZHIPU_API_KEY",
+            "ZHIPUAI_API_KEY",
+            "TAVILY_API_KEY",
+            "BRAVE_API_KEY",
+            "EXA_API_KEY",
+        ]
             .iter()
             .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+            || self.live_providers.iter().any(|p| {
+                p.enabled
+                    && p.key_stored
+                    && (p.id.to_ascii_lowercase().contains("zhipu")
+                        || p.id.to_ascii_lowercase().contains("bigmodel")
+                        || p.base_url.to_ascii_lowercase().contains("bigmodel"))
+            })
             || self.config.web_research.searxng_url.is_some()
             || self.config.web_research.custom_search_url.is_some();
         let api_ready = deepseek_ready || other_api_ready;

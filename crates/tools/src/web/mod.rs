@@ -36,13 +36,17 @@ pub use egress::{
 pub use fetch::WebFetchTool;
 pub use html_md::{ExtractedMarkdown, decode_html_bytes, html_to_markdown};
 pub use providers::{
-    API_PROVIDER_ORDER, ArxivProvider, BraveProvider, CrossrefProvider, CustomJsonSearchProvider,
-    DEEPSEEK_DEFAULT_BASE_URL, DEEPSEEK_MAX_QUERY_CHARS, DeepSeekFetchOutcome,
-    DeepSeekFetchProvider, DeepSeekSearchProvider, ExaProvider, OpenAlexProvider,
-    PublicAcademicFallbackProvider, SearchHit, SearchOutcome, SearchProvider, SearchQuery,
-    SearxngProvider, TavilyProvider, WebResearchRuntimeConfig, WikipediaProvider,
-    build_provider_by_id, ordered_api_providers, parse_credentials_provider_api_key,
-    read_credentials_provider_api_key, truncate_deepseek_query,
+    API_PROVIDER_ORDER, ArxivProvider, BIGMODEL_DEFAULT_BASE_URL, BIGMODEL_DEFAULT_SEARCH_ENGINE,
+    BIGMODEL_DEFAULT_WEB_MODEL, BigModelSearchProvider, BigModelWebProtocol, BraveProvider,
+    CrossrefProvider, CustomJsonSearchProvider, DEEPSEEK_DEFAULT_BASE_URL,
+    DEEPSEEK_DEFAULT_WEB_MODEL, DEEPSEEK_MAX_QUERY_CHARS, DeepSeekFetchOutcome,
+    DeepSeekFetchProvider, DeepSeekSearchProvider, DeepSeekWebProtocol, ExaProvider,
+    OpenAlexProvider, PublicAcademicFallbackProvider, SearchHit, SearchOutcome, SearchProvider,
+    SearchQuery, SearxngProvider, TavilyProvider, WebResearchRuntimeConfig, WikipediaProvider,
+    build_provider_by_id, derive_bigmodel_endpoint, derive_deepseek_endpoint,
+    ordered_api_providers, ordered_api_providers_for_runtime, parse_credentials_provider_api_key,
+    read_credentials_provider_api_key, resolve_bigmodel_protocol_candidates,
+    resolve_deepseek_protocol_candidates, truncate_deepseek_query,
 };
 pub use search::WebSearchTool;
 pub use snapshot::{
