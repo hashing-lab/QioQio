@@ -661,15 +661,17 @@ fn qa_timeline_autofollow_during_streaming_and_after_jump_to_bottom(cx: &mut gpu
     assert!(max_up_after + off_up_after > 100.0);
     assert!(ui.exists(cx, "tl-scroll-bottom"));
 
-    // 3. Clicking "Jump to bottom" mid-stream snaps to bottom AND resumes live tracking for
-    //    subsequent streaming chunks!
+    // 3. Clicking "Jump to bottom" mid-stream smoothly transitions to the bottom AND resumes
+    //    live tracking for subsequent streaming chunks!
     ui.click(cx, "tl-scroll-bottom");
+    ui.assert_absent(cx, "tl-scroll-bottom");
+    std::thread::sleep(Duration::from_millis(480));
     ui.render(cx);
     ui.render(cx);
     let (off_rejoin, max_rejoin) = scroll_metrics(cx);
     assert!(
         (max_rejoin + off_rejoin).abs() <= 2.0,
-        "clicking Jump to bottom must snap to bottom (off={off_rejoin}, max={max_rejoin})"
+        "smooth Jump to bottom must land cleanly at bottom (off={off_rejoin}, max={max_rejoin})"
     );
     ui.assert_absent(cx, "tl-scroll-bottom");
 

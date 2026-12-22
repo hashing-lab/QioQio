@@ -174,6 +174,7 @@ pub struct DesktopShell {
     last_timeline_scroll_y: f32,
     last_timeline_max_y: f32,
     timeline_auto_follow: bool,
+    timeline_smooth_scroll: Option<panel_motion::SmoothScrollToBottom>,
     timeline_scroll_follow_pending: bool,
     last_terminal_grid_size: Option<(usize, usize)>,
     last_ui_font_picker_target: Option<UiFontRole>,

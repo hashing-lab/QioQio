@@ -258,6 +258,7 @@ impl DesktopShell {
             active_timeline_tid,
             timeline_content_sig,
             mut timeline_scrolled_up,
+            need_smooth_bottom,
         ) = {
             let store = &self.app_state.read(cx).store;
             (
@@ -265,6 +266,7 @@ impl DesktopShell {
                 store.active_thread_id.clone(),
                 active_timeline_scroll_sig(store),
                 store.timeline_scrolled_up,
+                store.pending_smooth_scroll_to_bottom,
             )
         };
         let mut timeline_scrolling_to_bottom = false;
@@ -277,6 +279,7 @@ impl DesktopShell {
             if let Some(y) = restore_y {
                 self.app_state.update(cx, |s, _| {
                     s.store.pending_scroll_to_bottom = false;
+                    s.store.pending_smooth_scroll_to_bottom = false;
                     s.store.pending_restore_scroll_y = None;
                 });
                 self.timeline_scroll
@@ -287,26 +290,30 @@ impl DesktopShell {
                 self.last_timeline_max_y = cur_max_y;
                 self.timeline_auto_follow =
                     !timeline_scrolled_up && (cur_max_y <= 40.0 || (cur_max_y + y) <= 12.0);
+                self.timeline_smooth_scroll = None;
                 self.timeline_scroll_follow_pending = false;
             } else {
                 // Detect manual user scrolling (including scrollbar thumb drags where `on_scroll`
                 // does not fire). Any upward movement (`offset.y` becoming more positive)
-                // immediately disengages `timeline_auto_follow` so even gentle touchpad nudges
-                // never snap back; scrolling back to bottom re-engages auto-follow cleanly.
+                // immediately disengages `timeline_auto_follow` and cancels any in-flight smooth
+                // scroll so even gentle touchpad nudges never snap back.
+                let any_pending_jump = need_bottom || need_smooth_bottom;
                 let user_moved_up = !thread_switched
-                    && !need_bottom
+                    && !any_pending_jump
                     && cur_off_y > self.last_timeline_scroll_y + 0.5;
                 let user_moved_down = !thread_switched
-                    && !need_bottom
+                    && !any_pending_jump
                     && cur_off_y < self.last_timeline_scroll_y - 0.5;
 
                 if thread_switched {
                     self.timeline_auto_follow = !timeline_scrolled_up;
+                    self.timeline_smooth_scroll = None;
                 } else if user_moved_up {
                     // Ignore passive GPUI offset clamping when content shrinks at the bottom
                     // (e.g., a thinking block collapsing while already pinned to bottom).
                     if cur_max_y > 40.0 && distance_from_bottom > 4.0 {
                         self.timeline_auto_follow = false;
+                        self.timeline_smooth_scroll = None;
                         if distance_from_bottom > 48.0 && !timeline_scrolled_up {
                             timeline_scrolled_up = true;
                             self.app_state.update(cx, |s, _| {
@@ -314,7 +321,10 @@ impl DesktopShell {
                             });
                         }
                     }
-                } else if !self.timeline_scroll_follow_pending && user_moved_down {
+                } else if !self.timeline_scroll_follow_pending
+                    && self.timeline_smooth_scroll.is_none()
+                    && user_moved_down
+                {
                     if distance_from_bottom <= 12.0 {
                         self.timeline_auto_follow = true;
                     }
@@ -326,24 +336,68 @@ impl DesktopShell {
                     }
                 }
 
-                if timeline_scrolled_up && !need_bottom {
+                if timeline_scrolled_up && !any_pending_jump {
                     self.timeline_auto_follow = false;
+                    self.timeline_smooth_scroll = None;
                 }
 
                 let content_changed =
                     thread_switched || timeline_content_sig != self.last_timeline_content_sig;
                 let grew = !thread_switched && cur_max_y > self.last_timeline_max_y + 0.5;
+                let mut next_recorded_scroll_y = cur_off_y;
 
                 if need_bottom {
                     self.app_state.update(cx, |s, _| {
                         s.store.pending_scroll_to_bottom = false;
+                        s.store.pending_smooth_scroll_to_bottom = false;
                         s.store.timeline_scrolled_up = false;
                     });
+                    self.timeline_smooth_scroll = None;
                     self.timeline_auto_follow = true;
                     self.timeline_scroll.scroll_to_bottom();
                     timeline_scrolling_to_bottom = true;
                     self.timeline_scroll_follow_pending = true;
                     window.refresh();
+                } else if need_smooth_bottom {
+                    self.app_state.update(cx, |s, _| {
+                        s.store.pending_smooth_scroll_to_bottom = false;
+                        s.store.timeline_scrolled_up = false;
+                    });
+                    self.timeline_auto_follow = true;
+                    timeline_scrolling_to_bottom = true;
+                    let reduced = cx.reduce_motion();
+                    if reduced || distance_from_bottom <= 4.0 {
+                        self.timeline_smooth_scroll = None;
+                        self.timeline_scroll.scroll_to_bottom();
+                        self.timeline_scroll_follow_pending = true;
+                        window.refresh();
+                    } else {
+                        let anim = super::panel_motion::SmoothScrollToBottom::start(
+                            cur_off_y,
+                            cur_max_y,
+                            std::time::Instant::now(),
+                        );
+                        self.timeline_smooth_scroll = Some(anim);
+                        self.timeline_scroll_follow_pending = false;
+                        window.request_animation_frame();
+                    }
+                } else if let Some(anim) = self.timeline_smooth_scroll {
+                    let (next_y, finished) =
+                        anim.sample(cur_max_y, std::time::Instant::now(), cx.reduce_motion());
+                    timeline_scrolling_to_bottom = true;
+                    if finished {
+                        self.timeline_smooth_scroll = None;
+                        self.timeline_auto_follow = true;
+                        self.timeline_scroll.scroll_to_bottom();
+                        self.timeline_scroll_follow_pending = true;
+                        next_recorded_scroll_y = -cur_max_y;
+                        window.refresh();
+                    } else {
+                        self.timeline_scroll
+                            .set_offset(gpui_kit::point(px(0.0), px(next_y)));
+                        next_recorded_scroll_y = next_y;
+                        window.request_animation_frame();
+                    }
                 } else if self.timeline_auto_follow && !timeline_scrolled_up {
                     // Setting the handle's one-shot `scroll_to_bottom` flag before prepaint costs
                     // one bool write and guarantees that EVERY layout growth — streaming tokens,
@@ -363,10 +417,11 @@ impl DesktopShell {
 
                 self.last_timeline_thread_id = active_timeline_tid;
                 self.last_timeline_content_sig = timeline_content_sig;
-                self.last_timeline_scroll_y = cur_off_y;
+                self.last_timeline_scroll_y = next_recorded_scroll_y;
                 self.last_timeline_max_y = cur_max_y;
             }
         } else {
+            self.timeline_smooth_scroll = None;
             self.timeline_scroll_follow_pending = false;
         }
         if command_palette_open && !self.last_command_palette_open {

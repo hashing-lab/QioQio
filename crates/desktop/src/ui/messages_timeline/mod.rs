@@ -549,7 +549,6 @@ pub fn render_messages_timeline(
     let distance_from_bottom = (max_y + cur_y).max(0.0);
     let show_scroll_bottom = !scrolling_to_bottom
         && ((max_y > 40.0 && distance_from_bottom > 48.0) || store.timeline_scrolled_up);
-    let jump_handle = scroll_handle.clone();
 
     h_flex()
         .flex_1()
@@ -597,6 +596,7 @@ pub fn render_messages_timeline(
                                 s.store.focused_timeline_item_id = Some(id);
                                 s.store.active_timeline_dot_idx = Some(next_idx);
                                 s.store.pending_scroll_to_bottom = false;
+                                s.store.pending_smooth_scroll_to_bottom = false;
                                 s.store.timeline_scrolled_up = next_scrolled_up;
                                 cx.notify();
                             });
@@ -649,6 +649,7 @@ pub fn render_messages_timeline(
                                             s.store.focused_timeline_item_id = Some(id);
                                             s.store.active_timeline_dot_idx = Some(dot_idx);
                                             s.store.pending_scroll_to_bottom = false;
+                                            s.store.pending_smooth_scroll_to_bottom = false;
                                             s.store.timeline_scrolled_up = next_scrolled_up;
                                             cx.notify();
                                         });
@@ -830,13 +831,12 @@ pub fn render_messages_timeline(
                                     .accessibility_label(label)
                                     .tooltip(label)
                                     .on_click(move |_, _, cx| {
-                                        jump_handle.scroll_to_bottom();
                                         st_jump.update(cx, |s, cx| {
                                             s.store.focused_timeline_item_id = None;
                                             s.store.active_timeline_dot_idx =
                                                 total_dots.checked_sub(1);
                                             s.store.timeline_scrolled_up = false;
-                                            s.store.pending_scroll_to_bottom = true;
+                                            s.store.pending_smooth_scroll_to_bottom = true;
                                             cx.notify();
                                         });
                                         cx.refresh_windows();

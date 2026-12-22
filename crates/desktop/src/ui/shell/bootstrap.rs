@@ -729,6 +729,7 @@ impl DesktopShell {
             last_timeline_scroll_y: 0.0,
             last_timeline_max_y: 0.0,
             timeline_auto_follow: true,
+            timeline_smooth_scroll: None,
             timeline_scroll_follow_pending: false,
             last_terminal_grid_size: None,
             last_ui_font_picker_target: None,

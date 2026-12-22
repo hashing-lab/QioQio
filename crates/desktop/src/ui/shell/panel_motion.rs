@@ -28,6 +28,46 @@ impl Reveal {
     }
 }
 
+/// Smooth cubic ease-out transition for timeline "Jump to bottom" (`280..=460ms`),
+/// dynamically tracking a growing `max_y` during live streaming and honoring `reduce_motion`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SmoothScrollToBottom {
+    start_y: f32,
+    start_time: Instant,
+    duration_ms: f32,
+}
+
+impl SmoothScrollToBottom {
+    pub(super) fn start(cur_off_y: f32, cur_max_y: f32, now: Instant) -> Self {
+        let distance = (cur_max_y + cur_off_y).max(0.0);
+        let duration_ms = (280.0 + (distance / 10.0)).clamp(280.0, 460.0);
+        Self {
+            start_y: cur_off_y,
+            start_time: now,
+            duration_ms,
+        }
+    }
+
+    /// Samples the next scroll offset toward `-cur_max_y`.
+    /// Returns `(next_offset_y, finished)`.
+    pub(super) fn sample(self, cur_max_y: f32, now: Instant, reduced: bool) -> (f32, bool) {
+        let target_y = -cur_max_y;
+        if reduced || (target_y - self.start_y).abs() <= 1.0 {
+            return (target_y, true);
+        }
+        let elapsed_ms = now.saturating_duration_since(self.start_time).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / self.duration_ms).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return (target_y, true);
+        }
+        // Cubic ease-out: smooth responsive takeoff with a cushioned landing at the bottom.
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let next_y = self.start_y + (target_y - self.start_y) * eased;
+        let done = (target_y - next_y).abs() <= 0.75;
+        (if done { target_y } else { next_y }, done)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,5 +87,32 @@ mod tests {
         assert_eq!(reveal.sample(None, end, false), 1.0);
         assert_eq!(reveal.sample(Some("b"), end, true), 1.0);
         assert_eq!(reveal.sample(Some("b"), end, false), 1.0);
+    }
+
+    #[test]
+    fn smooth_scroll_to_bottom_eases_monotonically_and_tracks_growing_target() {
+        let t0 = Instant::now();
+        let anim = SmoothScrollToBottom::start(-200.0, 1200.0, t0);
+        let (y0, done0) = anim.sample(1200.0, t0, false);
+        assert!(!done0);
+        assert!((y0 - (-200.0)).abs() < 0.01);
+
+        let (y_q1, done_q1) = anim.sample(1200.0, t0 + Duration::from_millis(95), false);
+        assert!(!done_q1);
+        assert!(y_q1 < -200.0 && y_q1 > -1200.0);
+
+        let (y_q2, done_q2) = anim.sample(1200.0, t0 + Duration::from_millis(190), false);
+        assert!(!done_q2);
+        assert!(y_q2 < y_q1 && y_q2 > -1200.0);
+
+        // Target grows mid-flight (streaming response) -> final landing hits new -1500.0 cleanly.
+        let (y_end, done_end) = anim.sample(1500.0, t0 + Duration::from_millis(500), false);
+        assert!(done_end);
+        assert_eq!(y_end, -1500.0);
+
+        // Reduced motion completes immediately.
+        let (y_red, done_red) = anim.sample(1200.0, t0, true);
+        assert!(done_red);
+        assert_eq!(y_red, -1200.0);
     }
 }
