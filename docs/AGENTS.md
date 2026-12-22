@@ -86,3 +86,8 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 ## Versioning & Automated Releases
 - Root `Cargo.toml` `[workspace.package].version` is the SSOT (`0.y.z` minor is unbounded: `0.9 -> 0.10 -> 0.11`; `1.0.0` requires explicit `major`/`--to`); all 20 crates MUST keep `version.workspace = true`.
 - Use `python3 scripts/version.py {current|next|check|bump|release|notes}` (see `docs/VERSIONING.md`) to synchronize `Cargo.toml`, `Cargo.lock`, `gateway/extension/manifest.json`, and `CHANGELOG.md`; CI enforces `version.py check` and release tags require matching `--tag` + changelog entry.
+
+## Private Benchmark Suite Boundary (Sibling Repo)
+- Benchmark Dockerfiles, TSec/Arena orchestrators, container launchers, cheatsheets, seed packs, and runtime data live strictly outside this repo in the private sibling repo `../qioqio-bench` (overridable via `QIOQIO_BENCH_DIR`).
+- **Hard Rule**: NEVER add or commit `infra/cyber-docker/`, `.env.*.local`, `*.ovpn`, `.tsec-data*`, `.arena-data*`, or benchmark image exports into `qioqio-harness` (enforced by `.git/hooks/pre-push`); optional cross-repo tests/scripts MUST resolve `QIOQIO_BENCH_DIR` / `../qioqio-bench` and skip cleanly when absent.
+- Build and run benchmark images from `../qioqio-bench` (`./build.sh --with-tsec`, `./run-tsec.sh`, `./run-arena.sh`), which auto-detects `../qioqio-harness` (or `QIOQIO_REPO` / `--repo`).
