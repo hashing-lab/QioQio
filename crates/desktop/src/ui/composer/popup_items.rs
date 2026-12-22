@@ -178,6 +178,7 @@ fn score_asset_mention_item(
     local_path: Option<PathBuf>,
     prioritize_assets: bool,
     asset_query: &str,
+    locale: Locale,
 ) -> Option<(i32, ComposerPopupItem)> {
     let boost = if prioritize_assets { 200 } else { 0 };
     let tags_text = asset.tags.join(" ");
@@ -224,16 +225,29 @@ fn score_asset_mention_item(
         return None;
     };
 
+    let kind_display = match asset.kind {
+        AssetKind::File => tr(locale, "File", "文件"),
+        AssetKind::Image => tr(locale, "Image", "图片"),
+        AssetKind::Document => tr(locale, "Document", "文档"),
+        AssetKind::Snippet => tr(locale, "Snippet", "片段"),
+        AssetKind::Note => tr(locale, "Note", "笔记"),
+        AssetKind::Entity => tr(locale, "Entity", "实体"),
+    };
+    let scope_display = match scope {
+        AssetScope::Global => tr(locale, "Global", "全局"),
+        AssetScope::Project => tr(locale, "Project", "项目"),
+        AssetScope::Session => tr(locale, "Session", "会话"),
+    };
     let item = ComposerPopupItem {
         id: format!("ma-{}", asset.id),
         icon: asset_mention_icon(&asset),
         primary: asset.title.clone(),
         primary_highlights: pri_hl,
-        secondary: Some(asset.kind.as_str().to_owned()),
+        secondary: Some(kind_display.to_owned()),
         secondary_highlights: sec_hl,
         description: desc,
         description_highlights: desc_hl,
-        badge: Some(format!("Asset · {scope}")),
+        badge: Some(format!("{} · {scope_display}", tr(locale, "Asset", "资产"))),
         is_room_member: false,
         commit: ComposerPopupCommit::AttachAsset {
             asset: Box::new(asset),
@@ -472,7 +486,7 @@ fn build_mention_items(store: &DesktopStore, query: &str, locale: Locale) -> Bui
             .resolved_asset_dir(scope)
             .and_then(|root| asset.resolved_local_path(&root));
         if let Some((score, item)) =
-            score_asset_mention_item(scope, asset, local_path, prioritize_assets, asset_query)
+            score_asset_mention_item(scope, asset, local_path, prioritize_assets, asset_query, locale)
         {
             asset_scored.push((score, file_count + asset_idx, item));
         }
@@ -1308,8 +1322,11 @@ mod asset_mention_tests {
         assert_eq!(prioritized.total_available, 4);
         assert!(prioritized.items[0].id.starts_with("ma-"));
         assert!(prioritized.items[1].id.starts_with("ma-"));
-        assert_eq!(prioritized.items[0].badge.as_deref(), Some("Asset · session"));
-        assert_eq!(prioritized.items[1].badge.as_deref(), Some("Asset · project"));
+        assert_eq!(prioritized.items[0].badge.as_deref(), Some("Asset · Session"));
+        assert_eq!(prioritized.items[1].badge.as_deref(), Some("Asset · Project"));
+        let prioritized_zh = build_popup_items(&store, ComposerPopupKind::MentionFile, "asset", Locale::ZhCn);
+        assert_eq!(prioritized_zh.items[0].badge.as_deref(), Some("资产 · 会话"));
+        assert_eq!(prioritized_zh.items[1].badge.as_deref(), Some("资产 · 项目"));
 
         // `@asset:openapi` matches by tag and excludes non-matching assets/files.
         let tagged = build_popup_items(&store, ComposerPopupKind::MentionFile, "asset:openapi", Locale::EnUs);

@@ -262,8 +262,8 @@ pub(super) fn render_settings_modules_tab(
                         tr(locale, "Hot-Plug Modules", "热插拔模块"),
                         Some(tr(
                             locale,
-                            "Configure M01–M13 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
-                            "按全局 → 项目 → 会话三层继承管理 M01–M13 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
+                            "Configure M01–M16 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
+                            "按全局 → 项目 → 会话三层继承管理 M01–M16 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
                         )),
                         palette,
                     )),
@@ -664,7 +664,8 @@ pub(super) fn render_settings_modules_tab(
                                 "当前筛选条件下没有匹配的模块。",
                             )),
                     )
-                    .child(
+                    .child({
+                        let modules_search_clear = modules_search.cloned();
                         action_button(
                             "set-modules-clear-filters",
                             tr(locale, "Clear filters", "清除筛选"),
@@ -672,15 +673,18 @@ pub(super) fn render_settings_modules_tab(
                             ControlSize::Compact,
                             palette,
                         )
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
+                            if let Some(inp) = &modules_search_clear {
+                                inp.update(cx, |i, cx| i.set_value("", window, cx));
+                            }
                             st_clear_filters.update(cx, |s, cx| {
                                 s.store.modules_filter = ModuleFilter::All;
                                 s.store.modules_only_overridden = false;
                                 s.store.modules_search_query.clear();
                                 cx.notify();
                             });
-                        }),
-                    ),
+                        })
+                    }),
             )
         })
         .when(!session_missing && !filtered.is_empty(), |col| {

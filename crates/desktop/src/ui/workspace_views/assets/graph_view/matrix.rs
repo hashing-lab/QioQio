@@ -67,6 +67,20 @@ pub(super) fn render_coverage_matrix(
         })
         .collect();
 
+    let has_matrix_filter =
+        state_filter.is_some() || rel_filter.is_some() || !query_lower.is_empty();
+    let st_matrix_reset = app_state.clone();
+    let mut filter_parts: Vec<String> = Vec::new();
+    if let Some(st) = state_filter {
+        filter_parts.push(link_state_label(st, locale).to_owned());
+    }
+    if let Some(rf) = rel_filter.as_deref() {
+        filter_parts.push(rf.to_owned());
+    }
+    if !query_lower.is_empty() {
+        filter_parts.push(format!("\"{}\"", store.assets.search_query.trim()));
+    }
+
     div()
         .id("assets-graph-matrix-scroll")
         .flex_1()
@@ -78,6 +92,53 @@ pub(super) fn render_coverage_matrix(
                 .id("assets-graph-matrix")
                 .w_full()
                 .gap_4()
+                .when(has_matrix_filter, |col| {
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(pal.bg_surface)
+                            .border_1()
+                            .border_color(pal.border_subtle)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(pal.fonts.xs)
+                                    .text_color(pal.text_secondary)
+                                    .child(format!(
+                                        "{}: {}",
+                                        tr(locale, "Active filters", "已启用筛选"),
+                                        filter_parts.join(" · ")
+                                    )),
+                            )
+                            .child(
+                                action_button(
+                                    "assets-matrix-reset-filters",
+                                    tr(locale, "Reset", "重置"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_matrix_reset.update(cx, |s, cx| {
+                                        s.store.set_assets_search_query("");
+                                        s.store.set_assets_graph_state_filter(None);
+                                        s.store.set_assets_graph_rel_filter(None);
+                                        s.store.assets.search_sync_gen =
+                                            s.store.assets.search_sync_gen.wrapping_add(1);
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                })
                 .child(
                     v_flex()
                         .w_full()

@@ -233,7 +233,17 @@ pub(super) fn with_shell_actions(
                     this.assets_search_input
                         .update(cx, |i, cx| i.focus(window, cx));
                 }
+                PrimaryMode::FactCloud => {
+                    this.fact_cloud_search_input
+                        .update(cx, |i, cx| i.focus(window, cx));
+                }
                 PrimaryMode::Settings => {
+                    if !this.app_state.read(cx).store.sidebar_open {
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.sidebar_open = true;
+                            cx.notify();
+                        });
+                    }
                     this.settings_search_input
                         .update(cx, |i, cx| i.focus(window, cx));
                 }

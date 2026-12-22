@@ -849,3 +849,42 @@ fn ui_assets_inline_creator_link_editor_edge_inspector_and_m16_settings(cx: &mut
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Assets);
     assert!(!n2.id.is_empty());
 }
+
+#[gpui_kit::test]
+fn ui_assets_link_form_exposes_all_candidates_past_twelve_and_clears_draft_on_reselect(
+    cx: &mut TestAppContext,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let store = AssetStore::open(&dirs.session_dir, AssetScope::Session).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..15 {
+        let rec = store
+            .put(NewAssetInput::inline(
+                AssetKind::Entity,
+                format!("Node {i:02}"),
+                format!("Entity {i:02}"),
+            ))
+            .unwrap();
+        ids.push(rec.id);
+    }
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+    // List is ordered newest-first, so ids[14] and ids[13] sit in the top visible row.
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", ids[14]).into()));
+    ui.click(cx, "assets-drawer-add-link-btn");
+    ui.assert_visible(cx, "assets-link-create-form");
+    // 14th candidate (ids[0]) must exist inside the scrollable list without a 12-item cap.
+    assert!(
+        ui.exists(cx, ElementId::Name(format!("assets-link-dst-{}", ids[0]).into())),
+        "link form must not hard-cap candidates at 12"
+    );
+
+    // Selecting a different asset must reset link_draft_open cleanly.
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", ids[13]).into()));
+    ui.assert_absent(cx, "assets-link-create-form");
+    assert!(!ui.store_read(cx, |s| s.assets.link_draft_open));
+}

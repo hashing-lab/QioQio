@@ -127,6 +127,7 @@ pub(super) fn render_conversation_stream(
 
     div()
         .id("trace-stream-scroll")
+        .relative()
         .size_full()
         .min_h_0()
         .min_w_0()
@@ -134,15 +135,16 @@ pub(super) fn render_conversation_stream(
         .child(
             v_flex()
                 .id("trace-stream-scroll-inner")
-                .track_scroll(stream_scroll)
                 .size_full()
                 .min_h_0()
                 .min_w_0()
-                .overflow_y_scrollbar()
+                .overflow_y_scroll()
+                .track_scroll(stream_scroll)
                 .p_4()
                 .gap_3p5()
                 .children(cards),
         )
+        .vertical_scrollbar(stream_scroll)
         .test_support()
         .into_any_element()
 }

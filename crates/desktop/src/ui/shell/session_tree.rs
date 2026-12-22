@@ -237,7 +237,7 @@ pub(super) fn render_session_tree_panel(
                                                     .bg(palette.accent)
                                                     .text_size(palette.fs(9.5))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(gpui_kit::rgb(0xffffff))
+                                                    .text_color(palette.on_accent)
                                                     .child("HEAD"),
                                             )
                                         })

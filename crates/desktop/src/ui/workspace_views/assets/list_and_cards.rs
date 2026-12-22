@@ -801,11 +801,12 @@ pub(super) fn render_assets_collection(
                             )
                             .on_click(move |_, _, cx| {
                                 st_reset.update(cx, |s, cx| {
-                                    s.store.assets.kind_filter = None;
-                                    s.store.assets.search_query.clear();
+                                    s.store.set_assets_kind_filter(None);
+                                    s.store.set_assets_search_query("");
+                                    s.store.set_assets_graph_state_filter(None);
+                                    s.store.set_assets_graph_rel_filter(None);
                                     s.store.assets.search_sync_gen =
                                         s.store.assets.search_sync_gen.wrapping_add(1);
-                                    s.store.refresh_assets_snapshot();
                                     cx.notify();
                                 });
                             }),

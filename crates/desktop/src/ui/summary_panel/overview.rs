@@ -424,13 +424,20 @@ fn activate_record(
                 if opened { cx.notify(); }
                 opened
             }) { return; }
-            let index = app.read(cx).store.active_timeline().get(*index)
+            let timeline = app.read(cx).store.active_timeline();
+            let raw_index = timeline
+                .get(*index)
                 .filter(|item| matches!(item, TimelineItem::AssistantTurn { id: actual, .. } if actual == id))
                 .map(|_| *index)
-                .or_else(|| app.read(cx).store.active_timeline().iter()
-                    .position(|item| matches!(item, TimelineItem::AssistantTurn { id: actual, .. } if actual == id)));
-            if let Some(index) = index {
-                super::jump_to_turn_action(app, scroll, index, id, cx);
+                .or_else(|| {
+                    timeline.iter().position(
+                        |item| matches!(item, TimelineItem::AssistantTurn { id: actual, .. } if actual == id),
+                    )
+                });
+            if let Some(raw_idx) = raw_index {
+                let visible_idx =
+                    crate::ui::messages_timeline::visible_timeline_index(timeline, raw_idx);
+                super::jump_to_turn_action(app, scroll, visible_idx, id, cx);
             }
         }
         Destination::Schedule { id, run_id, .. } => {

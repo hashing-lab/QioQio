@@ -358,14 +358,15 @@ enum TurnActionKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TurnAction<'a> {
-    index: usize,
+    /// Visible child index inside `timeline-scroll`, or `None` when the card is docked above the composer.
+    index: Option<usize>,
     id: &'a str,
     kind: TurnActionKind,
 }
 
 fn current_turn_action(timeline: &[TimelineItem]) -> Option<TurnAction<'_>> {
     // Do not resurrect a question, failure or approval from a prior prompt.
-    for (index, item) in timeline.iter().enumerate().rev() {
+    for (raw_index, item) in timeline.iter().enumerate().rev() {
         let (id, kind) = match item {
             TimelineItem::UserMessage { .. }
             | TimelineItem::SessionHandoff { .. }
@@ -376,6 +377,7 @@ fn current_turn_action(timeline: &[TimelineItem]) -> Option<TurnAction<'_>> {
             TimelineItem::ErrorBanner { id, dismissed: false, .. } => (id, TurnActionKind::Error),
             _ => continue,
         };
+        let index = crate::ui::messages_timeline::visible_timeline_index(timeline, raw_index);
         return Some(TurnAction { index, id, kind });
     }
     None
@@ -395,16 +397,31 @@ impl TurnActionKind {
 fn jump_to_turn_action(
     state: &Entity<AppState>,
     scroll: &ScrollHandle,
-    index: usize,
+    index: Option<usize>,
     id: &str,
     cx: &mut App,
 ) {
+    let Some(visible_idx) = index else {
+        // Pending approval/plan cards dock directly above the composer; smoothly bring the
+        // bottom of the conversation and pending dock into view.
+        state.update(cx, |s, cx| {
+            s.store.focused_timeline_item_id = Some(id.to_owned());
+            s.store.pending_scroll_to_bottom = false;
+            s.store.pending_smooth_scroll_target_y = None;
+            s.store.pending_smooth_scroll_to_bottom = true;
+            s.store.timeline_scrolled_up = false;
+            s.store.summary_expand.narrow_overlay_expanded = false;
+            cx.notify();
+        });
+        cx.refresh_windows();
+        return;
+    };
     let (smooth_y, next_scrolled_up) =
-        match crate::ui::messages_timeline::compute_timeline_anchor_target(scroll, index, 52.0) {
+        match crate::ui::messages_timeline::compute_timeline_anchor_target(scroll, visible_idx, 52.0) {
             Some((y, up)) => (Some(y), up),
             None => (
                 None,
-                crate::ui::messages_timeline::scroll_timeline_to_anchor(scroll, index, 52.0),
+                crate::ui::messages_timeline::scroll_timeline_to_anchor(scroll, visible_idx, 52.0),
             ),
         };
     state.update(cx, |s, cx| {
@@ -1230,10 +1247,26 @@ mod tests {
         let items = [error("prior", false), user.clone(), question("resolved", true)];
         assert_eq!(current_turn_action(&items), None);
 
-        let items = [user, question("pending", false), error("dismissed", true)];
+        let items = [user.clone(), question("pending", false), error("dismissed", true)];
+        // Unsubmitted AskUserCard is docked above the composer, so visible index is None.
         assert_eq!(
             current_turn_action(&items),
-            Some(TurnAction { index: 1, id: "pending", kind: TurnActionKind::Question }),
+            Some(TurnAction { index: None, id: "pending", kind: TurnActionKind::Question }),
+        );
+
+        let empty_cp = TimelineItem::CheckpointMarker {
+            id: "cp-empty".into(),
+            turn_index: 1,
+            git_ref: "HEAD".into(),
+            files_changed: 0,
+            added: 0,
+            removed: 0,
+            summary: String::new(),
+        };
+        let items_with_empty_cp = [user, empty_cp, error("active-err", false)];
+        assert_eq!(
+            current_turn_action(&items_with_empty_cp),
+            Some(TurnAction { index: Some(1), id: "active-err", kind: TurnActionKind::Error }),
         );
     }
 

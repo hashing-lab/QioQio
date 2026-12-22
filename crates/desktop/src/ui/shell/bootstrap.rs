@@ -100,7 +100,7 @@ impl DesktopShell {
             ))
         });
         let dry_run_model_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("api.anthropic.com"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("claude-sonnet-4-5"));
         let remote_ws_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -203,8 +203,8 @@ impl DesktopShell {
         let modules_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Filter M01–M13...",
-                "搜索模块 M01–M13…",
+                "Filter M01–M16...",
+                "搜索模块 M01–M16…",
             ))
         });
         let file_tree_search_input = cx.new(|cx| {

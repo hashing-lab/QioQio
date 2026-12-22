@@ -1032,7 +1032,7 @@ impl DesktopShell {
         });
         self.modules_search_input.update(cx, |i, cx| {
             i.set_placeholder(
-                tr(locale, "Filter M01–M13...", "搜索模块 M01–M13…"),
+                tr(locale, "Filter M01–M16...", "搜索模块 M01–M16…"),
                 window,
                 cx,
             );

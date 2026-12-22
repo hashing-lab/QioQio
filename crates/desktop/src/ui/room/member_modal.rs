@@ -107,10 +107,12 @@ pub fn render_room_member_modal(
         subs.push(cx.subscribe_in(&handle, window, move |_, inp, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let val = inp.read(cx).value().to_string();
-                st_h.update(cx, |s, _| {
+                st_h.update(cx, |s, cx| {
                     if let Some(m) = s.store.room_member_modal.as_mut() {
                         m.handle = val;
-                        m.error = None;
+                        if m.error.take().is_some() {
+                            cx.notify();
+                        }
                     }
                 });
             }

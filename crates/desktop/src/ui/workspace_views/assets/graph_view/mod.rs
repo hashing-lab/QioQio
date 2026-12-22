@@ -257,6 +257,14 @@ pub(super) fn render_assets_graph_view(
     };
 
     if graph.nodes.is_empty() {
+        let has_active_filter = {
+            let a = &app_state.read(cx).store.assets;
+            a.kind_filter.is_some()
+                || !a.search_query.trim().is_empty()
+                || a.graph_state_filter.is_some()
+                || a.graph_rel_filter.is_some()
+        };
+        let st_reset = app_state.clone();
         return v_flex()
             .id("assets-graph-root")
             .flex_1()
@@ -267,27 +275,65 @@ pub(super) fn render_assets_graph_view(
             .p_6()
             .gap_2()
             .child(
-                Icon::new(LucideIcon::GitFork)
-                    .size(pal.icon(28.0))
-                    .text_color(pal.text_muted),
+                Icon::new(if has_active_filter {
+                    LucideIcon::Search
+                } else {
+                    LucideIcon::GitFork
+                })
+                .size(pal.icon(28.0))
+                .text_color(pal.text_muted),
             )
             .child(
                 div()
                     .text_size(pal.fonts.sm)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text_primary)
-                    .child(tr(locale, "No asset graph nodes yet", "当前作用域暂无资产图谱节点")),
+                    .child(if has_active_filter {
+                        tr(locale, "No matching graph nodes", "当前筛选条件下无匹配的图谱节点")
+                    } else {
+                        tr(locale, "No asset graph nodes yet", "当前作用域暂无资产图谱节点")
+                    }),
             )
             .child(
                 div()
                     .text_size(pal.fonts.xs)
                     .text_color(pal.text_muted)
-                    .child(tr(
-                        locale,
-                        "Create assets via '+ New', link them in the detail drawer, or let agents write via asset_write.",
-                        "点击“+ 新建”创建实体/笔记并在详情抽屉中建立关联，或由 Agent 通过 asset_write 写入。",
-                    )),
+                    .child(if has_active_filter {
+                        tr(
+                            locale,
+                            "Clear the active search, kind, state, or relation filters to view all nodes.",
+                            "请清除当前的搜索、类型、状态或关系筛选以查看全部节点。",
+                        )
+                    } else {
+                        tr(
+                            locale,
+                            "Create assets via '+ New', link them in the detail drawer, or let agents write via asset_write.",
+                            "点击“+ 新建”创建实体/笔记并在详情抽屉中建立关联，或由 Agent 通过 asset_write 写入。",
+                        )
+                    }),
             )
+            .when(has_active_filter, |col| {
+                col.child(
+                    action_button(
+                        "assets-graph-empty-reset-filters",
+                        tr(locale, "Reset Filters", "重置筛选"),
+                        ControlTone::Secondary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_reset.update(cx, |s, cx| {
+                            s.store.set_assets_kind_filter(None);
+                            s.store.set_assets_search_query("");
+                            s.store.set_assets_graph_state_filter(None);
+                            s.store.set_assets_graph_rel_filter(None);
+                            s.store.assets.search_sync_gen =
+                                s.store.assets.search_sync_gen.wrapping_add(1);
+                            cx.notify();
+                        });
+                    }),
+                )
+            })
             .test_support()
             .into_any_element();
     }

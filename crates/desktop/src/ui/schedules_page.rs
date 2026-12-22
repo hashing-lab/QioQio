@@ -12,11 +12,12 @@ use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Styled as _, Window, div, px,
 };
 
 use crate::domain::{
@@ -1123,17 +1124,14 @@ pub fn render_schedules_page(
                 },
             ))
         })
-        .child(
-            v_flex()
+        .child({
+            let body = v_flex()
                 .id(ElementId::Name(
                     format!("schedules-content-{page:?}").into(),
                 ))
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .when(page != SchedulePage::History, |body| {
-                    body.overflow_y_scroll()
-                })
                 .child(match page {
                     SchedulePage::Editor => v_flex()
                         .w_full()
@@ -1154,8 +1152,13 @@ pub fn render_schedules_page(
                         schedule_history::render_schedule_history(app_state, palette, cx, wide)
                             .into_any_element()
                     }
-                }),
-        );
+                });
+            if page != SchedulePage::History {
+                body.overflow_y_scrollbar().into_any_element()
+            } else {
+                body.into_any_element()
+            }
+        });
 
     v_flex()
         .id("schedules-page")

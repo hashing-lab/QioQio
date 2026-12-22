@@ -73,17 +73,39 @@ pub(crate) struct ChatColumnGutters {
     pub summary_layout: SummaryLayoutDecision,
 }
 
+/// Returns `true` when `item` renders as a visible child inside `timeline-scroll`
+/// (excluding pending composer-docked approval/plan cards and zero-change checkpoints).
+pub(crate) fn is_timeline_visible_item(item: &TimelineItem) -> bool {
+    !cards::is_pending_dock_item(item) && !item.is_empty_checkpoint()
+}
+
+/// Maps a raw `active_timeline` index to its visible child index inside `timeline-scroll`.
+/// Returns `None` when the item is hidden or docked above the composer.
+pub(crate) fn visible_timeline_index(timeline: &[TimelineItem], raw_index: usize) -> Option<usize> {
+    let item = timeline.get(raw_index)?;
+    if !is_timeline_visible_item(item) {
+        return None;
+    }
+    Some(
+        timeline[..raw_index]
+            .iter()
+            .filter(|it| is_timeline_visible_item(it))
+            .count(),
+    )
+}
+
 fn count_timeline_dots(items: &[TimelineItem]) -> usize {
     items
         .iter()
         .filter(|item| {
-            !item.is_empty_checkpoint()
+            is_timeline_visible_item(item)
                 && matches!(
                     item,
                     TimelineItem::UserMessage { .. }
                         | TimelineItem::SessionHandoff { .. }
                         | TimelineItem::CheckpointMarker { .. }
                         | TimelineItem::ApprovalCard { .. }
+                        | TimelineItem::AskUserCard { .. }
                         | TimelineItem::ProposedPlanCard { .. }
                         | TimelineItem::ContextCompaction { .. }
                         | TimelineItem::ErrorBanner {
@@ -386,7 +408,7 @@ pub fn render_messages_timeline(
     let awaiting_action = timeline_has_turn_action(all_items);
     let items: Vec<TimelineItem> = all_items
         .iter()
-        .filter(|item| !cards::is_pending_dock_item(item) && !item.is_empty_checkpoint())
+        .filter(|item| is_timeline_visible_item(item))
         .cloned()
         .collect();
     let highlighter = store.highlighter.clone();

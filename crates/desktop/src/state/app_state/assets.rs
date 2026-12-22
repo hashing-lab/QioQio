@@ -833,11 +833,15 @@ impl DesktopStore {
     pub fn select_asset(&mut self, asset_id: Option<String>) {
         if self.assets.selected_asset_id != asset_id {
             self.assets.editing_asset_id = None;
+            self.assets.link_draft_open = false;
+            self.assets.link_draft_src_id = None;
         }
         self.assets.selected_asset_id = asset_id.clone();
         let Some(id) = asset_id else {
             self.assets.selected_detail = None;
             self.assets.editing_asset_id = None;
+            self.assets.link_draft_open = false;
+            self.assets.link_draft_src_id = None;
             self.assets.path_result = None;
             return;
         };

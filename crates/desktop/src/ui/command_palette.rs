@@ -225,7 +225,17 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 title: tr(locale, "Clone Git URL / GitHub repo", "克隆 Git 仓库").into(),
                 trailing: None,
                 trailing_is_shortcut: false,
-                action: QuickSearchAction::CloneGitRepo(raw_query.to_owned()),
+                action: {
+                    let trimmed = raw_query.trim();
+                    let looks_like_repo = trimmed.contains("://")
+                        || trimmed.starts_with("git@")
+                        || (trimmed.contains('/') && !trimmed.contains(char::is_whitespace));
+                    if looks_like_repo {
+                        QuickSearchAction::CloneGitRepo(trimmed.to_owned())
+                    } else {
+                        QuickSearchAction::OpenNewProjectModal
+                    }
+                },
             },
             "clone git url github repo 克隆仓库",
             false,
@@ -287,12 +297,12 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 id: "act-modules-settings".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::Blocks),
-                title: tr(locale, "Hot-Plug Modules (M01–M13)", "热插拔模块配置 (M01–M13)").into(),
+                title: tr(locale, "Hot-Plug Modules (M01–M16)", "热插拔模块配置 (M01–M16)").into(),
                 trailing: None,
                 trailing_is_shortcut: false,
                 action: QuickSearchAction::OpenModulesSettings,
             },
-            "modules plugins hot-plug m01 m13 模块 插件 热插拔 开关",
+            "modules plugins hot-plug m01 m16 模块 插件 热插拔 开关",
             false,
         ),
         (
@@ -668,7 +678,7 @@ fn execute_quick_search_action(
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 s.store
-                    .navigate_to_settings_tab(SettingsTab::ModelProviders, 0.0, false);
+                    .navigate_to_settings_tab(SettingsTab::ModelProviders, timeline_scroll_y, false);
                 s.scan_local_credentials(cx);
                 if s.store.http_client.gateway_config().is_some() {
                     s.refresh_gateway_providers(cx);
@@ -721,8 +731,8 @@ fn execute_quick_search_action(
         QuickSearchAction::EnvSelfCheck => {
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
-                s.store.primary_mode = PrimaryMode::Settings;
-                s.store.settings_tab = SettingsTab::Environment;
+                s.store
+                    .navigate_to_settings_tab(SettingsTab::Environment, timeline_scroll_y, false);
                 s.refresh_env_self_check(cx);
                 cx.notify();
             });

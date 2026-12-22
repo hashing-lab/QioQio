@@ -457,7 +457,7 @@ impl AppState {
             // Brief pause lets GPUI hide the feedback modal card for one frame so the
             // screenshot captures the workspace underneath instead of the modal itself.
             tokio::time::sleep(Duration::from_millis(160)).await;
-            let res = capture_desktop_png(&out_path).await.map(|()| out_path);
+            let res = capture_desktop_png(&out_path, locale).await.map(|()| out_path);
             let _ = tx.send(res);
         });
 
@@ -547,7 +547,7 @@ async fn run_shot_cmd(program: &str, args: &[String], out_path: &Path) -> Result
     Err(format!("{program}: {detail}"))
 }
 
-async fn capture_desktop_png(out_path: &Path) -> Result<(), String> {
+async fn capture_desktop_png(out_path: &Path, #[allow(unused_variables)] locale: Locale) -> Result<(), String> {
     if let Some(parent) = out_path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -623,10 +623,12 @@ async fn capture_desktop_png(out_path: &Path) -> Result<(), String> {
             }
         }
         if errs.is_empty() {
-            Err(
-                "未找到系统截图工具（Linux 支持 grim / spectacle / gnome-screenshot / scrot / maim / import）"
-                    .to_owned(),
+            Err(tr(
+                locale,
+                "No system screenshot tool found (Linux supports grim / spectacle / gnome-screenshot / scrot / maim / import)",
+                "未找到系统截图工具（Linux 支持 grim / spectacle / gnome-screenshot / scrot / maim / import）",
             )
+            .to_owned())
         } else {
             Err(errs.join(" | "))
         }

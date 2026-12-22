@@ -90,33 +90,40 @@ pub(super) fn render_add_link_form(
                             .child(tr(locale, "Target Asset", "目标资产")),
                     )
                     .child(
-                        h_flex()
+                        div()
+                            .id("assets-link-dst-scroll")
                             .w_full()
-                            .gap_1()
-                            .flex_wrap()
-                            .children(candidates.iter().take(12).map(|(cid, ctitle)| {
-                                let active = chosen_dst == *cid;
-                                let cid_click = cid.clone();
-                                let ts = target_state.clone();
-                                action_button(
-                                    ElementId::Name(format!("assets-link-dst-{cid}").into()),
-                                    ctitle.clone(),
-                                    if active {
-                                        ControlTone::Primary
-                                    } else {
-                                        ControlTone::Ghost
-                                    },
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let next = cid_click.clone();
-                                    ts.update(cx, |v, cx| {
-                                        *v = next;
-                                        cx.notify();
-                                    });
-                                })
-                            })),
+                            .max_h(px(120.0))
+                            .overflow_y_scrollbar()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(candidates.iter().map(|(cid, ctitle)| {
+                                        let active = chosen_dst == *cid;
+                                        let cid_click = cid.clone();
+                                        let ts = target_state.clone();
+                                        action_button(
+                                            ElementId::Name(format!("assets-link-dst-{cid}").into()),
+                                            ctitle.clone(),
+                                            if active {
+                                                ControlTone::Primary
+                                            } else {
+                                                ControlTone::Ghost
+                                            },
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let next = cid_click.clone();
+                                            ts.update(cx, |v, cx| {
+                                                *v = next;
+                                                cx.notify();
+                                            });
+                                        })
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -196,7 +203,7 @@ pub(super) fn render_add_link_form(
                                         ElementId::Name(
                                             format!("assets-link-st-{}", st_opt.as_str()).into(),
                                         ),
-                                        st_opt.as_str(),
+                                        super::graph_view::link_state_label(st_opt, locale),
                                         if chosen_state == st_opt {
                                             ControlTone::Secondary
                                         } else {

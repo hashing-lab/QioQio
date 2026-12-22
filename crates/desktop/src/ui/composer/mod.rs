@@ -8,9 +8,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, RenderOnce, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px, rgb,
+    App, ClipboardEntry, ElementId, Entity, ExternalPaths, Focusable as _, ImageFormat,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, RenderOnce,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
 };
 
 use crate::domain::{ReasoningEffort, ToastLevel, WorkMode, catalog_models};
@@ -262,6 +262,7 @@ pub fn render_composer(
         *palette,
     );
     let st_drop = app_state.clone();
+    let st_paste = app_state.clone();
     let drop_accent = palette.accent;
     let drop_accent_soft = palette.accent_soft;
     let st_up = app_state.clone();
@@ -566,8 +567,66 @@ pub fn render_composer(
                                 .relative()
                                 .w_full()
                                 .capture_action(move |_: &Paste, window, cx| {
-                                    let Some(token) = cx.read_from_clipboard()
-                                        .and_then(|item| item.text())
+                                    let Some(item) = cx.read_from_clipboard() else {
+                                        return;
+                                    };
+                                    let mut images: Vec<(Vec<u8>, &'static str)> = Vec::new();
+                                    let mut paths = Vec::new();
+                                    for entry in item.entries() {
+                                        match entry {
+                                            ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                                                let ext = match image.format {
+                                                    ImageFormat::Png => "png",
+                                                    ImageFormat::Jpeg => "jpg",
+                                                    ImageFormat::Webp => "webp",
+                                                    ImageFormat::Gif => "gif",
+                                                    ImageFormat::Svg => "svg",
+                                                    ImageFormat::Bmp => "bmp",
+                                                    ImageFormat::Tiff => "tiff",
+                                                    ImageFormat::Ico => "ico",
+                                                    ImageFormat::Pnm => "pnm",
+                                                };
+                                                images.push((image.bytes.clone(), ext));
+                                            }
+                                            ClipboardEntry::ExternalPaths(ext_paths) => {
+                                                paths.extend(ext_paths.paths().iter().cloned());
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    if !images.is_empty() || !paths.is_empty() {
+                                        st_paste.update(cx, |s, cx| {
+                                            for (bytes, ext) in images {
+                                                if let Err(err) = s.store.attach_composer_clipboard_image(&bytes, ext) {
+                                                    let loc = s.store.active_locale();
+                                                    s.store.push_toast(
+                                                        ToastLevel::Error,
+                                                        tr(loc, "Failed to paste image", "粘贴图片失败"),
+                                                        Some(err),
+                                                    );
+                                                }
+                                            }
+                                            if !paths.is_empty() {
+                                                let added = s.store.add_composer_files(&paths);
+                                                if added > 0 {
+                                                    let loc = s.store.active_locale();
+                                                    s.store.push_toast(
+                                                        ToastLevel::Success,
+                                                        match loc {
+                                                            Locale::EnUs => format!("Attached {added} item(s)"),
+                                                            Locale::ZhCn => format!("已添加 {added} 个附件"),
+                                                        },
+                                                        None,
+                                                    );
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    let Some(token) = item
+                                        .text()
                                         .and_then(|text| paste::paste_token(&text))
                                     else {
                                         return;
@@ -885,8 +944,11 @@ pub fn render_composer(
                                                         {
                                                             return;
                                                         }
+                                                        let literal = input_for_send.read(cx).value().to_string();
                                                         if popup_items::select_research_slash(
-                                                            &st_send, &input_for_send, &raw, window, cx,
+                                                            &st_send, &input_for_send, &literal, window, cx,
+                                                        ) || popup_items::select_typed_skill_slash(
+                                                            &st_send, &input_for_send, &literal, window, cx,
                                                         ) {
                                                             return;
                                                         }

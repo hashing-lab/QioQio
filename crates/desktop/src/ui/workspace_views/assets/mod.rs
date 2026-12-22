@@ -155,14 +155,42 @@ pub fn render_assets_explorer_view(
                 return;
             }
             st_drop.update(cx, |s, cx| {
-                for path in dropped {
-                    if path.is_file() {
-                        let _ = s.store.import_local_asset(
-                            &path,
-                            import_storage_mode,
-                            Sensitivity::Normal,
-                        );
-                    }
+                let loc = s.store.active_locale();
+                if s.store.assets.scope == AssetScope::Session
+                    && s.store.resolved_asset_dir(AssetScope::Session).is_none()
+                {
+                    s.store.push_toast(
+                        ToastLevel::Warning,
+                        tr(
+                            loc,
+                            "Select or start a thread first to import into Session assets.",
+                            "请先选择或新建一个对话会话，再导入会话级资产。",
+                        ),
+                        None,
+                    );
+                    cx.notify();
+                    return;
+                }
+                let files: Vec<_> = dropped.into_iter().filter(|p| p.is_file()).collect();
+                if files.is_empty() {
+                    s.store.push_toast(
+                        ToastLevel::Warning,
+                        tr(
+                            loc,
+                            "Only files can be imported as assets (folders were skipped).",
+                            "仅支持导入单个或多个文件（已忽略文件夹）。",
+                        ),
+                        None,
+                    );
+                    cx.notify();
+                    return;
+                }
+                for path in files {
+                    let _ = s.store.import_local_asset(
+                        &path,
+                        import_storage_mode,
+                        Sensitivity::Normal,
+                    );
                 }
                 cx.notify();
             });
@@ -317,6 +345,7 @@ pub fn render_assets_explorer_view(
                                         palette,
                                     )
                                     .icon(Icon::new(LucideIcon::Upload))
+                                    .disabled(session_unavailable)
                                     .tooltip(tr(
                                         locale,
                                         "Import local files or images into the active scope (or drag & drop anywhere here)",
@@ -481,6 +510,8 @@ pub fn render_assets_explorer_view(
                                     st_reset.update(cx, |s, cx| {
                                         s.store.set_assets_kind_filter(None);
                                         s.store.set_assets_search_query("");
+                                        s.store.set_assets_graph_state_filter(None);
+                                        s.store.set_assets_graph_rel_filter(None);
                                         cx.notify();
                                     });
                                 }),

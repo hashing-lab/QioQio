@@ -665,9 +665,15 @@ fn qa_timeline_autofollow_during_streaming_and_after_jump_to_bottom(cx: &mut gpu
     //    live tracking for subsequent streaming chunks!
     ui.click(cx, "tl-scroll-bottom");
     ui.assert_absent(cx, "tl-scroll-bottom");
-    std::thread::sleep(Duration::from_millis(480));
-    ui.render(cx);
-    ui.render(cx);
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    loop {
+        ui.render(cx);
+        let (off_cur, max_cur) = scroll_metrics(cx);
+        if (max_cur + off_cur).abs() <= 2.0 || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
     let (off_rejoin, max_rejoin) = scroll_metrics(cx);
     assert!(
         (max_rejoin + off_rejoin).abs() <= 2.0,

@@ -12,8 +12,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ElementId, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle,
+    AnyElement, App, AppContext as _, ElementId, Entity, EntityInputHandler as _, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
@@ -39,6 +39,7 @@ use super::member_inspector_stream::{
 struct SteerComposerState {
     input: Entity<TextareaState>,
     synced_target: Option<(String, String)>,
+    last_placeholder: String,
     last_item_count: usize,
     scroll: ScrollHandle,
     _sub: Subscription,
@@ -263,6 +264,11 @@ pub fn render_room_member_inspector(
                     });
                 }
                 InputEvent::PressEnter { shift: false, .. } => {
+                    if inp.update(cx, |i, cx| i.marked_text_range(window, cx).is_some())
+                        || st_ev.read(cx).store.workspace_storage_error.is_some()
+                    {
+                        return;
+                    }
                     let handle = st_ev
                         .read(cx)
                         .store
@@ -279,6 +285,7 @@ pub fn render_room_member_inspector(
         SteerComposerState {
             input,
             synced_target: None,
+            last_placeholder: "Steer this member...".to_owned(),
             last_item_count: 0,
             scroll: ScrollHandle::new(),
             _sub: sub,
@@ -291,7 +298,7 @@ pub fn render_room_member_inspector(
     );
     let target_key = (thread_id.clone(), member.id.clone());
     let total_items = public_turns.len() + private_turns.len();
-    let (steer_input, tools_scroll, needs_sync, should_scroll_bottom) = {
+    let (steer_input, tools_scroll, needs_sync, placeholder_changed, should_scroll_bottom) = {
         let r = steer_state.read(cx);
         let target_changed = r.synced_target.as_ref() != Some(&target_key);
         let grew = total_items > r.last_item_count;
@@ -299,6 +306,7 @@ pub fn render_room_member_inspector(
             r.input.clone(),
             r.scroll.clone(),
             target_changed,
+            r.last_placeholder.clone(),
             target_changed || grew,
         )
     };
@@ -308,22 +316,34 @@ pub fn render_room_member_inspector(
         (Locale::EnUs, false) => format!("Private chat with @{}…", member.handle),
         (Locale::ZhCn, false) => format!("与 @{} 私聊（仅该成员可见）…", member.handle),
     };
+    let needs_placeholder = placeholder_changed != placeholder_text;
     if needs_sync {
         steer_input.update(cx, |inp, cx| {
-            inp.set_placeholder(placeholder_text.clone(), window, cx);
+            if needs_placeholder {
+                inp.set_placeholder(placeholder_text.clone(), window, cx);
+            }
             inp.set_value(draft_steer.clone(), window, cx);
         });
         steer_state.update(cx, |st, _| {
             st.synced_target = Some(target_key);
+            st.last_placeholder = placeholder_text;
             st.last_item_count = total_items;
         });
     } else {
-        steer_input.update(cx, |inp, cx| {
-            inp.set_placeholder(placeholder_text.clone(), window, cx);
-            if draft_steer.is_empty() && !inp.value().is_empty() {
-                inp.set_value("", window, cx);
+        let clear_stale_input = draft_steer.is_empty() && !steer_input.read(cx).value().is_empty();
+        if needs_placeholder || clear_stale_input {
+            steer_input.update(cx, |inp, cx| {
+                if needs_placeholder {
+                    inp.set_placeholder(placeholder_text.clone(), window, cx);
+                }
+                if clear_stale_input {
+                    inp.set_value("", window, cx);
+                }
+            });
+            if needs_placeholder {
+                steer_state.update(cx, |st, _| st.last_placeholder = placeholder_text);
             }
-        });
+        }
         if should_scroll_bottom {
             steer_state.update(cx, |st, _| st.last_item_count = total_items);
         }

@@ -1,10 +1,11 @@
 use chrono::{Local, TimeZone as _, Utc};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div,
+    Styled as _, div,
 };
 
 use super::run_status_label;
@@ -231,7 +232,7 @@ pub(super) fn render_schedule_history(
             )
         })
         .child(
-            v_flex()
+            div()
                 .id(ElementId::Name(
                     match scope {
                         Some(picked) => format!("sched-history-scroll-{filter:?}-{}", picked.id),
@@ -243,9 +244,14 @@ pub(super) fn render_schedule_history(
                 .when(count > 0, gpui_kit::Styled::flex_1)
                 .min_h_0()
                 .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
-                .overflow_y_scroll()
                 .test_support()
-                .when(wide && count > 0, |table| {
+                .child(
+                    v_flex()
+                        .id("sched-history-scroll-inner")
+                        .size_full()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .when(wide && count > 0, |table| {
                     table.child(
                         h_flex()
                             .w_full()
@@ -544,6 +550,7 @@ pub(super) fn render_schedule_history(
                         ),
                     )
                 }),
+                ),
         )
         .test_support()
 }

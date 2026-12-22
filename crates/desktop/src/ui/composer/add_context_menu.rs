@@ -89,11 +89,11 @@ fn insert_trigger_and_open_popup(
 
     composer_input.update(cx, |inp, cx| {
         inp.set_value(next.clone(), window, cx);
-        let end_line = next.lines().count().saturating_sub(1);
+        let end_line = next.split('\n').count().saturating_sub(1);
         let end_col = next
             .rsplit('\n')
             .next()
-            .map_or(0, |last| last.chars().count());
+            .map_or(0, |last| last.encode_utf16().count());
         inp.set_cursor_position(
             Position {
                 line: end_line as u32,

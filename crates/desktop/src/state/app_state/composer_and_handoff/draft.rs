@@ -142,6 +142,47 @@ impl DesktopStore {
         self.composer_chips.len().saturating_sub(before)
     }
 
+    /// Persists a pasted clipboard image into a local scratch directory and attaches it
+    /// to the active composer chips (with a localized toast).
+    pub fn attach_composer_clipboard_image(
+        &mut self,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<usize, String> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let safe_ext = match ext.to_ascii_lowercase().as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "tif" | "tiff" => {
+                ext.to_ascii_lowercase()
+            }
+            _ => "png".to_owned(),
+        };
+        let dir = self
+            .config_path
+            .parent()
+            .map(|p| p.join("pasted-images"))
+            .unwrap_or_else(|| std::env::temp_dir().join("qioqio-desktop-pasted-images"));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create pasted-images dir: {e}"))?;
+        let filename = format!(
+            "paste-{}-{}.{safe_ext}",
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            &Uuid::new_v4().simple().to_string()[..6]
+        );
+        let out_path = dir.join(filename);
+        std::fs::write(&out_path, bytes).map_err(|e| format!("write pasted image: {e}"))?;
+        let added = self.add_composer_files(&[out_path]);
+        if added > 0 {
+            let locale = self.active_locale();
+            self.push_toast(
+                ToastLevel::Success,
+                tr(locale, "Pasted image from clipboard", "已粘贴剪贴板图片"),
+                None,
+            );
+        }
+        Ok(added)
+    }
+
     pub fn remove_composer_chip(&mut self, chip_id: &str) {
         self.composer_chips.retain(|c| c.id != chip_id);
         if self
