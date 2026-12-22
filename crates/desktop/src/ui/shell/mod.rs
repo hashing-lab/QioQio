@@ -42,7 +42,7 @@ mod child_page;
 mod bootstrap;
 pub(crate) mod consistency_banner;
 mod frame_state;
-mod panel_motion;
+pub(crate) mod panel_motion;
 mod input_handlers;
 mod modals;
 mod overlays;
@@ -168,14 +168,17 @@ pub struct DesktopShell {
     last_terminal_output_seq: u64,
     last_terminal_scroll_y: f32,
     last_terminal_max_y: f32,
+    terminal_smooth_scroll: Option<panel_motion::SmoothScrollTo>,
     terminal_scroll_follow_pending: bool,
     last_timeline_thread_id: Option<String>,
     last_timeline_content_sig: (usize, usize, usize, usize, bool),
     last_timeline_scroll_y: f32,
     last_timeline_max_y: f32,
     timeline_auto_follow: bool,
-    timeline_smooth_scroll: Option<panel_motion::SmoothScrollToBottom>,
+    timeline_smooth_scroll: Option<panel_motion::SmoothScrollTo>,
     timeline_scroll_follow_pending: bool,
+    research_smooth_scroll: Option<panel_motion::SmoothScrollTo>,
+    last_research_scroll_y: f32,
     last_terminal_grid_size: Option<(usize, usize)>,
     last_ui_font_picker_target: Option<UiFontRole>,
     last_summary_quick_add: Option<SummaryQuickAddTarget>,

@@ -112,7 +112,10 @@ pub fn render_call_trace_view(
     };
     let json_dispatch = call_trace_json_dispatch(app_state);
 
-    // Apply scroll jump inside Conversation Stream when a rail card or search hit was triggered.
+    // Apply smooth scroll jump inside Conversation Stream when a rail card or search hit was triggered.
+    let smooth_state = window.use_keyed_state("call-trace-smooth-scroll", cx, |_, _| {
+        (None::<crate::ui::shell::panel_motion::SmoothScrollTo>, 0.0_f32)
+    });
     if view_mode == CallTraceViewMode::Stream
         && let Some(ref target_id) = pending_scroll
     {
@@ -142,7 +145,49 @@ pub fn render_call_trace_view(
             })
             .position(|t| t.item_id == *target_id)
         {
-            stream_scroll.scroll_to_item(pos);
+            if let Some((target_y, _)) =
+                crate::ui::messages_timeline::compute_timeline_anchor_target(stream_scroll, pos, 16.0)
+                && !cx.reduce_motion()
+            {
+                let cur_off_y = f32::from(stream_scroll.offset().y);
+                let cur_max_y = f32::from(stream_scroll.max_offset().y);
+                let anim = crate::ui::shell::panel_motion::SmoothScrollTo::to_offset_y(
+                    cur_off_y,
+                    target_y,
+                    cur_max_y,
+                    std::time::Instant::now(),
+                );
+                smooth_state.update(cx, |st, _| {
+                    *st = (Some(anim), cur_off_y);
+                });
+                window.request_animation_frame();
+            } else {
+                smooth_state.update(cx, |st, _| st.0 = None);
+                stream_scroll.scroll_to_item(pos);
+            }
+        }
+    } else if view_mode != CallTraceViewMode::Stream {
+        smooth_state.update(cx, |st, _| st.0 = None);
+    }
+
+    if view_mode == CallTraceViewMode::Stream {
+        let (active_anim, last_y) = *smooth_state.read(cx);
+        if let Some(anim) = active_anim {
+            let cur_off_y = f32::from(stream_scroll.offset().y);
+            let cur_max_y = f32::from(stream_scroll.max_offset().y);
+            if (cur_off_y - last_y).abs() > 1.0 {
+                smooth_state.update(cx, |st, _| *st = (None, cur_off_y));
+            } else {
+                let (next_y, finished) =
+                    anim.sample(cur_max_y, std::time::Instant::now(), cx.reduce_motion());
+                stream_scroll.set_offset(gpui_kit::point(px(0.0), px(next_y)));
+                smooth_state.update(cx, |st, _| {
+                    *st = (if finished { None } else { Some(anim) }, next_y);
+                });
+                if !finished {
+                    window.request_animation_frame();
+                }
+            }
         }
     }
 

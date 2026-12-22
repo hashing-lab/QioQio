@@ -82,7 +82,6 @@ pub fn render_terminal_drawer(
     let scroll_down = terminal_scroll.clone();
     let scroll_move = terminal_scroll.clone();
     let scroll_wheel = terminal_scroll.clone();
-    let scroll_jump = terminal_scroll.clone();
 
     let hide_tip = tr(locale, "Hide Terminal", "隐藏终端");
 
@@ -750,11 +749,9 @@ pub fn render_terminal_drawer(
                                     .shadow_md()
                                     .hover(|s| s.bg(palette.bg_row_hover))
                                     .on_click(move |_, _, cx| {
-                                        scroll_jump.scroll_to_bottom();
                                         st_jump.update(cx, |s, cx| {
                                             s.store.terminal_auto_scroll = true;
-                                            s.store.terminal_output_seq =
-                                                s.store.terminal_output_seq.wrapping_add(1);
+                                            s.store.pending_smooth_terminal_scroll_to_bottom = true;
                                             cx.notify();
                                         });
                                         cx.refresh_windows();

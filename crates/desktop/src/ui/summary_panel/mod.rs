@@ -399,11 +399,19 @@ fn jump_to_turn_action(
     id: &str,
     cx: &mut App,
 ) {
-    let next_scrolled_up =
-        crate::ui::messages_timeline::scroll_timeline_to_anchor(scroll, index, 52.0);
+    let (smooth_y, next_scrolled_up) =
+        match crate::ui::messages_timeline::compute_timeline_anchor_target(scroll, index, 52.0) {
+            Some((y, up)) => (Some(y), up),
+            None => (
+                None,
+                crate::ui::messages_timeline::scroll_timeline_to_anchor(scroll, index, 52.0),
+            ),
+        };
     state.update(cx, |s, cx| {
         s.store.focused_timeline_item_id = Some(id.to_owned());
         s.store.pending_scroll_to_bottom = false;
+        s.store.pending_smooth_scroll_to_bottom = false;
+        s.store.pending_smooth_scroll_target_y = smooth_y;
         s.store.timeline_scrolled_up = next_scrolled_up;
         s.store.summary_expand.narrow_overlay_expanded = false;
         cx.notify();

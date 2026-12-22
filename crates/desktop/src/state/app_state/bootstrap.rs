@@ -388,6 +388,8 @@ impl DesktopStore {
             timeline_scrolled_up: false,
             pending_scroll_to_bottom: false,
             pending_smooth_scroll_to_bottom: false,
+            pending_smooth_scroll_target_y: None,
+            pending_smooth_terminal_scroll_to_bottom: false,
             pending_restore_scroll_y: None,
             model_picker_focus_index: None,
             command_palette_open: false,

@@ -28,30 +28,75 @@ impl Reveal {
     }
 }
 
-/// Smooth cubic ease-out transition for timeline "Jump to bottom" (`280..=460ms`),
-/// dynamically tracking a growing `max_y` during live streaming and honoring `reduce_motion`.
+/// Target for a smooth ease-out vertical scroll transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SmoothScrollTarget {
+    /// Dynamically tracks `-cur_max_y` on every frame (even as live output grows).
+    Bottom,
+    /// Glides smoothly to a specific scroll offset `y` (clamped within `[-cur_max_y, 0.0]`).
+    OffsetY(f32),
+}
+
+/// Smooth cubic ease-out transition for programmatic scroll jumps (`220..=460ms`),
+/// honoring `reduce_motion` and dynamically tracking growing targets during live streaming.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct SmoothScrollToBottom {
+pub(crate) struct SmoothScrollTo {
     start_y: f32,
+    target: SmoothScrollTarget,
     start_time: Instant,
     duration_ms: f32,
 }
 
-impl SmoothScrollToBottom {
-    pub(super) fn start(cur_off_y: f32, cur_max_y: f32, now: Instant) -> Self {
+impl SmoothScrollTo {
+    pub(crate) fn to_bottom(cur_off_y: f32, cur_max_y: f32, now: Instant) -> Self {
         let distance = (cur_max_y + cur_off_y).max(0.0);
         let duration_ms = (280.0 + (distance / 10.0)).clamp(280.0, 460.0);
         Self {
             start_y: cur_off_y,
+            target: SmoothScrollTarget::Bottom,
             start_time: now,
             duration_ms,
         }
     }
 
-    /// Samples the next scroll offset toward `-cur_max_y`.
+    pub(crate) fn to_offset_y(
+        cur_off_y: f32,
+        target_y: f32,
+        cur_max_y: f32,
+        now: Instant,
+    ) -> Self {
+        let clamped_target = if cur_max_y <= 0.0 {
+            0.0
+        } else {
+            target_y.clamp(-cur_max_y, 0.0)
+        };
+        let distance = (clamped_target - cur_off_y).abs();
+        let duration_ms = (220.0 + (distance / 10.0)).clamp(220.0, 420.0);
+        Self {
+            start_y: cur_off_y,
+            target: SmoothScrollTarget::OffsetY(clamped_target),
+            start_time: now,
+            duration_ms,
+        }
+    }
+
+    pub(crate) fn is_bottom(self) -> bool {
+        matches!(self.target, SmoothScrollTarget::Bottom)
+    }
+
+    /// Samples the next scroll offset toward the active target.
     /// Returns `(next_offset_y, finished)`.
-    pub(super) fn sample(self, cur_max_y: f32, now: Instant, reduced: bool) -> (f32, bool) {
-        let target_y = -cur_max_y;
+    pub(crate) fn sample(self, cur_max_y: f32, now: Instant, reduced: bool) -> (f32, bool) {
+        let target_y = match self.target {
+            SmoothScrollTarget::Bottom => -cur_max_y,
+            SmoothScrollTarget::OffsetY(y) => {
+                if cur_max_y <= 0.0 {
+                    0.0
+                } else {
+                    y.clamp(-cur_max_y, 0.0)
+                }
+            }
+        };
         if reduced || (target_y - self.start_y).abs() <= 1.0 {
             return (target_y, true);
         }
@@ -60,7 +105,7 @@ impl SmoothScrollToBottom {
         if t >= 1.0 {
             return (target_y, true);
         }
-        // Cubic ease-out: smooth responsive takeoff with a cushioned landing at the bottom.
+        // Cubic ease-out: smooth responsive takeoff with a cushioned landing.
         let eased = 1.0 - (1.0 - t).powi(3);
         let next_y = self.start_y + (target_y - self.start_y) * eased;
         let done = (target_y - next_y).abs() <= 0.75;
@@ -92,7 +137,8 @@ mod tests {
     #[test]
     fn smooth_scroll_to_bottom_eases_monotonically_and_tracks_growing_target() {
         let t0 = Instant::now();
-        let anim = SmoothScrollToBottom::start(-200.0, 1200.0, t0);
+        let anim = SmoothScrollTo::to_bottom(-200.0, 1200.0, t0);
+        assert!(anim.is_bottom());
         let (y0, done0) = anim.sample(1200.0, t0, false);
         assert!(!done0);
         assert!((y0 - (-200.0)).abs() < 0.01);
@@ -114,5 +160,24 @@ mod tests {
         let (y_red, done_red) = anim.sample(1200.0, t0, true);
         assert!(done_red);
         assert_eq!(y_red, -1200.0);
+    }
+
+    #[test]
+    fn smooth_scroll_to_offset_y_eases_upward_and_clamps_to_bounds() {
+        let t0 = Instant::now();
+        let anim = SmoothScrollTo::to_offset_y(-1100.0, -250.0, 1400.0, t0);
+        assert!(!anim.is_bottom());
+        let (y_mid, done_mid) = anim.sample(1400.0, t0 + Duration::from_millis(90), false);
+        assert!(!done_mid);
+        assert!(y_mid > -1100.0 && y_mid < -250.0);
+
+        let (y_end, done_end) = anim.sample(1400.0, t0 + Duration::from_millis(500), false);
+        assert!(done_end);
+        assert_eq!(y_end, -250.0);
+
+        // Reduced motion jumps straight to clamped target.
+        let (y_red, done_red) = anim.sample(1400.0, t0, true);
+        assert!(done_red);
+        assert_eq!(y_red, -250.0);
     }
 }

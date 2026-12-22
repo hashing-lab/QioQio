@@ -115,6 +115,8 @@ impl DesktopShell {
         if research_thread_changed {
             self.research_sources_thread = research_thread;
             self.research_sources_scroll.set_offset(Default::default());
+            self.research_smooth_scroll = None;
+            self.last_research_scroll_y = 0.0;
         }
         if research_thread_changed || self.app_state.read(cx).store.research_ui.pending_source_jump.is_some() {
             let (jump, query) = self.app_state.update(cx, |state, _| {
@@ -124,7 +126,45 @@ impl DesktopShell {
                 self.research_search_input.update(cx, |input, cx| input.set_value(query, window, cx));
             }
             if let Some(row) = jump {
-                self.research_sources_scroll.scroll_to_top_of_item(row);
+                if let Some((target_y, _)) = crate::ui::messages_timeline::compute_timeline_anchor_target(
+                    &self.research_sources_scroll,
+                    row,
+                    12.0,
+                ) && !cx.reduce_motion()
+                {
+                    let cur_off_y = f32::from(self.research_sources_scroll.offset().y);
+                    let cur_max_y = f32::from(self.research_sources_scroll.max_offset().y);
+                    self.research_smooth_scroll = Some(super::panel_motion::SmoothScrollTo::to_offset_y(
+                        cur_off_y,
+                        target_y,
+                        cur_max_y,
+                        std::time::Instant::now(),
+                    ));
+                    self.last_research_scroll_y = cur_off_y;
+                    window.request_animation_frame();
+                } else {
+                    self.research_smooth_scroll = None;
+                    self.research_sources_scroll.scroll_to_top_of_item(row);
+                }
+            }
+        }
+        if let Some(anim) = self.research_smooth_scroll {
+            let cur_off_y = f32::from(self.research_sources_scroll.offset().y);
+            let cur_max_y = f32::from(self.research_sources_scroll.max_offset().y);
+            if (cur_off_y - self.last_research_scroll_y).abs() > 1.0 {
+                self.research_smooth_scroll = None;
+                self.last_research_scroll_y = cur_off_y;
+            } else {
+                let (next_y, finished) =
+                    anim.sample(cur_max_y, std::time::Instant::now(), cx.reduce_motion());
+                self.research_sources_scroll
+                    .set_offset(gpui_kit::point(px(0.0), px(next_y)));
+                self.last_research_scroll_y = next_y;
+                if finished {
+                    self.research_smooth_scroll = None;
+                } else {
+                    window.request_animation_frame();
+                }
             }
         }
         // Adapt legacy entry points (including deep links and shortcuts) into the
@@ -259,6 +299,8 @@ impl DesktopShell {
             timeline_content_sig,
             mut timeline_scrolled_up,
             need_smooth_bottom,
+            smooth_target_y,
+            need_smooth_terminal_bottom,
         ) = {
             let store = &self.app_state.read(cx).store;
             (
@@ -267,6 +309,8 @@ impl DesktopShell {
                 active_timeline_scroll_sig(store),
                 store.timeline_scrolled_up,
                 store.pending_smooth_scroll_to_bottom,
+                store.pending_smooth_scroll_target_y,
+                store.pending_smooth_terminal_scroll_to_bottom,
             )
         };
         let mut timeline_scrolling_to_bottom = false;
@@ -280,6 +324,7 @@ impl DesktopShell {
                 self.app_state.update(cx, |s, _| {
                     s.store.pending_scroll_to_bottom = false;
                     s.store.pending_smooth_scroll_to_bottom = false;
+                    s.store.pending_smooth_scroll_target_y = None;
                     s.store.pending_restore_scroll_y = None;
                 });
                 self.timeline_scroll
@@ -294,10 +339,10 @@ impl DesktopShell {
                 self.timeline_scroll_follow_pending = false;
             } else {
                 // Detect manual user scrolling (including scrollbar thumb drags where `on_scroll`
-                // does not fire). Any upward movement (`offset.y` becoming more positive)
-                // immediately disengages `timeline_auto_follow` and cancels any in-flight smooth
-                // scroll so even gentle touchpad nudges never snap back.
-                let any_pending_jump = need_bottom || need_smooth_bottom;
+                // does not fire). Any manual scroll cancels an in-flight smooth transition; upward
+                // movement disengages `timeline_auto_follow` immediately.
+                let any_pending_jump =
+                    need_bottom || need_smooth_bottom || smooth_target_y.is_some();
                 let user_moved_up = !thread_switched
                     && !any_pending_jump
                     && cur_off_y > self.last_timeline_scroll_y + 0.5;
@@ -321,10 +366,11 @@ impl DesktopShell {
                             });
                         }
                     }
-                } else if !self.timeline_scroll_follow_pending
-                    && self.timeline_smooth_scroll.is_none()
-                    && user_moved_down
-                {
+                } else if !self.timeline_scroll_follow_pending && user_moved_down {
+                    // Manual downward scroll cancels any in-flight target-offset glide.
+                    if self.timeline_smooth_scroll.is_some() {
+                        self.timeline_smooth_scroll = None;
+                    }
                     if distance_from_bottom <= 12.0 {
                         self.timeline_auto_follow = true;
                     }
@@ -338,7 +384,14 @@ impl DesktopShell {
 
                 if timeline_scrolled_up && !any_pending_jump {
                     self.timeline_auto_follow = false;
-                    self.timeline_smooth_scroll = None;
+                    // Only cancel a bottom-seeking glide when scrolled up; keep upward/target-offset
+                    // glides (dot rail / summary jumps) running smoothly to their anchor.
+                    if self
+                        .timeline_smooth_scroll
+                        .is_some_and(super::panel_motion::SmoothScrollTo::is_bottom)
+                    {
+                        self.timeline_smooth_scroll = None;
+                    }
                 }
 
                 let content_changed =
@@ -350,6 +403,7 @@ impl DesktopShell {
                     self.app_state.update(cx, |s, _| {
                         s.store.pending_scroll_to_bottom = false;
                         s.store.pending_smooth_scroll_to_bottom = false;
+                        s.store.pending_smooth_scroll_target_y = None;
                         s.store.timeline_scrolled_up = false;
                     });
                     self.timeline_smooth_scroll = None;
@@ -361,6 +415,7 @@ impl DesktopShell {
                 } else if need_smooth_bottom {
                     self.app_state.update(cx, |s, _| {
                         s.store.pending_smooth_scroll_to_bottom = false;
+                        s.store.pending_smooth_scroll_target_y = None;
                         s.store.timeline_scrolled_up = false;
                     });
                     self.timeline_auto_follow = true;
@@ -372,8 +427,36 @@ impl DesktopShell {
                         self.timeline_scroll_follow_pending = true;
                         window.refresh();
                     } else {
-                        let anim = super::panel_motion::SmoothScrollToBottom::start(
+                        let anim = super::panel_motion::SmoothScrollTo::to_bottom(
                             cur_off_y,
+                            cur_max_y,
+                            std::time::Instant::now(),
+                        );
+                        self.timeline_smooth_scroll = Some(anim);
+                        self.timeline_scroll_follow_pending = false;
+                        window.request_animation_frame();
+                    }
+                } else if let Some(target_y) = smooth_target_y {
+                    self.app_state.update(cx, |s, _| {
+                        s.store.pending_smooth_scroll_target_y = None;
+                    });
+                    let clamped_target = if cur_max_y <= 0.0 {
+                        0.0
+                    } else {
+                        target_y.clamp(-cur_max_y, 0.0)
+                    };
+                    let target_at_bottom = cur_max_y <= 40.0 || (cur_max_y + clamped_target) <= 12.0;
+                    self.timeline_auto_follow = target_at_bottom && !timeline_scrolled_up;
+                    let reduced = cx.reduce_motion();
+                    if reduced || (clamped_target - cur_off_y).abs() <= 2.0 {
+                        self.timeline_smooth_scroll = None;
+                        self.timeline_scroll
+                            .set_offset(gpui_kit::point(px(0.0), px(clamped_target)));
+                        next_recorded_scroll_y = clamped_target;
+                    } else {
+                        let anim = super::panel_motion::SmoothScrollTo::to_offset_y(
+                            cur_off_y,
+                            clamped_target,
                             cur_max_y,
                             std::time::Instant::now(),
                         );
@@ -384,14 +467,22 @@ impl DesktopShell {
                 } else if let Some(anim) = self.timeline_smooth_scroll {
                     let (next_y, finished) =
                         anim.sample(cur_max_y, std::time::Instant::now(), cx.reduce_motion());
-                    timeline_scrolling_to_bottom = true;
+                    if anim.is_bottom() {
+                        timeline_scrolling_to_bottom = true;
+                    }
                     if finished {
                         self.timeline_smooth_scroll = None;
-                        self.timeline_auto_follow = true;
-                        self.timeline_scroll.scroll_to_bottom();
-                        self.timeline_scroll_follow_pending = true;
-                        next_recorded_scroll_y = -cur_max_y;
-                        window.refresh();
+                        if anim.is_bottom() {
+                            self.timeline_auto_follow = true;
+                            self.timeline_scroll.scroll_to_bottom();
+                            self.timeline_scroll_follow_pending = true;
+                            next_recorded_scroll_y = -cur_max_y;
+                            window.refresh();
+                        } else {
+                            self.timeline_scroll
+                                .set_offset(gpui_kit::point(px(0.0), px(next_y)));
+                            next_recorded_scroll_y = next_y;
+                        }
                     } else {
                         self.timeline_scroll
                             .set_offset(gpui_kit::point(px(0.0), px(next_y)));
@@ -661,7 +752,20 @@ impl DesktopShell {
             }
             let cur_max_y = f32::from(self.terminal_scroll.max_offset().y);
             let cur_off_y = f32::from(self.terminal_scroll.offset().y);
-            if !self.terminal_scroll_follow_pending
+            let term_dist = (cur_max_y + cur_off_y).max(0.0);
+            let term_user_moved_up =
+                !need_smooth_terminal_bottom && cur_off_y > self.last_terminal_scroll_y + 0.5;
+            if term_user_moved_up && !crate::infra::terminal::is_scroll_at_bottom(cur_max_y, cur_off_y) {
+                self.terminal_smooth_scroll = None;
+                if terminal_auto_scroll {
+                    terminal_auto_scroll = false;
+                    self.app_state.update(cx, |s, _| {
+                        s.store.terminal_auto_scroll = false;
+                    });
+                }
+            } else if !self.terminal_scroll_follow_pending
+                && self.terminal_smooth_scroll.is_none()
+                && !need_smooth_terminal_bottom
                 && (cur_off_y - self.last_terminal_scroll_y).abs() > 0.5
             {
                 let at_bottom = crate::infra::terminal::is_scroll_at_bottom(cur_max_y, cur_off_y);
@@ -677,7 +781,43 @@ impl DesktopShell {
                 self.last_terminal_output_seq = terminal_output_seq;
             }
             let grew = cur_max_y > self.last_terminal_max_y + 0.5;
-            if terminal_auto_scroll
+            let mut next_term_scroll_y = cur_off_y;
+
+            if need_smooth_terminal_bottom {
+                self.app_state.update(cx, |s, _| {
+                    s.store.pending_smooth_terminal_scroll_to_bottom = false;
+                    s.store.terminal_auto_scroll = true;
+                });
+                if cx.reduce_motion() || term_dist <= 4.0 {
+                    self.terminal_smooth_scroll = None;
+                    self.terminal_scroll.scroll_to_bottom();
+                    self.terminal_scroll_follow_pending = true;
+                    window.refresh();
+                } else {
+                    self.terminal_smooth_scroll = Some(super::panel_motion::SmoothScrollTo::to_bottom(
+                        cur_off_y,
+                        cur_max_y,
+                        std::time::Instant::now(),
+                    ));
+                    self.terminal_scroll_follow_pending = false;
+                    window.request_animation_frame();
+                }
+            } else if let Some(anim) = self.terminal_smooth_scroll {
+                let (next_y, finished) =
+                    anim.sample(cur_max_y, std::time::Instant::now(), cx.reduce_motion());
+                if finished {
+                    self.terminal_smooth_scroll = None;
+                    self.terminal_scroll.scroll_to_bottom();
+                    self.terminal_scroll_follow_pending = true;
+                    next_term_scroll_y = -cur_max_y;
+                    window.refresh();
+                } else {
+                    self.terminal_scroll
+                        .set_offset(gpui_kit::point(px(0.0), px(next_y)));
+                    next_term_scroll_y = next_y;
+                    window.request_animation_frame();
+                }
+            } else if terminal_auto_scroll
                 && (output_advanced || self.terminal_scroll_follow_pending || grew)
             {
                 self.terminal_scroll.scroll_to_bottom();
@@ -690,12 +830,14 @@ impl DesktopShell {
             } else {
                 self.terminal_scroll_follow_pending = false;
             }
-            self.last_terminal_scroll_y = f32::from(self.terminal_scroll.offset().y);
+            self.last_terminal_scroll_y = next_term_scroll_y;
             self.last_terminal_max_y = cur_max_y;
         } else if self.last_terminal_open && self.terminal_focus.is_focused(window) {
             self.focus_handle.focus(window, cx);
+            self.terminal_smooth_scroll = None;
             self.terminal_scroll_follow_pending = false;
         } else {
+            self.terminal_smooth_scroll = None;
             self.terminal_scroll_follow_pending = false;
         }
         self.last_terminal_open = terminal_open_now;

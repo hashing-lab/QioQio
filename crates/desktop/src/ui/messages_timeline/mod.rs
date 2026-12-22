@@ -258,6 +258,29 @@ pub(crate) fn compute_anchor_target_offset_y(
     (viewport_top + top_inset_px - item_top).clamp(-max_y, 0.0)
 }
 
+/// Computes `(target_offset_y, next_scrolled_up)` for aligning `scroll_idx` cleanly to
+/// `top_inset_px` when item bounds have been measured. Returns `None` on unmeasured first frames.
+pub(crate) fn compute_timeline_anchor_target(
+    handle: &ScrollHandle,
+    scroll_idx: usize,
+    top_inset_px: f32,
+) -> Option<(f32, bool)> {
+    let max_y = f32::from(handle.max_offset().y);
+    let viewport = handle.bounds();
+    let item_bounds = handle.bounds_for_item(scroll_idx)?;
+    if f32::from(viewport.size.height) <= 1.0 {
+        return None;
+    }
+    let target_y = compute_anchor_target_offset_y(
+        f32::from(viewport.top()),
+        f32::from(item_bounds.top()),
+        top_inset_px,
+        max_y,
+    );
+    let next_scrolled_up = max_y > 40.0 && (max_y + target_y) > 48.0;
+    Some((target_y, next_scrolled_up))
+}
+
 /// Scrolls the conversation timeline so `scroll_idx` aligns cleanly to the top reading inset
 /// (never hiding its reply at the bottom of the viewport or ignoring already-visible items).
 /// Returns whether the resulting scroll position is scrolled up from the bottom.
@@ -266,20 +289,13 @@ pub(crate) fn scroll_timeline_to_anchor(
     scroll_idx: usize,
     top_inset_px: f32,
 ) -> bool {
-    let max_y = f32::from(handle.max_offset().y);
-    let viewport = handle.bounds();
-    if let Some(item_bounds) = handle.bounds_for_item(scroll_idx)
-        && f32::from(viewport.size.height) > 1.0
+    if let Some((target_y, next_scrolled_up)) =
+        compute_timeline_anchor_target(handle, scroll_idx, top_inset_px)
     {
-        let target_y = compute_anchor_target_offset_y(
-            f32::from(viewport.top()),
-            f32::from(item_bounds.top()),
-            top_inset_px,
-            max_y,
-        );
         handle.set_offset(gpui_kit::point(px(0.0), px(target_y)));
-        return max_y > 40.0 && (max_y + target_y) > 48.0;
+        return next_scrolled_up;
     }
+    let max_y = f32::from(handle.max_offset().y);
     handle.scroll_to_top_of_item(scroll_idx);
     let cur_y = f32::from(handle.offset().y);
     max_y > 40.0 && (max_y + cur_y) > 48.0
@@ -586,17 +602,29 @@ pub fn render_messages_timeline(
                         };
                         if next_idx != active_idx {
                             let target = &rail_dots[next_idx];
-                            let next_scrolled_up = scroll_timeline_to_anchor(
-                                &rail_handle,
-                                target.scroll_idx,
-                                top_inset_px,
-                            );
+                            let (smooth_y, next_scrolled_up) =
+                                match compute_timeline_anchor_target(
+                                    &rail_handle,
+                                    target.scroll_idx,
+                                    top_inset_px,
+                                ) {
+                                    Some((y, up)) => (Some(y), up),
+                                    None => (
+                                        None,
+                                        scroll_timeline_to_anchor(
+                                            &rail_handle,
+                                            target.scroll_idx,
+                                            top_inset_px,
+                                        ),
+                                    ),
+                                };
                             let id = target.item_id.clone();
                             st_rail_wheel.update(cx, |s, cx| {
                                 s.store.focused_timeline_item_id = Some(id);
                                 s.store.active_timeline_dot_idx = Some(next_idx);
                                 s.store.pending_scroll_to_bottom = false;
                                 s.store.pending_smooth_scroll_to_bottom = false;
+                                s.store.pending_smooth_scroll_target_y = smooth_y;
                                 s.store.timeline_scrolled_up = next_scrolled_up;
                                 cx.notify();
                             });
@@ -639,17 +667,29 @@ pub fn render_messages_timeline(
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     })
                                     .on_click(move |_, _, cx| {
-                                        let next_scrolled_up = scroll_timeline_to_anchor(
-                                            &handle,
-                                            scroll_idx,
-                                            top_inset_px,
-                                        );
+                                        let (smooth_y, next_scrolled_up) =
+                                            match compute_timeline_anchor_target(
+                                                &handle,
+                                                scroll_idx,
+                                                top_inset_px,
+                                            ) {
+                                                Some((y, up)) => (Some(y), up),
+                                                None => (
+                                                    None,
+                                                    scroll_timeline_to_anchor(
+                                                        &handle,
+                                                        scroll_idx,
+                                                        top_inset_px,
+                                                    ),
+                                                ),
+                                            };
                                         let id = item_id.clone();
                                         st.update(cx, |s, cx| {
                                             s.store.focused_timeline_item_id = Some(id);
                                             s.store.active_timeline_dot_idx = Some(dot_idx);
                                             s.store.pending_scroll_to_bottom = false;
                                             s.store.pending_smooth_scroll_to_bottom = false;
+                                            s.store.pending_smooth_scroll_target_y = smooth_y;
                                             s.store.timeline_scrolled_up = next_scrolled_up;
                                             cx.notify();
                                         });
@@ -836,6 +876,7 @@ pub fn render_messages_timeline(
                                             s.store.active_timeline_dot_idx =
                                                 total_dots.checked_sub(1);
                                             s.store.timeline_scrolled_up = false;
+                                            s.store.pending_smooth_scroll_target_y = None;
                                             s.store.pending_smooth_scroll_to_bottom = true;
                                             cx.notify();
                                         });

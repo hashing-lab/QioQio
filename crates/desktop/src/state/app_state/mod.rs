@@ -617,6 +617,8 @@ pub struct DesktopStore {
     pub timeline_scrolled_up: bool,
     pub pending_scroll_to_bottom: bool,
     pub pending_smooth_scroll_to_bottom: bool,
+    pub pending_smooth_scroll_target_y: Option<f32>,
+    pub pending_smooth_terminal_scroll_to_bottom: bool,
     pub pending_restore_scroll_y: Option<f32>,
     pub model_picker_focus_index: Option<usize>,
     pub command_palette_open: bool,
