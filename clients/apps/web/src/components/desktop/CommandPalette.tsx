@@ -1,7 +1,7 @@
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { Command } from "cmdk";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Archive, Columns2, MessageSquare, Plus, RefreshCw, Smartphone, Wrench } from "lucide-react";
 
 export interface CommandPaletteProps {
@@ -38,7 +38,12 @@ function OpenCommandPalette({
   const searchRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
   const [query, setQuery] = useState("");
-  const visibleThreads = query.trim() ? threads : threads.slice(0, 20);
+  // An empty palette is a recent list. Archived conversations are deliberately
+  // searchable, but must not displace active conversations on first open.
+  const recentThreads = useMemo(() => threads.filter((thread) => !thread.archived)
+    .sort((a, b) => b.last_activity_ms - a.last_activity_ms)
+    .slice(0, 30), [threads]);
+  const visibleThreads = query.trim() ? threads : recentThreads;
 
   const [modifiers, setModifiers] = useState({ ctrl: false, shift: false });
   useLayoutEffect(() => {
@@ -203,22 +208,27 @@ function OpenCommandPalette({
               </Command.Item>
             </Command.Group>
 
-            {threads.length > 0 && (
+            {visibleThreads.length > 0 && (
               <Command.Group heading={t("Threads", "会话")} className="text-[11px] font-medium text-[var(--qio-muted)] px-2 py-1 mt-1">
-                {visibleThreads.map((t) => (
+                {visibleThreads.map((thread) => (
                   <Command.Item
-                    key={t.id}
-                    value={`${t.title} ${t.project_name} ${t.id}`}
-                    onSelect={() => runAndClose(() => onSelectThread(t.id))}
+                    key={thread.id}
+                    value={`${thread.title} ${thread.project_name} ${thread.id}`}
+                    onSelect={() => runAndClose(() => onSelectThread(thread.id))}
                     className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[var(--qio-text)] data-[selected=true]:bg-[var(--qio-selection)] cursor-pointer"
                   >
-                    <span className="inline-flex items-center gap-2 min-w-0">
-                      <MessageSquare className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
-                      <span className="truncate" title={t.title}>{t.title}</span>
+                    <span className="inline-flex flex-1 items-center gap-2 min-w-0">
+                      <MessageSquare aria-hidden="true" className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
+                      <span className="min-w-0 flex flex-col">
+                        <span className="truncate" title={thread.title}>{thread.title}</span>
+                        {thread.project_name && (
+                          <span className="truncate text-[10px] text-[var(--qio-muted)]" title={thread.project_name}>
+                            {thread.project_name}
+                          </span>
+                        )}
+                      </span>
                     </span>
-                    <span className="max-w-[36%] shrink-0 truncate font-mono text-[10px] text-[var(--qio-muted)]" title={t.project_name}>
-                      {t.project_name}
-                    </span>
+                    {thread.archived && <span className="shrink-0 text-[10px] text-[var(--qio-muted)]">{t("Archived", "已归档")}</span>}
                   </Command.Item>
                 ))}
               </Command.Group>

@@ -34,7 +34,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function fixture() {
+function fixture(threads = [{ id: "thread-1", title: "Product notes" }] as CommandPaletteProps["threads"]) {
   const selectedThread = vi.fn();
   const doNotRun = vi.fn();
   function Harness() {
@@ -46,7 +46,7 @@ function fixture() {
       <button onClick={() => setOpen(true)}>Open search</button>
       <CommandPalette
         open={open} onOpenChange={setOpen}
-        threads={[{ id: "thread-1", title: "Product notes" }] as CommandPaletteProps["threads"]}
+        threads={threads}
         onSelectThread={selectedThread} onOpenNewThread={doNotRun} onCycleWorkMode={doNotRun}
         onToggleInspector={doNotRun} onToggleToolLogs={doNotRun} onCompactThread={doNotRun}
         onCycleLayout={doNotRun}
@@ -117,4 +117,26 @@ it("ignores a dialog cancel while the search input is composing", () => {
   fireEvent.compositionEnd(search);
   fireEvent(dialog, new Event("cancel", { cancelable: true }));
   expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+});
+
+it("keeps archived threads out of recent results and identifies them when searched", () => {
+  const threads = [
+    ...Array.from({length: 32}, (_, i) => ({ id: `past-${i}`, title: `Past note ${i}`, project_name: "Alpha", archived: true, last_activity_ms: 100+i })),
+    ...Array.from({length: 31}, (_, i) => ({ id: `active-${i}`, title: `Active note ${i}`, project_name: "Beta", last_activity_ms: i })),
+  ] as CommandPaletteProps["threads"];
+  const { selectedThread } = fixture(threads);
+  fireEvent.click(screen.getByRole("button", { name: "Open search" }));
+  expect(screen.queryByText("Past note 27")).toBeNull();
+  expect(screen.queryByText("Active note 0")).toBeNull();
+  const recent = screen.getAllByTitle(/^Active note/);
+  expect(recent).toHaveLength(30);
+  expect(recent[0]).toHaveTextContent("Active note 30");
+  const search = screen.getByRole("combobox");
+  fireEvent.change(search, {target:{value:"Past note 27"}});
+  const restored = screen.getByTitle("Past note 27").closest('[role="option"]')!;
+  expect(restored).toHaveTextContent("Archived");
+  expect(restored).toHaveTextContent("Alpha");
+  expect(selectedThread).not.toHaveBeenCalled();
+  fireEvent.click(restored);
+  expect(selectedThread).toHaveBeenCalledExactlyOnceWith("past-27");
 });
