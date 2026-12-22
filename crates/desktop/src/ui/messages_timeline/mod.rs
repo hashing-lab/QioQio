@@ -353,6 +353,7 @@ pub fn render_messages_timeline(
     composer_input: &Entity<TextareaState>,
     summary_quick_add_input: &Entity<InputState>,
     scroll_handle: &ScrollHandle,
+    scrolling_to_bottom: bool,
     timeline_alpha: f32,
     palette: &DesktopPalette,
     window: &mut Window,
@@ -546,7 +547,8 @@ pub fn render_messages_timeline(
     let max_y = f32::from(scroll_handle.max_offset().y);
     let cur_y = f32::from(scroll_handle.offset().y);
     let distance_from_bottom = (max_y + cur_y).max(0.0);
-    let show_scroll_bottom = (max_y > 40.0 && distance_from_bottom > 48.0) || store.timeline_scrolled_up;
+    let show_scroll_bottom = !scrolling_to_bottom
+        && ((max_y > 40.0 && distance_from_bottom > 48.0) || store.timeline_scrolled_up);
     let jump_handle = scroll_handle.clone();
 
     h_flex()
@@ -834,6 +836,7 @@ pub fn render_messages_timeline(
                                             s.store.active_timeline_dot_idx =
                                                 total_dots.checked_sub(1);
                                             s.store.timeline_scrolled_up = false;
+                                            s.store.pending_scroll_to_bottom = true;
                                             cx.notify();
                                         });
                                         cx.refresh_windows();

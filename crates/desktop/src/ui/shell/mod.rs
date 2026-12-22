@@ -169,6 +169,12 @@ pub struct DesktopShell {
     last_terminal_scroll_y: f32,
     last_terminal_max_y: f32,
     terminal_scroll_follow_pending: bool,
+    last_timeline_thread_id: Option<String>,
+    last_timeline_content_sig: (usize, usize, usize, usize, bool),
+    last_timeline_scroll_y: f32,
+    last_timeline_max_y: f32,
+    timeline_auto_follow: bool,
+    timeline_scroll_follow_pending: bool,
     last_terminal_grid_size: Option<(usize, usize)>,
     last_ui_font_picker_target: Option<UiFontRole>,
     last_summary_quick_add: Option<SummaryQuickAddTarget>,
@@ -180,6 +186,14 @@ impl DesktopShell {
     #[doc(hidden)]
     pub fn right_tab_viewport_bounds(&self) -> gpui_kit::Bounds<gpui_kit::Pixels> {
         self.right_tabs_scroll.bounds()
+    }
+
+    #[doc(hidden)]
+    pub fn timeline_scroll_metrics(&self) -> (f32, f32) {
+        (
+            f32::from(self.timeline_scroll.offset().y),
+            f32::from(self.timeline_scroll.max_offset().y),
+        )
     }
 
     #[doc(hidden)]
@@ -302,6 +316,7 @@ impl Render for DesktopShell {
             system_is_dark,
             resolved_ui_typography,
             palette,
+            timeline_scrolling_to_bottom,
         } = self.prepare_frame(window, cx);
         let timeline_scroll_y = f32::from(self.timeline_scroll.offset().y);
         let store = &self.app_state.read(cx).store;
@@ -504,6 +519,7 @@ impl Render for DesktopShell {
                     &self.composer_input,
                     &self.summary_quick_add_input,
                     &self.timeline_scroll,
+                    timeline_scrolling_to_bottom,
                     timeline_alpha,
                     &palette,
                     window,

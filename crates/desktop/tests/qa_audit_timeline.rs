@@ -550,6 +550,177 @@ fn qa_timeline_scroll_up_and_new_message_pill(cx: &mut gpui_kit::TestAppContext)
 }
 
 #[gpui_kit::test]
+fn qa_timeline_autofollow_during_streaming_and_after_jump_to_bottom(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_timeline_autofollow_during_streaming_and_after_jump_to_bottom");
+    let ui = launch_en_empty(cx);
+    for i in 0..7 {
+        let _ = ui.seed_completed_turn(
+            cx,
+            &format!("Earlier prompt #{i} to make the timeline scrollable"),
+            &format!("Earlier reply #{i}.\n\nBody paragraph to ensure vertical overflow."),
+        );
+    }
+
+    // 1. Start a live streaming AssistantTurn right below the user message and verify auto-follow
+    //    tracks growing thinking + markdown chunks automatically.
+    let turn_id = "stream-follow-turn-1".to_owned();
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    ui.store_update(cx, |s| {
+        s.timelines.entry(tid.clone()).or_default().push(TimelineItem::UserMessage {
+            id: "usr-stream-1".into(),
+            text: "Please analyze the streaming scroll behavior.".into(),
+            chips: Vec::new(),
+            timestamp: "08:05".into(),
+            target_member_handles: Vec::new(),
+        });
+        s.timelines.entry(tid.clone()).or_default().push(TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id: "test-model".into(),
+            agent_backend: None,
+            participant: None,
+            task_worktree_id: None,
+            thinking: Some(qioqio_desktop::domain::ThinkingBlock {
+                text: "Initial reasoning step...".into(),
+                duration_ms: 0,
+                expanded: true,
+                is_active: true,
+            }),
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            segments: Vec::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        s.pending_scroll_to_bottom = true;
+        s.timeline_scrolled_up = false;
+    });
+    ui.render(cx);
+    ui.render(cx);
+
+    use gpui_kit::AppContext as _;
+    let scroll_metrics = |cx: &mut gpui_kit::TestAppContext| {
+        cx.read_entity(&ui.shell, |shell, _| shell.timeline_scroll_metrics())
+    };
+    let (off0, max0) = scroll_metrics(cx);
+    assert!(max0 > 120.0, "timeline must overflow vertically: max0={max0}");
+    assert!(
+        (max0 + off0).abs() <= 2.0,
+        "sending a new turn must snap cleanly to bottom (off={off0}, max={max0})"
+    );
+
+    // Append streaming markdown lines without setting pending_scroll_to_bottom manually.
+    ui.store_update(cx, |s| {
+        if let Some(TimelineItem::AssistantTurn { markdown, .. }) =
+            s.timelines.get_mut(&tid).and_then(|v| v.last_mut())
+        {
+            for line in 0..14 {
+                markdown.push_str(&format!("- Streaming delta line {line} arriving from LLM\n"));
+            }
+        }
+    });
+    ui.render(cx);
+    cx.run_until_parked();
+    ui.render(cx);
+    let (off1, max1) = scroll_metrics(cx);
+    assert!(max1 > max0 + 40.0, "streaming delta must grow max_offset ({max0} -> {max1})");
+    assert!(
+        (max1 + off1).abs() <= 2.0,
+        "streaming updates must auto-follow to the new bottom (off={off1}, max={max1})"
+    );
+    ui.assert_absent(cx, "tl-scroll-bottom");
+
+    // 2. User scrolls UP mid-stream -> auto-follow pauses and Jump-to-bottom pill appears.
+    ui.scroll(cx, "usr-bubble-usr-stream-1", 700.0);
+    ui.render(cx);
+    assert!(ui.exists(cx, "tl-scroll-bottom"));
+    let (off_up_before, _) = scroll_metrics(cx);
+
+    // More streaming text arrives while user is scrolled up -> must NOT yank user back down.
+    ui.store_update(cx, |s| {
+        if let Some(TimelineItem::AssistantTurn { markdown, .. }) =
+            s.timelines.get_mut(&tid).and_then(|v| v.last_mut())
+        {
+            for line in 14..24 {
+                markdown.push_str(&format!("- Additional chunk {line} while user reads history\n"));
+            }
+        }
+    });
+    ui.render(cx);
+    cx.run_until_parked();
+    ui.render(cx);
+    let (off_up_after, max_up_after) = scroll_metrics(cx);
+    assert!(
+        (off_up_after - off_up_before).abs() <= 2.0,
+        "streaming while scrolled up must preserve reading position ({off_up_before} vs {off_up_after})"
+    );
+    assert!(max_up_after + off_up_after > 100.0);
+    assert!(ui.exists(cx, "tl-scroll-bottom"));
+
+    // 3. Clicking "Jump to bottom" mid-stream snaps to bottom AND resumes live tracking for
+    //    subsequent streaming chunks!
+    ui.click(cx, "tl-scroll-bottom");
+    ui.render(cx);
+    ui.render(cx);
+    let (off_rejoin, max_rejoin) = scroll_metrics(cx);
+    assert!(
+        (max_rejoin + off_rejoin).abs() <= 2.0,
+        "clicking Jump to bottom must snap to bottom (off={off_rejoin}, max={max_rejoin})"
+    );
+    ui.assert_absent(cx, "tl-scroll-bottom");
+
+    ui.store_update(cx, |s| {
+        if let Some(TimelineItem::AssistantTurn { markdown, .. }) =
+            s.timelines.get_mut(&tid).and_then(|v| v.last_mut())
+        {
+            for line in 24..36 {
+                markdown.push_str(&format!("- Post-rejoin streaming line {line}\n"));
+            }
+        }
+    });
+    ui.render(cx);
+    cx.run_until_parked();
+    ui.render(cx);
+    let (off_final, max_final) = scroll_metrics(cx);
+    assert!(
+        max_final > max_rejoin + 40.0,
+        "post-rejoin chunks must grow max_offset ({max_rejoin} -> {max_final})"
+    );
+    assert!(
+        (max_final + off_final).abs() <= 2.0,
+        "after clicking Jump to bottom, timeline must keep tracking new streaming chunks (off={off_final}, max={max_final})"
+    );
+    ui.assert_absent(cx, "tl-scroll-bottom");
+
+    // Completing the turn also stays cleanly anchored to bottom.
+    ui.store_update(cx, |s| {
+        if let Some(TimelineItem::AssistantTurn {
+            markdown,
+            is_streaming,
+            ..
+        }) = s.timelines.get_mut(&tid).and_then(|v| v.last_mut())
+        {
+            markdown.push_str("\nFinal concluding summary.\n");
+            *is_streaming = false;
+        }
+    });
+    ui.render(cx);
+    cx.run_until_parked();
+    ui.render(cx);
+    let (off_done, max_done) = scroll_metrics(cx);
+    assert!(
+        (max_done + off_done).abs() <= 2.0,
+        "turn completion must remain anchored to bottom (off={off_done}, max={max_done})"
+    );
+    ui.assert_absent(cx, "tl-scroll-bottom");
+    qa.pass();
+}
+
+#[gpui_kit::test]
 fn qa_timeline_jump_keeps_checkpoint_actions_clear_in_narrow_chinese_view(
     cx: &mut gpui_kit::TestAppContext,
 ) {

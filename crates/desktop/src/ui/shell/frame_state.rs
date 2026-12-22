@@ -16,6 +16,91 @@ pub(super) struct PreparedFrame {
     pub(super) system_is_dark: bool,
     pub(super) resolved_ui_typography: ResolvedUiTypography,
     pub(super) palette: DesktopPalette,
+    pub(super) timeline_scrolling_to_bottom: bool,
+}
+
+fn active_timeline_scroll_sig(
+    store: &crate::state::DesktopStore,
+) -> (usize, usize, usize, usize, bool) {
+    use crate::domain::{TimelineItem, TurnSegment};
+
+    let items = store.active_timeline();
+    let count = items.len();
+    let mut tail_md = 0usize;
+    let mut tail_think = 0usize;
+    let mut tail_work = 0usize;
+    let mut any_streaming = false;
+
+    for item in items.iter().rev().take(2) {
+        match item {
+            TimelineItem::AssistantTurn {
+                markdown,
+                thinking,
+                work_log,
+                work_log_collapsed,
+                segments,
+                is_streaming,
+                ..
+            } => {
+                tail_md = tail_md.saturating_add(markdown.len());
+                if let Some(tb) = thinking {
+                    tail_think = tail_think
+                        .saturating_add(tb.text.len())
+                        .saturating_add(usize::from(tb.expanded) * 7)
+                        .saturating_add(usize::from(tb.is_active) * 13);
+                }
+                tail_work = tail_work
+                    .saturating_add(work_log.len().saturating_mul(1024))
+                    .saturating_add(usize::from(*work_log_collapsed) * 19);
+                if let Some(last_w) = work_log.last() {
+                    tail_work = tail_work
+                        .saturating_add(last_w.summary.len())
+                        .saturating_add(last_w.detail_output.len())
+                        .saturating_add(last_w.status as usize);
+                }
+                for seg in segments {
+                    match seg {
+                        TurnSegment::Thinking(tb) => {
+                            tail_think = tail_think
+                                .saturating_add(tb.text.len())
+                                .saturating_add(usize::from(tb.expanded) * 7)
+                                .saturating_add(usize::from(tb.is_active) * 13);
+                        }
+                        TurnSegment::ToolGroup {
+                            entry_ids,
+                            collapsed,
+                            ..
+                        } => {
+                            tail_work = tail_work
+                                .saturating_add(entry_ids.len().saturating_mul(32))
+                                .saturating_add(usize::from(*collapsed) * 11);
+                        }
+                        TurnSegment::Markdown { text, .. } => {
+                            tail_md = tail_md.saturating_add(text.len());
+                        }
+                    }
+                }
+                any_streaming |= *is_streaming;
+            }
+            TimelineItem::UserMessage { text, .. } => {
+                tail_md = tail_md.saturating_add(text.len());
+            }
+            TimelineItem::ApprovalCard { resolution, .. } => {
+                tail_work = tail_work.saturating_add(usize::from(resolution.is_some()) * 23);
+            }
+            TimelineItem::AskUserCard { submitted, .. } => {
+                tail_work = tail_work.saturating_add(usize::from(*submitted) * 29);
+            }
+            TimelineItem::ProposedPlanCard { markdown, .. } => {
+                tail_md = tail_md.saturating_add(markdown.len());
+            }
+            TimelineItem::ErrorBanner { dismissed, .. } => {
+                tail_work = tail_work.saturating_add(usize::from(*dismissed) * 31);
+            }
+            _ => {}
+        }
+    }
+    (count, tail_md, tail_think, tail_work, any_streaming)
 }
 
 impl DesktopShell {
@@ -168,17 +253,121 @@ impl DesktopShell {
                     probe_optical_text_metrics(&resolved_ui_typography, window);
             }
         }
-        if need_bottom || restore_y.is_some() {
-            self.app_state.update(cx, |s, _| {
-                s.store.pending_scroll_to_bottom = false;
-                s.store.pending_restore_scroll_y = None;
-            });
-            if need_bottom {
-                self.timeline_scroll.scroll_to_bottom();
-            } else if let Some(y) = restore_y {
+        let (
+            in_workspace,
+            active_timeline_tid,
+            timeline_content_sig,
+            mut timeline_scrolled_up,
+        ) = {
+            let store = &self.app_state.read(cx).store;
+            (
+                store.primary_mode == PrimaryMode::Workspace,
+                store.active_thread_id.clone(),
+                active_timeline_scroll_sig(store),
+                store.timeline_scrolled_up,
+            )
+        };
+        let mut timeline_scrolling_to_bottom = false;
+        if in_workspace {
+            let cur_max_y = f32::from(self.timeline_scroll.max_offset().y);
+            let cur_off_y = f32::from(self.timeline_scroll.offset().y);
+            let distance_from_bottom = (cur_max_y + cur_off_y).max(0.0);
+            let thread_switched = self.last_timeline_thread_id != active_timeline_tid;
+
+            if let Some(y) = restore_y {
+                self.app_state.update(cx, |s, _| {
+                    s.store.pending_scroll_to_bottom = false;
+                    s.store.pending_restore_scroll_y = None;
+                });
                 self.timeline_scroll
                     .set_offset(gpui_kit::point(px(0.0), px(y)));
+                self.last_timeline_thread_id = active_timeline_tid;
+                self.last_timeline_content_sig = timeline_content_sig;
+                self.last_timeline_scroll_y = y;
+                self.last_timeline_max_y = cur_max_y;
+                self.timeline_auto_follow =
+                    !timeline_scrolled_up && (cur_max_y <= 40.0 || (cur_max_y + y) <= 12.0);
+                self.timeline_scroll_follow_pending = false;
+            } else {
+                // Detect manual user scrolling (including scrollbar thumb drags where `on_scroll`
+                // does not fire). Any upward movement (`offset.y` becoming more positive)
+                // immediately disengages `timeline_auto_follow` so even gentle touchpad nudges
+                // never snap back; scrolling back to bottom re-engages auto-follow cleanly.
+                let user_moved_up = !thread_switched
+                    && !need_bottom
+                    && cur_off_y > self.last_timeline_scroll_y + 0.5;
+                let user_moved_down = !thread_switched
+                    && !need_bottom
+                    && cur_off_y < self.last_timeline_scroll_y - 0.5;
+
+                if thread_switched {
+                    self.timeline_auto_follow = !timeline_scrolled_up;
+                } else if user_moved_up {
+                    // Ignore passive GPUI offset clamping when content shrinks at the bottom
+                    // (e.g., a thinking block collapsing while already pinned to bottom).
+                    if cur_max_y > 40.0 && distance_from_bottom > 4.0 {
+                        self.timeline_auto_follow = false;
+                        if distance_from_bottom > 48.0 && !timeline_scrolled_up {
+                            timeline_scrolled_up = true;
+                            self.app_state.update(cx, |s, _| {
+                                s.store.timeline_scrolled_up = true;
+                            });
+                        }
+                    }
+                } else if !self.timeline_scroll_follow_pending && user_moved_down {
+                    if distance_from_bottom <= 12.0 {
+                        self.timeline_auto_follow = true;
+                    }
+                    if distance_from_bottom <= 48.0 && timeline_scrolled_up {
+                        timeline_scrolled_up = false;
+                        self.app_state.update(cx, |s, _| {
+                            s.store.timeline_scrolled_up = false;
+                        });
+                    }
+                }
+
+                if timeline_scrolled_up && !need_bottom {
+                    self.timeline_auto_follow = false;
+                }
+
+                let content_changed =
+                    thread_switched || timeline_content_sig != self.last_timeline_content_sig;
+                let grew = !thread_switched && cur_max_y > self.last_timeline_max_y + 0.5;
+
+                if need_bottom {
+                    self.app_state.update(cx, |s, _| {
+                        s.store.pending_scroll_to_bottom = false;
+                        s.store.timeline_scrolled_up = false;
+                    });
+                    self.timeline_auto_follow = true;
+                    self.timeline_scroll.scroll_to_bottom();
+                    timeline_scrolling_to_bottom = true;
+                    self.timeline_scroll_follow_pending = true;
+                    window.refresh();
+                } else if self.timeline_auto_follow && !timeline_scrolled_up {
+                    // Setting the handle's one-shot `scroll_to_bottom` flag before prepaint costs
+                    // one bool write and guarantees that EVERY layout growth — streaming tokens,
+                    // async `BaseTextView::markdown` background parse commits, expanding tool
+                    // cards, or decoded inline images — snaps to the new bottom in the same frame.
+                    self.timeline_scroll.scroll_to_bottom();
+                    timeline_scrolling_to_bottom = true;
+                    if content_changed || grew {
+                        self.timeline_scroll_follow_pending = true;
+                        window.refresh();
+                    } else {
+                        self.timeline_scroll_follow_pending = false;
+                    }
+                } else {
+                    self.timeline_scroll_follow_pending = false;
+                }
+
+                self.last_timeline_thread_id = active_timeline_tid;
+                self.last_timeline_content_sig = timeline_content_sig;
+                self.last_timeline_scroll_y = cur_off_y;
+                self.last_timeline_max_y = cur_max_y;
             }
+        } else {
+            self.timeline_scroll_follow_pending = false;
         }
         if command_palette_open && !self.last_command_palette_open {
             let store = &self.app_state.read(cx).store;
@@ -463,6 +652,7 @@ impl DesktopShell {
             system_is_dark,
             resolved_ui_typography,
             palette,
+            timeline_scrolling_to_bottom,
         }
     }
 
