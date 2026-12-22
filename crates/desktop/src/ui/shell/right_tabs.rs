@@ -110,7 +110,8 @@ pub(super) fn render_tab_strip(
             let tab = panel_tab(ElementId::Name(format!("dock-tab-{}", item.id()).into()), is_selected, palette, cx)
                 .accessibility_label(full_title.clone())
                 .set_position(index + 1, total_tabs)
-                .max_w(px(if matches!(item, DockItem::Child(_)) { 138. } else { 252. }))
+                // Leave room for the fixed add/expand actions at the minimum dock width.
+                .max_w(px(if matches!(item, DockItem::Child(_)) { 138. } else { 184. }))
                 .on_mouse_down(gpui_kit::MouseButton::Middle, move |_, window, cx| {
                     dismiss_middle(window, cx);
                 })
