@@ -111,6 +111,7 @@ export function DesktopHeader({
         <FloatingPopover
           placement="bottom"
           align="end"
+          fitViewport
           widthClass="w-[248px]"
           trigger={({ open, toggle }) => (
             <button
