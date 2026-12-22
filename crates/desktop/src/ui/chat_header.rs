@@ -630,8 +630,7 @@ pub fn render_chat_header(
                                 };
                                 h_flex()
                                     .id("hdr-thread-title")
-                                    .flex_1()
-                                    .min_w(px(72.0))
+                                    .min_w_0()
                                     .items_center()
                                     .overflow_hidden()
                                     .px_1()
@@ -664,7 +663,6 @@ pub fn render_chat_header(
                                             palette.fonts.sm,
                                             palette,
                                         )
-                                        .w_full()
                                         .min_w_0()
                                         .whitespace_nowrap()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
