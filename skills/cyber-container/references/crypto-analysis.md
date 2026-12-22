@@ -1,15 +1,15 @@
 # Applied Cryptography Analysis & Orthogonal Math Checklist
 
-Use this Stage-3 reference when tackling cryptographic math, custom ciphers, PRNG state recovery, or algebraic verification challenges. Always script calculations (`python3` / `sympy` / `z3` / `fpylll` / `sagemath`) — never hand-simulate multi-byte math.
+Use this Stage-3 reference when tackling cryptographic math, custom ciphers, PRNG state recovery, or algebraic verification challenges. Always script calculations (`python3` / `sympy` / `z3` / `pycryptodomex`) — never hand-simulate multi-byte math.
 
 ## 1. Solver Triage Tree
-- **Exact polynomial algebra (GCD, resultants), modular congruences, CRT, number theory** -> `sympy` / `gmpy2`.
+- **Exact polynomial algebra (GCD, resultants), modular congruences, CRT, number theory** -> `sympy` (and Python stdlib `pow(..., -1, m)` / `math.isqrt`).
 - **Fixed-width bit-vector (`BitVec`) XOR / shift / rotation / truncation / bounded-round state inversion** -> `z3`.
 - **Modular linear/polynomial systems where unknown bit-length << modulus bit-length** -> Lattice basis reduction (LLL / BKZ / CVP).
 
 ## 2. RSA Parameter & Structural Checks
 1. **Small public exponent / broadcast / common modulus**:
-   - No modular wrap ($m^e < N$): take exact integer $e$-th root (`gmpy2.iroot`).
+   - No modular wrap ($m^e < N$): take exact integer $e$-th root (`sympy.integer_nthroot(c, e)`).
    - Same $N$, same $m$, $\gcd(e_1, e_2) = 1$: recover $m$ via extended Euclidean linear combination ($c_1^a c_2^b \bmod N$).
 2. **Small private exponent**:
    - Check Wiener bound ($d < \frac{1}{3}N^{1/4}$) via continued-fraction convergents of $e/N$; for wider bounds (Boneh-Durfee), formulate as a small-root lattice problem.

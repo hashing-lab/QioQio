@@ -28,7 +28,7 @@ Use this Stage-3 reference for binary reversing, custom VMs, compiler-optimized 
 - **JVM / .NET**: Inspect constant pools and reflection metadata first (`cfr` / `jadx`); check custom classloaders (in-memory bytecode loading) and JNI / P-Invoke native bridge boundaries.
 
 ## 5. Systematic Pivots When Static Decompilation Stalls
-1. **Dynamic I/O boundary anchoring**: When indirect jumps, runtime unpacking, or control-flow flattening breaks static CFG, stop brute-reading assembly. Set breakpoints or lightweight hooks (`gdb -batch`, `lldb`, Frida) on syscalls or external compare/output APIs, walk the live backtrace to business logic, and dump a memory snapshot once self-modifying code stabilizes.
+1. **Dynamic I/O boundary anchoring**: When indirect jumps, runtime unpacking, or control-flow flattening breaks static CFG, stop brute-reading assembly. Set breakpoints or lightweight hooks (`gdb -batch` + `gef`, `strace`/`ltrace`, `LD_PRELOAD`, or `unicorn`) on syscalls or external compare/output APIs, walk the live backtrace to business logic, and dump a memory snapshot once self-modifying code stabilizes.
 2. **Differential execution tracing**: Run two inputs differing by 1 byte, diff their basic-block or instruction coverage traces, and take the set difference to strip >90% of initialization/dispatch noise and pinpoint the first input-dependent branch and core state transition.
 3. **Gray-box / black-box algebraic equivalence modeling**: For pure transforms without side effects, test I/O algebraic structure directly:
    - Byte/block independence -> divide-and-conquer small-space enumeration.

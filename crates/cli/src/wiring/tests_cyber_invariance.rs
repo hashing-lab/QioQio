@@ -123,6 +123,8 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   `48->51` for `cyber-tsecbench` & `cyber-container`)
 // - Dual-mode Session Asset Space & `pwn-init`/`http-diff`/`spa-recon` wiring in `cyber-container`,
 //   and `message_leader(kind="converged"|"dead_end")` branch protocol in `cyber-session`/`cyber-commander`
+// - Wave 3 tooling-parity fixes in `skills/cyber-container/SKILL.md` (`pwn-init`, `binwalk3`,
+//   `qemu-<arch>`, baked-in Python/CLI tools) + canonical M16 Asset Graph relation/epoch convention
 // (`tool_names`, `tool_specs_sha256`, `iron_rules_sha256`, `reasoning_prohibitions_sha256`, and all
 // general scenarios stay 100% unchanged).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
@@ -149,7 +151,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
         tool_specs_sha256: "47d10ec84c9ac5aa183834550e93293b894fa4db787d87ec083ca6957840346b",
         static_prefix_sha256: "26ed8dc5211d215ac5f1e03ad685ac672e33ce2f92d0fc7c630f3242706c41d9",
         worker_prefix_sha256: Some(
-            "80a1b7fda9f7dc3c0366416545e40f1d6d7330e449c998a7c928ca8479a14b4a",
+            "4858622c1b14da686f10afc5c2309cd77c067cd891b320aad7bd109385db8212",
         ),
         iron_rules_sha256: "92021ab6ede62b8c7d56f669d9b7eb72dd32a06cc1ccdc07d99ceaf7d1aadf8c",
         reasoning_prohibitions_sha256:
@@ -176,9 +178,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "6d863f65a556e31076bc0dea12eb697483757fa78fba2c506a72b586f192dbcd",
-        static_prefix_sha256: "80a1b7fda9f7dc3c0366416545e40f1d6d7330e449c998a7c928ca8479a14b4a",
+        static_prefix_sha256: "4858622c1b14da686f10afc5c2309cd77c067cd891b320aad7bd109385db8212",
         worker_prefix_sha256: Some(
-            "80a1b7fda9f7dc3c0366416545e40f1d6d7330e449c998a7c928ca8479a14b4a",
+            "4858622c1b14da686f10afc5c2309cd77c067cd891b320aad7bd109385db8212",
         ),
         iron_rules_sha256: "e11d176d2e1cc05bd32c39d3e8791eb6b7a10c810189c6508bdd21e382f54204",
         reasoning_prohibitions_sha256:
@@ -208,9 +210,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "cda0095f8532a8f0114ade8e891fc3e479814b8031d75219665fa8001cb03587",
-        static_prefix_sha256: "8097dcea8df5af213e77e68eb0cc2d9e357a04c42b9319c7b0a4d4a749329919",
+        static_prefix_sha256: "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
         worker_prefix_sha256: Some(
-            "8097dcea8df5af213e77e68eb0cc2d9e357a04c42b9319c7b0a4d4a749329919",
+            "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
         ),
         iron_rules_sha256: "bc1b43bf967efd4c7dd54555120c7f87b92ab12c542d2451acd9941f1b1f98a3",
         reasoning_prohibitions_sha256:
@@ -249,9 +251,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "fedbf0edbe33b4bcb84f0c04f6eeacd31653391e53dd29a94f1b4f069c156b94",
-        static_prefix_sha256: "8097dcea8df5af213e77e68eb0cc2d9e357a04c42b9319c7b0a4d4a749329919",
+        static_prefix_sha256: "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
         worker_prefix_sha256: Some(
-            "8097dcea8df5af213e77e68eb0cc2d9e357a04c42b9319c7b0a4d4a749329919",
+            "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
         ),
         iron_rules_sha256: "bc1b43bf967efd4c7dd54555120c7f87b92ab12c542d2451acd9941f1b1f98a3",
         reasoning_prohibitions_sha256:
