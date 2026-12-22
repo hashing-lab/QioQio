@@ -55,6 +55,27 @@ export function ThreadDockPanel({
   const [addOpen, setAddOpen] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const header = useRef<HTMLDivElement>(null);
+  const sectionStrip = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const strip = sectionStrip.current;
+    if (!strip) return;
+    // Match the native inspector: a mouse wheel reveals offscreen tabs.
+    const onWheel = (event: WheelEvent) => {
+      if (!event.cancelable || event.ctrlKey || event.shiftKey || event.metaKey || event.altKey ||
+          !event.deltaY || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+      const max = strip.scrollWidth - strip.clientWidth;
+      if (max <= 0) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
+      const next = Math.min(max, Math.max(0, strip.scrollLeft + event.deltaY * unit));
+      if (next === strip.scrollLeft) return;
+      event.preventDefault();
+      strip.scrollLeft = next;
+    };
+    strip.addEventListener("wheel", onWheel, { passive: false });
+    return () => strip.removeEventListener("wheel", onWheel);
+  }, []);
+
   const tabButtons = useRef(new Map<DockTabId, HTMLButtonElement>());
   const pendingFocus = useRef<DockTabId | "add" | null>(null);
   const addOptions = useRef<HTMLDivElement>(null);
@@ -152,7 +173,7 @@ export function ThreadDockPanel({
           addButton.current?.focus();
         }}
       >
-        <div role="group" aria-label={t("Inspector sections", "检视栏分类")} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto qio-scrollbar text-[11.5px]">
+        <div ref={sectionStrip} role="group" aria-label={t("Inspector sections", "检视栏分类")} className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto qio-scrollbar text-[11.5px]">
           {openSections.map((id) => {
             const item = tabs.find((section) => section.id === id)!;
             const Icon = item.icon;
