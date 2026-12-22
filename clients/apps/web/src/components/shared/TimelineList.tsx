@@ -11,22 +11,32 @@ import { PendingQuestionCard, type PendingQuestion } from "./PendingQuestionCard
 import { TimelineItemView } from "./TimelineItemView";
 
 const SESSION_GAP_MS = 15 * 60 * 1000;
-const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 
 const pad = (value: number) => String(value).padStart(2, "0");
 const day = (value: Date) =>
   `${String(value.getFullYear()).padStart(4, "0")}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
 const clock = (value: Date) => `${pad(value.getHours())}:${pad(value.getMinutes())}`;
 
+function parseMessageTimestamp(value: string): Date | undefined {
+  if (!RFC3339.test(value)) return;
+  // Date.parse normalizes impossible calendar days instead of rejecting them.
+  // Check the written date before applying its timezone offset.
+  const date = value.slice(0, 10);
+  const calendarDay = new Date(date + "T00:00:00Z");
+  if (!Number.isFinite(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== date) return;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms) : undefined;
+}
+
 function messageBoundaries(items: RemoteTimelineItem[]) {
   const boundaries = new Map<number, Date>();
   let previous: Date | undefined;
   for (const [index, item] of items.entries()) {
     if (item.kind !== "user_message") continue;
-    const ms = RFC3339.test(item.timestamp) ? Date.parse(item.timestamp) : NaN;
-    const current = Number.isFinite(ms) ? new Date(ms) : undefined;
+    const current = parseMessageTimestamp(item.timestamp);
     if (current && previous && current > previous &&
-        (day(current) !== day(previous) || ms - previous.getTime() >= SESSION_GAP_MS)) {
+        (day(current) !== day(previous) || current.getTime() - previous.getTime() >= SESSION_GAP_MS)) {
       boundaries.set(index, current);
     }
     // Historical time-only messages must not be assigned a guessed date.
