@@ -345,16 +345,16 @@ fn build_asset_context_menu(
         );
     }
 
-    let del_target = DeleteConfirmTarget::Asset {
-        id: rec.id.clone(),
-        title: rec.title.clone(),
-        scope: rec.scope,
-        storage_mode: rec.storage_mode,
+    let del_target = DeleteConfirmTarget::for_asset(rec);
+    let del_label = if rec.storage_mode == StorageMode::ExternalRef {
+        tr(locale, "Remove link", "移除引用")
+    } else {
+        tr(locale, "Delete asset", "删除资产")
     };
     let st_del = app_state.clone();
     menu.separator().danger_item(
         "asset-ctx-delete",
-        tr(locale, "Delete asset", "删除资产"),
+        del_label,
         Some(LucideIcon::Trash),
         move |_, cx| {
             let target = del_target.clone();
@@ -446,9 +446,14 @@ fn build_assets_batch_context_menu(
 
     let ids_del = ids;
     let st_del = app_state.clone();
-    let del_label = match locale {
-        Locale::ZhCn => format!("批量删除 {count} 项资产"),
-        Locale::EnUs => format!("Delete {count} assets"),
+    let all_ext = records
+        .iter()
+        .all(|r| r.storage_mode == StorageMode::ExternalRef);
+    let del_label = match (locale, all_ext) {
+        (Locale::ZhCn, true) => format!("批量移除 {count} 项引用"),
+        (Locale::ZhCn, false) => format!("批量删除 {count} 项资产"),
+        (Locale::EnUs, true) => format!("Remove {count} links"),
+        (Locale::EnUs, false) => format!("Delete {count} assets"),
     };
     menu.separator().danger_item(
         "asset-ctx-bulk-delete",
@@ -523,11 +528,11 @@ fn render_asset_quick_actions(
 ) -> AnyElement {
     let id_edit = rec.id.clone();
     let st_edit = app_state.clone();
-    let del_target = DeleteConfirmTarget::Asset {
-        id: rec.id.clone(),
-        title: rec.title.clone(),
-        scope: rec.scope,
-        storage_mode: rec.storage_mode,
+    let del_target = DeleteConfirmTarget::for_asset(rec);
+    let del_tooltip = if rec.storage_mode == StorageMode::ExternalRef {
+        tr(locale, "Remove link", "移除引用")
+    } else {
+        tr(locale, "Delete asset", "删除资产")
     };
     let st_del = app_state.clone();
     let quiet_variant = ButtonCustomVariant::new(cx)
@@ -568,7 +573,7 @@ fn render_asset_quick_actions(
                 palette,
             )
             .custom(quiet_variant)
-            .tooltip(tr(locale, "Delete asset", "删除资产"))
+            .tooltip(del_tooltip)
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 let target = del_target.clone();

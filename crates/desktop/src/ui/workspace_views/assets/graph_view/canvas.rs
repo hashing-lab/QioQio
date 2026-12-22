@@ -140,34 +140,37 @@ fn build_graph_node_context_menu(
             let title = node_title.clone();
             st_del.update(cx, |s, cx| {
                 let scope = s.store.assets.scope;
-                let storage_mode = s
+                let record = s
                     .store
                     .assets
                     .items
                     .iter()
                     .find(|i| i.id == id)
-                    .map(|i| i.storage_mode)
+                    .cloned()
                     .or_else(|| {
                         s.store
                             .assets
                             .selected_detail
                             .as_ref()
                             .filter(|d| d.asset.id == id)
-                            .map(|d| d.asset.storage_mode)
+                            .map(|d| d.asset.clone())
                     })
                     .or_else(|| {
                         s.store
                             .resolved_asset_dir(scope)
                             .and_then(|dir| qioqio_assets::AssetStore::open(&dir, scope).ok())
-                            .and_then(|st| st.get_detail(&id).ok())
-                            .map(|d| d.asset.storage_mode)
-                    })
-                    .unwrap_or(qioqio_assets::StorageMode::Inline);
-                s.store.delete_confirm_modal = Some(DeleteConfirmTarget::Asset {
-                    id,
-                    title,
-                    scope,
-                    storage_mode,
+                            .and_then(|st| st.get(&id).ok())
+                    });
+                s.store.delete_confirm_modal = Some(match record {
+                    Some(rec) => DeleteConfirmTarget::for_asset(&rec),
+                    None => DeleteConfirmTarget::Asset {
+                        id,
+                        title,
+                        scope,
+                        storage_mode: qioqio_assets::StorageMode::Inline,
+                        external_path: None,
+                        delete_source_file: false,
+                    },
                 });
                 cx.notify();
             });

@@ -1,15 +1,83 @@
 //! Ctrl/Cmd & Shift multi-selection and batch operations for the Asset Space Explorer.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use qioqio_assets::{AssetRecord, AssetScope, AssetSpacePaths, AssetStore, Sensitivity, StorageMode};
 
 use crate::domain::ToastLevel;
 use crate::i18n::{Locale, tr};
-
 use crate::state::DeleteConfirmTarget;
 
 use super::DesktopStore;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExternalFileRemoval {
+    MovedToTrash,
+    DeletedPermanently,
+    AlreadyMissing,
+}
+
+/// Safely removes a single external-reference source file when the user explicitly opts in.
+/// Never deletes directories; prefers the OS Trash (`gio trash` / Finder) for non-temp files
+/// and falls back to `std::fs::remove_file`.
+pub(super) fn remove_external_source_file(path: &Path) -> Result<ExternalFileRemoval, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExternalFileRemoval::AlreadyMissing);
+        }
+        Err(err) => return Err(format!("cannot inspect '{}': {err}", path.display())),
+    };
+    if meta.is_dir() {
+        return Err(format!(
+            "refusing to delete directory '{}'",
+            path.display()
+        ));
+    }
+
+    let in_temp_dir = path.starts_with(std::env::temp_dir());
+    if !in_temp_dir {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Ok(status) = std::process::Command::new("gio")
+            .arg("trash")
+            .arg("--")
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && status.success()
+            && std::fs::symlink_metadata(path).is_err()
+        {
+            return Ok(ExternalFileRemoval::MovedToTrash);
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Ok(status) = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"Finder\" to delete POSIX file (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            && status.success()
+            && std::fs::symlink_metadata(path).is_err()
+        {
+            return Ok(ExternalFileRemoval::MovedToTrash);
+        }
+    }
+
+    std::fs::remove_file(path)
+        .map(|()| ExternalFileRemoval::DeletedPermanently)
+        .map_err(|err| format!("failed removing '{}': {err}", path.display()))
+}
 
 impl DesktopStore {
     #[must_use]
@@ -205,20 +273,17 @@ impl DesktopStore {
             .collect();
         match matched.as_slice() {
             [] => None,
-            [single] => Some(DeleteConfirmTarget::Asset {
-                id: single.id.clone(),
-                title: single.title.clone(),
-                scope: single.scope,
-                storage_mode: single.storage_mode,
-            }),
+            [single] => Some(DeleteConfirmTarget::for_asset(single)),
             many => Some(DeleteConfirmTarget::AssetsBatch {
                 scope: self.assets.scope,
                 ids: many.iter().map(|r| r.id.clone()).collect(),
                 titles: many.iter().map(|r| r.title.clone()).collect(),
-                external_ref_count: many
+                external_ref_paths: many
                     .iter()
                     .filter(|r| r.storage_mode == StorageMode::ExternalRef)
-                    .count(),
+                    .filter_map(|r| r.external_path.clone())
+                    .collect(),
+                delete_source_files: false,
             }),
         }
     }
@@ -227,6 +292,15 @@ impl DesktopStore {
         &mut self,
         scope: AssetScope,
         asset_ids: &[String],
+    ) -> Result<usize, String> {
+        self.delete_assets_batch_with_options(scope, asset_ids, false)
+    }
+
+    pub fn delete_assets_batch_with_options(
+        &mut self,
+        scope: AssetScope,
+        asset_ids: &[String],
+        delete_source_files: bool,
     ) -> Result<usize, String> {
         let locale = self.active_locale();
         if asset_ids.is_empty() {
@@ -267,11 +341,38 @@ impl DesktopStore {
         };
 
         let mut deleted = 0usize;
+        let mut ext_ref_removed = 0usize;
+        let mut source_files_trashed = 0usize;
+        let mut source_files_deleted = 0usize;
         let mut last_err: Option<String> = None;
         for id in asset_ids {
+            let existing = store.get(id).ok();
+            let is_ext_ref = existing
+                .as_ref()
+                .is_some_and(|r| r.storage_mode == StorageMode::ExternalRef);
+            let ext_path = existing
+                .as_ref()
+                .filter(|r| r.storage_mode == StorageMode::ExternalRef)
+                .and_then(|r| r.external_path.as_deref())
+                .map(std::path::PathBuf::from);
             match store.delete(id) {
                 Ok(()) => {
                     deleted += 1;
+                    if is_ext_ref {
+                        ext_ref_removed += 1;
+                    }
+                    if delete_source_files
+                        && let Some(ref p) = ext_path
+                    {
+                        match remove_external_source_file(p) {
+                            Ok(ExternalFileRemoval::MovedToTrash) => source_files_trashed += 1,
+                            Ok(ExternalFileRemoval::DeletedPermanently) => {
+                                source_files_deleted += 1
+                            }
+                            Ok(ExternalFileRemoval::AlreadyMissing) => {}
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
                     self.assets.selected_asset_ids.remove(id);
                     if self.assets.selected_asset_id.as_deref() == Some(id.as_str()) {
                         self.assets.selected_asset_id = None;
@@ -294,12 +395,26 @@ impl DesktopStore {
 
         if deleted > 0 {
             self.assets.last_error = last_err.clone();
+            let all_ext_only = ext_ref_removed == deleted && !delete_source_files;
             let title = match locale {
+                Locale::ZhCn if all_ext_only => format!("已移除 {deleted} 项资产引用"),
                 Locale::ZhCn => format!("已删除 {deleted} 项资产"),
+                Locale::EnUs if all_ext_only => format!("Removed {deleted} asset link(s)"),
                 Locale::EnUs if deleted == 1 => "Deleted 1 asset".to_owned(),
                 Locale::EnUs => format!("Deleted {deleted} assets"),
             };
-            self.push_toast(ToastLevel::Info, title, last_err);
+            let source_total = source_files_trashed + source_files_deleted;
+            let source_note = (source_total > 0).then(|| match locale {
+                Locale::ZhCn if source_files_trashed == source_total => {
+                    format!("其中 {source_total} 个磁盘原文件已移入回收站")
+                }
+                Locale::ZhCn => format!("已同步删除 {source_total} 个磁盘原文件"),
+                Locale::EnUs if source_files_trashed == source_total => {
+                    format!("Moved {source_total} original file(s) to Trash")
+                }
+                Locale::EnUs => format!("Removed {source_total} original file(s) from disk"),
+            });
+            self.push_toast(ToastLevel::Info, title, last_err.or(source_note));
             Ok(deleted)
         } else {
             let msg = last_err.unwrap_or_else(|| "no assets deleted".to_owned());

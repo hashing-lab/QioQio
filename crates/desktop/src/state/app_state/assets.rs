@@ -984,6 +984,15 @@ impl DesktopStore {
     }
 
     pub fn delete_asset(&mut self, scope: AssetScope, asset_id: &str) -> Result<(), String> {
+        self.delete_asset_with_options(scope, asset_id, false)
+    }
+
+    pub fn delete_asset_with_options(
+        &mut self,
+        scope: AssetScope,
+        asset_id: &str,
+        delete_source_file: bool,
+    ) -> Result<(), String> {
         let locale = self.active_locale();
         let Some(dir) = self.resolved_asset_dir(scope) else {
             let msg = format!("no asset directory available for scope '{scope}'");
@@ -1018,20 +1027,50 @@ impl DesktopStore {
                 return Err(msg);
             }
         };
-        let title_hint = store
-            .get(asset_id)
-            .ok()
-            .map(|r| r.title)
-            .or_else(|| {
-                self.assets
-                    .items
-                    .iter()
-                    .find(|i| i.id == asset_id)
-                    .map(|i| i.title.clone())
-            });
+        let existing = store.get(asset_id).ok();
+        let title_hint = existing.as_ref().map(|r| r.title.clone()).or_else(|| {
+            self.assets
+                .items
+                .iter()
+                .find(|i| i.id == asset_id)
+                .map(|i| i.title.clone())
+        });
+        let is_ext_ref = existing
+            .as_ref()
+            .is_some_and(|r| r.storage_mode == StorageMode::ExternalRef);
+        let ext_path = existing
+            .as_ref()
+            .filter(|r| r.storage_mode == StorageMode::ExternalRef)
+            .and_then(|r| r.external_path.as_deref())
+            .map(PathBuf::from);
         match store.delete(asset_id) {
             Ok(()) => {
-                self.assets.last_error = None;
+                let mut source_removal_note: Option<String> = None;
+                let mut source_removal_err: Option<String> = None;
+                if delete_source_file
+                    && let Some(ref p) = ext_path
+                {
+                    match selection::remove_external_source_file(p) {
+                        Ok(selection::ExternalFileRemoval::MovedToTrash) => {
+                            source_removal_note = Some(
+                                tr(locale, "Original file moved to Trash", "磁盘原文件已移入回收站")
+                                    .to_owned(),
+                            );
+                        }
+                        Ok(selection::ExternalFileRemoval::DeletedPermanently) => {
+                            source_removal_note = Some(
+                                tr(locale, "Original file deleted from disk", "磁盘原文件已删除")
+                                    .to_owned(),
+                            );
+                        }
+                        Ok(selection::ExternalFileRemoval::AlreadyMissing) => {}
+                        Err(err) => {
+                            source_removal_err = Some(err);
+                        }
+                    }
+                }
+                self.assets.last_error = source_removal_err.clone();
+                self.assets.selected_asset_ids.remove(asset_id);
                 if self.assets.selected_asset_id.as_deref() == Some(asset_id) {
                     self.assets.selected_asset_id = None;
                     self.assets.selected_detail = None;
@@ -1045,11 +1084,18 @@ impl DesktopStore {
                 }
                 self.assets.graph_node_offsets.remove(asset_id);
                 self.refresh_assets_snapshot();
-                self.push_toast(
-                    ToastLevel::Info,
-                    tr(locale, "Asset deleted", "已删除资产"),
-                    title_hint,
-                );
+                let toast_title = if is_ext_ref && !delete_source_file {
+                    tr(locale, "Asset link removed", "已移除资产引用")
+                } else {
+                    tr(locale, "Asset deleted", "已删除资产")
+                };
+                let toast_detail = match (title_hint, source_removal_err.or(source_removal_note)) {
+                    (Some(t), Some(n)) => Some(format!("{t} · {n}")),
+                    (Some(t), None) => Some(t),
+                    (None, Some(n)) => Some(n),
+                    (None, None) => None,
+                };
+                self.push_toast(ToastLevel::Info, toast_title, toast_detail);
                 Ok(())
             }
             Err(err) => {

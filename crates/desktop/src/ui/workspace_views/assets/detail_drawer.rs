@@ -350,12 +350,8 @@ pub(super) fn render_asset_detail_drawer(
     let asset_for_insert = asset.clone();
     let local_for_insert = local_path.clone();
     let asset_id_for_edit = asset.id.clone();
-    let del_target = DeleteConfirmTarget::Asset {
-        id: asset.id.clone(),
-        title: asset.title.clone(),
-        scope: asset.scope,
-        storage_mode: asset.storage_mode,
-    };
+    let del_target = DeleteConfirmTarget::for_asset(&asset);
+    let is_ext_ref = asset.storage_mode == qioqio_assets::StorageMode::ExternalRef;
 
     let copy_payload: Option<(String, &'static str, &'static str)> = if let Some(ref p) = local_path {
         Some((
@@ -1003,7 +999,11 @@ pub(super) fn render_asset_detail_drawer(
                         .child(
                             action_button(
                                 "assets-drawer-delete",
-                                tr(locale, "Delete", "删除"),
+                                if is_ext_ref {
+                                    tr(locale, "Remove link", "移除引用")
+                                } else {
+                                    tr(locale, "Delete", "删除")
+                                },
                                 ControlTone::Danger,
                                 ControlSize::Compact,
                                 palette,

@@ -1848,37 +1848,46 @@ pub fn render_delete_confirm_modal(
         DeleteConfirmTarget::Asset {
             title,
             storage_mode,
+            delete_source_file,
             ..
         } => (
             title.clone(),
-            match (locale, storage_mode) {
-                (Locale::ZhCn, qioqio_assets::StorageMode::ExternalRef) => format!(
-                    "确定移除外部引用资产「{title}」及其关联关系吗？不会删除磁盘上的原始文件。"
+            match (locale, storage_mode, *delete_source_file) {
+                (Locale::ZhCn, qioqio_assets::StorageMode::ExternalRef, false) => format!(
+                    "仅从资产空间移除外部引用「{title}」及其关联关系，不会影响磁盘上的原始文件。"
                 ),
-                (Locale::ZhCn, qioqio_assets::StorageMode::ManagedBlob) => format!(
-                    "确定永久删除资产「{title}」及其托管副本与关联关系吗？此操作无法撤销。"
+                (Locale::ZhCn, qioqio_assets::StorageMode::ExternalRef, true) => format!(
+                    "将移除外部引用「{title}」，并同时将磁盘上的原始文件移入回收站（无法移入回收站时永久删除）。"
                 ),
-                (Locale::ZhCn, qioqio_assets::StorageMode::Inline) => format!(
-                    "确定永久删除资产「{title}」及其关联关系吗？此操作无法撤销。"
+                (Locale::ZhCn, qioqio_assets::StorageMode::ManagedBlob, _) => format!(
+                    "确定永久删除资产「{title}」及其托管副本与关联关系吗？此操作无法撤销（不影响导入前的原始文件）。"
                 ),
-                (Locale::EnUs, qioqio_assets::StorageMode::ExternalRef) => format!(
-                    "Remove external-reference asset '{title}' and its links? The original file on disk will not be deleted."
+                (Locale::ZhCn, qioqio_assets::StorageMode::Inline, _) => format!(
+                    "确定永久删除内联资产「{title}」及其关联关系吗？此操作无法撤销。"
                 ),
-                (Locale::EnUs, qioqio_assets::StorageMode::ManagedBlob) => format!(
-                    "Permanently delete asset '{title}', its managed copy, and its links? This cannot be undone."
+                (Locale::EnUs, qioqio_assets::StorageMode::ExternalRef, false) => format!(
+                    "Remove external-reference asset '{title}' and its links from Asset Space only. The original file on disk will remain untouched."
                 ),
-                (Locale::EnUs, qioqio_assets::StorageMode::Inline) => format!(
-                    "Permanently delete asset '{title}' and its links? This cannot be undone."
+                (Locale::EnUs, qioqio_assets::StorageMode::ExternalRef, true) => format!(
+                    "Remove '{title}' and move the original file on disk to Trash (or permanently delete it if Trash is unavailable)."
+                ),
+                (Locale::EnUs, qioqio_assets::StorageMode::ManagedBlob, _) => format!(
+                    "Permanently delete asset '{title}', its managed copy, and its links? This cannot be undone (pre-import original files are untouched)."
+                ),
+                (Locale::EnUs, qioqio_assets::StorageMode::Inline, _) => format!(
+                    "Permanently delete inline asset '{title}' and its links? This cannot be undone."
                 ),
             },
         ),
         DeleteConfirmTarget::AssetsBatch {
             ids,
             titles,
-            external_ref_count,
+            external_ref_paths,
+            delete_source_files,
             ..
         } => {
             let count = ids.len();
+            let ext_count = external_ref_paths.len();
             let preview = titles
                 .iter()
                 .take(3)
@@ -1897,24 +1906,36 @@ pub fn render_delete_confirm_modal(
                 Locale::ZhCn => format!("{count} 项资产"),
                 Locale::EnUs => format!("{count} assets"),
             };
-            let detail = match (locale, *external_ref_count) {
-                (Locale::ZhCn, 0) => format!(
-                    "确定永久删除已选的 {count} 项资产（{preview}{suffix}）及其托管副本和关联关系吗？此操作无法撤销。"
+            let detail = match (locale, ext_count, *delete_source_files) {
+                (Locale::ZhCn, 0, _) => format!(
+                    "确定永久删除已选的 {count} 项资产（{preview}{suffix}）及其托管副本和关联关系吗？此操作无法撤销（不影响导入前的原始文件）。"
                 ),
-                (Locale::ZhCn, ext) if ext == count => format!(
-                    "确定移除已选的 {count} 项外部引用资产（{preview}{suffix}）及其关联关系吗？不会删除磁盘上的原始文件。"
+                (Locale::ZhCn, ext, false) if ext == count => format!(
+                    "仅从资产空间移除已选的 {count} 项外部引用（{preview}{suffix}）及其关联关系，不会影响磁盘上的原始文件。"
                 ),
-                (Locale::ZhCn, ext) => format!(
-                    "确定删除已选的 {count} 项资产（{preview}{suffix}）及其关联关系吗？其中 {ext} 项外部引用不会删除磁盘原始文件，其余托管副本将被永久删除。"
+                (Locale::ZhCn, ext, true) if ext == count => format!(
+                    "将移除已选的 {count} 项外部引用（{preview}{suffix}），并同时将对应的 {ext} 个磁盘原始文件移入回收站。"
                 ),
-                (Locale::EnUs, 0) => format!(
-                    "Permanently delete {count} selected assets ({preview}{suffix}), their managed copies, and links? This cannot be undone."
+                (Locale::ZhCn, ext, false) => format!(
+                    "确定处理已选的 {count} 项资产（{preview}{suffix}）？其中 {ext} 项外部引用仅移除索引（不删磁盘原文件），其余托管副本/内联资产将被永久删除。"
                 ),
-                (Locale::EnUs, ext) if ext == count => format!(
-                    "Remove {count} selected external-reference assets ({preview}{suffix}) and their links? Original files on disk will not be deleted."
+                (Locale::ZhCn, ext, true) => format!(
+                    "将永久删除托管副本/内联资产，并同时将 {ext} 项外部引用对应的磁盘原始文件移入回收站（{preview}{suffix}）。"
                 ),
-                (Locale::EnUs, ext) => format!(
-                    "Delete {count} selected assets ({preview}{suffix}) and their links? {ext} external reference(s) will keep their original files on disk; remaining managed copies will be permanently deleted."
+                (Locale::EnUs, 0, _) => format!(
+                    "Permanently delete {count} selected assets ({preview}{suffix}), their managed copies, and links? This cannot be undone (pre-import originals are untouched)."
+                ),
+                (Locale::EnUs, ext, false) if ext == count => format!(
+                    "Remove {count} selected external-reference links ({preview}{suffix}) from Asset Space only. Original files on disk remain untouched."
+                ),
+                (Locale::EnUs, ext, true) if ext == count => format!(
+                    "Remove {count} selected links ({preview}{suffix}) and move their {ext} original file(s) on disk to Trash."
+                ),
+                (Locale::EnUs, ext, false) => format!(
+                    "Process {count} selected assets ({preview}{suffix})? {ext} external reference(s) will remove the index only; remaining managed copies/inline items will be permanently deleted."
+                ),
+                (Locale::EnUs, ext, true) => format!(
+                    "Permanently delete managed/inline assets and move {ext} external-reference source file(s) on disk to Trash ({preview}{suffix})."
                 ),
             };
             (subject, detail)
@@ -1938,10 +1959,73 @@ pub fn render_delete_confirm_modal(
             .to_owned(),
         ),
     };
+    let external_source_opt_in: Option<(bool, Vec<String>)> = match target {
+        DeleteConfirmTarget::Asset {
+            storage_mode: qioqio_assets::StorageMode::ExternalRef,
+            external_path: Some(path),
+            delete_source_file,
+            ..
+        } => Some((*delete_source_file, vec![path.clone()])),
+        DeleteConfirmTarget::AssetsBatch {
+            external_ref_paths,
+            delete_source_files,
+            ..
+        } if !external_ref_paths.is_empty() => {
+            Some((*delete_source_files, external_ref_paths.clone()))
+        }
+        _ => None,
+    };
+    let modal_heading_prefix = match target {
+        DeleteConfirmTarget::Asset {
+            storage_mode: qioqio_assets::StorageMode::ExternalRef,
+            delete_source_file: false,
+            ..
+        } => tr(locale, "Remove link", "移除引用"),
+        DeleteConfirmTarget::Asset {
+            storage_mode: qioqio_assets::StorageMode::ExternalRef,
+            delete_source_file: true,
+            ..
+        } => tr(locale, "Delete source file", "删除原文件"),
+        DeleteConfirmTarget::AssetsBatch {
+            ids,
+            external_ref_paths,
+            delete_source_files: false,
+            ..
+        } if external_ref_paths.len() == ids.len() => tr(locale, "Remove links", "移除引用"),
+        DeleteConfirmTarget::AssetsBatch {
+            delete_source_files: true,
+            ..
+        } => tr(locale, "Delete with source files", "删除并移除原文件"),
+        _ => t(locale, UiText::ModalDeleteTitle),
+    };
+    let confirm_btn_label = match target {
+        DeleteConfirmTarget::Asset {
+            storage_mode: qioqio_assets::StorageMode::ExternalRef,
+            delete_source_file: false,
+            ..
+        } => tr(locale, "Remove link only", "仅移除引用"),
+        DeleteConfirmTarget::Asset {
+            storage_mode: qioqio_assets::StorageMode::ExternalRef,
+            delete_source_file: true,
+            ..
+        } => tr(locale, "Remove & trash file", "移除并删除原文件"),
+        DeleteConfirmTarget::AssetsBatch {
+            ids,
+            external_ref_paths,
+            delete_source_files: false,
+            ..
+        } if external_ref_paths.len() == ids.len() => tr(locale, "Remove links only", "仅移除引用"),
+        DeleteConfirmTarget::AssetsBatch {
+            delete_source_files: true,
+            ..
+        } => tr(locale, "Delete & trash files", "删除并移除原文件"),
+        _ => t(locale, UiText::ModalDeleteConfirm),
+    };
     let target_ok = target.clone();
     let st_bg = app_state.clone();
     let st_cancel = app_state.clone();
     let st_ok = app_state.clone();
+    let st_toggle_src = app_state.clone();
 
     motion::animate_modal_backdrop(
         div()
@@ -1984,8 +2068,7 @@ pub fn render_delete_confirm_modal(
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(palette.text_primary)
                                             .child(format!(
-                                                "{} · {subject}",
-                                                t(locale, UiText::ModalDeleteTitle)
+                                                "{modal_heading_prefix} · {subject}"
                                             )),
                                     ),
                             )
@@ -1994,7 +2077,139 @@ pub fn render_delete_confirm_modal(
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_muted)
                                     .child(detail),
-                            ),
+                            )
+                            .when_some(external_source_opt_in, |col, (checked, paths)| {
+                                let label = if paths.len() == 1 {
+                                    tr(
+                                        locale,
+                                        "Also move the original file on disk to Trash",
+                                        "同时将磁盘上的原始文件移入回收站",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    match locale {
+                                        Locale::ZhCn => format!(
+                                            "同时将这 {} 个磁盘原始文件移入回收站",
+                                            paths.len()
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "Also move these {} original files on disk to Trash",
+                                            paths.len()
+                                        ),
+                                    }
+                                };
+                                let path_preview = if paths.len() == 1 {
+                                    paths[0].clone()
+                                } else {
+                                    let shown: Vec<&str> =
+                                        paths.iter().take(2).map(String::as_str).collect();
+                                    if paths.len() > 2 {
+                                        format!("{} (+{})", shown.join(", "), paths.len() - 2)
+                                    } else {
+                                        shown.join(", ")
+                                    }
+                                };
+                                col.child(
+                                    v_flex()
+                                        .id("delete-confirm-source-file-toggle")
+                                        .mt_1()
+                                        .p_2p5()
+                                        .gap_1()
+                                        .cursor_pointer()
+                                        .rounded_md()
+                                        .bg(if checked {
+                                            palette.danger_soft
+                                        } else {
+                                            palette.bg_canvas
+                                        })
+                                        .border_1()
+                                        .border_color(if checked {
+                                            palette.danger.opacity(0.45)
+                                        } else {
+                                            palette.border_subtle
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_toggle_src.update(cx, |s, cx| {
+                                                match s.store.delete_confirm_modal.as_mut() {
+                                                    Some(DeleteConfirmTarget::Asset {
+                                                        delete_source_file,
+                                                        ..
+                                                    }) => {
+                                                        *delete_source_file = !*delete_source_file;
+                                                    }
+                                                    Some(DeleteConfirmTarget::AssetsBatch {
+                                                        delete_source_files,
+                                                        ..
+                                                    }) => {
+                                                        *delete_source_files =
+                                                            !*delete_source_files;
+                                                    }
+                                                    _ => {}
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .size(px(16.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_sm()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(if checked {
+                                                            palette.danger
+                                                        } else {
+                                                            palette.bg_surface
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if checked {
+                                                            palette.danger
+                                                        } else {
+                                                            palette.text_muted.opacity(0.45)
+                                                        })
+                                                        .when(checked, |b| {
+                                                            b.child(
+                                                                Icon::new(LucideIcon::Check)
+                                                                    .size(palette.icon(10.5))
+                                                                    .text_color(palette.on_accent),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(palette.fonts.xs)
+                                                        .font_weight(if checked {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if checked {
+                                                            palette.danger
+                                                        } else {
+                                                            palette.text_primary
+                                                        })
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .pl(px(24.0))
+                                                .font_family(palette.mono_font_family)
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_muted)
+                                                .truncate()
+                                                .child(path_preview),
+                                        )
+                                        .test_support(),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()
@@ -2023,7 +2238,7 @@ pub fn render_delete_confirm_modal(
                             .child(
                                 action_button(
                                     "delete-confirm-ok",
-                                    t(locale, UiText::ModalDeleteConfirm),
+                                    confirm_btn_label,
                                     ControlTone::Danger,
                                     ControlSize::Default,
                                     palette,
@@ -2079,15 +2294,29 @@ pub fn render_delete_confirm_modal(
                                                         }
                                                     }
                                                 }
-                                                DeleteConfirmTarget::Asset { id, scope, .. } => {
-                                                    let _ = s.store.delete_asset(scope, &id);
+                                                DeleteConfirmTarget::Asset {
+                                                    id,
+                                                    scope,
+                                                    delete_source_file,
+                                                    ..
+                                                } => {
+                                                    let _ = s.store.delete_asset_with_options(
+                                                        scope,
+                                                        &id,
+                                                        delete_source_file,
+                                                    );
                                                 }
                                                 DeleteConfirmTarget::AssetsBatch {
                                                     scope,
                                                     ids,
+                                                    delete_source_files,
                                                     ..
                                                 } => {
-                                                    let _ = s.store.delete_assets_batch(scope, &ids);
+                                                    let _ = s.store.delete_assets_batch_with_options(
+                                                        scope,
+                                                        &ids,
+                                                        delete_source_files,
+                                                    );
                                                 }
                                                 DeleteConfirmTarget::ResetConfig => {
                                                     s.store.config = Default::default();

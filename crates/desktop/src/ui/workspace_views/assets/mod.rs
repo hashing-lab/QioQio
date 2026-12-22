@@ -648,9 +648,14 @@ pub fn render_assets_explorer_view(
                 Locale::ZhCn => format!("已选 {count} 项"),
                 Locale::EnUs => format!("{count} selected"),
             };
-            let delete_label = match locale {
-                Locale::ZhCn => format!("删除 ({count})"),
-                Locale::EnUs => format!("Delete ({count})"),
+            let all_ext_ref = multi_selected
+                .iter()
+                .all(|r| r.storage_mode == StorageMode::ExternalRef);
+            let delete_label = match (locale, all_ext_ref) {
+                (Locale::ZhCn, true) => format!("移除引用 ({count})"),
+                (Locale::ZhCn, false) => format!("删除 ({count})"),
+                (Locale::EnUs, true) => format!("Remove links ({count})"),
+                (Locale::EnUs, false) => format!("Delete ({count})"),
             };
             let promote_label = match (locale, target_promote_scope) {
                 (Locale::ZhCn, Some(AssetScope::Project)) => "提升至项目",

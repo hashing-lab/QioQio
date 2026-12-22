@@ -1010,3 +1010,58 @@ fn ui_assets_ctrl_shift_multi_select_bulk_bar_and_batch_delete(cx: &mut TestAppC
         "external ref source file must remain on disk after batch delete"
     );
 }
+
+#[gpui_kit::test]
+fn ui_assets_external_ref_remove_only_by_default_and_opt_in_source_file_delete(
+    cx: &mut TestAppContext,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let _dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let keep_file = tmp.path().join("ext-keep-default.md");
+    let trash_file = tmp.path().join("ext-opt-in-delete.md");
+    let managed_file = tmp.path().join("managed-source.md");
+    std::fs::write(&keep_file, "keep me").unwrap();
+    std::fs::write(&trash_file, "delete me on opt-in").unwrap();
+    std::fs::write(&managed_file, "managed copy source").unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+
+    let keep_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&keep_file, StorageMode::ExternalRef, Sensitivity::Normal)
+            .unwrap()
+    });
+    let trash_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&trash_file, StorageMode::ExternalRef, Sensitivity::Normal)
+            .unwrap()
+    });
+    let managed_rec = ui.store_update(cx, |s| {
+        s.import_local_asset(&managed_file, StorageMode::ManagedBlob, Sensitivity::Normal)
+            .unwrap()
+    });
+
+    // 1. Default unchecked on ExternalRef: shows opt-in toggle, removes link only, preserves file on disk.
+    ui.click(cx, ElementId::Name(format!("asset-delete-{}", keep_rec.id).into()));
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.assert_visible(cx, "delete-confirm-source-file-toggle");
+    ui.click(cx, "delete-confirm-ok");
+    ui.assert_absent(cx, "delete-confirm-modal");
+    assert!(keep_file.is_file(), "default remove-link must preserve external source file");
+
+    // 2. Opt-in checked on ExternalRef: deletes asset record AND removes original source file on disk.
+    ui.click(cx, ElementId::Name(format!("asset-delete-{}", trash_rec.id).into()));
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-source-file-toggle");
+    ui.click(cx, "delete-confirm-ok");
+    ui.assert_absent(cx, "delete-confirm-modal");
+    assert!(!trash_file.exists(), "opt-in source file checkbox must remove disk file");
+
+    // 3. ManagedBlob delete modal must NOT show external source-file checkbox and keeps pre-import file.
+    ui.click(cx, ElementId::Name(format!("asset-delete-{}", managed_rec.id).into()));
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.assert_absent(cx, "delete-confirm-source-file-toggle");
+    ui.click(cx, "delete-confirm-ok");
+    assert!(managed_file.is_file(), "managed blob delete must never touch pre-import original");
+}

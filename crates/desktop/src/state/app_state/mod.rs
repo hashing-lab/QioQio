@@ -83,15 +83,34 @@ pub enum DeleteConfirmTarget {
         title: String,
         scope: qioqio_assets::AssetScope,
         storage_mode: qioqio_assets::StorageMode,
+        external_path: Option<String>,
+        delete_source_file: bool,
     },
     AssetsBatch {
         scope: qioqio_assets::AssetScope,
         ids: Vec<String>,
         titles: Vec<String>,
-        external_ref_count: usize,
+        external_ref_paths: Vec<String>,
+        delete_source_files: bool,
     },
     ResetConfig,
     RestoreProxy,
+}
+
+impl DeleteConfirmTarget {
+    #[must_use]
+    pub fn for_asset(rec: &qioqio_assets::AssetRecord) -> Self {
+        Self::Asset {
+            id: rec.id.clone(),
+            title: rec.title.clone(),
+            scope: rec.scope,
+            storage_mode: rec.storage_mode,
+            external_path: (rec.storage_mode == qioqio_assets::StorageMode::ExternalRef)
+                .then(|| rec.external_path.clone())
+                .flatten(),
+            delete_source_file: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
