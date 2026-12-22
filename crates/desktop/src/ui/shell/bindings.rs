@@ -335,6 +335,7 @@ pub(super) fn with_shell_actions(
                     || store.editing_provider_id.is_some()
                     || store.credential_scan_modal_open
                     || store.delete_confirm_modal.is_some()
+                    || store.assets.pending_large_import.is_some()
                     || store.attachment_preview.is_some()
                     || store.modules_popup_target.is_some()
                     || store.modules_active_popover.is_some()
@@ -483,6 +484,7 @@ pub(super) fn with_shell_actions(
                 s.store.editing_provider_id = None;
                 s.store.credential_scan_modal_open = false;
                 s.store.delete_confirm_modal = None;
+                s.store.assets.pending_large_import = None;
                 s.store.attachment_preview = None;
                 s.store.modules_popup_target = None;
                 s.store.modules_active_popover = None;
@@ -712,6 +714,7 @@ pub(super) fn with_shell_actions(
                     && store.assets.editing_asset_id.is_none()
                     && !store.assets.link_draft_open
                     && store.delete_confirm_modal.is_none()
+                    && store.assets.pending_large_import.is_none()
                     && store.active_context_menu.is_none()
                     && !store.settings_open
                     && !store.feedback_modal.open

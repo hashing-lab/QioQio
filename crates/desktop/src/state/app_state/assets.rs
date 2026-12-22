@@ -63,6 +63,15 @@ pub const ASSET_GRAPH_ROW_GAP: f32 = 38.0;
 pub const ASSET_GRAPH_ORIGIN_X: f32 = 16.0;
 pub const ASSET_GRAPH_ORIGIN_Y: f32 = 38.0;
 
+/// Files strictly larger than 10 MiB trigger an explicit Copy vs Link confirmation modal on import.
+pub const ASSET_LARGE_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLargeAssetImport {
+    pub scope: AssetScope,
+    pub files: Vec<(PathBuf, u64)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AssetSpaceState {
     pub scope: AssetScope,
@@ -84,6 +93,7 @@ pub struct AssetSpaceState {
     pub search_query: String,
     pub search_sync_gen: u64,
     pub creating_asset_open: bool,
+    pub pending_large_import: Option<PendingLargeAssetImport>,
     pub link_draft_open: bool,
     pub link_draft_src_id: Option<String>,
     pub items: Vec<AssetRecord>,
@@ -124,6 +134,7 @@ impl Default for AssetSpaceState {
             search_query: String::new(),
             search_sync_gen: 0,
             creating_asset_open: false,
+            pending_large_import: None,
             link_draft_open: false,
             link_draft_src_id: None,
             items: Vec::new(),
@@ -344,6 +355,7 @@ impl DesktopStore {
         self.assets.selection_anchor_id = None;
         self.assets.editing_asset_id = None;
         self.assets.creating_asset_open = false;
+        self.assets.pending_large_import = None;
         self.assets.link_draft_open = false;
         self.assets.link_draft_src_id = None;
         self.assets.path_source_id = None;
@@ -903,8 +915,17 @@ impl DesktopStore {
         storage_mode: StorageMode,
         sensitivity: Sensitivity,
     ) -> Result<AssetRecord, String> {
+        self.import_local_asset_in_scope(self.assets.scope, path, storage_mode, sensitivity)
+    }
+
+    pub fn import_local_asset_in_scope(
+        &mut self,
+        scope: AssetScope,
+        path: &Path,
+        storage_mode: StorageMode,
+        sensitivity: Sensitivity,
+    ) -> Result<AssetRecord, String> {
         let locale = self.active_locale();
-        let scope = self.assets.scope;
         let Some(dir) = self.resolved_asset_dir(scope) else {
             let msg = format!("no asset directory available for scope '{scope}'");
             self.assets.last_error = Some(msg.clone());
@@ -947,9 +968,11 @@ impl DesktopStore {
         match AssetStore::open(&dir, scope).and_then(|store| store.put(input)) {
             Ok(record) => {
                 self.assets.last_error = None;
-                self.assets.selected_asset_id = Some(record.id.clone());
-                self.refresh_assets_snapshot();
-                self.select_asset(Some(record.id.clone()));
+                if self.assets.scope == scope {
+                    self.assets.selected_asset_id = Some(record.id.clone());
+                    self.refresh_assets_snapshot();
+                    self.select_asset(Some(record.id.clone()));
+                }
                 self.push_toast(
                     ToastLevel::Success,
                     tr(locale, "Asset imported", "资产已导入"),
@@ -968,6 +991,72 @@ impl DesktopStore {
                 Err(msg)
             }
         }
+    }
+
+    /// Default import entry for Assets UI (file picker & drag-and-drop):
+    /// - Files `<= 10 MiB` are imported immediately as managed copies (`StorageMode::ManagedBlob`).
+    /// - Files `> 10 MiB` pause in `pending_large_import` so the user can choose Link (`ExternalRef`)
+    ///   or Copy (`ManagedBlob`).
+    pub fn import_local_assets_with_large_file_guard(&mut self, paths: Vec<PathBuf>) {
+        let scope = self.assets.scope;
+        let mut small_files = Vec::new();
+        let mut large_files = Vec::new();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if size > ASSET_LARGE_FILE_THRESHOLD_BYTES {
+                large_files.push((path, size));
+            } else {
+                small_files.push(path);
+            }
+        }
+        for path in small_files {
+            let _ = self.import_local_asset_in_scope(
+                scope,
+                &path,
+                StorageMode::ManagedBlob,
+                Sensitivity::Normal,
+            );
+        }
+        if !large_files.is_empty() {
+            match self.assets.pending_large_import.as_mut() {
+                Some(pending) if pending.scope == scope => {
+                    for (path, size) in large_files {
+                        if !pending.files.iter().any(|(p, _)| p == &path) {
+                            pending.files.push((path, size));
+                        }
+                    }
+                }
+                _ => {
+                    self.assets.pending_large_import = Some(PendingLargeAssetImport {
+                        scope,
+                        files: large_files,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn resolve_pending_large_asset_import(&mut self, storage_mode: StorageMode) {
+        let Some(pending) = self.assets.pending_large_import.take() else {
+            return;
+        };
+        for (path, _) in pending.files {
+            if path.is_file() {
+                let _ = self.import_local_asset_in_scope(
+                    pending.scope,
+                    &path,
+                    storage_mode,
+                    Sensitivity::Normal,
+                );
+            }
+        }
+    }
+
+    pub fn cancel_pending_large_asset_import(&mut self) {
+        self.assets.pending_large_import = None;
     }
 
     pub fn start_editing_asset(&mut self, asset_id: &str) {

@@ -18,6 +18,9 @@ use qioqio_assets::{AssetKind, AssetScope, Sensitivity, StorageMode};
 
 use super::*;
 use crate::state::AssetViewMode;
+use crate::state::app_state::assets::PendingLargeAssetImport;
+use crate::ui::composer::attachments::format_file_size;
+use crate::ui::motion;
 
 pub(super) fn kind_icon(kind: AssetKind) -> LucideIcon {
     match kind {
@@ -105,15 +108,6 @@ pub fn render_assets_explorer_view(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| tr(locale, "Unavailable for current thread/project", "当前会话或项目不可用").to_owned());
 
-    // Remember user's chosen import mode (`ManagedBlob` copy vs `ExternalRef` link) across redraws.
-    let import_mode_state = window.use_keyed_state("assets-import-storage-mode", cx, |_, _| false);
-    let use_external_ref = *import_mode_state.read(cx);
-    let import_storage_mode = if use_external_ref {
-        StorageMode::ExternalRef
-    } else {
-        StorageMode::ManagedBlob
-    };
-
     let scope_selected_idx = match active_scope {
         AssetScope::Global => 0,
         AssetScope::Project => 1,
@@ -133,7 +127,6 @@ pub fn render_assets_explorer_view(
     let st_reset = app_state.clone();
     let search_for_reset = search_input.clone();
     let drop_accent = pal.accent;
-    let import_mode_toggle_state = import_mode_state.clone();
 
     let kind_pills: [(Option<AssetKind>, &'static str, &'static str); 7] = [
         (None, "assets-kind-all", tr(locale, "All", "全部")),
@@ -192,13 +185,7 @@ pub fn render_assets_explorer_view(
                     cx.notify();
                     return;
                 }
-                for path in files {
-                    let _ = s.store.import_local_asset(
-                        &path,
-                        import_storage_mode,
-                        Sensitivity::Normal,
-                    );
-                }
+                s.store.import_local_assets_with_large_file_guard(files);
                 cx.notify();
             });
         })
@@ -294,30 +281,6 @@ pub fn render_assets_explorer_view(
                                 ))
                                 .child(
                                     action_button(
-                                        "assets-import-mode-toggle",
-                                        if use_external_ref {
-                                            tr(locale, "Link original", "引用原文件")
-                                        } else {
-                                            tr(locale, "Keep a copy", "保存副本")
-                                        },
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .tooltip(tr(
-                                        locale,
-                                        "Switch between keeping a copy and linking the original file",
-                                        "切换导入方式：保存副本或引用原文件",
-                                    ))
-                                    .on_click(move |_, _, cx| {
-                                        import_mode_toggle_state.update(cx, |flag, cx| {
-                                            *flag = !*flag;
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    action_button(
                                         "assets-new-btn",
                                         tr(locale, "New", "新建"),
                                         if creating_open {
@@ -376,15 +339,7 @@ pub fn render_assets_explorer_view(
                                         cx.spawn(async move |cx| {
                                             if let Ok(Ok(Some(paths))) = rx.await {
                                                 let _ = weak.update(cx, |s, cx| {
-                                                    for path in paths {
-                                                        if path.is_file() {
-                                                            let _ = s.store.import_local_asset(
-                                                                &path,
-                                                                import_storage_mode,
-                                                                Sensitivity::Normal,
-                                                            );
-                                                        }
-                                                    }
+                                                    s.store.import_local_assets_with_large_file_guard(paths);
                                                     cx.notify();
                                                 });
                                             }
@@ -850,4 +805,213 @@ pub fn render_assets_explorer_view(
         )
         .test_support()
         .into_any_element()
+}
+
+pub fn render_large_asset_import_modal(
+    app_state: &Entity<AppState>,
+    pending: &PendingLargeAssetImport,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> impl IntoElement {
+    let pal = *palette;
+    let locale = app_state.read(cx).store.active_locale();
+    let count = pending.files.len();
+    let title_subject = if count == 1 {
+        pending.files[0]
+            .0
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned()
+    } else {
+        match locale {
+            Locale::ZhCn => format!("{count} 个文件"),
+            Locale::EnUs => format!("{count} files"),
+        }
+    };
+    let heading = match locale {
+        Locale::ZhCn => format!("大文件导入方式 · {title_subject}"),
+        Locale::EnUs => format!("Large file import · {title_subject}"),
+    };
+    let desc = tr(
+        locale,
+        "Files over 10 MB can be linked in place to save disk space, or copied into Asset Space.",
+        "以下文件超过 10 MB：建议选择「引用原文件」以节省磁盘空间，也可以选择「保存副本」复制到资产库。",
+    );
+
+    let st_bg = app_state.clone();
+    let st_cancel = app_state.clone();
+    let st_copy = app_state.clone();
+    let st_ref = app_state.clone();
+
+    motion::animate_modal_backdrop(
+        div()
+            .id("assets-large-import-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(pal.modal_scrim())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| {
+                st_bg.update(cx, |s, cx| {
+                    s.store.cancel_pending_large_asset_import();
+                    cx.notify();
+                });
+            })
+            .child(motion::animate_modal_card(
+                v_flex()
+                    .id("assets-large-import-modal")
+                    .w(px(460.0))
+                    .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        v_flex()
+                            .p_5()
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(LucideIcon::Upload)
+                                            .size(pal.icon(16.0))
+                                            .text_color(pal.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(pal.fonts.lg)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .child(heading),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal.fonts.xs)
+                                    .text_color(pal.text_muted)
+                                    .child(desc),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_h(px(160.0))
+                                    .p_2()
+                                    .gap_1()
+                                    .rounded_md()
+                                    .bg(pal.bg_canvas)
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .children(pending.files.iter().take(5).map(|(path, size)| {
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("file")
+                                            .to_owned();
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(pal.fonts.xs)
+                                                    .text_color(pal.text_primary)
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(pal.mono_font_family)
+                                                    .text_size(pal.fonts.micro)
+                                                    .text_color(pal.text_muted)
+                                                    .child(format_file_size(*size)),
+                                            )
+                                    }))
+                                    .when(count > 5, |col| {
+                                        let extra = count - 5;
+                                        col.child(
+                                            div()
+                                                .text_size(pal.fonts.micro)
+                                                .text_color(pal.text_muted)
+                                                .child(match locale {
+                                                    Locale::ZhCn => format!("以及另外 {extra} 个文件"),
+                                                    Locale::EnUs => format!("and {extra} more file(s)"),
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_3()
+                            .gap_2()
+                            .justify_end()
+                            .bg(pal.bg_surface_elevated)
+                            .border_t_1()
+                            .border_color(pal.border_subtle)
+                            .child(
+                                action_button(
+                                    "assets-large-import-cancel",
+                                    tr(locale, "Cancel", "取消"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Default,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_cancel.update(cx, |s, cx| {
+                                        s.store.cancel_pending_large_asset_import();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                action_button(
+                                    "assets-large-import-copy",
+                                    tr(locale, "Copy to library", "保存副本"),
+                                    ControlTone::Secondary,
+                                    ControlSize::Default,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_copy.update(cx, |s, cx| {
+                                        s.store.resolve_pending_large_asset_import(
+                                            StorageMode::ManagedBlob,
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                action_button(
+                                    "assets-large-import-ref",
+                                    tr(locale, "Link original", "引用原文件"),
+                                    ControlTone::Primary,
+                                    ControlSize::Default,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_ref.update(cx, |s, cx| {
+                                        s.store.resolve_pending_large_asset_import(
+                                            StorageMode::ExternalRef,
+                                        );
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                    .test_support(),
+                "anim-assets-large-import-modal",
+            )),
+        "anim-assets-large-import-backdrop",
+    )
 }

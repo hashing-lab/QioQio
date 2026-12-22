@@ -1996,6 +1996,9 @@ pub fn render_delete_confirm_modal(
             delete_source_files: true,
             ..
         } => tr(locale, "Delete with source files", "删除并移除原文件"),
+        DeleteConfirmTarget::Asset { .. } | DeleteConfirmTarget::AssetsBatch { .. } => {
+            tr(locale, "Confirm Delete", "确认删除")
+        }
         _ => t(locale, UiText::ModalDeleteTitle),
     };
     let confirm_btn_label = match target {

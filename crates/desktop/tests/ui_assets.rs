@@ -346,10 +346,8 @@ fn ui_assets_import_modes_and_secret_promotion_gate(cx: &mut TestAppContext) {
     ui.click(cx, "assets-scope-session");
     assert_eq!(ui.store_read(cx, |s| s.assets.scope), AssetScope::Session);
 
-    // Toggle import mode UI button (`Copy Blob` <-> `Link Ref`) cleanly
-    ui.assert_visible(cx, "assets-import-mode-toggle");
-    ui.click(cx, "assets-import-mode-toggle");
-    ui.click(cx, "assets-import-mode-toggle");
+    // Default import mode is Copy (`ManagedBlob`) without a redundant toolbar toggle.
+    ui.assert_absent(cx, "assets-import-mode-toggle");
 
     // 1. Import ManagedBlob image + ExternalRef document
     let blob_rec = ui.store_update(cx, |s| {
@@ -1064,4 +1062,77 @@ fn ui_assets_external_ref_remove_only_by_default_and_opt_in_source_file_delete(
     ui.assert_absent(cx, "delete-confirm-source-file-toggle");
     ui.click(cx, "delete-confirm-ok");
     assert!(managed_file.is_file(), "managed blob delete must never touch pre-import original");
+}
+
+#[gpui_kit::test]
+fn ui_assets_default_copy_and_large_file_over_10mb_prompt(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let _dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let small_file = tmp.path().join("small-doc.txt");
+    std::fs::write(&small_file, "small body under 10MB").unwrap();
+
+    let large_file = tmp.path().join("big-archive.bin");
+    {
+        let f = std::fs::File::create(&large_file).unwrap();
+        f.set_len(11 * 1024 * 1024).unwrap();
+    }
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-session");
+
+    // 1. Small + large imported together: small imports immediately as ManagedBlob,
+    //    large pauses and opens the >10MB choice modal.
+    ui.store_update(cx, |s| {
+        s.import_local_assets_with_large_file_guard(vec![
+            small_file.clone(),
+            large_file.clone(),
+        ]);
+    });
+    ui.assert_visible(cx, "assets-large-import-modal");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    assert_eq!(
+        ui.store_read(cx, |s| s.assets.items[0].storage_mode),
+        StorageMode::ManagedBlob
+    );
+
+    // 2. Choosing "Link original" imports the >10MB file as ExternalRef.
+    ui.click(cx, "assets-large-import-ref");
+    ui.assert_absent(cx, "assets-large-import-modal");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 2);
+    assert!(ui.store_read(cx, |s| {
+        s.assets
+            .items
+            .iter()
+            .any(|i| i.title == "big-archive.bin" && i.storage_mode == StorageMode::ExternalRef)
+    }));
+
+    // 3. Re-importing a >10MB file and choosing "Copy to library" imports it as ManagedBlob.
+    let large_copy = tmp.path().join("big-copy.bin");
+    {
+        let f = std::fs::File::create(&large_copy).unwrap();
+        f.set_len(11 * 1024 * 1024).unwrap();
+    }
+    ui.store_update(cx, |s| {
+        s.import_local_assets_with_large_file_guard(vec![large_copy.clone()]);
+    });
+    ui.assert_visible(cx, "assets-large-import-modal");
+    ui.click(cx, "assets-large-import-copy");
+    ui.assert_absent(cx, "assets-large-import-modal");
+    assert!(ui.store_read(cx, |s| {
+        s.assets
+            .items
+            .iter()
+            .any(|i| i.title == "big-copy.bin" && i.storage_mode == StorageMode::ManagedBlob)
+    }));
+
+    // 4. Escape dismisses the modal without importing.
+    ui.store_update(cx, |s| {
+        s.import_local_assets_with_large_file_guard(vec![large_file.clone()]);
+    });
+    ui.assert_visible(cx, "assets-large-import-modal");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "assets-large-import-modal");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 3);
 }

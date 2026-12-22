@@ -8,6 +8,7 @@ use crate::state::{
     PendingAgentSwitch, PendingUndoConfirm,
 };
 use crate::state::app_state::RoomMemberModalState;
+use crate::state::app_state::assets::PendingLargeAssetImport;
 use crate::theme::DesktopPalette;
 use crate::ui::attachment_preview::render_attachment_preview_modal;
 use crate::ui::command_palette::render_command_palette;
@@ -21,7 +22,7 @@ use crate::ui::provider_modal::{
 use crate::ui::remote_ssh_modal::render_remote_ssh_modal;
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::welcome_view::render_welcome_view;
-use crate::ui::workspace_views::render_remote_access_modal;
+use crate::ui::workspace_views::{render_large_asset_import_modal, render_remote_access_modal};
 
 use super::DesktopShell;
 use super::consistency_banner::render_runtime_consistency_modal;
@@ -39,6 +40,7 @@ pub(super) struct OverlayState {
     add_provider_open: bool,
     credential_scan_modal_open: bool,
     delete_confirm_modal: Option<DeleteConfirmTarget>,
+    pending_large_asset_import: Option<PendingLargeAssetImport>,
     attachment_preview: Option<AttachmentPreviewTarget>,
     modules_popup_target: Option<ModulesPopupTarget>,
     room_member_modal: Option<RoomMemberModalState>,
@@ -60,6 +62,7 @@ impl OverlayState {
             add_provider_open: store.add_provider_open,
             credential_scan_modal_open: store.credential_scan_modal_open,
             delete_confirm_modal: store.delete_confirm_modal.clone(),
+            pending_large_asset_import: store.assets.pending_large_import.clone(),
             attachment_preview: store.attachment_preview.clone(),
             modules_popup_target: store.modules_popup_target.clone(),
             room_member_modal: store.room_member_modal.clone(),
@@ -93,6 +96,7 @@ impl DesktopShell {
             add_provider_open,
             credential_scan_modal_open,
             delete_confirm_modal,
+            pending_large_asset_import,
             attachment_preview,
             modules_popup_target,
             room_member_modal,
@@ -206,6 +210,14 @@ impl DesktopShell {
                 this.child(render_delete_confirm_modal(
                     &self.app_state,
                     &target,
+                    palette,
+                    cx,
+                ))
+            })
+            .when_some(pending_large_asset_import, |this, pending| {
+                this.child(render_large_asset_import_modal(
+                    &self.app_state,
+                    &pending,
                     palette,
                     cx,
                 ))
