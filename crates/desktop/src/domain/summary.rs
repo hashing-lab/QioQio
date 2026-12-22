@@ -497,6 +497,9 @@ pub fn derive_thread_summary(
         .filter_map(|m| m.checkpoint_git_ref.as_deref())
         .collect();
     for item in timeline {
+        if item.is_empty_checkpoint() {
+            continue;
+        }
         if let TimelineItem::CheckpointMarker {
             id,
             turn_index,
@@ -745,6 +748,15 @@ mod tests {
                     },
                 ],
                 status: PlanStatus::Implementing,
+            },
+            TimelineItem::CheckpointMarker {
+                id: "cp-empty".into(),
+                turn_index: 0,
+                git_ref: "refs/qioqio/checkpoints/0".into(),
+                files_changed: 0,
+                added: 0,
+                removed: 0,
+                summary: String::new(),
             },
             TimelineItem::CheckpointMarker {
                 id: "cp-1".into(),

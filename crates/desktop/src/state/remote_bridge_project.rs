@@ -207,6 +207,12 @@ pub(super) fn project_timeline_item(
             status: format!("{status:?}").to_ascii_lowercase(),
         }),
         TimelineItem::CheckpointMarker {
+            files_changed: 0,
+            added: 0,
+            removed: 0,
+            ..
+        } => None,
+        TimelineItem::CheckpointMarker {
             id,
             turn_index,
             git_ref,

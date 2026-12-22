@@ -1129,6 +1129,25 @@ impl AppState {
             if let Ok(res) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     match res {
+                        Ok(cp) if cp.files_changed == 0 && cp.added == 0 && cp.removed == 0 => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Info,
+                                tr(
+                                    locale,
+                                    "Working tree has no file changes",
+                                    "当前工作区无文件变更",
+                                ),
+                                Some(
+                                    tr(
+                                        locale,
+                                        "Skipped empty checkpoint.",
+                                        "已跳过空检查点。",
+                                    )
+                                    .to_owned(),
+                                ),
+                            );
+                        }
                         Ok(cp) => {
                             let turn_index = this
                                 .store
@@ -1138,6 +1157,7 @@ impl AppState {
                                     v.iter()
                                         .filter(|i| {
                                             matches!(i, TimelineItem::CheckpointMarker { .. })
+                                                && !i.is_empty_checkpoint()
                                         })
                                         .count()
                                         + 1

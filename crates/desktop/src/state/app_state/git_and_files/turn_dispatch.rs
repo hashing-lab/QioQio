@@ -568,6 +568,7 @@ impl AppState {
                     if self.store.config.auto_checkpoint
                         && detect_git_branch(&workdir).is_some()
                         && let Ok(cp) = git_create_checkpoint(&workdir)
+                        && (cp.files_changed > 0 || cp.added > 0 || cp.removed > 0)
                     {
                         let turn_idx = self
                             .store
@@ -575,7 +576,10 @@ impl AppState {
                             .get(&thread_id)
                             .map(|v| {
                                 v.iter()
-                                    .filter(|i| matches!(i, TimelineItem::CheckpointMarker { .. }))
+                                    .filter(|i| {
+                                        matches!(i, TimelineItem::CheckpointMarker { .. })
+                                            && !i.is_empty_checkpoint()
+                                    })
                                     .count()
                                     + 1
                             })

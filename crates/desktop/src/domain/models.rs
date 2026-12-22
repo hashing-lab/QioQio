@@ -1179,6 +1179,21 @@ impl TimelineItem {
             | Self::ErrorBanner { id, .. } => id,
         }
     }
+
+    /// Returns `true` when this item is a Git checkpoint with zero file/line changes
+    /// (`0 files +0 -0`), which should be omitted from timelines, dot rails, and summaries.
+    #[must_use]
+    pub fn is_empty_checkpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckpointMarker {
+                files_changed: 0,
+                added: 0,
+                removed: 0,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

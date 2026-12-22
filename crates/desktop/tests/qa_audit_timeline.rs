@@ -570,6 +570,15 @@ fn qa_timeline_jump_keeps_checkpoint_actions_clear_in_narrow_chinese_view(
         // The restore click must hit the guarded no-workspace branch, never Git.
         assert!(s.active_workdir().is_none());
         let thread = s.active_thread_id.clone().unwrap();
+        s.timelines.entry(thread.clone()).or_default().push(TimelineItem::CheckpointMarker {
+            id: "zero-noop".into(),
+            turn_index: 6,
+            git_ref: "synthetic-empty-checkpoint".into(),
+            files_changed: 0,
+            added: 0,
+            removed: 0,
+            summary: String::new(),
+        });
         s.timelines.entry(thread).or_default().push(TimelineItem::CheckpointMarker {
             id: "jump-spacing".into(),
             turn_index: 7,
@@ -581,6 +590,7 @@ fn qa_timeline_jump_keeps_checkpoint_actions_clear_in_narrow_chinese_view(
         });
         s.timeline_scrolled_up = false;
     });
+    ui.assert_absent(cx, "cp-card-zero-noop");
     let restore = "cp-restore-jump-spacing";
     let changes = "cp-diff-jump-spacing";
     ui.assert_absent(cx, "tl-scroll-bottom");

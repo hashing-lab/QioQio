@@ -77,19 +77,20 @@ fn count_timeline_dots(items: &[TimelineItem]) -> usize {
     items
         .iter()
         .filter(|item| {
-            matches!(
-                item,
-                TimelineItem::UserMessage { .. }
-                    | TimelineItem::SessionHandoff { .. }
-                    | TimelineItem::CheckpointMarker { .. }
-                    | TimelineItem::ApprovalCard { .. }
-                    | TimelineItem::ProposedPlanCard { .. }
-                    | TimelineItem::ContextCompaction { .. }
-                    | TimelineItem::ErrorBanner {
-                        dismissed: false,
-                        ..
-                    }
-            )
+            !item.is_empty_checkpoint()
+                && matches!(
+                    item,
+                    TimelineItem::UserMessage { .. }
+                        | TimelineItem::SessionHandoff { .. }
+                        | TimelineItem::CheckpointMarker { .. }
+                        | TimelineItem::ApprovalCard { .. }
+                        | TimelineItem::ProposedPlanCard { .. }
+                        | TimelineItem::ContextCompaction { .. }
+                        | TimelineItem::ErrorBanner {
+                            dismissed: false,
+                            ..
+                        }
+                )
         })
         .count()
 }
@@ -368,7 +369,7 @@ pub fn render_messages_timeline(
     let awaiting_action = timeline_has_turn_action(all_items);
     let items: Vec<TimelineItem> = all_items
         .iter()
-        .filter(|item| !cards::is_pending_dock_item(item))
+        .filter(|item| !cards::is_pending_dock_item(item) && !item.is_empty_checkpoint())
         .cloned()
         .collect();
     let highlighter = store.highlighter.clone();
