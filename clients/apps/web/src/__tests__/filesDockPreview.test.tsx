@@ -122,3 +122,20 @@ it("preserves a Markdown document's six-level heading outline across source/prev
   fireEvent.click(screen.getByRole("button",{name:"Preview"}));
   verify();
 });
+
+it("adds the shortest distinguishing directory suffix only while same-name tabs are open", () => {
+  const paths = ["apps/docs/index.md", "libs/docs/index.md", "tests/index.md", "other/myindex.md", "index.md"];
+  const restoredTabs = {
+    selectedPath: paths[0],
+    openTabs: paths.map(rel_path => ({ file: { ...guide, rel_path }, source: false, sourceScroll: { left: 0 } })),
+  };
+  render(<FilesDockTab dock={fixture()} restoredTabs={restoredTabs} />);
+  const tab = (path: string) => screen.getByRole("button", { name: path, exact: true });
+  expect(paths.map(path => tab(path).textContent)).toEqual([
+    "apps/docs/index.md", "libs/docs/index.md", "tests/index.md", "myindex.md", "index.md",
+  ]);
+  for (const path of paths.slice(1)) fireEvent.click(tab("Close " + path));
+  expect(tab(paths[0])).toHaveTextContent(/^index\.md$/);
+  expect(tab(paths[0])).toHaveAttribute("title", paths[0]);
+  expect(tab(paths[0])).toHaveAttribute("aria-pressed", "true");
+});

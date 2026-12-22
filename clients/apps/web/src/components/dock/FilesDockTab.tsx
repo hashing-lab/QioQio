@@ -37,6 +37,18 @@ export interface FileTabSnapshot {
   selectedPath: string | null;
 }
 
+// Match Desktop's right dock: keep short names unless another open file shares the suffix.
+function filePreviewLabel(path: string, tabs: FileTab[]): string {
+  const parts = path.split("/");
+  let suffix = parts.pop() || path;
+  while (parts.length && tabs.some(({ file }) =>
+    file.rel_path !== path && (file.rel_path === suffix || file.rel_path.endsWith("/" + suffix)),
+  )) {
+    suffix = parts.pop() + "/" + suffix;
+  }
+  return suffix;
+}
+
 function revealFileTab(strip: HTMLDivElement | null, tab: HTMLDivElement | null) {
   if (!strip || !tab) return;
   const viewport = strip.getBoundingClientRect();
@@ -262,7 +274,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
             {openTabs.map(({ file }) => {
               const path = file.rel_path;
               const active = path === selectedPath;
-              const name = path.split("/").at(-1) || path;
+              const name = filePreviewLabel(path, openTabs);
               return (
                 <div key={path} ref={active ? selectedTab : undefined} className={`inline-flex max-w-44 shrink-0 items-center gap-0.5 rounded-[var(--qio-radius-sm)] ${active ? "bg-[var(--qio-selection)] text-[var(--qio-text)]" : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)]"}`}
                   onMouseDown={(event) => {
