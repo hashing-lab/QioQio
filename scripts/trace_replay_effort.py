@@ -20,6 +20,7 @@ import argparse
 import glob
 import json
 import os
+from pathlib import Path
 import statistics
 import sys
 import time
@@ -319,9 +320,10 @@ def extract_metrics(res: dict[str, Any], valid_tool_names: set[str]) -> dict[str
 
 
 def main() -> int:
+    bench_root = Path(os.environ.get("QIOQIO_BENCH_DIR") or (Path(__file__).resolve().parents[2] / "qioqio-bench"))
     ap = argparse.ArgumentParser(description="G1 effort/budget_tokens calibration replay")
-    ap.add_argument("--root", default="infra/cyber-docker/.tsec-data/challenges")
-    ap.add_argument("--env-file", default="infra/cyber-docker/.env.tsec.local")
+    ap.add_argument("--root", default=str(bench_root / ".tsec-data/challenges"))
+    ap.add_argument("--env-file", default=str(bench_root / ".env.tsec.local"))
     ap.add_argument("--samples", type=int, default=10)
     ap.add_argument("--min-rc", type=int, default=2000)
     ap.add_argument("--tool-filter", choices=["any", "with_tools", "tool_less"], default="any")

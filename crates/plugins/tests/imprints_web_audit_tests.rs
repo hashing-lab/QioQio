@@ -25,6 +25,20 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn resolve_bench_cheatsheets_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("QIOQIO_BENCH_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join("cheatsheets");
+            return p.is_dir().then_some(p);
+        }
+    }
+    let root = repo_root();
+    let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+    let sibling = canonical.parent()?.join("qioqio-bench/cheatsheets");
+    sibling.is_dir().then_some(sibling)
+}
+
 fn cyber_skill_dir() -> PathBuf {
     repo_root().join("skills/cyber-container")
 }
@@ -155,7 +169,9 @@ fn cyber_container_skill_wires_web_protocol_logic_and_both_web_imprints() {
 
 #[test]
 fn web_audit_cheatsheets_exist_and_stay_within_target_bounds() {
-    let cheatsheets_dir = repo_root().join("infra/cyber-docker/cheatsheets");
+    let Some(cheatsheets_dir) = resolve_bench_cheatsheets_dir() else {
+        return;
+    };
 
     let stack_md = std::fs::read_to_string(cheatsheets_dir.join("web-app-stack-and-parser-audit.md"))
         .expect("read web-app-stack-and-parser-audit.md");
@@ -240,7 +256,9 @@ fn web_audit_cheatsheets_exist_and_stay_within_target_bounds() {
 
 #[test]
 fn extended_domain_audit_cheatsheets_exist_and_stay_within_target_bounds() {
-    let cheatsheets_dir = repo_root().join("infra/cyber-docker/cheatsheets");
+    let Some(cheatsheets_dir) = resolve_bench_cheatsheets_dir() else {
+        return;
+    };
 
     let async_pki_md =
         std::fs::read_to_string(cheatsheets_dir.join("async-queues-pki-and-mail-audit.md"))

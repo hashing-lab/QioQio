@@ -183,10 +183,14 @@ def render_markdown(rows: list[dict[str, Any]]) -> str:
 
 
 def main() -> int:
+    bench_root = os.environ.get(
+        "QIOQIO_BENCH_DIR",
+        os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "qioqio-bench"),
+    )
     ap = argparse.ArgumentParser(description="G0 offline reasoning baseline analyzer")
     ap.add_argument(
         "--root",
-        default="infra/cyber-docker/.tsec-data/challenges",
+        default=os.path.join(bench_root, ".tsec-data", "challenges"),
         help="Root directory containing <challenge>/round-*/session/llm_trace.jsonl",
     )
     ap.add_argument("--soft-chars", type=int, default=4000, help="Long-thinking char threshold")

@@ -28,11 +28,12 @@ fi
 FACTS_DIR="${QIOQIO_FACTS_DIR:-${QIOQIO_HOME:-$HOME/.qioqio}/facts}"
 mkdir -p "$FACTS_DIR"
 
+BENCH_ROOT="${QIOQIO_BENCH_DIR:-$REPO_ROOT/../qioqio-bench}"
 DATA_DIRS=()
 if [ "$#" -gt 0 ]; then
   DATA_DIRS=("$@")
 else
-  for d in "$REPO_ROOT"/infra/cyber-docker/.tsec-data* "$REPO_ROOT"/infra/cyber-docker/.arena-data; do
+  for d in "$BENCH_ROOT"/.tsec-data* "$BENCH_ROOT"/.arena-data; do
     [ -d "$d" ] && DATA_DIRS+=("$d")
   done
 fi

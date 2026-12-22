@@ -41,7 +41,8 @@ class OpenFactPackTests(unittest.TestCase):
         return rc, (json.loads(raw) if raw.startswith("{") else {"raw": raw})
 
     def test_content_sha256_matches_rust_seed_pack_bit_for_bit(self) -> None:
-        seed_dir = REPO_ROOT / "infra/cyber-docker/tsec/seed-facts"
+        bench_dir = Path(os.environ.get("QIOQIO_BENCH_DIR") or (REPO_ROOT.parent / "qioqio-bench"))
+        seed_dir = bench_dir / "tsec/seed-facts"
         if not (seed_dir / "facts.jsonl").is_file():
             self.skipTest("seed-facts fixture not present")
         pack = ofp.read_pack(seed_dir, verify_checksums=True)
