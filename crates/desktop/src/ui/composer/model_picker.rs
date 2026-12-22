@@ -431,6 +431,9 @@ pub(super) fn build_model_popover(
                         let id = mid.clone();
                         st.update(cx, |s, cx| {
                             s.store.set_active_model(&id);
+                            if let Some(tid) = s.store.active_thread_id.clone() {
+                                s.sync_bound_schedules_from_thread(&tid, cx);
+                            }
                             cx.notify();
                         });
                         pop_pick.update(cx, |p, cx| p.dismiss(window, cx));
@@ -689,6 +692,9 @@ pub(super) fn build_model_popover(
                                 };
                                 let chosen_id = row.id.clone();
                                 s.store.set_active_model(&chosen_id);
+                                if let Some(tid) = s.store.active_thread_id.clone() {
+                                    s.sync_bound_schedules_from_thread(&tid, cx);
+                                }
                                 cx.notify();
                                 true
                             });
@@ -1355,6 +1361,9 @@ pub(super) fn build_model_popover(
                                                                                         false,
                                                                                         cx,
                                                                                     );
+                                                                                    if let Some(tid) = s.store.active_thread_id.clone() {
+                                                                                        s.sync_bound_schedules_from_thread(&tid, cx);
+                                                                                    }
                                                                                 }
                                                                                 cx.notify();
                                                                                 ok

@@ -125,7 +125,7 @@ pub(super) fn render_orca_thread_row(
     let tid_more_trace = thread.id.clone();
     let tid_more_archive = thread.id.clone();
     let tid_more_del = thread.id.clone();
-    let (sidebar_rename_active, has_completed_turns) = {
+    let (sidebar_rename_active, has_completed_turns, schedule_hint) = {
         let store = &app_state.read(cx).store;
         let renaming = store.thread_rename.as_ref().and_then(|r| {
             (r.thread_id == thread.id
@@ -146,7 +146,28 @@ pub(super) fn render_orca_thread_row(
                 )
             })
         });
-        (renaming, has_turns)
+        let bound = store.schedules_bound_to_thread(&thread.id);
+        let sched_hint = if bound.is_empty() {
+            String::new()
+        } else if bound.len() == 1 {
+            let s = bound[0];
+            let state_lbl = if s.enabled {
+                tr(locale, "enabled", "已启用")
+            } else {
+                tr(locale, "paused", "已暂停")
+            };
+            match locale {
+                Locale::ZhCn => format!("\n定时计划：{}（{state_lbl}）", s.title),
+                Locale::EnUs => format!("\nSchedule: {} ({state_lbl})", s.title),
+            }
+        } else {
+            let active_n = bound.iter().filter(|s| s.enabled).count();
+            match locale {
+                Locale::ZhCn => format!("\n定时计划：{} 条（{active_n} 条已启用）", bound.len()),
+                Locale::EnUs => format!("\nSchedules: {} ({active_n} enabled)", bound.len()),
+            }
+        };
+        (renaming, has_turns, sched_hint)
     };
     let session_mod_overrides = thread.module_overrides.len();
     let title_copy = thread.display_title(locale).to_owned();
@@ -188,7 +209,7 @@ pub(super) fn render_orca_thread_row(
         String::new()
     };
     let tooltip_text = format!(
-        "{title_copy}\n{agent_name}{room_hint} · {status_label} · {age_tooltip}\n{proj_name} · {strategy}{diff_hint}"
+        "{title_copy}\n{agent_name}{room_hint} · {status_label} · {age_tooltip}\n{proj_name} · {strategy}{diff_hint}{schedule_hint}"
     );
 
     let row_group: SharedString = format!("wb-card-grp-{prefix}-{}", thread.id).into();

@@ -522,11 +522,9 @@ impl AppState {
                 if weak
                     .update(cx, |this, cx| {
                         this.store.apply_live_turn_event(event);
-                        if done
-                            && this.store.active_thread_id.as_deref() == Some(thread_id.as_str())
-                            && let Some(next) = this.store.pop_next_queued_message(&thread_id)
-                        {
-                            this.submit_prompt_and_stream(next, cx);
+                        if done {
+                            this.sync_bound_schedules_from_thread(&thread_id, cx);
+                            let _ = this.drain_next_queued_for_thread(&thread_id, cx);
                         }
                         cx.notify();
                     })

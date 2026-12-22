@@ -251,6 +251,13 @@ impl DesktopShell {
                 "输入内容并回车添加…",
             ))
         });
+        let schedule_nl_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Describe in plain language, e.g. Every weekday at 9am check build status...",
+                "一句话描述定时任务，例如：每个工作日早 9 点只读巡检构建状态…",
+            ))
+        });
         let schedule_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -573,6 +580,24 @@ impl DesktopShell {
             },
         ));
 
+        let st_sched_nl = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &schedule_nl_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let text = input.read(cx).value().to_string();
+                    if !text.trim().is_empty() {
+                        st_sched_nl.update(cx, |s, cx| {
+                            if !s.store.schedule_draft.nl_in_flight {
+                                s.parse_schedule_nl_draft_live(text, cx);
+                            }
+                        });
+                    }
+                }
+            },
+        ));
+
         let st_sum_add = app_state.clone();
         subs.push(cx.subscribe_in(
             &summary_quick_add_input,
@@ -701,6 +726,7 @@ impl DesktopShell {
             fact_cloud_version_input,
             assets_search_input,
             summary_quick_add_input,
+            schedule_nl_input,
             schedule_title_input,
             schedule_trigger_input,
             schedule_prompt_input,

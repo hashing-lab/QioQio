@@ -967,11 +967,11 @@ fn ui_assets_ctrl_shift_multi_select_bulk_bar_and_batch_delete(cx: &mut TestAppC
     ui.assert_absent(cx, "assets-detail-drawer");
     ui.assert_visible(cx, "assets-bulk-action-bar");
     ui.assert_visible(cx, ElementId::Name(format!("asset-check-{}", visible_ids[0]).into()));
-    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 2);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::multi_selection_count), 2);
 
     // 3. Shift+Click card(3) from anchor card(2) selects range {2, 3}.
     click_mod(cx, card(3), false, true);
-    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 2);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::multi_selection_count), 2);
     assert!(ui.store_read(cx, |s| s.is_asset_selected(&visible_ids[2])));
     assert!(ui.store_read(cx, |s| s.is_asset_selected(&visible_ids[3])));
     assert!(!ui.store_read(cx, |s| s.is_asset_selected(&visible_ids[0])));
@@ -980,7 +980,7 @@ fn ui_assets_ctrl_shift_multi_select_bulk_bar_and_batch_delete(cx: &mut TestAppC
     ui.click(cx, "assets-view-list");
     ui.assert_visible(cx, "assets-bulk-action-bar");
     ui.click(cx, "assets-bulk-select-all");
-    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 4);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::multi_selection_count), 4);
 
     // 5. Bulk Promote promotes 3 Normal assets to Project and skips 1 Secret asset.
     ui.click(cx, "assets-bulk-promote");
@@ -990,13 +990,13 @@ fn ui_assets_ctrl_shift_multi_select_bulk_bar_and_batch_delete(cx: &mut TestAppC
     // 6. Escape clears multi-selection and hides bulk action bar cleanly.
     ui.press(cx, "escape");
     ui.assert_absent(cx, "assets-bulk-action-bar");
-    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 0);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::multi_selection_count), 0);
 
     // 7. Shift+Click range in List view & batch delete via unified DeleteConfirmModal.
     let row = |idx: usize| ElementId::Name(format!("asset-row-{}", visible_ids[idx]).into());
     ui.click(cx, row(0));
     click_mod(cx, row(2), false, true);
-    assert_eq!(ui.store_read(cx, |s| s.multi_selection_count()), 3);
+    assert_eq!(ui.store_read(cx, qioqio_desktop::state::DesktopStore::multi_selection_count), 3);
     ui.click(cx, "assets-bulk-delete");
     ui.assert_visible(cx, "delete-confirm-modal");
     ui.click(cx, "delete-confirm-ok");

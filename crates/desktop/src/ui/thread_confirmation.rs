@@ -4,6 +4,7 @@ use gpui_kit::base::{Disableable as _, TestSupportExt as _};
 use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, ParentElement as _, Styled as _, Window, div,
     px,
@@ -158,6 +159,33 @@ pub(crate) fn confirm_thread_action(
                 .child(label)
                 .test_support()
         });
+        let bound_enabled_count: usize = targets
+            .iter()
+            .map(|(id, _)| store.enabled_schedules_bound_to_thread(id).len())
+            .sum();
+        let bound_total_count: usize = targets
+            .iter()
+            .map(|(id, _)| store.schedules_bound_to_thread(id).len())
+            .sum();
+        let schedule_warning = match action {
+            ThreadAction::Archive if bound_enabled_count > 0 => Some(match locale {
+                Locale::ZhCn => format!(
+                    "关联的 {bound_enabled_count} 条启用中定时计划将自动暂停（恢复归档后可手动重启）。"
+                ),
+                Locale::EnUs => format!(
+                    "{bound_enabled_count} enabled schedule(s) bound to this conversation will be paused automatically."
+                ),
+            }),
+            ThreadAction::Delete if bound_total_count > 0 => Some(match locale {
+                Locale::ZhCn => format!(
+                    "关联的 {bound_total_count} 条定时计划将自动暂停并解除会话绑定。"
+                ),
+                Locale::EnUs => format!(
+                    "{bound_total_count} schedule(s) bound to this conversation will be paused and unbound."
+                ),
+            }),
+            _ => None,
+        };
         let body = v_flex()
             .id("thread-action-dialog")
             .min_w_0()
@@ -180,6 +208,16 @@ pub(crate) fn confirm_thread_action(
                     })
                     .child(detail),
             )
+            .when_some(schedule_warning, |col, warning| {
+                col.child(
+                    div()
+                        .id("thread-action-schedule-warning")
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.warning)
+                        .child(warning)
+                        .test_support(),
+                )
+            })
             .test_support();
 
         let targets_on_confirm = Rc::clone(&targets);
@@ -237,8 +275,12 @@ pub(crate) fn confirm_thread_action(
                                     .map(|(id, _)| id.clone())
                                     .collect();
                                 match action {
-                                    ThreadAction::Archive => state.store.archive_threads(&ids),
+                                    ThreadAction::Archive => {
+                                        state.pause_schedules_for_archived_threads(&ids, cx);
+                                        state.store.archive_threads(&ids);
+                                    }
                                     ThreadAction::Delete => {
+                                        state.pause_and_unbind_schedules_for_deleted_threads(&ids, cx);
                                         for id in ids {
                                             state.store.delete_thread(&id);
                                         }

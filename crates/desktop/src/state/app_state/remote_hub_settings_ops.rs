@@ -276,6 +276,7 @@ impl AppState {
                 project_root,
                 thread_id: req.thread_id,
                 session_dir,
+                session_mode: None,
                 title,
                 prompt,
                 trigger,

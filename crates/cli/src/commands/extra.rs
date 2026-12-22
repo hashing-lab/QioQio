@@ -511,6 +511,9 @@ pub enum ScheduleSubcommand {
         /// Optional thread ID
         #[arg(long)]
         thread: Option<String>,
+        /// Session strategy: `reuse` (persistent thread) or `new` (fresh thread each run)
+        #[arg(long = "session-mode")]
+        session_mode: Option<String>,
         /// Create in disabled/paused state
         #[arg(long)]
         disabled: bool,
@@ -547,6 +550,12 @@ pub enum ScheduleSubcommand {
         profile: Option<String>,
         #[arg(long)]
         executor: Option<String>,
+        /// Optional bound thread ID
+        #[arg(long)]
+        thread: Option<String>,
+        /// Session strategy: `reuse` (persistent thread) or `new` (fresh thread each run)
+        #[arg(long = "session-mode")]
+        session_mode: Option<String>,
     },
     /// Pause an active scheduled task
     Pause {

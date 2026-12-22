@@ -952,8 +952,11 @@ pub(crate) use remote_hub_settings_ops::{
 pub(crate) use remote_hub_catalog::resolve_agent_backend_input;
 pub use research::{ResearchChannelReadiness, ResearchUiState};
 pub use room::{ParsedRoomTargets, RoomDispatchPlan, RoomMemberModalState, parse_room_mentions};
+mod schedule_binding;
+mod schedule_nl;
 mod schedule_review;
 mod schedule_notices;
+pub use schedule_nl::{ParsedNlScheduleDraft, parse_nl_schedule_draft_json};
 use schedule_notices::ScheduleNoticeState;
 pub(crate) use schedule_review::{ReviewLineAnchor, ScheduleReviewLink};
 pub(crate) use summary_and_schedule::{ScheduleHistoryFilter, ScheduleHistoryScope, ScheduleHistoryViewState, SchedulePage};

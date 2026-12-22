@@ -688,6 +688,9 @@ pub struct Thread {
     /// Multi-agent Room configuration (`None` = standard single-agent thread).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_config: Option<super::RoomConfig>,
+    /// Read-only projection watermark: latest `events.jsonl` HEAD already projected into `timeline_items`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_event_head_id: Option<String>,
 }
 
 impl Thread {

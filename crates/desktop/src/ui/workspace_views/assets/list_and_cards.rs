@@ -586,6 +586,7 @@ fn render_asset_quick_actions(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_asset_card(
     app_state: &Entity<AppState>,
     rec: &AssetRecord,
@@ -750,6 +751,7 @@ fn render_asset_card(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_asset_list_row(
     app_state: &Entity<AppState>,
     rec: &AssetRecord,

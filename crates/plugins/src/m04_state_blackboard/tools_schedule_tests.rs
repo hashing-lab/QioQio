@@ -19,6 +19,7 @@ fn schedule_file_fallback_crud_and_validation() {
             project_root: None,
             thread_id: Some("thr-x".into()),
             session_dir: None,
+            session_mode: None,
             title: "Check CI".into(),
             prompt: "Check CI status".into(),
             trigger: trig,

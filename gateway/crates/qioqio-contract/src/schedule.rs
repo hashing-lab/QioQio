@@ -20,6 +20,27 @@ pub const DEFAULT_RETRY_BACKOFF_SECS: u64 = 60;
 /// 后台无头调度器最大并发执行数上限。
 pub const MAX_CONCURRENT_SCHEDULE_RUNS: usize = 4;
 
+/// 持久定时会话触发自动上下文压缩的窗口占比阈值（%）。
+pub const SCHEDULE_AUTO_COMPACT_WINDOW_RATIO_PCT: u64 = 70;
+/// 未知模型上下文窗口时的自动压缩兜底阈值（估算 tokens）。
+pub const SCHEDULE_AUTO_COMPACT_FALLBACK_TOKENS: u64 = 60_000;
+
+/// 计算持久定时会话自动触发 `compact` 的活跃上下文估算阈值（tokens）。
+#[must_use]
+pub fn schedule_auto_compact_threshold_tokens(context_window_tokens: Option<u64>) -> u64 {
+    match context_window_tokens.filter(|&w| w > 0) {
+        Some(win) => win.saturating_mul(SCHEDULE_AUTO_COMPACT_WINDOW_RATIO_PCT) / 100,
+        None => SCHEDULE_AUTO_COMPACT_FALLBACK_TOKENS,
+    }
+    .max(16_000)
+}
+
+/// 根据触发阈值计算单次自动压缩的目标活跃上下文预算（保留 ~50% 余量，避免每轮抖动压缩）。
+#[must_use]
+pub fn schedule_auto_compact_target_tokens(threshold_tokens: u64) -> usize {
+    usize::try_from((threshold_tokens / 2).max(12_000)).unwrap_or(30_000)
+}
+
 /// 定时任务触发规则。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -141,6 +162,40 @@ impl ScheduleWorkMode {
     }
 }
 
+/// 定时任务触发时的会话复用策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleSessionMode {
+    /// 复用固定持久会话（绑定 `thread_id` / `session_dir`，跨轮次保留连续上下文）。
+    #[default]
+    ReuseThread,
+    /// 每次触发新建一次性会话（无状态独立执行）。
+    NewThreadEachRun,
+}
+
+impl ScheduleSessionMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReuseThread => "reuse_thread",
+            Self::NewThreadEachRun => "new_thread_each_run",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reuse" | "reuse_thread" | "persistent" | "thread" | "dedicated" => {
+                Some(Self::ReuseThread)
+            }
+            "new" | "new_thread" | "new_thread_each_run" | "fresh" | "ephemeral" | "stateless" => {
+                Some(Self::NewThreadEachRun)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// 定时任务最近一次触发/运行状态。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +222,9 @@ pub struct ScheduledTask {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<String>,
+    /// 会话复用策略（`None` 时按历史兼容规则自动推断：有 `thread_id` 视为 `ReuseThread`，否则 `NewThreadEachRun`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<ScheduleSessionMode>,
     pub title: String,
     pub prompt: String,
     pub trigger: ScheduleTrigger,
@@ -211,6 +269,20 @@ pub struct ScheduledTask {
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+}
+
+impl ScheduledTask {
+    /// 返回生效的会话复用策略（兼容未写 `session_mode` 的历史记录）。
+    #[must_use]
+    pub fn effective_session_mode(&self) -> ScheduleSessionMode {
+        self.session_mode.unwrap_or_else(|| {
+            if self.thread_id.is_some() {
+                ScheduleSessionMode::ReuseThread
+            } else {
+                ScheduleSessionMode::NewThreadEachRun
+            }
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -261,6 +333,9 @@ pub struct CreateScheduleRequest {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<String>,
+    /// 会话复用策略（`None` 时按历史兼容规则自动推断：有 `thread_id` 视为 `ReuseThread`，否则 `NewThreadEachRun`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<ScheduleSessionMode>,
     pub title: String,
     pub prompt: String,
     pub trigger: ScheduleTrigger,
@@ -312,6 +387,8 @@ pub struct UpdateScheduleRequest {
     pub project_root: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_mode: Option<ScheduleSessionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -976,6 +1053,92 @@ pub fn format_local_timestamp(ts_ms: i64, now_ms: i64, tz_offset_secs: i32) -> S
     }
 }
 
+/// 将 `thread_id` 规范化为安全的会话目录名（Desktop 与 `qioqiod` 共享唯一规则）。
+#[must_use]
+pub fn sanitize_schedule_thread_dir_name(thread_id: &str) -> String {
+    let safe: String = thread_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "default".to_owned()
+    } else {
+        safe
+    }
+}
+
+/// 定时触发提示词头部解析结果（用于 Desktop 时间线渲染「定时触发 · 时间」角标）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedScheduledPrompt {
+    pub timestamp: Option<String>,
+    pub title: String,
+    pub body: String,
+}
+
+/// 生成统一的定时触发提示词格式（Desktop 在线与 `qioqiod` 后台共用，使 Agent 感知触发间隔且 UI 可解析）。
+#[must_use]
+pub fn format_scheduled_trigger_prompt(
+    title: &str,
+    prompt: &str,
+    triggered_at_ms: i64,
+    tz_offset_secs: i32,
+) -> String {
+    let ts = format_local_datetime_full(triggered_at_ms, tz_offset_secs);
+    let clean_title: String = title
+        .replace(['\r', '\n'], " ")
+        .replace(']', "）")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean_title = if clean_title.is_empty() {
+        "Scheduled".to_owned()
+    } else {
+        clean_title
+    };
+    format!("[Scheduled · {ts} · {clean_title}]\n{}", prompt.trim())
+}
+
+/// 解析定时触发提示词（支持新版 `[Scheduled · YYYY-MM-DD HH:MM · 标题]\n正文` 与旧版 `[Schedule · 标题] 正文`）。
+#[must_use]
+pub fn parse_scheduled_trigger_prompt(raw: &str) -> Option<ParsedScheduledPrompt> {
+    let trimmed = raw.trim_start();
+    if let Some(after_prefix) = trimmed.strip_prefix("[Scheduled · ") {
+        let end = after_prefix.find(']')?;
+        let meta = &after_prefix[..end];
+        let body = after_prefix[end + 1..].trim_start_matches(['\r', '\n', ' ']);
+        let (ts, title) = match meta.split_once(" · ") {
+            Some((left, right)) => (Some(left.trim().to_owned()), right.trim().to_owned()),
+            None => (None, meta.trim().to_owned()),
+        };
+        if !title.is_empty() {
+            return Some(ParsedScheduledPrompt {
+                timestamp: ts.filter(|s| !s.is_empty()),
+                title,
+                body: body.to_owned(),
+            });
+        }
+    }
+    if let Some(after_prefix) = trimmed.strip_prefix("[Schedule · ") {
+        let end = after_prefix.find(']')?;
+        let title = after_prefix[..end].trim();
+        let body = after_prefix[end + 1..].trim_start_matches(['\r', '\n', ' ']);
+        if !title.is_empty() {
+            return Some(ParsedScheduledPrompt {
+                timestamp: None,
+                title: title.to_owned(),
+                body: body.to_owned(),
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,6 +1292,44 @@ mod tests {
         assert_eq!(compute_retry_backoff_ms(2, Some(60)), 120_000);
         assert_eq!(compute_retry_backoff_ms(3, Some(60)), 240_000);
         assert_eq!(compute_retry_backoff_ms(10, Some(600)), 3_600_000);
+    }
+
+    #[test]
+    fn scheduled_prompt_format_parse_and_session_mode_roundtrip() {
+        let tz = 8 * 3600;
+        let ts = parse_datetime_or_delay_ms("2026-12-22 09:00", 0, tz).unwrap();
+        let formatted = format_scheduled_trigger_prompt("每日巡检", "检查 git status 并跑测试", ts, tz);
+        assert_eq!(
+            formatted,
+            "[Scheduled · 2026-12-22 09:00 · 每日巡检]\n检查 git status 并跑测试"
+        );
+        let parsed = parse_scheduled_trigger_prompt(&formatted).expect("parse new header");
+        assert_eq!(parsed.timestamp.as_deref(), Some("2026-12-22 09:00"));
+        assert_eq!(parsed.title, "每日巡检");
+        assert_eq!(parsed.body, "检查 git status 并跑测试");
+
+        let legacy = parse_scheduled_trigger_prompt("[Schedule · Nightly] Run tests")
+            .expect("parse legacy header");
+        assert_eq!(legacy.timestamp, None);
+        assert_eq!(legacy.title, "Nightly");
+        assert_eq!(legacy.body, "Run tests");
+        assert!(parse_scheduled_trigger_prompt("normal user message").is_none());
+
+        assert_eq!(
+            ScheduleSessionMode::parse_loose("reuse"),
+            Some(ScheduleSessionMode::ReuseThread)
+        );
+        assert_eq!(
+            ScheduleSessionMode::parse_loose("new_thread_each_run"),
+            Some(ScheduleSessionMode::NewThreadEachRun)
+        );
+        assert_eq!(sanitize_schedule_thread_dir_name("th/123:abc"), "th_123_abc");
+        assert_eq!(sanitize_schedule_thread_dir_name(""), "default");
+        assert_eq!(schedule_auto_compact_threshold_tokens(None), 60_000);
+        assert_eq!(schedule_auto_compact_threshold_tokens(Some(0)), 60_000);
+        assert_eq!(schedule_auto_compact_threshold_tokens(Some(200_000)), 140_000);
+        assert_eq!(schedule_auto_compact_target_tokens(140_000), 70_000);
+        assert_eq!(schedule_auto_compact_target_tokens(60_000), 30_000);
     }
 }
 

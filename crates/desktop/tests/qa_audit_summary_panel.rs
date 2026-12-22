@@ -153,7 +153,7 @@ fn ui_summary_overview_uses_scoped_records_and_only_shows_more_when_needed(cx: &
         }));
         s.upsert_local_schedule(ScheduledTask {
             id: "summary-running-schedule".into(), project_id: String::new(),
-            project_root: None, thread_id: Some(owner), session_dir: None,
+            project_root: None, thread_id: Some(owner), session_dir: None, session_mode: None,
             title: "Prepare memo".into(), prompt: "Prepare the memo".into(),
             trigger: ScheduleTrigger::Once { run_at_ms: 10 }, work_mode: ScheduleWorkMode::Act,
             enabled: true, tz_offset_secs: 0, next_run_at_ms: None, last_run_at_ms: Some(10),
@@ -834,7 +834,10 @@ fn ui_schedule_page_slash_commands_and_busy_queue_safety(cx: &mut TestAppContext
     ui.assert_absent(cx, "sched-save-btn");
     ui.click(cx, "sched-new");
     ui.assert_visible(cx, "sched-save-btn");
+    ui.assert_visible(cx, "sched-nl-bar");
+    ui.assert_visible(cx, "sched-session-strategy");
     ui.assert_absent(cx, "schedule-plans");
+    ui.click(cx, "sched-scope-thread");
     ui.assert_absent(cx, "sched-advanced-fields");
     ui.click(cx, "sched-advanced");
     ui.assert_visible(cx, "sched-advanced-fields");
@@ -922,6 +925,7 @@ fn ui_schedule_page_slash_commands_and_busy_queue_safety(cx: &mut TestAppContext
             project_root: None,
             thread_id: Some(tid.clone()),
             session_dir: None,
+            session_mode: None,
             title: "Due During Stream".into(),
             prompt: "Summarize diff after turn".into(),
             trigger: ScheduleTrigger::Once {
@@ -957,9 +961,11 @@ fn ui_schedule_page_slash_commands_and_busy_queue_safety(cx: &mut TestAppContext
 
     let queued = ui.store_read(cx, |s| s.queued_messages.get(&tid).cloned().unwrap_or_default());
     assert!(
-        queued
-            .iter()
-            .any(|q| q.text.contains("[Schedule · Due During Stream]")),
+        queued.iter().any(|q| {
+            qioqio_desktop::domain::parse_scheduled_trigger_prompt(&q.text).is_some_and(|p| {
+                p.title == "Due During Stream" && p.body == "Summarize diff after turn"
+            })
+        }),
         "due schedule firing during an active turn must enqueue into queued_messages safely"
     );
 }
@@ -1115,6 +1121,7 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
         project_root: None,
         thread_id: Some(bg_tid.clone()),
         session_dir: None,
+        session_mode: None,
         title: "BG Patrol".into(),
         prompt: "Check background logs".into(),
         trigger: ScheduleTrigger::Interval { every_secs: 120 },
@@ -1543,4 +1550,225 @@ fn ui_schedule_cancel_drops_unsaved_fields_and_keeps_chat_draft(cx: &mut TestApp
     assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), thread);
     assert_eq!(ui.composer_text(cx), draft);
     assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.len()), count);
+}
+
+#[gpui_kit::test]
+fn ui_persistent_schedule_dedicated_binding_navigation_and_lifecycle(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let orig_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    // 1. Create a schedule from Schedules page -> defaults to DedicatedThread and auto-creates a
+    //    dedicated persistent thread without stealing active focus.
+    ui.click(cx, "sb-schedules");
+    ui.click(cx, "sched-new");
+    ui.assert_visible(cx, "sched-nl-bar");
+    ui.assert_visible(cx, "sched-session-strategy");
+    assert_eq!(
+        ui.store_read(cx, |s| s.schedule_draft.scope),
+        qioqio_desktop::state::ScheduleScope::DedicatedThread
+    );
+    ui.click(cx, "sched-advanced");
+    let shell = ui.shell.clone();
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        shell
+            .read(cx)
+            .schedule_title_input()
+            .update(cx, |i, cx| i.set_value("每日依赖巡检", window, cx));
+        shell
+            .read(cx)
+            .schedule_trigger_input()
+            .update(cx, |i, cx| i.set_value("1h", window, cx));
+        shell
+            .read(cx)
+            .schedule_prompt_input()
+            .update(cx, |i, cx| i.set_value("检查依赖漏洞并汇总变化", window, cx));
+        window.render_frame(cx);
+    })
+    .expect("fill dedicated schedule form");
+    ui.click(cx, "sched-save-btn");
+    ui.assert_visible(cx, "schedule-plans");
+
+    let created = ui
+        .store_read(cx, |s| {
+            s.scheduled_tasks
+                .iter()
+                .find(|t| t.title == "每日依赖巡检")
+                .cloned()
+        })
+        .expect("created dedicated schedule");
+    let dedicated_tid = created
+        .thread_id
+        .clone()
+        .expect("dedicated schedule must bind a persistent thread_id");
+    assert_ne!(dedicated_tid, orig_tid);
+    assert!(dedicated_tid.starts_with("th-sched-"));
+    assert_eq!(
+        created.effective_session_mode(),
+        qioqio_desktop::domain::ScheduleSessionMode::ReuseThread
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()),
+        Some(orig_tid.clone()),
+        "creating a dedicated schedule must not steal active thread focus"
+    );
+
+    // 2. Plan row exposes "Open chat" button and jumps straight into the dedicated persistent thread.
+    ui.assert_visible(cx, format!("sched-row-open-thread-{}", created.id));
+    ui.click(cx, format!("sched-row-open-thread-{}", created.id));
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.active_thread_id.clone())),
+        (
+            qioqio_desktop::state::PrimaryMode::Workspace,
+            Some(dedicated_tid.clone())
+        )
+    );
+
+    // 3. Switch back to orig_tid, edit the dedicated schedule, and save -> must NOT hijack thread_id!
+    ui.store_update(cx, |s| {
+        s.select_thread(&orig_tid);
+        s.open_schedule_editor(Some(created.id.clone()));
+    });
+    ui.render(cx);
+    assert_eq!(
+        ui.store_read(cx, |s| (
+            s.schedule_draft.scope,
+            s.schedule_draft.target_thread_id.clone()
+        )),
+        (
+            qioqio_desktop::state::ScheduleScope::ExistingThread,
+            Some(dedicated_tid.clone())
+        )
+    );
+    ui.click(cx, "sched-save-btn");
+    let after_edit = ui
+        .store_read(cx, |s| {
+            s.scheduled_tasks
+                .iter()
+                .find(|t| t.id == created.id)
+                .cloned()
+        })
+        .unwrap();
+    assert_eq!(
+        after_edit.thread_id.as_deref(),
+        Some(dedicated_tid.as_str()),
+        "editing a bound schedule while viewing another thread must never overwrite thread_id"
+    );
+
+    // 4. Switching model on the bound persistent thread syncs to the bound schedule.
+    ui.app_state.update(cx, |s, cx| {
+        s.store.select_thread(&dedicated_tid);
+        s.store.set_active_model("gpt-5.4");
+        s.sync_bound_schedules_from_thread(&dedicated_tid, cx);
+        cx.notify();
+    });
+    assert_eq!(
+        ui.store_read(cx, |s| s
+            .scheduled_tasks
+            .iter()
+            .find(|t| t.id == created.id)
+            .and_then(|t| t.model.clone())),
+        Some("gpt-5.4".to_owned())
+    );
+
+    // 5. PendingApproval busy guard + same-schedule dedup in queued_messages.
+    ui.app_state.update(cx, |s, cx| {
+        s.store.set_active_status(SessionStatus::PendingApproval);
+        let mut due = s
+            .store
+            .scheduled_tasks
+            .iter()
+            .find(|t| t.id == created.id)
+            .cloned()
+            .unwrap();
+        due.active_run_id = Some("local-run-dedup-1".into());
+        s.dispatch_claimed_schedule(due.clone(), cx);
+        due.active_run_id = Some("local-run-dedup-2".into());
+        s.dispatch_claimed_schedule(due, cx);
+    });
+    let queued_for_sched: usize = ui.store_read(cx, |s| {
+        s.queued_messages
+            .get(&dedicated_tid)
+            .map(|q| {
+                q.iter()
+                    .filter(|m| m.schedule_id.as_deref() == Some(created.id.as_str()))
+                    .count()
+            })
+            .unwrap_or(0)
+    });
+    assert_eq!(
+        queued_for_sched, 1,
+        "repeated triggers for the same schedule while awaiting approval must deduplicate in queue"
+    );
+
+    // 6. Run history renders "Open conversation" even for daemon (Background) runs without local review link.
+    let now_ms = Utc::now().timestamp_millis();
+    ui.store_update(cx, |s| {
+        s.schedule_local_recent_runs
+            .push(qioqio_desktop::domain::ScheduleRunRecord {
+                id: "bg-run-open-1".into(),
+                schedule_id: created.id.clone(),
+                started_at_ms: now_ms - 5_000,
+                finished_at_ms: Some(now_ms - 1_000),
+                status: ScheduleRunStatus::Succeeded,
+                executor: "qioqiod".into(),
+                trigger_origin: Some(qioqio_contract::ScheduleRunOrigin::Timer),
+                summary: Some("All clean".into()),
+                error: None,
+            });
+        s.open_schedules_page();
+    });
+    ui.render(cx);
+    ui.click(cx, "schedule-history-tab");
+    ui.click(cx, "sched-run-details-bg-run-open-1");
+    ui.assert_visible(cx, "sched-run-open-thread-bg-run-open-1");
+
+    // 7. Natural language `/schedule <text>` opens editor with NL input seeded for review.
+    ui.app_state.update(cx, |s, cx| {
+        s.store.select_thread(&orig_tid);
+        s.submit_prompt_and_stream("/schedule 每天早上9点巡检构建".into(), cx);
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "schedule-editor");
+    let seeded_nl = cx
+        .update_window(ui.handle.into(), |_, _, cx| {
+            shell.read(cx).schedule_nl_input().read(cx).value().to_string()
+        })
+        .unwrap();
+    assert_eq!(seeded_nl, "每天早上9点巡检构建");
+
+    // 8. Archiving a thread with an enabled bound schedule pauses the schedule cleanly;
+    //    deleting pauses and unbinds it.
+    ui.app_state.update(cx, |s, cx| {
+        s.pause_schedules_for_archived_threads(std::slice::from_ref(&dedicated_tid), cx);
+        s.store.archive_thread(&dedicated_tid);
+    });
+    let paused = ui
+        .store_read(cx, |s| {
+            s.scheduled_tasks
+                .iter()
+                .find(|t| t.id == created.id)
+                .cloned()
+        })
+        .unwrap();
+    assert!(!paused.enabled, "archiving bound thread must pause enabled schedule");
+    assert_eq!(paused.thread_id.as_deref(), Some(dedicated_tid.as_str()));
+
+    ui.app_state.update(cx, |s, cx| {
+        s.pause_and_unbind_schedules_for_deleted_threads(std::slice::from_ref(&dedicated_tid), cx);
+        s.store.delete_thread(&dedicated_tid);
+    });
+    let unbound = ui
+        .store_read(cx, |s| {
+            s.scheduled_tasks
+                .iter()
+                .find(|t| t.id == created.id)
+                .cloned()
+        })
+        .unwrap();
+    assert!(!unbound.enabled);
+    assert!(
+        unbound.thread_id.is_none(),
+        "deleting bound thread must unbind schedule cleanly"
+    );
 }

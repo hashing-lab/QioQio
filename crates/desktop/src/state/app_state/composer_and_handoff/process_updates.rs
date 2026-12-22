@@ -333,6 +333,9 @@ impl DesktopStore {
                         if let Some(est) = proj.active_context_tokens_est {
                             t.active_context_tokens_est = Some(est);
                         }
+                        if let Some(ref head) = proj.head_event_id {
+                            t.synced_event_head_id = Some(head.clone());
+                        }
                     } else if tokens_in > 0 {
                         // `tokens_in` from `qioqio-harness run` is cumulative across the turn;
                         // do not mislabel it as a single HTTP request when no lineage log exists.

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qioqio_contract::{
-    ReportScheduleRunRequest, ScheduleRunStatus, ScheduleWorkMode, ScheduledTask,
+    ReportScheduleRunRequest, SCHEDULE_AUTO_COMPACT_FALLBACK_TOKENS, ScheduleRunStatus,
+    ScheduleSessionMode, ScheduledTask, format_scheduled_trigger_prompt,
+    sanitize_schedule_thread_dir_name, schedule_auto_compact_target_tokens,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -180,13 +182,12 @@ async fn run_schedule_via_harness(
         }
     };
 
-    let effective_prompt = match task.work_mode {
-        ScheduleWorkMode::Plan => format!(
-            "[Scheduled Task: {} · Mode: Plan (read-only) — inspect and report without modifying files]\n\n{}",
-            task.title, task.prompt
-        ),
-        ScheduleWorkMode::Act | ScheduleWorkMode::Auto => task.prompt.clone(),
-    };
+    let effective_prompt = format_scheduled_trigger_prompt(
+        &task.title,
+        &task.prompt,
+        now_unix_i64(),
+        task.tz_offset_secs,
+    );
 
     let mut cmd = Command::new(&harness_bin);
     cmd.arg("chat")
@@ -233,11 +234,23 @@ async fn run_schedule_via_harness(
         cmd.arg("--mock-script").arg(p);
     }
 
-    let session_dir = task.session_dir.as_deref().map(PathBuf::from).or_else(|| {
-        task.thread_id
+    let session_dir = if task.effective_session_mode() == ScheduleSessionMode::ReuseThread {
+        task.session_dir
             .as_deref()
-            .map(|tid| rt.paths.home().join("desktop").join("sessions").join(tid))
-    });
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                task.thread_id.as_deref().map(|tid| {
+                    rt.paths
+                        .home()
+                        .join("desktop")
+                        .join("sessions")
+                        .join(sanitize_schedule_thread_dir_name(tid))
+                })
+            })
+    } else {
+        None
+    };
     if let Some(ref sdir) = session_dir {
         let _ = std::fs::create_dir_all(sdir);
         cmd.arg("--session-dir").arg(sdir);
@@ -352,7 +365,141 @@ async fn run_schedule_via_harness(
         }
     };
 
-    tokio::time::timeout(Duration::from_secs(HEADLESS_RUN_TIMEOUT_SECS), read_fut)
-        .await
-        .map_err(|_| format!("scheduled run timed out after {HEADLESS_RUN_TIMEOUT_SECS}s"))?
+    let run_result =
+        tokio::time::timeout(Duration::from_secs(HEADLESS_RUN_TIMEOUT_SECS), read_fut)
+            .await
+            .map_err(|_| format!("scheduled run timed out after {HEADLESS_RUN_TIMEOUT_SECS}s"))?;
+
+    if run_result.is_ok()
+        && task.effective_session_mode() == ScheduleSessionMode::ReuseThread
+        && let Some(ref sdir) = session_dir
+    {
+        maybe_auto_compact_headless_session(rt, task, &harness_bin, &workdir, sdir).await;
+    }
+
+    run_result
+}
+
+/// Estimates active model-context tokens from `<session_dir>/events.jsonl` strictly read-only
+/// (using `EventPayload` internally-tagged `type` wire format since the latest `compaction_checkpoint`).
+pub(crate) fn estimate_active_context_tokens_from_jsonl(events_path: &std::path::Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(events_path).ok()?;
+    let mut active_chars: u64 = 0;
+    let mut last_reported_tokens: u64 = 0;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(payload) = val.get("payload") else {
+            continue;
+        };
+        match payload.get("type").and_then(Value::as_str) {
+            Some("compaction_checkpoint") => {
+                let summary_len = payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(|s| s.len() as u64)
+                    .unwrap_or(0);
+                let kept_len = payload
+                    .get("kept_messages")
+                    .map(|v| v.to_string().len() as u64)
+                    .unwrap_or(0);
+                active_chars = summary_len.saturating_add(kept_len);
+                last_reported_tokens = 0;
+            }
+            Some("model_response") => {
+                active_chars = active_chars.saturating_add(payload.to_string().len() as u64);
+                if let Some(usage) = payload.get("usage") {
+                    let inp = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let out = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    if inp > 0 || out > 0 {
+                        last_reported_tokens = inp.saturating_add(out);
+                    }
+                }
+            }
+            Some("user_input" | "steering_inject" | "tool_result" | "external_agent_output") => {
+                active_chars = active_chars.saturating_add(payload.to_string().len() as u64);
+            }
+            _ => {}
+        }
+    }
+    let char_est = if active_chars > 0 {
+        (active_chars / 4).max(1)
+    } else {
+        0
+    };
+    let best = last_reported_tokens.max(char_est);
+    (best > 0).then_some(best)
+}
+
+async fn maybe_auto_compact_headless_session(
+    rt: &Arc<DaemonRuntime>,
+    task: &ScheduledTask,
+    harness_bin: &std::path::Path,
+    workdir: &std::path::Path,
+    session_dir: &std::path::Path,
+) {
+    let events_path = session_dir.join("events.jsonl");
+    let Some(est_tokens) = estimate_active_context_tokens_from_jsonl(&events_path) else {
+        return;
+    };
+    let threshold = std::env::var("QIOQIO_SCHEDULE_AUTO_COMPACT_THRESHOLD")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(SCHEDULE_AUTO_COMPACT_FALLBACK_TOKENS);
+    if est_tokens < threshold {
+        return;
+    }
+    let target_tokens = schedule_auto_compact_target_tokens(threshold);
+    let request_id = format!(
+        "auto-sched-{}",
+        task.active_run_id
+            .as_deref()
+            .unwrap_or(task.id.as_str())
+    );
+    let mut cmd = Command::new(harness_bin);
+    cmd.arg("compact")
+        .arg("--session-dir")
+        .arg(session_dir)
+        .arg("--workdir")
+        .arg(workdir)
+        .arg("--target-tokens")
+        .arg(target_tokens.to_string())
+        .arg("--request-id")
+        .arg(&request_id)
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("QIOQIO_HOME", rt.paths.home());
+
+    let control_port = rt.control_port.load(std::sync::atomic::Ordering::Relaxed);
+    if control_port > 0 {
+        let base_url = format!("http://127.0.0.1:{control_port}");
+        cmd.env("QIOQIO_GATEWAY_BASE_URL", &base_url)
+            .env("QIOQIO_GATEWAY_TOKEN", &rt.token)
+            .env("OPENAI_BASE_URL", format!("{base_url}/v1"))
+            .env("OPENAI_API_KEY", &rt.token)
+            .env("ANTHROPIC_BASE_URL", &base_url)
+            .env("ANTHROPIC_API_KEY", &rt.token);
+    }
+
+    if let Ok(output) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await
+        && let Ok(out) = output
+        && !out.status.success()
+    {
+        let err = String::from_utf8_lossy(&out.stderr);
+        eprintln!(
+            "qioqiod schedule auto-compact skipped for {} ({}): {}",
+            task.id,
+            session_dir.display(),
+            err.trim()
+        );
+    }
 }

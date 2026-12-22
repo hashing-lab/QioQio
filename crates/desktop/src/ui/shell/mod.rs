@@ -146,6 +146,7 @@ pub struct DesktopShell {
     fact_cloud_version_input: Entity<InputState>,
     assets_search_input: Entity<InputState>,
     summary_quick_add_input: Entity<InputState>,
+    schedule_nl_input: Entity<InputState>,
     schedule_title_input: Entity<InputState>,
     schedule_trigger_input: Entity<InputState>,
     schedule_prompt_input: Entity<InputState>,
@@ -247,6 +248,11 @@ impl DesktopShell {
     #[must_use]
     pub fn blackboard_search_input(&self) -> Entity<InputState> {
         self.blackboard_search_input.clone()
+    }
+
+    #[must_use]
+    pub fn schedule_nl_input(&self) -> Entity<InputState> {
+        self.schedule_nl_input.clone()
     }
 
     #[must_use]
@@ -625,6 +631,7 @@ impl Render for DesktopShell {
                 .into_any_element(),
             PrimaryMode::Schedules => crate::ui::schedules_page::render_schedules_page(
                 &self.app_state,
+                &self.schedule_nl_input,
                 &self.schedule_title_input,
                 &self.schedule_trigger_input,
                 &self.schedule_prompt_input,

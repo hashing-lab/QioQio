@@ -55,8 +55,13 @@ pub(super) fn render_user_message(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let copy_user = text.to_string();
-    let copy_btn_text = text.to_string();
+    let parsed_schedule = crate::domain::parse_scheduled_trigger_prompt(text);
+    let display_body = parsed_schedule
+        .as_ref()
+        .map(|p| p.body.clone())
+        .unwrap_or_else(|| text.to_string());
+    let copy_user = display_body.clone();
+    let copy_btn_text = display_body.clone();
     let revert_msg_id = id.to_string();
     let st_copy = app_state.clone();
     let st_copy_btn = app_state.clone();
@@ -253,11 +258,40 @@ pub(super) fn render_user_message(
                         }
                     })))
                 })
-                .when(!text.trim().is_empty(), |this| {
+                .when_some(parsed_schedule, |this, sched| {
+                    let meta = match sched.timestamp {
+                        Some(ts) => format!(
+                            "{} · {ts} · {}",
+                            tr(locale, "Scheduled", "定时触发"),
+                            sched.title
+                        ),
+                        None => format!(
+                            "{} · {}",
+                            tr(locale, "Scheduled", "定时触发"),
+                            sched.title
+                        ),
+                    };
+                    this.child(
+                        h_flex()
+                            .id(ElementId::Name(format!("usr-sched-badge-{id}").into()))
+                            .items_center()
+                            .gap_1()
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.accent)
+                            .child(
+                                Icon::new(LucideIcon::CalendarClock)
+                                    .size(palette.icon(11.0))
+                                    .text_color(palette.accent),
+                            )
+                            .child(div().truncate().child(meta))
+                            .test_support(),
+                    )
+                })
+                .when(!display_body.trim().is_empty(), |this| {
                     this.child(
                         TextView::markdown(
                             ElementId::Name(format!("usr-sel-{id}").into()),
-                            text.to_string(),
+                            display_body.to_string(),
                         )
                         .selectable(true)
                         .style(markdown_text_view_style(palette))

@@ -150,6 +150,18 @@ pub(super) fn render_schedule_history(
         .iter()
         .map(|task| (task.id.as_str(), task.title.as_str()))
         .collect();
+    let bound_threads: std::collections::HashMap<_, String> = store
+        .scheduled_tasks
+        .iter()
+        .filter_map(|task| {
+            let tid = task.thread_id.as_deref()?;
+            store
+                .threads
+                .iter()
+                .any(|t| t.id == tid && !t.archived)
+                .then(|| (task.id.as_str(), tid.to_owned()))
+        })
+        .collect();
 
     v_flex()
         .id("schedule-recent-runs")
@@ -346,6 +358,11 @@ pub(super) fn render_schedule_history(
                     let review = matches!(origin, Origin::Local)
                         .then(|| store.schedule_review(&record.schedule_id, &record.id))
                         .flatten();
+                    let fallback_bound_tid = if review.is_none() {
+                        bound_threads.get(record.schedule_id.as_str()).cloned()
+                    } else {
+                        None
+                    };
                     let status_color = match record.status {
                         ScheduleRunStatus::Failed => palette.danger,
                         ScheduleRunStatus::Missed => palette.warning,
@@ -523,6 +540,26 @@ pub(super) fn render_schedule_history(
                                                     })
                                                 },
                                             )),
+                                    )
+                                })
+                                .when_some(fallback_bound_tid.clone(), |row, target_tid| {
+                                    let st_open = app_state.clone();
+                                    row.child(
+                                        h_flex().items_center().gap_2().child(
+                                            action_button(
+                                                format!("sched-run-open-thread-{}", record.id),
+                                                tr(locale, "Open conversation", "打开会话"),
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                st_open.update(cx, |s, cx| {
+                                                    s.store.open_schedule_thread(&target_tid);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ),
                                     )
                                 })
                         })

@@ -18,9 +18,9 @@ use chrono::{Local, Utc};
 use fs2::FileExt;
 use qioqio_contract::{
     CreateScheduleRequest, MAX_SCHEDULE_RETRIES, MAX_SCHEDULED_TASKS, ScheduleRunRecord,
-    ScheduleRunStatus, ScheduleTrigger, ScheduleWorkMode, ScheduledTask, UpdateScheduleRequest,
-    compute_next_run_ms, parse_datetime_or_delay_ms, parse_relative_delay_secs,
-    validate_webhook_url,
+    ScheduleRunStatus, ScheduleSessionMode, ScheduleTrigger, ScheduleWorkMode, ScheduledTask,
+    UpdateScheduleRequest, compute_next_run_ms, parse_datetime_or_delay_ms,
+    parse_relative_delay_secs, validate_webhook_url,
 };
 use qioqio_core::{CoreError, CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde::{Deserialize, Serialize};
@@ -458,6 +458,36 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                 if let Some(ref url) = webhook_url {
                     validate_webhook_url(url).map_err(|e| CoreError::tool("schedule", e))?;
                 }
+                let session_mode = args
+                    .get("session_mode")
+                    .or_else(|| args.get("sessionMode"))
+                    .and_then(Value::as_str)
+                    .and_then(ScheduleSessionMode::parse_loose);
+                let dedicated_thread = args
+                    .get("dedicated_thread")
+                    .or_else(|| args.get("dedicatedThread"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let explicit_thread_id = args
+                    .get("thread_id")
+                    .or_else(|| args.get("threadId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let (thread_id, session_dir) = if session_mode == Some(ScheduleSessionMode::NewThreadEachRun) {
+                    (None, None)
+                } else if dedicated_thread {
+                    (explicit_thread_id, None)
+                } else {
+                    let tid = explicit_thread_id.or_else(|| env_thread_id.clone());
+                    let sdir = if tid.as_deref() == env_thread_id.as_deref() {
+                        env_session_dir.clone()
+                    } else {
+                        None
+                    };
+                    (tid, sdir)
+                };
                 let req = CreateScheduleRequest {
                     id: None,
                     project_id: args
@@ -468,13 +498,10 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                         .or(env_project_id.clone())
                         .unwrap_or_default(),
                     project_root: Some(ctx.work_dir.display().to_string()),
-                    thread_id: args
-                        .get("thread_id")
-                        .or_else(|| args.get("threadId"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or(env_thread_id.clone()),
-                    session_dir: env_session_dir.clone(),
+                    thread_id,
+                    session_dir,
+                    session_mode: session_mode
+                        .or(dedicated_thread.then_some(ScheduleSessionMode::ReuseThread)),
                     title,
                     prompt,
                     trigger,
@@ -566,6 +593,15 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                         .get("max_runs")
                         .or_else(|| args.get("maxRuns"))
                         .map(Value::as_u64),
+                    thread_id: args
+                        .get("thread_id")
+                        .or_else(|| args.get("threadId"))
+                        .map(|v| v.as_str().map(str::to_owned)),
+                    session_mode: args
+                        .get("session_mode")
+                        .or_else(|| args.get("sessionMode"))
+                        .and_then(Value::as_str)
+                        .and_then(ScheduleSessionMode::parse_loose),
                     model: args.get("model").map(|v| v.as_str().map(str::to_owned)),
                     provider: args.get("provider").map(|v| v.as_str().map(str::to_owned)),
                     profile: args.get("profile").map(|v| v.as_str().map(str::to_owned)),
@@ -707,6 +743,47 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
             } else {
                 None
             };
+            let req_session_mode = args
+                .get("session_mode")
+                .or_else(|| args.get("sessionMode"))
+                .and_then(Value::as_str)
+                .and_then(ScheduleSessionMode::parse_loose);
+            let dedicated_thread = args
+                .get("dedicated_thread")
+                .or_else(|| args.get("dedicatedThread"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let explicit_tid = args
+                .get("thread_id")
+                .or_else(|| args.get("threadId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut thread_id = if req_session_mode == Some(ScheduleSessionMode::NewThreadEachRun) {
+                None
+            } else if dedicated_thread {
+                explicit_tid
+            } else {
+                explicit_tid.or(env_thread_id.clone())
+            };
+            let session_dir = if req_session_mode == Some(ScheduleSessionMode::NewThreadEachRun) || dedicated_thread {
+                None
+            } else if thread_id.as_deref() == env_thread_id.as_deref() {
+                env_session_dir.clone()
+            } else {
+                None
+            };
+            let effective_session_mode = req_session_mode.or_else(|| {
+                if dedicated_thread || thread_id.is_some() {
+                    Some(ScheduleSessionMode::ReuseThread)
+                } else {
+                    Some(ScheduleSessionMode::NewThreadEachRun)
+                }
+            });
+            if effective_session_mode == Some(ScheduleSessionMode::ReuseThread) && thread_id.is_none() {
+                thread_id = Some(format!("th-sched-{}", &Uuid::new_v4().to_string()[..8]));
+            }
             let task = ScheduledTask {
                 id: format!("sched-{}", &Uuid::new_v4().to_string()[..8]),
                 project_id: args
@@ -717,13 +794,9 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     .or(env_project_id.clone())
                     .unwrap_or_default(),
                 project_root: Some(workdir_str.clone()),
-                thread_id: args
-                    .get("thread_id")
-                    .or_else(|| args.get("threadId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or(env_thread_id.clone()),
-                session_dir: env_session_dir.clone(),
+                thread_id,
+                session_dir,
+                session_mode: effective_session_mode,
                 title: title.to_owned(),
                 prompt: prompt.to_owned(),
                 trigger,
@@ -834,6 +907,28 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
             if let Some(m) = args.get("model") {
                 task.model = m.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             }
+            if let Some(tid) = args.get("thread_id").or_else(|| args.get("threadId")) {
+                task.thread_id = tid.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            if let Some(mode) = args
+                .get("session_mode")
+                .or_else(|| args.get("sessionMode"))
+                .and_then(Value::as_str)
+                .and_then(ScheduleSessionMode::parse_loose)
+            {
+                task.session_mode = Some(mode);
+                match mode {
+                    ScheduleSessionMode::NewThreadEachRun => {
+                        task.thread_id = None;
+                        task.session_dir = None;
+                    }
+                    ScheduleSessionMode::ReuseThread => {
+                        if task.thread_id.is_none() {
+                            task.thread_id = Some(format!("th-sched-{}", &Uuid::new_v4().to_string()[..8]));
+                        }
+                    }
+                }
+            }
             if let Some(p) = args.get("provider") {
                 task.provider = p.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             }
@@ -927,7 +1022,7 @@ impl Tool for ScheduleTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "schedule".to_owned(),
-            description: "List, create, update, pause, resume, delete, or trigger persistent scheduled tasks (one-shot, interval >= 60s, or 5-field cron) managed by qioqiod and shown in the Summary Panel.".to_owned(),
+            description: "List, create, update, pause, resume, delete, or trigger persistent scheduled tasks (one-shot, interval >= 60s, or 5-field cron) managed by qioqiod and shown in the Summary Panel. Use session_mode='reuse_thread' (with dedicated_thread=true for a standalone recurring watcher thread, or default to bind the current thread) for stateful recurring tasks, or session_mode='new_thread_each_run' for stateless one-off tasks.".to_owned(),
             parameters_schema: BTreeMap::from([
                 ("type".to_owned(), json!("object")),
                 (
@@ -945,6 +1040,9 @@ impl Tool for ScheduleTool {
                         "every_secs": { "type": "integer", "minimum": 60, "description": "For interval trigger: repeat period in seconds (>= 60)." },
                         "interval": { "type": "string", "description": "For interval trigger: human duration like '15m' or '1h'." },
                         "cron": { "type": "string", "description": "For cron trigger: 5-field expression ('0 9 * * MON-FRI') or macro (@hourly/@daily/@weekly/@monthly/@yearly)." },
+                        "session_mode": { "type": "string", "enum": ["reuse_thread", "new_thread_each_run"], "description": "Reuse a persistent thread across runs ('reuse_thread') or start a fresh thread on each run ('new_thread_each_run')." },
+                        "dedicated_thread": { "type": "boolean", "description": "When true with session_mode='reuse_thread', create a dedicated persistent thread instead of binding the current conversation." },
+                        "thread_id": { "type": "string", "description": "Optional target thread ID to bind when reusing an existing thread." },
                         "work_mode": { "type": "string", "enum": ["plan", "act", "auto"] },
                         "max_runs": { "type": "integer", "minimum": 1 },
                         "max_retries": { "type": "integer", "minimum": 0, "maximum": 5 },

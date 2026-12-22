@@ -248,6 +248,9 @@ pub(super) fn subscribe_pickers(
                         .map(|row| row.id.clone());
                     if let Some(model_id) = picked {
                         s.store.set_active_model(&model_id);
+                        if let Some(tid) = s.store.active_thread_id.clone() {
+                            s.sync_bound_schedules_from_thread(&tid, cx);
+                        }
                         cx.notify();
                     }
                 });

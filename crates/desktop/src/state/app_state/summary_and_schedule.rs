@@ -127,20 +127,22 @@ impl ScheduleTriggerKind {
     }
 }
 
-/// Schedule 作用域（当前对话 vs 当前项目）。
+/// Schedule 会话策略（3 选 1：专属持久会话 / 绑定已有会话 / 每次新建会话）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScheduleScope {
     #[default]
-    ActiveThread,
-    ActiveProject,
+    DedicatedThread,
+    ExistingThread,
+    NewThreadEachRun,
 }
 
 impl ScheduleScope {
     #[must_use]
     pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::ActiveThread => tr(locale, "This Thread", "当前对话"),
-            Self::ActiveProject => tr(locale, "Project", "当前项目"),
+            Self::DedicatedThread => tr(locale, "Dedicated thread", "新建专属持久会话"),
+            Self::ExistingThread => tr(locale, "Existing thread", "绑定已有会话"),
+            Self::NewThreadEachRun => tr(locale, "New thread each run", "每次新建会话"),
         }
     }
 }
@@ -151,9 +153,15 @@ pub struct ScheduleDraftState {
     pub editing_id: Option<String>,
     pub trigger_kind: ScheduleTriggerKind,
     pub scope: ScheduleScope,
+    /// `ExistingThread` 模式下选中的目标单人会话 ID（编辑时锁定原计划绑定的会话，防止静默换绑）。
+    pub target_thread_id: Option<String>,
     pub work_mode: WorkMode,
     pub enabled: bool,
     pub error: Option<String>,
+    pub seed_nl: Option<String>,
+    pub nl_in_flight: bool,
+    pub nl_error: Option<String>,
+    pub nl_generation: u64,
     pub seed_title: Option<String>,
     pub seed_trigger: Option<String>,
     pub seed_prompt: Option<String>,
@@ -165,10 +173,15 @@ impl Default for ScheduleDraftState {
         Self {
             editing_id: None,
             trigger_kind: ScheduleTriggerKind::Interval,
-            scope: ScheduleScope::ActiveThread,
+            scope: ScheduleScope::DedicatedThread,
+            target_thread_id: None,
             work_mode: WorkMode::Act,
             enabled: true,
             error: None,
+            seed_nl: None,
+            nl_in_flight: false,
+            nl_error: None,
+            nl_generation: 0,
             seed_title: None,
             seed_trigger: None,
             seed_prompt: None,
@@ -601,11 +614,49 @@ impl DesktopStore {
     }
 
     /// Open the focused editor directly for a new or existing schedule.
+    /// When creating from the Schedules page (`editing_id == None`), defaults to a dedicated
+    /// persistent thread so recurring runs never pollute unrelated conversations.
     pub fn open_schedule_editor(&mut self, editing_id: Option<String>) {
+        self.open_schedule_editor_with_scope(editing_id, ScheduleScope::DedicatedThread);
+    }
+
+    /// Open the schedule editor from an active conversation (Summary Panel `+` / `/schedule`),
+    /// defaulting to binding the active single-agent conversation (falling back to dedicated
+    /// persistent thread if the active conversation is a multi-agent Room or absent).
+    pub fn open_schedule_editor_for_active_thread(&mut self) {
+        let active_single = self
+            .active_thread()
+            .filter(|t| !t.archived && !t.is_multi_agent_room())
+            .map(|t| t.id.clone());
+        let scope = if active_single.is_some() {
+            ScheduleScope::ExistingThread
+        } else {
+            ScheduleScope::DedicatedThread
+        };
+        self.open_schedule_editor_with_scope(None, scope);
+    }
+
+    fn open_schedule_editor_with_scope(
+        &mut self,
+        editing_id: Option<String>,
+        default_new_scope: ScheduleScope,
+    ) {
         self.enter_schedules_page();
         self.schedule_page = SchedulePage::Editor;
         self.schedule_advanced_open = false;
         self.schedule_delete_target = None;
+        let next_gen = self.schedule_draft.nl_generation.wrapping_add(1);
+        let fallback_target = self
+            .active_thread()
+            .filter(|t| !t.archived && !t.is_multi_agent_room())
+            .map(|t| t.id.clone())
+            .or_else(|| {
+                self.eligible_schedule_target_threads(
+                    self.active_project().map(|p| p.id.as_str()),
+                )
+                .first()
+                .map(|t| t.id.clone())
+            });
         if let Some(id) = editing_id
             && let Some(existing) = self.scheduled_tasks.iter().find(|s| s.id == id).cloned()
         {
@@ -627,17 +678,35 @@ impl DesktopStore {
                 }
                 ScheduleTrigger::Cron { expr } => (ScheduleTriggerKind::Cron, expr.clone()),
             };
+            let existing_valid_thread = existing.thread_id.as_deref().filter(|tid| {
+                self.threads
+                    .iter()
+                    .any(|t| t.id == *tid && !t.archived && !t.is_multi_agent_room())
+            });
+            let (scope, target_thread_id) = match existing.effective_session_mode() {
+                ScheduleSessionMode::NewThreadEachRun => {
+                    (ScheduleScope::NewThreadEachRun, fallback_target)
+                }
+                ScheduleSessionMode::ReuseThread => {
+                    if let Some(tid) = existing_valid_thread {
+                        (ScheduleScope::ExistingThread, Some(tid.to_owned()))
+                    } else {
+                        (ScheduleScope::DedicatedThread, fallback_target)
+                    }
+                }
+            };
             self.schedule_draft = ScheduleDraftState {
                 editing_id: Some(existing.id),
                 trigger_kind,
-                scope: if existing.thread_id.is_some() {
-                    ScheduleScope::ActiveThread
-                } else {
-                    ScheduleScope::ActiveProject
-                },
+                scope,
+                target_thread_id,
                 work_mode: schedule_to_work_mode(existing.work_mode),
                 enabled: existing.enabled,
                 error: None,
+                seed_nl: Some(String::new()),
+                nl_in_flight: false,
+                nl_error: None,
+                nl_generation: next_gen,
                 seed_title: Some(existing.title),
                 seed_trigger: Some(trigger_str),
                 seed_prompt: Some(existing.prompt),
@@ -649,20 +718,28 @@ impl DesktopStore {
                 ),
             };
         } else {
+            let effective_scope = if default_new_scope == ScheduleScope::ExistingThread
+                && fallback_target.is_none()
+            {
+                ScheduleScope::DedicatedThread
+            } else {
+                default_new_scope
+            };
             self.schedule_draft = ScheduleDraftState {
                 editing_id: None,
                 trigger_kind: ScheduleTriggerKind::Interval,
-                scope: if self.active_thread_id.is_some() {
-                    ScheduleScope::ActiveThread
-                } else {
-                    ScheduleScope::ActiveProject
-                },
+                scope: effective_scope,
+                target_thread_id: fallback_target,
                 work_mode: self
                     .active_thread()
                     .map(|t| t.work_mode)
                     .unwrap_or(WorkMode::Act),
                 enabled: true,
                 error: None,
+                seed_nl: Some(String::new()),
+                nl_in_flight: false,
+                nl_error: None,
+                nl_generation: next_gen,
                 seed_title: Some(String::new()),
                 seed_trigger: Some("30m".to_owned()),
                 seed_prompt: Some(String::new()),
@@ -722,6 +799,7 @@ impl DesktopStore {
         self.observe_daemon_schedule_failures(endpoint, &recent_runs);
         self.schedule_history_endpoint = endpoint.map(str::to_owned);
         self.schedule_recent_runs = recent_runs;
+        self.materialize_and_reconcile_schedule_threads();
         pending_push
     }
 
@@ -1002,25 +1080,56 @@ impl DesktopStore {
         let tz = local_tz_offset_secs();
         let trigger =
             Self::parse_draft_trigger(self.schedule_draft.trigger_kind, raw_trigger, now_ms, tz)?;
-        let project_id = self
-            .active_project()
-            .map(|p| p.id.clone())
-            .unwrap_or_default();
-        let project_root = self.active_workdir().map(|p| p.display().to_string());
-        let thread_id = match self.schedule_draft.scope {
-            ScheduleScope::ActiveThread => self.active_thread_id.clone(),
-            ScheduleScope::ActiveProject => None,
+
+        let (session_mode, thread_id) = match self.schedule_draft.scope {
+            ScheduleScope::DedicatedThread => (ScheduleSessionMode::ReuseThread, None),
+            ScheduleScope::ExistingThread => {
+                let target_tid = self
+                    .schedule_draft
+                    .target_thread_id
+                    .as_deref()
+                    .filter(|tid| {
+                        self.threads
+                            .iter()
+                            .any(|t| t.id == *tid && !t.archived && !t.is_multi_agent_room())
+                    })
+                    .map(str::to_owned);
+                let Some(tid) = target_tid else {
+                    return Err(tr(
+                        self.active_locale(),
+                        "Select an existing single-agent conversation, or choose Dedicated thread.",
+                        "请选择一个已有的单人会话，或改选「新建专属持久会话」。",
+                    )
+                    .to_owned());
+                };
+                (ScheduleSessionMode::ReuseThread, Some(tid))
+            }
+            ScheduleScope::NewThreadEachRun => (ScheduleSessionMode::NewThreadEachRun, None),
         };
+        let target_thread = thread_id
+            .as_deref()
+            .and_then(|tid| self.threads.iter().find(|t| t.id == tid))
+            .or_else(|| self.active_thread());
+        let project_id = target_thread
+            .map(|t| t.project_id.clone())
+            .or_else(|| self.active_project().map(|p| p.id.clone()))
+            .unwrap_or_default();
+        let project_root = thread_id
+            .as_deref()
+            .and_then(|tid| self.workdir_for_thread(tid))
+            .or_else(|| self.active_workdir())
+            .map(|p| p.display().to_string());
         let session_dir = thread_id
             .as_deref()
             .map(|tid| self.thread_session_dir(tid).display().to_string());
-        let active_thread = self.active_thread();
-        let model = active_thread
+        let model = target_thread
             .map(|t| t.model_id.clone())
             .filter(|m| !m.trim().is_empty());
-        let profile = active_thread.and_then(|t| t.scenario_id.clone());
-        let executor = self
-            .active_agent_backend
+        let profile = target_thread.and_then(|t| t.scenario_id.clone());
+        let executor = thread_id
+            .as_deref()
+            .map(|tid| self.thread_agent_backend(tid))
+            .unwrap_or(self.active_agent_backend)
             .executor_flag()
             .map(str::to_owned);
         Ok(CreateScheduleRequest {
@@ -1029,6 +1138,7 @@ impl DesktopStore {
             project_root,
             thread_id,
             session_dir,
+            session_mode: Some(session_mode),
             title,
             prompt: prompt.to_owned(),
             trigger,
@@ -1114,6 +1224,7 @@ impl AppState {
                     project_root: task.project_root,
                     thread_id: task.thread_id,
                     session_dir: task.session_dir,
+                    session_mode: task.session_mode,
                     title: task.title,
                     prompt: task.prompt,
                     trigger: task.trigger,
@@ -1160,7 +1271,7 @@ impl AppState {
         raw_max_runs: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        let req = match self.store.build_create_schedule_request(
+        let mut req = match self.store.build_create_schedule_request(
             &raw_title,
             &raw_trigger,
             &raw_prompt,
@@ -1174,6 +1285,32 @@ impl AppState {
             }
         };
         self.store.schedule_draft.error = None;
+        if self.store.schedule_draft.scope == ScheduleScope::DedicatedThread
+            && req.thread_id.is_none()
+        {
+            let backend = req
+                .executor
+                .as_deref()
+                .and_then(AgentBackend::from_alias)
+                .unwrap_or(self.store.active_agent_backend);
+            let new_tid = self.store.create_dedicated_schedule_thread(
+                None,
+                (!req.project_id.is_empty()).then_some(req.project_id.as_str()),
+                &req.title,
+                req.model.as_deref(),
+                req.profile.as_deref(),
+                Some(backend),
+                schedule_to_work_mode(req.work_mode),
+            );
+            req.project_root = self
+                .store
+                .workdir_for_thread(&new_tid)
+                .map(|p| p.display().to_string())
+                .or(req.project_root);
+            req.session_dir = Some(self.store.thread_session_dir(&new_tid).display().to_string());
+            req.thread_id = Some(new_tid);
+            req.session_mode = Some(ScheduleSessionMode::ReuseThread);
+        }
         if let Some(editing_id) = self.store.schedule_draft.editing_id.clone() {
             let upd = UpdateScheduleRequest {
                 title: Some(req.title),
@@ -1186,6 +1323,7 @@ impl AppState {
                 thread_id: Some(req.thread_id),
                 project_root: Some(req.project_root),
                 session_dir: Some(req.session_dir),
+                session_mode: req.session_mode,
                 model: Some(req.model),
                 profile: Some(req.profile),
                 executor: Some(req.executor),
@@ -1260,6 +1398,7 @@ impl AppState {
             project_root: req.project_root,
             thread_id: req.thread_id,
             session_dir: req.session_dir,
+            session_mode: req.session_mode,
             title: req.title.clone(),
             prompt: req.prompt,
             trigger: req.trigger,
@@ -1357,6 +1496,31 @@ impl AppState {
             }
             if let Some(ref tid) = req.thread_id {
                 next.thread_id = tid.clone();
+            }
+            if let Some(ref sdir) = req.session_dir {
+                next.session_dir = sdir.clone();
+            }
+            if let Some(ref root) = req.project_root {
+                next.project_root = root.clone();
+            }
+            if let Some(sm) = req.session_mode {
+                next.session_mode = Some(sm);
+                if sm == ScheduleSessionMode::NewThreadEachRun {
+                    next.thread_id = None;
+                    next.session_dir = None;
+                }
+            }
+            if let Some(mr) = req.max_runs {
+                next.max_runs = mr.filter(|&m| m > 0);
+            }
+            if let Some(ref m) = req.model {
+                next.model = m.clone();
+            }
+            if let Some(ref p) = req.profile {
+                next.profile = p.clone();
+            }
+            if let Some(ref e) = req.executor {
+                next.executor = e.clone();
             }
             next.next_run_at_ms = if next.enabled {
                 compute_next_run_ms(&next.trigger, now_ms, next.tz_offset_secs)
@@ -1552,36 +1716,72 @@ impl AppState {
                 Some("Scheduled project directory is unavailable".into()), cx);
             return;
         }
-        if task.thread_id.as_ref().is_some_and(|id| !self.store.threads.iter().any(|thread| thread.id == *id && !thread.archived))
-            || (!task.project_id.is_empty() && !self.store.projects.iter().any(|project| project.id == task.project_id))
+        let reuse_mode = task.effective_session_mode() == ScheduleSessionMode::ReuseThread;
+        if reuse_mode
+            && task.thread_id.as_ref().is_some_and(|id| {
+                !self
+                    .store
+                    .threads
+                    .iter()
+                    .any(|thread| thread.id == *id && !thread.archived)
+            })
+            || (!task.project_id.is_empty()
+                && !self.store.projects.iter().any(|project| project.id == task.project_id))
         {
             self.report_schedule_status_live(&task.id, Some(run_id), ScheduleRunStatus::Failed, None,
                 Some("Scheduled project or conversation is no longer available".into()), cx);
             return;
         }
+        if reuse_mode
+            && task.thread_id.as_ref().is_some_and(|id| {
+                self.store
+                    .threads
+                    .iter()
+                    .any(|thread| thread.id == *id && thread.is_multi_agent_room())
+            })
+        {
+            self.report_schedule_status_live(
+                &task.id,
+                Some(run_id),
+                ScheduleRunStatus::Failed,
+                None,
+                Some("Scheduled tasks cannot target multi-agent rooms yet".into()),
+                cx,
+            );
+            return;
+        }
         let locale = self.store.active_locale();
         let prev_active = self.store.active_thread_id.clone();
-        let target_tid = task
-            .thread_id
-            .as_deref()
-            .filter(|tid| self.store.threads.iter().any(|t| t.id == *tid))
-            .map(str::to_owned)
-            .or_else(|| {
-                if !task.project_id.is_empty() {
-                    let created_id = self.store.create_thread(
-                        Some(task.project_id.clone()),
-                        Some(format!("[Schedule] {}", task.title)),
-                    );
-                    if let Some(prev) = prev_active.as_deref()
-                        && self.store.threads.iter().any(|t| t.id == prev)
-                    {
-                        self.store.active_thread_id = Some(prev.to_owned());
-                    }
-                    Some(created_id)
-                } else {
-                    self.store.active_thread_id.clone()
+        let target_tid = if reuse_mode {
+            task.thread_id
+                .as_deref()
+                .filter(|tid| {
+                    self.store
+                        .threads
+                        .iter()
+                        .any(|t| t.id == *tid && !t.archived && !t.is_multi_agent_room())
+                })
+                .map(str::to_owned)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !task.project_id.is_empty() || !reuse_mode {
+                let target_proj = (!task.project_id.is_empty()).then(|| task.project_id.clone());
+                let created_id = self.store.create_thread(
+                    target_proj,
+                    Some(format!("[Schedule] {}", task.title)),
+                );
+                if let Some(prev) = prev_active.as_deref()
+                    && self.store.threads.iter().any(|t| t.id == prev)
+                {
+                    self.store.active_thread_id = Some(prev.to_owned());
                 }
-            });
+                Some(created_id)
+            } else {
+                self.store.active_thread_id.clone()
+            }
+        });
 
         let Some(tid) = target_tid else {
             self.report_schedule_status_live(
@@ -1597,25 +1797,43 @@ impl AppState {
 
         let is_busy = self.store.compaction_in_flight.as_deref() == Some(tid.as_str())
             || self.store.is_local_session_busy(&tid)
-            || self
-                .store
-                .threads
-                .iter()
-                .find(|t| t.id == tid)
-                .is_some_and(|t| t.status.is_active_work());
+            || self.store.threads.iter().find(|t| t.id == tid).is_some_and(|t| {
+                t.status.is_active_work()
+                    || matches!(
+                        t.status,
+                        SessionStatus::PendingApproval
+                            | SessionStatus::WaitingUserInput
+                            | SessionStatus::PlanReview
+                    )
+            });
 
-        let prompt_text = format!("[Schedule · {}] {}", task.title, task.prompt);
+        let prompt_text = format_scheduled_trigger_prompt(
+            &task.title,
+            &task.prompt,
+            Utc::now().timestamp_millis(),
+            task.tz_offset_secs,
+        );
         let task_mode = schedule_to_work_mode(task.work_mode);
         if is_busy {
-            self.store.queued_messages.entry(tid).or_default().push(QueuedMessage {
-                id: format!("q-sched-{}", &Uuid::new_v4().to_string()[..8]),
-                text: prompt_text,
-                created_at: local_hhmm_now(),
-                chips: Vec::new(),
-                schedule_id: Some(task.id.clone()),
-                schedule_run_id: task.active_run_id.clone(),
-                work_mode_override: Some(task_mode),
-            });
+            let queue = self.store.queued_messages.entry(tid).or_default();
+            if let Some(existing) = queue
+                .iter_mut()
+                .find(|m| m.schedule_id.as_deref() == Some(task.id.as_str()))
+            {
+                existing.text = prompt_text;
+                existing.schedule_run_id = task.active_run_id.clone();
+                existing.work_mode_override = Some(task_mode);
+            } else {
+                queue.push(QueuedMessage {
+                    id: format!("q-sched-{}", &Uuid::new_v4().to_string()[..8]),
+                    text: prompt_text,
+                    created_at: local_hhmm_now(),
+                    chips: Vec::new(),
+                    schedule_id: Some(task.id.clone()),
+                    schedule_run_id: task.active_run_id.clone(),
+                    work_mode_override: Some(task_mode),
+                });
+            }
             self.store.push_toast(
                 ToastLevel::Info,
                 tr(locale, "Scheduled task queued", "定时任务已加入发送队列"),
@@ -1748,6 +1966,7 @@ impl AppState {
                     None,
                     cx,
                 );
+                self.maybe_auto_compact_schedule_thread(thread_id, &schedule_id, cx);
             }
             Err(err_msg) => {
                 self.report_schedule_status_live(
@@ -1909,7 +2128,36 @@ impl AppState {
                             .store
                             .active_workdir()
                             .map(|p| p.display().to_string());
-                        let thread_id = self.store.active_thread_id.clone();
+                        let active_model = self
+                            .store
+                            .active_thread()
+                            .map(|t| t.model_id.clone());
+                        let active_profile = self
+                            .store
+                            .active_thread()
+                            .and_then(|t| t.scenario_id.clone());
+                        let active_wm = self
+                            .store
+                            .active_thread()
+                            .map(|t| t.work_mode)
+                            .unwrap_or(WorkMode::Act);
+                        let active_backend = self.store.active_agent_backend;
+                        let thread_id = self
+                            .store
+                            .active_thread()
+                            .filter(|t| !t.archived && !t.is_multi_agent_room())
+                            .map(|t| t.id.clone())
+                            .or_else(|| {
+                                Some(self.store.create_dedicated_schedule_thread(
+                                    None,
+                                    (!project_id.is_empty()).then_some(project_id.as_str()),
+                                    &title,
+                                    active_model.as_deref(),
+                                    active_profile.as_deref(),
+                                    Some(active_backend),
+                                    active_wm,
+                                ))
+                            });
                         let session_dir = thread_id
                             .as_deref()
                             .map(|tid| self.store.thread_session_dir(tid).display().to_string());
@@ -1935,6 +2183,7 @@ impl AppState {
                                 project_root,
                                 thread_id,
                                 session_dir,
+                                session_mode: Some(ScheduleSessionMode::ReuseThread),
                                 title,
                                 prompt,
                                 trigger,
@@ -1997,16 +2246,21 @@ impl AppState {
                     self.run_schedule_now_live(rest.to_owned(), cx);
                 }
             }
-            _ => {
+            "help" => {
                 self.store.push_toast(
                     ToastLevel::Info,
                     "/schedule",
                     Some(
-                        "Usage: /schedule | /schedule add in 10m <prompt> | /schedule add every 30m <prompt> | /schedule add cron \"0 9 * * 1-5\" <prompt>"
+                        "Usage: /schedule | /schedule <自然语言描述> | /schedule add in 10m <prompt> | /schedule add every 30m <prompt> | /schedule add cron \"0 9 * * 1-5\" <prompt>"
                             .to_owned(),
                     ),
                 );
                 cx.notify();
+            }
+            _ => {
+                self.store.open_schedule_editor_for_active_thread();
+                self.store.schedule_draft.seed_nl = Some(trimmed.to_owned());
+                self.parse_schedule_nl_draft_live(trimmed.to_owned(), cx);
             }
         }
     }

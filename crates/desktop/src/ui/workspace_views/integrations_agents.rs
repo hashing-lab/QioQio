@@ -223,6 +223,9 @@ pub(super) fn render_integrations_agents_tab(
                                                 st_use.update(cx, |s, cx| {
                                                     if s.store.request_agent_backend_switch(b) {
                                                         s.probe_acp_models_for_backend(b, false, cx);
+                                                        if let Some(tid) = s.store.active_thread_id.clone() {
+                                                            s.sync_bound_schedules_from_thread(&tid, cx);
+                                                        }
                                                     }
                                                     cx.notify();
                                                 });

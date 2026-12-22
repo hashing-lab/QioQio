@@ -576,6 +576,7 @@ impl DesktopStore {
                 .scenario_id()
                 .map(str::to_owned),
             room_config: None,
+            synced_event_head_id: None,
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {

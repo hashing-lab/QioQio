@@ -300,7 +300,7 @@ pub fn extract_final_result_scenario(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn tool_kind_from_name(name: &str) -> ToolKind {
+pub(super) fn tool_kind_from_name(name: &str) -> ToolKind {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("bb_") || lower.contains("blackboard") {
         ToolKind::Blackboard

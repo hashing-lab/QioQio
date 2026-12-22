@@ -10,7 +10,7 @@ mod schedule_history;
 
 use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{Disableable as _, TestSupportExt as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
@@ -21,8 +21,8 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    ScheduleRunStatus, WorkMode, format_countdown_label, format_local_timestamp,
-    format_schedule_trigger_label, preview_next_runs,
+    ScheduleRunStatus, ScheduleSessionMode, WorkMode, format_countdown_label,
+    format_local_timestamp, format_schedule_trigger_label, preview_next_runs,
 };
 use crate::i18n::{Locale, tr};
 use crate::state::app_state::{ScheduleHistoryScope, SchedulePage};
@@ -36,6 +36,7 @@ use crate::ui::controls::{ControlSize, ControlTone, SegmentedOption, action_butt
 #[allow(clippy::too_many_arguments)]
 pub fn render_schedules_page(
     app_state: &Entity<AppState>,
+    nl_input: &Entity<InputState>,
     title_input: &Entity<InputState>,
     trigger_input: &Entity<InputState>,
     prompt_input: &Entity<InputState>,
@@ -59,7 +60,7 @@ pub fn render_schedules_page(
         >= 825.0;
     let next_width = px(124.0);
     let status_width = px(105.0);
-    let actions_width = px(218.0);
+    let actions_width = px(286.0);
     let plans_with_history: std::collections::HashSet<&str> = store
         .schedule_local_recent_runs
         .iter()
@@ -98,9 +99,40 @@ pub fn render_schedules_page(
         ScheduleTriggerKind::Cron => 2,
     };
     let scope_idx = match draft.scope {
-        ScheduleScope::ActiveThread => 0,
-        ScheduleScope::ActiveProject => 1,
+        ScheduleScope::DedicatedThread => 0,
+        ScheduleScope::ExistingThread => 1,
+        ScheduleScope::NewThreadEachRun => 2,
     };
+    let active_proj_id = store.active_project().map(|p| p.id.clone());
+    let eligible_threads: Vec<(String, String)> = store
+        .eligible_schedule_target_threads(active_proj_id.as_deref())
+        .into_iter()
+        .map(|t| (t.id.clone(), t.display_title(locale).to_owned()))
+        .collect();
+    let selected_target_label = draft
+        .target_thread_id
+        .as_deref()
+        .and_then(|tid| {
+            store
+                .threads
+                .iter()
+                .find(|t| t.id == tid && !t.archived && !t.is_multi_agent_room())
+                .map(|t| t.display_title(locale).to_owned())
+        })
+        .unwrap_or_else(|| {
+            tr(locale, "Choose a conversation…", "选择已有会话…").to_owned()
+        });
+    let bound_thread_titles: std::collections::HashMap<String, (String, String)> = schedules
+        .iter()
+        .filter_map(|sched| {
+            if sched.effective_session_mode() != ScheduleSessionMode::ReuseThread {
+                return None;
+            }
+            let tid = sched.thread_id.as_deref()?;
+            let title = store.bound_thread_title_for_schedule(sched)?;
+            Some((sched.id.clone(), (tid.to_owned(), title)))
+        })
+        .collect();
     let mode_idx = match draft.work_mode {
         WorkMode::Act => 0,
         WorkMode::Plan => 1,
@@ -162,10 +194,72 @@ pub fn render_schedules_page(
     let advanced_state = app_state.clone();
     let option_label = tr(locale, "More options", "更多选项");
 
+    let st_nl = app_state.clone();
+    let inp_nl = nl_input.clone();
+    let st_target_pick = app_state.clone();
+    let eligible_for_menu = eligible_threads.clone();
+    let eligible_for_scope = eligible_threads.clone();
+
     let editor = v_flex()
         .id("schedule-editor")
         .w_full()
         .gap_4()
+        // Natural-language quick-fill bar (fills form for review; never auto-submits)
+        .child(
+            v_flex()
+                .id("sched-nl-bar")
+                .w_full()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_secondary)
+                        .child(tr(
+                            locale,
+                            "Quick fill with AI (optional)",
+                            "用自然语言快速生成（可选）",
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Input::new(nl_input).cleanable(true)))
+                        .child(
+                            action_button(
+                                "sched-nl-parse-btn",
+                                if draft.nl_in_flight {
+                                    tr(locale, "Parsing…", "解析中…")
+                                } else {
+                                    tr(locale, "AI Fill", "AI 填写")
+                                },
+                                ControlTone::Ghost,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::Sparkles))
+                            .disabled(draft.nl_in_flight)
+                            .on_click(move |_, _, cx| {
+                                let text = inp_nl.read(cx).value().to_string();
+                                st_nl.update(cx, |s, cx| {
+                                    s.parse_schedule_nl_draft_live(text, cx);
+                                });
+                            }),
+                        ),
+                )
+                .when_some(draft.nl_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .id("sched-nl-error")
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.danger)
+                            .child(err)
+                            .test_support(),
+                    )
+                })
+                .test_support(),
+        )
         // Prompt input
         .child(
             v_flex()
@@ -178,6 +272,154 @@ pub fn render_schedules_page(
                         .child(tr(locale, "What should run?", "要执行什么？")),
                 )
                 .child(Input::new(prompt_input).cleanable(false)),
+        )
+        // Session binding strategy (3-way: Dedicated persistent thread / Existing thread / New each run)
+        .child(
+            v_flex()
+                .id("sched-session-strategy")
+                .w_full()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_secondary)
+                        .child(tr(locale, "Conversation", "执行会话")),
+                )
+                .child(schedule_choices(
+                    "sched-scope-seg",
+                    vec![
+                        SegmentedOption {
+                            id: "sched-scope-dedicated".into(),
+                            label: ScheduleScope::DedicatedThread.label_for(locale).into(),
+                            icon: None,
+                        },
+                        SegmentedOption {
+                            id: "sched-scope-thread".into(),
+                            label: ScheduleScope::ExistingThread.label_for(locale).into(),
+                            icon: None,
+                        },
+                        SegmentedOption {
+                            id: "sched-scope-proj".into(),
+                            label: ScheduleScope::NewThreadEachRun.label_for(locale).into(),
+                            icon: None,
+                        },
+                    ],
+                    scope_idx,
+                    ControlSize::Compact,
+                    palette,
+                    move |idx, _, cx| {
+                        let first_eligible = eligible_for_scope.first().map(|(id, _)| id.clone());
+                        st_scope.update(cx, |s, cx| {
+                            s.store.schedule_draft.scope = match idx {
+                                0 => ScheduleScope::DedicatedThread,
+                                1 => ScheduleScope::ExistingThread,
+                                _ => ScheduleScope::NewThreadEachRun,
+                            };
+                            if s.store.schedule_draft.scope == ScheduleScope::ExistingThread
+                                && s.store.schedule_draft.target_thread_id.is_none()
+                            {
+                                s.store.schedule_draft.target_thread_id = first_eligible.clone();
+                            }
+                            s.store.schedule_draft.error = None;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .when(draft.scope == ScheduleScope::DedicatedThread, |col| {
+                    col.child(
+                        div()
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(tr(
+                                locale,
+                                "Creates a dedicated persistent conversation that keeps continuous memory across runs.",
+                                "自动新建一条专属持久会话，后续每次触发都延续同一上下文。",
+                            )),
+                    )
+                })
+                .when(draft.scope == ScheduleScope::ExistingThread, |col| {
+                    let current_tid = draft.target_thread_id.clone();
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                action_button(
+                                    "sched-target-thread-picker",
+                                    selected_target_label.clone(),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::ChevronDown))
+                                .on_click(move |ev, window, cx| {
+                                    let mut menu = ContextMenuBuilder::new("sched-target-threads");
+                                    if eligible_for_menu.is_empty() {
+                                        menu = menu.item(
+                                            "sched-target-empty",
+                                            tr(
+                                                locale,
+                                                "No single-agent conversations in this project",
+                                                "当前项目暂无可绑定的单人会话",
+                                            ),
+                                            None,
+                                            |_, _| {},
+                                        );
+                                    } else {
+                                        for (tid, title) in &eligible_for_menu {
+                                            let st_pick = st_target_pick.clone();
+                                            let pick_id = tid.clone();
+                                            let checked = current_tid.as_deref() == Some(tid.as_str());
+                                            menu = menu.item(
+                                                format!("sched-target-{tid}"),
+                                                title.clone(),
+                                                checked.then_some(LucideIcon::Check),
+                                                move |_, cx| {
+                                                    st_pick.update(cx, |s, cx| {
+                                                        s.store.schedule_draft.target_thread_id =
+                                                            Some(pick_id.clone());
+                                                        s.store.schedule_draft.error = None;
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            );
+                                        }
+                                    }
+                                    open_context_menu(
+                                        &st_target_pick,
+                                        ev.position(),
+                                        menu,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(tr(
+                                        locale,
+                                        "Single-agent conversations only",
+                                        "仅支持单人会话",
+                                    )),
+                            ),
+                    )
+                })
+                .when(draft.scope == ScheduleScope::NewThreadEachRun, |col| {
+                    col.child(
+                        div()
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(tr(
+                                locale,
+                                "Starts a fresh standalone conversation on every trigger without prior context.",
+                                "每次触发都会新建一条无历史上下文的独立会话。",
+                            )),
+                    )
+                })
+                .test_support(),
         )
         .when_some(draft.error.clone(), |col, err| {
             col.child(
@@ -357,11 +599,7 @@ pub fn render_schedules_page(
                                 div()
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_secondary)
-                                    .child(format!(
-                                        "{} · {}",
-                                        draft.scope.label_for(locale),
-                                        work_mode_label(draft.work_mode, locale)
-                                    )),
+                                    .child(work_mode_label(draft.work_mode, locale)),
                             )
                         }),
                 )
@@ -370,50 +608,6 @@ pub fn render_schedules_page(
                         v_flex()
                             .id("sched-advanced-fields")
                             .gap_3()
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.xs)
-                                            .text_color(palette.text_secondary)
-                                            .child(tr(locale, "Scope", "作用范围")),
-                                    )
-                                    .child(schedule_choices(
-                                        "sched-scope-seg",
-                                        vec![
-                                            SegmentedOption {
-                                                id: "sched-scope-thread".into(),
-                                                label: ScheduleScope::ActiveThread
-                                                    .label_for(locale)
-                                                    .into(),
-                                                icon: None,
-                                            },
-                                            SegmentedOption {
-                                                id: "sched-scope-proj".into(),
-                                                label: ScheduleScope::ActiveProject
-                                                    .label_for(locale)
-                                                    .into(),
-                                                icon: None,
-                                            },
-                                        ],
-                                        scope_idx,
-                                        ControlSize::Compact,
-                                        palette,
-                                        move |idx, _, cx| {
-                                            st_scope.update(cx, |s, cx| {
-                                                s.store.schedule_draft.scope = if idx == 0 {
-                                                    ScheduleScope::ActiveThread
-                                                } else {
-                                                    ScheduleScope::ActiveProject
-                                                };
-                                                cx.notify();
-                                            });
-                                        },
-                                    )),
-                            )
                             // Title + MaxRuns + WorkMode row
                             .child(
                                 h_flex()
@@ -649,10 +843,24 @@ pub fn render_schedules_page(
             } else {
                 tr(locale, "Paused", "已暂停")
             };
+            let bound_thread = bound_thread_titles.get(&sched.id).cloned();
+            let session_meta = match (&bound_thread, sched.effective_session_mode()) {
+                (Some((_, th_title)), _) => match locale {
+                    Locale::ZhCn => format!("持久会话：{th_title}"),
+                    Locale::EnUs => format!("Thread: {th_title}"),
+                },
+                (None, ScheduleSessionMode::NewThreadEachRun) => {
+                    tr(locale, "New thread each run", "每次新建会话").to_owned()
+                }
+                (None, ScheduleSessionMode::ReuseThread) => {
+                    tr(locale, "Unbound thread", "未绑定会话").to_owned()
+                }
+            };
+            let trig_with_session = format!("{trig_lbl} · {session_meta}");
             let next_meta = if sched.enabled {
-                format!("{trig_lbl} · {next_lbl} · {status_label}")
+                format!("{trig_with_session} · {next_lbl} · {status_label}")
             } else {
-                format!("{trig_lbl} · {next_lbl}")
+                format!("{trig_with_session} · {next_lbl}")
             };
             let confirming = delete_target.as_deref() == Some(sched.id.as_str());
             let menu_state = app_state.clone();
@@ -664,6 +872,10 @@ pub fn render_schedules_page(
                 title: sched.title.clone(),
             };
             let history_state = app_state.clone();
+            let open_thread_state = app_state.clone();
+            let open_thread_menu_state = app_state.clone();
+            let open_tid_btn = bound_thread.as_ref().map(|(tid, _)| tid.clone());
+            let open_tid_menu = open_tid_btn.clone();
 
             h_flex()
                 .id(ElementId::Name(format!("sched-row-{}", sched.id).into()))
@@ -694,7 +906,7 @@ pub fn render_schedules_page(
                                 .truncate()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
-                                .child(if wide { trig_lbl.clone() } else { next_meta }),
+                                .child(if wide { trig_with_session } else { next_meta }),
                         )
                         .when_some(sched.last_error.clone(), |col, error| {
                             col.child(
@@ -733,6 +945,24 @@ pub fn render_schedules_page(
                         .when(wide, |actions| actions.w(actions_width).justify_end())
                         .when(!confirming, |actions| {
                             actions
+                                .when_some(open_tid_btn.clone(), |row, target_tid| {
+                                    let st_open = open_thread_state.clone();
+                                    row.child(
+                                        action_button(
+                                            format!("sched-row-open-thread-{menu_id}"),
+                                            tr(locale, "Open chat", "打开会话"),
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_open.update(cx, |state, cx| {
+                                                state.store.open_schedule_thread(&target_tid);
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                })
                                 .when(has_history, |row| {
                                     row.child(
                                         action_button(
@@ -791,11 +1021,26 @@ pub fn render_schedules_page(
                                             let tid = sid_t.clone();
                                             let eid = sid_e.clone();
                                             let did = sid_d.clone();
-                                            let menu = ContextMenuBuilder::new(format!(
+                                            let mut menu = ContextMenuBuilder::new(format!(
                                                 "schedule-actions-{menu_id}"
-                                            ))
-                                            .item(
-                                                "schedule-edit",
+                                            ));
+                                            if let Some(target_tid) = open_tid_menu.clone() {
+                                                let st_open = open_thread_menu_state.clone();
+                                                menu = menu.item(
+                                                    "schedule-open-thread",
+                                                    tr(locale, "Open conversation", "打开会话"),
+                                                    None,
+                                                    move |_, cx| {
+                                                        st_open.update(cx, |s, cx| {
+                                                            s.store.open_schedule_thread(&target_tid);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                );
+                                            }
+                                            let menu = menu
+                                                .item(
+                                                    "schedule-edit",
                                                 tr(locale, "Edit…", "编辑…"),
                                                 None,
                                                 move |_, cx| {

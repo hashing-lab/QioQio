@@ -104,10 +104,42 @@ pub struct SessionCompactionRecord {
     pub timestamp: String,
 }
 
+/// Compact tool call/result projected from an external/headless turn in `events.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionProjectedToolEntry {
+    pub call_id: String,
+    pub tool_name: String,
+    pub kind: crate::domain::ToolKind,
+    pub target: String,
+    pub summary: String,
+    pub detail_output: String,
+    pub is_error: bool,
+    pub duration_ms: u64,
+}
+
+/// Complete user->assistant turn projected read-only from `<session_dir>/events.jsonl` active lineage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionProjectedTurn {
+    pub user_event_id: String,
+    pub last_event_id: String,
+    pub user_text: String,
+    pub user_timestamp: String,
+    pub user_timestamp_ms: i64,
+    pub assistant_markdown: String,
+    pub thinking_text: Option<String>,
+    pub model_id: Option<String>,
+    pub tools: Vec<SessionProjectedToolEntry>,
+    pub last_timestamp_ms: i64,
+    pub last_timestamp_hhmm: String,
+}
+
 /// Read-only authoritative runtime projection recovered from `<session_dir>/events.jsonl` active lineage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionLineageProjection {
+    pub head_event_id: Option<String>,
+    pub lineage_event_ids: Vec<String>,
     pub compactions: Vec<SessionCompactionRecord>,
+    pub turns: Vec<SessionProjectedTurn>,
     pub active_context_tokens_est: Option<u64>,
     /// Prompt input tokens from the single latest model request in active lineage.
     pub last_request_input_tokens: Option<u64>,
@@ -134,10 +166,183 @@ pub fn read_session_lineage_projection(
     if lineage.is_empty() {
         return Some(SessionLineageProjection::default());
     }
+    let head_event_id = lineage.last().map(|env| env.id.as_str().to_owned());
+    let lineage_event_ids: Vec<String> = lineage
+        .iter()
+        .map(|env| env.id.as_str().to_owned())
+        .collect();
     let mut active: Vec<qioqio_core::ChatMessage> = Vec::new();
     let mut compactions = Vec::new();
+    let mut turns: Vec<SessionProjectedTurn> = Vec::new();
+    let mut current_turn: Option<SessionProjectedTurn> = None;
+    let flush_turn = |slot: &mut Option<SessionProjectedTurn>, out: &mut Vec<SessionProjectedTurn>| {
+        if let Some(turn) = slot.take()
+            && (!turn.assistant_markdown.trim().is_empty()
+                || !turn.tools.is_empty()
+                || turn.thinking_text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        {
+            out.push(turn);
+        }
+    };
     for (idx, env) in lineage.iter().enumerate() {
         match &env.payload {
+            qioqio_core::EventPayload::UserInput { content, .. } => {
+                flush_turn(&mut current_turn, &mut turns);
+                let ts_ms = env.timestamp.timestamp_millis();
+                current_turn = Some(SessionProjectedTurn {
+                    user_event_id: env.id.as_str().to_owned(),
+                    last_event_id: env.id.as_str().to_owned(),
+                    user_text: content.clone(),
+                    user_timestamp: env
+                        .timestamp
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    user_timestamp_ms: ts_ms,
+                    assistant_markdown: String::new(),
+                    thinking_text: None,
+                    model_id: None,
+                    tools: Vec::new(),
+                    last_timestamp_ms: ts_ms,
+                    last_timestamp_hhmm: env
+                        .timestamp
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string(),
+                });
+                push_active_msg_from_event(&env.payload, &mut active);
+            }
+            qioqio_core::EventPayload::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                if let Some(turn) = current_turn.as_mut() {
+                    let target = extract_projected_tool_target(arguments);
+                    let cid = call_id.as_str().to_owned();
+                    if !turn.tools.iter().any(|t| t.call_id == cid) {
+                        turn.tools.push(SessionProjectedToolEntry {
+                            call_id: cid,
+                            tool_name: tool_name.clone(),
+                            kind: super::decode::tool_kind_from_name(tool_name),
+                            target,
+                            summary: String::new(),
+                            detail_output: String::new(),
+                            is_error: false,
+                            duration_ms: 0,
+                        });
+                    }
+                    turn.last_event_id = env.id.as_str().to_owned();
+                    turn.last_timestamp_ms = env.timestamp.timestamp_millis();
+                    turn.last_timestamp_hhmm = env
+                        .timestamp
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string();
+                }
+                push_active_msg_from_event(&env.payload, &mut active);
+            }
+            qioqio_core::EventPayload::ToolResult {
+                call_id,
+                tool_name,
+                output,
+                duration_ms,
+            } => {
+                if let Some(turn) = current_turn.as_mut() {
+                    let cid = call_id.as_str();
+                    let detail: String = output.content.chars().take(8192).collect();
+                    let summary = output
+                        .content
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(|l| l.chars().take(160).collect::<String>())
+                        .unwrap_or_default();
+                    if let Some(existing) = turn.tools.iter_mut().find(|t| t.call_id == cid) {
+                        existing.is_error = output.is_error;
+                        existing.duration_ms = *duration_ms;
+                        existing.summary = summary;
+                        existing.detail_output = detail;
+                    } else {
+                        turn.tools.push(SessionProjectedToolEntry {
+                            call_id: cid.to_owned(),
+                            tool_name: tool_name.clone(),
+                            kind: super::decode::tool_kind_from_name(tool_name),
+                            target: String::new(),
+                            summary,
+                            detail_output: detail,
+                            is_error: output.is_error,
+                            duration_ms: *duration_ms,
+                        });
+                    }
+                    turn.last_event_id = env.id.as_str().to_owned();
+                    turn.last_timestamp_ms = env.timestamp.timestamp_millis();
+                    turn.last_timestamp_hhmm = env
+                        .timestamp
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string();
+                }
+                push_active_msg_from_event(&env.payload, &mut active);
+            }
+            qioqio_core::EventPayload::ModelResponse {
+                model,
+                content,
+                reasoning_content,
+                ..
+            } => {
+                if let Some(turn) = current_turn.as_mut() {
+                    if !model.trim().is_empty() {
+                        turn.model_id = Some(model.clone());
+                    }
+                    if let Some(think) = reasoning_content
+                        && !think.trim().is_empty()
+                    {
+                        match turn.thinking_text.as_mut() {
+                            Some(buf) => {
+                                buf.push_str("\n\n");
+                                buf.push_str(think.trim());
+                            }
+                            None => turn.thinking_text = Some(think.trim().to_owned()),
+                        }
+                    }
+                    if !content.trim().is_empty() {
+                        if !turn.assistant_markdown.is_empty() {
+                            turn.assistant_markdown.push_str("\n\n");
+                        }
+                        turn.assistant_markdown.push_str(content.trim());
+                    }
+                    turn.last_event_id = env.id.as_str().to_owned();
+                    turn.last_timestamp_ms = env.timestamp.timestamp_millis();
+                    turn.last_timestamp_hhmm = env
+                        .timestamp
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string();
+                }
+                push_active_msg_from_event(&env.payload, &mut active);
+            }
+            qioqio_core::EventPayload::ExternalAgentOutput {
+                stream,
+                content,
+                is_final: true,
+                ..
+            } if stream == "stdout" => {
+                if let Some(turn) = current_turn.as_mut()
+                    && !content.trim().is_empty()
+                {
+                    if !turn.assistant_markdown.is_empty() {
+                        turn.assistant_markdown.push_str("\n\n");
+                    }
+                    turn.assistant_markdown.push_str(content.trim());
+                    turn.last_event_id = env.id.as_str().to_owned();
+                    turn.last_timestamp_ms = env.timestamp.timestamp_millis();
+                    turn.last_timestamp_hhmm = env
+                        .timestamp
+                        .with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string();
+                }
+                push_active_msg_from_event(&env.payload, &mut active);
+            }
             qioqio_core::EventPayload::CompactionCheckpoint {
                 summary,
                 pruned_up_to,
@@ -145,6 +350,7 @@ pub fn read_session_lineage_projection(
                 request_id,
                 ..
             } => {
+                flush_turn(&mut current_turn, &mut turns);
                 let before_messages = active.len();
                 let before_estimated_tokens = (!active.is_empty())
                     .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
@@ -180,6 +386,7 @@ pub fn read_session_lineage_projection(
             other => push_active_msg_from_event(other, &mut active),
         }
     }
+    flush_turn(&mut current_turn, &mut turns);
     let active_context_tokens_est = (!active.is_empty())
         .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
     let last_request_input_tokens = lineage.iter().rev().find_map(|env| match &env.payload {
@@ -203,11 +410,26 @@ pub fn read_session_lineage_projection(
         .sum();
     let last_turn_input_tokens = (turn_input_sum > 0).then_some(turn_input_sum);
     Some(SessionLineageProjection {
+        head_event_id,
+        lineage_event_ids,
         compactions,
+        turns,
         active_context_tokens_est,
         last_request_input_tokens,
         last_turn_input_tokens,
     })
+}
+
+fn extract_projected_tool_target(args: &Value) -> String {
+    for key in ["path", "file_path", "command", "query", "pattern", "url", "target"] {
+        if let Some(val) = args.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(96).collect();
+            }
+        }
+    }
+    String::new()
 }
 
 /// Estimates active model-context tokens from `<session_dir>/events.jsonl` lineage,

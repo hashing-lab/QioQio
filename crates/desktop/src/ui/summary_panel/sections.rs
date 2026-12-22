@@ -296,7 +296,7 @@ pub(super) fn render_schedule_section(
         .tooltip(move |window, cx| Tooltip::new(add_tip).build(window, cx))
         .on_click(move |_, _, cx| {
             st_add.update(cx, |s, cx| {
-                s.store.open_schedule_editor(None);
+                s.store.open_schedule_editor_for_active_thread();
                 s.refresh_schedules_from_daemon(cx);
                 cx.notify();
             });

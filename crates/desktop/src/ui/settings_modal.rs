@@ -798,6 +798,9 @@ fn render_settings_tab_body(
                                     st.update(cx, |s, cx| {
                                         s.store.config.default_model_id = id.clone();
                                         s.store.set_active_model(&id);
+                                        if let Some(tid) = s.store.active_thread_id.clone() {
+                                            s.sync_bound_schedules_from_thread(&tid, cx);
+                                        }
                                         cx.notify();
                                     });
                                 })

@@ -14,6 +14,7 @@ fn sample_create_req(id: Option<&str>, trigger: ScheduleTrigger) -> CreateSchedu
         project_root: None,
         thread_id: Some("thr-1".into()),
         session_dir: None,
+        session_mode: None,
         title: "Run tests".into(),
         prompt: "Run cargo test".into(),
         trigger,
@@ -466,4 +467,102 @@ async fn webhook_delivery_posts_completion_payload() {
     assert!(received.contains("schedule.completed"));
     assert!(received.contains("sched-hook"));
     assert!(received.contains("All green"));
+}
+
+#[test]
+fn session_mode_reuse_mints_dedicated_thread_and_new_clears_binding() {
+    use qioqio_contract::{ScheduleSessionMode, UpdateScheduleRequest};
+
+    let store = ScheduleStore::in_memory();
+    let now = 1_800_000_000_000i64;
+
+    let mut req = sample_create_req(
+        Some("sched-dedicated"),
+        ScheduleTrigger::Interval { every_secs: 120 },
+    );
+    req.thread_id = None;
+    req.session_mode = Some(ScheduleSessionMode::ReuseThread);
+    let created = store.create(req, now).unwrap();
+    assert_eq!(created.effective_session_mode(), ScheduleSessionMode::ReuseThread);
+    let minted_tid = created.thread_id.clone().expect("auto-minted dedicated thread id");
+    assert!(minted_tid.starts_with("th-sched-"));
+
+    // Switching to NewThreadEachRun clears thread_id & session_dir.
+    let switched = store
+        .update(
+            &created.id,
+            UpdateScheduleRequest {
+                session_mode: Some(ScheduleSessionMode::NewThreadEachRun),
+                ..UpdateScheduleRequest::default()
+            },
+            now + 1000,
+        )
+        .unwrap();
+    assert_eq!(switched.effective_session_mode(), ScheduleSessionMode::NewThreadEachRun);
+    assert!(switched.thread_id.is_none());
+    assert!(switched.session_dir.is_none());
+
+    // Explicitly clearing thread_id while keeping ReuseThread (e.g. thread deleted) does NOT re-mint.
+    let re_bound = store
+        .update(
+            &created.id,
+            UpdateScheduleRequest {
+                session_mode: Some(ScheduleSessionMode::ReuseThread),
+                thread_id: Some(Some("thr-existing".into())),
+                ..UpdateScheduleRequest::default()
+            },
+            now + 2000,
+        )
+        .unwrap();
+    assert_eq!(re_bound.thread_id.as_deref(), Some("thr-existing"));
+    let cleared = store
+        .update(
+            &created.id,
+            UpdateScheduleRequest {
+                enabled: Some(false),
+                thread_id: Some(None),
+                session_dir: Some(None),
+                ..UpdateScheduleRequest::default()
+            },
+            now + 3000,
+        )
+        .unwrap();
+    assert!(!cleared.enabled);
+    assert!(cleared.thread_id.is_none());
+}
+
+#[test]
+fn headless_jsonl_context_estimator_respects_latest_compaction_checkpoint() {
+    let dir = std::env::temp_dir().join(format!("qioqio-sched-est-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("events.jsonl");
+    let big_reply = "x".repeat(4000);
+    let content = format!(
+        "{}\n{}\n{}\n{}\n",
+        serde_json::json!({
+            "id": "e1",
+            "payload": { "type": "user_input", "content": "first turn" }
+        }),
+        serde_json::json!({
+            "id": "e2",
+            "payload": {
+                "type": "model_response",
+                "content": big_reply,
+                "usage": { "input_tokens": 50000, "output_tokens": 2000 }
+            }
+        }),
+        serde_json::json!({
+            "id": "e3",
+            "payload": { "type": "compaction_checkpoint", "summary": "compact summary", "kept_messages": [] }
+        }),
+        serde_json::json!({
+            "id": "e4",
+            "payload": { "type": "user_input", "content": "next turn" }
+        }),
+    );
+    std::fs::write(&log, content).unwrap();
+    let est = super::runner::estimate_active_context_tokens_from_jsonl(&log).expect("estimate");
+    // Must reflect only post-compaction payload (~<100 tokens), NOT the pre-compaction 1000+ tokens.
+    assert!(est < 100, "expected post-compaction estimate < 100, got {est}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

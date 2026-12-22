@@ -109,6 +109,7 @@ pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
             webhook_url,
             project,
             thread,
+            session_mode,
             disabled,
         } => {
             let trimmed_prompt = prompt.trim();
@@ -157,6 +158,14 @@ pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
             if let Some(t) = thread {
                 map.insert("thread_id".into(), json!(t));
             }
+            if let Some(sm) = session_mode {
+                let parsed = qioqio_contract::ScheduleSessionMode::parse_loose(&sm)
+                    .ok_or_else(|| anyhow::anyhow!("invalid --session-mode '{sm}' (expected reuse or new)"))?;
+                map.insert("session_mode".into(), json!(parsed.as_str()));
+                if parsed == qioqio_contract::ScheduleSessionMode::ReuseThread && !map.contains_key("thread_id") {
+                    map.insert("dedicated_thread".into(), json!(true));
+                }
+            }
         }
         ScheduleSubcommand::Update {
             id,
@@ -174,6 +183,8 @@ pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
             provider,
             profile,
             executor,
+            thread,
+            session_mode,
         } => {
             map.insert("action".into(), json!("update"));
             map.insert("id".into(), json!(id));
@@ -207,6 +218,14 @@ pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
             }
             if let Some(v) = executor {
                 map.insert("executor".into(), json!(v));
+            }
+            if let Some(v) = thread {
+                map.insert("thread_id".into(), json!(v));
+            }
+            if let Some(sm) = session_mode {
+                let parsed = qioqio_contract::ScheduleSessionMode::parse_loose(&sm)
+                    .ok_or_else(|| anyhow::anyhow!("invalid --session-mode '{sm}' (expected reuse or new)"))?;
+                map.insert("session_mode".into(), json!(parsed.as_str()));
             }
         }
         ScheduleSubcommand::Pause { id } => {

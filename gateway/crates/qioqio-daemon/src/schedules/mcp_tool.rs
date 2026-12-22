@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use qioqio_contract::{
-    CreateScheduleRequest, ScheduleTrigger, ScheduleWorkMode, UpdateScheduleRequest,
-    parse_datetime_or_delay_ms, parse_relative_delay_secs,
+    CreateScheduleRequest, ScheduleSessionMode, ScheduleTrigger, ScheduleWorkMode,
+    UpdateScheduleRequest, parse_datetime_or_delay_ms, parse_relative_delay_secs,
 };
 use serde_json::{Value, json};
 
@@ -72,6 +72,11 @@ impl ToolHandler for ScheduleManageToolHandler {
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or(ctx.default_workspace);
+                    let session_mode = args
+                        .get("sessionMode")
+                        .or_else(|| args.get("session_mode"))
+                        .and_then(Value::as_str)
+                        .and_then(ScheduleSessionMode::parse_loose);
                     let req = CreateScheduleRequest {
                         id: None,
                         project_id: args
@@ -88,6 +93,7 @@ impl ToolHandler for ScheduleManageToolHandler {
                             .get("sessionDir")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
+                        session_mode,
                         title,
                         prompt,
                         trigger,
@@ -159,6 +165,11 @@ impl ToolHandler for ScheduleManageToolHandler {
                         enabled,
                         tz_offset_secs: explicit_tz,
                         max_runs: args.get("maxRuns").map(Value::as_u64),
+                        session_mode: args
+                            .get("sessionMode")
+                            .or_else(|| args.get("session_mode"))
+                            .and_then(Value::as_str)
+                            .and_then(ScheduleSessionMode::parse_loose),
                         model: args.get("model").map(|v| v.as_str().map(str::to_owned)),
                         provider: args.get("provider").map(|v| v.as_str().map(str::to_owned)),
                         profile: args.get("profile").map(|v| v.as_str().map(str::to_owned)),

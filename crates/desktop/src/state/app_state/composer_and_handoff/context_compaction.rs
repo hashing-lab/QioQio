@@ -124,6 +124,144 @@ impl DesktopStore {
             next_timeline.push(item.clone());
         }
 
+        let mut next_thread = prev_thread.clone();
+
+        // Backfill external/background turns written to `events.jsonl` while Desktop was offline
+        // (e.g. `qioqiod` headless scheduled runs), strictly preserving existing timeline items.
+        let existing_user_count = next_timeline
+            .iter()
+            .filter(|item| matches!(item, TimelineItem::UserMessage { .. }))
+            .count();
+        let existing_ids: std::collections::HashSet<String> = next_timeline
+            .iter()
+            .map(|item| item.id().to_owned())
+            .collect();
+        let watermark_pos = prev_thread
+            .synced_event_head_id
+            .as_deref()
+            .and_then(|wm| proj.lineage_event_ids.iter().position(|eid| eid == wm));
+        let event_pos: std::collections::HashMap<&str, usize> = proj
+            .lineage_event_ids
+            .iter()
+            .enumerate()
+            .map(|(i, eid)| (eid.as_str(), i))
+            .collect();
+
+        let turns_to_backfill: Vec<&crate::state::live_turn::SessionProjectedTurn> =
+            if proj.turns.len() <= existing_user_count {
+                Vec::new()
+            } else if let Some(wm_idx) = watermark_pos {
+                proj.turns
+                    .iter()
+                    .filter(|turn| {
+                        event_pos
+                            .get(turn.user_event_id.as_str())
+                            .is_some_and(|&pos| pos > wm_idx)
+                    })
+                    .collect()
+            } else if prev_thread.synced_event_head_id.is_none() {
+                proj.turns.iter().skip(existing_user_count).collect()
+            } else {
+                // Watermark was rolled back off the active lineage; do not duplicate prior turns.
+                Vec::new()
+            };
+
+        let mut backfilled_any = false;
+        for turn in turns_to_backfill {
+            let user_item_id = format!("ext-u-{}", turn.user_event_id);
+            let asst_item_id = format!("ext-a-{}", turn.user_event_id);
+            if existing_ids.contains(&user_item_id) || existing_ids.contains(&asst_item_id) {
+                continue;
+            }
+            next_timeline.push(TimelineItem::UserMessage {
+                id: user_item_id,
+                text: turn.user_text.clone(),
+                chips: Vec::new(),
+                timestamp: turn.user_timestamp.clone(),
+                target_member_handles: Vec::new(),
+            });
+            let thinking = turn.thinking_text.as_ref().map(|text| ThinkingBlock {
+                text: text.clone(),
+                duration_ms: 0,
+                expanded: false,
+                is_active: false,
+            });
+            let work_log: Vec<WorkLogEntry> = turn
+                .tools
+                .iter()
+                .map(|tool| WorkLogEntry {
+                    id: format!("ext-tool-{}", tool.call_id),
+                    kind: tool.kind,
+                    status: if tool.is_error {
+                        ToolStatus::Failed
+                    } else {
+                        ToolStatus::Success
+                    },
+                    title: tool.tool_name.clone(),
+                    target: tool.target.clone(),
+                    duration_ms: tool.duration_ms,
+                    summary: tool.summary.clone(),
+                    detail_output: tool.detail_output.clone(),
+                    expanded: false,
+                    diff_stats: None,
+                    delegated_agent: None,
+                })
+                .collect();
+            let mut segments = Vec::new();
+            if let Some(ref tb) = thinking {
+                segments.push(TurnSegment::Thinking(tb.clone()));
+            }
+            if !work_log.is_empty() {
+                segments.push(TurnSegment::ToolGroup {
+                    id: format!("ext-tg-{}", turn.user_event_id),
+                    entry_ids: work_log.iter().map(|e| e.id.clone()).collect(),
+                    collapsed: true,
+                });
+            }
+            if !turn.assistant_markdown.is_empty() {
+                segments.push(TurnSegment::Markdown {
+                    id: format!("ext-md-{}", turn.user_event_id),
+                    text: turn.assistant_markdown.clone(),
+                });
+            }
+            next_timeline.push(TimelineItem::AssistantTurn {
+                id: asst_item_id,
+                model_id: turn
+                    .model_id
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| next_thread.model_id.clone()),
+                agent_backend: Some(next_thread.agent_backend),
+                participant: None,
+                task_worktree_id: None,
+                thinking,
+                work_log,
+                work_log_collapsed: true,
+                segments,
+                markdown: turn.assistant_markdown.clone(),
+                is_streaming: false,
+                duration_ms: turn
+                    .last_timestamp_ms
+                    .saturating_sub(turn.user_timestamp_ms)
+                    .max(0) as u64,
+                tokens_in: 0,
+                tokens_out: 0,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            });
+            if turn.last_timestamp_ms > next_thread.last_activity_ms {
+                next_thread.last_activity_ms = turn.last_timestamp_ms;
+                next_thread.updated_at = turn.last_timestamp_hhmm.clone();
+            }
+            backfilled_any = true;
+        }
+        if backfilled_any && self.active_thread_id.as_deref() != Some(thread_id) {
+            next_thread.unread = true;
+        }
+        if proj.head_event_id.is_some() {
+            next_thread.synced_event_head_id = proj.head_event_id.clone();
+        }
+
         for rec in &proj.compactions {
             let card = TimelineItem::ContextCompaction {
                 id: format!("compact-{}", rec.checkpoint_event_id),
@@ -139,7 +277,6 @@ impl DesktopStore {
             Self::upsert_compaction_card_in_slice(&mut next_timeline, card);
         }
 
-        let mut next_thread = prev_thread.clone();
         if let Some(est) = proj.active_context_tokens_est {
             next_thread.active_context_tokens_est = Some(est);
         }

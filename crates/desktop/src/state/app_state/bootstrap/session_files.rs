@@ -4,27 +4,14 @@ impl DesktopStore {
     /// Returns the persistent per-thread Harness session directory for `tid`.
     #[must_use]
     pub fn thread_session_dir(&self, tid: &str) -> PathBuf {
-        let safe_tid: String = tid
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe_tid = crate::domain::sanitize_schedule_thread_dir_name(tid);
         let base = self
             .config_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(DesktopConfig::desktop_home_dir);
-        base.join("sessions").join(if safe_tid.is_empty() {
-            "default"
-        } else {
-            &safe_tid
-        })
+        base.join("sessions").join(safe_tid)
     }
 
     /// Returns the persistent per-thread Harness session directory (`<desktop_home>/sessions/<tid>`).

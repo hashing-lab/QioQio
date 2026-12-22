@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use qioqio_contract::{
     ClientLeaseRequest, ClientLeaseResponse, CreateScheduleRequest, MAX_CONCURRENT_SCHEDULE_RUNS,
     MAX_SCHEDULE_RETRIES, MAX_SCHEDULED_TASKS, MISSED_RUN_GRACE_MS, ReportScheduleRunRequest,
-    STALE_RUNNING_TIMEOUT_MS, ScheduleRunOrigin, ScheduleRunRecord, ScheduleRunStatus, ScheduleTrigger, ScheduledTask,
-    SchedulesSnapshot, UpdateScheduleRequest, compute_next_run_ms, compute_retry_backoff_ms,
-    validate_webhook_url,
+    STALE_RUNNING_TIMEOUT_MS, ScheduleRunOrigin, ScheduleRunRecord, ScheduleRunStatus,
+    ScheduleSessionMode, ScheduleTrigger, ScheduledTask, SchedulesSnapshot, UpdateScheduleRequest,
+    compute_next_run_ms, compute_retry_backoff_ms, validate_webhook_url,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, Semaphore};
@@ -356,12 +356,33 @@ impl ScheduleStore {
         };
         let enabled = req.enabled && next_run_at_ms.is_some();
 
+        let mut thread_id = clean_opt(req.thread_id);
+        let mut session_dir = clean_opt(req.session_dir);
+        let session_mode = req.session_mode.or_else(|| {
+            if thread_id.is_some() {
+                Some(ScheduleSessionMode::ReuseThread)
+            } else {
+                Some(ScheduleSessionMode::NewThreadEachRun)
+            }
+        });
+        match session_mode {
+            Some(ScheduleSessionMode::NewThreadEachRun) => {
+                thread_id = None;
+                session_dir = None;
+            }
+            Some(ScheduleSessionMode::ReuseThread) if thread_id.is_none() => {
+                thread_id = Some(format!("th-sched-{}", &Uuid::new_v4().to_string()[..8]));
+            }
+            Some(ScheduleSessionMode::ReuseThread) | None => {}
+        }
+
         let task = ScheduledTask {
             id,
             project_id: req.project_id.trim().to_owned(),
             project_root: clean_opt(req.project_root),
-            thread_id: clean_opt(req.thread_id),
-            session_dir: clean_opt(req.session_dir),
+            thread_id,
+            session_dir,
+            session_mode,
             title: title.to_owned(),
             prompt: prompt.to_owned(),
             trigger: req.trigger,
@@ -460,6 +481,7 @@ impl ScheduleStore {
         if let Some(max_runs) = req.max_runs {
             task.max_runs = max_runs.filter(|&m| m > 0);
         }
+        let explicit_clear_thread = matches!(req.thread_id.as_ref(), Some(None));
         if let Some(thread_id) = req.thread_id {
             task.thread_id = clean_opt(thread_id);
         }
@@ -468,6 +490,21 @@ impl ScheduleStore {
         }
         if let Some(session_dir) = req.session_dir {
             task.session_dir = clean_opt(session_dir);
+        }
+        if let Some(mode) = req.session_mode {
+            task.session_mode = Some(mode);
+            match mode {
+                ScheduleSessionMode::NewThreadEachRun => {
+                    task.thread_id = None;
+                    task.session_dir = None;
+                }
+                ScheduleSessionMode::ReuseThread => {
+                    if task.thread_id.is_none() && !explicit_clear_thread {
+                        task.thread_id =
+                            Some(format!("th-sched-{}", &Uuid::new_v4().to_string()[..8]));
+                    }
+                }
+            }
         }
         if let Some(model) = req.model {
             task.model = clean_opt(model);

@@ -61,6 +61,9 @@ impl AppState {
                     if let Some(backend) = AgentBackend::from_alias(arg) {
                         if self.store.request_agent_backend_switch(backend) {
                             self.probe_acp_models_for_backend(backend, false, cx);
+                            if let Some(tid) = self.store.active_thread_id.clone() {
+                                self.sync_bound_schedules_from_thread(&tid, cx);
+                            }
                         }
                     } else {
                         self.store.push_toast(

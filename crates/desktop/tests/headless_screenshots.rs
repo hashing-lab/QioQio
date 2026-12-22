@@ -1038,6 +1038,7 @@ fn capture_headless_showcase_screenshots() {
                 project_root: None,
                 thread_id: Some(tid.clone()),
                 session_dir: None,
+                session_mode: None,
                 title: "每 30 分钟巡检构建与测试".into(),
                 prompt: "运行 cargo test 并汇总潜在回归".into(),
                 trigger: ScheduleTrigger::Interval { every_secs: 1800 },
@@ -1068,6 +1069,7 @@ fn capture_headless_showcase_screenshots() {
                 project_root: None,
                 thread_id: None,
                 session_dir: None,
+                session_mode: None,
                 title: "工作日早 09:00 依赖安全审计".into(),
                 prompt: "检查依赖更新并生成简报".into(),
                 trigger: ScheduleTrigger::Cron {
@@ -1100,6 +1102,7 @@ fn capture_headless_showcase_screenshots() {
                 project_root: None,
                 thread_id: Some(tid),
                 session_dir: None,
+                session_mode: None,
                 title: "每 2 小时同步远端分支差异".into(),
                 prompt: "检查上游主分支变更并汇总冲突风险".into(),
                 trigger: ScheduleTrigger::Interval { every_secs: 7200 },

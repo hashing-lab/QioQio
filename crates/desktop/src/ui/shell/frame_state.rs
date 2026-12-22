@@ -594,7 +594,8 @@ impl DesktopShell {
             let store = &self.app_state.read(cx).store;
             let has_seed = store.primary_mode == crate::state::PrimaryMode::Schedules
                 && store.schedule_page == crate::state::app_state::SchedulePage::Editor
-                && (store.schedule_draft.seed_title.is_some()
+                && (store.schedule_draft.seed_nl.is_some()
+                    || store.schedule_draft.seed_title.is_some()
                     || store.schedule_draft.seed_trigger.is_some()
                     || store.schedule_draft.seed_prompt.is_some()
                     || store.schedule_draft.seed_max_runs.is_some());
@@ -651,14 +652,19 @@ impl DesktopShell {
             self.last_summary_quick_add = summary_qadd_now;
         }
         if sched_seeds {
-            let (st_t, st_tr, st_p, st_mr) = self.app_state.update(cx, |s, _| {
+            let (st_nl, st_t, st_tr, st_p, st_mr) = self.app_state.update(cx, |s, _| {
                 (
+                    s.store.schedule_draft.seed_nl.take(),
                     s.store.schedule_draft.seed_title.take(),
                     s.store.schedule_draft.seed_trigger.take(),
                     s.store.schedule_draft.seed_prompt.take(),
                     s.store.schedule_draft.seed_max_runs.take(),
                 )
             });
+            if let Some(v) = st_nl {
+                self.schedule_nl_input
+                    .update(cx, |i, cx| i.set_value(v, window, cx));
+            }
             if let Some(v) = st_t {
                 self.schedule_title_input
                     .update(cx, |i, cx| i.set_value(v, window, cx));
@@ -1057,6 +1063,17 @@ impl DesktopShell {
         self.summary_quick_add_input.update(cx, |i, cx| {
             i.set_placeholder(
                 tr(locale, "Add item and press Enter...", "输入内容并回车添加…"),
+                window,
+                cx,
+            );
+        });
+        self.schedule_nl_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Describe in plain language, e.g. Every weekday at 9am check build status...",
+                    "一句话描述定时任务，例如：每个工作日早 9 点只读巡检构建状态…",
+                ),
                 window,
                 cx,
             );

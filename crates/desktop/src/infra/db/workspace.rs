@@ -67,8 +67,8 @@ impl DesktopDb {
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                     pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
                     module_overrides_json, module_option_overrides_json, scenario_id,
-                    room_config_json, title_source
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)",
+                    room_config_json, title_source, synced_event_head_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
                 params![
                     thread.id,
                     thread.project_id,
@@ -101,6 +101,7 @@ impl DesktopDb {
                     thread.scenario_id,
                     encode_room_config(thread.room_config.as_ref())?,
                     thread.title_source.as_db_str(),
+                    thread.synced_event_head_id,
                 ],
             )?;
         }
@@ -197,7 +198,7 @@ impl DesktopDb {
                     last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                     pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
                     module_overrides_json, module_option_overrides_json, scenario_id,
-                    room_config_json, title_source
+                    room_config_json, title_source, synced_event_head_id
              FROM threads ORDER BY sort_order ASC",
         )?;
         let mut threads = Vec::new();
@@ -217,6 +218,7 @@ impl DesktopDb {
                     row.get::<_, Option<String>>(27)?,
                     row.get::<_, String>(28)?,
                     row.get::<_, String>(29)?,
+                    row.get::<_, Option<String>>(30)?,
                 ),
                 (
                     row.get::<_, i64>(9)? as u64,
@@ -256,6 +258,7 @@ impl DesktopDb {
                     scenario_id_raw,
                     room_config_json,
                     title_source_raw,
+                    synced_event_head_id,
                 ),
                 (
                     context_used_tokens,
@@ -327,6 +330,7 @@ impl DesktopDb {
                 ),
                 scenario_id,
                 room_config: decode_room_config(&room_config_json),
+                synced_event_head_id,
             });
         }
 
@@ -426,8 +430,8 @@ impl DesktopDb {
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                 pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                module_overrides_json, module_option_overrides_json, scenario_id, room_config_json, title_source
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+                module_overrides_json, module_option_overrides_json, scenario_id, room_config_json, title_source, synced_event_head_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 title_source = excluded.title_source,
@@ -456,7 +460,8 @@ impl DesktopDb {
                 module_overrides_json = excluded.module_overrides_json,
                 module_option_overrides_json = excluded.module_option_overrides_json,
                 scenario_id = excluded.scenario_id,
-                room_config_json = excluded.room_config_json",
+                room_config_json = excluded.room_config_json,
+                synced_event_head_id = excluded.synced_event_head_id",
             params![
                 thread.id,
                 thread.project_id,
@@ -488,6 +493,7 @@ impl DesktopDb {
                 thread.scenario_id,
                 encode_room_config(thread.room_config.as_ref())?,
                 thread.title_source.as_db_str(),
+                thread.synced_event_head_id,
             ],
         )?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
@@ -545,8 +551,8 @@ impl DesktopDb {
                 updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
                 last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
                 pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                module_overrides_json, module_option_overrides_json, scenario_id, room_config_json, title_source
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
+                module_overrides_json, module_option_overrides_json, scenario_id, room_config_json, title_source, synced_event_head_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 title_source = excluded.title_source,
@@ -575,7 +581,8 @@ impl DesktopDb {
                 module_overrides_json = excluded.module_overrides_json,
                 module_option_overrides_json = excluded.module_option_overrides_json,
                 scenario_id = excluded.scenario_id,
-                room_config_json = excluded.room_config_json",
+                room_config_json = excluded.room_config_json,
+                synced_event_head_id = excluded.synced_event_head_id",
             params![
                 thread.id,
                 thread.project_id,
@@ -607,6 +614,7 @@ impl DesktopDb {
                 thread.scenario_id,
                 encode_room_config(thread.room_config.as_ref())?,
                 thread.title_source.as_db_str(),
+                thread.synced_event_head_id,
             ],
         )?;
         tx.execute(
