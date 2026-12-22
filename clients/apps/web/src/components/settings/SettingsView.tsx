@@ -86,6 +86,8 @@ export function SettingsView({
     { id: "runtime", label: t("Runtime", "运行"), tabs: ["system"] },
   ];
 
+  const preferenceControl = `flex h-8 min-w-0 items-center gap-2 rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 text-left hover:bg-[var(--qio-hover)] cursor-pointer ${shellIconFocus}`;
+
   return (
     <div className="flex-1 min-h-0 flex flex-col sm:flex-row bg-[var(--qio-canvas)] text-[var(--qio-text)] overflow-hidden">
       {/* Reused 264px Left Sidebar on Desktop, compact header strip on Mobile */}
@@ -142,7 +144,7 @@ export function SettingsView({
               const items = filteredNav.filter((item) => group.tabs.includes(item.id));
               if (!items.length) return null;
               return (
-                <section key={group.id} aria-label={group.label} className="space-y-0.5 pb-2">
+                <section key={group.id} aria-label={group.label} className="space-y-0.5 pb-1.5">
                   <h2 className="px-2.5 pb-0.5 pt-1 text-[length:var(--qio-font-micro)] font-medium text-[var(--qio-muted)]">
                     {group.label}
                   </h2>
@@ -233,8 +235,8 @@ export function SettingsView({
         <div key={tab} className={`flex-1 min-h-0 overflow-y-auto qio-scrollbar ${compact ? "p-4 sm:p-6" : "px-6 py-6 min-[1050px]:px-10"}`}>
           <div className={compact ? "max-w-[740px] mx-auto" : "max-w-[940px] mx-auto"}>
             {tab === "preferences" && (
-              <div className="space-y-5 text-[var(--qio-font-xs)]">
-                <section className="@container space-y-2.5">
+              <div className="w-full max-w-[640px] space-y-4 text-[var(--qio-font-xs)]">
+                <section className="@container space-y-2">
                   <div id={themeLabelId} className="font-semibold text-[var(--qio-text)]">
                     {t("Brand Theme", "主题配色")}
                   </div>
@@ -245,14 +247,14 @@ export function SettingsView({
                         type="button"
                         aria-pressed={theme === opt.id}
                         onClick={() => setTheme(opt.id)}
-                        className={`rounded-[var(--qio-radius-lg)] border p-2.5 text-left flex items-center gap-2 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
+                        className={`min-w-0 overflow-hidden rounded-[var(--qio-radius-lg)] border px-2.5 py-2 text-left flex items-center gap-2 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
                           theme === opt.id
-                            ? "border-[var(--qio-accent)] bg-[var(--qio-selection)] font-medium"
+                            ? "border-[var(--qio-line-subtle)] bg-[var(--qio-selection)] ring-1 ring-inset ring-[color-mix(in_srgb,var(--qio-accent)_32%,transparent)] font-medium"
                             : "border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)]"
                         }`}
                       >
                         <span
-                          className="w-5 h-5 rounded-full border border-[var(--qio-line)] shrink-0"
+                          className="size-5 shrink-0 overflow-hidden rounded-full border border-[var(--qio-line)]"
                           style={{ background: opt.swatch }}
                         />
                         <span className="min-w-0 flex-1 break-words">{t(opt.labelEn, opt.labelZh)}</span>
@@ -264,28 +266,27 @@ export function SettingsView({
                   </div>
                 </section>
 
-                <section className="space-y-2 pt-3 border-t border-[var(--qio-line-subtle)]">
-                  <div className="font-semibold text-[var(--qio-text)]">
-                    {t("Language & Layout", "语言与视口形态")}
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={toggleLocale}
-                      className="h-9 px-3.5 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)] inline-flex items-center gap-2 cursor-pointer"
-                    >
-                      <Globe className="w-4 h-4 text-[var(--qio-accent)]" />
-                      <span>{locale === "zh-CN" ? "简体中文 (切换 English)" : "English (切换中文)"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onCycleLayout}
-                      className="h-9 px-3.5 rounded-[10px] border border-[var(--qio-line)] bg-[var(--qio-surface)] hover:bg-[var(--qio-hover)] inline-flex items-center gap-2 cursor-pointer"
-                    >
-                      <Monitor className="w-4 h-4 text-[var(--qio-accent)]" />
-                      <span>{t("Toggle Desktop / Mobile View", "切换桌面 / 移动视图")}</span>
-                    </button>
-                  </div>
+                <section aria-label={t("Interface", "界面")} className="grid w-full max-w-[28rem] grid-cols-[minmax(0,1fr)_minmax(0,10rem)] items-center gap-x-3 gap-y-2 border-t border-[var(--qio-line-subtle)] pt-3">
+                  <span className="font-medium text-[var(--qio-text)]">{t("Language", "语言")}</span>
+                  <button
+                    type="button"
+                    onClick={toggleLocale}
+                    aria-label={locale === "zh-CN" ? "切换语言至 English" : "Switch language to 简体中文"}
+                    className={preferenceControl}
+                  >
+                    <Globe aria-hidden="true" className="size-3.5 shrink-0 text-[var(--qio-secondary)]" />
+                    <span className="min-w-0 truncate">{locale === "zh-CN" ? "简体中文" : "English"}</span>
+                  </button>
+                  <span className="font-medium text-[var(--qio-text)]">{t("Layout", "布局")}</span>
+                  <button
+                    type="button"
+                    onClick={onCycleLayout}
+                    aria-label={t("Toggle Desktop / Mobile View", "切换桌面 / 移动视图")}
+                    className={preferenceControl}
+                  >
+                    <Monitor aria-hidden="true" className="size-3.5 shrink-0 text-[var(--qio-secondary)]" />
+                    <span className="min-w-0 truncate">{t("Switch view", "切换视图")}</span>
+                  </button>
                 </section>
               </div>
             )}
