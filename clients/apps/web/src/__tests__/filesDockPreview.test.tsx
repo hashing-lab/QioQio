@@ -106,3 +106,19 @@ it("copies the exact displayed file content from rendered Markdown without chang
     else Reflect.deleteProperty(navigator, "clipboard");
   }
 });
+
+it("preserves a Markdown document's six-level heading outline across source/preview switches", () => {
+  const content = ["# One", "## Two", "### Three", "#### Four", "Paragraph", "  ##### **Five** ###", "###### Six", "####### literal", "", "```txt", "###### inside code", "```"].join("\n");
+  render(<FilesDockTab dock={fixture({...guide, content})} />);
+  const expected = ["One","Two","Three","Four","Five","Six"];
+  const verify = () => {
+    expect(screen.getAllByRole("heading")).toHaveLength(6);
+    expected.forEach((name, i) => expect(screen.getByRole("heading", {level:i+1, name})).toBeVisible());
+    expect(screen.getByText("####### literal")).toBeVisible();
+  };
+  verify();
+  fireEvent.click(screen.getByRole("button",{name:"Source"}));
+  expect(screen.queryByRole("heading")).toBeNull();
+  fireEvent.click(screen.getByRole("button",{name:"Preview"}));
+  verify();
+});

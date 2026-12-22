@@ -9,11 +9,15 @@ export interface MarkdownRendererProps {
 
 type Block =
   | { type: "code"; language: string; code: string }
-  | { type: "heading"; level: number; text: string }
+  | { type: "heading"; tag: (typeof headingTags)[number]; text: string }
   | { type: "blockquote"; lines: string[] }
   | { type: "list"; ordered: boolean; items: string[] }
   | { type: "hr" }
   | { type: "paragraph"; text: string };
+
+const headingTags = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
+// ATX headings may be indented up to three spaces. A seventh hash is literal.
+const atxHeading = /^ {0,3}(#{1,6})(?:[ \t]+(.*))?$/;
 
 function parseBlocks(markdown: string): Block[] {
   const lines = markdown.split(/\r?\n/);
@@ -47,12 +51,12 @@ function parseBlocks(markdown: string): Block[] {
       continue;
     }
 
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    const headingMatch = line.match(atxHeading);
     if (headingMatch) {
       blocks.push({
         type: "heading",
-        level: headingMatch[1]!.length,
-        text: headingMatch[2]!.trim(),
+        tag: headingTags[headingMatch[1]!.length - 1]!,
+        text: (headingMatch[2] ?? "").replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trim(),
       });
       i += 1;
       continue;
@@ -93,7 +97,7 @@ function parseBlocks(markdown: string): Block[] {
       i < lines.length &&
       lines[i]!.trim() !== "" &&
       !/^```/.test(lines[i]!) &&
-      !/^(#{1,4})\s+/.test(lines[i]!) &&
+      !atxHeading.test(lines[i]!) &&
       !lines[i]!.startsWith(">") &&
       !/^\s*[-*+]\s+/.test(lines[i]!) &&
       !/^\s*\d+\.\s+/.test(lines[i]!)
@@ -194,16 +198,17 @@ export function MarkdownRenderer({
           case "code":
             return <ShikiCodeBlock key={idx} code={block.code} language={block.language} />;
           case "heading": {
+            const Heading = block.tag;
             const cls =
-              block.level === 1
+              Heading === "h1"
                 ? "text-[var(--qio-font-lg)] font-semibold tracking-tight mt-3"
-                : block.level === 2
+                : Heading === "h2"
                   ? "text-[16px] font-semibold tracking-tight mt-2.5"
                   : "text-[var(--qio-font-body)] font-semibold mt-2";
             return (
-              <div key={idx} className={cls}>
+              <Heading key={idx} className={`[overflow-wrap:anywhere] ${cls}`}>
                 {renderInline(block.text, interactiveLinks)}
-              </div>
+              </Heading>
             );
           }
           case "blockquote":
