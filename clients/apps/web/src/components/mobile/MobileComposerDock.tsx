@@ -13,6 +13,7 @@ import {
   Square,
   Terminal,
 } from "lucide-react";
+import { useRef } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { ContextChipsRow, PastePillsRow } from "../shared/ComposerPillsAndPopovers";
 import { QueueTray } from "../shared/QueueTray";
@@ -40,6 +41,7 @@ export function MobileComposerDock({
   onOpenQuickDrawer,
 }: MobileComposerDockProps) {
   const { t } = useUiPrefs();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const canInteract = role === "operator" || role === "admin";
   const summary = activeThread.snapshot?.thread;
   const queuedMessages = activeThread.snapshot?.queued_messages ?? [];
@@ -155,11 +157,23 @@ export function MobileComposerDock({
         </button>
       </div>
 
-      <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
-      <ContextChipsRow chips={composer.chips} onRemoveChip={composer.removeChip} />
+      {(composer.pills.length > 0 || composer.chips.length > 0) && (
+        <div data-composer-references className="flex max-h-[min(8rem,28dvh)] min-w-0 flex-col gap-1.5 overflow-y-auto overscroll-y-contain qio-scrollbar [&>*]:shrink-0">
+          <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
+          <ContextChipsRow
+            chips={composer.chips}
+            insideScrollRegion
+            onRemoveChip={(chipId, restoreFocus) => {
+              composer.removeChip(chipId);
+              if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
+            }}
+          />
+        </div>
+      )}
 
       <div className="rounded-[16px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] p-2 flex items-end gap-2 focus-within:border-[var(--qio-focus)] transition-colors">
         <textarea
+          ref={textareaRef}
           rows={2}
           disabled={!canInteract}
           value={composer.text}

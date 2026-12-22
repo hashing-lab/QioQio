@@ -9,13 +9,14 @@ import { FileText, Sparkles, Terminal, X } from "lucide-react";
 
 export interface ContextChipsRowProps {
   chips: RemoteContextChip[];
+  insideScrollRegion?: boolean;
   onRemoveChip: (chipId: string, restoreFocus: boolean) => void;
 }
 
-export function ContextChipsRow({ chips, onRemoveChip }: ContextChipsRowProps) {
+export function ContextChipsRow({ chips, insideScrollRegion, onRemoveChip }: ContextChipsRowProps) {
   if (chips.length === 0) return null;
   return (
-    <div className="flex max-h-[min(8rem,28dvh)] min-w-0 flex-wrap content-start gap-1.5 overflow-y-auto overscroll-y-contain qio-scrollbar">
+    <div className={`flex min-w-0 flex-wrap content-start gap-1.5 ${insideScrollRegion ? "" : "max-h-[min(8rem,28dvh)] overflow-y-auto overscroll-y-contain qio-scrollbar"}`}>
       {chips.map((chip) => (
         <span
           key={chip.id}
