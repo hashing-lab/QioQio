@@ -8,8 +8,7 @@ use uuid::Uuid;
 
 use super::assets::PendingLargeAssetImport;
 use super::{
-    DesktopStore, FeedbackCategory, PendingAgentSwitch, PendingUndoConfirm, ScheduleDraftState,
-    SchedulePage, ScheduleScope, ScheduleTriggerKind, UndoChangedFile,
+    DesktopStore, FeedbackCategory, PendingAgentSwitch, PendingUndoConfirm, UndoChangedFile,
 };
 use crate::domain::*;
 use crate::i18n::{Locale, tr};
@@ -572,56 +571,52 @@ impl DesktopStore {
         );
     }
 
-    /// Opens the Schedules Editor pre-filled with a natural-language schedule draft & Cron preview.
+    /// Opens a guided conversational schedule-creation thread with a pre-rendered review card.
     pub fn open_nl_schedule_editor_showcase(&mut self) {
+        let keep_dev = self.right_dock_open && self.right_dock_tab == RightDockTab::DevPanel;
+        self.start_conversational_schedule_creation();
+        self.keep_dev_panel_open_if_active(keep_dev);
         let locale = self.active_locale();
-        self.open_schedule_editor(None);
-        let next_gen = self.schedule_draft.nl_generation.wrapping_add(1);
-        self.schedule_draft = ScheduleDraftState {
-            editing_id: None,
-            trigger_kind: ScheduleTriggerKind::Cron,
-            scope: ScheduleScope::DedicatedThread,
-            target_thread_id: self.active_thread_id.clone(),
+        let tid = self.ensure_showcase_thread();
+        let draft = ScheduleProposalDraft {
+            title: tr(
+                locale,
+                "Weekday Morning CI & Advisory Patrol",
+                "工作日早间 CI 与依赖安全巡检",
+            )
+            .into(),
+            prompt: tr(
+                locale,
+                "Check latest main CI workflow results and Cargo.lock advisories; report only new failures or vulnerabilities.",
+                "检查主分支最新 CI 状态与 Cargo.lock 依赖安全通告，仅汇报新增失败或高危漏洞。",
+            )
+            .into(),
+            trigger_kind: "cron".into(),
+            trigger_expr: "30 9 * * 1-5".into(),
             work_mode: WorkMode::Act,
-            enabled: true,
-            error: None,
-            seed_nl: Some(
-                tr(
-                    locale,
-                    "Every weekday at 09:30 check main branch CI status and pending approvals, only notify on anomalies",
-                    "每个工作日早上 9:30 检查主分支 CI 与未处理审批，仅在发现异常时提醒",
-                )
-                .into(),
-            ),
-            nl_in_flight: false,
-            nl_error: None,
-            nl_generation: next_gen,
-            seed_title: Some(
-                tr(
-                    locale,
-                    "Weekday Morning CI & Approval Check",
-                    "工作日早间 CI 与审批巡检",
-                )
-                .into(),
-            ),
-            seed_trigger: Some("30 9 * * 1-5".into()),
-            seed_prompt: Some(
-                tr(
-                    locale,
-                    "Inspect latest main CI workflow results and pending high-risk approvals. Summarize only failures or blockers.",
-                    "检查主分支最新 CI 运行状态与待处理的高危审批项，仅汇报失败或阻塞项。",
-                )
-                .into(),
-            ),
-            seed_max_runs: Some(String::new()),
+            reuse_current_thread: true,
+            max_runs: None,
         };
-        self.schedule_page = SchedulePage::Editor;
+        let items = self.timelines.entry(tid.clone()).or_default();
+        items.push(TimelineItem::UserMessage {
+            id: format!("dev-sched-prop-u-{}", &Uuid::new_v4().simple().to_string()[..6]),
+            text: tr(
+                locale,
+                "Every weekday at 09:30 check main branch CI and Cargo.lock advisories, only report anomalies.",
+                "每个工作日早上 9:30 帮我检查主分支 CI 与 Cargo.lock 依赖安全，只汇报新增异常。",
+            )
+            .into(),
+            chips: Vec::new(),
+            timestamp: Local::now().format("%H:%M").to_string(),
+            target_member_handles: Vec::new(),
+        });
+        self.push_schedule_proposal_card(&tid, draft, false);
         self.push_toast(
             ToastLevel::Info,
             tr(
                 locale,
-                "Opened Natural-Language Schedule Draft Demo",
-                "已打开自然语言计划任务编辑演示",
+                "Opened Conversational Schedule Proposal Showcase",
+                "已打开对话式定时计划审核卡片演示",
             ),
             None,
         );

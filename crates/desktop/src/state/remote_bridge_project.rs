@@ -206,6 +206,21 @@ pub(super) fn project_timeline_item(
                 .collect(),
             status: format!("{status:?}").to_ascii_lowercase(),
         }),
+        TimelineItem::ScheduleProposalCard {
+            id,
+            draft,
+            status,
+            ..
+        } => Some(RemoteTimelineItem::ProposedPlanCard {
+            id: id.clone(),
+            title: draft.title.clone(),
+            markdown: format!(
+                "{} (`{}`)\n\n{}",
+                draft.trigger_kind, draft.trigger_expr, draft.prompt
+            ),
+            steps: Vec::new(),
+            status: format!("{status:?}").to_ascii_lowercase(),
+        }),
         TimelineItem::CheckpointMarker {
             files_changed: 0,
             added: 0,

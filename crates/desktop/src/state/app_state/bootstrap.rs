@@ -329,6 +329,7 @@ impl DesktopStore {
             schedule_run_endpoints: HashMap::new(),
             active_schedule_turns: HashMap::new(),
             offline_dirty_schedule_ids: std::collections::HashSet::new(),
+            schedule_guided_threads: std::collections::HashSet::new(),
             summary_expand: SummaryPanelExpandState::default(),
             summary_prev_mode: initial_summary_mode,
             summary_anim_generation: 0,

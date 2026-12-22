@@ -637,7 +637,7 @@ fn qa_review_component_pages() {
         h.click("sb-schedules");
         assert_eq!(read(&mut h).1, PrimaryMode::Schedules);
         shot(&mut h, "schedule-plans");
-        h.click("sched-new");
+        h.click("sched-new-manual");
         shot(&mut h, "schedule-editor");
         h.click("sched-cancel-edit");
         h.click("schedule-history-tab");

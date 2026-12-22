@@ -86,6 +86,7 @@ pub fn render_composer(
     let (skills, chips): (Vec<_>, Vec<_>) = store.composer_chips.iter().cloned()
         .partition(|chip| matches!(chip.kind, crate::domain::ContextChipKind::Skill));
     let research_tier = store.active_research_tier();
+    let schedule_guided = store.is_active_schedule_guided();
     let project_root = store.active_project().map(|p| p.root_path.clone());
     let queued = store.active_queued().to_vec();
     let compacting_active_thread = store.active_thread_id.is_some()
@@ -538,6 +539,47 @@ pub fn render_composer(
                         .pb_2p5()
                         .gap_2()
                         .test_support()
+                        .when(schedule_guided, |this| {
+                            let lock_tip = tr(
+                                locale,
+                                "Guided schedule creation mode: describe when and what to run to generate a review card",
+                                "定时任务引导模式：输入自然语言描述后将生成定时计划审核卡片，确认后自动启用",
+                            );
+                            this.child(
+                                h_flex()
+                                    .id("cmp-schedule-mode-tag")
+                                    .self_start()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(palette.controls.radius_md)
+                                    .bg(palette.accent_soft)
+                                    .border_1()
+                                    .border_color(palette.accent.opacity(0.32))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(lock_tip).build(window, cx)
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::CalendarClock)
+                                            .size(palette.controls.icon_sm)
+                                            .text_color(palette.accent)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.xs)
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.accent)
+                                            .child(tr(
+                                                locale,
+                                                "Create scheduled task",
+                                                "创建定时任务",
+                                            )),
+                                    )
+                                    .test_support(),
+                            )
+                        })
                         .when(research_tier.is_active() || !skills.is_empty(), |this| {
                             this.child(CapabilityBlocks {
                                 app: app_state.clone(),

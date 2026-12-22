@@ -148,7 +148,7 @@ pub fn parse_nl_schedule_draft_json(
     })
 }
 
-fn build_nl_schedule_system_prompt(now_ms: i64, tz_offset_secs: i32) -> String {
+pub(super) fn build_nl_schedule_system_prompt(now_ms: i64, tz_offset_secs: i32) -> String {
     let now_local_str = format_local_datetime_full(now_ms, tz_offset_secs);
     let weekday = Local::now().weekday();
     let tz_hours = tz_offset_secs / 3600;
@@ -158,8 +158,8 @@ fn build_nl_schedule_system_prompt(now_ms: i64, tz_offset_secs: i32) -> String {
         "You convert a user's natural-language request into a structured scheduled task draft.\n\
          Current local datetime: {now_local_str} ({weekday:?}, {tz_label}).\n\
          Return ONLY a single JSON object (no prose, no markdown fences) with these keys:\n\
-         - \"title\": concise human title in the user's language (<= 32 chars)\n\
-         - \"prompt\": clean actionable instruction to send to the agent when triggered\n\
+         - \"title\": concise human title in the user's language (<= 20 chars)\n\
+         - \"prompt\": concise actionable instruction faithful to the user's words (do NOT pad or add unnecessary fluff)\n\
          - \"trigger_kind\": one of \"once\", \"interval\", \"cron\"\n\
          - \"trigger_expr\":\n\
            * for \"once\": local datetime \"YYYY-MM-DD HH:MM\" strictly in the future, OR relative delay like \"15m\", \"2h\"\n\

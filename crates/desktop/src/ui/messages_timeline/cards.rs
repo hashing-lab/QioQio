@@ -2,8 +2,10 @@ use super::*;
 
 mod approval;
 mod interaction_surface;
+mod schedule_proposal;
 pub(crate) use interaction_surface::{is_pending_dock_item, render_pending_dock};
 use interaction_surface::{interaction_body, interaction_footer, interaction_surface};
+pub(super) use schedule_proposal::render_schedule_proposal_card;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_approval_card_item(

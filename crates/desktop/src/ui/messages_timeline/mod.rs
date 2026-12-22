@@ -109,6 +109,7 @@ fn count_timeline_dots(items: &[TimelineItem]) -> usize {
                         | TimelineItem::ApprovalCard { .. }
                         | TimelineItem::AskUserCard { .. }
                         | TimelineItem::ProposedPlanCard { .. }
+                        | TimelineItem::ScheduleProposalCard { .. }
                         | TimelineItem::ContextCompaction { .. }
                         | TimelineItem::ErrorBanner {
                             dismissed: false,
@@ -530,6 +531,12 @@ pub fn render_messages_timeline(
                 ),
                 TimelineItem::ProposedPlanCard { id, title, .. } => (
                     id, tr(locale, "Plan", "方案").to_owned(), Cow::Borrowed(title.as_str()), None,
+                ),
+                TimelineItem::ScheduleProposalCard { id, draft, .. } => (
+                    id,
+                    tr(locale, "Schedule", "定时计划").to_owned(),
+                    Cow::Borrowed(draft.title.as_str()),
+                    None,
                 ),
                 TimelineItem::ContextCompaction {
                     id, before_messages, after_messages, timestamp, ..
@@ -983,6 +990,27 @@ pub fn render_empty_hero_header(
         .to_owned()
     };
 
+    let schedule_guided = store.is_active_schedule_guided();
+    let hero_heading = if schedule_guided {
+        tr(
+            locale,
+            "What would you like to schedule?",
+            "说说你想定时做什么",
+        )
+    } else {
+        t(locale, UiText::HeroWelcomeTitle)
+    };
+    let hero_sub = if schedule_guided {
+        tr(
+            locale,
+            "Describe frequency and goal in plain language. A review card will be created before activating.",
+            "用自然语言说明频率与任务内容，我会整理成审核卡片供你确认后再启用。",
+        )
+        .to_owned()
+    } else {
+        project_subtitle
+    };
+
     motion::animate_message_enter(
         v_flex()
             .w_full()
@@ -994,7 +1022,7 @@ pub fn render_empty_hero_header(
                     .text_size(palette.fonts.hero)
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(t(locale, UiText::HeroWelcomeTitle)),
+                    .child(hero_heading),
             )
             .child(
                 h_flex()
@@ -1004,11 +1032,11 @@ pub fn render_empty_hero_header(
                     .items_center()
                     .child(
                         div()
-                            .max_w(px(420.0))
+                            .max_w(px(520.0))
                             .truncate()
                             .text_size(palette.fonts.xs)
                             .text_color(palette.text_muted)
-                            .child(project_subtitle),
+                            .child(hero_sub),
                     )
                     .test_support(),
             ),
@@ -1042,7 +1070,11 @@ pub fn render_empty_quick_actions(
         (tr(locale, "Multi-Diff", "多文件变更"), PresetId::MultiFileDiffAndCheckpoints),
     ];
 
-    if !needs_agent_setup && !dev_mock {
+    let schedule_guided = store.is_active_schedule_guided();
+    let schedule_starters =
+        crate::state::app_state::schedule_conversation::schedule_starter_examples(locale);
+
+    if !needs_agent_setup && !dev_mock && !schedule_guided {
         return div().into_any_element();
     }
 
@@ -1053,6 +1085,76 @@ pub fn render_empty_quick_actions(
         .items_center()
         .pt_3p5()
         .gap_2p5()
+        .when(schedule_guided, |col| {
+            col.child(
+                v_flex()
+                    .id("empty-schedule-starters")
+                    .w_full()
+                    .max_w(px(640.0))
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_2()
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(tr(
+                                locale,
+                                "Or pick a common schedule to start:",
+                                "点选一个常见定时场景直接开始：",
+                            )),
+                    )
+                    .children(schedule_starters.into_iter().map(|starter| {
+                        let st = app_state.clone();
+                        let prompt = starter.prompt.to_owned();
+                        h_flex()
+                            .id(starter.id)
+                            .w_full()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_2p5()
+                            .py_2()
+                            .rounded_lg()
+                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .on_click(move |_, _, cx| {
+                                let text = prompt.clone();
+                                st.update(cx, |s, cx| {
+                                    s.submit_conversational_schedule_message(text, cx);
+                                });
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.xs)
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(palette.text_primary)
+                                            .child(starter.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(starter.prompt),
+                                    ),
+                            )
+                            .child(
+                                Icon::new(LucideIcon::ArrowRight)
+                                    .size(palette.icon(12.0))
+                                    .text_color(palette.text_muted)
+                                    .flex_shrink_0(),
+                            )
+                            .test_support()
+                    }))
+                    .test_support(),
+            )
+        })
         .when(needs_agent_setup, |col| {
             col.child(
                 h_flex()
@@ -1148,6 +1250,7 @@ fn render_timeline_item(
         | TimelineItem::ApprovalCard { id, .. }
         | TimelineItem::AskUserCard { id, .. }
         | TimelineItem::ProposedPlanCard { id, .. }
+        | TimelineItem::ScheduleProposalCard { id, .. }
         | TimelineItem::ContextCompaction { id, .. }
         | TimelineItem::ErrorBanner { id, .. } => id.clone(),
     };
@@ -1324,6 +1427,27 @@ fn render_timeline_item(
             &steps,
             status,
             highlighter,
+            palette,
+            locale,
+        )
+        .into_any_element(),
+        TimelineItem::ScheduleProposalCard {
+            id,
+            draft,
+            status,
+            created_schedule_id,
+            error,
+            tweaks_expanded,
+            revised,
+        } => render_schedule_proposal_card(
+            app_state,
+            &id,
+            &draft,
+            status,
+            created_schedule_id.as_deref(),
+            error.as_deref(),
+            tweaks_expanded,
+            revised,
             palette,
             locale,
         )

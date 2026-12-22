@@ -577,6 +577,9 @@ pub struct DesktopStore {
     pub active_schedule_turns: HashMap<String, (String, Option<String>)>,
     /// Tracks schedule IDs created/edited offline while `qioqiod` was unreachable so reconnect syncs them up.
     pub offline_dirty_schedule_ids: std::collections::HashSet<String>,
+    /// Threads currently in conversational schedule-creation mode (displays a locked non-deletable
+    /// "Create scheduled task" tag in the standard Composer until confirmed or cancelled).
+    pub schedule_guided_threads: std::collections::HashSet<ThreadId>,
     pub summary_expand: SummaryPanelExpandState,
     pub summary_prev_mode: SummaryPanelMode,
     pub summary_anim_generation: u64,
@@ -954,6 +957,7 @@ pub(crate) use remote_hub_catalog::resolve_agent_backend_input;
 pub use research::{ResearchChannelReadiness, ResearchUiState};
 pub use room::{ParsedRoomTargets, RoomDispatchPlan, RoomMemberModalState, parse_room_mentions};
 mod schedule_binding;
+pub(crate) mod schedule_conversation;
 mod schedule_nl;
 mod schedule_review;
 mod schedule_notices;

@@ -173,6 +173,7 @@ pub fn render_schedules_page(
 
     let inp_trig_kind = trigger_input.clone();
     let st_new = app_state.clone();
+    let st_new_manual = app_state.clone();
     let st_back = app_state.clone();
     let st_notices = app_state.clone();
     let failure_notices = store.config.schedule_failure_notices;
@@ -1315,6 +1316,21 @@ pub fn render_schedules_page(
                     )
                     .child(
                         action_button(
+                            "sched-new-manual",
+                            tr(locale, "Manual form", "手动表单"),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            st_new_manual.update(cx, |s, cx| {
+                                s.store.open_schedule_editor(None);
+                                cx.notify();
+                            })
+                        }),
+                    )
+                    .child(
+                        action_button(
                             "sched-new",
                             tr(locale, "New schedule", "新建计划"),
                             ControlTone::Primary,
@@ -1324,7 +1340,7 @@ pub fn render_schedules_page(
                         .icon(Icon::new(LucideIcon::Plus))
                         .on_click(move |_, _, cx| {
                             st_new.update(cx, |s, cx| {
-                                s.store.open_schedule_editor(None);
+                                s.store.start_conversational_schedule_creation();
                                 cx.notify();
                             })
                         }),

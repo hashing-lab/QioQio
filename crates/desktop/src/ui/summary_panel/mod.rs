@@ -373,7 +373,12 @@ fn current_turn_action(timeline: &[TimelineItem]) -> Option<TurnAction<'_>> {
             | TimelineItem::AssistantTurn { is_streaming: true, .. } => break,
             TimelineItem::ApprovalCard { id, resolution: None, .. } => (id, TurnActionKind::Approval),
             TimelineItem::AskUserCard { id, submitted: false, .. } => (id, TurnActionKind::Question),
-            TimelineItem::ProposedPlanCard { id, status: PlanStatus::Pending, .. } => (id, TurnActionKind::Plan),
+            TimelineItem::ProposedPlanCard { id, status: PlanStatus::Pending, .. }
+            | TimelineItem::ScheduleProposalCard {
+                id,
+                status: crate::domain::ScheduleProposalStatus::Pending,
+                ..
+            } => (id, TurnActionKind::Plan),
             TimelineItem::ErrorBanner { id, dismissed: false, .. } => (id, TurnActionKind::Error),
             _ => continue,
         };

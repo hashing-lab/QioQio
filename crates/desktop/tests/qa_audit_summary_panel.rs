@@ -771,7 +771,7 @@ fn ui_schedule_page_navigation_preserves_thread_and_composer_draft(cx: &mut Test
     ui.assert_visible(cx, "schedule-plans");
     ui.assert_absent(cx, "schedule-modal-backdrop");
     ui.assert_absent(cx, "hdr-toggle-summary");
-    ui.click(cx, "sched-new");
+    ui.click(cx, "sched-new-manual");
     ui.assert_visible(cx, "schedule-editor");
     ui.assert_absent(cx, "schedule-plans");
     ui.assert_absent(cx, "hdr-page-back");
@@ -832,14 +832,14 @@ fn ui_schedule_page_slash_commands_and_busy_queue_safety(cx: &mut TestAppContext
     ui.assert_visible(cx, "schedules-page");
     ui.assert_visible(cx, "schedule-plans");
     ui.assert_absent(cx, "sched-save-btn");
-    ui.click(cx, "sched-new");
+    ui.click(cx, "sched-new-manual");
     ui.assert_visible(cx, "sched-save-btn");
-    ui.assert_visible(cx, "sched-nl-bar");
     ui.assert_visible(cx, "sched-session-strategy");
     ui.assert_absent(cx, "schedule-plans");
     ui.click(cx, "sched-scope-thread");
     ui.assert_absent(cx, "sched-advanced-fields");
     ui.click(cx, "sched-advanced");
+    ui.assert_visible(cx, "sched-nl-bar");
     ui.assert_visible(cx, "sched-advanced-fields");
 
     // Fill Title, Trigger, Prompt and save
@@ -1476,7 +1476,7 @@ fn ui_schedule_editor_keyboard_back_matches_visible_parent(cx: &mut TestAppConte
     });
     ui.set_composer_text(cx, "返回后保留这条草稿");
     ui.click(cx, "sb-schedules");
-    ui.click(cx, "sched-new");
+    ui.click(cx, "sched-new-manual");
     ui.assert_visible(cx, "schedule-editor");
     ui.assert_visible(cx, "schedules-up");
     let back = if cfg!(target_os = "macos") {
@@ -1517,7 +1517,7 @@ fn ui_schedule_cancel_drops_unsaved_fields_and_keeps_chat_draft(cx: &mut TestApp
     let draft = "不影响会话草稿🙂";
     ui.set_composer_text(cx, draft);
     ui.click(cx, "sb-schedules");
-    ui.click(cx, "sched-new");
+    ui.click(cx, "sched-new-manual");
     let fields = |cx: &mut TestAppContext| {
         cx.update_window(ui.handle.into(), |_, _, cx| {
             let shell = ui.shell.read(cx);
@@ -1543,7 +1543,7 @@ fn ui_schedule_cancel_drops_unsaved_fields_and_keeps_chat_draft(cx: &mut TestApp
     ui.assert_visible(cx, "schedule-plans");
     ui.assert_absent(cx, "schedule-editor");
     assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.len()), count);
-    ui.click(cx, "sched-new");
+    ui.click(cx, "sched-new-manual");
     assert_eq!(fields(cx), initial);
     ui.click(cx, "sched-cancel-edit");
     ui.click(cx, "hdr-page-back");
@@ -1561,14 +1561,14 @@ fn ui_persistent_schedule_dedicated_binding_navigation_and_lifecycle(cx: &mut Te
     // 1. Create a schedule from Schedules page -> defaults to DedicatedThread and auto-creates a
     //    dedicated persistent thread without stealing active focus.
     ui.click(cx, "sb-schedules");
-    ui.click(cx, "sched-new");
-    ui.assert_visible(cx, "sched-nl-bar");
+    ui.click(cx, "sched-new-manual");
     ui.assert_visible(cx, "sched-session-strategy");
     assert_eq!(
         ui.store_read(cx, |s| s.schedule_draft.scope),
         qioqio_desktop::state::ScheduleScope::DedicatedThread
     );
     ui.click(cx, "sched-advanced");
+    ui.assert_visible(cx, "sched-nl-bar");
     let shell = ui.shell.clone();
     cx.update_window(ui.handle.into(), |_, window, cx| {
         shell
@@ -1723,19 +1723,19 @@ fn ui_persistent_schedule_dedicated_binding_navigation_and_lifecycle(cx: &mut Te
     ui.click(cx, "sched-run-details-bg-run-open-1");
     ui.assert_visible(cx, "sched-run-open-thread-bg-run-open-1");
 
-    // 7. Natural language `/schedule <text>` opens editor with NL input seeded for review.
+    // 7. Natural language `/schedule <text>` renders an inline review card inside the active thread.
     ui.app_state.update(cx, |s, cx| {
         s.store.select_thread(&orig_tid);
         s.submit_prompt_and_stream("/schedule 每天早上9点巡检构建".into(), cx);
     });
     ui.render(cx);
-    ui.assert_visible(cx, "schedule-editor");
-    let seeded_nl = cx
-        .update_window(ui.handle.into(), |_, _, cx| {
-            shell.read(cx).schedule_nl_input().read(cx).value().to_string()
-        })
-        .unwrap();
-    assert_eq!(seeded_nl, "每天早上9点巡检构建");
+    ui.assert_visible(cx, "cmp-schedule-mode-tag");
+    let nl_draft = ui
+        .store_read(cx, |s| s.latest_pending_schedule_proposal(&orig_tid).cloned())
+        .expect("inline NL schedule proposal card");
+    assert_eq!(nl_draft.trigger_kind, "cron");
+    assert_eq!(nl_draft.trigger_expr, "0 9 * * *");
+    assert!(nl_draft.prompt.contains("巡检构建"));
 
     // 8. Archiving a thread with an enabled bound schedule pauses the schedule cleanly;
     //    deleting pauses and unbinds it.
@@ -1771,4 +1771,114 @@ fn ui_persistent_schedule_dedicated_binding_navigation_and_lifecycle(cx: &mut Te
         unbound.thread_id.is_none(),
         "deleting bound thread must unbind schedule cleanly"
     );
+}
+
+#[gpui_kit::test]
+fn ui_conversational_schedule_creation_locked_tag_review_card_and_confirm(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::{ScheduleProposalStatus, ScheduleSessionMode, WorkMode};
+    use qioqio_desktop::state::PrimaryMode;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+
+    // 1. Clicking "+ New schedule" enters the standard New Thread Workspace page with a locked,
+    //    non-deletable "Create scheduled task" tag inside the Composer and capsule-free starters.
+    ui.click(cx, "sb-schedules");
+    ui.click(cx, "sched-new");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    ui.assert_visible(cx, "cmp-schedule-mode-tag");
+    ui.assert_visible(cx, "empty-schedule-starters");
+    ui.assert_visible(cx, "sched-starter-weekday-ci");
+    let guided_tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    // 2. Clicking a guided starter sends the prompt and emits an inline ScheduleProposalCard
+    //    without activating any ScheduledTask yet.
+    let sched_count_before = ui.store_read(cx, |s| s.scheduled_tasks.len());
+    ui.click(cx, "sched-starter-weekday-ci");
+    assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.len()), sched_count_before);
+
+    let card_id = ui
+        .store_read(cx, |s| {
+            s.timelines.get(&guided_tid).and_then(|items| {
+                items.iter().find_map(|i| match i {
+                    TimelineItem::ScheduleProposalCard {
+                        id,
+                        status: ScheduleProposalStatus::Pending,
+                        ..
+                    } => Some(id.clone()),
+                    _ => None,
+                })
+            })
+        })
+        .expect("pending schedule proposal card");
+    ui.assert_visible(cx, ElementId::Name(format!("sched-prop-card-{card_id}").into()));
+    ui.assert_visible(cx, "cmp-schedule-mode-tag");
+
+    // 3. Expanding inline tweaks lets the user switch frequency and work mode right on the card.
+    ui.click(cx, ElementId::Name(format!("sched-prop-tweak-{card_id}").into()));
+    ui.assert_visible(cx, ElementId::Name(format!("sched-prop-tweaks-body-{card_id}").into()));
+    ui.click(
+        cx,
+        ElementId::Name(format!("sched-prop-freq-{card_id}-daily-1000").into()),
+    );
+    ui.click(
+        cx,
+        ElementId::Name(format!("sched-prop-mode-{card_id}-Plan").into()),
+    );
+    let (expr_after_tweak, mode_after_tweak) = ui
+        .store_read(cx, |s| {
+            s.latest_pending_schedule_proposal(&guided_tid)
+                .map(|d| (d.trigger_expr.clone(), d.work_mode))
+        })
+        .expect("updated pending proposal");
+    assert_eq!(expr_after_tweak, "0 10 * * *");
+    assert_eq!(mode_after_tweak, WorkMode::Plan);
+
+    // 4. Confirming activates a real ReuseThread ScheduledTask bound to the current thread and
+    //    removes the locked creation tag from the Composer.
+    ui.click(cx, ElementId::Name(format!("sched-prop-confirm-{card_id}").into()));
+    ui.assert_absent(cx, "cmp-schedule-mode-tag");
+    assert_eq!(ui.store_read(cx, |s| s.scheduled_tasks.len()), sched_count_before + 1);
+    let (confirmed, bound_sched) = ui.store_read(cx, |s| {
+        let confirmed_card = s
+            .timelines
+            .get(&guided_tid)
+            .and_then(|items| {
+                items.iter().find_map(|i| match i {
+                    TimelineItem::ScheduleProposalCard {
+                        id,
+                        status,
+                        created_schedule_id,
+                        ..
+                    } if id == &card_id => Some((*status, created_schedule_id.clone())),
+                    _ => None,
+                })
+            })
+            .expect("confirmed proposal card");
+        let task = confirmed_card
+            .1
+            .as_deref()
+            .and_then(|sid| s.scheduled_tasks.iter().find(|t| t.id == sid).cloned());
+        (confirmed_card.0, task)
+    });
+    assert_eq!(confirmed, ScheduleProposalStatus::Confirmed);
+    let task = bound_sched.expect("activated ScheduledTask");
+    assert_eq!(task.thread_id.as_deref(), Some(guided_tid.as_str()));
+    assert_eq!(task.effective_session_mode(), ScheduleSessionMode::ReuseThread);
+    assert!(task.enabled);
+
+    // 5. Inside an existing conversation, `/schedule <NL>` renders the same review card in place.
+    ui.app_state.update(cx, |s, cx| {
+        s.handle_schedule_slash("每 30 分钟检查一次构建状态", cx);
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "cmp-schedule-mode-tag");
+    let slash_draft = ui
+        .store_read(cx, |s| s.latest_pending_schedule_proposal(&guided_tid).cloned())
+        .expect("slash NL schedule proposal");
+    assert_eq!(slash_draft.trigger_kind, "interval");
+    assert_eq!(slash_draft.trigger_expr, "30m");
+    assert!(slash_draft.reuse_current_thread);
 }

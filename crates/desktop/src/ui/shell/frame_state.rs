@@ -94,6 +94,16 @@ fn active_timeline_scroll_sig(
             TimelineItem::ProposedPlanCard { markdown, .. } => {
                 tail_md = tail_md.saturating_add(markdown.len());
             }
+            TimelineItem::ScheduleProposalCard {
+                draft,
+                status,
+                tweaks_expanded,
+                ..
+            } => {
+                tail_md = tail_md.saturating_add(draft.prompt.len() + draft.trigger_expr.len());
+                tail_work = tail_work
+                    .saturating_add(usize::from(*tweaks_expanded) * 19 + (*status as usize) * 37);
+            }
             TimelineItem::ErrorBanner { dismissed, .. } => {
                 tail_work = tail_work.saturating_add(usize::from(*dismissed) * 31);
             }
@@ -702,8 +712,15 @@ impl DesktopShell {
                 .is_some_and(crate::domain::Thread::is_multi_agent_room);
             (ghost, is_room)
         };
+        let composer_schedule_guided = self.app_state.read(cx).store.is_active_schedule_guided();
         let desired_ph = if composer_ghost_active {
             ""
+        } else if composer_schedule_guided {
+            tr(
+                active_locale,
+                "Describe when and what to run, e.g. Every weekday at 09:30 check main CI and advisories",
+                "描述触发时间和任务内容，例如：每个工作日早上 9:30 检查主分支 CI 与依赖安全，只汇报异常",
+            )
         } else if composer_is_room {
             tr(
                 active_locale,
@@ -714,9 +731,14 @@ impl DesktopShell {
             t(active_locale, UiText::ComposerPlaceholder)
         };
         let room_ph_state = window.use_keyed_state("shell-cmp-room-ph", cx, |_, _| {
-            (false, false, Locale::EnUs)
+            (false, false, false, Locale::EnUs)
         });
-        let desired_key = (composer_ghost_active, composer_is_room, active_locale);
+        let desired_key = (
+            composer_ghost_active,
+            composer_schedule_guided,
+            composer_is_room,
+            active_locale,
+        );
         if *room_ph_state.read(cx) != desired_key
             || composer_ghost_active != self.last_composer_ghost_active
             || locale_changed

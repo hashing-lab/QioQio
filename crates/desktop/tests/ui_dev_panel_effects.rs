@@ -76,19 +76,19 @@ fn ui_dev_panel_feature_showcases_and_presets_remain_accessible(cx: &mut TestApp
     });
     assert!(has_img_chip);
 
-    // 4. NL Schedule Editor showcase opens Schedules page with pre-seeded NL draft & Cron preview.
+    // 4. Conversational NL Schedule Proposal showcase opens guided Workspace thread with locked tag + review card.
     ui.click(cx, "dev-feat-showcase-schedule-nl");
-    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Schedules);
-    ui.assert_visible(cx, "sched-nl-bar");
-    ui.assert_visible(cx, "sched-nl-parse-btn");
-    assert_eq!(
-        ui.store_read(cx, |s| s.schedule_draft.trigger_kind),
-        qioqio_desktop::state::ScheduleTriggerKind::Cron
-    );
-    assert_eq!(
-        ui.store_read(cx, |s| s.schedule_draft.scope),
-        qioqio_desktop::state::ScheduleScope::DedicatedThread
-    );
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    ui.assert_visible(cx, "cmp-schedule-mode-tag");
+    let has_proposal = ui.store_read(cx, |s| {
+        let tid = s.active_thread_id.as_ref().expect("active thread");
+        s.timelines.get(tid).is_some_and(|items| {
+            items
+                .iter()
+                .any(|i| matches!(i, TimelineItem::ScheduleProposalCard { .. }))
+        })
+    });
+    assert!(has_proposal);
 }
 
 #[gpui_kit::test]

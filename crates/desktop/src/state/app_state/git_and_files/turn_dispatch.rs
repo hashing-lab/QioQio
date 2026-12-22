@@ -251,6 +251,14 @@ impl AppState {
             )
         );
         if !is_store_slash_cmd
+            && !trimmed.starts_with('/')
+            && self.store.is_active_schedule_guided()
+        {
+            self.submit_conversational_schedule_message(raw_text, cx);
+            return;
+        }
+
+        if !is_store_slash_cmd
             && self
                 .store
                 .active_thread()

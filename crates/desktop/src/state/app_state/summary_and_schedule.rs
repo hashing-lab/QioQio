@@ -2101,9 +2101,14 @@ impl AppState {
     pub fn handle_schedule_slash(&mut self, raw_arg: &str, cx: &mut Context<Self>) {
         let locale = self.store.active_locale();
         let trimmed = raw_arg.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+        if trimmed.eq_ignore_ascii_case("list") {
             self.store.open_schedules_page();
             self.refresh_schedules_from_daemon(cx);
+            cx.notify();
+            return;
+        }
+        if trimmed.is_empty() {
+            self.store.start_schedule_creation_in_active_thread();
             cx.notify();
             return;
         }
@@ -2258,9 +2263,7 @@ impl AppState {
                 cx.notify();
             }
             _ => {
-                self.store.open_schedule_editor_for_active_thread();
-                self.store.schedule_draft.seed_nl = Some(trimmed.to_owned());
-                self.parse_schedule_nl_draft_live(trimmed.to_owned(), cx);
+                self.submit_conversational_schedule_message(trimmed.to_owned(), cx);
             }
         }
     }

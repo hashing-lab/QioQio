@@ -1052,6 +1052,46 @@ impl HandoffStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleProposalStatus {
+    #[default]
+    Pending,
+    Confirmed,
+    Cancelled,
+}
+
+impl ScheduleProposalStatus {
+    #[must_use]
+    pub const fn label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Pending => tr(locale, "Pending review", "待审核"),
+            Self::Confirmed => tr(locale, "Active", "已启用"),
+            Self::Cancelled => tr(locale, "Cancelled", "已取消"),
+        }
+    }
+}
+
+fn default_proposal_reuse_thread() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleProposalDraft {
+    pub title: String,
+    pub prompt: String,
+    /// One of `"once"`, `"interval"`, or `"cron"`.
+    pub trigger_kind: String,
+    pub trigger_expr: String,
+    #[serde(default)]
+    pub work_mode: WorkMode,
+    /// `true` => `ReuseThread` bound to the current conversation; `false` => `NewThreadEachRun`.
+    #[serde(default = "default_proposal_reuse_thread")]
+    pub reuse_current_thread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineItem {
@@ -1142,6 +1182,22 @@ pub enum TimelineItem {
         steps: Vec<PlanStep>,
         status: PlanStatus,
     },
+    /// Conversational scheduled-task review card rendered inline in a normal chat thread.
+    /// Never activates a schedule until the user explicitly confirms on the card.
+    ScheduleProposalCard {
+        id: String,
+        draft: ScheduleProposalDraft,
+        #[serde(default)]
+        status: ScheduleProposalStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_schedule_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default)]
+        tweaks_expanded: bool,
+        #[serde(default)]
+        revised: bool,
+    },
     /// Independent timeline projection for a real runtime `CompactionCheckpoint`.
     /// Original conversation history items remain intact above this marker.
     ContextCompaction {
@@ -1178,6 +1234,7 @@ impl TimelineItem {
             | Self::ApprovalCard { id, .. }
             | Self::AskUserCard { id, .. }
             | Self::ProposedPlanCard { id, .. }
+            | Self::ScheduleProposalCard { id, .. }
             | Self::ContextCompaction { id, .. }
             | Self::ErrorBanner { id, .. } => id,
         }

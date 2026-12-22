@@ -508,6 +508,7 @@ impl DesktopStore {
                     proj.collapsed = false;
                 }
             }
+            self.schedule_guided_threads.remove(&existing_id);
             self.select_thread(&existing_id);
             tracing::info!(thread_id = %existing_id, "reused existing empty draft thread");
             return existing_id;
@@ -763,6 +764,7 @@ impl DesktopStore {
         self.timelines.remove(thread_id);
         self.diffs.remove(thread_id);
         self.queued_messages.remove(thread_id);
+        self.schedule_guided_threads.remove(thread_id);
         self.invalidate_composer_suggestion(thread_id);
         self.thread_backends.remove(thread_id);
         self.nav_history.retain(|id| id != thread_id);
