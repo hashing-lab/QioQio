@@ -75,7 +75,7 @@ pub fn render_settings_view(
             v_flex()
                 .w_full()
                 .min_w_0()
-                .max_w(px(940.0))
+                .max_w(px(if active_tab == SettingsTab::General { 680.0 } else { 940.0 }))
                 .mx_auto()
                 .pb_16()
                 .gap_6()

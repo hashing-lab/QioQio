@@ -30,10 +30,10 @@ pub(super) fn render_settings_appearance_tab(
         ThemePreference::Dark => ThemePreference::QioQioMidnight,
     };
     v_flex()
-        .gap_6()
+        .gap_4()
         .child(flat_section_heading(
             t(locale, UiText::SettingsGeneralTitle),
-            Some(t(locale, UiText::SettingsGeneralSub)),
+            None,
             palette,
         ))
         // 3-Family Theme Grid: Light / Night / QioQio Signature
@@ -223,23 +223,13 @@ pub(super) fn render_settings_appearance_tab(
                             .justify_between()
                             .items_center()
                             .child(
-                                v_flex()
+                                div()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(palette.fs(13.5))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(t(locale, UiText::SettingsLanguageLabel)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(palette.fs(12.0))
-                                            .text_color(palette.text_muted)
-                                            .child(t(locale, UiText::SettingsLanguageDesc)),
-                                    ),
+                                    .text_size(palette.fs(13.5))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(t(locale, UiText::SettingsLanguageLabel)),
                             )
                             .child(
                                 FloatingPopover::new("set-lang-popover")
@@ -255,7 +245,7 @@ pub(super) fn render_settings_appearance_tab(
                                                 .into_any_element(),
                                         ),
                                         current_lang_label,
-                                        px(210.0),
+                                        px(228.0),
                                         palette,
                                     ))
                                     .content(move |_, _, cx| {
@@ -263,7 +253,7 @@ pub(super) fn render_settings_appearance_tab(
                                         crate::ui::motion::animate_popover(
                                             crate::ui::controls::style_floating_bubble(
                                                 v_flex()
-                                                    .w(px(220.0))
+                                                    .w(px(228.0))
                                                     .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                                                     .gap(px(2.0))
                                                     .children(LanguagePreference::ALL.iter().copied().map(|pref| {

@@ -338,6 +338,7 @@ fn theme_option(
     palette: &DesktopPalette,
     on_click: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
+    let preview_radius = palette.controls.radius_md;
     v_flex()
         .id(ElementId::Name(format!("set-theme-{id_slug}").into()))
         .flex_1()
@@ -347,11 +348,10 @@ fn theme_option(
         .gap_2p5()
         .rounded_xl()
         .bg(palette.bg_surface)
-        .when(selected, |card| card.border_2().border_color(palette.accent))
+        .border_1()
+        .border_color(if selected { palette.accent } else { palette.border_subtle })
         .when(!selected, |card| {
-            card.border_1()
-                .border_color(palette.border_subtle)
-                .hover(|s| s.bg(palette.bg_row_hover).border_color(palette.border))
+            card.hover(|s| s.bg(palette.bg_row_hover).border_color(palette.border))
         })
         .on_click(move |_, _, cx| on_click(cx))
         .child(
@@ -359,7 +359,7 @@ fn theme_option(
             h_flex()
                 .w_full()
                 .h(px(80.0))
-                .rounded_lg()
+                .rounded(preview_radius)
                 .overflow_hidden()
                 .bg(bg_canvas)
                 .border_1()
@@ -371,6 +371,9 @@ fn theme_option(
                         .p_2()
                         .gap_1p5()
                         .bg(bg_side)
+                        // GPUI overflow masks are rectangular; round the painted child too.
+                        .rounded_tl(preview_radius)
+                        .rounded_bl(preview_radius)
                         .border_r_1()
                         .border_color(border_col.opacity(0.65))
                         .child(div().w_full().h(px(4.0)).rounded_full().bg(fg_accent.opacity(0.45)))
@@ -409,10 +412,12 @@ fn theme_option(
         .child(
             h_flex()
                 .px_0p5()
+                .gap_1()
                 .justify_between()
                 .items_center()
                 .child(
                     crate::ui::controls::inline_label(title.to_owned(), palette.fonts.sm, palette)
+                        .min_w_0()
                         .font_weight(if selected {
                             gpui_kit::FontWeight::SEMIBOLD
                         } else {
@@ -423,6 +428,7 @@ fn theme_option(
                 .when(selected, |r| {
                     r.child(
                         div()
+                            .flex_shrink_0()
                             .size(px(18.0))
                             .rounded_full()
                             .bg(palette.accent_soft)

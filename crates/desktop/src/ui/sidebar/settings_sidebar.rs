@@ -183,8 +183,6 @@ pub(super) fn render_settings_sidebar(
         }
     }
 
-    let back_tip = t(locale, UiText::ActionBack);
-
     let header_left = action_button(
         "rail-mode-Workspace",
         t(locale, UiText::ActionBack),
@@ -194,7 +192,6 @@ pub(super) fn render_settings_sidebar(
     )
     .min_w(px(84.0))
     .icon(Icon::new(LucideIcon::ArrowLeft).size(palette.controls.icon_md))
-    .tooltip(back_tip)
     .on_click(move |_, _, cx| {
         st_back.update(cx, |s, cx| {
             let leaving_models = s.store.primary_mode == PrimaryMode::Resources
@@ -292,7 +289,7 @@ pub(super) fn render_settings_sidebar(
                 .px_3()
                 .pt_3()
                 .pb_4()
-                .gap_3p5()
+                .gap_3()
                 .overflow_y_scrollbar()
                 .id("settings-nav-scroll")
                 .when(matched_groups.is_empty(), |col| {

@@ -31,16 +31,12 @@ pub(super) fn render_ui_typography_section(
         .child(
             h_flex()
                 .w_full()
-                .items_end()
+                .items_center()
                 .justify_between()
                 .gap_3()
                 .child(flat_section_heading(
                     tr(locale, "Typography", "字体"),
-                    Some(tr(
-                        locale,
-                        "Independent Latin & Chinese font pairing and UI font size.",
-                        "独立搭配中西文字体并调节界面字号。",
-                    )),
+                    None,
                     palette,
                 ))
                 .child(
