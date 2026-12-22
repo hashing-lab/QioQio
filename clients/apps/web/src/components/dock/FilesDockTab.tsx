@@ -171,6 +171,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
   // may add its tab, but must not steal selection from a later action.
   const desiredPath = useRef<string | null | undefined>(restoredTabs?.selectedPath);
   const activeTab = openTabs.find(({ file }) => file.rel_path === selectedPath);
+  const expandLabel = fileExpanded ? t("Return to split view", "返回分栏") : t("Open preview in main area", "在主区展开预览");
   const canExpand = Boolean(activeTab && /\.(?:md|markdown|mdown|txt|text|log|html?)$/i.test(activeTab.file.rel_path));
   useLayoutEffect(() => {
     if (fileExpanded && !canExpand) onFileExpandedChange?.(false);
@@ -337,7 +338,8 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
             <button
               type="button"
               aria-expanded={Boolean(fileExpanded)}
-              aria-label={fileExpanded ? t("Return to split view", "返回分栏") : t("Open preview in main area", "在主区展开预览")}
+              aria-label={expandLabel}
+              title={expandLabel}
               onClick={() => onFileExpandedChange(!fileExpanded)}
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--qio-radius-sm)] px-1.5 text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
             >
