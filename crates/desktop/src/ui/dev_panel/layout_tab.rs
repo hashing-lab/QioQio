@@ -32,6 +32,9 @@ pub(super) fn render_layout_tab(
 
     v_flex()
         .gap_3()
+        .child(super::showcases::render_theme_and_locale_section(
+            app_state, palette, cx,
+        ))
         .child(
             v_flex()
                 .gap_2()

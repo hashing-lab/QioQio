@@ -19,7 +19,11 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 mod component_preview;
 mod layout_tab;
+mod showcases;
 use layout_tab::render_layout_tab;
+use showcases::{
+    render_feature_showcases_section, render_modal_effects_section, render_scenario_and_dock_section,
+};
 pub use component_preview::ComponentPreview;
 
 pub fn render_dev_panel(
@@ -346,6 +350,12 @@ fn render_presets_tab(
             palette,
             locale,
         ))
+        .child(render_feature_showcases_section(
+            app_state,
+            "dev-feat-showcase",
+            palette,
+            locale,
+        ))
         .child(section_title(t(locale, UiText::DevPresetsTitle), palette))
         .children(PresetId::ALL.into_iter().map(|preset| {
                     let active = preset == current;
@@ -425,6 +435,10 @@ fn render_state_tab(
         .active_thread()
         .map(Thread::context_percent)
         .unwrap_or(0);
+    let active_scenario_id = store
+        .active_thread()
+        .and_then(|t| t.scenario_id.clone())
+        .unwrap_or_else(|| DEFAULT_DESKTOP_SCENARIO_ID.to_owned());
     let stream_delay = store.config.mock_stream_delay_ms;
 
     let st_sim = app_state.clone();
@@ -655,6 +669,12 @@ fn render_state_tab(
                         ),
                 ),
         )
+        .child(render_scenario_and_dock_section(
+            app_state,
+            palette,
+            locale,
+            &active_scenario_id,
+        ))
 }
 
 fn render_inject_tab(
@@ -676,6 +696,12 @@ fn render_inject_tab(
     let st_cp = app_state.clone();
     let st_term = app_state.clone();
     let st_toast = app_state.clone();
+    let st_sched_turn = app_state.clone();
+    let st_compact = app_state.clone();
+    let st_handoff = app_state.clone();
+    let st_img_card = app_state.clone();
+    let st_queue = app_state.clone();
+    let st_agent_reply = app_state.clone();
 
     v_flex()
         .gap_3()
@@ -983,9 +1009,105 @@ fn render_inject_tab(
                                         cx.notify();
                                     });
                                 }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-sched-turn",
+                                tr(locale, "+ Scheduled Turn", "+ 定时触发回合"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_sched_turn.update(cx, |s, cx| {
+                                    s.store.inject_scheduled_turn();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-compact",
+                                tr(locale, "+ Compaction Card", "+ 上下文压缩卡片"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_compact.update(cx, |s, cx| {
+                                    s.store.inject_context_compaction();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-handoff",
+                                tr(locale, "+ Session Handoff", "+ 会话交接卡片"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_handoff.update(cx, |s, cx| {
+                                    s.store.inject_session_handoff();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-screenshot",
+                                tr(locale, "+ Inline Screenshot", "+ 内联截图卡片"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_img_card.update(cx, |s, cx| {
+                                    s.store.inject_inline_screenshot_showcase();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-queue",
+                                tr(locale, "+ Queued Turns (2)", "+ 排队消息 (2)"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_queue.update(cx, |s, cx| {
+                                    s.store.inject_queued_messages();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-room-reply",
+                                tr(locale, "+ Multi-Agent Reply", "+ 多 Agent 归属回复"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_agent_reply.update(cx, |s, cx| {
+                                    s.store.inject_multi_agent_reply();
+                                    cx.notify();
+                                });
+                            }),
                         ),
                 ),
         )
+        .child(render_modal_effects_section(
+            app_state,
+            "inj-modal",
+            palette,
+            locale,
+        ))
         .child(render_asset_showcase_section(
             app_state,
             "inj-asset-showcase",

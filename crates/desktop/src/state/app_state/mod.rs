@@ -913,6 +913,7 @@ mod local_session;
 mod next_suggestion;
 mod oauth_and_env;
 mod presets;
+mod presets_showcases;
 mod remote_hub_catalog;
 mod remote_hub_commands;
 mod remote_hub_dock_ops;
