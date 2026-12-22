@@ -718,8 +718,36 @@ mod tests {
         assert_eq!(glm_guard.spin.symbolic_density_max_cap_chars, Some(4_500));
         assert_eq!(glm_guard.spin.warmup_chars, 2_500);
 
-        // Non-GLM models inherit universal `*` baseline governance WITHOUT GLM-5 vendor quirks.
-        for model in ["deepseek-flash", "claude-sonnet-4-5"] {
+        // DeepSeek models inherit calibrated `deepseek*` overrides (enforce spin + tighter caps)
+        // WITHOUT GLM-5 vendor wire quirks.
+        {
+            let wire = wire_cfg.resolve_wire_settings("deepseek-flash");
+            assert_eq!(wire.min_reasoning_effort, None);
+            assert_eq!(wire.anthropic_effort_relay, AnthropicEffortRelayMode::AdapterDefault);
+            assert_eq!(wire.thinking_budget_tokens, None);
+
+            let ds_ep = resolve_effort_policy(&profile, "deepseek-flash");
+            assert_eq!(ds_ep.role_efforts.probe, Some(ReasoningEffort::Medium));
+            assert_eq!(ds_ep.role_efforts.focus, Some(ReasoningEffort::High));
+            assert_eq!(ds_ep.role_efforts.wrapup, Some(ReasoningEffort::Low));
+            assert_eq!(ds_ep.focus_escalate_after_distinct_steps, 3);
+
+            let ds_guard = guard_cfg.effective_for_model("deepseek-flash");
+            assert_eq!(
+                ds_guard.limits_for(ReasoningGuardTier::Probe).max_reasoning_chars,
+                32_000
+            );
+            assert_eq!(
+                ds_guard.limits_for(ReasoningGuardTier::Focus).max_reasoning_chars,
+                48_000
+            );
+            assert_eq!(ds_guard.spin.mode, SpinDetectorMode::Enforce);
+            assert_eq!(ds_guard.spin.symbolic_density_mode, Some(SpinDetectorMode::Enforce));
+        }
+
+        // Other non-GLM / non-DeepSeek models inherit universal `*` baseline governance cleanly.
+        {
+            let model = "claude-sonnet-4-5";
             let wire = wire_cfg.resolve_wire_settings(model);
             assert_eq!(wire.min_reasoning_effort, None);
             assert_eq!(wire.anthropic_effort_relay, AnthropicEffortRelayMode::AdapterDefault);

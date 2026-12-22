@@ -236,3 +236,34 @@ thinking_budget_tokens = { probe = 10240, focus = 16384, wrapup = 1024, synthesi
 symbolic_density_mode = "enforce"
 symbolic_density_min_pct = 35
 symbolic_density_max_cap_chars = 4500
+
+# DeepSeek 系列专属薄覆写层（基于历史 trace 校准：启用确定性 spin 拦截与更紧凑的长思考护栏）
+[[model.model_overrides]]
+model_pattern = "deepseek*"
+role_efforts = { probe = "medium", focus = "high", wrapup = "low", synthesizer = "medium", synthesizer_deep = "high" }
+
+[model.model_overrides.effort_policy]
+focus_escalate_after_distinct_steps = 3
+focus_escalate_to = "high"
+
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 32000
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 48000
+
+[model.model_overrides.reasoning_guard.wrapup]
+max_reasoning_chars = 12000
+
+[model.model_overrides.reasoning_guard.soft_pacing]
+probe_chars = 6000
+focus_chars = 10000
+
+[model.model_overrides.reasoning_guard.spin]
+mode = "enforce"
+warmup_chars = 2500
+window_chars = 512
+consecutive_windows = 3
+symbolic_density_mode = "enforce"
+symbolic_density_min_pct = 35
+symbolic_density_max_cap_chars = 4500
