@@ -30,6 +30,14 @@ fn timestamp(value: &str) -> Option<DateTime<Local>> {
         .map(|time| time.with_timezone(&Local))
 }
 
+pub(super) fn marker_label(value: &str) -> Option<String> {
+    if let Some(time) = timestamp(value) {
+        return Some(time.format("%Y-%m-%d %H:%M").to_string());
+    }
+    let clock = chrono::NaiveTime::parse_from_str(value, "%H:%M").ok()?;
+    Some(clock.format("%H:%M").to_string())
+}
+
 pub(super) fn clock_label(value: &str) -> String {
     timestamp(value).map_or_else(|| value.to_owned(), |t| t.format("%H:%M").to_string())
 }

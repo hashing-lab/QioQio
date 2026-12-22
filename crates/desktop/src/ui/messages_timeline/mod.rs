@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::ButtonRounded;
 use gpui_kit::base::TestSupportExt as _;
@@ -197,7 +199,59 @@ const MAX_VISIBLE_DOTS: usize = 15;
 struct TimelineDot {
     scroll_idx: usize,
     item_id: String,
-    tooltip: String,
+    heading: String,
+    preview: String,
+    time: Option<String>,
+}
+
+fn timeline_dot_preview(value: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    let mut chars = value.split_whitespace().flat_map(|word| word.chars().chain([' ']));
+    let preview: String = chars.by_ref().take(MAX_CHARS).collect();
+    let preview = preview.trim_end();
+    if chars.any(|ch| !ch.is_whitespace()) {
+        format!("{preview}…")
+    } else {
+        preview.to_owned()
+    }
+}
+
+fn render_timeline_dot_tip(
+    heading: &str,
+    preview: &str,
+    time: Option<&str>,
+    palette: &DesktopPalette,
+    window: &Window,
+) -> AnyElement {
+    let width = (window.viewport_size().width - px(56.)).clamp(px(100.), px(260.));
+    v_flex()
+        .id("timeline-dot-tooltip")
+        .w(width)
+        .min_w_0()
+        .gap_1()
+        .py_1()
+        .test_support()
+        .child(
+            inline_label(heading.to_owned(), palette.fonts.xs, palette)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette.text_secondary)
+                .truncate(),
+        )
+        .when(!preview.is_empty(), |tip| {
+            tip.child(
+                inline_label(preview.to_owned(), palette.fonts.sm, palette)
+                    .line_clamp(2)
+                    .text_color(palette.text_primary),
+            )
+        })
+        .when_some(time, |tip, time| {
+            tip.child(
+                inline_label(time.to_owned(), palette.fonts.xs, palette)
+                    .text_color(palette.text_muted)
+                    .truncate(),
+            )
+        })
+        .into_any_element()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -443,92 +497,60 @@ pub fn render_messages_timeline(
     let dots: Vec<TimelineDot> = items
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| match item {
-            TimelineItem::UserMessage { id, text, .. } => {
-                prompt_num += 1;
-                let snippet: String = text.chars().take(60).collect();
-                Some(TimelineDot {
-                    scroll_idx: idx,
-                    item_id: id.clone(),
-                    tooltip: match locale {
-                        Locale::EnUs => format!("Prompt #{prompt_num} · {snippet}"),
-                        Locale::ZhCn => format!("提问 #{prompt_num} · {snippet}"),
+        .filter_map(|(idx, item)| {
+            let (id, heading, detail, timestamp) = match item {
+                TimelineItem::UserMessage { id, text, timestamp, .. } => {
+                    prompt_num += 1;
+                    let heading = match locale {
+                        Locale::EnUs => format!("Prompt #{prompt_num}"),
+                        Locale::ZhCn => format!("提问 #{prompt_num}"),
+                    };
+                    (id, heading, Cow::Borrowed(text.as_str()), Some(timestamp))
+                }
+                TimelineItem::SessionHandoff { id, from_backend, to_backend, timestamp, .. } => (
+                    id,
+                    tr(locale, "Session Handoff", "会话交接").to_owned(),
+                    Cow::Owned(format!("{} → {}", from_backend.display_name(), to_backend.display_name())),
+                    Some(timestamp),
+                ),
+                TimelineItem::CheckpointMarker { id, turn_index, summary, .. } => (
+                    id,
+                    match locale {
+                        Locale::EnUs => format!("Checkpoint #{turn_index}"),
+                        Locale::ZhCn => format!("检查点 #{turn_index}"),
                     },
-                })
-            }
-            TimelineItem::SessionHandoff {
-                id,
-                from_backend,
-                to_backend,
-                ..
-            } => Some(TimelineDot {
-                scroll_idx: idx,
-                item_id: id.clone(),
-                tooltip: format!(
-                    "{} · {} → {}",
-                    tr(locale, "Session Handoff", "会话交接"),
-                    from_backend.display_name(),
-                    to_backend.display_name()
+                    Cow::Borrowed(summary.as_str()),
+                    None,
                 ),
-            }),
-            TimelineItem::CheckpointMarker {
-                id,
-                turn_index,
-                summary,
-                ..
-            } => Some(TimelineDot {
-                scroll_idx: idx,
-                item_id: id.clone(),
-                tooltip: match locale {
-                    Locale::EnUs => format!("Checkpoint #{turn_index} · {summary}"),
-                    Locale::ZhCn => format!("检查点 #{turn_index} · {summary}"),
-                },
-            }),
-            TimelineItem::ApprovalCard { id, tool_name, .. } => Some(TimelineDot {
-                scroll_idx: idx,
-                item_id: id.clone(),
-                tooltip: format!("{} · {tool_name}", tr(locale, "Approval", "审批")),
-            }),
-            TimelineItem::AskUserCard { id, question, .. } => {
-                let snippet: String = question.chars().take(54).collect();
-                Some(TimelineDot {
-                    scroll_idx: idx,
-                    item_id: id.clone(),
-                    tooltip: format!("{} · {snippet}", tr(locale, "Question", "提问")),
-                })
-            }
-            TimelineItem::ProposedPlanCard { id, title, .. } => Some(TimelineDot {
-                scroll_idx: idx,
-                item_id: id.clone(),
-                tooltip: format!("{} · {title}", tr(locale, "Plan", "方案")),
-            }),
-            TimelineItem::ContextCompaction {
-                id,
-                before_messages,
-                after_messages,
-                ..
-            } => Some(TimelineDot {
-                scroll_idx: idx,
-                item_id: id.clone(),
-                tooltip: format!(
-                    "{} · {before_messages} → {after_messages}",
-                    tr(locale, "Context Compaction", "上下文压缩")
+                TimelineItem::ApprovalCard { id, tool_name, .. } => (
+                    id, tr(locale, "Approval", "审批").to_owned(), Cow::Borrowed(tool_name.as_str()), None,
                 ),
-            }),
-            TimelineItem::ErrorBanner {
-                id,
-                title,
-                dismissed: false,
-                ..
-            } => Some(TimelineDot {
+                TimelineItem::AskUserCard { id, question, .. } => (
+                    id, tr(locale, "Question", "提问").to_owned(), Cow::Borrowed(question.as_str()), None,
+                ),
+                TimelineItem::ProposedPlanCard { id, title, .. } => (
+                    id, tr(locale, "Plan", "方案").to_owned(), Cow::Borrowed(title.as_str()), None,
+                ),
+                TimelineItem::ContextCompaction {
+                    id, before_messages, after_messages, timestamp, ..
+                } => (
+                    id,
+                    tr(locale, "Context Compaction", "上下文压缩").to_owned(),
+                    Cow::Owned(format!("{before_messages} → {after_messages}")),
+                    Some(timestamp),
+                ),
+                TimelineItem::ErrorBanner { id, title, dismissed: false, .. } => (
+                    id, tr(locale, "Error", "错误").to_owned(), Cow::Borrowed(title.as_str()), None,
+                ),
+                TimelineItem::AssistantTurn { .. } | TimelineItem::ErrorBanner { .. } => return None,
+            };
+            Some(TimelineDot {
                 scroll_idx: idx,
                 item_id: id.clone(),
-                tooltip: format!("{} · {title}", tr(locale, "Error", "错误")),
-            }),
-            TimelineItem::AssistantTurn { .. }
-            | TimelineItem::ErrorBanner {
-                dismissed: true, ..
-            } => None,
+                heading,
+                preview: timeline_dot_preview(&detail),
+                time: timestamp.and_then(|value| message_time::marker_label(value)),
+            })
         })
         .collect();
 
@@ -665,12 +687,10 @@ pub fn render_messages_timeline(
                                 let st = app_state.clone();
                                 let item_id = dot.item_id.clone();
                                 let scroll_idx = dot.scroll_idx;
-                                let tip = format!(
-                                    "{} / {} · {}",
-                                    dot_idx + 1,
-                                    total_dots,
-                                    dot.tooltip
-                                );
+                                let tip_heading = format!("{} · {} / {}", dot.heading, dot_idx + 1, total_dots);
+                                let tip_preview = dot.preview.clone();
+                                let tip_time = dot.time.clone();
+                                let tip_palette = *palette;
                                 let group_name: SharedString =
                                     format!("tl-dot-grp-{scroll_idx}").into();
 
@@ -686,7 +706,13 @@ pub fn render_messages_timeline(
                                     .items_center()
                                     .justify_center()
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(tip.clone()).build(window, cx)
+                                        let heading = tip_heading.clone();
+                                        let preview = tip_preview.clone();
+                                        let time = tip_time.clone();
+                                        Tooltip::element(move |window, _| {
+                                            render_timeline_dot_tip(&heading, &preview, time.as_deref(), &tip_palette, window)
+                                        })
+                                        .build(window, cx)
                                     })
                                     .on_click(move |_, _, cx| {
                                         let (smooth_y, next_scrolled_up) =
