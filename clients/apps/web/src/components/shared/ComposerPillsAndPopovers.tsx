@@ -15,7 +15,7 @@ export interface ContextChipsRowProps {
 export function ContextChipsRow({ chips, onRemoveChip }: ContextChipsRowProps) {
   if (chips.length === 0) return null;
   return (
-    <div className="flex min-w-0 flex-wrap gap-1.5">
+    <div className="flex max-h-[min(8rem,28dvh)] min-w-0 flex-wrap content-start gap-1.5 overflow-y-auto overscroll-y-contain qio-scrollbar">
       {chips.map((chip) => (
         <span
           key={chip.id}
@@ -34,7 +34,7 @@ export function ContextChipsRow({ chips, onRemoveChip }: ContextChipsRowProps) {
               chip.id,
               event.detail === 0 && document.activeElement === event.currentTarget,
             )}
-            className="inline-flex size-5 shrink-0 [@media(pointer:coarse)]:size-11 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+            className="inline-flex size-5 shrink-0 [@media(pointer:coarse)]:size-11 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
             aria-label={`Remove ${chip.label}`}
           >
             <X className="w-3 h-3" />
