@@ -256,14 +256,16 @@ fn deepseek_and_bigmodel_endpoint_derivation_and_protocol_resolution() {
 
 #[test]
 fn runtime_inherits_active_llm_credentials_without_cross_provider_leak() {
-    // 1. Active DeepSeek gateway (OpenAI protocol) inherits URL, key, model, and protocol hint.
+    // 1. Active DeepSeek gateway (OpenAI protocol) inherits URL, QIOQIO_LLM_KEYS pool, and
+    //    protocol hint, while pinning web-tool model to `deepseek-flash` even if main model is
+    //    `deepseek-reasoner`.
     let mut ds_env = BTreeMap::new();
     ds_env.insert(
         "QIOQIO_LLM_URL".to_owned(),
         "http://api.deepseek.com.tsecbench.gw/v1".to_owned(),
     );
-    ds_env.insert("QIOQIO_LLM_KEY".to_owned(), "sk-ds-1,sk-ds-2".to_owned());
-    ds_env.insert("QIOQIO_LLM_MODEL".to_owned(), "deepseek-flash".to_owned());
+    ds_env.insert("QIOQIO_LLM_KEYS".to_owned(), "sk-ds-1,sk-ds-2".to_owned());
+    ds_env.insert("QIOQIO_LLM_MODEL".to_owned(), "deepseek-reasoner".to_owned());
     ds_env.insert("QIOQIO_LLM_PROTOCOL".to_owned(), "openai".to_owned());
 
     let rt_ds = WebResearchRuntimeConfig::resolve_with_env_fn(
@@ -285,6 +287,20 @@ fn runtime_inherits_active_llm_credentials_without_cross_provider_leak() {
     );
     assert!(rt_ds.bigmodel_api_key.is_none());
     assert_eq!(rt_ds.active_llm_provider_hint.as_deref(), Some("deepseek"));
+
+    // Explicit QIOQIO_SEARCH_DEEPSEEK_MODEL overrides the default deepseek-flash.
+    ds_env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_MODEL".to_owned(),
+        "deepseek-v4-pro".to_owned(),
+    );
+    let rt_ds_override = WebResearchRuntimeConfig::resolve_with_env_fn(
+        &ds_env,
+        None,
+        Duration::from_secs(15),
+        None,
+        |_| None,
+    );
+    assert_eq!(rt_ds_override.deepseek_model, "deepseek-v4-pro");
 
     // 2. Active BigModel Anthropic gateway inherits into BigModel, never leaks into DeepSeek,
     //    and prioritizes BigModel ahead of DeepSeek in `auto` order.
@@ -794,6 +810,165 @@ async fn bigmodel_chat_completions_and_responses_fallback_end_to_end() {
     assert!(!tool_out.is_error, "{}", tool_out.content);
     assert_eq!(tool_out.metadata.get("provider"), Some(&json!("bigmodel")));
     assert!(tool_out.content.contains("Tokio Docs"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn deepseek_read_url_skips_local_dns_and_search_handles_object_error_and_zero_hits() {
+    let (addr, server) = spawn_mock_server(|req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let tool = body["tools"][0]["type"].as_str().unwrap();
+        let prompt = body["messages"][0]["content"].as_str().unwrap();
+        if tool == "deepseek_read_url" {
+            assert!(prompt.contains("https://no-local-dns.example.invalid/advisory"));
+            return MockResp::ok(json!({
+                "id": "msg_nodns",
+                "type": "message",
+                "content": [
+                    {
+                        "type": "web_fetch_tool_result",
+                        "tool_use_id": "srvtoolu_rl_nodns",
+                        "kind": "read_link",
+                        "content": {
+                            "type": "web_fetch_result",
+                            "url": "https://no-local-dns.example.invalid/advisory",
+                            "content": {
+                                "type": "document",
+                                "source": { "type": "text", "media_type": "text/plain", "data": "" },
+                                "title": "Server-Resolved Advisory"
+                            }
+                        }
+                    },
+                    { "type": "text", "text": "# Server-Resolved Advisory\n\nFetched cleanly by server." }
+                ]
+            }));
+        }
+        if prompt.contains("obj-error") {
+            return MockResp::ok(json!({
+                "id": "msg_obj_err",
+                "type": "message",
+                "content": [
+                    {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "srvtoolu_s_err",
+                        "content": {
+                            "type": "web_search_tool_result_error",
+                            "error_code": "unavailable"
+                        }
+                    }
+                ]
+            }));
+        }
+        MockResp::ok(json!({
+            "id": "msg_empty",
+            "type": "message",
+            "content": [{ "type": "text", "text": "Answered from memory without searching." }]
+        }))
+    })
+    .await;
+
+    let rt = WebResearchRuntimeConfig {
+        deepseek_api_key: Some("sk-ds".to_owned()),
+        deepseek_base_url: format!("http://{addr}/anthropic"),
+        ..WebResearchRuntimeConfig::default()
+    };
+
+    // Unresolvable host succeeds via server-side deepseek_read_url without local DNS lookup.
+    let fetched = DeepSeekFetchProvider::fetch(
+        "https://no-local-dns.example.invalid/advisory",
+        &WebEgressPolicy::default(),
+        &rt,
+    )
+    .await
+    .expect("server-side read_url must not fail on container local DNS");
+    assert_eq!(fetched.title, "Server-Resolved Advisory");
+    assert!(fetched.content.contains("Fetched cleanly by server."));
+
+    // Object-form web_search_tool_result_error surfaces as Err.
+    let err_obj = DeepSeekSearchProvider
+        .search(
+            &SearchQuery {
+                query: "obj-error test".to_owned(),
+                max_results: 5,
+                ..SearchQuery::default()
+            },
+            &rt,
+        )
+        .await
+        .expect_err("object-form error must fail");
+    assert!(err_obj.contains("unavailable"), "{err_obj}");
+
+    // 0-hit unexecuted search surfaces as Err so search chain can fall back.
+    let err_empty = DeepSeekSearchProvider
+        .search(
+            &SearchQuery {
+                query: "zero-hit test".to_owned(),
+                max_results: 5,
+                ..SearchQuery::default()
+            },
+            &rt,
+        )
+        .await
+        .expect_err("0-hit search must fail so fallback chain runs");
+    assert!(err_empty.contains("0 structured results"), "{err_empty}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn bigmodel_clamps_70_char_query_uses_string_search_intent_and_falls_back_to_coding_plan() {
+    let (addr, server) = spawn_mock_server(|req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let ws = &body["tools"][0]["web_search"];
+        assert_eq!(ws["search_intent"], json!("false"));
+        let sq = ws["search_query"].as_str().unwrap();
+        assert!(
+            sq.chars().count() <= 70,
+            "search_query exceeded 70 chars: {}",
+            sq.chars().count()
+        );
+        if req.path == "/api/paas/v4/chat/completions" {
+            return MockResp::err(
+                "429 Too Many Requests",
+                json!({"error": {"code": "1113", "message": "余额不足或无可用资源包"}}),
+            );
+        }
+        if req.path == "/api/coding/paas/v4/chat/completions" {
+            return MockResp::ok(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "ok" } }],
+                "web_search": [{
+                    "title": "Coding Plan Search Hit",
+                    "link": "https://example.org/coding-plan",
+                    "content": "Resolved via Coding Plan fallback."
+                }]
+            }));
+        }
+        MockResp::err("404 Not Found", json!({"error": "unexpected"}))
+    })
+    .await;
+
+    let rt = WebResearchRuntimeConfig {
+        bigmodel_api_key: Some("sk-coding-only".to_owned()),
+        bigmodel_base_url: format!("http://{addr}/api/anthropic"),
+        ..WebResearchRuntimeConfig::default()
+    };
+
+    let long_q = "CVE-2026-12345 enterprise middleware deserialization vulnerability root cause analysis and patch diff verification details".to_owned();
+    let out = BigModelSearchProvider
+        .search(
+            &SearchQuery {
+                query: long_q,
+                max_results: 5,
+                ..SearchQuery::default()
+            },
+            &rt,
+        )
+        .await
+        .expect("coding plan fallback ok");
+    assert_eq!(out.hits.len(), 1);
+    assert_eq!(out.hits[0].title, "Coding Plan Search Hit");
+    assert!(out.query_used.chars().count() <= 70);
 
     server.abort();
 }

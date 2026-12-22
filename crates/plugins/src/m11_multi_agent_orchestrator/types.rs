@@ -256,6 +256,12 @@ pub struct NativeSubagentRuntime {
     /// Optional per-tier LLM providers (`fast`, `default`, `frontier`). Unconfigured tiers
     /// silently fall back to `llm` (`default`).
     pub tier_llms: BTreeMap<ModelTier, Arc<dyn LlmProvider>>,
+    /// Optional per-tier primary model identifiers so `AgentTask.model` and model-scoped
+    /// reasoning guards match the Worker tier's actual model rather than the leader's.
+    pub tier_models: BTreeMap<ModelTier, String>,
+    /// Optional per-tier LLM environment overrides (`QIOQIO_LLM_*`) applied to spawned child
+    /// `ExecutionContext.env` so Worker web tools inherit their own tier's provider/key.
+    pub tier_envs: BTreeMap<ModelTier, BTreeMap<String, String>>,
     pub tool_registry: Arc<RwLock<ToolRegistry>>,
     pub base_plugins: Vec<Arc<dyn HarnessPlugin>>,
     pub engine_config: EngineConfig,
@@ -281,6 +287,8 @@ impl NativeSubagentRuntime {
             llm,
             probe_llm: None,
             tier_llms: BTreeMap::new(),
+            tier_models: BTreeMap::new(),
+            tier_envs: BTreeMap::new(),
             tool_registry,
             base_plugins: Vec::new(),
             engine_config: EngineConfig::default(),
@@ -298,6 +306,21 @@ impl NativeSubagentRuntime {
 
     pub fn with_tier_llm(mut self, tier: ModelTier, llm: Arc<dyn LlmProvider>) -> Self {
         self.tier_llms.insert(tier, llm);
+        self
+    }
+
+    pub fn with_tier_model(mut self, tier: ModelTier, model: impl Into<String>) -> Self {
+        let model = model.into();
+        if !model.trim().is_empty() {
+            self.tier_models.insert(tier, model);
+        }
+        self
+    }
+
+    pub fn with_tier_env(mut self, tier: ModelTier, env: BTreeMap<String, String>) -> Self {
+        if !env.is_empty() {
+            self.tier_envs.insert(tier, env);
+        }
         self
     }
 

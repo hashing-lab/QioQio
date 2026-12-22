@@ -115,6 +115,21 @@ fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
         }
     };
 
+    let proxy_url = [
+        "QIOQIO_WEB_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    });
+
     WebToolsConfig {
         primary_provider: web.primary_provider.clone(),
         deepseek_base_url: web.deepseek_base_url.clone(),
@@ -125,7 +140,7 @@ fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
         max_redirects: web.max_redirects,
         prefer_browser_domains: web.prefer_browser_domains.clone(),
         egress_policy,
-        proxy_url: None,
+        proxy_url,
     }
 }
 

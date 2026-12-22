@@ -16,7 +16,8 @@ use url::Url;
 use super::WebToolsConfig;
 use super::browser_bridge::{BrowserExtensionClient, BrowserTaskRequest};
 use super::egress::{
-    GuardedHttpOptions, guarded_http_get, parse_and_validate_url_syntax, validate_url_and_resolve,
+    GuardedHttpOptions, guarded_http_get, parse_and_validate_url_syntax,
+    validate_url_static_policy,
 };
 use super::html_md::{decode_html_bytes, html_to_markdown};
 use super::providers::{DeepSeekFetchProvider, WebResearchRuntimeConfig};
@@ -129,12 +130,14 @@ impl Tool for WebFetchTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        // Always enforce syntax + egress policy before cache or network access.
+        // Validate syntax + static egress policy without local DNS lookup so server-side URL
+        // readers (`deepseek_read_url`) work in gateway-only containers without public local DNS.
+        // Local direct HTTP fetches (`guarded_http_get`) still enforce full DNS+IP validation.
         let parsed_url = match parse_and_validate_url_syntax(raw_url) {
             Ok(u) => u,
             Err(err) => return Ok(ToolOutput::err(err.to_string())),
         };
-        if let Err(err) = validate_url_and_resolve(&parsed_url, &self.config.egress_policy).await {
+        if let Err(err) = validate_url_static_policy(&parsed_url, &self.config.egress_policy) {
             return Ok(ToolOutput::err(err.to_string()));
         }
 

@@ -14,11 +14,13 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use url::Url;
 
+use super::deepseek::truncate_deepseek_query;
 use super::{SearchHit, SearchOutcome, SearchProvider, SearchQuery, WebResearchRuntimeConfig};
 
 pub const BIGMODEL_DEFAULT_BASE_URL: &str = "https://open.bigmodel.cn";
 pub const BIGMODEL_DEFAULT_WEB_MODEL: &str = "glm-4-air";
 pub const BIGMODEL_DEFAULT_SEARCH_ENGINE: &str = "search_pro";
+pub const BIGMODEL_MAX_QUERY_CHARS: usize = 70;
 const MIN_LLM_WEB_TOOL_TIMEOUT_SECS: u64 = 45;
 
 /// Wire protocol used for BigModel / GLM server-side `web_search`.
@@ -183,6 +185,27 @@ fn is_protocol_mismatch_http(status: u16, body: &str) -> bool {
     false
 }
 
+fn is_paas_billing_or_plan_mismatch(status: u16, body: &str) -> bool {
+    if matches!(status, 402 | 404 | 405) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("1113") || lower.contains("余额不足") || lower.contains("insufficient")
+}
+
+fn derive_bigmodel_coding_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return format!("{trimmed}/api/coding/paas/v4/chat/completions");
+    };
+    let raw_path = parsed.path().trim_end_matches('/').to_owned();
+    let prefix = strip_known_bigmodel_suffix(&raw_path);
+    parsed.set_path(&format!("{prefix}/api/coding/paas/v4/chat/completions"));
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
 fn build_llm_web_client(rt: &WebResearchRuntimeConfig) -> Result<reqwest::Client, String> {
     if rt.timeout >= Duration::from_secs(5)
         && rt.timeout < Duration::from_secs(MIN_LLM_WEB_TOOL_TIMEOUT_SECS)
@@ -288,17 +311,26 @@ fn prepare_bigmodel_query(query: &SearchQuery) -> Result<(String, Option<String>
         .filter(|d| !d.is_empty())
         .collect();
     if cleaned_domains.len() == 1 {
-        return Ok((base.to_owned(), Some(cleaned_domains[0].to_owned())));
+        let used = truncate_deepseek_query(base, BIGMODEL_MAX_QUERY_CHARS);
+        return Ok((used, Some(cleaned_domains[0].to_owned())));
     }
+    let mut combined = base.to_owned();
     if cleaned_domains.len() > 1 && !base.contains("site:") {
         let clause = cleaned_domains
             .iter()
             .map(|d| format!("site:{d}"))
             .collect::<Vec<_>>()
             .join(" OR ");
-        return Ok((format!("{base} ({clause})"), None));
+        let candidate = format!("{base} ({clause})");
+        if candidate.chars().count() <= BIGMODEL_MAX_QUERY_CHARS {
+            combined = candidate;
+        }
     }
-    Ok((base.to_owned(), None))
+    let used = truncate_deepseek_query(&combined, BIGMODEL_MAX_QUERY_CHARS);
+    if used.is_empty() {
+        return Err(BigModelCallError::fatal("search query must not be empty"));
+    }
+    Ok((used, None))
 }
 
 async fn post_bigmodel_json(
@@ -356,7 +388,7 @@ async fn search_via_chat_completions(
         "enable": true,
         "search_engine": resolved_bigmodel_engine(rt),
         "search_query": query_used,
-        "search_intent": false,
+        "search_intent": "false",
         "count": count,
         "search_recency_filter": map_recency_filter(query.recency_days),
         "content_size": if query.need_content { "high" } else { "medium" },
@@ -397,7 +429,29 @@ async fn search_via_chat_completions(
         BigModelWebProtocol::ChatCompletions,
     );
     let client = build_llm_web_client(rt).map_err(BigModelCallError::fatal)?;
-    let parsed = post_bigmodel_json(&client, &endpoint, api_key, &payload).await?;
+    let parsed = match post_bigmodel_json(&client, &endpoint, api_key, &payload).await {
+        Ok(val) => val,
+        Err(first_err)
+            if rt.bigmodel_protocol == BigModelWebProtocol::Auto
+                && endpoint.contains("/api/paas/v4/chat/completions")
+                && is_paas_billing_or_plan_mismatch(
+                    first_err
+                        .message
+                        .strip_prefix("HTTP ")
+                        .and_then(|s| s.split(':').next())
+                        .and_then(|n| n.parse::<u16>().ok())
+                        .unwrap_or(0),
+                    &first_err.message,
+                ) =>
+        {
+            let coding_ep = derive_bigmodel_coding_endpoint(&rt.bigmodel_base_url);
+            match post_bigmodel_json(&client, &coding_ep, api_key, &payload).await {
+                Ok(val) => val,
+                Err(_) => return Err(first_err),
+            }
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut hits = Vec::new();
     let mut seen_urls = BTreeSet::new();

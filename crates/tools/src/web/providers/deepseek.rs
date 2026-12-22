@@ -12,7 +12,7 @@ use url::Url;
 
 use super::{SearchHit, SearchOutcome, SearchProvider, SearchQuery, WebResearchRuntimeConfig};
 use crate::web::egress::{
-    WebEgressPolicy, parse_and_validate_url_syntax, validate_url_and_resolve,
+    WebEgressPolicy, parse_and_validate_url_syntax, validate_url_static_policy,
 };
 
 pub const DEEPSEEK_DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
@@ -534,7 +534,17 @@ async fn search_via_anthropic(
         for block in blocks {
             match block.get("type").and_then(Value::as_str).unwrap_or_default() {
                 "web_search_tool_result" => {
-                    if let Some(items) = block.get("content").and_then(Value::as_array) {
+                    if let Some(obj) = block.get("content").and_then(Value::as_object) {
+                        if obj.get("type").and_then(Value::as_str)
+                            == Some("web_search_tool_result_error")
+                        {
+                            let code = obj
+                                .get("error_code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unavailable");
+                            tool_errors.push(code.to_owned());
+                        }
+                    } else if let Some(items) = block.get("content").and_then(Value::as_array) {
                         for item in items {
                             if item.get("type").and_then(Value::as_str)
                                 == Some("web_search_tool_result_error")
@@ -716,11 +726,16 @@ fn finalize_web_tool_search_outcome(
     mut hits: Vec<SearchHit>,
     tool_errors: Vec<String>,
 ) -> Result<SearchOutcome, ProtocolCallError> {
-    if hits.is_empty() && !tool_errors.is_empty() {
-        return Err(ProtocolCallError::fatal(format!(
-            "deepseek_web_search tool error: {}",
-            tool_errors.join(", ")
-        )));
+    if hits.is_empty() {
+        if !tool_errors.is_empty() {
+            return Err(ProtocolCallError::fatal(format!(
+                "deepseek_web_search tool error: {}",
+                tool_errors.join(", ")
+            )));
+        }
+        return Err(ProtocolCallError::fatal(
+            "deepseek_web_search returned 0 structured results",
+        ));
     }
     hits.truncate(max_results.clamp(1, 50));
     for (idx, hit) in hits.iter_mut().enumerate() {
@@ -836,9 +851,7 @@ impl DeepSeekFetchProvider {
             .ok_or_else(|| "DeepSeek API key not configured".to_owned())?;
 
         let parsed_url = parse_and_validate_url_syntax(raw_url).map_err(|e| e.to_string())?;
-        validate_url_and_resolve(&parsed_url, egress_policy)
-            .await
-            .map_err(|e| e.to_string())?;
+        validate_url_static_policy(&parsed_url, egress_policy).map_err(|e| e.to_string())?;
 
         let candidates = resolve_deepseek_protocol_candidates(
             rt.deepseek_protocol,

@@ -1014,7 +1014,21 @@ pub(crate) fn build_m11_runtime_options_with(
                                 format!("subagent-tier-{tier_name}"),
                                 llm_trace,
                             );
-                            runtime = runtime.with_tier_llm(tier, traced_tier);
+                            let primary = tier_spec.primary();
+                            let mut tier_env = std::collections::BTreeMap::new();
+                            tier_env.insert("QIOQIO_LLM_URL".to_owned(), primary.url.clone());
+                            tier_env.insert("QIOQIO_LLM_MODEL".to_owned(), primary.model.clone());
+                            tier_env.insert(
+                                "QIOQIO_LLM_PROTOCOL".to_owned(),
+                                primary.protocol.adapter_kind().to_owned(),
+                            );
+                            if let Some(key) = &primary.api_key {
+                                tier_env.insert("QIOQIO_LLM_KEY".to_owned(), key.clone());
+                            }
+                            runtime = runtime
+                                .with_tier_llm(tier, traced_tier)
+                                .with_tier_model(tier, primary.model.clone())
+                                .with_tier_env(tier, tier_env);
                         }
                         Err(err) => {
                             tracing::warn!(

@@ -563,6 +563,25 @@ impl OrchestratorSubagentDelegate {
         }
 
         let mut merged_env = ctx.env.clone();
+        if let Some(tier_env) = rt
+            .tier_envs
+            .get(&effective_tier)
+            .or_else(|| rt.tier_envs.get(&ModelTier::Default))
+        {
+            for stale in [
+                "QIOQIO_LLM_URL",
+                "QIOQIO_LLM_MODEL",
+                "QIOQIO_LLM_KEY",
+                "QIOQIO_LLM_KEYS",
+                "QIOQIO_LLM_API_KEY",
+                "QIOQIO_LLM_PROTOCOL",
+            ] {
+                merged_env.remove(stale);
+            }
+            for (k, v) in tier_env {
+                merged_env.insert(k.clone(), v.clone());
+            }
+        }
         for (k, v) in &effective_req_env {
             merged_env.insert(k.clone(), v.clone());
         }
@@ -592,6 +611,12 @@ impl OrchestratorSubagentDelegate {
         } else {
             effective_tier.as_str()
         };
+        let effective_model = rt
+            .tier_models
+            .get(&effective_tier)
+            .or_else(|| rt.tier_models.get(&ModelTier::Default))
+            .cloned()
+            .unwrap_or_else(|| self.config.default_model.clone());
         let task = AgentTask {
             task_id: TaskId::new(),
             prompt: Self::build_scoped_prompt(req, false, allow_message_leader),
@@ -600,7 +625,7 @@ impl OrchestratorSubagentDelegate {
                 .clone()
                 .unwrap_or_else(|| "subagent".to_owned()),
             static_system_prefix: self.config.default_static_prefix.clone(),
-            model: self.config.default_model.clone(),
+            model: effective_model,
             budget: sub_budget,
             metadata: BTreeMap::from([("tier".to_owned(), serde_json::json!(tier_meta_str))]),
         };

@@ -133,9 +133,7 @@ impl StreamJson {
                     write_model_update(&mut attempts, request_id, update)
                 },
                 |env| {
-                    if let Some(scenario) =
-                        write_persisted_event(env.payload, &redactor, true, 16 * 1024)?
-                    {
+                    if let Some(scenario) = write_persisted_event(env.payload, &redactor, true)? {
                         active_scenario = scenario;
                     }
                     last_stdout_emit.set(Instant::now());
@@ -208,7 +206,6 @@ pub(crate) fn write_persisted_event(
     payload: EventPayload,
     redactor: &SecretRedactor,
     emit_tool_scenario: bool,
-    tool_output_limit: usize,
 ) -> Result<Option<String>> {
     let mut scenario = None;
     match payload {
@@ -291,7 +288,6 @@ pub(crate) fn write_persisted_event(
             duration_ms,
         } => {
             let redacted_out = redactor.redact_str(&output.content);
-            let bounded = truncate_stream_tool_output(&redacted_out, tool_output_limit);
             let spill_path = output.offloaded_path.as_deref().map(|path| {
                 redactor.redact_str(&path.to_string_lossy())
             });
@@ -301,7 +297,7 @@ pub(crate) fn write_persisted_event(
                 "name": tool_name,
                 "is_error": output.is_error,
                 "duration_ms": duration_ms,
-                "output": bounded,
+                "output": redacted_out,
                 "spill_path": spill_path,
             }))?;
             if !output.is_error
@@ -365,18 +361,6 @@ pub(crate) fn write_persisted_event(
         _ => {}
     }
     Ok(scenario)
-}
-
-fn truncate_stream_tool_output(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    let omitted = raw.len().saturating_sub(end);
-    format!("{}\n… ({omitted} bytes omitted)", &raw[..end])
 }
 
 pub(crate) fn write_line(event: &impl serde::Serialize) -> Result<()> {

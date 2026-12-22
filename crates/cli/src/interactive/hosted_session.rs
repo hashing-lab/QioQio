@@ -214,7 +214,7 @@ impl LocalHost {
                                 _ => {}
                             }
                         }
-                        write_persisted_event(event.payload, &self.redactor, false, 512 * 1024)?;
+                        write_persisted_event(event.payload, &self.redactor, false)?;
                     }
                     ControllerEvent::ScenarioSwitched { .. } => self.write_status().await?,
                     ControllerEvent::HostedTurnFinished(result) => {

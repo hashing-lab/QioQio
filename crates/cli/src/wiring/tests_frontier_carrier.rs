@@ -682,6 +682,8 @@ async fn test_6_async_synthesizer_curation_audit_events_and_cold_worker_disclosu
                 llm: Arc::clone(&guarded_llm),
                 probe_llm: Some(Arc::clone(&guarded_llm)),
                 tier_llms: BTreeMap::new(),
+                tier_models: BTreeMap::new(),
+                tier_envs: BTreeMap::new(),
                 tool_registry: Arc::clone(&tool_registry),
                 base_plugins: Vec::new(),
                 engine_config: qioqio_core::EngineConfig::default(),

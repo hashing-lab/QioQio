@@ -201,6 +201,7 @@ impl WebResearchRuntimeConfig {
         let (active_llm_url, active_llm_key, active_llm_model, active_llm_proto) =
             if let Some(url) = qioqio_llm_url {
                 let key = lookup("QIOQIO_LLM_KEY")
+                    .or_else(|| lookup("QIOQIO_LLM_KEYS"))
                     .or_else(|| lookup("QIOQIO_LLM_API_KEY"))
                     .and_then(|raw| first_non_empty_key(&raw));
                 let model = lookup("QIOQIO_LLM_MODEL");
@@ -258,17 +259,9 @@ impl WebResearchRuntimeConfig {
             None
         };
 
+        // DeepSeek's server-side `deepseek_web_search` / `deepseek_read_url` tools require
+        // `deepseek-flash` by default; only override when explicitly requested via env.
         let deepseek_model = lookup("QIOQIO_SEARCH_DEEPSEEK_MODEL")
-            .or_else(|| {
-                active_is_deepseek
-                    .then(|| active_llm_model.clone())
-                    .flatten()
-                    .filter(|m| m.to_ascii_lowercase().starts_with("deepseek"))
-            })
-            .or_else(|| {
-                lookup("DEEPSEEK_MODEL")
-                    .filter(|m| m.to_ascii_lowercase().starts_with("deepseek"))
-            })
             .unwrap_or_else(|| DEEPSEEK_DEFAULT_WEB_MODEL.to_owned());
 
         let explicit_bm_key = lookup("QIOQIO_SEARCH_BIGMODEL_API_KEY")

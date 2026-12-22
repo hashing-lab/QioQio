@@ -218,6 +218,128 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Validates a URL against static `policy` rules (scheme, userinfo, cloud metadata hosts,
+/// blocked/allowed domains, literal private/loopback/reserved IPs) WITHOUT performing local
+/// container DNS resolution. Used before server-side URL readers (`deepseek_read_url`) so
+/// gateway-only environments without public local DNS still delegate resolution to the provider.
+pub fn validate_url_static_policy(url: &Url, policy: &WebEgressPolicy) -> Result<(), EgressHttpError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(EgressHttpError::Blocked {
+            url: url.to_string(),
+            reason: format!("unsupported URL scheme '{}'", url.scheme()),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(EgressHttpError::Blocked {
+            url: redact_url_userinfo(url),
+            reason: "embedded URL credentials (userinfo) are forbidden".to_owned(),
+        });
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err(EgressHttpError::InvalidUrl {
+            url: url.to_string(),
+            reason: "missing host".to_owned(),
+        });
+    };
+    let host = normalize_host(raw_host);
+    if host.is_empty() {
+        return Err(EgressHttpError::InvalidUrl {
+            url: url.to_string(),
+            reason: "empty host".to_owned(),
+        });
+    }
+    if url.port_or_known_default().is_none() {
+        return Err(EgressHttpError::InvalidUrl {
+            url: url.to_string(),
+            reason: "cannot determine port".to_owned(),
+        });
+    }
+
+    if is_cloud_metadata_host(&host) {
+        return Err(EgressHttpError::Blocked {
+            url: url.to_string(),
+            reason: format!("cloud metadata host '{host}' is hard-blocked"),
+        });
+    }
+
+    match policy {
+        WebEgressPolicy::Offline => Err(EgressHttpError::Blocked {
+            url: url.to_string(),
+            reason: "outbound web access is disabled by offline egress policy".to_owned(),
+        }),
+        WebEgressPolicy::ScopedWhitelist {
+            allowed_domains,
+            allowed_cidrs,
+        } => {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_cloud_metadata_ip(ip) {
+                    return Err(EgressHttpError::Blocked {
+                        url: url.to_string(),
+                        reason: format!("cloud metadata IP '{ip}' is hard-blocked"),
+                    });
+                }
+                if cidr_allowed(ip, allowed_cidrs) || domain_allowed(&host, allowed_domains) {
+                    return Ok(());
+                }
+                return Err(EgressHttpError::Blocked {
+                    url: url.to_string(),
+                    reason: format!("IP '{ip}' is outside scoped whitelist"),
+                });
+            }
+            if !allowed_domains.is_empty() && !domain_allowed(&host, allowed_domains) {
+                return Err(EgressHttpError::Blocked {
+                    url: url.to_string(),
+                    reason: format!("domain '{host}' is outside scoped allowed_domains"),
+                });
+            }
+            if allowed_domains.is_empty() && allowed_cidrs.is_empty() {
+                return Err(EgressHttpError::Blocked {
+                    url: url.to_string(),
+                    reason: "scoped whitelist has no allowed_domains or allowed_cidrs".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        WebEgressPolicy::GuardedPublic {
+            blocked_domains,
+            allow_loopback_hosts,
+        } => {
+            if domain_allowed(&host, blocked_domains) {
+                return Err(EgressHttpError::Blocked {
+                    url: url.to_string(),
+                    reason: format!("domain '{host}' is in blocked_domains"),
+                });
+            }
+            let loopback_allowed = domain_allowed(&host, allow_loopback_hosts);
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_cloud_metadata_ip(ip) {
+                    return Err(EgressHttpError::Blocked {
+                        url: url.to_string(),
+                        reason: format!("cloud metadata IP '{ip}' is hard-blocked"),
+                    });
+                }
+                if loopback_allowed && is_loopback_ip(ip) {
+                    return Ok(());
+                }
+                if is_private_or_reserved_ip(ip) {
+                    return Err(EgressHttpError::Blocked {
+                        url: url.to_string(),
+                        reason: format!("private/loopback/reserved IP '{ip}' is blocked"),
+                    });
+                }
+                return Ok(());
+            }
+            if (host == "localhost" || host.ends_with(".localhost")) && !loopback_allowed {
+                return Err(EgressHttpError::Blocked {
+                    url: url.to_string(),
+                    reason: format!("loopback host '{host}' is blocked"),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Validates a URL against `policy` and resolves its DNS addresses, validating every
 /// resolved IP address against SSRF, private/reserved ranges, and cloud metadata blocks.
 pub async fn validate_url_and_resolve(
