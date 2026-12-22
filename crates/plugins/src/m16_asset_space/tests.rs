@@ -899,3 +899,353 @@ async fn untrusted_repo_fresh_session_asset_search_skips_implicit_project_fallba
     let parsed: Value = serde_json::from_str(&out.content).unwrap();
     assert_eq!(parsed["count"], 0);
 }
+
+#[tokio::test]
+async fn m16_turn1_catalog_compaction_anchor_per_session_isolation_and_custom_fact_vault() {
+    use qioqio_core::{AgentRunOutcome, ChatMessage, ModelHookContext, RunTermination, TokenUsage};
+
+    use crate::m05_context_hygiene::{ContextHygieneConfig, ContextHygienePlugin};
+    use crate::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig};
+    use crate::state_bridge::DigestAnchorProvider;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let sess_a = tmp.path().join("sess_a");
+    let sess_b = tmp.path().join("sess_b");
+    let facts_dir = tmp.path().join("facts");
+
+    let plugin = Arc::new(
+        AssetSpacePlugin::new(AssetSpaceConfig {
+            global_dir: Some(tmp.path().join("glob")),
+            project_dir: None,
+            session_dir: None,
+            facts_dir: Some(facts_dir.clone()),
+            facts_write_vault: "engagement/bench".to_owned(),
+            inject_session_hint: true,
+            untrusted_repo: true,
+            ..AssetSpaceConfig::default()
+        })
+        .with_redactor(Arc::new(Redactor::new(&[
+            "LIT_SECRET_REDACTOR_TOKEN".to_owned()
+        ]))),
+    );
+
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+
+    // Seed Session A with 2 entities, 1 secret note, and 1 verified link; Session B stays empty.
+    let ctx_a_tool = tool_ctx(&ws, &[("QIOQIO_ASSET_SESSION_DIR", sess_a.to_str().unwrap())]);
+    let ent1 = serde_json::from_str::<Value>(
+        &write_tool
+            .execute(
+                json!({
+                    "action": "put",
+                    "scope": "session",
+                    "kind": "entity",
+                    "title": "Ingress Proxy",
+                    "summary": "Reverse proxy entrypoint",
+                    "content": "proxy host"
+                }),
+                &ctx_a_tool,
+            )
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let ent1_id = ent1["asset_id"].as_str().unwrap().to_owned();
+
+    let ent2 = serde_json::from_str::<Value>(
+        &write_tool
+            .execute(
+                json!({
+                    "action": "put",
+                    "scope": "session",
+                    "kind": "entity",
+                    "title": "Internal API",
+                    "summary": "Upstream service",
+                    "content": "api host"
+                }),
+                &ctx_a_tool,
+            )
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let ent2_id = ent2["asset_id"].as_str().unwrap().to_owned();
+
+    let sec_note = serde_json::from_str::<Value>(
+        &write_tool
+            .execute(
+                json!({
+                    "action": "put",
+                    "scope": "session",
+                    "kind": "note",
+                    "title": "SECRET_TITLE_MUST_NOT_LEAK",
+                    "summary": "SECRET_SUMMARY_MUST_NOT_LEAK",
+                    "content": "SECRET_BODY_MUST_NOT_LEAK",
+                    "sensitivity": "secret"
+                }),
+                &ctx_a_tool,
+            )
+            .await
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    let sec_note_id = sec_note["asset_id"].as_str().unwrap().to_owned();
+
+    write_tool
+        .execute(
+            json!({
+                "action": "link",
+                "scope": "session",
+                "src_id": ent1_id,
+                "rel": "forwards_to",
+                "dst_id": ent2_id,
+                "link_state": "verified"
+            }),
+            &ctx_a_tool,
+        )
+        .await
+        .unwrap();
+
+    // Link secret note too so render_digest_anchor must mask secret titles in BOTH Nodes and Links.
+    write_tool
+        .execute(
+            json!({
+                "action": "link",
+                "scope": "session",
+                "src_id": sec_note_id,
+                "rel": "authenticates",
+                "dst_id": ent2_id,
+                "link_state": "verified"
+            }),
+            &ctx_a_tool,
+        )
+        .await
+        .unwrap();
+
+    // 1. Promote normal asset -> fact_cloud MUST land in configured `engagement/bench` vault.
+    let prom = write_tool
+        .execute(
+            json!({
+                "action": "promote",
+                "scope": "session",
+                "asset_id": ent1_id,
+                "target_scope": "fact_cloud"
+            }),
+            &ctx_a_tool,
+        )
+        .await
+        .unwrap();
+    assert!(!prom.is_error, "promote failed: {}", prom.content);
+    let prom_json: Value = serde_json::from_str(&prom.content).unwrap();
+    assert_eq!(prom_json["vault"], "engagement/bench");
+    let fstore = FactStore::open_dir(&facts_dir).unwrap();
+    let fsum = fstore
+        .catalog_summary(&["engagement/bench".to_owned()], None)
+        .unwrap();
+    assert_eq!(fsum.total_active, 1);
+
+    // 2. Concurrent Session A & Session B hooks: A gets live catalog + anchor, B gets neither!
+    let pctx_a = plugin_ctx(&ws);
+    let pctx_b = plugin_ctx(&ws);
+    let mut start_a = AgentStartContext {
+        static_system_prefix: String::new(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::from([(
+            "QIOQIO_ASSET_SESSION_DIR".to_owned(),
+            sess_a.to_string_lossy().into_owned(),
+        )]),
+        metadata: BTreeMap::new(),
+    };
+    let mut start_b = AgentStartContext {
+        static_system_prefix: String::new(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::from([(
+            "QIOQIO_ASSET_SESSION_DIR".to_owned(),
+            sess_b.to_string_lossy().into_owned(),
+        )]),
+        metadata: BTreeMap::new(),
+    };
+    plugin.before_agent(&pctx_a, &mut start_a).await.unwrap();
+    plugin.before_agent(&pctx_b, &mut start_b).await.unwrap();
+
+    // Turn 1 (`step == 0`, matching HarnessEngine's 0-indexed ModelHookContext::step) injects
+    // live catalog for A once, nothing for empty B, and Turn 2 (`step == 1`) does NOT duplicate.
+    let mut msgs_a = vec![ChatMessage::user("start A")];
+    let mut mask_a = None;
+    let mut mctx_a = ModelHookContext {
+        step: 0,
+        static_system_prefix: "",
+        messages: &mut msgs_a,
+        tools: &[],
+        visible_tool_mask: &mut mask_a,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx_a, &mut mctx_a).await.unwrap();
+    assert_eq!(msgs_a.len(), 2);
+    assert!(msgs_a[1].content.contains("[AssetSpace M16 Catalog]"));
+    assert!(msgs_a[1].content.contains("3 assets"));
+    assert!(msgs_a[1].content.contains("2 links (2 verified"));
+    assert!(!msgs_a[1].content.contains("SECRET_TITLE_MUST_NOT_LEAK"));
+    assert!(!msgs_a[1].content.contains("SECRET_SUMMARY_MUST_NOT_LEAK"));
+    assert!(!msgs_a[1].content.contains("SECRET_BODY_MUST_NOT_LEAK"));
+
+    let mut mctx_a_step1 = ModelHookContext {
+        step: 1,
+        static_system_prefix: "",
+        messages: &mut msgs_a,
+        tools: &[],
+        visible_tool_mask: &mut mask_a,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx_a, &mut mctx_a_step1).await.unwrap();
+    assert_eq!(msgs_a.len(), 2, "step 1 must not double-inject catalog");
+
+    // `--resume` starts with a fresh before_agent and step >= 1 (e.g. step == 5): must inject once.
+    let pctx_resume = plugin_ctx(&ws);
+    let mut start_resume = start_a.clone();
+    plugin.before_agent(&pctx_resume, &mut start_resume).await.unwrap();
+    let mut msgs_res = vec![ChatMessage::user("resumed prompt")];
+    let mut mask_res = None;
+    let mut mctx_res = ModelHookContext {
+        step: 5,
+        static_system_prefix: "",
+        messages: &mut msgs_res,
+        tools: &[],
+        visible_tool_mask: &mut mask_res,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx_resume, &mut mctx_res).await.unwrap();
+    assert_eq!(msgs_res.len(), 2, "--resume first turn must receive live M16 catalog");
+    let mut mctx_res_next = ModelHookContext {
+        step: 6,
+        static_system_prefix: "",
+        messages: &mut msgs_res,
+        tools: &[],
+        visible_tool_mask: &mut mask_res,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx_resume, &mut mctx_res_next).await.unwrap();
+    assert_eq!(msgs_res.len(), 2, "--resume subsequent turn must not duplicate catalog");
+
+    let mut msgs_b = vec![ChatMessage::user("start B")];
+    let mut mask_b = None;
+    let mut mctx_b = ModelHookContext {
+        step: 0,
+        static_system_prefix: "",
+        messages: &mut msgs_b,
+        tools: &[],
+        visible_tool_mask: &mut mask_b,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx_b, &mut mctx_b).await.unwrap();
+    assert_eq!(msgs_b.len(), 1, "empty session B must not receive catalog noise");
+
+    // 3. DigestAnchorProvider on M16 + M15 integrates cleanly with M05::pre_compact while preserving blackboard.
+    let anchor_a = plugin
+        .render_digest_anchor(&pctx_a)
+        .await
+        .unwrap()
+        .expect("session A compaction anchor");
+    assert!(anchor_a.contains("[AssetSpace M16 Session Anchor]"));
+    assert!(anchor_a.contains("Ingress Proxy"));
+    assert!(anchor_a.contains("forwards_to"));
+    assert!(anchor_a.contains("[redacted-secret] [secret]"));
+    assert!(anchor_a.contains("[redacted-secret] --(authenticates, verified)--> Internal API"));
+    assert!(!anchor_a.contains("SECRET_TITLE_MUST_NOT_LEAK"));
+    assert!(!anchor_a.contains("SECRET_SUMMARY_MUST_NOT_LEAK"));
+    assert!(!anchor_a.contains("SECRET_BODY_MUST_NOT_LEAK"));
+    assert!(plugin.render_digest_anchor(&pctx_b).await.unwrap().is_none());
+
+    // M16 with `inject_session_hint = false` MUST return None from render_digest_anchor.
+    let m16_no_hint = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(tmp.path().join("glob")),
+        session_dir: Some(sess_a.clone()),
+        inject_session_hint: false,
+        untrusted_repo: true,
+        ..AssetSpaceConfig::default()
+    });
+    assert!(m16_no_hint.render_digest_anchor(&pctx_a).await.unwrap().is_none());
+
+    let m15_plugin = Arc::new(FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["engagement/bench".to_owned()],
+        write_vault: "engagement/bench".to_owned(),
+        inject_session_hint: true,
+        untrusted_repo: true,
+        ..FactCloudPluginConfig::default()
+    }));
+    let m15_anchor = m15_plugin
+        .render_digest_anchor(&pctx_a)
+        .await
+        .unwrap()
+        .expect("M15 anchor");
+    assert!(m15_anchor.contains("[FactCloud M15 Anchor]"));
+    assert!(m15_anchor.contains("1 active"));
+
+    // Blind M15 (`inject_session_hint = false`) MUST emit None anchor.
+    let m15_blind = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: vec!["engagement/bench".to_owned()],
+        write_vault: "engagement/bench".to_owned(),
+        inject_session_hint: false,
+        untrusted_repo: true,
+        ..FactCloudPluginConfig::default()
+    });
+    assert!(m15_blind.render_digest_anchor(&pctx_a).await.unwrap().is_none());
+
+    // M05 pre_compact embeds fallback blackboard + M15 + M16 anchors together!
+    pctx_a
+        .blackboard
+        .write(qioqio_core::BlackboardEntry::new(
+            "todo/active",
+            qioqio_core::BlackboardLayer::Core,
+            qioqio_core::BlackboardEntryKind::Finding,
+            json!({"items": [{"content": "Verify upstream auth", "status": "in_progress"}]}),
+            pctx_a.agent_id.clone(),
+        ))
+        .await
+        .unwrap();
+    let m05 = ContextHygienePlugin::new(ContextHygieneConfig::default())
+        .with_digest_anchor_provider(Arc::clone(&m15_plugin) as Arc<dyn DigestAnchorProvider>)
+        .with_digest_anchor_provider(Arc::clone(&plugin) as Arc<dyn DigestAnchorProvider>);
+    let mut compact_ctx = qioqio_core::CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: vec![ChatMessage::user("initial objective")],
+        target_token_budget: 4000,
+        compacted_summary: None,
+        pruned_up_to: None,
+    };
+    m05.pre_compact(&pctx_a, &mut compact_ctx).await.unwrap();
+    let summary = compact_ctx.compacted_summary.expect("compaction summary produced");
+    assert!(summary.contains("todo/active"), "blackboard snapshot must not be displaced: {summary}");
+    assert!(summary.contains("[FactCloud M15 Anchor]"), "M15 anchor missing: {summary}");
+    assert!(summary.contains("[AssetSpace M16 Session Anchor]"), "M16 anchor missing: {summary}");
+
+    // 4. after_agent clears cached session env cleanly.
+    let mut dummy_out = AgentRunOutcome {
+        task_id: qioqio_core::TaskId::new(),
+        agent_id: pctx_a.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        final_output: String::new(),
+        steps: 1,
+        usage: TokenUsage::default(),
+        termination: RunTermination::Completed,
+        verified: true,
+        head_event_id: None,
+    };
+    plugin.after_agent(&pctx_a, &mut dummy_out).await.unwrap();
+    assert!(plugin.render_digest_anchor(&pctx_a).await.unwrap().is_none());
+}

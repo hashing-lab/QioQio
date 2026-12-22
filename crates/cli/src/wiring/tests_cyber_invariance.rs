@@ -125,6 +125,7 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   and `message_leader(kind="converged"|"dead_end")` branch protocol in `cyber-session`/`cyber-commander`
 // - Wave 3 tooling-parity fixes in `skills/cyber-container/SKILL.md` (`pwn-init`, `binwalk3`,
 //   `qemu-<arch>`, baked-in Python/CLI tools) + canonical M16 Asset Graph relation/epoch convention
+// - Cross-challenge `series_notes` / `distilled_notes` forwarding instruction in `skills/cyber-commander/SKILL.md`
 // (`tool_names`, `tool_specs_sha256`, `iron_rules_sha256`, `reasoning_prohibitions_sha256`, and all
 // general scenarios stay 100% unchanged).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
@@ -149,7 +150,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "47d10ec84c9ac5aa183834550e93293b894fa4db787d87ec083ca6957840346b",
-        static_prefix_sha256: "26ed8dc5211d215ac5f1e03ad685ac672e33ce2f92d0fc7c630f3242706c41d9",
+        static_prefix_sha256: "6a44d105dda0443f409426296fb1b0831ed146e893d77021c064afc940f4cc23",
         worker_prefix_sha256: Some(
             "4858622c1b14da686f10afc5c2309cd77c067cd891b320aad7bd109385db8212",
         ),

@@ -692,11 +692,20 @@ pub(crate) fn build_m16_plugin(
                 .map(PathBuf::from)
                 .collect()
         });
+    let facts_write_vault = {
+        let trimmed = profile.plugins.config.m15_fact_cloud.write_vault.trim();
+        if trimmed.is_empty() {
+            "global".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
     let cfg = AssetSpaceConfig {
         global_dir,
         project_dir,
         session_dir: resolved_session_dir,
         facts_dir,
+        facts_write_vault,
         inject_session_hint: m16.is_none_or(|c| c.inject_session_hint),
         max_hint_chars: m16.map_or(1200, |c| c.max_hint_chars.max(256)),
         allow_agent_writes: m16.is_none_or(|c| c.allow_agent_writes),

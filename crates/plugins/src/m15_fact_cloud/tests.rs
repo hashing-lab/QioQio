@@ -120,7 +120,7 @@ async fn m15_plugin_tools_end_to_end_and_before_agent_hint() {
     let mut msgs1 = Vec::new();
     let mut mask1 = None;
     let mut mctx1 = ModelHookContext {
-        step: 1,
+        step: 0,
         static_system_prefix: &start1.static_system_prefix,
         messages: &mut msgs1,
         tools: &[],
@@ -133,11 +133,11 @@ async fn m15_plugin_tools_end_to_end_and_before_agent_hint() {
     assert!(msgs1[0].content.contains("[FactCloud M15 Catalog]"));
     assert!(msgs1[0].content.contains("1 active"));
 
-    // Step 2 must not re-inject the Turn-1 catalog message.
+    // Turn 2 (`step == 1`) must not re-inject the Turn-1 catalog message.
     let mut msgs2 = Vec::new();
     let mut mask2 = None;
     let mut mctx2 = ModelHookContext {
-        step: 2,
+        step: 1,
         static_system_prefix: &start1.static_system_prefix,
         messages: &mut msgs2,
         tools: &[],
@@ -180,10 +180,11 @@ async fn m15_plugin_tools_end_to_end_and_before_agent_hint() {
         "subsequent subagents must receive byte-identical static_system_prefix after fact writes"
     );
 
+    // `--resume` starts with a fresh before_agent and step >= 1 (e.g. step == 5): must inject once.
     let mut msgs_b = Vec::new();
     let mut mask_b = None;
     let mut mctx_b = ModelHookContext {
-        step: 1,
+        step: 5,
         static_system_prefix: &start2.static_system_prefix,
         messages: &mut msgs_b,
         tools: &[],
@@ -194,6 +195,20 @@ async fn m15_plugin_tools_end_to_end_and_before_agent_hint() {
     plugin.before_model(&pctx_b, &mut mctx_b).await.unwrap();
     assert_eq!(msgs_b.len(), 1);
     assert!(msgs_b[0].content.contains("2 active"));
+
+    let mut msgs_b2 = Vec::new();
+    let mut mask_b2 = None;
+    let mut mctx_b2 = ModelHookContext {
+        step: 6,
+        static_system_prefix: &start2.static_system_prefix,
+        messages: &mut msgs_b2,
+        tools: &[],
+        visible_tool_mask: &mut mask_b2,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx_b, &mut mctx_b2).await.unwrap();
+    assert!(msgs_b2.is_empty());
 }
 
 #[tokio::test]

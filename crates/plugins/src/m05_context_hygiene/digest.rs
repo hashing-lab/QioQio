@@ -35,7 +35,7 @@ const MAX_TOOL_LEDGER_ITEMS: usize = 28;
 const MAX_ASSISTANT_FINDINGS: usize = 8;
 const MAX_ASSISTANT_SNIPPET_CHARS: usize = 280;
 const MAX_SPILL_INDEX_ITEMS: usize = 24;
-pub const MAX_AUTHORITATIVE_STATE_CHARS: usize = 2_400;
+pub const MAX_AUTHORITATIVE_STATE_CHARS: usize = 3_600;
 
 /// Wraps deterministic ledger/blackboard ground truth in an explicit `<authoritative_state>`
 /// block stamped with UTC wall-clock time so post-compaction reasoning cannot hallucinate over

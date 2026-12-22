@@ -341,7 +341,11 @@ fn progressive_detail_json(detail: &AssetDetail, store: &AssetStore) -> Value {
     base
 }
 
-fn build_fact_from_export(export: FactCloudExportRecord, origin: OriginRef) -> NewFactInput {
+fn build_fact_from_export(
+    export: FactCloudExportRecord,
+    origin: OriginRef,
+    write_vault: &str,
+) -> NewFactInput {
     let claim = if !export.summary.trim().is_empty() {
         export.summary.clone()
     } else if let Some(ref text) = export.inline_text {
@@ -396,8 +400,14 @@ fn build_fact_from_export(export: FactCloudExportRecord, origin: OriginRef) -> N
         ext.insert("asset_attrs".to_owned(), json!(export.attrs_json));
     }
 
+    let effective_vault = if write_vault.trim().is_empty() {
+        "global".to_owned()
+    } else {
+        write_vault.trim().to_owned()
+    };
+
     NewFactInput {
-        vault: "global".to_owned(),
+        vault: effective_vault,
         visibility: Visibility::Private,
         kind: FactKind::Observation,
         title: export.title,
@@ -922,7 +932,11 @@ impl AssetWriteTool {
                 Ok(s) => s,
                 Err(e) => return Ok(ToolOutput::err(e.to_string())),
             };
-            let input = build_fact_from_export(exported, self.shared.origin_from_ctx(ctx));
+            let input = build_fact_from_export(
+                exported,
+                self.shared.origin_from_ctx(ctx),
+                &self.shared.config.facts_write_vault,
+            );
             return match fact_store.record_fact(input) {
                 Ok((fact, notes)) => Ok(ToolOutput::ok(
                     serde_json::to_string_pretty(&json!({

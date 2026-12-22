@@ -382,18 +382,35 @@ impl HarnessPlugin for ContextHygienePlugin {
         );
 
         let mut anchor_blocks = Vec::new();
+        let mut has_primary_blackboard_anchor = false;
         for provider in &self.digest_anchor_providers {
             if let Ok(Some(anchor)) = provider.render_digest_anchor(ctx).await
                 && !anchor.trim().is_empty()
             {
+                if matches!(
+                    provider.provider_id(),
+                    "m04_state_blackboard" | "m14_frontier_ledger"
+                ) {
+                    has_primary_blackboard_anchor = true;
+                }
                 anchor_blocks.push(anchor);
             }
         }
-        let authoritative_body = if !anchor_blocks.is_empty() {
-            Some(anchor_blocks.join("\n\n"))
-        } else {
-            digest::render_blackboard_snapshot(ctx.blackboard.as_ref()).await
-        };
+        if !has_primary_blackboard_anchor
+            && let Some(bb_snap) = digest::render_blackboard_snapshot(ctx.blackboard.as_ref()).await
+            && !bb_snap.trim().is_empty()
+        {
+            let bounded_bb = if anchor_blocks.is_empty() {
+                bb_snap
+            } else {
+                crate::state_bridge::clip_digest_anchor(
+                    &bb_snap,
+                    crate::state_bridge::MAX_DIGEST_ANCHOR_CHARS,
+                )
+            };
+            anchor_blocks.insert(0, bounded_bb);
+        }
+        let authoritative_body = (!anchor_blocks.is_empty()).then(|| anchor_blocks.join("\n\n"));
         let authoritative_section = authoritative_body.as_deref().map(|body| {
             digest::render_authoritative_state_block_with_mission(
                 sticky_goal.as_deref(),

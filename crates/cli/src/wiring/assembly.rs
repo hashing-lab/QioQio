@@ -404,12 +404,14 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
-    // Mount M04/M14 first (bridge handles), then M10/M13 before M11 so cold probes inherit them.
+    // Mount M04/M14 first (bridge handles), then M10/M13, then M15/M16 (anchor providers),
+    // then M05 and other plugins, and finally M11 so cold probes inherit all base plugins.
     mount_plan.sort_by_key(|(id, _)| match id.as_str() {
         "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
         "m10_safety_guard" | "m13_output_compressor" => 1u8,
-        "m11_multi_agent_orchestrator" => 3u8,
-        _ => 2u8,
+        "m15_fact_cloud" | "m16_asset_space" => 2u8,
+        "m11_multi_agent_orchestrator" => 4u8,
+        _ => 3u8,
     });
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
@@ -682,6 +684,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 if m14_enabled && let Some(m14) = &frontier_ledger_opt {
                     m05_plugin =
                         m05_plugin.with_digest_anchor_provider(Arc::clone(m14) as Arc<dyn DigestAnchorProvider>);
+                }
+                let m15_enabled = enabled_ids.iter().any(|id| id == "m15_fact_cloud");
+                let m16_enabled = enabled_ids.iter().any(|id| id == "m16_asset_space");
+                if m15_enabled && let Some(m15) = &fact_cloud_opt {
+                    m05_plugin =
+                        m05_plugin.with_digest_anchor_provider(Arc::clone(m15) as Arc<dyn DigestAnchorProvider>);
+                }
+                if m16_enabled && let Some(m16) = &asset_space_opt {
+                    m05_plugin =
+                        m05_plugin.with_digest_anchor_provider(Arc::clone(m16) as Arc<dyn DigestAnchorProvider>);
                 }
                 let plugin = Arc::new(m05_plugin);
                 context_hygiene_opt = Some(Arc::clone(&plugin));

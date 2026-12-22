@@ -14,19 +14,24 @@ pub mod tools;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
-use qioqio_assets::{AssetScope, AssetSpacePaths, AssetStore, AssetStoreConfig, DEFAULT_MAX_BLOB_BYTES};
+use qioqio_assets::{
+    AssetMatrixQuery, AssetScope, AssetSpacePaths, AssetStore, AssetStoreConfig,
+    DEFAULT_MAX_BLOB_BYTES, Sensitivity,
+};
 use qioqio_core::{
-    AgentStartContext, CoreResult, Durability, HarnessPlugin, HookDecision, PluginContext,
-    PluginMetadata, Tool,
+    AgentRunOutcome, AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin,
+    HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionId, Tool,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::m10_safety_guard::{Redactor, canonicalize_with_nonexistent_tail};
+use crate::state_bridge::{DigestAnchorProvider, MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor};
 
 pub const PLUGIN_ID: &str = "m16_asset_space";
 
@@ -36,6 +41,7 @@ pub struct AssetSpaceConfig {
     pub project_dir: Option<PathBuf>,
     pub session_dir: Option<PathBuf>,
     pub facts_dir: Option<PathBuf>,
+    pub facts_write_vault: String,
     pub inject_session_hint: bool,
     pub max_hint_chars: usize,
     pub allow_agent_writes: bool,
@@ -51,6 +57,7 @@ impl Default for AssetSpaceConfig {
             project_dir: None,
             session_dir: None,
             facts_dir: None,
+            facts_write_vault: "global".to_owned(),
             inject_session_hint: true,
             max_hint_chars: 1200,
             allow_agent_writes: true,
@@ -65,8 +72,20 @@ pub struct AssetSpacePlugin {
     metadata: PluginMetadata,
     config: AssetSpaceConfig,
     stores: Arc<StdMutex<BTreeMap<(PathBuf, AssetScope), AssetStore>>>,
+    session_envs: Arc<StdMutex<BTreeMap<SessionId, BTreeMap<String, String>>>>,
+    catalog_pending: Arc<StdMutex<BTreeSet<SessionId>>>,
     redactor: Arc<Redactor>,
 }
+
+const TRACKED_SESSION_ENV_KEYS: &[&str] = &[
+    "QIOQIO_ASSET_SESSION_DIR",
+    "QIOQIO_ASSETS_PROJECT_DIR",
+    "QIOQIO_ASSETS_GLOBAL_DIR",
+    "QIOQIO_FACTS_DIR",
+    "QIOQIO_HOME",
+    "HOME",
+    "USERPROFILE",
+];
 
 impl AssetSpacePlugin {
     pub fn new(config: AssetSpaceConfig) -> Self {
@@ -80,8 +99,84 @@ impl AssetSpacePlugin {
             },
             config,
             stores: Arc::new(StdMutex::new(BTreeMap::new())),
+            session_envs: Arc::new(StdMutex::new(BTreeMap::new())),
+            catalog_pending: Arc::new(StdMutex::new(BTreeSet::new())),
             redactor: Arc::new(Redactor::new(&[])),
         }
+    }
+
+    fn record_session_env(&self, session_id: &SessionId, env: &BTreeMap<String, String>) {
+        let filtered: BTreeMap<String, String> = TRACKED_SESSION_ENV_KEYS
+            .iter()
+            .filter_map(|&k| {
+                env.get(k)
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| (k.to_owned(), v.to_owned()))
+            })
+            .collect();
+        if let Ok(mut guard) = self.session_envs.lock() {
+            if filtered.is_empty() {
+                guard.remove(session_id);
+            } else {
+                guard.insert(session_id.clone(), filtered);
+            }
+        }
+    }
+
+    fn clear_session_env(&self, session_id: &SessionId) {
+        if let Ok(mut guard) = self.session_envs.lock() {
+            guard.remove(session_id);
+        }
+    }
+
+    fn arm_catalog_pending(&self, session_id: &SessionId) {
+        if let Ok(mut guard) = self.catalog_pending.lock() {
+            guard.insert(session_id.clone());
+        }
+    }
+
+    fn take_catalog_pending(&self, session_id: &SessionId) -> bool {
+        self.catalog_pending
+            .lock()
+            .ok()
+            .is_some_and(|mut guard| guard.remove(session_id))
+    }
+
+    fn clear_catalog_pending(&self, session_id: &SessionId) {
+        if let Ok(mut guard) = self.catalog_pending.lock() {
+            guard.remove(session_id);
+        }
+    }
+
+    fn session_env_for(&self, session_id: &SessionId) -> BTreeMap<String, String> {
+        self.session_envs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(session_id).cloned())
+            .unwrap_or_default()
+    }
+
+    fn store_config(&self) -> AssetStoreConfig {
+        AssetStoreConfig {
+            max_blob_bytes: self.config.max_blob_bytes,
+            allowed_external_roots: self.config.allowed_external_roots.clone(),
+        }
+    }
+
+    fn open_existing_scope_store(
+        &self,
+        scope: AssetScope,
+        ctx_env: &BTreeMap<String, String>,
+        workspace_root: &Path,
+        work_dir: &Path,
+    ) -> Option<AssetStore> {
+        let dir = resolve_scope_dir(&self.config, scope, ctx_env, workspace_root)?;
+        check_untrusted_containment(self.config.untrusted_repo, &dir, workspace_root, work_dir)
+            .ok()?;
+        open_or_get_cached_store(&self.stores, &dir, scope, &self.store_config(), false)
+            .ok()
+            .flatten()
     }
 
     pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
@@ -266,12 +361,15 @@ impl HarnessPlugin for AssetSpacePlugin {
 
     async fn before_agent(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         start: &mut AgentStartContext,
     ) -> CoreResult<HookDecision> {
+        self.record_session_env(&ctx.session_id, &start.env);
         if !self.config.inject_session_hint || self.config.max_hint_chars == 0 {
+            self.clear_catalog_pending(&ctx.session_id);
             return Ok(HookDecision::Continue);
         }
+        self.arm_catalog_pending(&ctx.session_id);
 
         // Keep `static_system_prefix` 100% static and deterministic so concurrent subagents
         // sharing a `PrefixStabilityGuard` never drift or mutate prefix hashes.
@@ -279,5 +377,207 @@ impl HarnessPlugin for AssetSpacePlugin {
         let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
         start.static_system_prefix.push_str(&clipped);
         Ok(HookDecision::Continue)
+    }
+
+    async fn before_model(
+        &self,
+        ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        if !self.config.inject_session_hint
+            || self.config.max_hint_chars == 0
+            || !self.take_catalog_pending(&ctx.session_id)
+        {
+            return Ok(HookDecision::Continue);
+        }
+
+        let ctx_env = self.session_env_for(&ctx.session_id);
+        let mut scope_parts = Vec::new();
+        let mut first_scope: Option<&'static str> = None;
+        for scope in [AssetScope::Session, AssetScope::Project, AssetScope::Global] {
+            let Some(store) =
+                self.open_existing_scope_store(scope, &ctx_env, &ctx.workspace_root, &ctx.work_dir)
+            else {
+                continue;
+            };
+            let Ok(assets) = store.list(None, None, 200) else {
+                continue;
+            };
+            if assets.is_empty() {
+                continue;
+            }
+            if first_scope.is_none() {
+                first_scope = Some(scope.as_str());
+            }
+            let matrix_summary = store
+                .matrix(&AssetMatrixQuery {
+                    include_unlinked_pairs: false,
+                    ..AssetMatrixQuery::default()
+                })
+                .ok()
+                .map(|m| m.summary);
+            let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
+            for a in &assets {
+                *by_kind.entry(a.kind.as_str()).or_insert(0) += 1;
+            }
+            let kinds_str = by_kind
+                .into_iter()
+                .map(|(k, c)| format!("{c} {k}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let links_str = match matrix_summary {
+                Some(s) if s.total_links > 0 => {
+                    let pending = s.discovered + s.untested;
+                    format!(
+                        ", {} links ({} verified, {} pending, {} failed)",
+                        s.total_links, s.verified, pending, s.failed
+                    )
+                }
+                _ => String::new(),
+            };
+            let count_str = if assets.len() == 200 {
+                "200+".to_owned()
+            } else {
+                assets.len().to_string()
+            };
+            scope_parts.push(format!(
+                "{}: {count_str} assets ({kinds_str}){links_str}",
+                scope.as_str()
+            ));
+        }
+
+        if !scope_parts.is_empty() {
+            let hint_scope = first_scope.unwrap_or("session");
+            let msg = format!(
+                "[AssetSpace M16 Catalog] {}. Use `asset_search(mode=\"graph\"|\"matrix\"|\"path\", scope=\"{hint_scope}\")` to inspect existing topology and uncovered pairs before re-probing.",
+                scope_parts.join("; ")
+            );
+            let clipped: String = msg.chars().take(self.config.max_hint_chars).collect();
+            model_ctx.messages.push(ChatMessage::user(clipped));
+        }
+        Ok(HookDecision::Continue)
+    }
+
+    async fn after_agent(
+        &self,
+        ctx: &PluginContext,
+        _outcome: &mut AgentRunOutcome,
+    ) -> CoreResult<()> {
+        self.clear_session_env(&ctx.session_id);
+        self.clear_catalog_pending(&ctx.session_id);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl DigestAnchorProvider for AssetSpacePlugin {
+    fn provider_id(&self) -> &str {
+        PLUGIN_ID
+    }
+
+    async fn render_digest_anchor(&self, ctx: &PluginContext) -> CoreResult<Option<String>> {
+        if !self.config.inject_session_hint || self.config.max_hint_chars == 0 {
+            return Ok(None);
+        }
+        let ctx_env = self.session_env_for(&ctx.session_id);
+        let Some(store) = self.open_existing_scope_store(
+            AssetScope::Session,
+            &ctx_env,
+            &ctx.workspace_root,
+            &ctx.work_dir,
+        ) else {
+            return Ok(None);
+        };
+        let Ok(assets) = store.list(None, None, 32) else {
+            return Ok(None);
+        };
+        if assets.is_empty() {
+            return Ok(None);
+        }
+        let matrix = store
+            .matrix(&AssetMatrixQuery {
+                include_unlinked_pairs: false,
+                ..AssetMatrixQuery::default()
+            })
+            .ok();
+
+        let known_sensitivity: BTreeMap<&str, Sensitivity> = assets
+            .iter()
+            .map(|a| (a.id.as_str(), a.sensitivity))
+            .collect();
+        let is_secret = |id: &str| -> bool {
+            if let Some(&sens) = known_sensitivity.get(id) {
+                return sens == Sensitivity::Secret;
+            }
+            store
+                .get(id)
+                .ok()
+                .is_some_and(|rec| rec.sensitivity == Sensitivity::Secret)
+        };
+
+        let count_str = if assets.len() == 32 {
+            "32+".to_owned()
+        } else {
+            assets.len().to_string()
+        };
+        let mut out = String::new();
+        if let Some(ref m) = matrix {
+            let pending = m.summary.discovered + m.summary.untested;
+            let _ = writeln!(
+                out,
+                "[AssetSpace M16 Session Anchor] {count_str} assets, {} links ({} verified, {} pending, {} failed)",
+                m.summary.total_links,
+                m.summary.verified,
+                pending,
+                m.summary.failed
+            );
+        } else {
+            let _ = writeln!(out, "[AssetSpace M16 Session Anchor] {count_str} assets");
+        }
+
+        out.push_str("Nodes:");
+        for a in assets.iter().take(8) {
+            let id_short: String = a.id.chars().take(8).collect();
+            let (title_clean, sec_tag): (String, &str) = if a.sensitivity == Sensitivity::Secret {
+                ("[redacted-secret]".to_owned(), " [secret]")
+            } else {
+                (a.title.chars().take(48).collect(), "")
+            };
+            let _ = write!(
+                out,
+                "\n- {id_short} ({}, {}): {title_clean}{sec_tag}",
+                a.kind.as_str(),
+                a.status
+            );
+        }
+
+        if let Some(ref m) = matrix
+            && !m.rows.is_empty()
+        {
+            out.push_str("\nLinks:");
+            for row in m.rows.iter().take(8) {
+                let src_t: String = if is_secret(&row.src_id) {
+                    "[redacted-secret]".to_owned()
+                } else {
+                    row.src_title.chars().take(32).collect()
+                };
+                let dst_t: String = if is_secret(&row.dst_id) {
+                    "[redacted-secret]".to_owned()
+                } else {
+                    row.dst_title.chars().take(32).collect()
+                };
+                let _ = write!(
+                    out,
+                    "\n- {src_t} --({}, {})--> {dst_t}",
+                    row.rel,
+                    row.state.as_str()
+                );
+            }
+        }
+        out.push_str(
+            "\nCall `asset_search(mode=\"graph\"|\"matrix\"|\"path\", scope=\"session\")` for full topology.",
+        );
+        let redacted = self.redactor.redact_str(&out).await;
+        Ok(Some(clip_digest_anchor(&redacted, MAX_DIGEST_ANCHOR_CHARS)))
     }
 }
