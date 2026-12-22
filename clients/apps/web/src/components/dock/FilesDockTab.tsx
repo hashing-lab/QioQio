@@ -1,9 +1,10 @@
 import type { UseThreadDockResult } from "@qioqio/client-core";
-import { ArrowLeft, AtSign, Check, CircleAlert, Copy, FileText, ChevronUp, FileCode2, Folder, Maximize2, Minimize2, Plus, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, AtSign, Check, CircleAlert, Copy, FileText, ChevronUp, Folder, Maximize2, Minimize2, Plus, RefreshCw, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MarkdownRenderer } from "../../dom-widgets/MarkdownRenderer";
 import { useClipboardFeedback } from "../../dom-widgets/useClipboardFeedback";
 import { ShikiCodeBlock } from "../../dom-widgets/ShikiCodeBlock";
+import { FileTypeIcon } from "../ui/FileTypeIcon";
 import { ShellIcon } from "../ui/ShellIcon";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 
@@ -399,7 +400,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
                     {entry.is_dir ? (
                       <Folder className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />
                     ) : (
-                      <FileCode2 className="w-3.5 h-3.5 text-[var(--qio-muted)] shrink-0" />
+                      <FileTypeIcon path={entry.rel_path} />
                     )}
                     <span title={entry.name} className="font-mono text-[var(--qio-text)] truncate">{entry.name}</span>
                   </span>
