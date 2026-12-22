@@ -35,6 +35,7 @@ export interface DesktopHeaderProps {
   onOpenPalette: () => void;
   onCycleLayout: () => void;
   onOpenApprovals: () => void;
+  terminalTriggerRef?: Ref<HTMLButtonElement>;
   onToggleTerminal: () => void;
   onToggleInspector: () => void;
 }
@@ -56,6 +57,7 @@ export function DesktopHeader({
   onOpenPalette,
   onCycleLayout,
   onOpenApprovals,
+  terminalTriggerRef,
   onToggleTerminal,
   onToggleInspector,
 }: DesktopHeaderProps) {
@@ -225,6 +227,7 @@ export function DesktopHeader({
 
         <button
           type="button"
+          ref={terminalTriggerRef}
           onClick={onToggleTerminal}
           title={t("Host Terminal (Ctrl+`)", "宿主机终端 (Ctrl+`)")}
           aria-label={t("Host Terminal", "宿主机终端")}

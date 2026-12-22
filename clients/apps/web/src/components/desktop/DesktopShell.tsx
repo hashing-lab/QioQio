@@ -65,6 +65,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
   useEffect(() => {
     setExpandedInspectorThread(null);
   }, [threadId, showInspector, primaryView]);
+  const terminalTriggerRef = useRef<HTMLButtonElement>(null);
   const [showTerminal, setShowTerminal] = useState(false);
   const [showToolLogsExpanded, setShowToolLogsExpanded] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -192,6 +193,7 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
             showInspector={showInspector}
             inspectorToggleRef={inspectorToggle}
             showTerminal={showTerminal}
+            terminalTriggerRef={terminalTriggerRef}
             terminalActive={terminal.session.status === "open"}
             onShowSidebar={() => setSidebarOpen(true)}
             onOpenNewThread={() => setNewThreadOpen(true)}
@@ -298,7 +300,10 @@ export function DesktopShell({ client, onCycleLayout }: DesktopShellProps) {
                 role={connection.role}
                 threadId={activeThread.activeThreadId}
                 terminal={terminal}
-                onClose={() => setShowTerminal(false)}
+                onClose={() => {
+                  setShowTerminal(false);
+                  terminalTriggerRef.current?.focus({ preventScroll: true });
+                }}
               />
             </main>
 

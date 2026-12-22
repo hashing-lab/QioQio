@@ -21,7 +21,7 @@ import {
   SquarePen,
   Terminal,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useUiPrefs, WEB_THEME_OPTIONS } from "../../hooks/useThemeAndLocale";
 import { useVisualViewportHeight } from "../../hooks/useVisualViewport";
 import { SchedulesView } from "../schedules/SchedulesView";
@@ -70,6 +70,7 @@ export function MobileShell({ client, onCycleLayout }: MobileShellProps) {
   const [mobileView, setMobileView] = useState<"workspace" | "schedules" | "settings">("workspace");
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [diffsOpen, setDiffsOpen] = useState(false);
+  const appearanceTriggerRef = useRef<HTMLButtonElement>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
@@ -219,6 +220,7 @@ export function MobileShell({ client, onCycleLayout }: MobileShellProps) {
               <button
                 type="button"
                 onClick={toggle}
+                ref={appearanceTriggerRef}
                 aria-label={t("Appearance & Connection", "外观与连接")}
                 aria-expanded={open}
                 className={`min-h-[40px] min-w-[40px] rounded-[var(--qio-radius-md)] inline-flex items-center justify-center cursor-pointer transition-colors ${
@@ -431,7 +433,10 @@ export function MobileShell({ client, onCycleLayout }: MobileShellProps) {
         threadId={activeThread.activeThreadId}
         terminal={terminal}
         compact
-        onClose={() => setTerminalOpen(false)}
+        onClose={() => {
+          setTerminalOpen(false);
+          appearanceTriggerRef.current?.focus({ preventScroll: true });
+        }}
       />
     </div>
   );
