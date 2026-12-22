@@ -3,10 +3,17 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentCapabilities, AgentExecutor, AgentRunOutcome, AgentTask, CoreError, CoreResult,
-    DefaultToolDispatcher, EngineConfig, ExecutionContext, ExecutorKind, HarnessEngine,
+    AgentCapabilities, AgentExecutor, AgentRunOutcome, AgentTask, ChatMessage, CoreError,
+    CoreResult, DefaultToolDispatcher, EngineConfig, ExecutionContext, ExecutorKind, HarnessEngine,
     LlmProvider, PluginManager, SessionStatus, TaskId, ToolDispatcher, ToolRegistry,
 };
+
+/// Task metadata key carrying prior conversation history (`Vec<ChatMessage>`) so
+/// `NativeExecutor` passes it directly into `HarnessEngine::run_with_initial_messages`.
+pub const INITIAL_MESSAGES_METADATA_KEY: &str = "qioqio.initial_messages";
+/// Marker stamped into `AgentTask::metadata` once `NativeExecutor` extracts non-empty
+/// initial messages so history-splicing plugins avoid duplicating them in `before_model`.
+pub const INITIAL_MESSAGES_SEEDED_KEY: &str = "qioqio.initial_messages_seeded";
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -170,7 +177,18 @@ impl AgentExecutor for NativeExecutor {
         &self.capabilities
     }
 
-    async fn execute(&self, task: AgentTask, ctx: &ExecutionContext) -> CoreResult<AgentRunOutcome> {
+    async fn execute(&self, mut task: AgentTask, ctx: &ExecutionContext) -> CoreResult<AgentRunOutcome> {
+        let initial_messages: Vec<ChatMessage> = task
+            .metadata
+            .remove(INITIAL_MESSAGES_METADATA_KEY)
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        if !initial_messages.is_empty() {
+            task.metadata.insert(
+                INITIAL_MESSAGES_SEEDED_KEY.to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        }
         if ctx.is_cancelled() {
             let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
             return Err(CoreError::Cancelled);
@@ -245,7 +263,7 @@ impl AgentExecutor for NativeExecutor {
                 let _ = effective_ctx.session.set_status(SessionStatus::Cancelled).await;
                 Err(CoreError::Cancelled)
             }
-            outcome = self.engine.run(task, &effective_ctx) => outcome,
+            outcome = self.engine.run_with_initial_messages(task, initial_messages, &effective_ctx) => outcome,
         }
     }
 

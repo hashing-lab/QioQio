@@ -263,11 +263,10 @@ pub(crate) fn delete_asset(
     } else {
         0
     };
-    tx.commit()?;
-
     if let (Some(root), Some(sha)) = (store_root, existing.blob_sha256.as_deref()) {
         delete_blob_if_unreferenced(root, sha, remaining_blob_refs)?;
     }
+    tx.commit()?;
 
     Ok(())
 }

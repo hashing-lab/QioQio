@@ -191,8 +191,17 @@ impl InteractiveHistoryPlugin {
 impl HarnessPlugin for InteractiveHistoryPlugin {
     fn metadata(&self) -> &PluginMetadata { &self.meta }
 
-    async fn before_agent(&self, _ctx: &PluginContext, _start: &mut AgentStartContext) -> CoreResult<HookDecision> {
-        let len = self.active_history.read().await.len();
+    async fn before_agent(&self, ctx: &PluginContext, _start: &mut AgentStartContext) -> CoreResult<HookDecision> {
+        let seeded_in_engine = ctx
+            .metadata
+            .get(qioqio_adapters::INITIAL_MESSAGES_SEEDED_KEY)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let len = if seeded_in_engine {
+            0
+        } else {
+            self.active_history.read().await.len()
+        };
         if let Ok(mut guard) = self.turn_prefix_len.lock() {
             *guard = Some(len);
         }

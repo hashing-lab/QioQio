@@ -355,6 +355,11 @@ async fn spawn_controller_with_role_llms(
         .unwrap_or_else(|| InteractionMode::from_scenario_id(&profile.scenario.id));
     plan_plugin.set_read_only_only(read_only_only);
     plan_plugin.set_active(interaction_mode == InteractionMode::PlanMode || read_only_only);
+    let hosted_assembly = hosted.as_ref().map(|state| HostedAssembly {
+        state: Arc::clone(state),
+        plan: Arc::clone(&plan_plugin),
+        catalog: hosted_catalog_config.clone().expect("prepared Desktop catalog config"),
+    });
     let assembled = assemble_plugins_and_tools_with_handles(
         &profile,
         &workspace_root,
@@ -372,11 +377,7 @@ async fn spawn_controller_with_role_llms(
         config.run_stop_without_writes,
         Some(Arc::clone(&persistent_sandbox) as Arc<dyn HarnessPlugin>),
         Some(&llm_trace),
-        hosted.as_ref().map(|state| HostedAssembly {
-            state: Arc::clone(state),
-            plan: Arc::clone(&plan_plugin),
-            catalog: hosted_catalog_config.clone().expect("prepared Desktop catalog config"),
-        }),
+        hosted_assembly.clone(),
         Some(&session_dir),
     )?;
     let plugins = assembled.plugins;
@@ -607,6 +608,7 @@ async fn spawn_controller_with_role_llms(
         interaction_mode: interaction_mode.clone(),
         pre_plan_mode,
         cli_settings,
+        hosted_assembly,
         shared_mode: Arc::clone(&shared_mode),
         explicit_profile: options.explicit_profile,
         mode_manually_selected: false,

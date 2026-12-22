@@ -1128,13 +1128,13 @@ impl LlmProvider for FailoverProviderPool {
                             failures.push(format!("{}: {err}", target.provider.provider_id()));
                         }
                         None => {
-                            for (failed_idx, hard_tier) in &failed_indices {
-                                self.record_failure(*failed_idx, *hard_tier);
-                            }
-                            self.record_success(idx);
-                            self.rate_limit_tracker.observe_success();
-                            let (_tx, rx) = tokio::sync::mpsc::channel(1);
-                            return Ok(rx);
+                            let err = qioqio_core::CoreError::Model(format!(
+                                "[transient:network] {}: stream closed immediately before emitting any chunk",
+                                target.provider.provider_id()
+                            ));
+                            all_rate_limited = false;
+                            failed_indices.push((idx, false));
+                            failures.push(err.to_string());
                         }
                     },
                     Err(err) => {

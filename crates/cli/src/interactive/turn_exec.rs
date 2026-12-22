@@ -345,6 +345,14 @@ fn build_turn_task(
         prompt
     };
     let mut task = make_agent_task(&rt.profile, role, effective_prompt.clone(), None, false);
+    if !is_external && !history.is_empty()
+        && let Ok(serialized) = serde_json::to_value(history)
+    {
+        task.metadata.insert(
+            qioqio_adapters::INITIAL_MESSAGES_METADATA_KEY.to_owned(),
+            serialized,
+        );
+    }
     if is_followup {
         let mut followup = FollowUpTask::new(effective_prompt);
         followup.assigned_role = Some(role.to_owned());

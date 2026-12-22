@@ -199,7 +199,7 @@ pub struct SafetyGuardPlugin {
     pub(super) high_risk_regexes: Vec<Regex>,
     pub(super) hitl_command_regexes: Vec<Regex>,
     pub(super) denied_command_regexes: Vec<Regex>,
-    pub(super) redactor: redaction::Redactor,
+    pub(super) redactor: Arc<redaction::Redactor>,
     pub(super) tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
     pub(super) compile_error: Option<String>,
     pub(super) untrusted_flag: AtomicBool,
@@ -244,7 +244,7 @@ impl SafetyGuardPlugin {
             high_risk_regexes,
             hitl_command_regexes,
             denied_command_regexes,
-            redactor: redaction::Redactor::new(&config.extra_secret_literals),
+            redactor: Arc::new(redaction::Redactor::new(&config.extra_secret_literals)),
             config,
             options: SafetyGuardOptions::default(),
             hitl: hitl.unwrap_or_else(|| Arc::new(FailClosedHitlApprover)),
@@ -301,6 +301,10 @@ impl SafetyGuardPlugin {
 
     pub fn redactor(&self) -> &Redactor {
         &self.redactor
+    }
+
+    pub fn shared_redactor(&self) -> Arc<Redactor> {
+        Arc::clone(&self.redactor)
     }
 
     pub fn with_untrusted_repo(self, untrusted: bool) -> Self {

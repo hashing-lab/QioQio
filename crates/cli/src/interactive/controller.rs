@@ -421,6 +421,7 @@ pub(super) struct ActorState {
     pub(super) interaction_mode: InteractionMode,
     pub(super) pre_plan_mode: InteractionMode,
     pub(super) cli_settings: Option<super::hosted_state::HostedSessionState>,
+    pub(super) hosted_assembly: Option<crate::wiring::assembly::HostedAssembly>,
     pub(super) shared_mode: Arc<StdRwLock<InteractionMode>>,
     pub(super) explicit_profile: bool,
     pub(super) mode_manually_selected: bool,

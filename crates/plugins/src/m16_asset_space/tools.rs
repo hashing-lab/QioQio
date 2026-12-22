@@ -443,7 +443,7 @@ impl Tool for AssetWriteTool {
             "action".to_owned(),
             json!({
                 "type": "string",
-                "enum": ["put", "update", "link", "promote", "delete"],
+                "enum": ["put", "update", "link", "unlink", "promote", "delete"],
                 "description": "Write operation to perform"
             }),
         );
@@ -531,7 +531,7 @@ impl Tool for AssetWriteTool {
         );
         ToolSpec::new(
             "asset_write",
-            "Create, update, link, promote, or delete assets in the 3-layer scoped Asset Space (`session`, `project`, `global`). Secret assets are strictly confined to `session` scope and blocked from promotion.",
+            "Create, update, link, unlink, promote, or delete assets in the 3-layer scoped Asset Space (`session`, `project`, `global`). Secret assets are strictly confined to `session` scope and blocked from promotion.",
             build_object_schema(params, &["action"]),
         )
     }
@@ -657,9 +657,9 @@ impl AssetWriteTool {
         let (source_bytes, source_path, external_path, inline_text) = match storage_mode {
             StorageMode::ManagedBlob => {
                 if let Some(ref sp) = source_path_raw {
-                    (None, Some(resolve_tool_path(sp, &ctx.work_dir)), None, None)
+                    (None, Some(resolve_tool_path(sp, &ctx.work_dir)), None, content_redacted)
                 } else if let Some(ref ep) = external_path_raw {
-                    (None, Some(resolve_tool_path(ep, &ctx.work_dir)), None, None)
+                    (None, Some(resolve_tool_path(ep, &ctx.work_dir)), None, content_redacted)
                 } else if let Some(txt) = content_redacted {
                     (Some(txt.into_bytes()), None, None, None)
                 } else {
@@ -675,7 +675,12 @@ impl AssetWriteTool {
                         "external_ref requires external_path or source_path",
                     ));
                 };
-                (None, None, Some(resolve_tool_path(&rp, &ctx.work_dir)), None)
+                (
+                    None,
+                    None,
+                    Some(resolve_tool_path(&rp, &ctx.work_dir)),
+                    content_redacted,
+                )
             }
             StorageMode::Inline => {
                 let Some(txt) = content_redacted else {

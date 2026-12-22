@@ -374,7 +374,14 @@ pub(crate) fn apply_scenario_profile_preserving_prefix(target: &mut ProfileConfi
             let trimmed = s.trim();
             !trimmed.is_empty() && trimmed != "python3 tests/poc_verify.py"
         });
+    let prev_m05 = target.plugins.config.m05_context_hygiene.clone();
     target.plugins.config = preset.plugins.config;
+    if target.plugins.config.m05_context_hygiene
+        == qioqio_profiles::M05ContextHygieneConfig::default()
+        && prev_m05 != qioqio_profiles::M05ContextHygieneConfig::default()
+    {
+        target.plugins.config.m05_context_hygiene = prev_m05;
+    }
     if let Some(poc) = custom_poc
         && target
             .plugins

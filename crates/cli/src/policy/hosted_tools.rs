@@ -158,6 +158,23 @@ impl HostedTools {
             {
                 return false;
             }
+            if spec.name == "asset_write"
+                && profile
+                    .plugins
+                    .config
+                    .m16_asset_space
+                    .as_ref()
+                    .is_some_and(|cfg| !cfg.allow_agent_writes)
+            {
+                return false;
+            }
+            if matches!(
+                spec.name.as_str(),
+                "fact_record" | "fact_revise" | "fact_feedback"
+            ) && !profile.plugins.config.m15_fact_cloud.allow_agent_writes
+            {
+                return false;
+            }
             if profile.sandbox.read_only_rootfs {
                 if matches!(
                     spec.name.as_str(),

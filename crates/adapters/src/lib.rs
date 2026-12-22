@@ -27,4 +27,7 @@ pub use acp::test_support;
 pub use error::{AdapterError, AdapterResult};
 pub use generic_cli::{GenericCliAdapter, GenericCliConfig};
 pub use mcp_client::{McpClientManager, McpServerConfig, McpToolAdapter};
-pub use native::{NativeExecutor, NativeExecutorConfig};
+pub use native::{
+    INITIAL_MESSAGES_METADATA_KEY, INITIAL_MESSAGES_SEEDED_KEY, NativeExecutor,
+    NativeExecutorConfig,
+};

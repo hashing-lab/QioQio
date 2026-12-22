@@ -243,6 +243,7 @@ struct SubagentEntry {
     cancel_siblings_on_success: bool,
     branch_opt_out_converge: bool,
     converge_cancelled: bool,
+    converge_abort_seq: Option<u64>,
 }
 
 impl SubagentEntry {
@@ -614,6 +615,7 @@ impl SubagentCommHub {
                 cancel_siblings_on_success,
                 branch_opt_out_converge: false,
                 converge_cancelled: false,
+                converge_abort_seq: None,
             },
         );
         self.record_lifecycle_event(
@@ -704,7 +706,7 @@ impl SubagentCommHub {
                 entry.converge_cancelled = true;
                 entry.last_event_at = now;
                 cancelled.push(entry.subagent_id.clone());
-                self.record_lifecycle_event(
+                let abort_seq = self.record_lifecycle_event(
                     &entry.subagent_id,
                     &entry.role,
                     SubagentLifecycleEventKind::Aborted,
@@ -712,6 +714,7 @@ impl SubagentCommHub {
                     None,
                     detail.clone(),
                 );
+                entry.converge_abort_seq = Some(abort_seq);
             }
         }
         cancelled
@@ -850,6 +853,9 @@ impl SubagentCommHub {
             let converge_cancelled = map
                 .get(&subagent_id)
                 .is_some_and(|existing| existing.converge_cancelled);
+            let converge_abort_seq = map
+                .get(&subagent_id)
+                .and_then(|existing| existing.converge_abort_seq);
             map.insert(
                 subagent_id.clone(),
                 SubagentEntry {
@@ -870,6 +876,7 @@ impl SubagentCommHub {
                     tool_calls,
                     last_tool,
                     completed_seq: None,
+                    converge_abort_seq,
                     effective_model_tier,
                     frontier_slot_busy,
                     branch_group_id,
@@ -948,7 +955,9 @@ impl SubagentCommHub {
                 let role = entry.role.clone();
                 if skip_dup_abort {
                     if status.is_terminal() && entry.completed_seq.is_none() {
-                        entry.completed_seq = Some(self.seq.load(Ordering::Relaxed));
+                        entry.completed_seq = entry
+                            .converge_abort_seq
+                            .or_else(|| Some(self.latest_event_seq()));
                     }
                 } else {
                     let ev_seq = self.record_lifecycle_event(

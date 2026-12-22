@@ -478,7 +478,11 @@ async fn controller_git_worktree_reuses_sandbox_and_merges_on_shutdown() {
     let ev1 = collect_until_idle(&mut event_rx, 10).await;
     let h1 = ctrl.persistent_sandbox().current_handle(ctrl.session_id()).await.expect("h1");
     assert_ne!(h1.work_dir, ws.path());
-    assert!(h1.work_dir.join("wt_file1.txt").exists());
+    assert!(
+        h1.work_dir.join("wt_file1.txt").exists(),
+        "wt_file1.txt missing in {}; ev1={ev1:?}",
+        h1.work_dir.display()
+    );
     assert!(!ws.path().join("wt_file1.txt").exists(), "must not merge before shutdown");
 
     ctrl.submit_input("Write wt_file2.txt").await.expect("turn 2");

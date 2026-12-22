@@ -145,6 +145,7 @@ fn wrap_tool_deferred(registry: &mut ToolRegistry, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct HostedAssembly {
     pub state: Arc<HostedSessionState>,
     pub plan: Arc<PlanModePlugin>,
@@ -349,8 +350,22 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         }
         None => SecretRedactor::from_profile(profile, secret_literals.clone()),
     };
+    let mut effective_profile = profile.clone();
+    if env_enables_asset_space()
+        && !effective_profile
+            .plugins
+            .enabled
+            .iter()
+            .any(|id| id == "m16_asset_space")
+    {
+        effective_profile
+            .plugins
+            .enabled
+            .push("m16_asset_space".to_owned());
+    }
+    let enabled_ids = effective_profile.plugins.effective_enabled();
     let policy = RuntimePolicyPlugin::with_shared_redactor(
-        profile.clone(),
+        effective_profile,
         active_contexts,
         runtime_redactor.clone(),
     );
@@ -383,10 +398,6 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     } else {
         Vec::new()
     };
-    let mut enabled_ids = enabled_ids;
-    if env_enables_asset_space() && !enabled_ids.iter().any(|id| id == "m16_asset_space") {
-        enabled_ids.push("m16_asset_space".to_owned());
-    }
     let mut mount_plan: Vec<(String, bool)> = enabled_ids
         .iter()
         .cloned()
@@ -615,18 +626,22 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let untrusted_repo = effective_untrusted
                     || std::env::var_os("QIOQIO_UNTRUSTED_REPO").is_some();
                 let m16_redactor = if profile.plugins.config.m10_safety_guard.redact_secrets_in_output {
-                    let mut lits = collect_workspace_env_secrets(workspace_root);
-                    for s in &secret_literals {
-                        if !lits.contains(s) {
-                            lits.push(s.clone());
+                    if let Some(guard) = &safety_guard_opt {
+                        Some(guard.shared_redactor())
+                    } else {
+                        let mut lits = collect_workspace_env_secrets(workspace_root);
+                        for s in &secret_literals {
+                            if !lits.contains(s) {
+                                lits.push(s.clone());
+                            }
                         }
-                    }
-                    for s in super::llm_chain::collect_env_llm_chain_secrets() {
-                        if !lits.contains(&s) {
-                            lits.push(s);
+                        for s in super::llm_chain::collect_env_llm_chain_secrets() {
+                            if !lits.contains(&s) {
+                                lits.push(s);
+                            }
                         }
+                        Some(Arc::new(qioqio_plugins::m10_safety_guard::Redactor::new(&lits)))
                     }
-                    Some(Arc::new(qioqio_plugins::m10_safety_guard::Redactor::new(&lits)))
                 } else {
                     None
                 };
@@ -989,6 +1004,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         && let Some(dir) = session_dir
                     {
                         runtime.subagent_logs_dir = Some(dir.join("subagents"));
+                    }
+                    if is_hosted {
+                        runtime
+                            .base_plugins
+                            .push(Arc::new(HostedToolGate::new(Arc::clone(&runtime_policy))));
                     }
                     runtime.base_plugins.push(Arc::new(HostedDelegationProgress::new(
                         Arc::clone(&session),

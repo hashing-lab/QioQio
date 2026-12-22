@@ -369,7 +369,7 @@ pub fn fork_session_dir(
     } else {
         std::fs::write(&dst_log, "")?;
     }
-    for sidecar in [".head", "turn_snapshots.json"] {
+    for sidecar in [".head", "events.jsonl.head", "turn_snapshots.json"] {
         let src = source_dir.join(sidecar);
         if src.is_file() {
             let _ = std::fs::copy(&src, dest_dir.join(sidecar));
@@ -685,6 +685,7 @@ mod fork_tests {
         std::fs::create_dir_all(&parent_dir).unwrap();
         std::fs::write(parent_dir.join("events.jsonl"), "{\"id\":\"e1\"}\n").unwrap();
         std::fs::write(parent_dir.join(".head"), "e1").unwrap();
+        std::fs::write(parent_dir.join("events.jsonl.head"), "e1").unwrap();
 
         let forked = fork_session_dir(&parent_dir, &ws, Some("refactor-exp")).expect("fork");
         assert_ne!(forked.dir, parent_dir);
@@ -695,6 +696,10 @@ mod fork_tests {
             "{\"id\":\"e1\"}\n"
         );
         assert_eq!(std::fs::read_to_string(forked.dir.join(".head")).unwrap(), "e1");
+        assert_eq!(
+            std::fs::read_to_string(forked.dir.join("events.jsonl.head")).unwrap(),
+            "e1"
+        );
         let meta = read_session_metadata(&forked.dir);
         assert_eq!(meta.parent_session_id.as_deref(), Some("sess-parent"));
         assert_eq!(meta.title.as_deref(), Some("refactor-exp"));

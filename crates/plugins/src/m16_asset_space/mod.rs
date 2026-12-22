@@ -149,7 +149,7 @@ pub(crate) fn resolve_scope_dir(
             .or_else(|| config.project_dir.clone())
             .or_else(|| non_empty_proc_env_path("QIOQIO_ASSETS_PROJECT_DIR"))
             .or_else(|| {
-                (!workspace_root.as_os_str().is_empty())
+                (!config.untrusted_repo && !workspace_root.as_os_str().is_empty())
                     .then(|| workspace_root.join(".qioqio").join("assets"))
             }),
         AssetScope::Global => non_empty_ctx_env_path(ctx_env, "QIOQIO_ASSETS_GLOBAL_DIR")
@@ -275,7 +275,7 @@ impl HarnessPlugin for AssetSpacePlugin {
 
         // Keep `static_system_prefix` 100% static and deterministic so concurrent subagents
         // sharing a `PrefixStabilityGuard` never drift or mutate prefix hashes.
-        let hint = "\n\n[AssetSpace M16] 3-layer scoped Asset Space (`session`, `project`, `global`). Use `asset_write` (`put|update|link|promote|delete`) to index discovered entities, files, images, documents, snippets, notes, and directed `AssetLink` relations as multi-step work progresses; use `asset_search` (`query|get|links|matrix|graph|path`) for progressive disclosure, uncovered pair matrices, multi-hop subgraphs, and BFS shortest paths (inspect large payloads with `read`). `sensitivity=\"secret\"` assets stay strictly confined to `session` scope and cannot be promoted.";
+        let hint = "\n\n[AssetSpace M16] 3-layer scoped Asset Space (`session`, `project`, `global`). Use `asset_write` (`put|update|link|unlink|promote|delete`) to index discovered entities, files, images, documents, snippets, notes, and directed `AssetLink` relations as multi-step work progresses; use `asset_search` (`query|get|links|matrix|graph|path`) for progressive disclosure, uncovered pair matrices, multi-hop subgraphs, and BFS shortest paths (inspect large payloads with `read`). `sensitivity=\"secret\"` assets stay strictly confined to `session` scope and cannot be promoted.";
         let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
         start.static_system_prefix.push_str(&clipped);
         Ok(HookDecision::Continue)

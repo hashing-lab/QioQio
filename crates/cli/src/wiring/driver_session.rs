@@ -98,6 +98,15 @@ impl SessionDriver {
                     };
                 let mut task =
                     make_agent_task(profile, effective_default_role, prompt_for_exec, None, false);
+                if !is_external_executor(exec.as_ref())
+                    && !restored_history.is_empty()
+                    && let Ok(serialized) = serde_json::to_value(restored_history)
+                {
+                    task.metadata.insert(
+                        qioqio_adapters::INITIAL_MESSAGES_METADATA_KEY.to_owned(),
+                        serialized,
+                    );
+                }
                 stamp_untrusted(&mut task);
                 if is_external_executor(exec.as_ref()) {
                     execute_external_with_guards(
@@ -203,6 +212,15 @@ impl SessionDriver {
                         None,
                         false,
                     );
+                    if !is_external_executor(exec.as_ref())
+                        && !restored_history.is_empty()
+                        && let Ok(serialized) = serde_json::to_value(restored_history)
+                    {
+                        task.metadata.insert(
+                            qioqio_adapters::INITIAL_MESSAGES_METADATA_KEY.to_owned(),
+                            serialized,
+                        );
+                    }
                     stamp_untrusted(&mut task);
                     exec.execute(task, base_ctx).await?
                 }

@@ -185,7 +185,7 @@ pub struct AssetUpdateArgs {
     pub summary: Option<String>,
     #[arg(long)]
     pub content: Option<String>,
-    #[arg(long = "mime")]
+    #[arg(long = "mime", alias = "mime-type")]
     pub mime_type: Option<String>,
     /// JSON object of structured attributes
     #[arg(long)]

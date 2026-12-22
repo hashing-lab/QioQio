@@ -360,18 +360,26 @@ impl HarnessPlugin for OutputCompressorPlugin {
             } else {
                 &ctx.workspace_root
             };
-            let seq = self.compressed_calls.load(Ordering::Relaxed).saturating_add(1);
-            let sid_short: String = sanitize_call_id(ctx.session_id.as_str())
-                .chars()
-                .take(12)
-                .collect();
-            let filename = format!("{sid_short}_{seq:04}_{}.raw.log", sanitize_call_id(call_id.as_str()));
+            let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
             let primary_dir = spill_base.join(&spill_rel_dir);
-            let (spill_abs_dir, spill_abs_path) =
-                match write_spill_with_fallback(&primary_dir, &filename, raw_content.as_bytes(), ctx.session_id.as_str()).await {
-                    Ok(pair) => pair,
-                    Err(_) => (primary_dir.clone(), primary_dir.join(&filename)),
-                };
+            let (spill_abs_dir, spill_abs_path) = match write_spill_with_fallback(
+                &primary_dir,
+                &filename,
+                raw_content.as_bytes(),
+                ctx.session_id.as_str(),
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        tool = %tool_name,
+                        error = %err,
+                        "m13 lossless valve failed to write spill file; returning raw output to preserve data"
+                    );
+                    return Ok(out);
+                }
+            };
             let spill_rel_path = spill_rel_dir.join(&filename);
             let _ = enforce_spills_dir_quota(
                 &spill_abs_dir,
@@ -383,8 +391,12 @@ impl HarnessPlugin for OutputCompressorPlugin {
                 &self.config.storage_quota,
             );
 
-            let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
             let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
+            let meta_spill_path = if spill_abs_dir == primary_dir {
+                spill_rel_path.to_string_lossy().replace('\\', "/")
+            } else {
+                abs_disp.clone()
+            };
             let hint = detect_structural_hint_with_limit(&raw_content, self.config.max_line_bytes);
             let preview = render_lossless_head_tail_with_lines(
                 &raw_content,
@@ -417,7 +429,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
             out.metadata.insert("m13_lossless_valve".to_owned(), json!(true));
             out.metadata.insert("m13_raw_bytes".to_owned(), json!(raw_len));
             out.metadata.insert("m13_compressed_bytes".to_owned(), json!(body.len()));
-            out.metadata.insert("m13_spill_path".to_owned(), json!(rel_disp));
+            out.metadata.insert("m13_spill_path".to_owned(), json!(meta_spill_path));
             out.metadata.insert("m13_spill_abs_path".to_owned(), json!(abs_disp));
             out.content = body;
             return Ok(out);
@@ -531,53 +543,66 @@ impl HarnessPlugin for OutputCompressorPlugin {
             } else {
                 &ctx.workspace_root
             };
-            let seq = self.compressed_calls.load(Ordering::Relaxed).saturating_add(1);
-            let sid_short: String = sanitize_call_id(ctx.session_id.as_str())
-                .chars()
-                .take(12)
-                .collect();
-            let filename = format!("{sid_short}_{seq:04}_{}.raw.log", sanitize_call_id(call_id.as_str()));
+            let filename = format!("{}.raw.log", sanitize_call_id(call_id.as_str()));
             let primary_dir = spill_base.join(&spill_rel_dir);
-            let (spill_abs_dir, spill_abs_path) =
-                match write_spill_with_fallback(&primary_dir, &filename, raw_content.as_bytes(), ctx.session_id.as_str()).await {
-                    Ok(pair) => pair,
-                    Err(_) => (primary_dir.clone(), primary_dir.join(&filename)),
-                };
-            let spill_rel_path = spill_rel_dir.join(&filename);
-            let _ = enforce_spills_dir_quota(
-                &spill_abs_dir,
-                self.config.storage_quota.session_spills_quota_bytes,
-            );
-            let _ = enforce_local_storage_quota(
-                &ctx.workspace_root.join(".qioqio"),
-                Some(ctx.session_id.as_str()),
-                &self.config.storage_quota,
-            );
+            match write_spill_with_fallback(
+                &primary_dir,
+                &filename,
+                raw_content.as_bytes(),
+                ctx.session_id.as_str(),
+            )
+            .await
+            {
+                Ok((spill_abs_dir, spill_abs_path)) => {
+                    let spill_rel_path = spill_rel_dir.join(&filename);
+                    let _ = enforce_spills_dir_quota(
+                        &spill_abs_dir,
+                        self.config.storage_quota.session_spills_quota_bytes,
+                    );
+                    let _ = enforce_local_storage_quota(
+                        &ctx.workspace_root.join(".qioqio"),
+                        Some(ctx.session_id.as_str()),
+                        &self.config.storage_quota,
+                    );
 
-            let rel_disp = spill_rel_path.to_string_lossy().replace('\\', "/");
-            let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
-            let hint = detect_structural_hint_with_limit(&raw_content, self.config.max_line_bytes);
-            if let Some(reg) = &self.spill_registry {
-                reg.register(SpillRecord {
-                    tool_call_id: call_id.as_str().to_owned(),
-                    tool_name: tool_name.clone(),
-                    path: spill_abs_path.clone(),
-                    byte_len: raw_len as u64,
-                    line_count: total_lines,
-                    physical_hint: hint.clone(),
-                });
+                    let abs_disp = spill_abs_path.to_string_lossy().replace('\\', "/");
+                    let meta_spill_path = if spill_abs_dir == primary_dir {
+                        spill_rel_path.to_string_lossy().replace('\\', "/")
+                    } else {
+                        abs_disp.clone()
+                    };
+                    let hint =
+                        detect_structural_hint_with_limit(&raw_content, self.config.max_line_bytes);
+                    if let Some(reg) = &self.spill_registry {
+                        reg.register(SpillRecord {
+                            tool_call_id: call_id.as_str().to_owned(),
+                            tool_name: tool_name.clone(),
+                            path: spill_abs_path.clone(),
+                            byte_len: raw_len as u64,
+                            line_count: total_lines,
+                            physical_hint: hint.clone(),
+                        });
+                    }
+                    let tag = crate::m05_context_hygiene::format_unified_spill_tag(
+                        &abs_disp,
+                        raw_len,
+                        total_lines,
+                        &hint,
+                    );
+                    let pointer = format!("\n{tag}");
+                    out.offloaded_path = Some(spill_abs_path);
+                    out.metadata.insert("m13_spill_path".to_owned(), json!(meta_spill_path));
+                    out.metadata.insert("m13_spill_abs_path".to_owned(), json!(abs_disp));
+                    spill_note = Some(pointer);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tool = %tool_name,
+                        error = %err,
+                        "m13 failed to write spill file; skipping spill pointer"
+                    );
+                }
             }
-            let tag = crate::m05_context_hygiene::format_unified_spill_tag(
-                &abs_disp,
-                raw_len,
-                total_lines,
-                &hint,
-            );
-            let pointer = format!("\n{tag}");
-            out.offloaded_path = Some(spill_abs_path);
-            out.metadata.insert("m13_spill_path".to_owned(), json!(rel_disp));
-            out.metadata.insert("m13_spill_abs_path".to_owned(), json!(abs_disp));
-            spill_note = Some(pointer);
         }
 
         if self.config.enable_fingerprint_dedup

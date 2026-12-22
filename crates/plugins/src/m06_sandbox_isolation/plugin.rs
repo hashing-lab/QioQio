@@ -473,8 +473,12 @@ impl SandboxIsolationPlugin {
                 || is_denied_path(&raw, &protected);
             // 4. Out-of-workspace ordinary directory: Standard reminder (default focus
             //    `Allow once`), silencable via `cross_workspace_write_prompt`.
+            let in_sandbox_worktree = tool_ctx.sandbox_handle.as_ref().is_some_and(|h| {
+                h.kind == SandboxKind::GitWorktree && path_is_under(&candidate, &h.work_dir)
+            });
             let in_allowed = allowed.iter().any(|p| path_is_under(&candidate, p))
-                || path_is_under(&candidate, workspace);
+                || path_is_under(&candidate, workspace)
+                || in_sandbox_worktree;
             let cross_prompt_enabled = self
                 .runtime
                 .read()

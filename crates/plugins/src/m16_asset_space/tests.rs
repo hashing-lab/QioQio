@@ -849,3 +849,53 @@ async fn m16_redacts_normal_inline_and_attrs_but_preserves_secret_session_assets
         .unwrap();
     assert!(sec_get.content.contains(&secret_lit));
 }
+
+#[tokio::test]
+async fn untrusted_repo_fresh_session_asset_search_skips_implicit_project_fallback_and_unlink_in_schema() {
+    use super::tools::{AssetSearchTool, AssetWriteTool};
+    use qioqio_core::Tool as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("untrusted_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // No explicit project_dir, empty session_dir outside workspace, empty global_dir outside workspace.
+    let cfg = AssetSpaceConfig {
+        untrusted_repo: true,
+        global_dir: Some(tmp.path().join("global_assets")),
+        project_dir: None,
+        session_dir: Some(tmp.path().join("session_assets")),
+        ..Default::default()
+    };
+    let plugin = AssetSpacePlugin::new(cfg);
+    let shared = plugin.shared_handle();
+    let search_tool = AssetSearchTool::new(shared.clone());
+    let write_tool = AssetWriteTool::new(shared);
+
+    // Schema must advertise "unlink" in action enum.
+    let schema = write_tool.spec().parameters_schema;
+    let actions: Vec<&str> = schema["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        actions.contains(&"unlink"),
+        "asset_write schema must include 'unlink', got {actions:?}"
+    );
+
+    // Fresh session scope="all" must return empty result instead of untrusted workspace error.
+    let ctx = tool_ctx(&ws, &[]);
+    let out = search_tool
+        .execute(json!({"mode": "query", "scope": "all"}), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        !out.is_error,
+        "fresh untrusted asset_search(scope=all) should succeed empty, got: {}",
+        out.content
+    );
+    let parsed: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(parsed["count"], 0);
+}

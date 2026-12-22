@@ -388,3 +388,15 @@ fn truncated_calls_are_replaced_by_the_structured_hint() {
     assert!(resp.content.contains("Response truncated at the model's output limit"));
     assert!(resp.tool_calls.is_empty());
 }
+
+#[test]
+fn leading_number_in_rejection_body_does_not_underflow() {
+    assert_eq!(
+        super::declared_output_bound("4096 exceeds max_tokens; limit is 2048", 8192),
+        Some(2048)
+    );
+    assert_eq!(
+        super::declared_output_bound("4096 max_tokens rejected", 8192),
+        None
+    );
+}

@@ -231,6 +231,9 @@ fn word_at(toks: &[Tok], idx: usize) -> Option<&str> {
 }
 
 fn follows_bound_cue(toks: &[Tok], idx: usize) -> bool {
+    if idx == 0 {
+        return false;
+    }
     // Ranges: "between A and B" and "[A, B]" both name B as the bound.
     if idx >= 3 {
         let and_form = word_at(toks, idx - 1) == Some("and")
