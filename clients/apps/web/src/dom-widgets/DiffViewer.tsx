@@ -1,6 +1,7 @@
 import type { RemoteDiffFile, RemoteDiffLine } from "@qioqio/protocol";
 import { Check, CircleAlert, Columns2, Copy, Rows2 } from "lucide-react";
 import { useState } from "react";
+import { FileTypeIcon } from "../components/ui/FileTypeIcon";
 import { useClipboardFeedback } from "./useClipboardFeedback";
 
 export interface DiffViewerProps {
@@ -138,17 +139,18 @@ export function DiffViewer({
         return (
           <div
             key={file.id}
-            className="rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] overflow-hidden"
+            className="@container/diff rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] overflow-hidden"
           >
             <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--qio-line)] bg-[var(--qio-sunken)]">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 {status && (
                   <span title={status.label} className={`shrink-0 font-mono text-[11px] font-semibold ${status.color}`}>
                     <span aria-hidden="true">{status.badge}</span>
                     <span className="sr-only">{status.label}</span>
                   </span>
                 )}
-                <span title={file.path} className="min-w-0 truncate font-mono text-xs font-medium text-[var(--qio-text)]">
+                <FileTypeIcon path={file.path} />
+                <span title={file.path} className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-[var(--qio-text)]">
                   {file.path}
                 </span>
                 <span className="flex shrink-0 items-center gap-1 whitespace-nowrap font-mono text-[11px]">
@@ -160,6 +162,7 @@ export function DiffViewer({
                 type="button"
                 onClick={() => void copy(file.id, formatFileDiffText(file))}
                 className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-[var(--qio-radius-sm)] border border-[var(--qio-line)] bg-[var(--qio-raised)] text-xs text-[var(--qio-text)] hover:bg-[var(--qio-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
+                title={result === "failed" ? "Retry copying diff" : "Copy diff"}
                 aria-label={`${result === "failed" ? "Retry copying" : "Copy"} diff for ${file.path}`}
               >
                 {result === "copied" ? (
@@ -169,7 +172,7 @@ export function DiffViewer({
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
-                <span>{result === "copied" ? "Copied" : result === "failed" ? "Retry" : "Copy"}</span>
+                <span className="hidden @[18rem]/diff:inline">{result === "copied" ? "Copied" : result === "failed" ? "Retry" : "Copy"}</span>
               </button>
               <span role="status" className="sr-only">
                 {result === "copied" ? "Diff copied." : result === "failed" ? "Copy failed. Try again." : ""}
