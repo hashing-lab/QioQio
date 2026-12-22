@@ -1,0 +1,48 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { SchedulesView, type SchedulesViewProps } from "../components/schedules/SchedulesView";
+
+vi.mock("../hooks/useThemeAndLocale", () => ({ useUiPrefs: () => ({ t: (en: string) => en }) }));
+function setup(role: SchedulesViewProps["role"], schedules: unknown[] = []) {
+  const upsertSchedule = vi.fn();
+  const state = { recentRuns: [], schedules, refreshSchedules: vi.fn(), upsertSchedule } as unknown as SchedulesViewProps["state"];
+  render(<SchedulesView role={role} state={state} workspace={{ projects: [] } as unknown as SchedulesViewProps["workspace"]} activeThreadId={null} />);
+  return upsertSchedule;
+}
+it("keeps the primary editor short, preserves hidden values and saves only on explicit creation", () => {
+  const save = setup("admin");
+  fireEvent.click(screen.getByRole("button", {name: "New Schedule"}));
+  expect(screen.getByRole("heading", {name:"New schedule"})).toBeTruthy();
+  expect(screen.queryByText("No scheduled tasks configured yet.")).toBeNull();
+  expect((screen.getByRole("button", {name:"Create"}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(screen.getByRole("textbox", {name:"Task"}), {target:{value:"Sample task"}});
+  const disclosure = screen.getByText("More options");
+  expect(disclosure.closest("details")?.open).toBe(false);
+  fireEvent.click(disclosure);
+  fireEvent.change(screen.getByLabelText("Schedule title"), {target:{value:"Example"}});
+  fireEvent.change(screen.getByLabelText("Max runs"), {target:{value:"3"}});
+  fireEvent.click(disclosure);
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", {name:"Create"}));
+  expect(save).toHaveBeenCalledExactlyOnceWith({id:null,title:"Example",prompt:"Sample task",trigger_kind:"interval",trigger_expr:"30m",project_id:null,thread_id:null,work_mode:"act",enabled:true,max_runs:3});
+  fireEvent.click(screen.getByRole("button", {name:"New Schedule"}));
+  fireEvent.click(screen.getByRole("button", {name:"Schedules"}));
+  expect(screen.queryByRole("button", {name:"Create"})).toBeNull();
+  expect(save).toHaveBeenCalledTimes(1);
+});
+it("keeps the read-only view and never presents creation", () => {
+  const save=setup("viewer");
+  expect(screen.queryByRole("button",{name:"New Schedule"})).toBeNull();
+  expect(screen.getByText("Read only. Only admin devices can manage schedules.")).toBeTruthy();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("exposes paused status and non-default settings when editing without expanding or saving", () => {
+  const save = setup("admin", [{id:"example",title:"Example",prompt:"Review",trigger_kind:"interval",trigger_expr:"30m",work_mode:"plan",enabled:false,max_runs:3}]);
+  fireEvent.click(screen.getByTitle("Edit"));
+  expect(screen.getByRole("heading", {name:"Edit schedule"})).toBeTruthy();
+  expect(screen.getByText("Paused")).toBeTruthy();
+  expect(screen.getByText("Plan only · 3 runs max")).toBeTruthy();
+  expect(screen.getByText("More options").closest("details")?.open).toBe(false);
+  expect(save).not.toHaveBeenCalled();
+});

@@ -12,7 +12,6 @@ import {
   RefreshCw,
   ShieldAlert,
   Trash2,
-  X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
@@ -66,6 +65,16 @@ export function SchedulesView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const showEditor = editing && isAdmin;
+  const editorTitle = editId ? t("Edit schedule", "编辑计划") : t("New schedule", "新建计划");
+
+  const runLimit = Number.parseInt(maxRuns.trim(), 10);
+  const summary = [
+    workMode === "plan" ? t("Plan only", "仅规划") : workMode === "auto" ? t("Auto", "自动") : workMode !== "act" ? workMode : "",
+    runLimit > 0 ? t(`${runLimit} ${runLimit === 1 ? "run" : "runs"} max`, `最多 ${runLimit} 次`) : "",
+    !editId && !enabled ? t("Paused", "已暂停") : "",
+  ].filter(Boolean).join(" · ");
+
   const openNew = () => {
     setEditId(null);
     setTitle("");
@@ -116,26 +125,27 @@ export function SchedulesView({
     <div className="flex-1 min-h-0 flex flex-col bg-[var(--qio-canvas)] text-[var(--qio-text)]">
       <header className="h-12 shrink-0 px-4 border-b border-[var(--qio-line-subtle)] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          {onBack && (
+          {(showEditor || onBack) && (
             <button
               type="button"
-              onClick={onBack}
+              onClick={showEditor ? () => setEditing(false) : onBack}
               className="h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-font-xs)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>{t("Back", "返回")}</span>
+              <span>{showEditor ? t("Schedules", "定时计划") : t("Back", "返回")}</span>
             </button>
           )}
           <CalendarClock className="w-4 h-4 text-[var(--qio-accent)] shrink-0" />
           <h1 className="text-[var(--qio-font-sm)] font-semibold truncate">
-            {t("Scheduled Tasks", "定时计划")}
+            {showEditor ? editorTitle : t("Scheduled Tasks", "定时计划")}
           </h1>
-          <span className="font-mono text-[11px] text-[var(--qio-muted)]">
+          {showEditor && editId && <span className="shrink-0 text-[var(--qio-font-xs)] text-[var(--qio-secondary)]">{enabled ? t("Enabled", "已启用") : t("Paused", "已暂停")}</span>}
+          {!showEditor && <span className="font-mono text-[11px] text-[var(--qio-muted)]">
             ({state.schedules.length})
-          </span>
+          </span>}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        {!showEditor && <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => void state.refreshSchedules()}
@@ -154,7 +164,7 @@ export function SchedulesView({
               <span>{t("New Schedule", "新建计划")}</span>
             </button>
           )}
-        </div>
+        </div>}
       </header>
 
       <div className="flex-1 min-h-0 overflow-y-auto qio-scrollbar p-4 sm:p-6">
@@ -164,36 +174,29 @@ export function SchedulesView({
               <ShieldAlert className="w-4 h-4 text-[var(--qio-warning)] shrink-0" />
               <span>
                 {t(
-                  "Read-only view: creating, editing, running, or deleting schedules requires Admin device role.",
-                  "只读视图：创建、修改、立即触发或删除定时计划仅限管理员设备执行。"
+                  "Read only. Only admin devices can manage schedules.",
+                  "只读。仅管理员设备可管理计划。"
                 )}
               </span>
             </div>
           )}
 
-          {editing && isAdmin && (
-            <div className="rounded-[16px] border border-[var(--qio-accent)]/60 bg-[var(--qio-surface)] shadow-[var(--qio-shadow-card)] p-4 space-y-3 text-[var(--qio-font-xs)]">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-[var(--qio-font-sm)]">
-                  {editId ? t("Edit Schedule", "编辑定时计划") : t("Create Schedule", "新建定时计划")}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setEditing(false)}
-                  className="w-6 h-6 rounded inline-flex items-center justify-center text-[var(--qio-muted)] hover:bg-[var(--qio-action-hover)] cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <input
-                  type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder={t("Schedule title", "计划标题")}
-                  className="h-8 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
+          {showEditor && (
+            <section aria-label={editorTitle} className="min-w-0 max-w-[760px] space-y-4 text-[var(--qio-font-xs)]">
+              <div className="space-y-1">
+                <div className="text-[var(--qio-secondary)]">{t("Task", "任务内容")}</div>
+                <textarea
+                  rows={2}
+                  aria-label={t("Task", "任务内容")}
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  placeholder={t("What should run?", "要执行什么？")}
+                  className="w-full rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] p-2.5 text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
                 />
+
+              </div>
+              <div className="space-y-1">
+                <div className="text-[var(--qio-secondary)]">{t("When to run", "运行时间")}</div>
                 <div className="flex items-center gap-1.5">
                   <div className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-1">
                     <FloatingSelect
@@ -209,83 +212,89 @@ export function SchedulesView({
                   </div>
                   <input
                     type="text"
+                    aria-label={t("When to run", "运行时间")}
                     value={triggerExpr}
                     onChange={(e) => setTriggerExpr(e.target.value)}
                     placeholder={
                       triggerKind === "cron"
                         ? "0 9 * * *"
                         : triggerKind === "once"
-                          ? "2026-12-20 09:00 or +15m"
+                          ? t("Local date/time or +15m", "本地日期时间或 +15m")
                           : "30m / 2h"
                     }
-                    className="flex-1 h-8 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] font-mono text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
+                    className="min-w-0 flex-1 h-8 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] font-mono text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
                   />
                 </div>
               </div>
-
-              <textarea
-                rows={3}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder={t("Prompt to execute when triggered…", "触发时自动执行的指令…")}
-                className="w-full rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] p-2.5 text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
-              />
-
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <div className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-1">
-                    <FloatingSelect
-                      ariaLabel={t("Work mode", "执行挡位")}
-                      value={workMode}
-                      options={[
-                        { value: "act", label: "Act" },
-                        { value: "plan", label: "Plan" },
-                        { value: "auto", label: "Auto" },
-                      ]}
-                      onChange={setWorkMode}
-                    />
-                  </div>
+              <details key={editId ?? "new"} className="group/options border-t border-[var(--qio-line-subtle)] pt-2">
+                <summary className="w-fit cursor-pointer rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)]">
+                  {t("More options", "更多选项")}
+                  {summary && <span className="ml-2 text-[var(--qio-muted)] group-open/options:hidden">{summary}</span>}
+                </summary>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
                   <input
-                    type="number"
-                    min={1}
-                    value={maxRuns}
-                    onChange={(e) => setMaxRuns(e.target.value)}
-                    placeholder={t("Max runs (∞)", "最大次数 (不限)")}
-                    className="w-32 h-8 px-2 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] font-mono"
+                    type="text"
+                    aria-label={t("Schedule title", "计划标题")}
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder={t("Schedule title", "计划标题")}
+                    className="h-8 px-2.5 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
                   />
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-1">
+                      <FloatingSelect
+                        ariaLabel={t("Work mode", "执行模式")}
+                        value={workMode}
+                        options={[
+                          { value: "act", label: "Act" },
+                          { value: "plan", label: "Plan" },
+                          { value: "auto", label: "Auto" },
+                        ]}
+                        onChange={setWorkMode}
+                      />
+                    </div>
                     <input
-                      type="checkbox"
-                      checked={enabled}
-                      onChange={(e) => setEnabled(e.target.checked)}
+                      type="number"
+                      aria-label={t("Max runs", "最多运行次数")}
+                      min={1}
+                      value={maxRuns}
+                      onChange={(e) => setMaxRuns(e.target.value)}
+                      placeholder={t("Max runs (∞)", "最大次数 (不限)")}
+                      className="w-32 h-8 px-2 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] font-mono"
                     />
-                    <span>{t("Enabled", "启用")}</span>
-                  </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={(e) => setEnabled(e.target.checked)}
+                      />
+                      <span>{t("Enabled", "启用")}</span>
+                    </label>
+                  </div>
                 </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setEditing(false)}
-                    className="h-8 px-3 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-surface)] cursor-pointer"
-                  >
-                    {t("Cancel", "取消")}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!prompt.trim() || !triggerExpr.trim()}
-                    onClick={handleSave}
-                    className="h-8 px-3.5 rounded-[var(--qio-radius-md)] bg-[var(--qio-accent)] text-[var(--qio-on-accent)] font-medium disabled:opacity-45 cursor-pointer"
-                  >
-                    {t("Save Schedule", "保存计划")}
-                  </button>
-                </div>
+              </details>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setEditing(false)}
+                  className="h-8 px-3 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-surface)] cursor-pointer"
+                >
+                  {t("Cancel", "取消")}
+                </button>
+                <button
+                  type="button"
+                  disabled={!prompt.trim() || !triggerExpr.trim()}
+                  onClick={handleSave}
+                  className="h-8 px-3.5 rounded-[var(--qio-radius-md)] bg-[var(--qio-accent)] text-[var(--qio-on-accent)] font-medium disabled:opacity-45 cursor-pointer"
+                >
+                  {editId ? t("Save", "保存") : t("Create", "创建")}
+                </button>
               </div>
-            </div>
+            </section>
           )}
 
           {/* Schedules List */}
-          <section className="space-y-2">
+          {!showEditor && <section className="space-y-2">
             {state.schedules.length === 0 ? (
               <div className="rounded-[14px] border border-dashed border-[var(--qio-line)] py-12 text-center text-[var(--qio-font-xs)] text-[var(--qio-muted)]">
                 {t("No scheduled tasks configured yet.", "暂无定时计划。")}
@@ -376,10 +385,10 @@ export function SchedulesView({
                 </div>
               ))
             )}
-          </section>
+          </section>}
 
           {/* Recent Run History */}
-          {state.recentRuns.length > 0 && (
+          {!showEditor && state.recentRuns.length > 0 && (
             <section className="space-y-2 pt-2 border-t border-[var(--qio-line-subtle)]">
               <h2 className="text-[var(--qio-font-xs)] font-semibold text-[var(--qio-secondary)] flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5" />

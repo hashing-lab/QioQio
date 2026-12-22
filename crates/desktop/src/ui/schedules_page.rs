@@ -156,13 +156,13 @@ pub fn render_schedules_page(
     let trigger_hint = match draft.trigger_kind {
         ScheduleTriggerKind::Once => tr(
             locale,
-            "Relative delay (e.g. 10m, 2h) or local time (YYYY-MM-DD HH:MM)",
-            "相对延迟（如 10m、2h）或本地时间（YYYY-MM-DD HH:MM）",
+            "Delay or local time (YYYY-MM-DD HH:MM)",
+            "填延迟时长或本地时间（YYYY-MM-DD HH:MM）。",
         ),
         ScheduleTriggerKind::Interval => tr(
             locale,
-            "Repeat interval (minimum 60s, e.g. 15m, 1h, 1d)",
-            "重复间隔（最短 60s，如 15m、1h、1d）",
+            "Minimum interval: 60s",
+            "最短间隔 60 秒",
         ),
         ScheduleTriggerKind::Cron => tr(
             locale,
@@ -192,7 +192,7 @@ pub fn render_schedules_page(
 
     let st_tab = app_state.clone();
     let advanced_state = app_state.clone();
-    let option_label = tr(locale, "More options", "更多选项");
+    let option_label = tr(locale, "More options · AI fill", "更多选项 · AI 填写");
 
     let st_nl = app_state.clone();
     let inp_nl = nl_input.clone();
@@ -200,66 +200,78 @@ pub fn render_schedules_page(
     let eligible_for_menu = eligible_threads.clone();
     let eligible_for_scope = eligible_threads.clone();
 
+    let mut advanced_summary = Vec::new();
+    if draft.work_mode != WorkMode::Act {
+        advanced_summary.push(work_mode_label(draft.work_mode, locale).to_owned());
+    }
+    if let Ok(limit) = max_runs_input.read(cx).value().trim().parse::<u32>()
+        && limit > 0
+    {
+        advanced_summary.push(match locale {
+            Locale::ZhCn => format!("最多 {limit} 次"),
+            Locale::EnUs if limit == 1 => "1 run max".to_owned(),
+            Locale::EnUs => format!("{limit} runs max"),
+        });
+    }
+
+    let nl_bar = v_flex()
+        .id("sched-nl-bar")
+        .w_full()
+        .gap_1()
+        .child(
+            div()
+                .text_size(palette.fonts.micro)
+                .text_color(palette.text_secondary)
+                .child(tr(locale, "Describe a schedule", "用一句话描述计划")),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(nl_input).cleanable(true)),
+                )
+                .child(
+                    action_button(
+                        "sched-nl-parse-btn",
+                        if draft.nl_in_flight {
+                            tr(locale, "Parsing…", "解析中…")
+                        } else {
+                            tr(locale, "AI Fill", "AI 填写")
+                        },
+                        ControlTone::Ghost,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .icon(Icon::new(LucideIcon::Sparkles))
+                    .disabled(draft.nl_in_flight)
+                    .on_click(move |_, _, cx| {
+                        let text = inp_nl.read(cx).value().to_string();
+                        st_nl.update(cx, |s, cx| {
+                            s.parse_schedule_nl_draft_live(text, cx);
+                        });
+                    }),
+                ),
+        )
+        .when_some(draft.nl_error.clone(), |col, err| {
+            col.child(
+                div()
+                    .id("sched-nl-error")
+                    .text_size(palette.fonts.micro)
+                    .text_color(palette.danger)
+                    .child(err)
+                    .test_support(),
+            )
+        })
+        .test_support();
     let editor = v_flex()
         .id("schedule-editor")
         .w_full()
         .gap_4()
-        // Natural-language quick-fill bar (fills form for review; never auto-submits)
-        .child(
-            v_flex()
-                .id("sched-nl-bar")
-                .w_full()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_secondary)
-                        .child(tr(
-                            locale,
-                            "Quick fill with AI (optional)",
-                            "用自然语言快速生成（可选）",
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().child(Input::new(nl_input).cleanable(true)))
-                        .child(
-                            action_button(
-                                "sched-nl-parse-btn",
-                                if draft.nl_in_flight {
-                                    tr(locale, "Parsing…", "解析中…")
-                                } else {
-                                    tr(locale, "AI Fill", "AI 填写")
-                                },
-                                ControlTone::Ghost,
-                                ControlSize::Default,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::Sparkles))
-                            .disabled(draft.nl_in_flight)
-                            .on_click(move |_, _, cx| {
-                                let text = inp_nl.read(cx).value().to_string();
-                                st_nl.update(cx, |s, cx| {
-                                    s.parse_schedule_nl_draft_live(text, cx);
-                                });
-                            }),
-                        ),
-                )
-                .when_some(draft.nl_error.clone(), |col, err| {
-                    col.child(
-                        div()
-                            .id("sched-nl-error")
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.danger)
-                            .child(err)
-                            .test_support(),
-                    )
-                })
-                .test_support(),
-        )
         // Prompt input
         .child(
             v_flex()
@@ -269,7 +281,7 @@ pub fn render_schedules_page(
                     div()
                         .text_size(palette.fonts.micro)
                         .text_color(palette.text_secondary)
-                        .child(tr(locale, "What should run?", "要执行什么？")),
+                        .child(tr(locale, "Task", "任务内容")),
                 )
                 .child(Input::new(prompt_input).cleanable(false)),
         )
@@ -283,24 +295,24 @@ pub fn render_schedules_page(
                     div()
                         .text_size(palette.fonts.micro)
                         .text_color(palette.text_secondary)
-                        .child(tr(locale, "Conversation", "执行会话")),
+                        .child(tr(locale, "Conversation", "会话")),
                 )
                 .child(schedule_choices(
                     "sched-scope-seg",
                     vec![
                         SegmentedOption {
                             id: "sched-scope-dedicated".into(),
-                            label: ScheduleScope::DedicatedThread.label_for(locale).into(),
+                            label: tr(locale, "Dedicated", "专属会话").into(),
                             icon: None,
                         },
                         SegmentedOption {
                             id: "sched-scope-thread".into(),
-                            label: ScheduleScope::ExistingThread.label_for(locale).into(),
+                            label: tr(locale, "Existing", "已有会话").into(),
                             icon: None,
                         },
                         SegmentedOption {
                             id: "sched-scope-proj".into(),
-                            label: ScheduleScope::NewThreadEachRun.label_for(locale).into(),
+                            label: tr(locale, "New each run", "每次新建").into(),
                             icon: None,
                         },
                     ],
@@ -325,18 +337,21 @@ pub fn render_schedules_page(
                         });
                     },
                 ))
-                .when(draft.scope == ScheduleScope::DedicatedThread, |col| {
-                    col.child(
-                        div()
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.text_muted)
-                            .child(tr(
-                                locale,
-                                "Creates a dedicated persistent conversation that keeps continuous memory across runs.",
-                                "自动新建一条专属持久会话，后续每次触发都延续同一上下文。",
-                            )),
-                    )
-                })
+                .when(
+                    advanced && draft.scope == ScheduleScope::DedicatedThread,
+                    |col| {
+                        col.child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(tr(
+                                    locale,
+                                    "Keeps the same conversation across runs.",
+                                    "后续运行沿用同一会话。",
+                                )),
+                        )
+                    },
+                )
                 .when(draft.scope == ScheduleScope::ExistingThread, |col| {
                     let current_tid = draft.target_thread_id.clone();
                     col.child(
@@ -370,7 +385,8 @@ pub fn render_schedules_page(
                                         for (tid, title) in &eligible_for_menu {
                                             let st_pick = st_target_pick.clone();
                                             let pick_id = tid.clone();
-                                            let checked = current_tid.as_deref() == Some(tid.as_str());
+                                            let checked =
+                                                current_tid.as_deref() == Some(tid.as_str());
                                             menu = menu.item(
                                                 format!("sched-target-{tid}"),
                                                 title.clone(),
@@ -407,18 +423,21 @@ pub fn render_schedules_page(
                             ),
                     )
                 })
-                .when(draft.scope == ScheduleScope::NewThreadEachRun, |col| {
-                    col.child(
-                        div()
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.text_muted)
-                            .child(tr(
-                                locale,
-                                "Starts a fresh standalone conversation on every trigger without prior context.",
-                                "每次触发都会新建一条无历史上下文的独立会话。",
-                            )),
-                    )
-                })
+                .when(
+                    advanced && draft.scope == ScheduleScope::NewThreadEachRun,
+                    |col| {
+                        col.child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(tr(
+                                    locale,
+                                    "Each run starts without previous messages.",
+                                    "不沿用之前的消息。",
+                                )),
+                        )
+                    },
+                )
                 .test_support(),
         )
         .when_some(draft.error.clone(), |col, err| {
@@ -438,17 +457,17 @@ pub fn render_schedules_page(
                     vec![
                         SegmentedOption {
                             id: "sched-kind-once".into(),
-                            label: ScheduleTriggerKind::Once.label_for(locale).into(),
+                            label: tr(locale, "Once", "单次").into(),
                             icon: None,
                         },
                         SegmentedOption {
                             id: "sched-kind-interval".into(),
-                            label: ScheduleTriggerKind::Interval.label_for(locale).into(),
+                            label: tr(locale, "Interval", "间隔").into(),
                             icon: None,
                         },
                         SegmentedOption {
                             id: "sched-kind-cron".into(),
-                            label: ScheduleTriggerKind::Cron.label_for(locale).into(),
+                            label: "Cron".into(),
                             icon: None,
                         },
                     ],
@@ -531,6 +550,7 @@ pub fn render_schedules_page(
                             Ok(runs) if !runs.is_empty() => {
                                 let formatted = runs
                                     .iter()
+                                    .take(if advanced { 3 } else { 1 })
                                     .map(|ms| format_local_timestamp(*ms, now_ms, tz))
                                     .collect::<Vec<_>>()
                                     .join(" · ");
@@ -548,7 +568,7 @@ pub fn render_schedules_page(
                                             .text_color(palette.accent)
                                             .child(match locale {
                                                 Locale::EnUs => format!("Next: {formatted}"),
-                                                Locale::ZhCn => format!("接下来：{formatted}"),
+                                                Locale::ZhCn => format!("下次：{formatted}"),
                                             }),
                                     )
                                     .into_any_element()
@@ -578,7 +598,7 @@ pub fn render_schedules_page(
                             action_button(
                                 "sched-advanced",
                                 if advanced {
-                                    tr(locale, "Hide options", "收起更多选项")
+                                    tr(locale, "Fewer options", "收起选项")
                                 } else {
                                     option_label
                                 },
@@ -594,14 +614,20 @@ pub fn render_schedules_page(
                                 })
                             }),
                         )
-                        .when(!advanced, |row| {
+                        .when(!advanced && !advanced_summary.is_empty(), |row| {
                             row.child(
                                 div()
-                                    .text_size(palette.fonts.xs)
+                                    .id("sched-options-summary")
+                                    .test_support()
+                                    .text_size(palette.fonts.micro)
                                     .text_color(palette.text_secondary)
-                                    .child(work_mode_label(draft.work_mode, locale)),
+                                    .child(advanced_summary.join(" · ")),
                             )
                         }),
+                )
+                .when(
+                    advanced || draft.nl_in_flight || draft.nl_error.is_some(),
+                    |fields| fields.child(nl_bar),
                 )
                 .when(advanced, |fields| {
                     fields.child(
@@ -612,12 +638,13 @@ pub fn render_schedules_page(
                             .child(
                                 h_flex()
                                     .w_full()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
                                         v_flex()
                                             .flex_1()
-                                            .min_w_0()
+                                            .min_w(px(132.0))
                                             .gap_1()
                                             .child(
                                                 div()
@@ -706,16 +733,18 @@ pub fn render_schedules_page(
                     )
                 }),
         )
-        .child(
-            div()
-                .text_size(palette.fonts.xs)
-                .text_color(palette.text_secondary)
-                .child(tr(
-                    locale,
-                    "Runs missed by more than five minutes are skipped.",
-                    "错过超过 5 分钟的执行会被跳过。",
-                )),
-        )
+        .when(advanced, |col| {
+            col.child(
+                div()
+                    .text_size(palette.fonts.xs)
+                    .text_color(palette.text_secondary)
+                    .child(tr(
+                        locale,
+                        "Runs missed by more than five minutes are skipped.",
+                        "错过超过 5 分钟的执行会被跳过。",
+                    )),
+            )
+        })
         .test_support();
 
     let editor_footer = h_flex()
@@ -1152,6 +1181,14 @@ pub fn render_schedules_page(
             Locale::ZhCn => format!("{plan_count} 条计划 · {enabled_count} 条已启用"),
             Locale::EnUs => format!("{plan_count} plans · {enabled_count} enabled"),
         }),
+        SchedulePage::Editor if editing || !draft.enabled => Some(
+            if draft.enabled {
+                tr(locale, "Enabled", "已启用")
+            } else {
+                tr(locale, "Paused", "已暂停")
+            }
+            .to_owned(),
+        ),
         SchedulePage::History => Some(
             tr(
                 locale,
@@ -1164,38 +1201,36 @@ pub fn render_schedules_page(
     };
     let page_view = v_flex()
         .w_full()
-        .max_w(px(1060.0))
+        .max_w(px(if is_editor { 760.0 } else { 1060.0 }))
         .h_full()
         .min_h_0()
         .px_6()
         .pt_6()
         .pb_4()
         .gap_4()
-        .when(is_editor, |col| {
-            col.child(
-                h_flex().child(
-                    action_button(
-                        "schedules-up",
-                        tr(locale, "Schedules", "定时计划"),
-                        ControlTone::Ghost,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .icon(Icon::new(LucideIcon::ArrowLeft))
-                    .on_click(move |_, _, cx| {
-                        st_back.update(cx, |s, cx| {
-                            s.store.open_schedules_page();
-                            cx.notify();
-                        })
-                    }),
-                ),
-            )
-        })
         .child(
             h_flex()
                 .w_full()
                 .items_center()
                 .gap_3()
+                .when(is_editor, |row| {
+                    row.child(
+                        action_button(
+                            "schedules-up",
+                            tr(locale, "Schedules", "定时计划"),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::ArrowLeft))
+                        .on_click(move |_, _, cx| {
+                            st_back.update(cx, |s, cx| {
+                                s.store.open_schedules_page();
+                                cx.notify();
+                            })
+                        }),
+                    )
+                })
                 .child(
                     v_flex()
                         .flex_1()
@@ -1296,32 +1331,41 @@ pub fn render_schedules_page(
                     )
                 }),
         )
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(
-                    div()
-                        .id("schedule-execution-owner")
-                        .text_size(palette.fonts.xs)
-                        .text_color(if daemon_configured && !daemon_online {
-                            palette.warning
-                        } else {
-                            palette.text_secondary
+        .when(
+            !is_editor || !daemon_online || waiting_receipts > 0,
+            |col| {
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .when(!is_editor || !daemon_online, |row| {
+                            row.child(
+                                div()
+                                    .id("schedule-execution-owner")
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(if daemon_configured && !daemon_online {
+                                        palette.warning
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .child(if daemon_online {
+                                        tr(
+                                            locale,
+                                            "Background scheduler connected",
+                                            "后台调度已连接",
+                                        )
+                                    } else if daemon_configured {
+                                        tr(locale, "Awaiting daemon connection", "等待后台调度连接")
+                                    } else {
+                                        tr(locale, "Runs on this desktop", "在此桌面运行")
+                                    })
+                                    .test_support(),
+                            )
                         })
-                        .child(if daemon_online {
-                            tr(locale, "Background scheduler connected", "后台调度已连接")
-                        } else if daemon_configured {
-                            tr(locale, "Awaiting daemon connection", "等待后台调度连接")
-                        } else {
-                            tr(locale, "Runs on this desktop", "在此桌面运行")
-                        })
-                        .test_support(),
-                )
-                .when(waiting_receipts > 0, |row| {
-                    row.child(
+                        .when(waiting_receipts > 0, |row| {
+                            row.child(
                         div()
                             .id("schedule-unconfirmed-receipts")
                             .text_size(palette.fonts.xs)
@@ -1337,7 +1381,9 @@ pub fn render_schedules_page(
                             })
                             .test_support(),
                     )
-                }),
+                        }),
+                )
+            },
         )
         .when(!is_editor, |col| {
             col.child(schedule_choices(
