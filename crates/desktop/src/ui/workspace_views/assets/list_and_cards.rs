@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 
+use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::{ClipboardItem, MouseButton, ObjectFit, StyledImage as _, img};
 use qioqio_assets::{AssetKind, AssetRecord, AssetScope, Sensitivity, StorageMode};
 
 use super::super::*;
-use super::{badge_pill, kind_icon, kind_label, storage_mode_label};
+use super::{kind_icon, kind_label};
 use crate::state::{AssetViewMode, DeleteConfirmTarget};
 use crate::ui::composer::attachments::{format_file_size, sniff_image_dimensions};
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
@@ -151,57 +152,45 @@ fn render_asset_thumbnail(
         .into_any_element()
 }
 
-fn render_sensitivity_and_storage_badges(
-    rec: &AssetRecord,
-    locale: Locale,
-    pal: &DesktopPalette,
-) -> Vec<AnyElement> {
-    let mut badges = Vec::new();
-    badges.push(badge_pill(
-        kind_label(rec.kind, locale),
-        pal.accent,
-        pal.accent_soft,
-        pal,
-    ));
-    let storage_tag = match rec.storage_mode {
+fn compact_asset_meta_line(rec: &AssetRecord, locale: Locale) -> String {
+    let kind = kind_label(rec.kind, locale);
+    let storage = match rec.storage_mode {
         StorageMode::ManagedBlob => tr(locale, "blob", "托管"),
-        StorageMode::ExternalRef => tr(locale, "ext-ref", "外链"),
+        StorageMode::ExternalRef => tr(locale, "ext", "外链"),
         StorageMode::Inline => tr(locale, "inline", "内联"),
     };
-    badges.push(badge_pill(
-        storage_tag,
-        pal.text_secondary,
-        pal.bg_canvas,
-        pal,
-    ));
-    if rec.sensitivity == Sensitivity::Secret {
-        badges.push(
-            h_flex()
-                .px_1p5()
-                .py_0p5()
-                .gap_1()
-                .items_center()
-                .rounded_sm()
-                .bg(pal.danger_soft)
-                .border_1()
-                .border_color(pal.danger.opacity(0.35))
-                .child(
-                    Icon::new(LucideIcon::Lock)
-                        .size(pal.icon(10.0))
-                        .text_color(pal.danger),
-                )
-                .child(
-                    div()
-                        .font_family(pal.mono_font_family)
-                        .text_size(pal.fonts.micro)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(pal.danger)
-                        .child(tr(locale, "SECRET", "机密")),
-                )
-                .into_any_element(),
-        );
+    if rec.size_bytes > 0 {
+        format!("{kind} · {storage} · {}", format_file_size(rec.size_bytes))
+    } else {
+        format!("{kind} · {storage}")
     }
-    badges
+}
+
+fn render_secret_chip(locale: Locale, pal: &DesktopPalette) -> AnyElement {
+    h_flex()
+        .flex_shrink_0()
+        .px_1()
+        .py(px(1.0))
+        .gap_0p5()
+        .items_center()
+        .rounded_sm()
+        .bg(pal.danger_soft)
+        .border_1()
+        .border_color(pal.danger.opacity(0.32))
+        .child(
+            Icon::new(LucideIcon::Lock)
+                .size(pal.icon(9.5))
+                .text_color(pal.danger),
+        )
+        .child(
+            div()
+                .font_family(pal.mono_font_family)
+                .text_size(pal.fonts.micro)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(pal.danger)
+                .child(tr(locale, "SECRET", "机密")),
+        )
+        .into_any_element()
 }
 
 fn build_asset_context_menu(
@@ -530,6 +519,7 @@ fn render_asset_quick_actions(
     rec: &AssetRecord,
     locale: Locale,
     palette: &DesktopPalette,
+    cx: &App,
 ) -> AnyElement {
     let id_edit = rec.id.clone();
     let st_edit = app_state.clone();
@@ -540,6 +530,10 @@ fn render_asset_quick_actions(
         storage_mode: rec.storage_mode,
     };
     let st_del = app_state.clone();
+    let quiet_variant = ButtonCustomVariant::new(cx)
+        .foreground(palette.text_muted)
+        .hover(palette.action_hover())
+        .active(palette.text_primary.opacity(0.18));
 
     h_flex()
         .flex_shrink_0()
@@ -555,6 +549,7 @@ fn render_asset_quick_actions(
                 ControlSize::Compact,
                 palette,
             )
+            .custom(quiet_variant)
             .tooltip(tr(locale, "Edit / Rename", "编辑 / 重命名"))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -572,6 +567,7 @@ fn render_asset_quick_actions(
                 ControlSize::Compact,
                 palette,
             )
+            .custom(quiet_variant)
             .tooltip(tr(locale, "Delete asset", "删除资产"))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -593,6 +589,7 @@ fn render_asset_card(
     show_checkbox: bool,
     locale: Locale,
     palette: &DesktopPalette,
+    cx: &App,
 ) -> AnyElement {
     let pal = *palette;
     let id_click = rec.id.clone();
@@ -600,11 +597,17 @@ fn render_asset_card(
     let st_ctx = app_state.clone();
     let rec_ctx = rec.clone();
     let path_ctx = local_path.clone();
-    let summary_disp = plain_text_summary_preview(&rec.summary, 128);
-    let size_text = if rec.size_bytes > 0 {
-        format_file_size(rec.size_bytes)
+    let summary_disp = plain_text_summary_preview(&rec.summary, 96);
+    let meta_line = compact_asset_meta_line(rec, locale);
+    let has_footer_meta = !summary_disp.trim().is_empty() || !rec.tags.is_empty();
+    let tags_inline = if rec.tags.is_empty() {
+        String::new()
     } else {
-        storage_mode_label(rec.storage_mode, locale).to_owned()
+        let mut parts: Vec<String> = rec.tags.iter().take(3).map(|t| format!("#{t}")).collect();
+        if rec.tags.len() > 3 {
+            parts.push(format!("+{}", rec.tags.len() - 3));
+        }
+        parts.join(" ")
     };
 
     v_flex()
@@ -612,8 +615,9 @@ fn render_asset_card(
         .w_full()
         .h_full()
         .min_w_0()
-        .p_3p5()
-        .gap_2p5()
+        .px_2p5()
+        .py_2()
+        .gap_1p5()
         .cursor_pointer()
         .rounded_lg()
         .bg(if selected {
@@ -627,7 +631,7 @@ fn render_asset_card(
         } else {
             pal.border_subtle
         })
-        .hover(|s| s.border_color(pal.accent.opacity(0.75)))
+        .hover(|s| s.border_color(pal.accent.opacity(0.65)))
         .on_click(move |event, _, cx| {
             let id = id_click.clone();
             let mods = event.modifiers();
@@ -656,31 +660,9 @@ fn render_asset_card(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
-                .gap_2p5()
-                .child(render_asset_thumbnail(rec, local_path, 40.0, &pal))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_size(pal.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(pal.text_primary)
-                                .truncate()
-                                .child(rec.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(pal.mono_font_family)
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_muted)
-                                .truncate()
-                                .child(size_text),
-                        ),
-                )
+                .gap_2()
                 .when(show_checkbox, |row| {
                     row.child(render_asset_select_checkbox(
                         app_state,
@@ -688,71 +670,77 @@ fn render_asset_card(
                         selected,
                         palette,
                     ))
-                }),
-        )
-        .when(!summary_disp.trim().is_empty(), |col| {
-            col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(pal.fonts.micro)
-                    .text_color(pal.text_secondary)
-                    .line_height(gpui_kit::relative(1.45))
-                    .child(summary_disp),
-            )
-        })
-        .child(
-            v_flex()
-                .w_full()
-                .mt_auto()
-                .pt_1()
-                .gap_2()
-                .when(!rec.tags.is_empty(), |col| {
-                    let shown_tags = rec.tags.iter().take(4);
-                    let extra = rec.tags.len().saturating_sub(4);
-                    col.child(
-                        h_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .children(shown_tags.map(|tag| {
-                                div()
-                                    .font_family(pal.mono_font_family)
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_muted)
-                                    .child(format!("#{tag}"))
-                            }))
-                            .when(extra > 0, |row| {
-                                row.child(
-                                    div()
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_muted)
-                                        .child(format!("+{extra}")),
-                                )
-                            }),
-                    )
                 })
+                .child(render_asset_thumbnail(rec, local_path, 36.0, &pal))
                 .child(
-                    h_flex()
-                        .w_full()
-                        .pt_1p5()
-                        .border_t_1()
-                        .border_color(pal.border_subtle.opacity(0.65))
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.0))
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(pal.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(pal.text_primary)
+                                        .truncate()
+                                        .child(rec.title.clone()),
+                                )
+                                .when(rec.sensitivity == Sensitivity::Secret, |row| {
+                                    row.child(render_secret_chip(locale, &pal))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_muted)
+                                .truncate()
+                                .child(meta_line),
+                        ),
+                )
+                .child(render_asset_quick_actions(app_state, rec, locale, palette, cx)),
+        )
+        .when(has_footer_meta, |col| {
+            col.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .when(!summary_disp.trim().is_empty(), |row| {
+                        row.child(
+                            div()
                                 .flex_1()
                                 .min_w_0()
-                                .gap_1()
-                                .flex_wrap()
-                                .children(render_sensitivity_and_storage_badges(rec, locale, &pal)),
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_secondary)
+                                .truncate()
+                                .child(summary_disp),
                         )
-                        .child(render_asset_quick_actions(app_state, rec, locale, palette)),
-                ),
-        )
+                    })
+                    .when(!tags_inline.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(140.0))
+                                .font_family(pal.mono_font_family)
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_muted)
+                                .truncate()
+                                .child(tags_inline),
+                        )
+                    }),
+            )
+        })
         .test_support()
         .into_any_element()
 }
@@ -765,6 +753,7 @@ fn render_asset_list_row(
     show_checkbox: bool,
     locale: Locale,
     palette: &DesktopPalette,
+    cx: &App,
 ) -> AnyElement {
     let pal = *palette;
     let id_click = rec.id.clone();
@@ -772,18 +761,14 @@ fn render_asset_list_row(
     let st_ctx = app_state.clone();
     let rec_ctx = rec.clone();
     let path_ctx = local_path.clone();
-    let size_text = if rec.size_bytes > 0 {
-        format_file_size(rec.size_bytes)
-    } else {
-        "—".to_owned()
-    };
+    let meta_line = compact_asset_meta_line(rec, locale);
 
     h_flex()
         .id(ElementId::Name(format!("asset-row-{}", rec.id).into()))
         .w_full()
-        .px_3()
-        .py_2()
-        .gap_2p5()
+        .px_2p5()
+        .py_1p5()
+        .gap_2()
         .items_center()
         .cursor_pointer()
         .rounded_lg()
@@ -798,7 +783,7 @@ fn render_asset_list_row(
         } else {
             pal.border_subtle
         })
-        .hover(|s| s.border_color(pal.accent.opacity(0.75)))
+        .hover(|s| s.border_color(pal.accent.opacity(0.65)))
         .on_click(move |event, _, cx| {
             let id = id_click.clone();
             let mods = event.modifiers();
@@ -832,23 +817,28 @@ fn render_asset_list_row(
                 palette,
             ))
         })
-        .child(render_asset_thumbnail(rec, local_path, 28.0, &pal))
+        .child(render_asset_thumbnail(rec, local_path, 24.0, &pal))
         .child(
-            v_flex()
+            h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_0p5()
+                .items_center()
+                .gap_2()
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .max_w(px(260.0))
                         .text_size(pal.fonts.xs)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(pal.text_primary)
                         .truncate()
                         .child(rec.title.clone()),
                 )
-                .when(!rec.tags.is_empty(), |col| {
-                    col.child(
+                .when(!rec.tags.is_empty(), |row| {
+                    row.child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .font_family(pal.mono_font_family)
                             .text_size(pal.fonts.micro)
                             .text_color(pal.text_muted)
@@ -862,9 +852,11 @@ fn render_asset_list_row(
                             ),
                     )
                 })
-                .when(rec.tags.is_empty() && !rec.summary.trim().is_empty(), |col| {
-                    col.child(
+                .when(rec.tags.is_empty() && !rec.summary.trim().is_empty(), |row| {
+                    row.child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(pal.fonts.micro)
                             .text_color(pal.text_muted)
                             .truncate()
@@ -876,17 +868,18 @@ fn render_asset_list_row(
             h_flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap_1()
-                .children(render_sensitivity_and_storage_badges(rec, locale, &pal))
+                .gap_2()
+                .when(rec.sensitivity == Sensitivity::Secret, |row| {
+                    row.child(render_secret_chip(locale, &pal))
+                })
                 .child(
                     div()
-                        .pl_1p5()
-                        .font_family(pal.mono_font_family)
                         .text_size(pal.fonts.micro)
                         .text_color(pal.text_muted)
-                        .child(size_text),
+                        .whitespace_nowrap()
+                        .child(meta_line),
                 )
-                .child(render_asset_quick_actions(app_state, rec, locale, palette)),
+                .child(render_asset_quick_actions(app_state, rec, locale, palette, cx)),
         )
         .test_support()
         .into_any_element()
@@ -916,16 +909,8 @@ pub(super) fn render_assets_collection(
     } else {
         0.0
     };
-    let avail_w = (win_w - sidebar_w - drawer_w - 32.0).max(260.0);
-    let card_cols: usize = if avail_w >= 1320.0 {
-        4
-    } else if avail_w >= 900.0 {
-        3
-    } else if avail_w >= 520.0 {
-        2
-    } else {
-        1
-    };
+    let avail_w = (win_w - sidebar_w - drawer_w - 24.0).max(240.0);
+    let card_cols: usize = ((avail_w + 8.0) / 270.0).floor().clamp(1.0, 5.0) as usize;
 
     if assets_state.items.is_empty() {
         let has_active_filter =
@@ -1012,13 +997,13 @@ pub(super) fn render_assets_collection(
         AssetViewMode::Card => v_flex()
             .id("assets-card-grid")
             .w_full()
-            .gap_3()
+            .gap_2()
             .children(assets_state.items.chunks(card_cols).map(|row_items| {
                 let pad_slots = card_cols.saturating_sub(row_items.len());
                 h_flex()
                     .w_full()
                     .items_stretch()
-                    .gap_3()
+                    .gap_2()
                     .children(row_items.iter().map(|rec| {
                         let local_path = scope_root
                             .as_deref()
@@ -1031,6 +1016,7 @@ pub(super) fn render_assets_collection(
                             show_checkboxes,
                             locale,
                             palette,
+                            cx,
                         ))
                     }))
                     .children((0..pad_slots).map(|_| div().flex_1().min_w_0()))
@@ -1040,7 +1026,7 @@ pub(super) fn render_assets_collection(
         AssetViewMode::List | AssetViewMode::Graph => v_flex()
             .id("assets-list-view")
             .w_full()
-            .gap_1p5()
+            .gap_1()
             .children(assets_state.items.iter().map(|rec| {
                 let local_path = scope_root
                     .as_deref()
@@ -1053,6 +1039,7 @@ pub(super) fn render_assets_collection(
                     show_checkboxes,
                     locale,
                     palette,
+                    cx,
                 )
             }))
             .test_support()
@@ -1065,7 +1052,7 @@ pub(super) fn render_assets_collection(
         .min_w_0()
         .h_full()
         .overflow_y_scrollbar()
-        .p_4()
+        .p_3()
         .child(cards_or_rows)
         .into_any_element()
 }
