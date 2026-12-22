@@ -326,14 +326,19 @@ export function DesktopComposer({
 
         <div data-composer-surface className="rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] transition-colors hover:border-[var(--qio-line)] focus-within:border-[var(--qio-focus)]">
           <div className="flex min-w-0 flex-col gap-1.5 px-3.5 pb-2.5 pt-3 sm:px-4">
-            <ContextChipsRow
-              chips={composer.chips}
-              onRemoveChip={(chipId, restoreFocus) => {
-                composer.removeChip(chipId);
-                if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
-              }}
-            />
-            <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
+            {(composer.chips.length > 0 || composer.pills.length > 0) && (
+              <div data-composer-references className="flex max-h-[min(8rem,28dvh)] min-w-0 flex-col gap-1.5 overflow-y-auto overscroll-y-contain qio-scrollbar [&>*]:shrink-0">
+                <ContextChipsRow
+                  chips={composer.chips}
+                  insideScrollRegion
+                  onRemoveChip={(chipId, restoreFocus) => {
+                    composer.removeChip(chipId);
+                    if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
+                  }}
+                />
+                <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
+              </div>
+            )}
             <textarea
               ref={textareaRef}
               rows={centered ? 2 : 1}
