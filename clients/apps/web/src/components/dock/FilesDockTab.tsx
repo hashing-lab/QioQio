@@ -62,17 +62,18 @@ function FilePreview({
   const sourceLanguage = markdown ? "markdown" : file.language?.trim() || (/\.html?$/i.test(file.rel_path) ? "html" : "text");
 
   return (
-    <div className="min-w-0 space-y-2.5 text-[var(--qio-font-xs)]">
-      <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--qio-line-subtle)]">
+    <div className="@container/preview min-w-0 space-y-2.5 text-[var(--qio-font-xs)]">
+      <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-1 pb-2 border-b border-[var(--qio-line-subtle)]">
         <button
           type="button"
+          title={t("Back", "返回")}
           onClick={(event) => onBack(
             event.detail === 0 && document.activeElement === event.currentTarget,
           )}
           className="h-7 px-2 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1 text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
-          <span>{t("Back", "返回")}</span>
+          <span className="sr-only @min-[15rem]/preview:not-sr-only">{t("Back", "返回")}</span>
         </button>
         {markdown ? (
           <div
