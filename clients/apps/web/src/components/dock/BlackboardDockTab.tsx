@@ -72,7 +72,7 @@ export function BlackboardDockTab({ dock }: BlackboardDockTabProps) {
                   {entry.kind || "note"}
                 </span>
               </div>
-              <div className="text-[10.5px] font-mono text-[var(--qio-muted)]">
+              <div className="[overflow-wrap:anywhere] text-[10.5px] font-mono text-[var(--qio-muted)]">
                 {entry.owner || "agent"} · {entry.status || "active"}
               </div>
               {entry.preview && (
