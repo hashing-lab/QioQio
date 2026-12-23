@@ -163,7 +163,8 @@ export function SettingsView({
                             : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)]"
                         }`}
                       >
-                        <Icon className="w-4 h-4 shrink-0" />
+                        <span aria-hidden="true" className={`h-3.5 w-[3px] shrink-0 rounded-full ${active ? "bg-[var(--qio-accent)]" : "bg-transparent"}`} />
+                        <Icon aria-hidden="true" className={`w-4 h-4 shrink-0 ${active ? "text-[var(--qio-accent)]" : "text-[var(--qio-muted)]"}`} />
                         <span className="truncate">{item.label}</span>
                       </button>
                     );
