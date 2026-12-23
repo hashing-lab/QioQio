@@ -71,6 +71,8 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-label={t("New Thread", "新建对话")}
         className="w-full max-w-xl rounded-[16px] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-[var(--qio-shadow-modal)] overflow-hidden max-h-[90dvh] flex flex-col qio-pop-in"
         onClick={(e) => e.stopPropagation()}
       >
