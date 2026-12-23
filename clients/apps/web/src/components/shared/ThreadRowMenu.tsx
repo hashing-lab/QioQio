@@ -38,6 +38,7 @@ export function ThreadRowMenu({
   const menu = (
     <FloatingPopover
       placement="bottom"
+      fitVertical
       onEscapeInside={() => triggerRef.current?.focus({ preventScroll: true })}
       align="end"
       widthClass="w-[188px] [@media(pointer:coarse)]:[&_[role=menuitem]]:min-h-11"

@@ -8,6 +8,7 @@ export interface FloatingPopoverProps {
   align?: "start" | "end";
   widthClass?: string;
   fitViewport?: boolean;
+  fitVertical?: boolean;
   onEscapeInside?: () => void;
 }
 
@@ -22,11 +23,44 @@ export function FloatingPopover({
   align = "start",
   widthClass = "min-w-[216px]",
   fitViewport = false,
+  fitVertical = false,
   onEscapeInside,
 }: FloatingPopoverProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const menu = popoverRef.current;
+    if (!open || !fitVertical || !root || !menu) return;
+    const fit = () => {
+      let top = 0;
+      let bottom = document.documentElement.clientHeight;
+      for (let el = root.parentElement; el; el = el.parentElement) {
+        if (!/^(auto|scroll|hidden|clip)$/.test(getComputedStyle(el).overflowY)) continue;
+        const edge = el.getBoundingClientRect().top + el.clientTop;
+        top = Math.max(top, edge);
+        bottom = Math.min(bottom, edge + el.clientHeight);
+      }
+      const anchor = root.getBoundingClientRect();
+      const gap = parseFloat(getComputedStyle(menu).marginTop) || 0;
+      const above = Math.max(0, anchor.top - top - gap);
+      const below = Math.max(0, bottom - anchor.bottom - gap);
+      const flip = below < Math.min(300, menu.scrollHeight + 2) && above > below;
+      menu.style.top = flip ? "auto" : "100%";
+      menu.style.bottom = flip ? "100%" : "auto";
+      menu.style.marginBottom = flip ? `${gap}px` : "";
+      menu.style.maxHeight = `${Math.floor(Math.min(300, flip ? above : below))}px`;
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    document.addEventListener("scroll", fit, true);
+    return () => {
+      window.removeEventListener("resize", fit);
+      document.removeEventListener("scroll", fit, true);
+    };
+  }, [fitVertical, open]);
 
   useLayoutEffect(() => {
     const menu = popoverRef.current;
