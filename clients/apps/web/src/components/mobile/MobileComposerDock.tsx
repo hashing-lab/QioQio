@@ -43,6 +43,8 @@ export function MobileComposerDock({
   const { t } = useUiPrefs();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const canInteract = role === "operator" || role === "admin";
+  const hasContent =
+    composer.text.trim().length > 0 || composer.pills.length > 0 || composer.chips.length > 0;
   const summary = activeThread.snapshot?.thread;
   const queuedMessages = activeThread.snapshot?.queued_messages ?? [];
   const nextSuggestion = activeThread.snapshot?.next_suggestion ?? null;
@@ -203,7 +205,7 @@ export function MobileComposerDock({
 
         <button
           type="button"
-          disabled={!canInteract}
+          disabled={!canInteract || !hasContent}
           onClick={() => void composer.submit()}
           aria-label={t("Send message", "发送消息")}
           className="min-h-[44px] min-w-[44px] rounded-full bg-[var(--qio-accent)] text-[var(--qio-on-accent)] inline-flex items-center justify-center disabled:opacity-45 cursor-pointer shrink-0 transition-opacity"
