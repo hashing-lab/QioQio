@@ -11,7 +11,7 @@ type Block =
   | { type: "code"; language: string; code: string }
   | { type: "heading"; tag: (typeof headingTags)[number]; text: string }
   | { type: "blockquote"; lines: string[] }
-  | { type: "list"; ordered: boolean; items: string[] }
+  | { type: "list"; ordered: boolean; start?: number; items: string[] }
   | { type: "hr" }
   | { type: "paragraph"; text: string };
 
@@ -83,12 +83,13 @@ function parseBlocks(markdown: string): Block[] {
     }
 
     if (/^\s*\d+\.\s+/.test(line)) {
+      const start = Number.parseInt(line.trimStart(), 10);
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i]!)) {
         items.push(lines[i]!.replace(/^\s*\d+\.\s+/, ""));
         i += 1;
       }
-      blocks.push({ type: "list", ordered: true, items });
+      blocks.push({ type: "list", ordered: true, start: Number.isSafeInteger(start) && start <= 999999999 ? start : undefined, items });
       continue;
     }
 
@@ -224,7 +225,7 @@ export function MarkdownRenderer({
             );
           case "list":
             return block.ordered ? (
-              <ol key={idx} className="list-decimal pl-5 space-y-1">
+              <ol key={idx} start={block.start === 1 ? undefined : block.start} style={String((block.start ?? 1) + block.items.length - 1).length > 1 ? { paddingInlineStart: `calc(${String((block.start ?? 1) + block.items.length - 1).length}ch + 0.85em)` } : undefined} className="list-decimal pl-5 space-y-1">
                 {block.items.map((item, i) => (
                   <li key={i}>{renderInline(item, interactiveLinks)}</li>
                 ))}
