@@ -66,7 +66,7 @@ it("dismisses a no-results search with Escape, restores the draft selection and 
   const search = screen.getByRole("combobox");
   expect(search).toHaveFocus();
   fireEvent.change(search, { target: { value: "no-such-result" } });
-  expect(screen.getByText("No matching commands.")).toBeVisible();
+  expect(screen.getByText("No matching results")).toBeVisible();
   fireEvent.keyDown(search, { key: "Escape", isComposing: true });
   expect(search).toBeVisible();
   fireEvent.keyDown(search, { key: "Escape" });
@@ -139,4 +139,18 @@ it("keeps archived threads out of recent results and identifies them when search
   expect(selectedThread).not.toHaveBeenCalled();
   fireEvent.click(restored);
   expect(selectedThread).toHaveBeenCalledExactlyOnceWith("past-27");
+});
+
+it("shows an empty result and restores matching threads when the query changes", async () => {
+  fixture();
+  fireEvent.click(screen.getByRole("button", { name: "Open search" }));
+  const input = screen.getByRole("combobox");
+
+  fireEvent.change(input, { target: { value: "zzz_unmatched_1298" } });
+  expect(await screen.findByText("No matching results")).toBeVisible();
+  expect(screen.queryAllByRole("option")).toHaveLength(0);
+
+  fireEvent.change(input, { target: { value: "Product notes" } });
+  expect(await screen.findByTitle("Product notes")).toBeVisible();
+  expect(screen.queryByText("No matching results")).not.toBeInTheDocument();
 });

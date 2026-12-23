@@ -141,8 +141,8 @@ function OpenCommandPalette({
             />
           </div>
           <Command.List ref={listRef} className="min-h-0 max-h-80 overflow-y-auto overscroll-y-contain qio-scrollbar p-2 text-xs">
-            <Command.Empty className="py-6 text-center text-[var(--qio-muted)]">
-              {t("No matching commands.", "没有匹配的命令或会话。")}
+            <Command.Empty className="py-10 text-center text-[length:var(--qio-font-sm)] text-[var(--qio-muted)]">
+              {t("No matching results", "没有匹配的结果")}
             </Command.Empty>
 
             <Command.Group heading={t("Actions", "操作")} className="text-[11px] font-medium text-[var(--qio-muted)] px-2 py-1">
