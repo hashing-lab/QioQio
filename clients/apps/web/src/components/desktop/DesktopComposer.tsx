@@ -171,6 +171,8 @@ export function DesktopComposer({
       }
       return;
     }
+    // Modified arrows belong to native text selection and navigation.
+    if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.key === "ArrowUp" && e.currentTarget.selectionStart === 0 && !composer.trigger) {
       e.preventDefault();
       composer.navigateHistory("up");
