@@ -35,9 +35,9 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
         {messages.map((qm) => (
           <div
             key={qm.id}
-            className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 py-1.5 flex items-center justify-between gap-2 text-[var(--qio-font-xs)]"
+            className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[var(--qio-font-xs)]"
           >
-            <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[var(--qio-text)]">
+            <div className="flex min-w-0 flex-[1_1_8rem] items-center gap-1.5 text-[var(--qio-text)]">
               <span className="min-w-0 truncate" title={qm.text}>{qm.text}</span>
               {(qm.chip_count ?? 0) > 0 && (
                 <span className="shrink-0 whitespace-nowrap font-mono text-[10.5px] text-[var(--qio-muted)]">
@@ -46,7 +46,7 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
               )}
             </div>
             {canInteract && (
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="ml-auto flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   onClick={() => onAction("send_now", qm.id)}
