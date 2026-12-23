@@ -601,6 +601,11 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// Opt-in hypothesis branching via `branch_group_id` (`None` falls back to env / `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hypothesis_branching_enabled: Option<bool>,
+    /// Optional default strategy for `spawn_subagent` when the caller omits `strategy`
+    /// (`None` / `"static_search"` keeps the read-only default; `"compile_exec"` sets full
+    /// execution as default for isolated sandbox/benchmark orchestrator profiles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_default_strategy: Option<String>,
 }
 
 fn default_subagent_max_steps() -> u32 {
@@ -659,6 +664,7 @@ impl Default for M11MultiAgentOrchestratorConfig {
             max_frontier_slots: None,
             sticky_resume_enabled: None,
             hypothesis_branching_enabled: None,
+            subagent_default_strategy: None,
         }
     }
 }

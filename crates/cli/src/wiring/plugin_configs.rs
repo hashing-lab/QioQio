@@ -819,11 +819,22 @@ pub(crate) fn build_m11_runtime_options_with(
     let max_frontier_slots = resolve_m11_max_frontier_slots_with(m11, &get_env);
     let sticky_resume_enabled = resolve_m11_sticky_resume_enabled_with(m11, &get_env);
     let hypothesis_branching_enabled = resolve_m11_hypothesis_branching_enabled_with(m11, &get_env);
+    let default_strategy = match m11
+        .subagent_default_strategy
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("compile_exec") => qioqio_tools::SubagentStrategy::CompileExec,
+        _ => qioqio_tools::SubagentStrategy::StaticSearch,
+    };
     let mut opts = OrchestratorRuntimeOptions::default()
         .with_max_concurrent_workers(m11.max_concurrent_workers)
         .with_default_hypothesis_timeout_secs(m11.subagent_timeout_secs)
         .with_subagent_max_steps(m11.subagent_max_steps)
         .with_subagent_max_token_budget_pct(m11.subagent_max_token_budget_pct)
+        .with_subagent_default_strategy(default_strategy)
         .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
         .with_expose_spawn_subagent_tool(true)
         .with_parent_session(session)

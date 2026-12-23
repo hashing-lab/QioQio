@@ -11,9 +11,9 @@ imprints:
       args_regex: '(?i)(?:_next/static|webpack|sourceMappingURL|static/js/|/assets/[^\s''"]*\.js|/dist/[^\s''"]*\.js|\.(?:chunk|min)\.js|bundle\.js|(?:/|^)(?:app|main|vendor|index)[.-][a-z0-9_-]*\.js|\.js\.map)'
       exit_codes: [0, 1]
     require_context_regex: '(?i)(?:next\.?js|react|vue|angular|svelte|nuxt|vite|webpack|express|nestjs|fastify|spring|tomcat|jetty|nginx|apache|caddy|iis|php|laravel|symfony|flask|django|fastapi|starlette|uvicorn|gunicorn|werkzeug|aiohttp|rails|minio|ghost|gitea|gitlab|grafana|jupyter|drupal|joomla|moodle|odoo|calibre|comfyui)'
-    cancel_on_args_regex: '(?i)(?:kb-search|grype\s+db\s+search|web_search|(?:find|rg|grep|ls)\b.{0,80}(?:/opt/pocs|/root/nuclei-templates))'
+    cancel_on_args_regex: '(?i)(?:kb-search|grype\s+db\s+search|(?:find|rg|grep|ls)\b.{0,80}(?:/opt/pocs|/root/nuclei-templates))'
     body: |
       Static frontend bundle inspection detected — avoid spending multiple turns scraping client chunks when a versioned web framework or runtime is identified:
       1. List every observed stack layer separately (application, web framework, runtime, and reverse proxy).
-      2. Query local reference templates first with tiered `kb-search <framework> <runtime> --limit 8` and `grype db search <component>` (not only the outer app name); if local indexes miss a versioned advisory and outbound internet is confirmed, follow with `web_search` / `web_fetch` on official advisories or patch commits.
+      2. Query local reference templates FIRST with tiered `kb-search <framework> <runtime> --cve-limit 15` and `grype db search <component>` (not only the outer app name); ONLY if local indexes miss a versioned advisory or exact parameter/patch details (and `offline=false`), follow with Stage-2 anchored `web_search` / `web_fetch` directly (server-side, never gated on local `curl`) on concise official advisories or short patch diffs.
       3. Inspect server-side routing, serialization, upload/auth handlers, and versioned framework behavior before pulling additional static client bundles.

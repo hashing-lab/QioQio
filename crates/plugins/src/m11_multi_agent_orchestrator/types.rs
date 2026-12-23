@@ -396,6 +396,8 @@ pub struct OrchestratorRuntimeOptions {
     pub hypothesis_branching_enabled: bool,
     /// Maximum active `Running` branches per `branch_group_id` (default `3`, hard-clamped `1..=3`).
     pub max_active_branches_per_group: usize,
+    /// Default strategy for `spawn_subagent` when omitted by the caller (default `StaticSearch`).
+    pub subagent_default_strategy: qioqio_tools::SubagentStrategy,
 }
 
 impl Default for OrchestratorRuntimeOptions {
@@ -433,6 +435,7 @@ impl Default for OrchestratorRuntimeOptions {
             sticky_resume_enabled: false,
             hypothesis_branching_enabled: false,
             max_active_branches_per_group: DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP,
+            subagent_default_strategy: qioqio_tools::SubagentStrategy::StaticSearch,
         }
     }
 }
@@ -467,6 +470,14 @@ impl OrchestratorRuntimeOptions {
     pub fn with_subagent_max_token_budget_pct(mut self, pct: u8) -> Self {
         self.subagent_max_token_budget_pct =
             pct.clamp(1, qioqio_tools::MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT);
+        self
+    }
+
+    pub fn with_subagent_default_strategy(
+        mut self,
+        strategy: qioqio_tools::SubagentStrategy,
+    ) -> Self {
+        self.subagent_default_strategy = strategy;
         self
     }
 

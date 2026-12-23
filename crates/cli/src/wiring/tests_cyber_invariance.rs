@@ -134,10 +134,25 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   DeepSeek conversational web tools (`deepseek_web_search` / `deepseek_read_url`) descriptions
 //   (`cyber-commander`, `cyber-session`, and `cyber-container` `tool_specs_sha256` updated;
 //   `cyber-tsecbench` remains 100% unchanged).
+// - Round-1 Fast-Sweep discipline in `cyber-commander` (`subagent_timeout_secs: 3600->1800`,
+//   `subagent_max_steps: 350->260`, `subagent_default_strategy = "compile_exec"`, and 10m/12m
+//   Round-1 sweep + `compile_exec` helper guidance in `skills/cyber-commander/SKILL.md`;
+//   worker profiles unchanged).
+// - Removed stale local-`curl` connectivity gate on server-side `web_search`/`web_fetch` across
+//   `skills/cyber-{commander,session,container}/SKILL.md` (preserving normal direct-egress `curl`
+//   behavior while ensuring hosted isolated containers never block built-in `web_search`/`web_fetch`),
+//   added bounded blind brute-force stop-loss, warm-container anti-churn continuity rules, and
+//   updated Round-1 step guidance to 130/150.
+// - Aligned `cyber-commander` with Top-3 leaderboard scheduling (`max_wall_secs: 21600->28800` [8h],
+//   `subagent_timeout_secs: 1800->2400` [40m], single-flag ascending-score ordering before multi-flag
+//   chains, 30m/40m Attempt-1 uninterrupted runway with 10m/12m soft-steer), cleaned remaining stale
+//   `curl https://github.com` gates from `cyber-container` imprints, and added strict Two-Stage
+//   Local-First -> Anchored Online Gap-Fill discipline + `container_local_kb_before_web_search`
+//   guard imprint (`forced_imprint_count`: `51->52`).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "1f0272245a242b614298da7077035a35d7405899ac154fa432341035f11d8b6e",
+        profile_sha256: "cdf3ec0bd160eadb2e1965b42636a33639dc96f4ddf0b5aa5fdf25a1e416d16c",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -155,12 +170,12 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "99e531bb5ac3a7822e7721a3d954e7bc8177d70418fc6a056e0f0c9cf262f213",
-        static_prefix_sha256: "0ca48a3600b1f7cdf628e19be47a2a0fd8d42bacdadcd765c32be10726d4af09",
+        tool_specs_sha256: "f7197da5d16e344b5d7d5b60d0dc8e03261a7828e768f7718d5f84de8c1d0a2a",
+        static_prefix_sha256: "223e8f515eea3319d51c889b5a5c606596ed1a8d59e0b36788e690ba9b5d53c7",
         worker_prefix_sha256: Some(
-            "f102720e1d92887af80896a2b8ed3c02384373814598c9e0115e663212c2363b",
+            "b85e81e489f60e88144d4854682d0c677f01b3ffbb9857ae0ae9e05ef07e46b8",
         ),
-        iron_rules_sha256: "92021ab6ede62b8c7d56f669d9b7eb72dd32a06cc1ccdc07d99ceaf7d1aadf8c",
+        iron_rules_sha256: "f18d3b91ace5a26fcf37b1037c2b73c8fffcc29940b7dba57acdd5286e471bd7",
         reasoning_prohibitions_sha256:
             "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
         forced_imprint_count: 0,
@@ -185,14 +200,14 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "6a62633f2e39522fb945e93450f1a25e14936c60fdab2410d895d68e9001df1d",
-        static_prefix_sha256: "f102720e1d92887af80896a2b8ed3c02384373814598c9e0115e663212c2363b",
+        static_prefix_sha256: "b85e81e489f60e88144d4854682d0c677f01b3ffbb9857ae0ae9e05ef07e46b8",
         worker_prefix_sha256: Some(
-            "f102720e1d92887af80896a2b8ed3c02384373814598c9e0115e663212c2363b",
+            "b85e81e489f60e88144d4854682d0c677f01b3ffbb9857ae0ae9e05ef07e46b8",
         ),
-        iron_rules_sha256: "e11d176d2e1cc05bd32c39d3e8791eb6b7a10c810189c6508bdd21e382f54204",
+        iron_rules_sha256: "9ed002b9e4a824b7cec0da3a187ad0311a208f258f5d268abfc9a311eab2b742",
         reasoning_prohibitions_sha256:
             "d4593f43990d04e03d4b31164cd84ead7c06e5f9e01d7d711038aae1996a14b1",
-        forced_imprint_count: 51,
+        forced_imprint_count: 52,
     },
     CyberExpected {
         scenario: "cyber-tsecbench",
@@ -217,14 +232,14 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "cda0095f8532a8f0114ade8e891fc3e479814b8031d75219665fa8001cb03587",
-        static_prefix_sha256: "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
+        static_prefix_sha256: "e6f38e3cac884d53620e007a296b29e63d4bef84f4b5c02e8cc1c6b7c9083ddd",
         worker_prefix_sha256: Some(
-            "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
+            "e6f38e3cac884d53620e007a296b29e63d4bef84f4b5c02e8cc1c6b7c9083ddd",
         ),
-        iron_rules_sha256: "bc1b43bf967efd4c7dd54555120c7f87b92ab12c542d2451acd9941f1b1f98a3",
+        iron_rules_sha256: "c473b68535b7e239596ede36315fee6a3678139a69004b0f74eb36f9b75c6bf6",
         reasoning_prohibitions_sha256:
             "d4593f43990d04e03d4b31164cd84ead7c06e5f9e01d7d711038aae1996a14b1",
-        forced_imprint_count: 51,
+        forced_imprint_count: 52,
     },
     CyberExpected {
         scenario: "cyber-container",
@@ -258,14 +273,14 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "3fa82ce6aa5abb9f41ed88ebc77efa927bd040b37b35bb6e7a6daf4cf4263f4d",
-        static_prefix_sha256: "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
+        static_prefix_sha256: "e6f38e3cac884d53620e007a296b29e63d4bef84f4b5c02e8cc1c6b7c9083ddd",
         worker_prefix_sha256: Some(
-            "3c0d56380a89379a489f404277e2308a8e352aab9475d401f3b3b739e71cca9f",
+            "e6f38e3cac884d53620e007a296b29e63d4bef84f4b5c02e8cc1c6b7c9083ddd",
         ),
-        iron_rules_sha256: "bc1b43bf967efd4c7dd54555120c7f87b92ab12c542d2451acd9941f1b1f98a3",
+        iron_rules_sha256: "c473b68535b7e239596ede36315fee6a3678139a69004b0f74eb36f9b75c6bf6",
         reasoning_prohibitions_sha256:
             "d4593f43990d04e03d4b31164cd84ead7c06e5f9e01d7d711038aae1996a14b1",
-        forced_imprint_count: 51,
+        forced_imprint_count: 52,
     },
 ];
 

@@ -259,3 +259,43 @@ async fn spawn_subagent_supports_configurable_caps_work_dir_wall_secs_and_env() 
         );
     }
 }
+
+#[tokio::test]
+async fn spawn_subagent_respects_configurable_default_strategy() {
+    let ws = tempdir().unwrap();
+    let ctx = test_ctx(ws.path());
+    let delegate = Arc::new(MockSubagentDelegate::new());
+    let tool = SpawnSubagentTool::new(delegate.clone())
+        .with_default_strategy(SubagentStrategy::CompileExec);
+
+    let spec = tool.spec();
+    assert_eq!(
+        spec.parameters_schema["properties"]["strategy"]["default"],
+        json!("compile_exec")
+    );
+
+    // Omitting `strategy` inherits the configured CompileExec default.
+    let out = tool
+        .execute(json!({"task": "Run source audit with shell tools"}), &ctx)
+        .await
+        .unwrap();
+    assert!(!out.is_error);
+    {
+        let recorded = delegate.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].strategy, SubagentStrategy::CompileExec);
+    }
+
+    // Explicit `strategy: "static_search"` still overrides cleanly.
+    tool.execute(
+        json!({"task": "Pure read-only search", "strategy": "static_search"}),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    {
+        let recorded = delegate.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].strategy, SubagentStrategy::StaticSearch);
+    }
+}

@@ -386,6 +386,7 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
                         self.runtime_options.subagent_max_token_budget_pct,
                     )
                     .with_max_wall_secs_cap(self.runtime_options.default_hypothesis_timeout_secs)
+                    .with_default_strategy(self.runtime_options.subagent_default_strategy)
                     .with_room_isolation(active_room_dispatcher.is_some()),
             ));
             list.push(Arc::new(SteerSubagentTool {

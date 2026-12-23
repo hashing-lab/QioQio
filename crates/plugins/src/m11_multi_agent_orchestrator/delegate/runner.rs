@@ -244,10 +244,17 @@ impl OrchestratorSubagentDelegate {
         if let Some(notes) = &req.context_notes {
             parts.push(format!("Context notes:\n{notes}"));
         }
-        parts.push(format!(
-            "Strategy constraint: {:?} (cite file:line references for all claims).",
-            req.strategy
-        ));
+        if req.strategy == SubagentStrategy::StaticSearch {
+            parts.push(
+                "Strategy constraint: StaticSearch (READ-ONLY — bash_pty/write/edit/fact_record/asset_write are NOT available; use only read-only file/search/web tools, report findings in your final response or via message_leader, and cite file:line references for all claims)."
+                    .to_owned(),
+            );
+        } else {
+            parts.push(format!(
+                "Strategy constraint: {:?} (cite file:line references for all claims).",
+                req.strategy
+            ));
+        }
         if allow_message_leader {
             if is_acp {
                 parts.push(

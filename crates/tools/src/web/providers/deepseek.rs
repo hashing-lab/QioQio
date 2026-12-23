@@ -507,8 +507,9 @@ async fn search_via_anthropic(
     );
     let payload = json!({
         "model": resolved_deepseek_model(rt),
-        "max_tokens": 2048,
+        "max_tokens": 4096,
         "stream": false,
+        "thinking": { "type": "disabled" },
         "tools": [
             { "type": "deepseek_web_search", "name": "deepseek_web_search" }
         ],
@@ -588,8 +589,9 @@ async fn search_via_responses(
     );
     let payload = json!({
         "model": resolved_deepseek_model(rt),
-        "max_output_tokens": 2048,
+        "max_output_tokens": 4096,
         "stream": false,
+        "reasoning": { "effort": "none" },
         "tools": [
             { "type": "deepseek_web_search" }
         ],
@@ -662,8 +664,9 @@ async fn search_via_chat_completions(
     );
     let payload = json!({
         "model": resolved_deepseek_model(rt),
-        "max_tokens": 2048,
+        "max_tokens": 4096,
         "stream": false,
+        "thinking": { "type": "disabled" },
         "tools": [
             { "type": "deepseek_web_search" }
         ],
@@ -909,11 +912,14 @@ async fn fetch_via_anthropic(
         DeepSeekWebProtocol::Anthropic,
         DeepSeekOp::Fetch,
     );
-    // Declare ONLY `deepseek_read_url` without `thinking` so DeepSeek executes `read_link`.
+    // Explicitly disable thinking on `deepseek-flash` (which enables thinking by default)
+    // so `deepseek_read_url` executes direct `read_link` extraction quickly without spending
+    // output tokens on internal reasoning.
     let payload = json!({
         "model": resolved_deepseek_model(rt),
         "max_tokens": 8192,
         "stream": false,
+        "thinking": { "type": "disabled" },
         "tools": [
             { "type": "deepseek_read_url", "name": "deepseek_read_url" }
         ],
@@ -1002,6 +1008,7 @@ async fn fetch_via_responses(
         "model": resolved_deepseek_model(rt),
         "max_output_tokens": 8192,
         "stream": false,
+        "reasoning": { "effort": "none" },
         "tools": [
             { "type": "deepseek_read_url" }
         ],
@@ -1098,6 +1105,7 @@ async fn fetch_via_chat_completions(
         "model": resolved_deepseek_model(rt),
         "max_tokens": 8192,
         "stream": false,
+        "thinking": { "type": "disabled" },
         "tools": [
             { "type": "deepseek_read_url" }
         ],

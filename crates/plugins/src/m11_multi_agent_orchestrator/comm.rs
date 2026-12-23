@@ -10,7 +10,7 @@
 //!    - ACP subagents use hard steering (`CancelNotification` + follow-up `session/prompt` on
 //!      the same persistent ACP session, zero MCP).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
@@ -367,6 +367,7 @@ pub struct SubagentCommHub {
     branch_groups: StdMutex<BTreeMap<String, BranchGroupState>>,
     inbox: StdMutex<VecDeque<LeaderInboxItem>>,
     event_ring: StdMutex<LifecycleEventRing>,
+    delivered_terminal_summaries: StdMutex<HashSet<(String, u64)>>,
     any_change_notify: Arc<Notify>,
     any_completion_notify: Arc<Notify>,
     inbox_notify: Arc<Notify>,
@@ -388,6 +389,7 @@ impl SubagentCommHub {
             branch_groups: StdMutex::new(BTreeMap::new()),
             inbox: StdMutex::new(VecDeque::new()),
             event_ring: StdMutex::new(LifecycleEventRing::new(SUBAGENT_EVENT_RING_CAPACITY)),
+            delivered_terminal_summaries: StdMutex::new(HashSet::new()),
             any_change_notify: Arc::new(Notify::new()),
             any_completion_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
@@ -414,6 +416,24 @@ impl SubagentCommHub {
             .lock()
             .map(|ring| ring.latest_seq)
             .unwrap_or(0)
+    }
+
+    /// Marks `(subagent_id, completed_seq)` as having had its full terminal summary delivered
+    /// to the leader via `wait_subagent`. Returns `true` on the FIRST delivery (caller MUST emit
+    /// the full `outcome.summary`), and `false` on subsequent repeat deliveries for the exact
+    /// same terminal completion (caller may collapse the summary when `after_seq` was omitted).
+    pub(crate) fn mark_terminal_summary_delivered(
+        &self,
+        subagent_id: &str,
+        completed_seq: u64,
+    ) -> bool {
+        let Ok(mut set) = self.delivered_terminal_summaries.lock() else {
+            return true;
+        };
+        if set.len() > 2048 {
+            set.clear();
+        }
+        set.insert((subagent_id.to_owned(), completed_seq))
     }
 
     fn record_lifecycle_event(

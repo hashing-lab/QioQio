@@ -348,6 +348,7 @@ async fn deepseek_anthropic_messages_search_and_read_url_end_to_end() {
         let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["model"], "deepseek-flash");
         assert_eq!(body["stream"], false);
+        assert_eq!(body["thinking"]["type"], "disabled");
         let tool_type = body["tools"][0]["type"].as_str().unwrap();
         assert_eq!(body["tools"][0]["name"].as_str(), Some(tool_type));
 

@@ -749,3 +749,76 @@ async fn wait_subagent_tool_compacts_historical_subagents_tool_calls_and_evidenc
         ]
     );
 }
+
+#[tokio::test]
+async fn wait_subagent_delivers_full_summary_once_then_folds_repeat_echoes_without_after_seq() {
+    let hub = Arc::new(SubagentCommHub::new(true, true, None));
+    let wait_tool = WaitSubagentTool {
+        comm_hub: Arc::clone(&hub),
+    };
+    let tctx = ToolContext::new(
+        SessionId::new(),
+        AgentId::from_string("leader"),
+        std::env::temp_dir(),
+    );
+    let sid = hub.allocate_id("worker-repeat");
+    hub.pre_register_pending(
+        sid.clone(),
+        "worker-repeat".to_owned(),
+        "native".to_owned(),
+        "t".to_owned(),
+    );
+    let long_summary = format!("First line headline\n{}", "salvaged-detail ".repeat(40));
+    hub.finish(
+        &sid,
+        SubagentStatus::Aborted,
+        Some(SubagentOutcome {
+            summary: long_summary.clone(),
+            evidence_event_ids: Vec::new(),
+            file_line_refs: Vec::new(),
+            used_steps: 20,
+            used_tokens: 15800,
+            serialized_due_to_429: false,
+            aborted: true,
+            subagent_id: Some(sid.clone()),
+            effective_model_tier: None,
+            frontier_slot_busy: false,
+            branch_group_id: None,
+        }),
+    );
+
+    // 1st wait_subagent (without after_seq) MUST deliver the full summary verbatim.
+    let first_out = wait_tool
+        .execute(json!({"wait_any": true, "timeout_secs": 5}), &tctx)
+        .await
+        .expect("first wait succeeds");
+    let first: WaitSubagentResult = serde_json::from_str(&first_out.content).unwrap();
+    assert_eq!(
+        first.subagents[0].outcome.as_ref().unwrap().summary,
+        long_summary
+    );
+
+    // 2nd wait_subagent (still omitting after_seq) folds the repeat echo to a 1-line stub.
+    let second_out = wait_tool
+        .execute(json!({"wait_any": true, "timeout_secs": 5}), &tctx)
+        .await
+        .expect("second wait succeeds");
+    let second: WaitSubagentResult = serde_json::from_str(&second_out.content).unwrap();
+    let folded = &second.subagents[0].outcome.as_ref().unwrap().summary;
+    assert!(
+        folded.contains("[already reported in prior wait_subagent"),
+        "expected folded stub, got: {folded}"
+    );
+    assert!(folded.len() < 260);
+
+    // Targeted query by subagent_id still returns the full summary on demand.
+    let targeted_out = wait_tool
+        .execute(json!({"subagent_id": sid, "timeout_secs": 5}), &tctx)
+        .await
+        .expect("targeted wait succeeds");
+    let targeted: WaitSubagentResult = serde_json::from_str(&targeted_out.content).unwrap();
+    assert_eq!(
+        targeted.subagents[0].outcome.as_ref().unwrap().summary,
+        long_summary
+    );
+}

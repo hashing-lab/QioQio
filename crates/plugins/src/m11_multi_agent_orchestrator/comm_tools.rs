@@ -37,20 +37,21 @@ fn compact_wait_result_for_tool(
     res: &mut WaitSubagentResult,
     target: Option<&str>,
     after_seq: Option<u64>,
+    comm_hub: Option<&SubagentCommHub>,
 ) {
     res.events
         .retain(|e| e.kind != SubagentLifecycleEventKind::ToolCall);
 
     let normalized_target = target.map(str::trim).filter(|s| !s.is_empty());
+    let msg_senders: HashSet<&str> = res
+        .messages
+        .iter()
+        .map(|m| m.from_subagent_id.as_str())
+        .collect();
     if normalized_target.is_none()
         && !res.events_reset
         && let Some(cursor) = after_seq
     {
-        let msg_senders: HashSet<&str> = res
-            .messages
-            .iter()
-            .map(|m| m.from_subagent_id.as_str())
-            .collect();
         let before = res.subagents.len();
         res.subagents.retain(|s| {
             let is_stale_historical = s.status.is_terminal()
@@ -67,11 +68,39 @@ fn compact_wait_result_for_tool(
     });
 
     for snap in &mut res.subagents {
-        if let Some(outcome) = snap.outcome.as_mut()
-            && outcome.evidence_event_ids.len() > MAX_WAIT_TOOL_EVIDENCE_IDS
-        {
-            let drain_len = outcome.evidence_event_ids.len() - MAX_WAIT_TOOL_EVIDENCE_IDS;
-            outcome.evidence_event_ids.drain(..drain_len);
+        if let Some(outcome) = snap.outcome.as_mut() {
+            if outcome.evidence_event_ids.len() > MAX_WAIT_TOOL_EVIDENCE_IDS {
+                let drain_len = outcome.evidence_event_ids.len() - MAX_WAIT_TOOL_EVIDENCE_IDS;
+                outcome.evidence_event_ids.drain(..drain_len);
+            }
+            // Even if the leader omits `after_seq`, deliver each terminal completion's full
+            // `outcome.summary` ONCE, then fold subsequent repeat echoes of that exact same
+            // `(subagent_id, completed_seq)` to a compact stub unless targeted directly or
+            // accompanied by a fresh message.
+            if snap.status.is_terminal()
+                && let Some(cseq) = snap.completed_seq
+                && let Some(hub) = comm_hub
+            {
+                let first_delivery =
+                    hub.mark_terminal_summary_delivered(&snap.subagent_id, cseq);
+                if !first_delivery
+                    && normalized_target.is_none()
+                    && !msg_senders.contains(snap.subagent_id.as_str())
+                    && outcome.summary.chars().count() > 240
+                {
+                    let first_line = outcome
+                        .summary
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim();
+                    let head: String = first_line.chars().take(120).collect();
+                    outcome.summary = format!(
+                        "[already reported in prior wait_subagent; pass subagent_id='{}' to re-read full summary] {}",
+                        snap.subagent_id, head
+                    );
+                }
+            }
         }
     }
 }
@@ -372,7 +401,7 @@ impl Tool for WaitSubagentTool {
                 after_seq,
             )
             .await?;
-        compact_wait_result_for_tool(&mut res, target, after_seq);
+        compact_wait_result_for_tool(&mut res, target, after_seq, Some(self.comm_hub.as_ref()));
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&res)?)
             .with_metadata("completed", json!(res.completed))
             .with_metadata("any_completed", json!(res.any_completed))

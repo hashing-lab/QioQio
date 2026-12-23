@@ -133,7 +133,7 @@ struct SpawnSubagentArgs {
     #[serde(default = "default_executor")]
     executor: String,
     #[serde(default)]
-    strategy: SubagentStrategy,
+    strategy: Option<SubagentStrategy>,
     #[serde(default)]
     max_steps: Option<u32>,
     #[serde(default)]
@@ -338,6 +338,7 @@ pub struct SpawnSubagentTool {
     max_steps_cap: u32,
     max_token_budget_pct: u8,
     max_wall_secs_cap: Option<u64>,
+    default_strategy: SubagentStrategy,
     expose_room_isolation: bool,
 }
 
@@ -348,8 +349,14 @@ impl SpawnSubagentTool {
             max_steps_cap: DEFAULT_SUBAGENT_MAX_STEPS,
             max_token_budget_pct: MAX_SUBAGENT_TOKEN_BUDGET_PCT,
             max_wall_secs_cap: None,
+            default_strategy: SubagentStrategy::StaticSearch,
             expose_room_isolation: false,
         }
+    }
+
+    pub fn with_default_strategy(mut self, strategy: SubagentStrategy) -> Self {
+        self.default_strategy = strategy;
+        self
     }
 
     pub fn with_caps(mut self, max_steps_cap: u32, max_token_budget_pct: u8) -> Self {
@@ -485,7 +492,10 @@ impl Tool for SpawnSubagentTool {
                     json!({
                         "type": "string",
                         "enum": ["static_search", "compile_exec"],
-                        "default": "static_search",
+                        "default": match self.default_strategy {
+                            SubagentStrategy::StaticSearch => "static_search",
+                            SubagentStrategy::CompileExec => "compile_exec",
+                        },
                         "description": "Orthogonal subagent strategy (static_search or compile_exec)."
                     }),
                 ),
@@ -561,7 +571,8 @@ impl Tool for SpawnSubagentTool {
         let executor = parsed.executor.trim().to_owned();
         validate_subagent_executor(&executor)?;
 
-        if ctx.read_only && parsed.strategy == SubagentStrategy::CompileExec {
+        let effective_strategy = parsed.strategy.unwrap_or(self.default_strategy);
+        if ctx.read_only && effective_strategy == SubagentStrategy::CompileExec {
             return Err(ToolError::ContextReadOnlyViolation {
                 tool: "spawn_subagent".to_owned(),
                 action: "compile_exec subagent".to_owned(),
@@ -625,7 +636,7 @@ impl Tool for SpawnSubagentTool {
         let req = SubagentRequest {
             task: parsed.task.trim().to_owned(),
             executor: executor.clone(),
-            strategy: parsed.strategy,
+            strategy: effective_strategy,
             max_steps: Some(max_steps),
             token_budget_pct: Some(token_budget_pct),
             target_files,
@@ -663,7 +674,7 @@ impl Tool for SpawnSubagentTool {
                 "status": "running",
                 "background": true,
                 "executor": executor,
-                "strategy": parsed.strategy,
+                "strategy": effective_strategy,
                 "roster_role": req.roster_role,
                 "model_tier": requested_tier,
                 "branch_group_id": req.branch_group_id,

@@ -143,12 +143,40 @@ impl HarnessPlugin for SubagentScopePlugin {
                     .name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            let mut names: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
+            names.sort_unstable();
             if !valid_ident {
-                let mut names: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
-                names.sort_unstable();
                 return Ok(ToolOutput::err(format!(
                     "malformed tool name '{}'; retry with an exact allowed tool name: {}",
                     call.name,
+                    names.join(", ")
+                )));
+            }
+            // Soft-reject read-only knowledge/asset persistence calls in StaticSearch so
+            // long-running read-only subagents can still emit their final handoff summary
+            // instead of aborting on the last step.
+            if self.strategy == SubagentStrategy::StaticSearch
+                && matches!(
+                    call.name.as_str(),
+                    "fact_record" | "fact_revise" | "fact_feedback" | "asset_write"
+                )
+            {
+                return Ok(ToolOutput::err(format!(
+                    "tool '{}' is read-only blocked in StaticSearch strategy; report your findings in your final response (or call message_leader) so the leader can persist them. Allowed tools: {}",
+                    call.name,
+                    names.join(", ")
+                )));
+            }
+            // Unknown/hallucinated tool aliases (e.g. 'bash' instead of 'bash_pty') that are
+            // not registered privileged tools return a recoverable error so the model can
+            // self-correct instead of aborting immediately.
+            let known_privileged = compile_exec_allowed_tools().contains(&call.name)
+                || call.name == "message_leader";
+            if !known_privileged {
+                return Ok(ToolOutput::err(format!(
+                    "unknown tool '{}' under subagent strategy {:?}; retry with an exact allowed tool name: {}",
+                    call.name,
+                    self.strategy,
                     names.join(", ")
                 )));
             }
@@ -230,6 +258,34 @@ mod tests {
             .await
             .expect_err("valid forbidden tool must still fail closed");
         assert!(err.to_string().contains("forbids tool 'bash_pty'"));
+
+        // Hallucinated unknown alias ('bash') and wrap-up knowledge write ('fact_record')
+        // return recoverable tool errors instead of aborting the entire subagent run.
+        for (tool_name, expected_frag) in [
+            ("bash", "unknown tool 'bash'"),
+            ("fact_record", "read-only blocked in StaticSearch"),
+            ("asset_write", "read-only blocked in StaticSearch"),
+        ] {
+            let call = ToolCallSpec {
+                call_id: ToolCallId::from(format!("c-{tool_name}")),
+                name: tool_name.to_owned(),
+                arguments: json!({}),
+                opaque_state: None,
+            };
+            let next_ok =
+                ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) }));
+            let out = plugin
+                .wrap_tool_call(&pctx, &tctx, call, next_ok)
+                .await
+                .expect("unknown alias / read-only fact write should be recoverable");
+            assert!(out.is_error);
+            assert!(
+                out.content.contains(expected_frag),
+                "expected '{}' in '{}'",
+                expected_frag,
+                out.content
+            );
+        }
     }
 
     #[test]
