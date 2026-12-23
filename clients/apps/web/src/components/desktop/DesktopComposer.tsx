@@ -364,7 +364,7 @@ export function DesktopComposer({
                     : t("Message QioQio…", "给 QioQio 发消息…")
                   : t("Read-only viewer role cannot send prompts", "只读查看者角色无法发送消息")
               }
-              className={`block w-full min-w-0 resize-none bg-transparent text-[length:var(--qio-font-body)] leading-relaxed text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none [field-sizing:content] max-h-[min(13rem,30dvh)] overflow-y-auto overscroll-y-contain qio-scrollbar ${centered ? "min-h-[2lh]" : "min-h-[1lh]"}`}
+              className={`block w-full min-w-0 resize-none bg-transparent text-[length:var(--qio-font-body)] leading-relaxed text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none [field-sizing:content] max-h-[min(13rem,30dvh)] overflow-y-auto overscroll-y-contain qio-scrollbar ${centered ? "min-h-[2lh]" : "min-h-[1lh] [@media(min-height:480px)]:min-h-[2lh]"}`}
             />
 
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
