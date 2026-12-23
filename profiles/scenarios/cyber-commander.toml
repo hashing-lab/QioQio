@@ -131,6 +131,8 @@ subagent_force_skills = ["cyber-session", "cyber-container"]
 preserve_subagent_processes_on_exit = true
 sticky_resume_enabled = true
 hypothesis_branching_enabled = true
+subagent_max_nesting_depth = 2
+subagent_max_concurrent_children = 3
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false

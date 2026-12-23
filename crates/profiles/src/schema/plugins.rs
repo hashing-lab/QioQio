@@ -611,6 +611,14 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// execution as default for isolated sandbox/benchmark orchestrator profiles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_default_strategy: Option<String>,
+    /// Maximum subagent nesting depth (`None` / `1` = top-level only; `2` allows depth-1
+    /// `compile_exec` workers to spawn leaf depth-2 helpers; hard-clamped `1..=2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_max_nesting_depth: Option<u8>,
+    /// Maximum concurrent active child subagents per depth-1 worker when nested subagents are
+    /// enabled (`None` defaults to `3`; hard-clamped `1..=4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_max_concurrent_children: Option<usize>,
 }
 
 fn default_subagent_max_steps() -> u32 {
@@ -670,6 +678,8 @@ impl Default for M11MultiAgentOrchestratorConfig {
             sticky_resume_enabled: None,
             hypothesis_branching_enabled: None,
             subagent_default_strategy: None,
+            subagent_max_nesting_depth: None,
+            subagent_max_concurrent_children: None,
         }
     }
 }

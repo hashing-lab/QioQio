@@ -27,6 +27,8 @@ mod tests_batch2;
 #[cfg(test)]
 mod tests_m1a;
 #[cfg(test)]
+mod tests_nested_subagents;
+#[cfg(test)]
 mod tests_room_dispatch;
 
 use std::collections::BTreeSet;

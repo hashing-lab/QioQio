@@ -1471,6 +1471,7 @@ mod web_research_mount_tests {
             "read",
             "skill_load",
             "spawn_subagent",
+            "steer_subagent",
             "todo",
             "wait_subagent",
             "web_fetch",

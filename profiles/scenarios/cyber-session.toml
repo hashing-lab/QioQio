@@ -51,7 +51,6 @@ disabled_tools = [
   "switch_scenario",
   "tool_search",
   "ast_grep_wrapper",
-  "steer_subagent",
   "orchestrate_team",
   "harness_status",
   "list_available_executors",
@@ -118,9 +117,15 @@ use_default_sensitive_globs = false
 default_topology = "single"
 adaptive_escalation = false
 max_debate_rounds = 1
-max_concurrent_workers = 2         # 允许按需 spawn_subagent 派生少量独立正交子任务
+max_concurrent_workers = 3         # 单题允许按需 spawn_subagent 派生最多 3 个独立正交子任务
 allow_mixed_acp_native = false
 enable_frontier_pump = false
+subagent_to_leader_messaging = true
+leader_to_subagent_steering = true
+subagent_max_steps = 120
+subagent_timeout_secs = 900
+subagent_max_token_budget_pct = 50
+subagent_default_strategy = "compile_exec"
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false

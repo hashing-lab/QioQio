@@ -366,17 +366,21 @@ impl Tool for WaitSubagentTool {
         true
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> CoreResult<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
         let target = args
             .get("subagent_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let timeout_secs = args
+        let raw_timeout_secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .unwrap_or(60)
             .clamp(1, MAX_WAIT_SUBAGENT_TIMEOUT_SECS);
+        let timeout_secs = self
+            .comm_hub
+            .max_wait_timeout_secs()
+            .map_or(raw_timeout_secs, |cap| raw_timeout_secs.min(cap.max(1)));
         let wake_on_message = args
             .get("wake_on_message")
             .and_then(Value::as_bool)
@@ -392,16 +396,48 @@ impl Tool for WaitSubagentTool {
             ));
         }
         let after_seq = args.get("after_seq").and_then(Value::as_u64);
-        let mut res = self
-            .comm_hub
-            .wait_for_with_options(
-                target,
-                Duration::from_secs(timeout_secs),
-                wake_on_message,
-                wait_any,
-                after_seq,
-            )
-            .await?;
+        let wait_fut = self.comm_hub.wait_for_with_options(
+            target,
+            Duration::from_secs(timeout_secs),
+            wake_on_message,
+            wait_any,
+            after_seq,
+        );
+        let parent_steer_notify = self.comm_hub.parent_steer_notify();
+        let cancel_rx = ctx.cancel.clone();
+        let mut res = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(mut rx) = cancel_rx {
+                    if *rx.borrow() {
+                        return;
+                    }
+                    let _ = rx.changed().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => return Err(CoreError::Cancelled),
+            _ = async {
+                if let Some(notify) = parent_steer_notify {
+                    notify.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                // Parent session received a steering directive (e.g., Commander soft_steer /
+                // HANDOFF REQUEST / wrap-up nudge): wake immediately with a non-blocking snapshot.
+                self.comm_hub
+                    .wait_for_with_options(
+                        target,
+                        Duration::from_millis(1),
+                        wake_on_message,
+                        wait_any,
+                        after_seq,
+                    )
+                    .await?
+            }
+            waited = wait_fut => waited?,
+        };
         compact_wait_result_for_tool(&mut res, target, after_seq, Some(self.comm_hub.as_ref()));
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&res)?)
             .with_metadata("completed", json!(res.completed))

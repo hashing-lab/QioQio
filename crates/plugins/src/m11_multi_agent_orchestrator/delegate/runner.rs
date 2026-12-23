@@ -1,32 +1,33 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentExecutor, AgentId, AgentTask, BudgetLimits, CoreError, CoreResult, DefaultSessionState,
-    EventLog, EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry,
-    HarnessEngine, InMemoryBlackboardStore, InMemoryEventLog, PluginManager, RunTermination,
-    SessionId, SessionState, SteeringMessage, TaskId, ToolContext,
+    AgentExecutor, AgentId, AgentTask, BudgetLimits, BudgetUsage, CoreError, CoreResult,
+    DefaultSessionState, EventEnvelope, EventId, EventLog, EventPayload, ExecutionContext,
+    ExecutorKind, ExecutorKindTag, ExecutorRegistry, FollowUpTask, HarnessEngine,
+    InMemoryBlackboardStore, InMemoryEventLog, ModelStreamUpdate, PluginManager, RunTermination,
+    SessionId, SessionState, SessionStatus, SteeringMessage, TaskId, TokenUsage, ToolContext,
 };
 use qioqio_tools::subagent::ModelTier;
 use qioqio_tools::{
     BashPtyTool, DEFAULT_SUBAGENT_MAX_STEPS, DEFAULT_SUBAGENT_TOKEN_BUDGET_PCT,
     MAX_CONFIGURABLE_SUBAGENT_STEPS, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT,
-    MuxSessionManager, MuxSessionTool, SubagentDelegate, SubagentOutcome, SubagentRequest,
-    SubagentStrategy,
+    MuxSessionManager, MuxSessionTool, SpawnSubagentTool, SubagentDelegate, SubagentOutcome,
+    SubagentRequest, SubagentStrategy,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::m08_clean_critic::CitationVerifier;
 
 use super::super::comm::{LiveSubagentTransport, SubagentCommHub, SubagentStatus};
-use super::super::comm_tools::MessageLeaderTool;
+use super::super::comm_tools::{MessageLeaderTool, SteerSubagentTool, WaitSubagentTool};
 use super::super::types::{
-    MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions, PLUGIN_ID, RoomDispatcherSlot,
-    RoomMemberDispatcher,
+    HARD_MAX_CONCURRENT_CHILD_SUBAGENTS, MultiAgentOrchestratorConfig, OrchestratorRuntimeOptions,
+    PLUGIN_ID, RoomDispatcherSlot, RoomMemberDispatcher,
 };
 use super::gate::ConcurrencyGate;
 use super::resume::{
@@ -95,6 +96,125 @@ impl Drop for SubagentFinishGuard {
     }
 }
 
+/// Ensures every running child subagent spawned by a depth-1 worker is cancelled immediately
+/// whenever the parent worker exits (completion, timeout, cancellation, or error).
+struct ChildSubtreeCancelGuard {
+    parent_cancel_tx: watch::Sender<bool>,
+    child_comm_hub: Arc<SubagentCommHub>,
+}
+
+impl Drop for ChildSubtreeCancelGuard {
+    fn drop(&mut self) {
+        let _ = self.parent_cancel_tx.send(true);
+        let _ = self.child_comm_hub.cancel_all_running();
+    }
+}
+
+fn is_protected_nested_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    upper.starts_with("QIOQIO_")
+        || upper.starts_with("TSEC_")
+        || upper.starts_with("BENCHMARK_")
+}
+
+/// Wraps a subagent's `DefaultSessionState` to:
+/// 1. Forward `record_usage(...)` up to the parent session so nested child token spend is
+///    accounted against parent/root budgets;
+/// 2. Notify a `Notify` signal whenever `push_steering(...)` arrives so a depth-1 worker
+///    sleeping inside `wait_subagent` wakes instantaneously on leader steering / wrap-up.
+struct BudgetForwardingSessionState {
+    inner: DefaultSessionState,
+    parent_session: Option<Arc<dyn SessionState>>,
+    steer_notify: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl SessionState for BudgetForwardingSessionState {
+    fn session_id(&self) -> &SessionId {
+        self.inner.session_id()
+    }
+
+    fn event_log(&self) -> Arc<dyn EventLog> {
+        self.inner.event_log()
+    }
+
+    fn observe_model_stream(&self, request_id: &EventId, update: ModelStreamUpdate) {
+        self.inner.observe_model_stream(request_id, update);
+    }
+
+    async fn status(&self) -> SessionStatus {
+        self.inner.status().await
+    }
+
+    async fn set_status(&self, status: SessionStatus) -> CoreResult<()> {
+        self.inner.set_status(status).await
+    }
+
+    async fn head_event(&self) -> CoreResult<Option<EventId>> {
+        self.inner.head_event().await
+    }
+
+    async fn append_event(&self, event: EventEnvelope) -> CoreResult<EventId> {
+        self.inner.append_event(event).await
+    }
+
+    async fn rollback_to(&self, event_id: &EventId) -> CoreResult<()> {
+        self.inner.rollback_to(event_id).await
+    }
+
+    async fn enqueue_followup(&self, task: FollowUpTask) -> CoreResult<()> {
+        self.inner.enqueue_followup(task).await
+    }
+
+    async fn pop_followup(&self) -> CoreResult<Option<FollowUpTask>> {
+        self.inner.pop_followup().await
+    }
+
+    async fn push_steering(&self, msg: SteeringMessage) -> CoreResult<()> {
+        let res = self.inner.push_steering(msg).await;
+        if let Some(ref notify) = self.steer_notify {
+            notify.notify_waiters();
+        }
+        res
+    }
+
+    async fn drain_steering(&self) -> CoreResult<Vec<SteeringMessage>> {
+        self.inner.drain_steering().await
+    }
+
+    async fn budget_limits(&self) -> BudgetLimits {
+        self.inner.budget_limits().await
+    }
+
+    async fn set_budget_limits(&self, limits: BudgetLimits) -> CoreResult<()> {
+        self.inner.set_budget_limits(limits).await
+    }
+
+    async fn budget_usage(&self) -> BudgetUsage {
+        self.inner.budget_usage().await
+    }
+
+    async fn record_usage(&self, usage: &TokenUsage) -> CoreResult<()> {
+        self.inner.record_usage(usage).await?;
+        if let Some(ref parent) = self.parent_session {
+            let _ = parent.record_usage(usage).await;
+        }
+        Ok(())
+    }
+
+    async fn increment_step(&self) -> CoreResult<usize> {
+        self.inner.increment_step().await
+    }
+
+    async fn pinned_constraints(&self) -> Vec<String> {
+        self.inner.pinned_constraints().await
+    }
+
+    async fn pin_constraint(&self, rule: String) -> CoreResult<()> {
+        self.inner.pin_constraint(rule).await
+    }
+}
+
 #[derive(Clone)]
 pub struct OrchestratorSubagentDelegate {
     pub(super) config: MultiAgentOrchestratorConfig,
@@ -104,6 +224,8 @@ pub struct OrchestratorSubagentDelegate {
     pub(super) gate: ConcurrencyGate,
     pub(super) comm_hub: Arc<SubagentCommHub>,
     pub(super) room_dispatcher_slot: RoomDispatcherSlot,
+    pub(super) nesting_depth: u8,
+    pub(super) parent_deadline: Option<Instant>,
 }
 
 impl OrchestratorSubagentDelegate {
@@ -133,6 +255,8 @@ impl OrchestratorSubagentDelegate {
             gate,
             comm_hub,
             room_dispatcher_slot,
+            nesting_depth: 0,
+            parent_deadline: None,
         }
     }
 
@@ -220,10 +344,17 @@ impl OrchestratorSubagentDelegate {
             .default_hypothesis_timeout_secs
             .min(self.config.default_budget.max_wall_secs.max(1))
             .max(1);
-        let max_wall_secs = req
+        let mut max_wall_secs = req
             .max_wall_secs
             .map(|s| s.clamp(1, wall_ceiling))
             .unwrap_or(wall_ceiling);
+        if let Some(deadline) = self.parent_deadline {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
+            max_wall_secs = max_wall_secs.min(remaining);
+        }
 
         BudgetLimits {
             max_steps,
@@ -236,6 +367,16 @@ impl OrchestratorSubagentDelegate {
         req: &SubagentRequest,
         is_acp: bool,
         allow_message_leader: bool,
+    ) -> String {
+        Self::build_scoped_prompt_with_nesting(req, is_acp, allow_message_leader, 1, None)
+    }
+
+    fn build_scoped_prompt_with_nesting(
+        req: &SubagentRequest,
+        is_acp: bool,
+        allow_message_leader: bool,
+        spawned_depth: u8,
+        nested_child_cap: Option<usize>,
     ) -> String {
         let mut parts = vec![req.task.clone()];
         if !req.target_files.is_empty() {
@@ -254,6 +395,16 @@ impl OrchestratorSubagentDelegate {
                 "Strategy constraint: {:?} (cite file:line references for all claims).",
                 req.strategy
             ));
+        }
+        if let Some(cap) = nested_child_cap {
+            parts.push(format!(
+                "Bounded child subagents enabled (max {cap} concurrent): you may spawn leaf helpers via spawn_subagent(background=true, ...)/wait_subagent/steer_subagent ONLY for substantive orthogonal branches (>=5 steps expected) with compact <=1KB context_notes; keep persistent background tunnels in this parent session (leaf helpers cannot recurse and auto-cancel when you exit)."
+            ));
+        } else if spawned_depth >= 2 {
+            parts.push(
+                "Leaf helper scope: execute directly without spawning nested subagents, NEVER tear down or reset shared environment leases, and return concise verified findings in your final response (or via message_leader)."
+                    .to_owned(),
+            );
         }
         if allow_message_leader {
             if is_acp {
@@ -377,9 +528,11 @@ impl OrchestratorSubagentDelegate {
             persisted_env,
         } = if let Some(ref resume_id) = req.resume_subagent_id {
             if !self.options.sticky_resume_enabled {
-                return Err(CoreError::SafetyViolation(
-                    "sticky resume is disabled in M11 configuration".to_owned(),
-                ));
+                let msg = "sticky resume is disabled in M11 configuration".to_owned();
+                if self.nesting_depth >= 1 {
+                    return Err(CoreError::tool("spawn_subagent", msg));
+                }
+                return Err(CoreError::SafetyViolation(msg));
             }
             let Some(logs_dir) = &rt.subagent_logs_dir else {
                 return Err(CoreError::InvalidState(
@@ -413,15 +566,31 @@ impl OrchestratorSubagentDelegate {
             }
         };
 
+        let spawned_depth = self.nesting_depth.saturating_add(1);
+        let allow_nested = spawned_depth < self.options.max_subagent_depth
+            && req.strategy == SubagentStrategy::CompileExec
+            && !ctx.read_only;
+        let nested_child_cap = allow_nested.then(|| {
+            self.options
+                .max_concurrent_child_subagents
+                .clamp(1, HARD_MAX_CONCURRENT_CHILD_SUBAGENTS)
+        });
+        let parent_steer_notify = allow_nested.then(|| Arc::new(Notify::new()));
+
         let session_id = SessionId::new();
-        let sub_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
-            session_id.clone(),
-            Arc::clone(&log),
-            sub_budget,
-            Vec::new(),
-        ));
+        let sub_session: Arc<dyn SessionState> = Arc::new(BudgetForwardingSessionState {
+            inner: DefaultSessionState::new(
+                session_id.clone(),
+                Arc::clone(&log),
+                sub_budget,
+                Vec::new(),
+            ),
+            parent_session: self.options.parent_session.clone(),
+            steer_notify: parent_steer_notify.clone(),
+        });
 
         let (sub_cancel_tx, mut sub_cancel_rx) = watch::channel(ctx.is_cancelled());
+        let child_cleanup_cancel_tx = sub_cancel_tx.clone();
         let _cancel_bridge = spawn_cancel_bridge(ctx.cancel.clone(), sub_cancel_tx.clone());
         let task_preview: String = req.task.chars().take(120).collect();
         self.comm_hub
@@ -436,6 +605,21 @@ impl OrchestratorSubagentDelegate {
                 },
             )
             .await;
+        if *sub_cancel_rx.borrow() {
+            return Ok(SubagentOutcome {
+                summary: "Subagent cancelled before start.".to_owned(),
+                evidence_event_ids: Vec::new(),
+                file_line_refs: Vec::new(),
+                used_steps: 0,
+                used_tokens: 0,
+                serialized_due_to_429: false,
+                aborted: true,
+                subagent_id: Some(subagent_id.to_owned()),
+                effective_model_tier: Some(effective_tier),
+                frontier_slot_busy,
+                branch_group_id: req.branch_group_id.clone(),
+            });
+        }
 
         let (sub_workspace_root, sub_work_dir) = if req
             .work_dir
@@ -457,6 +641,20 @@ impl OrchestratorSubagentDelegate {
         } else {
             resolve_subagent_work_dir(ctx, req)?
         };
+        if spawned_depth >= 2 {
+            let canon_parent_ws = std::fs::canonicalize(&ctx.workspace_root)
+                .unwrap_or_else(|_| ctx.workspace_root.clone());
+            if !sub_work_dir.starts_with(&canon_parent_ws) {
+                return Err(CoreError::tool(
+                    "spawn_subagent",
+                    format!(
+                        "nested subagent work_dir '{}' must stay inside parent workspace '{}'",
+                        sub_work_dir.display(),
+                        canon_parent_ws.display()
+                    ),
+                ));
+            }
+        }
         let mut effective_req_env = persisted_env;
         for (k, v) in &req.env {
             effective_req_env.insert(k.clone(), v.clone());
@@ -501,6 +699,64 @@ impl OrchestratorSubagentDelegate {
                 None
             };
 
+        let child_comm_hub_opt: Option<Arc<SubagentCommHub>> = nested_child_cap.map(|child_cap| {
+            let mut hub = SubagentCommHub::new(
+                self.comm_hub.is_subagent_to_leader_enabled(),
+                self.comm_hub.is_leader_to_subagent_enabled(),
+                Some(Arc::clone(&sub_session)),
+            )
+            .with_max_active_running(child_cap)
+            .with_max_wait_timeout_secs(45);
+            if let Some(ref notify) = parent_steer_notify {
+                hub = hub.with_parent_steer_notify(Arc::clone(notify));
+            }
+            Arc::new(hub)
+        });
+        let child_delegate_opt: Option<Arc<OrchestratorSubagentDelegate>> =
+            if let (Some(child_cap), Some(child_hub)) = (nested_child_cap, &child_comm_hub_opt) {
+                let mut child_rt = rt.clone();
+                // Leaf helpers stay ephemeral (in-memory log, clean process teardown) so they
+                // never overwrite top-level sticky-resume logs or leak orphan tmux sessions.
+                child_rt.subagent_logs_dir = None;
+                child_rt
+                    .base_plugins
+                    .retain(|p| p.metadata().id != "desktop_delegation_progress");
+                if let Some(ref mut tpl) = child_rt.subagent_mux_template {
+                    tpl.preserve_processes_on_exit = false;
+                }
+                let mut child_opts = self.options.clone();
+                child_opts.max_concurrent_workers = child_cap;
+                child_opts.parent_session = Some(Arc::clone(&sub_session));
+                child_opts.native_runtime = Some(child_rt);
+                child_opts.acp_delegate = None;
+                child_opts.room_dispatcher = None;
+                child_opts.sticky_resume_enabled = false;
+                child_opts.subagent_max_steps =
+                    u32::try_from(sub_budget.max_steps).unwrap_or(120).clamp(1, 120);
+                child_opts.default_hypothesis_timeout_secs =
+                    sub_budget.max_wall_secs.clamp(1, 900);
+                Some(Arc::new(OrchestratorSubagentDelegate {
+                    config: self.config.clone(),
+                    // Empty executor registry forces nested leaf helpers onto the sandboxed
+                    // in-process native engine (never bypassing depth-2 work_dir/env guards).
+                    executor_registry: Arc::new(ExecutorRegistry::new()),
+                    fallback_blackboard: Arc::clone(&self.fallback_blackboard),
+                    // Fresh parallel_sem/serial_mutex (no parent-child deadlock) + shared
+                    // RateLimitTracker and process-wide non-blocking frontier_sem quota.
+                    gate: self.gate.child_gate(child_cap),
+                    options: child_opts,
+                    comm_hub: Arc::clone(child_hub),
+                    room_dispatcher_slot: Arc::new(RwLock::new(None)),
+                    nesting_depth: spawned_depth,
+                    parent_deadline: Some(
+                        Instant::now() + Duration::from_secs(sub_budget.max_wall_secs),
+                    ),
+                }))
+            } else {
+                None
+            };
+
+        let mut child_steering_mounted = false;
         let sub_tool_registry = {
             let cloned = rt
                 .tool_registry
@@ -519,6 +775,55 @@ impl OrchestratorSubagentDelegate {
                 }
                 if reg.unregister("mux_session") {
                     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(mux))))?;
+                }
+            }
+            if let (Some(child_delegate), Some(child_hub)) =
+                (&child_delegate_opt, &child_comm_hub_opt)
+            {
+                // Preserve bit-for-bit identical ToolSpecs with parent `shared_reg` so
+                // `PrefixStabilityGuard` remains at epoch 0 across depth-1 and depth-2 runs,
+                // while runtime limits (max 3 concurrent, clamped steps/wall) enforce in `child_delegate`.
+                let existing_spawn = reg.get_registered("spawn_subagent").map(|r| {
+                    r.spec
+                        .parameters_schema
+                        .get("properties")
+                        .and_then(|p| p.get("isolation"))
+                        .is_some()
+                });
+                let parent_room_isolation = existing_spawn.unwrap_or(false);
+                let bare_registry = existing_spawn.is_none();
+                let child_delegate_dyn: Arc<dyn SubagentDelegate> =
+                    Arc::clone(child_delegate) as Arc<dyn SubagentDelegate>;
+                let child_spawn = SpawnSubagentTool::new(child_delegate_dyn)
+                    .with_caps(
+                        self.options.subagent_max_steps,
+                        self.options.subagent_max_token_budget_pct,
+                    )
+                    .with_max_wall_secs_cap(self.options.default_hypothesis_timeout_secs)
+                    .with_default_strategy(self.options.subagent_default_strategy)
+                    .with_room_isolation(parent_room_isolation);
+                let _ = reg.unregister("spawn_subagent");
+                reg.register_for_plugin(PLUGIN_ID, Arc::new(child_spawn))?;
+                if reg.unregister("wait_subagent") || bare_registry {
+                    reg.register_for_plugin(
+                        PLUGIN_ID,
+                        Arc::new(WaitSubagentTool {
+                            comm_hub: Arc::clone(child_hub),
+                        }),
+                    )?;
+                }
+                if reg.unregister("steer_subagent")
+                    || (bare_registry && self.config.leader_to_subagent_steering)
+                {
+                    child_steering_mounted = self.config.leader_to_subagent_steering;
+                    reg.register_for_plugin(
+                        PLUGIN_ID,
+                        Arc::new(SteerSubagentTool {
+                            comm_hub: Arc::clone(child_hub),
+                            room_dispatcher: None,
+                            room_dispatcher_slot: None,
+                        }),
+                    )?;
                 }
             }
             if allow_message_leader {
@@ -563,6 +868,11 @@ impl OrchestratorSubagentDelegate {
                 Arc::new(
                     SubagentScopePlugin::new(req.strategy)
                         .with_message_leader(allow_message_leader)
+                        .with_nested_subagents(
+                            allow_nested,
+                            child_steering_mounted,
+                            child_comm_hub_opt.clone(),
+                        )
                         .with_comm_telemetry(Arc::clone(&self.comm_hub), subagent_id.to_owned()),
                 ),
                 &mut scope_reg,
@@ -590,8 +900,15 @@ impl OrchestratorSubagentDelegate {
             }
         }
         for (k, v) in &effective_req_env {
+            if spawned_depth >= 2 && is_protected_nested_env_key(k) {
+                continue;
+            }
             merged_env.insert(k.clone(), v.clone());
         }
+        merged_env.insert(
+            "QIOQIO_SUBAGENT_DEPTH".to_owned(),
+            spawned_depth.to_string(),
+        );
 
         let exec_ctx = ExecutionContext {
             session_id,
@@ -626,7 +943,13 @@ impl OrchestratorSubagentDelegate {
             .unwrap_or_else(|| self.config.default_model.clone());
         let task = AgentTask {
             task_id: TaskId::new(),
-            prompt: Self::build_scoped_prompt(req, false, allow_message_leader),
+            prompt: Self::build_scoped_prompt_with_nesting(
+                req,
+                false,
+                allow_message_leader,
+                spawned_depth,
+                nested_child_cap,
+            ),
             role: req
                 .roster_role
                 .clone()
@@ -692,6 +1015,12 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
             Finished(Box<CoreResult<qioqio_core::AgentRunOutcome>>),
         }
 
+        let child_hub_for_drain = child_comm_hub_opt.clone();
+        let child_subtree_guard = child_comm_hub_opt.map(|child_hub| ChildSubtreeCancelGuard {
+            parent_cancel_tx: child_cleanup_cancel_tx,
+            child_comm_hub: child_hub,
+        });
+
         let selected = tokio::select! {
             biased;
             _ = async {
@@ -706,6 +1035,14 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
             }
         };
         drop(wrapup_guard);
+        drop(child_subtree_guard);
+        if let Some(child_hub) = child_hub_for_drain {
+            // Brief bounded drain so cancelled leaf helpers finish `child_mux.cleanup_all()`
+            // before the parent worker hands the workspace/container back to its leader.
+            let _ = child_hub
+                .wait_for(None, Duration::from_secs(2), false)
+                .await;
+        }
 
         let preserved_manifest = if preserve_processes {
             match &child_mux {
@@ -939,7 +1276,7 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
 
         let gated_res = self
             .gate
-            .run_gated(|| async {
+            .run_gated_with_cancel(ctx.cancel.clone(), || async {
                 if let Some(adapter_name) = executor_key.strip_prefix("acp:") {
                     if let Some(acp) = &self.options.acp_delegate {
                         return acp.spawn_acp(adapter_name, ctx, req.clone()).await;
@@ -1040,11 +1377,25 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
     }
 
     fn prepare_spawn_registration(&self, req: &SubagentRequest) -> CoreResult<String> {
+        if self.nesting_depth >= 1 {
+            let exec_norm = req.executor.trim().to_ascii_lowercase();
+            if !exec_norm.is_empty() && exec_norm != "native" {
+                return Err(CoreError::tool(
+                    "spawn_subagent",
+                    format!(
+                        "nested leaf subagents only support the 'native' executor (got '{}')",
+                        req.executor
+                    ),
+                ));
+            }
+        }
         if let Some(ref resume_id) = req.resume_subagent_id {
             if !self.options.sticky_resume_enabled {
-                return Err(CoreError::SafetyViolation(
-                    "sticky resume is disabled in M11 configuration".to_owned(),
-                ));
+                let msg = "sticky resume is disabled in M11 configuration".to_owned();
+                if self.nesting_depth >= 1 {
+                    return Err(CoreError::tool("spawn_subagent", msg));
+                }
+                return Err(CoreError::SafetyViolation(msg));
             }
             let exec_norm = req.executor.trim().to_ascii_lowercase();
             if !exec_norm.is_empty() && exec_norm != "native" {
@@ -1059,9 +1410,11 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
             let _ = validate_resume_subagent_id(resume_id)?;
         }
         if req.branch_group_id.is_some() && !self.options.hypothesis_branching_enabled {
-            return Err(CoreError::SafetyViolation(
-                "hypothesis branching is disabled in M11 configuration".to_owned(),
-            ));
+            let msg = "hypothesis branching is disabled in M11 configuration".to_owned();
+            if self.nesting_depth >= 1 {
+                return Err(CoreError::tool("spawn_subagent", msg));
+            }
+            return Err(CoreError::SafetyViolation(msg));
         }
 
         let role = req

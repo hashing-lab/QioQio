@@ -842,6 +842,12 @@ pub(crate) fn build_m11_runtime_options_with(
         .with_max_frontier_slots(max_frontier_slots)
         .with_sticky_resume_enabled(sticky_resume_enabled)
         .with_hypothesis_branching_enabled(hypothesis_branching_enabled);
+    if let Some(depth) = m11.subagent_max_nesting_depth {
+        opts = opts.with_max_subagent_depth(depth);
+    }
+    if let Some(max_children) = m11.subagent_max_concurrent_children {
+        opts = opts.with_max_concurrent_child_subagents(max_children);
+    }
     if m11.enable_frontier_pump || force_frontier_pump {
         let m14 = &profile.plugins.config.m14_frontier_ledger;
         let scale = super::timeout_scale::timeout_scale();

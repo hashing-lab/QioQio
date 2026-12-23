@@ -27,6 +27,10 @@ use crate::m14_frontier_ledger::{DetachedLeaseManager, FrontierLedgerPlugin};
 pub const PLUGIN_ID: &str = "m11_multi_agent_orchestrator";
 pub const DEFAULT_MAX_FRONTIER_SLOTS: usize = 2;
 pub const DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP: usize = 3;
+pub const DEFAULT_MAX_SUBAGENT_DEPTH: u8 = 1;
+pub const HARD_MAX_SUBAGENT_DEPTH: u8 = 2;
+pub const DEFAULT_MAX_CONCURRENT_CHILD_SUBAGENTS: usize = 3;
+pub const HARD_MAX_CONCURRENT_CHILD_SUBAGENTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "topology", rename_all = "snake_case")]
@@ -398,6 +402,11 @@ pub struct OrchestratorRuntimeOptions {
     pub max_active_branches_per_group: usize,
     /// Default strategy for `spawn_subagent` when omitted by the caller (default `StaticSearch`).
     pub subagent_default_strategy: qioqio_tools::SubagentStrategy,
+    /// Maximum subagent nesting depth (`1` = top-level only; `2` = depth-1 `compile_exec` workers
+    /// may spawn leaf depth-2 helpers; hard-clamped `1..=2`).
+    pub max_subagent_depth: u8,
+    /// Maximum concurrent active child subagents per depth-1 worker (default `3`, clamped `1..=4`).
+    pub max_concurrent_child_subagents: usize,
 }
 
 impl Default for OrchestratorRuntimeOptions {
@@ -436,6 +445,8 @@ impl Default for OrchestratorRuntimeOptions {
             hypothesis_branching_enabled: false,
             max_active_branches_per_group: DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP,
             subagent_default_strategy: qioqio_tools::SubagentStrategy::StaticSearch,
+            max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
+            max_concurrent_child_subagents: DEFAULT_MAX_CONCURRENT_CHILD_SUBAGENTS,
         }
     }
 }
@@ -478,6 +489,17 @@ impl OrchestratorRuntimeOptions {
         strategy: qioqio_tools::SubagentStrategy,
     ) -> Self {
         self.subagent_default_strategy = strategy;
+        self
+    }
+
+    pub fn with_max_subagent_depth(mut self, depth: u8) -> Self {
+        self.max_subagent_depth = depth.clamp(1, HARD_MAX_SUBAGENT_DEPTH);
+        self
+    }
+
+    pub fn with_max_concurrent_child_subagents(mut self, max_children: usize) -> Self {
+        self.max_concurrent_child_subagents =
+            max_children.clamp(1, HARD_MAX_CONCURRENT_CHILD_SUBAGENTS);
         self
     }
 

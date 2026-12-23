@@ -60,6 +60,8 @@ pub(crate) struct SubagentScopePlugin {
     meta: PluginMetadata,
     strategy: SubagentStrategy,
     allowed: BTreeSet<String>,
+    allow_nested_subagents: bool,
+    child_comm_hub: Option<Arc<SubagentCommHub>>,
     comm_telemetry: Option<(Arc<SubagentCommHub>, String)>,
 }
 
@@ -79,6 +81,8 @@ impl SubagentScopePlugin {
             },
             strategy,
             allowed,
+            allow_nested_subagents: false,
+            child_comm_hub: None,
             comm_telemetry: None,
         }
     }
@@ -88,6 +92,31 @@ impl SubagentScopePlugin {
             self.allowed.insert("message_leader".to_owned());
         } else {
             self.allowed.remove("message_leader");
+        }
+        self
+    }
+
+    pub(crate) fn with_nested_subagents(
+        mut self,
+        allow: bool,
+        allow_steering: bool,
+        child_comm_hub: Option<Arc<SubagentCommHub>>,
+    ) -> Self {
+        let effective = allow && self.strategy == SubagentStrategy::CompileExec;
+        self.allow_nested_subagents = effective;
+        self.child_comm_hub = effective.then_some(child_comm_hub).flatten();
+        if effective {
+            self.allowed.insert("spawn_subagent".to_owned());
+            self.allowed.insert("wait_subagent".to_owned());
+            if allow_steering {
+                self.allowed.insert("steer_subagent".to_owned());
+            } else {
+                self.allowed.remove("steer_subagent");
+            }
+        } else {
+            self.allowed.remove("spawn_subagent");
+            self.allowed.remove("wait_subagent");
+            self.allowed.remove("steer_subagent");
         }
         self
     }
@@ -118,6 +147,24 @@ impl HarnessPlugin for SubagentScopePlugin {
             None => self.allowed.clone(),
         };
         *model_ctx.visible_tool_mask = Some(mask);
+        if let Some(ref child_hub) = self.child_comm_hub {
+            let unpushed = child_hub.drain_unpushed_leader_messages();
+            if !unpushed.is_empty() {
+                let mut lines = vec!["[Incoming Child Subagent Messages]".to_owned()];
+                for m in unpushed {
+                    lines.push(format!(
+                        "- [{} ({}, {})]: {}",
+                        m.from_subagent_id,
+                        m.role,
+                        m.kind.as_str(),
+                        m.content
+                    ));
+                }
+                model_ctx
+                    .messages
+                    .push(qioqio_core::ChatMessage::user(lines.join("\n")));
+            }
+        }
         Ok(HookDecision::Continue)
     }
 
@@ -128,10 +175,13 @@ impl HarnessPlugin for SubagentScopePlugin {
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
-        if matches!(
-            call.name.as_str(),
-            "spawn_subagent" | "orchestrate_team" | "steer_subagent" | "wait_subagent"
-        ) {
+        if call.name == "orchestrate_team"
+            || (!self.allow_nested_subagents
+                && matches!(
+                    call.name.as_str(),
+                    "spawn_subagent" | "steer_subagent" | "wait_subagent"
+                ))
+        {
             return Err(CoreError::SafetyViolation(format!(
                 "subagent recursion blocked: tool '{}' is forbidden inside subagent",
                 call.name

@@ -368,6 +368,9 @@ pub struct SubagentCommHub {
     inbox: StdMutex<VecDeque<LeaderInboxItem>>,
     event_ring: StdMutex<LifecycleEventRing>,
     delivered_terminal_summaries: StdMutex<HashSet<(String, u64)>>,
+    max_active_running: Option<usize>,
+    max_wait_timeout_secs: Option<u64>,
+    parent_steer_notify: Option<Arc<Notify>>,
     any_change_notify: Arc<Notify>,
     any_completion_notify: Arc<Notify>,
     inbox_notify: Arc<Notify>,
@@ -390,10 +393,36 @@ impl SubagentCommHub {
             inbox: StdMutex::new(VecDeque::new()),
             event_ring: StdMutex::new(LifecycleEventRing::new(SUBAGENT_EVENT_RING_CAPACITY)),
             delivered_terminal_summaries: StdMutex::new(HashSet::new()),
+            max_active_running: None,
+            max_wait_timeout_secs: None,
+            parent_steer_notify: None,
             any_change_notify: Arc::new(Notify::new()),
             any_completion_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn with_max_active_running(mut self, max_running: usize) -> Self {
+        self.max_active_running = Some(max_running.max(1));
+        self
+    }
+
+    pub fn with_max_wait_timeout_secs(mut self, max_secs: u64) -> Self {
+        self.max_wait_timeout_secs = Some(max_secs.max(1));
+        self
+    }
+
+    pub fn with_parent_steer_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.parent_steer_notify = Some(notify);
+        self
+    }
+
+    pub fn max_wait_timeout_secs(&self) -> Option<u64> {
+        self.max_wait_timeout_secs
+    }
+
+    pub fn parent_steer_notify(&self) -> Option<Arc<Notify>> {
+        self.parent_steer_notify.as_ref().map(Arc::clone)
     }
 
     /// Queries lifecycle events strictly newer than `after_seq` from the bounded 256-entry ring.
@@ -582,6 +611,20 @@ impl SubagentCommHub {
                 "subagent '{subagent_id}' is already running"
             )));
         }
+        if let Some(cap) = self.max_active_running {
+            let running_count = map
+                .values()
+                .filter(|e| e.status == SubagentStatus::Running)
+                .count();
+            if running_count >= cap {
+                return Err(CoreError::tool(
+                    "spawn_subagent",
+                    format!(
+                        "max concurrent child subagents ({running_count}/{cap}) reached; wait via wait_subagent or cancel one with steer_subagent(cancel=true) before spawning another"
+                    ),
+                ));
+            }
+        }
         if let Some(gid) = branch_group_id.as_deref() {
             let cap = max_active_branches.clamp(1, MAX_ACTIVE_BRANCHES_PER_GROUP);
             let active_count = map
@@ -592,9 +635,15 @@ impl SubagentCommHub {
                 })
                 .count();
             if active_count >= cap {
-                return Err(CoreError::SafetyViolation(format!(
+                let msg = format!(
                     "branch_group '{gid}' already has {active_count} active branches (max {cap})"
-                )));
+                );
+                // Nested child hubs return recoverable tool errors so hitting a branch cap never
+                // fatally aborts the parent worker; top-level depth-0 preserves SafetyViolation.
+                if self.max_active_running.is_some() {
+                    return Err(CoreError::tool("spawn_subagent", msg));
+                }
+                return Err(CoreError::SafetyViolation(msg));
             }
             if let Ok(mut groups) = self.branch_groups.lock() {
                 let grp = groups.entry(gid.to_owned()).or_default();
@@ -1320,6 +1369,37 @@ impl SubagentCommHub {
             LiveSubagentTransport::Closed => return None,
         }
         Some(entry.subagent_id.clone())
+    }
+
+    /// Signals cancellation to every currently `Running` subagent tracked by this hub.
+    pub fn cancel_all_running(&self) -> Vec<String> {
+        let Ok(mut map) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mut cancelled = Vec::new();
+        for entry in map.values_mut() {
+            if entry.status != SubagentStatus::Running {
+                continue;
+            }
+            let signalled = match &mut entry.transport {
+                LiveSubagentTransport::Pending {
+                    cancel_requested, ..
+                } => {
+                    *cancel_requested = true;
+                    true
+                }
+                LiveSubagentTransport::Native { cancel_tx, .. }
+                | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. } => {
+                    let _ = cancel_tx.send(true);
+                    true
+                }
+                LiveSubagentTransport::Closed => false,
+            };
+            if signalled {
+                cancelled.push(entry.subagent_id.clone());
+            }
+        }
+        cancelled
     }
 
     /// Drains proactive subagent messages that were not pushed to a `parent_session` (used by
