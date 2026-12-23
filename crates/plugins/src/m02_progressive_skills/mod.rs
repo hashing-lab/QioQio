@@ -111,6 +111,8 @@ pub struct M02PolicyOptions {
     pub imprint_mode: SkillImprintMode,
     #[serde(default = "default_true")]
     pub inject_forced_skill_body: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_imprints_per_turn: Option<usize>,
 }
 
 impl Default for M02PolicyOptions {
@@ -131,6 +133,7 @@ impl Default for M02PolicyOptions {
             quarantine_workspace_skills: false,
             imprint_mode: SkillImprintMode::Full,
             inject_forced_skill_body: true,
+            max_active_imprints_per_turn: None,
         }
     }
 }
@@ -168,6 +171,11 @@ impl M02PolicyOptions {
 
     pub fn with_inject_forced_skill_body(mut self, enabled: bool) -> Self {
         self.inject_forced_skill_body = enabled;
+        self
+    }
+
+    pub fn with_max_active_imprints_per_turn(mut self, max_active: Option<usize>) -> Self {
+        self.max_active_imprints_per_turn = max_active.filter(|&n| n > 0);
         self
     }
 }

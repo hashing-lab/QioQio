@@ -567,11 +567,19 @@ pub struct StaticSkillCommandGuardPlugin {
     meta: PluginMetadata,
     contracts: Vec<ActiveSkillContract>,
     compiled_imprints: Vec<CompiledImprintRule>,
+    coordinator_config: ImprintCoordinatorConfig,
     sessions: StdRwLock<BTreeMap<SessionId, StaticGuardSession>>,
 }
 
 impl StaticSkillCommandGuardPlugin {
     pub fn new(contracts: Vec<ActiveSkillContract>) -> Self {
+        Self::with_coordinator_config(contracts, ImprintCoordinatorConfig::default())
+    }
+
+    pub fn with_coordinator_config(
+        contracts: Vec<ActiveSkillContract>,
+        coordinator_config: ImprintCoordinatorConfig,
+    ) -> Self {
         let mut compiled_imprints = Vec::new();
         let mut seen = BTreeSet::new();
         for c in &contracts {
@@ -591,6 +599,7 @@ impl StaticSkillCommandGuardPlugin {
             },
             contracts,
             compiled_imprints,
+            coordinator_config,
             sessions: StdRwLock::new(BTreeMap::new()),
         }
     }
@@ -613,7 +622,7 @@ impl StaticSkillCommandGuardPlugin {
             .or_insert_with(|| StaticGuardSession {
                 coordinator: RecencyImprintCoordinator::new(
                     self.compiled_imprints.clone(),
-                    ImprintCoordinatorConfig::default(),
+                    self.coordinator_config.clone(),
                 ),
                 compaction: CompactionObserver::default(),
                 activity: StandaloneActivityObserver::default(),

@@ -1145,8 +1145,16 @@ pub(crate) fn bake_static_skills_bundle(
     } else {
         format!("{base_prefix}\n\n{}", bundle.prefix_block)
     };
-    let static_skill_guard =
-        (!bundle.contracts.is_empty()).then(|| Arc::new(StaticSkillCommandGuardPlugin::new(bundle.contracts)));
+    let coordinator_cfg = qioqio_plugins::m02_progressive_skills::ImprintCoordinatorConfig {
+        max_active_per_turn: plugin.policy_options().max_active_imprints_per_turn,
+        ..qioqio_plugins::m02_progressive_skills::ImprintCoordinatorConfig::default()
+    };
+    let static_skill_guard = (!bundle.contracts.is_empty()).then(|| {
+        Arc::new(StaticSkillCommandGuardPlugin::with_coordinator_config(
+            bundle.contracts,
+            coordinator_cfg,
+        ))
+    });
     let cmd_guard = static_skill_guard
         .as_ref()
         .map(|g| Arc::clone(g) as Arc<dyn qioqio_core::HarnessPlugin>);

@@ -284,6 +284,10 @@ pub struct M02ProgressiveSkillsConfig {
     /// strong models can call `skill_load` on demand.
     #[serde(default = "default_true")]
     pub inject_forced_skill_body: bool,
+    /// Optional cap on simultaneous rendered recency imprints per turn (`None` = unlimited).
+    /// Highest-priority imprints (`Critical > High > Normal`) are always retained first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_imprints_per_turn: Option<usize>,
 }
 
 impl Default for M02ProgressiveSkillsConfig {
@@ -296,6 +300,7 @@ impl Default for M02ProgressiveSkillsConfig {
             quarantine_workspace_skills: false,
             imprint_mode: default_imprint_mode(),
             inject_forced_skill_body: true,
+            max_active_imprints_per_turn: None,
         }
     }
 }

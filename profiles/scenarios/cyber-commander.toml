@@ -84,6 +84,7 @@ force_enable = ["cyber-commander"]
 quarantine_workspace_skills = true
 imprint_mode = "full"
 inject_forced_skill_body = true
+max_active_imprints_per_turn = 3
 
 [plugins.config.m03_deferred_tools]
 enable_codemode = false

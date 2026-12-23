@@ -937,7 +937,13 @@ fn audited_imprint_deadlocks_and_output_mismatches_are_resolved() {
         .join("../../skills/cyber-container/imprints/kb-zero-hit-expand.yaml");
     let kb_parsed: ImprintFile =
         yaml_serde::from_str(&std::fs::read_to_string(&kb_path).unwrap()).unwrap();
-    assert_eq!(kb_parsed.imprints.len(), 3);
+    assert_eq!(kb_parsed.imprints.len(), 4);
+    assert!(
+        kb_parsed
+            .imprints
+            .iter()
+            .any(|r| r.id == "container_local_kb_before_web_search")
+    );
     let mut kb_coord = RecencyImprintCoordinator::new(
         compile_skill_imprints("cyber-container", &kb_parsed.imprints),
         ImprintCoordinatorConfig::default(),
@@ -1017,7 +1023,7 @@ fn widened_imprint_blind_spots_fire_and_preserve_hygiene() {
         .join("../../skills/cyber-container/imprints/kb-zero-hit-expand.yaml");
     let kb_parsed: ImprintFile =
         yaml_serde::from_str(&std::fs::read_to_string(&kb_path).unwrap()).unwrap();
-    assert_eq!(kb_parsed.imprints.len(), 3);
+    assert_eq!(kb_parsed.imprints.len(), 4);
     for card in &kb_parsed.imprints[..2] {
         assert!(card.body.contains("web_search"), "{} must mention web_search", card.id);
         assert!(card.body.contains("web_fetch"), "{} must mention web_fetch", card.id);

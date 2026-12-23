@@ -567,7 +567,8 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .with_force_enable(m02.force_enable.clone())
                     .with_quarantine_workspace_skills(m02.quarantine_workspace_skills)
                     .with_imprint_mode(resolved_imprint_mode)
-                    .with_inject_forced_skill_body(resolved_inject_forced_body);
+                    .with_inject_forced_skill_body(resolved_inject_forced_body)
+                    .with_max_active_imprints_per_turn(m02.max_active_imprints_per_turn);
                 let plugin = Arc::new(
                     ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
                         skill_roots,
