@@ -145,7 +145,7 @@ function FilePreview({
       )}
 
       {markdown && !source ? (
-        <MarkdownRenderer markdown={file.content} interactiveLinks={false} className="min-w-0 px-1" />
+        <MarkdownRenderer markdown={file.content} interactiveLinks={false} className="min-w-0 px-1 [&_blockquote]:[overflow-wrap:anywhere]" />
       ) : (
         <ShikiCodeBlock
           code={file.content}
