@@ -249,6 +249,8 @@ export function DesktopSidebar({
           <input
             type="text"
             autoFocus
+            aria-label={t("Conversation title", "会话标题")}
+            placeholder={t("Conversation title…", "输入会话标题…")}
             value={renameDraft}
             onChange={(e) => setRenameDraft(e.target.value)}
             onKeyDown={(e) => {

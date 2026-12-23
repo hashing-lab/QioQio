@@ -260,7 +260,8 @@ it("folds individual project groups and excludes hidden rows from Shift selectio
 it("does not submit or cancel an inline rename during Chinese IME preedit", () => {
   const { onUpdateThreadMeta } = fixture();
   fireEvent.click(screen.getAllByRole("button", { name: "Single conversation actions" })[0]!);
-  const field = screen.getByRole("textbox");
+  const field = screen.getByRole("textbox", { name: "Conversation title" });
+  expect(field).toHaveAttribute("placeholder", "Conversation title…");
   fireEvent.change(field, { target: { value: "新的会话名称" } });
   fireEvent.keyDown(field, { key: "Enter", isComposing: true });
   expect(onUpdateThreadMeta).not.toHaveBeenCalled();
