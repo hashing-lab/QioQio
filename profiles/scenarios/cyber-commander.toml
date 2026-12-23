@@ -9,6 +9,13 @@ default_role = "planner"
 verification_required = false
 driver = "session"
 
+# Depth-0 Commander is a pure MCP + subagent dispatcher; keep planner effort low so
+# acquire -> spawn_subagent dispatch completes in ~2-5s instead of 15-30s (depth-1/2
+# Workers run as subagent-* roles and keep full medium->high model reasoning effort).
+[roles.planner]
+executor = "native"
+reasoning_effort = "low"
+
 [sandbox]
 kind = "local"
 mode = "off"
@@ -242,13 +249,13 @@ symbolic_density_mode = "enforce"
 symbolic_density_min_pct = 35
 symbolic_density_max_cap_chars = 4500
 
-# DeepSeek 系列专属薄覆写层（基于历史 trace 校准：启用确定性 spin 拦截与更紧凑的长思考护栏）
+# DeepSeek 系列专属薄覆写层（基于历史 trace 校准：启用确定性 spin 拦截与 55%-60% 甜点思考护栏）
 [[model.model_overrides]]
 model_pattern = "deepseek*"
-role_efforts = { probe = "medium", focus = "high", wrapup = "low", synthesizer = "medium", synthesizer_deep = "high" }
+role_efforts = { probe = "medium", focus = "medium", wrapup = "low", synthesizer = "medium", synthesizer_deep = "high" }
 
 [model.model_overrides.effort_policy]
-focus_escalate_after_distinct_steps = 3
+focus_escalate_after_distinct_steps = 4
 focus_escalate_to = "high"
 
 [model.model_overrides.reasoning_guard.probe]

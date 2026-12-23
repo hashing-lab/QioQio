@@ -238,6 +238,10 @@ impl EventEnrichingSession {
                 default_effort: Some(ReasoningEffort::Medium),
             });
 
+        if let Some(&role_eff) = cfg.role_efforts.get(&role) {
+            return role_eff;
+        }
+
         if cfg.sandwich.enabled {
             if matches!(role.as_str(), "planner" | "architect" | "plan" | "strategist") {
                 return cfg.sandwich.planning;

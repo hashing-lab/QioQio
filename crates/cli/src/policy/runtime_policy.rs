@@ -419,8 +419,10 @@ impl HarnessPlugin for RuntimePolicyPlugin {
             if req.max_tokens.is_none() {
                 req.max_tokens = binding.max_tokens;
             }
-            if req.reasoning_effort.is_none() {
-                req.reasoning_effort = binding.reasoning_effort;
+            if let Some(effort) = binding.reasoning_effort {
+                // Explicit per-role reasoning_effort (e.g., cyber-commander `[roles.planner] = "low"`)
+                // takes precedence over generic M09 stage-sandwich defaults.
+                req.reasoning_effort = Some(effort);
             }
         }
 

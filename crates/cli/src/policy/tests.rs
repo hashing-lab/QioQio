@@ -515,3 +515,178 @@ async fn runtime_policy_merges_interactive_terminal_rule_into_trailing_user_mess
     assert_eq!(messages2.len(), 1);
     assert!(!messages2[0].content.contains(qioqio_tools::INTERACTIVE_TERMINAL_RULE));
 }
+
+#[tokio::test]
+async fn explicit_role_reasoning_effort_overrides_m09_sandwich_on_wire_and_telemetry() {
+    use qioqio_core::{
+        AgentId, ChatMessage, DefaultSessionState, FinishReason, InMemoryBlackboardStore,
+        InMemoryEventLog, LlmRequest, LlmResponse, ModelCallNext, ReasoningEffort, TokenUsage,
+    };
+
+    let tmp = PolicyTempDir::new("role_effort_override");
+    let mut profile = ProfileConfig::default();
+    profile.model.reasoning_sandwich.enabled = true;
+    profile.model.reasoning_sandwich.planning = ReasoningEffort::High;
+    profile.model.reasoning_sandwich.execution = ReasoningEffort::Medium;
+    profile.roles.insert(
+        "planner".to_owned(),
+        qioqio_profiles::RoleBinding {
+            reasoning_effort: Some(ReasoningEffort::Low),
+            ..Default::default()
+        },
+    );
+
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let inner: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("sess-role-effort"),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let session = Arc::new(EventEnrichingSession::new(
+        inner,
+        &profile,
+        "planner",
+        Vec::new(),
+    ));
+
+    // 1. Telemetry resolves explicit planner role effort (`Low`) ahead of enabled sandwich (`High`).
+    let planner_ev_id = session
+        .append_event(EventEnvelope::new(
+            None,
+            AgentId::from_string("planner"),
+            ExecutorKind::Native,
+            EventPayload::ModelRequest {
+                model: "deepseek-flash".to_owned(),
+                static_prefix_hash: "prefix-hash".to_owned(),
+                message_count: 1,
+                visible_tools: Vec::new(),
+                reasoning_effort: None,
+            },
+        ))
+        .await
+        .expect("append planner ModelRequest");
+    let planner_ev = log.get(&planner_ev_id).await.unwrap().unwrap();
+    match planner_ev.payload {
+        EventPayload::ModelRequest {
+            reasoning_effort, ..
+        } => assert_eq!(reasoning_effort, Some(ReasoningEffort::Low)),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Non-overridden role (`worker`) still inherits enabled sandwich execution effort (`Medium`).
+    session.set_current_role("worker");
+    let worker_ev_id = session
+        .append_event(EventEnvelope::new(
+            None,
+            AgentId::from_string("worker"),
+            ExecutorKind::Native,
+            EventPayload::ModelRequest {
+                model: "deepseek-flash".to_owned(),
+                static_prefix_hash: "prefix-hash".to_owned(),
+                message_count: 1,
+                visible_tools: Vec::new(),
+                reasoning_effort: None,
+            },
+        ))
+        .await
+        .expect("append worker ModelRequest");
+    let worker_ev = log.get(&worker_ev_id).await.unwrap().unwrap();
+    match worker_ev.payload {
+        EventPayload::ModelRequest {
+            reasoning_effort, ..
+        } => assert_eq!(reasoning_effort, Some(ReasoningEffort::Medium)),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // 2. RuntimePolicyPlugin::wrap_model_call overrides pre-stamped M09 stage effort (`High` -> `Low`)
+    //    for roles with an explicit `reasoning_effort`, while leaving non-overridden roles intact.
+    let plugin = RuntimePolicyPlugin::new(profile);
+    let mut planner_meta = BTreeMap::new();
+    planner_meta.insert("role".to_owned(), json!("planner"));
+    let planner_ctx = PluginContext {
+        session_id: session.session_id().clone(),
+        agent_id: AgentId::from_string("planner"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: tmp.path().to_path_buf(),
+        work_dir: tmp.path().to_path_buf(),
+        session: session.clone(),
+        event_log: Arc::clone(&log),
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: planner_meta,
+    };
+
+    let req = LlmRequest {
+        model: "deepseek-flash".to_owned(),
+        static_system_prefix: "FROZEN".to_owned(),
+        messages: vec![ChatMessage::user("dispatch")],
+        tools: Vec::new(),
+        visible_tool_mask: None,
+        temperature: None,
+        max_tokens: None,
+        reasoning_effort: Some(ReasoningEffort::High), // Simulates M09 stamping WorkflowStage::Plan
+        cache_hint: None,
+        timeout_ms: None,
+    };
+    let seen_planner = Arc::new(RwLock::new(None));
+    let seen_cl = Arc::clone(&seen_planner);
+    let _ = plugin
+        .wrap_model_call(
+            &planner_ctx,
+            req.clone(),
+            ModelCallNext::new(move |r: LlmRequest| {
+                let seen_cl = Arc::clone(&seen_cl);
+                Box::pin(async move {
+                    *seen_cl.write().unwrap() = r.reasoning_effort;
+                    Ok(LlmResponse {
+                        content: "ok".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        finish_reason: FinishReason::Stop,
+                        model: r.model,
+                        opaque_state: None,
+                    })
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*seen_planner.read().unwrap(), Some(ReasoningEffort::Low));
+
+    // Non-overridden role (`worker`) keeps M09's stamped reasoning effort intact.
+    let mut worker_meta = BTreeMap::new();
+    worker_meta.insert("role".to_owned(), json!("worker"));
+    let worker_ctx = PluginContext {
+        metadata: worker_meta,
+        agent_id: AgentId::from_string("worker"),
+        ..planner_ctx
+    };
+    let seen_worker = Arc::new(RwLock::new(None));
+    let seen_w_cl = Arc::clone(&seen_worker);
+    let _ = plugin
+        .wrap_model_call(
+            &worker_ctx,
+            req,
+            ModelCallNext::new(move |r: LlmRequest| {
+                let seen_w_cl = Arc::clone(&seen_w_cl);
+                Box::pin(async move {
+                    *seen_w_cl.write().unwrap() = r.reasoning_effort;
+                    Ok(LlmResponse {
+                        content: "ok".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        finish_reason: FinishReason::Stop,
+                        model: r.model,
+                        opaque_state: None,
+                    })
+                })
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*seen_worker.read().unwrap(), Some(ReasoningEffort::High));
+}
