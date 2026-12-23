@@ -135,6 +135,7 @@ export function MobileSessionsDrawer({
               <div className="pt-2 border-t border-[var(--qio-line-subtle)] space-y-1.5">
                 <button
                   type="button"
+                  aria-expanded={archivedOpen}
                   onClick={() => setArchivedOpen((o) => !o)}
                   className="w-full px-1 py-1 flex items-center justify-between text-xs font-medium text-[var(--qio-muted)] cursor-pointer"
                 >
