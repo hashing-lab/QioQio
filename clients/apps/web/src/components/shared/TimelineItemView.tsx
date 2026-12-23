@@ -75,7 +75,7 @@ export const TimelineItemView = memo(function TimelineItemView({
                 <span
                   key={chip.id}
                   title={chip.detail || chip.label}
-                  className="inline-flex items-center gap-1 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-surface)] px-2 py-0.5 text-[11px] font-mono text-[var(--qio-secondary)]"
+                  className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-surface)] px-2 py-0.5 text-[11px] font-mono text-[var(--qio-secondary)]"
                 >
                   {chip.kind === "skill" ? (
                     <Sparkles className="w-3 h-3 text-[var(--qio-accent)] shrink-0" />
