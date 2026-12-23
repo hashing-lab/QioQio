@@ -848,6 +848,9 @@ pub(crate) fn build_m11_runtime_options_with(
     if let Some(max_children) = m11.subagent_max_concurrent_children {
         opts = opts.with_max_concurrent_child_subagents(max_children);
     }
+    if !m11.subagent_protected_env_prefixes.is_empty() {
+        opts = opts.with_protected_nested_env_prefixes(m11.subagent_protected_env_prefixes.clone());
+    }
     if m11.enable_frontier_pump || force_frontier_pump {
         let m14 = &profile.plugins.config.m14_frontier_ledger;
         let scale = super::timeout_scale::timeout_scale();

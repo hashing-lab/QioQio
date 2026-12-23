@@ -619,6 +619,10 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// enabled (`None` defaults to `3`; hard-clamped `1..=4`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_max_concurrent_children: Option<usize>,
+    /// Additional case-insensitive environment variable prefixes that nested (`depth >= 2`)
+    /// subagents cannot override via `spawn_subagent.env` (`QIOQIO_*` is always protected).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_protected_env_prefixes: Vec<String>,
 }
 
 fn default_subagent_max_steps() -> u32 {
@@ -680,6 +684,7 @@ impl Default for M11MultiAgentOrchestratorConfig {
             subagent_default_strategy: None,
             subagent_max_nesting_depth: None,
             subagent_max_concurrent_children: None,
+            subagent_protected_env_prefixes: Vec::new(),
         }
     }
 }

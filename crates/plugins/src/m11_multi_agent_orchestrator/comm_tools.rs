@@ -403,7 +403,7 @@ impl Tool for WaitSubagentTool {
             wait_any,
             after_seq,
         );
-        let parent_steer_notify = self.comm_hub.parent_steer_notify();
+        let parent_steer_signal = self.comm_hub.parent_steer_signal();
         let cancel_rx = ctx.cancel.clone();
         let mut res = tokio::select! {
             biased;
@@ -418,14 +418,21 @@ impl Tool for WaitSubagentTool {
                 }
             } => return Err(CoreError::Cancelled),
             _ = async {
-                if let Some(notify) = parent_steer_notify {
-                    notify.notified().await;
+                if let Some((notify, pending)) = parent_steer_signal {
+                    let mut notified = std::pin::pin!(notify.notified());
+                    // Register before reading atomic pending counter so a preemptive leader steer
+                    // arriving just before `wait_subagent` cannot be lost.
+                    notified.as_mut().enable();
+                    if pending.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                        return;
+                    }
+                    notified.await;
                 } else {
                     std::future::pending::<()>().await;
                 }
             } => {
-                // Parent session received a steering directive (e.g., Commander soft_steer /
-                // HANDOFF REQUEST / wrap-up nudge): wake immediately with a non-blocking snapshot.
+                // Parent session received a preemptive leader steering directive (e.g., Commander
+                // soft_steer / HANDOFF REQUEST / wrap-up nudge): wake immediately with a snapshot.
                 self.comm_hub
                     .wait_for_with_options(
                         target,

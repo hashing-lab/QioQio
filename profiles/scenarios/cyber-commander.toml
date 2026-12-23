@@ -40,7 +40,7 @@ pinned_constraints = [
 
 [safety.budget]
 max_steps = 2000          # Campaign-long Commander orchestration turns (backed by M05 50% compaction)
-max_tokens = 200000000    # Campaign-wide token budget across Commander + Worker subagent slices
+max_tokens = 2000000000   # Campaign-wide effective token budget across Commander + forwarded Worker/helper subtrees (~15B+ cached raw)
 max_wall_secs = 28800     # Default 8h campaign wall ceiling (overridden by runner --max-wall-secs)
 
 [plugins]
@@ -133,6 +133,7 @@ sticky_resume_enabled = true
 hypothesis_branching_enabled = true
 subagent_max_nesting_depth = 2
 subagent_max_concurrent_children = 3
+subagent_protected_env_prefixes = ["TSEC_", "BENCHMARK_"]
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false

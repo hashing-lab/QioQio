@@ -572,13 +572,15 @@ async fn p1_review_fixes_shared_frontier_quota_parent_steer_wake_and_recoverable
         "root_gate MUST observe slots held by child_gate"
     );
 
-    // 2. P1-5: parent_steer_notify wakes WaitSubagentTool immediately (<1s even on 45s timeout).
+    // 2. P1-5 & P1-1(r2): parent_steer_signal wakes WaitSubagentTool both on live steer AND when
+    // a preemptive steer already arrived before wait_subagent began (zero lost-wakeup race).
     let steer_notify = Arc::new(tokio::sync::Notify::new());
+    let pending_steers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hub = Arc::new(
         SubagentCommHub::new(true, true, None)
             .with_max_active_running(3)
             .with_max_wait_timeout_secs(45)
-            .with_parent_steer_notify(Arc::clone(&steer_notify)),
+            .with_parent_steer_signal(Arc::clone(&steer_notify), Arc::clone(&pending_steers)),
     );
     hub.pre_register_branch_pending(
         "slow-leaf".to_owned(),
@@ -598,15 +600,32 @@ async fn p1_review_fixes_shared_frontier_quota_parent_steer_wake_and_recoverable
         AgentId::from_string("worker"),
         std::env::temp_dir(),
     );
+    // 2a. Pre-queued steer before wait_subagent starts must wake immediately without sleeping 45s.
+    pending_steers.store(1, std::sync::atomic::Ordering::Release);
+    let pre_started = std::time::Instant::now();
+    let _pre_out = wait_tool
+        .execute(json!({"wait_any": true, "timeout_secs": 45}), &tctx)
+        .await
+        .expect("pre-queued steer wakes wait_subagent immediately");
+    assert!(
+        pre_started.elapsed() < Duration::from_secs(1),
+        "pre-queued steer must not be lost, took {:?}",
+        pre_started.elapsed()
+    );
+    pending_steers.store(0, std::sync::atomic::Ordering::Release);
+
+    // 2b. Live steer arriving while wait_subagent is blocked wakes immediately (<1s).
+    let pending_for_task = Arc::clone(&pending_steers);
     let wake_task = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(80)).await;
+        pending_for_task.fetch_add(1, std::sync::atomic::Ordering::Release);
         steer_notify.notify_waiters();
     });
     let started = std::time::Instant::now();
     let _out = wait_tool
         .execute(json!({"wait_any": true, "timeout_secs": 45}), &tctx)
         .await
-        .expect("parent_steer_notify wakes wait_subagent cleanly");
+        .expect("parent_steer_signal wakes wait_subagent cleanly");
     wake_task.await.unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(2),

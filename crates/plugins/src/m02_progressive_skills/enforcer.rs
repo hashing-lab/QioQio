@@ -523,7 +523,7 @@ pub fn check_forbidden_command_with_skill(
         for (pat_str, re) in &contract.forbid_cmd_patterns {
             if re.is_match(command) {
                 let guidance = contract.forbid_cmd_hint.as_deref().unwrap_or(
-                    "Interactive commands and listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST run this via `mux_session` (`action=\"new_session\"`, `id=\"...\"`, `command=\"...\"`, then `send_keys`/`capture_pane`/`wait_for`), OR pass explicit non-interactive batch flags (`-batch`, `-q -c`). Do NOT retry this interactive command in `bash_pty`.",
+                    "Interactive commands and listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST run this via `mux_session` (`action=\"new_session\"`, `session_id=\"...\"`, `command=\"...\"`, then `send_keys`/`capture_pane`/`wait_for`), OR pass explicit non-interactive batch flags (`-batch`, `-q -c`). Do NOT retry this interactive command in `bash_pty`.",
                 );
                 return Some((
                     contract.name.clone(),
@@ -606,6 +606,14 @@ impl StaticSkillCommandGuardPlugin {
 
     pub fn compiled_imprints(&self) -> &[CompiledImprintRule] {
         &self.compiled_imprints
+    }
+
+    /// Removes per-session state for `session_id` (used by RAII subagent cleanup guards when a
+    /// subagent is cancelled or times out before `after_agent` runs).
+    pub fn clear_session(&self, session_id: &SessionId) {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.remove(session_id);
+        }
     }
 
     fn with_session_mut<R>(

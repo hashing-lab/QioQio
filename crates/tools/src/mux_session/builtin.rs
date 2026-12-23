@@ -209,6 +209,21 @@ impl ReapedBuiltinHandles {
     }
 }
 
+impl Drop for BuiltinSession {
+    fn drop(&mut self) {
+        self.info.alive = false;
+        for task in self.reader_tasks.drain(..) {
+            task.abort();
+        }
+        if let BuiltinProcess::Pipe(child_lock) = &self.process
+            && let Ok(mut guard) = child_lock.try_lock()
+            && let Some(child) = guard.as_mut()
+        {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 impl BuiltinSession {
     pub(super) fn process_pid(&self) -> Option<u32> {
         match &self.process {
@@ -390,6 +405,8 @@ pub(super) fn spawn_builtin_shell_session(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
             let mut child = cmd.spawn()?;
             let stdin = child
                 .stdin

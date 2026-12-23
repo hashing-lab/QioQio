@@ -40,7 +40,7 @@ enum MuxPatternKind {
 #[derive(Debug, Deserialize)]
 struct MuxToolArgs {
     action: MuxAction,
-    #[serde(default)]
+    #[serde(default, alias = "id")]
     session_id: Option<String>,
     #[serde(default)]
     command: Option<String>,

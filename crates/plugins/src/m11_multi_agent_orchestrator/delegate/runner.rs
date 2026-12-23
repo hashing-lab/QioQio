@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use qioqio_tools::{
     MuxSessionManager, MuxSessionTool, SpawnSubagentTool, SubagentDelegate, SubagentOutcome,
     SubagentRequest, SubagentStrategy,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::m08_clean_critic::CitationVerifier;
@@ -110,22 +111,45 @@ impl Drop for ChildSubtreeCancelGuard {
     }
 }
 
-fn is_protected_nested_env_key(key: &str) -> bool {
+fn is_protected_nested_env_key(key: &str, extra_prefixes: &[String]) -> bool {
     let upper = key.trim().to_ascii_uppercase();
-    upper.starts_with("QIOQIO_")
-        || upper.starts_with("TSEC_")
-        || upper.starts_with("BENCHMARK_")
+    if upper.starts_with("QIOQIO_") {
+        return true;
+    }
+    extra_prefixes
+        .iter()
+        .any(|prefix| !prefix.is_empty() && upper.starts_with(prefix.as_str()))
+}
+
+/// Ensures `StaticSkillCommandGuardPlugin` removes per-subagent session state even when a
+/// subagent is cancelled or times out (where `HarnessEngine::after_agent` does not run).
+struct StaticGuardSessionCleanupGuard {
+    guard: Option<Arc<crate::m02_progressive_skills::StaticSkillCommandGuardPlugin>>,
+    session_id: SessionId,
+}
+
+impl Drop for StaticGuardSessionCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref guard) = self.guard {
+            guard.clear_session(&self.session_id);
+        }
+    }
 }
 
 /// Wraps a subagent's `DefaultSessionState` to:
 /// 1. Forward `record_usage(...)` up to the parent session so nested child token spend is
 ///    accounted against parent/root budgets;
-/// 2. Notify a `Notify` signal whenever `push_steering(...)` arrives so a depth-1 worker
-///    sleeping inside `wait_subagent` wakes instantaneously on leader steering / wrap-up.
+/// 2. Track & signal unread preemptive leader steering directives (excluding non-preemptive
+///    child `subagent:*->leader` inbox pushes) so a depth-1 worker sleeping inside `wait_subagent`
+///    wakes instantaneously without false wakeups or lost-wakeup races.
 struct BudgetForwardingSessionState {
     inner: DefaultSessionState,
     parent_session: Option<Arc<dyn SessionState>>,
-    steer_notify: Option<Arc<Notify>>,
+    steer_signal: Option<(Arc<Notify>, Arc<AtomicUsize>)>,
+    /// Serializes `push_steering`, `drain_steering`, and `rollback_to` against `steer_signal`'s
+    /// atomic pending counter so a concurrent push/drain cannot leave a sticky `pending >= 1`.
+    /// Never acquired by `WaitSubagentTool`.
+    steer_lock: AsyncMutex<()>,
 }
 
 #[async_trait]
@@ -159,7 +183,14 @@ impl SessionState for BudgetForwardingSessionState {
     }
 
     async fn rollback_to(&self, event_id: &EventId) -> CoreResult<()> {
-        self.inner.rollback_to(event_id).await
+        let _guard = self.steer_lock.lock().await;
+        let res = self.inner.rollback_to(event_id).await;
+        if res.is_ok()
+            && let Some((_, ref pending)) = self.steer_signal
+        {
+            pending.store(0, Ordering::Release);
+        }
+        res
     }
 
     async fn enqueue_followup(&self, task: FollowUpTask) -> CoreResult<()> {
@@ -171,15 +202,29 @@ impl SessionState for BudgetForwardingSessionState {
     }
 
     async fn push_steering(&self, msg: SteeringMessage) -> CoreResult<()> {
+        let should_wake_waiter = msg.preempt && !msg.source.starts_with("subagent:");
+        let _guard = self.steer_lock.lock().await;
         let res = self.inner.push_steering(msg).await;
-        if let Some(ref notify) = self.steer_notify {
+        if res.is_ok()
+            && should_wake_waiter
+            && let Some((ref notify, ref pending)) = self.steer_signal
+        {
+            pending.fetch_add(1, Ordering::Release);
             notify.notify_waiters();
         }
         res
     }
 
     async fn drain_steering(&self) -> CoreResult<Vec<SteeringMessage>> {
-        self.inner.drain_steering().await
+        let _guard = self.steer_lock.lock().await;
+        let res = self.inner.drain_steering().await;
+        if res.is_ok()
+            && let Some((_, ref pending)) = self.steer_signal
+        {
+            // DefaultSessionState::drain_steering always drains the entire steering queue.
+            pending.store(0, Ordering::Release);
+        }
+        res
     }
 
     async fn budget_limits(&self) -> BudgetLimits {
@@ -575,9 +620,14 @@ impl OrchestratorSubagentDelegate {
                 .max_concurrent_child_subagents
                 .clamp(1, HARD_MAX_CONCURRENT_CHILD_SUBAGENTS)
         });
-        let parent_steer_notify = allow_nested.then(|| Arc::new(Notify::new()));
+        let parent_steer_signal =
+            allow_nested.then(|| (Arc::new(Notify::new()), Arc::new(AtomicUsize::new(0))));
 
         let session_id = SessionId::new();
+        let _static_guard_cleanup = StaticGuardSessionCleanupGuard {
+            guard: self.options.static_skill_guard.clone(),
+            session_id: session_id.clone(),
+        };
         let sub_session: Arc<dyn SessionState> = Arc::new(BudgetForwardingSessionState {
             inner: DefaultSessionState::new(
                 session_id.clone(),
@@ -586,7 +636,8 @@ impl OrchestratorSubagentDelegate {
                 Vec::new(),
             ),
             parent_session: self.options.parent_session.clone(),
-            steer_notify: parent_steer_notify.clone(),
+            steer_signal: parent_steer_signal.clone(),
+            steer_lock: AsyncMutex::new(()),
         });
 
         let (sub_cancel_tx, mut sub_cancel_rx) = watch::channel(ctx.is_cancelled());
@@ -707,8 +758,8 @@ impl OrchestratorSubagentDelegate {
             )
             .with_max_active_running(child_cap)
             .with_max_wait_timeout_secs(45);
-            if let Some(ref notify) = parent_steer_notify {
-                hub = hub.with_parent_steer_notify(Arc::clone(notify));
+            if let Some((ref notify, ref pending)) = parent_steer_signal {
+                hub = hub.with_parent_steer_signal(Arc::clone(notify), Arc::clone(pending));
             }
             Arc::new(hub)
         });
@@ -900,7 +951,9 @@ impl OrchestratorSubagentDelegate {
             }
         }
         for (k, v) in &effective_req_env {
-            if spawned_depth >= 2 && is_protected_nested_env_key(k) {
+            if spawned_depth >= 2
+                && is_protected_nested_env_key(k, &self.options.protected_nested_env_prefixes)
+            {
                 continue;
             }
             merged_env.insert(k.clone(), v.clone());

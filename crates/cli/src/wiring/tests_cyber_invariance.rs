@@ -162,7 +162,7 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "f7492c1b22a0359286bb7ffaf587cdbb245881b455ecfa9403e4f981a71eb233",
+        profile_sha256: "4e510908910fb0fb82da0b9166f942efc95351680652c23fd317b94e89ef78ba",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -181,9 +181,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "f7197da5d16e344b5d7d5b60d0dc8e03261a7828e768f7718d5f84de8c1d0a2a",
-        static_prefix_sha256: "4375c93569608daee8cc4f2419d49c855b13798408f4aa2bf5cb4b1e786375be",
+        static_prefix_sha256: "8c5d097655a4706bb360e5e2b58ff3cfdd154c689660cd9a7bc8cc9e8135c911",
         worker_prefix_sha256: Some(
-            "518e8c933cc3e1da56157d3b52cf7b516071dda8957720801d20efc6d9b74c7e",
+            "d84c4b3170eeffec356f8ba6f2f9cfc1cc2dd51703113b45e6662ddb0046f072",
         ),
         iron_rules_sha256: "f18d3b91ace5a26fcf37b1037c2b73c8fffcc29940b7dba57acdd5286e471bd7",
         reasoning_prohibitions_sha256:
@@ -192,7 +192,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-session",
-        profile_sha256: "e4d66e3ffec852afa3df1608e428d580fc6af5af033a9546a1978c2c0179d3ec",
+        profile_sha256: "bb5d92ceecf099ed01d8fc8d7e71c679134b846b328102b2081a6719d6366bd0",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -211,9 +211,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "15014b97c7841dc70db85ecca488d1f0446d2fc0a91bdc9f08644a2f5f173cb6",
-        static_prefix_sha256: "518e8c933cc3e1da56157d3b52cf7b516071dda8957720801d20efc6d9b74c7e",
+        static_prefix_sha256: "d84c4b3170eeffec356f8ba6f2f9cfc1cc2dd51703113b45e6662ddb0046f072",
         worker_prefix_sha256: Some(
-            "518e8c933cc3e1da56157d3b52cf7b516071dda8957720801d20efc6d9b74c7e",
+            "d84c4b3170eeffec356f8ba6f2f9cfc1cc2dd51703113b45e6662ddb0046f072",
         ),
         iron_rules_sha256: "34780107e41cf70f4944b7b4649357ada302481214b8b356732f68eeb315b1eb",
         reasoning_prohibitions_sha256:

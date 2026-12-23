@@ -407,6 +407,9 @@ pub struct OrchestratorRuntimeOptions {
     pub max_subagent_depth: u8,
     /// Maximum concurrent active child subagents per depth-1 worker (default `3`, clamped `1..=4`).
     pub max_concurrent_child_subagents: usize,
+    /// Additional case-insensitive environment variable prefixes protected from override by
+    /// nested (`depth >= 2`) subagents (`QIOQIO_*` is always protected).
+    pub protected_nested_env_prefixes: Vec<String>,
 }
 
 impl Default for OrchestratorRuntimeOptions {
@@ -447,6 +450,7 @@ impl Default for OrchestratorRuntimeOptions {
             subagent_default_strategy: qioqio_tools::SubagentStrategy::StaticSearch,
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
             max_concurrent_child_subagents: DEFAULT_MAX_CONCURRENT_CHILD_SUBAGENTS,
+            protected_nested_env_prefixes: Vec::new(),
         }
     }
 }
@@ -500,6 +504,15 @@ impl OrchestratorRuntimeOptions {
     pub fn with_max_concurrent_child_subagents(mut self, max_children: usize) -> Self {
         self.max_concurrent_child_subagents =
             max_children.clamp(1, HARD_MAX_CONCURRENT_CHILD_SUBAGENTS);
+        self
+    }
+
+    pub fn with_protected_nested_env_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.protected_nested_env_prefixes = prefixes
+            .into_iter()
+            .map(|p| p.trim().to_ascii_uppercase())
+            .filter(|p| !p.is_empty())
+            .collect();
         self
     }
 

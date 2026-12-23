@@ -39,7 +39,7 @@ pinned_constraints = [
 
 [safety.budget]
 max_steps = 200          # 单轮连续会话默认最大 LLM 步数（多目标题由 runner 按 --max-steps 动态放宽）
-max_tokens = 20000000    # 单轮最大 Token 消耗预算（含 95%+ KV-Cache 命中，防误触预算墙）
+max_tokens = 100000000   # 单轮最大有效 Token 预算（含 95%+ KV-Cache 折算与最多 3 个并行 depth-2 子代理汇总）
 max_wall_secs = 1800     # 单轮默认墙钟超时秒数（会被 tsec_runner 按阶梯 --max-wall-secs 动态覆盖）
 
 [plugins]
@@ -126,6 +126,7 @@ subagent_max_steps = 120
 subagent_timeout_secs = 900
 subagent_max_token_budget_pct = 50
 subagent_default_strategy = "compile_exec"
+subagent_protected_env_prefixes = ["TSEC_", "BENCHMARK_"]
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = false

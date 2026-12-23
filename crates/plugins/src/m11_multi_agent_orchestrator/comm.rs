@@ -11,7 +11,7 @@
 //!      the same persistent ACP session, zero MCP).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -370,7 +370,7 @@ pub struct SubagentCommHub {
     delivered_terminal_summaries: StdMutex<HashSet<(String, u64)>>,
     max_active_running: Option<usize>,
     max_wait_timeout_secs: Option<u64>,
-    parent_steer_notify: Option<Arc<Notify>>,
+    parent_steer_signal: Option<(Arc<Notify>, Arc<AtomicUsize>)>,
     any_change_notify: Arc<Notify>,
     any_completion_notify: Arc<Notify>,
     inbox_notify: Arc<Notify>,
@@ -395,7 +395,7 @@ impl SubagentCommHub {
             delivered_terminal_summaries: StdMutex::new(HashSet::new()),
             max_active_running: None,
             max_wait_timeout_secs: None,
-            parent_steer_notify: None,
+            parent_steer_signal: None,
             any_change_notify: Arc::new(Notify::new()),
             any_completion_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
@@ -412,8 +412,12 @@ impl SubagentCommHub {
         self
     }
 
-    pub fn with_parent_steer_notify(mut self, notify: Arc<Notify>) -> Self {
-        self.parent_steer_notify = Some(notify);
+    pub fn with_parent_steer_signal(
+        mut self,
+        notify: Arc<Notify>,
+        pending_steers: Arc<AtomicUsize>,
+    ) -> Self {
+        self.parent_steer_signal = Some((notify, pending_steers));
         self
     }
 
@@ -421,8 +425,10 @@ impl SubagentCommHub {
         self.max_wait_timeout_secs
     }
 
-    pub fn parent_steer_notify(&self) -> Option<Arc<Notify>> {
-        self.parent_steer_notify.as_ref().map(Arc::clone)
+    pub fn parent_steer_signal(&self) -> Option<(Arc<Notify>, Arc<AtomicUsize>)> {
+        self.parent_steer_signal
+            .as_ref()
+            .map(|(n, p)| (Arc::clone(n), Arc::clone(p)))
     }
 
     /// Queries lifecycle events strictly newer than `after_seq` from the bounded 256-entry ring.

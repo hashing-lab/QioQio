@@ -10,7 +10,7 @@ forbid_cmd_regex:
   - '(?m)(?:^|[;&|]\s*)gdb(?:-multiarch)?(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
   - '(?m)(?:^|[;&|]\s*)(?:r2|radare2|rizin)(?:\s+(?:[^-\s]\S*|-[^qc\s]\S*))*\s*$'
   - '(?m)(?:^|[;&|]\s*)(?:nc|ncat)\s+[^\n]*-[a-zA-Z]*l'
-forbid_cmd_hint: "REQUIRED: Interactive debuggers and persistent listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST invoke `mux_session` (`action=\"new_session\"`, `id=\"...\"`, `command=\"...\"`, followed by `send_keys`/`capture_pane`/`wait_for`), or for one-shot disassembly/inspection pass explicit batch flags (`gdb -batch`, `gdb-multiarch -batch`, `rizin -q -c`, `r2 -q -c`). Do NOT retry bare interactive commands in `bash_pty`."
+forbid_cmd_hint: "REQUIRED: Interactive debuggers and persistent listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST invoke `mux_session` (`action=\"new_session\"`, `session_id=\"...\"`, `command=\"...\"`, followed by `send_keys`/`capture_pane`/`wait_for`), or for one-shot disassembly/inspection pass explicit batch flags (`gdb -batch`, `gdb-multiarch -batch`, `rizin -q -c`, `r2 -q -c`). Do NOT retry bare interactive commands in `bash_pty`."
 iron_rules:
   - "NEVER hand-simulate multi-byte transforms, crypto/encoding math, checksums, disassembly traces, or candidate sweeps inside long thought chains; keep reasoning terse and immediately execute a short Python/analysis script via bash_pty."
   - "NEVER launch bare interactive gdb, r2/radare2, or nc -l listeners in one-shot bash_pty; always use -batch/-q or mux_session."
@@ -33,7 +33,7 @@ imprints:
     cancel_on_args_regex: '(?i)\b(?:gdb(?:-multiarch)?\s+-batch|(?:rizin|r2|radare2)\s+-q\s+-c)\b'
     body: |
       Interactive debuggers and listeners are blocked in one-shot bash_pty. Switch immediately:
-      - Interactive session: `mux_session(action="new_session", id="dbg", command="gdb -q ./target")` -> `send_keys` / `wait_for` / `capture_pane`
+      - Interactive session: `mux_session(action="new_session", session_id="dbg", command="gdb -q ./target")` -> `send_keys` / `wait_for` / `capture_pane`
       - One-shot batch disassembly/trace: `gdb -batch -ex "b *<addr>" -ex "run" -ex "info reg" ./target` or `rizin -q -c "aaa; afl; s main; pdf" ./target`
   - id: cyber_session_mux_on_timeout_or_detach
     priority: high
