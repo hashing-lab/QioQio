@@ -93,7 +93,10 @@ export function DesktopSidebar({
   const [archiveResult, setArchiveResult] = useState<"sending" | { sent: number; failed: number } | null>(null);
 
   const activeThreads = useMemo(() => threads.filter((th) => !th.archived), [threads]);
-  const archivedThreads = useMemo(() => threads.filter((th) => Boolean(th.archived)), [threads]);
+  const archivedThreads = useMemo(
+    () => threads.filter((th) => th.archived).sort((a, b) => b.last_activity_ms - a.last_activity_ms),
+    [threads],
+  );
 
   const projectCounts = useMemo(() => {
     const map = new Map<string, number>();

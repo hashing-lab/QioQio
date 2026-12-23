@@ -50,11 +50,11 @@ afterEach(() => {
   cleanups.splice(0).forEach((restore) => restore());
 });
 
-function fixture() {
+function fixture(items = threads) {
   const onSelectThread = vi.fn();
   const onUpdateThreadMeta = vi.fn<NonNullable<Props["onUpdateThreadMeta"]>>();
   const onDeleteThread = vi.fn();
-  render(<DesktopSidebar threads={threads} activeThreadId="p" canInteract
+  render(<DesktopSidebar threads={items} activeThreadId="p" canInteract
     onSelectThread={onSelectThread} onUpdateThreadMeta={onUpdateThreadMeta} onDeleteThread={onDeleteThread}
     onOpenNewThread={vi.fn()} onOpenSearch={vi.fn()} onCollapse={vi.fn()} />);
   return { onSelectThread, onUpdateThreadMeta, onDeleteThread };
@@ -289,4 +289,17 @@ it("folds pinned conversations without including them in a visible Shift range",
   expect(pinned).toHaveAttribute("aria-expanded", "true");
   expect(row("Pinned conversation")).toBeVisible();
   expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("orders archived conversations by latest activity rather than snapshot position", () => {
+  const archived = threads.find((thread) => thread.archived)!;
+  fixture([
+    { ...archived, id: "old", title: "Older archived", last_activity_ms: 10 },
+    { ...archived, id: "new", title: "Newer archived", last_activity_ms: 30 },
+    { ...archived, id: "middle", title: "Middle archived", last_activity_ms: 20 },
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: /Archived/ }));
+  const labels = screen.getAllByRole("button", { name: /^(Older|Newer|Middle) archived$/ })
+    .map((button) => button.textContent?.match(/(Older|Newer|Middle) archived/)?.[0]);
+  expect(labels).toEqual(["Newer archived", "Middle archived", "Older archived"]);
 });
