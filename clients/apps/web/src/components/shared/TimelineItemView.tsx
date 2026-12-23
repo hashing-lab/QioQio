@@ -87,9 +87,11 @@ export const TimelineItemView = memo(function TimelineItemView({
               ))}
             </div>
           )}
-          <div className="w-fit min-w-0 max-w-[min(100%,600px)] rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-hover)] px-4 py-3 text-[var(--qio-font-body)] leading-[1.6] text-[var(--qio-text)] whitespace-pre-wrap wrap-anywhere">
-            {item.text}
-          </div>
+          {(chips.length === 0 || item.text.length > 0) && (
+            <div className="w-fit min-w-0 max-w-[min(100%,600px)] rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-hover)] px-4 py-3 text-[var(--qio-font-body)] leading-[1.6] text-[var(--qio-text)] whitespace-pre-wrap wrap-anywhere">
+              {item.text}
+            </div>
+          )}
           <div className="flex max-w-full min-w-0 items-center gap-1 px-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] opacity-100 pointer-fine:sm:opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 transition-opacity">
             {item.timestamp && <span className="min-w-0 truncate tabular-nums" title={item.timestamp}>{messageClock(item.timestamp)}</span>}
             <button
