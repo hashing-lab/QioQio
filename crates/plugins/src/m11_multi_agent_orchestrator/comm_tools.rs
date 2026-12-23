@@ -68,6 +68,14 @@ fn compact_wait_result_for_tool(
     });
 
     for snap in &mut res.subagents {
+        let first_delivery = if snap.status.is_terminal()
+            && let Some(cseq) = snap.completed_seq
+            && let Some(hub) = comm_hub
+        {
+            Some(hub.mark_terminal_summary_delivered(&snap.subagent_id, cseq))
+        } else {
+            None
+        };
         if let Some(outcome) = snap.outcome.as_mut() {
             if outcome.evidence_event_ids.len() > MAX_WAIT_TOOL_EVIDENCE_IDS {
                 let drain_len = outcome.evidence_event_ids.len() - MAX_WAIT_TOOL_EVIDENCE_IDS;
@@ -77,29 +85,22 @@ fn compact_wait_result_for_tool(
             // `outcome.summary` ONCE, then fold subsequent repeat echoes of that exact same
             // `(subagent_id, completed_seq)` to a compact stub unless targeted directly or
             // accompanied by a fresh message.
-            if snap.status.is_terminal()
-                && let Some(cseq) = snap.completed_seq
-                && let Some(hub) = comm_hub
+            if first_delivery == Some(false)
+                && normalized_target.is_none()
+                && !msg_senders.contains(snap.subagent_id.as_str())
+                && outcome.summary.chars().count() > 240
             {
-                let first_delivery =
-                    hub.mark_terminal_summary_delivered(&snap.subagent_id, cseq);
-                if !first_delivery
-                    && normalized_target.is_none()
-                    && !msg_senders.contains(snap.subagent_id.as_str())
-                    && outcome.summary.chars().count() > 240
-                {
-                    let first_line = outcome
-                        .summary
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim();
-                    let head: String = first_line.chars().take(120).collect();
-                    outcome.summary = format!(
-                        "[already reported in prior wait_subagent; pass subagent_id='{}' to re-read full summary] {}",
-                        snap.subagent_id, head
-                    );
-                }
+                let first_line = outcome
+                    .summary
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim();
+                let head: String = first_line.chars().take(120).collect();
+                outcome.summary = format!(
+                    "[already reported in prior wait_subagent; pass subagent_id='{}' to re-read full summary] {}",
+                    snap.subagent_id, head
+                );
             }
         }
     }

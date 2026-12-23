@@ -482,6 +482,72 @@ async fn comm_hub_wait_any_completion_wakes_on_first_child_and_honors_after_seq(
 }
 
 #[tokio::test]
+async fn wait_subagent_without_after_seq_marks_outcome_none_terminal_and_avoids_spin() {
+    let hub = Arc::new(SubagentCommHub::new(true, true, None));
+    let aborted_id = hub.allocate_id("panic-worker");
+    let running_id = hub.allocate_id("live-worker");
+    hub.pre_register_pending(
+        aborted_id.clone(),
+        "panic-worker".to_owned(),
+        "native".to_owned(),
+        "aborted task".to_owned(),
+    );
+    hub.pre_register_pending(
+        running_id.clone(),
+        "live-worker".to_owned(),
+        "native".to_owned(),
+        "running task".to_owned(),
+    );
+    // Simulate SubagentFinishGuard::drop settling a panicked task with outcome=None.
+    hub.finish(&aborted_id, SubagentStatus::Aborted, None);
+
+    let wait_tool = WaitSubagentTool {
+        comm_hub: Arc::clone(&hub),
+    };
+    let tctx = ToolContext::new(
+        SessionId::new(),
+        AgentId::from_string("leader"),
+        std::env::temp_dir(),
+    );
+
+    // Call 1 (no after_seq): wakes immediately on aborted_id and marks it delivered despite outcome=None.
+    let first = wait_tool
+        .execute(
+            json!({"timeout_secs": 5, "wake_on_message": false, "wait_any": true}),
+            &tctx,
+        )
+        .await
+        .expect("first wait_subagent succeeds");
+    let first_res: WaitSubagentResult = serde_json::from_str(&first.content).unwrap();
+    assert!(!first_res.timed_out);
+    assert!(first_res.any_completed);
+
+    // Call 2 (still omitting after_seq): must wait for live-worker instead of 0ms busy-spinning!
+    let hub_bg = Arc::clone(&hub);
+    let live_bg = running_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        hub_bg.finish(&live_bg, SubagentStatus::Completed, None);
+    });
+    let t0 = Instant::now();
+    let second = wait_tool
+        .execute(
+            json!({"timeout_secs": 5, "wake_on_message": false, "wait_any": true}),
+            &tctx,
+        )
+        .await
+        .expect("second wait_subagent succeeds");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(25) && t0.elapsed() < Duration::from_secs(2),
+        "must not 0ms busy-spin on already-delivered outcome=None entry, took {:?}",
+        t0.elapsed()
+    );
+    let second_res: WaitSubagentResult = serde_json::from_str(&second.content).unwrap();
+    assert!(second_res.completed);
+    assert!(!second_res.timed_out);
+}
+
+#[tokio::test]
 async fn comm_hub_health_telemetry_snapshot_and_scope_plugin_wiring() {
     let hub = Arc::new(SubagentCommHub::new(true, true, None));
     let sub_id = hub.allocate_id("inspector");
