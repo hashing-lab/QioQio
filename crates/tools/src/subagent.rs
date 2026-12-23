@@ -597,7 +597,10 @@ impl Tool for SpawnSubagentTool {
             Some(0) => {
                 return Err(ToolError::InvalidInput {
                     tool: "spawn_subagent".to_owned(),
-                    message: "token_budget_pct must be between 1 and 25".to_owned(),
+                    message: format!(
+                        "token_budget_pct must be between 1 and {}",
+                        self.max_token_budget_pct
+                    ),
                 }
                 .into());
             }
@@ -685,7 +688,7 @@ impl Tool for SpawnSubagentTool {
                 .with_metadata("background", json!(true))
                 .with_metadata("status", json!("running"))
                 .with_metadata("executor", json!(executor))
-                .with_metadata("strategy", json!(parsed.strategy))
+                .with_metadata("strategy", json!(effective_strategy))
                 .with_metadata("max_steps", json!(max_steps))
                 .with_metadata("token_budget_pct", json!(token_budget_pct));
             if let Some(gid) = &req.branch_group_id {
@@ -701,7 +704,7 @@ impl Tool for SpawnSubagentTool {
 
         let mut out = ToolOutput::ok(rendered)
             .with_metadata("executor", json!(executor))
-            .with_metadata("strategy", json!(parsed.strategy))
+            .with_metadata("strategy", json!(effective_strategy))
             .with_metadata("max_steps", json!(max_steps))
             .with_metadata("token_budget_pct", json!(token_budget_pct))
             .with_metadata("effective_model_tier", json!(effective_tier))

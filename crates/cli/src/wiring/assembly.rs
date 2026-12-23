@@ -1555,9 +1555,13 @@ mod web_research_mount_tests {
             .as_ref()
             .expect("cyber-commander must mount m11_multi_agent_orchestrator");
         assert_eq!(orch.runtime_options().max_concurrent_workers, 6);
-        assert_eq!(orch.runtime_options().subagent_max_steps, 350);
-        assert_eq!(orch.runtime_options().default_hypothesis_timeout_secs, 3600);
+        assert_eq!(orch.runtime_options().subagent_max_steps, 260);
+        assert_eq!(orch.runtime_options().default_hypothesis_timeout_secs, 2400);
         assert_eq!(orch.runtime_options().subagent_max_token_budget_pct, 50);
+        assert_eq!(
+            orch.runtime_options().subagent_default_strategy,
+            qioqio_tools::SubagentStrategy::CompileExec
+        );
         assert!(
             orch.config().default_static_prefix.contains("cyber-session"),
             "worker static prefix must bake subagent_force_skills (cyber-session)"

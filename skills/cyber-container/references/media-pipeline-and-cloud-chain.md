@@ -64,7 +64,7 @@ Use this Stage-3 reference during authorized audits when inspecting non-text HTT
   ```
   - Verify gRPC reflection scoping and per-method authorization, WebSocket handshake `Origin`/token/per-message authorization, and GraphQL introspection, batching limits, and per-resolver object-level authorization.
 - **Cloud-native control-plane, secret-store & OCI registry inspection CLIs**:
-  - Use preinstalled standard clients instead of hand-crafting raw wire protocols: `kubectl` / `helm` (K8s resources & chart manifests), `etcdctl` (etcd status/KV inspection), `vault` (HashiCorp Vault status/mounts/policies), `crane` (daemonless OCI registry `manifest` / `config` / `export` inspection), and offline `iam-audit` / `trufflehog --no-update` for RBAC/IAM and credential hygiene verification.
+  - Use preinstalled standard clients instead of hand-crafting raw wire protocols: `kubectl` / `helm` (K8s resources & chart manifests), `etcdctl` (etcd status/KV inspection), Vault REST API via `curl -sS -H "X-Vault-Token: $VAULT_TOKEN" https://<vault>:8200/v1/...` (status/mounts/policies — no `vault` CLI installed), `crane` (daemonless OCI registry `manifest` / `config` / `export` inspection), and offline `iam-audit` / `trufflehog --no-update` for RBAC/IAM and credential hygiene verification.
 - **Reverse-proxy routing & cache boundaries**:
   - Confirm edge proxies unconditionally strip and overwrite client-supplied `Host`, `X-Forwarded-Host`, and `X-Original-URL` headers so internal virtual hosts and admin prefixes remain unreachable.
   - Audit `X-Accel-Redirect` / `X-Sendfile` and nginx `alias` / `location` path normalization against trailing-slash mismatches, and verify cache keys cover `(scheme, host, method, normalized path, relevant Vary/auth headers)`.

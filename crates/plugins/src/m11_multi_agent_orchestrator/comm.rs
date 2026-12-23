@@ -1389,6 +1389,11 @@ impl SubagentCommHub {
                 .map(|ring| cursor > ring.latest_seq)
                 .unwrap_or(false)
         });
+        let delivered_guard = if after_seq.is_none() {
+            self.delivered_terminal_summaries.lock().ok()
+        } else {
+            None
+        };
         let matches_new_completion = |entry: &SubagentEntry| -> bool {
             if !entry.status.is_terminal() {
                 return false;
@@ -1397,7 +1402,10 @@ impl SubagentCommHub {
                 Some(cursor) => {
                     ring_reset || entry.completed_seq.is_some_and(|seq| seq > cursor)
                 }
-                None => true,
+                None => match (entry.completed_seq, delivered_guard.as_ref()) {
+                    (Some(seq), Some(set)) => !set.contains(&(entry.subagent_id.clone(), seq)),
+                    _ => true,
+                },
             }
         };
         if let Some(t) = filter {

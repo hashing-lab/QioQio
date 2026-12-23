@@ -112,6 +112,7 @@ async fn spawn_subagent_enforces_defaults_caps_readonly_and_propagates_outcome()
         .await
         .unwrap();
     assert!(!out.is_error);
+    assert_eq!(out.metadata.get("strategy"), Some(&json!("static_search")));
     assert_eq!(out.metadata["max_steps"], json!(DEFAULT_SUBAGENT_MAX_STEPS));
     assert_eq!(
         out.metadata["token_budget_pct"],
@@ -228,6 +229,7 @@ async fn spawn_subagent_supports_configurable_caps_work_dir_wall_secs_and_env() 
         .await
         .unwrap();
     assert!(!out.is_error);
+    assert_eq!(out.metadata.get("strategy"), Some(&json!("compile_exec")));
     assert_eq!(out.metadata["max_steps"], json!(180));
     assert_eq!(out.metadata["token_budget_pct"], json!(40));
 
@@ -280,6 +282,11 @@ async fn spawn_subagent_respects_configurable_default_strategy() {
         .await
         .unwrap();
     assert!(!out.is_error);
+    assert_eq!(
+        out.metadata.get("strategy"),
+        Some(&json!("compile_exec")),
+        "omitting strategy must emit effective default strategy in metadata"
+    );
     {
         let recorded = delegate.recorded.lock().unwrap();
         assert_eq!(recorded.len(), 1);

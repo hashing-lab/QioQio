@@ -57,7 +57,6 @@ imprints:
       kind: tool_call_outcome
       tool_names: [web_search]
     suppress_on_history_regex: '(?i)(?:\bkb-search\b|\bgrype\s+db\s+search\b)'
-    cancel_on_args_regex: '(?i)(?:\bkb-search\b|\bgrype\s+db\s+search\b)'
     body: |
       `web_search` was invoked before querying the local offline CVE/advisory corpus (`kb-search` / `grype db search`):
       - ALWAYS run Stage-1 local-first lookup (`kb-search <product> --cve-limit 15`, `kb-search --show <CVE>`, `grype db search <product>`, `searchsploit --disable-colour <product>`) — our offline 2026 NVD+FTS5+GHSA+Nuclei+ExploitDB corpus returns in `<100ms` at zero cost and catches freshly assigned or niche plugin CVEs that public search engines frequently miss or bury.
