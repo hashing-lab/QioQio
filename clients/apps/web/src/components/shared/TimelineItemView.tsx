@@ -23,12 +23,7 @@ import { AskUserCard } from "./AskUserCard";
 import { AssistantTurnCard } from "./AssistantTurnCard";
 import { ProposedPlanCard } from "./ProposedPlanCard";
 
-function messageClock(timestamp: string) {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(timestamp)) return timestamp;
-  const time = new Date(timestamp);
-  if (!Number.isFinite(time.getTime())) return timestamp;
-  return `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
-}
+import { messageClock } from "./messageTime";
 
 export interface TimelineItemViewProps {
   item: RemoteTimelineItem;
