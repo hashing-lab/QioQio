@@ -215,7 +215,7 @@ function ModelRow({
         onClick={onSelect}
         className="flex-1 min-w-0 text-left flex items-center gap-1.5 cursor-pointer"
       >
-        <span className="truncate">{model.label}</span>
+        <span className="truncate" title={model.label}>{model.label}</span>
         {selected && <Check className="w-3.5 h-3.5 text-[var(--qio-accent)] shrink-0" />}
       </button>
       <button
