@@ -43,6 +43,7 @@ export function MobileSessionsDrawer({
     >
       <button
         type="button"
+        aria-current={activeThreadId === th.id ? "true" : undefined}
         onClick={() => {
           void workspace.selectThread(th.id);
           onOpenChange(false);
