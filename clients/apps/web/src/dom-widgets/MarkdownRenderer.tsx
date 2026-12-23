@@ -45,7 +45,7 @@ function parseBlocks(markdown: string): Block[] {
       continue;
     }
 
-    if (/^(\*\s*\*\s*\*|-\s*-\s*-|_\s*_\s*_)\s*$/.test(line.trim())) {
+    if (/^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line)) {
       blocks.push({ type: "hr" });
       i += 1;
       continue;
