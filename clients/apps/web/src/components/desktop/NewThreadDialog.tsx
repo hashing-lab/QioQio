@@ -81,6 +81,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
           <button
             type="button"
             onClick={onClose}
+            aria-label={t("Close", "关闭")}
             className="w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] text-[var(--qio-secondary)] cursor-pointer"
           >
             <X className="w-4 h-4" />
