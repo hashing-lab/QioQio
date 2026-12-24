@@ -172,10 +172,13 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   benchmark profiles (`cyber-{radix,session,commander,container,tsecbench}.toml`); M02 Stage-1
 //   catalog, static prefixes, worker prefixes, iron rules, prohibitions, and forced imprint counts
 //   remain 100% byte-identical.
+// - Added `compaction_max_tokens = 80000` to `cyber-commander.toml` and `cyber-session.toml` (matching
+//   `cyber-radix.toml`) so 1M-window models (DeepSeek/GLM) do not run uncompacted up to 512k when
+//   rolling back to legacy modes; all prefixes, tool specs, iron rules, and imprints remain identical.
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "4eebf23e3f0e109aa1a6db847a20674064b7a8c3233865f0265ef0ca1ba50b93",
+        profile_sha256: "a8e5174b071e86a508a7ba0d503c6d805a413fe6866e615fe3925237602a7138",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -211,7 +214,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-session",
-        profile_sha256: "7b2939b64611bbde4f2336692a1d7640c80986967c02df640fc98f3b98ec0b85",
+        profile_sha256: "d49bfd0749fc22e4b725736d26d68a9cb970ef9205499a0ca0129e5a2998c667",
         tool_names: &[
             "audited_rg",
             "bash_pty",

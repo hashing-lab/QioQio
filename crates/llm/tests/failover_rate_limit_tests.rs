@@ -275,6 +275,67 @@ async fn failover_pool_rate_limit_backoff_recovers_single_tier_without_tripping_
 }
 
 #[tokio::test]
+async fn failover_pool_transient_5xx_and_network_backoff_recovers_without_polluting_429() {
+    let primary = Arc::new(MockLlmProvider::new("single-tier-5xx"));
+    let tracker = Arc::new(RateLimitTracker::new());
+    let pool = FailoverProviderPool::from_providers(
+        "pool-transient-backoff",
+        vec![primary.clone()],
+        FailoverConfig {
+            cooldown: Duration::from_secs(30),
+            fail_over_on_all_model_errors: false,
+        },
+    )
+    .unwrap()
+    .with_rate_limit_tracker(Arc::clone(&tracker))
+    .with_fail_over_on_tier_rejection(true)
+    .with_rate_limit_backoff(3, Duration::from_millis(5), Duration::from_millis(20));
+
+    // 1. complete(): 504 + 502 recover seamlessly without tripping breaker or incrementing 429.
+    primary.push_error(CoreError::Model(
+        "[transient:504] upstream gateway timeout".to_owned(),
+    ));
+    primary.push_error(CoreError::Model(
+        "[transient:502] bad gateway".to_owned(),
+    ));
+    primary.push_text("ok-after-504");
+    let resp = pool.complete(base_request("m")).await.unwrap();
+    assert_eq!(resp.content, "ok-after-504");
+    assert!(!pool.is_in_cooldown(0));
+    assert_eq!(tracker.total_429(), 0);
+    assert_eq!(tracker.consecutive_429(), 0);
+
+    // 2. stream(): 504 stream-start + premature empty stream recover seamlessly without polluting 429.
+    primary.push_stream_chunks(vec![Err(CoreError::Model(
+        "[transient:504] upstream server error: Web stream error".to_owned(),
+    ))]);
+    primary.push_stream_chunks(vec![]);
+    primary.push_stream_chunks(vec![Ok(LlmStreamChunk::TextDelta(
+        "stream-ok-after-504".to_owned(),
+    ))]);
+    let mut s = pool.stream(base_request("m")).await.unwrap();
+    assert_eq!(
+        s.recv().await.unwrap().unwrap(),
+        LlmStreamChunk::TextDelta("stream-ok-after-504".to_owned())
+    );
+    assert!(!pool.is_in_cooldown(0));
+    assert_eq!(tracker.total_429(), 0);
+
+    // 3. Hard tier auth/billing rejection ([tier:401]) MUST NOT retry in the transient backoff loop.
+    let before_calls = primary.request_count();
+    primary.push_error(CoreError::Model("[tier:401] invalid api key".to_owned()));
+    primary.push_text("must-not-be-reached");
+    let err = pool.complete(base_request("m")).await.unwrap_err();
+    assert!(err.to_string().contains("[transient:exhausted]"));
+    assert_eq!(
+        primary.request_count(),
+        before_calls + 1,
+        "hard [tier:401] must not consume transient backoff retries"
+    );
+    assert!(pool.is_in_cooldown(0));
+}
+
+#[tokio::test]
 async fn rate_limit_tracker_aimd_steps_down_and_recovers_after_clean_window() {
     let tracker = RateLimitTracker::new();
     assert_eq!(tracker.adaptive_concurrency(3), 3);

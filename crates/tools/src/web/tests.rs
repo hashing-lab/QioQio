@@ -976,3 +976,75 @@ async fn web_fetch_fail_fast_timeout_bounds_are_tight_for_offline_sandboxes() {
         t0.elapsed()
     );
 }
+
+#[tokio::test]
+async fn web_fetch_upstream_failure_notes_per_url_scope_when_local_fallback_fails() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up a local stub pretending to be a DeepSeek gateway that fails for this specific URL.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let gw = tokio::spawn(async move {
+        for _ in 0..4 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"message":"upstream target unreachable"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ToolContext::new(
+        SessionId::from_string("sess-per-url-note"),
+        AgentId::from_string("w1"),
+        tmp.path().to_path_buf(),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_API_KEY".to_owned(),
+        "test-key".to_owned(),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_BASE_URL".to_owned(),
+        format!("http://{gw_addr}"),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_PROTOCOL".to_owned(),
+        "anthropic".to_owned(),
+    );
+
+    // Local direct fallback to a reserved non-routable / private test IP is rejected by egress policy,
+    // mirroring hosted sandboxes where public DNS resolves to a blocked private sinkhole IP.
+    let tool = WebFetchTool::new(WebToolsConfig {
+        egress_policy: WebEgressPolicy::GuardedPublic {
+            blocked_domains: Vec::new(),
+            allow_loopback_hosts: Vec::new(),
+        },
+        enable_browser_extension: false,
+        fetch_timeout_secs: 2,
+        ..WebToolsConfig::default()
+    });
+    let out = tool
+        .execute(json!({ "url": "https://nonexistent.invalid/blocked-page" }), &ctx)
+        .await
+        .unwrap();
+    assert!(out.is_error);
+    assert!(
+        out.content.contains("specific to fetching this URL"),
+        "expected per-URL fallback guidance, got: {}",
+        out.content
+    );
+    assert!(
+        out.content.contains("web_search"),
+        "expected web_search fallback hint, got: {}",
+        out.content
+    );
+
+    gw.abort();
+}

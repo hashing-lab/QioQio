@@ -1000,7 +1000,8 @@ impl LlmProvider for FailoverProviderPool {
 
             let mut failures = Vec::new();
             let mut failed_indices: Vec<(usize, bool)> = Vec::new();
-            let mut all_rate_limited = true;
+            let mut all_transient_retryable = true;
+            let mut any_rate_limited = false;
             for idx in candidates {
                 let target = &self.targets[idx];
                 let req = Self::prepare_request(&request, target);
@@ -1017,8 +1018,10 @@ impl LlmProvider for FailoverProviderPool {
                         let rl = is_rate_limit_error(&err);
                         if rl {
                             self.rate_limit_tracker.observe_429();
-                        } else {
-                            all_rate_limited = false;
+                            any_rate_limited = true;
+                        }
+                        if !is_transient_error(&err) {
+                            all_transient_retryable = false;
                         }
                         if !self.should_failover(&err) {
                             return Err(err);
@@ -1029,14 +1032,22 @@ impl LlmProvider for FailoverProviderPool {
                 }
             }
 
-            if all_rate_limited && !failed_indices.is_empty() && retry_attempt < self.rate_limit_max_retries {
+            if all_transient_retryable
+                && !failed_indices.is_empty()
+                && retry_attempt < self.rate_limit_max_retries
+            {
                 let delay = self.rate_limit_backoff_for(retry_attempt);
                 tracing::warn!(
                     pool = %self.pool_id,
                     retry = retry_attempt + 1,
                     max_retries = self.rate_limit_max_retries,
                     delay_ms = delay.as_millis() as u64,
-                    "rate_limit_backoff: retrying complete() after transient 429"
+                    reason = if any_rate_limited {
+                        "429"
+                    } else {
+                        "transient_5xx_or_network"
+                    },
+                    "transient_backoff: retrying complete() after transient upstream failure"
                 );
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -1073,7 +1084,8 @@ impl LlmProvider for FailoverProviderPool {
 
             let mut failures = Vec::new();
             let mut failed_indices: Vec<(usize, bool)> = Vec::new();
-            let mut all_rate_limited = true;
+            let mut all_transient_retryable = true;
+            let mut any_rate_limited = false;
             for idx in candidates {
                 let target = &self.targets[idx];
                 let req = Self::prepare_request(&request, target);
@@ -1118,8 +1130,10 @@ impl LlmProvider for FailoverProviderPool {
                             let rl = is_rate_limit_error(&err);
                             if rl {
                                 self.rate_limit_tracker.observe_429();
-                            } else {
-                                all_rate_limited = false;
+                                any_rate_limited = true;
+                            }
+                            if !is_transient_error(&err) {
+                                all_transient_retryable = false;
                             }
                             if !self.should_failover(&err) {
                                 return Err(err);
@@ -1132,7 +1146,6 @@ impl LlmProvider for FailoverProviderPool {
                                 "[transient:network] {}: stream closed immediately before emitting any chunk",
                                 target.provider.provider_id()
                             ));
-                            all_rate_limited = false;
                             failed_indices.push((idx, false));
                             failures.push(err.to_string());
                         }
@@ -1141,8 +1154,10 @@ impl LlmProvider for FailoverProviderPool {
                         let rl = is_rate_limit_error(&err);
                         if rl {
                             self.rate_limit_tracker.observe_429();
-                        } else {
-                            all_rate_limited = false;
+                            any_rate_limited = true;
+                        }
+                        if !is_transient_error(&err) {
+                            all_transient_retryable = false;
                         }
                         if !self.should_failover(&err) {
                             return Err(err);
@@ -1153,14 +1168,22 @@ impl LlmProvider for FailoverProviderPool {
                 }
             }
 
-            if all_rate_limited && !failed_indices.is_empty() && retry_attempt < self.rate_limit_max_retries {
+            if all_transient_retryable
+                && !failed_indices.is_empty()
+                && retry_attempt < self.rate_limit_max_retries
+            {
                 let delay = self.rate_limit_backoff_for(retry_attempt);
                 tracing::warn!(
                     pool = %self.pool_id,
                     retry = retry_attempt + 1,
                     max_retries = self.rate_limit_max_retries,
                     delay_ms = delay.as_millis() as u64,
-                    "rate_limit_backoff: retrying stream() after transient 429"
+                    reason = if any_rate_limited {
+                        "429"
+                    } else {
+                        "transient_5xx_or_network"
+                    },
+                    "transient_backoff: retrying stream() after transient upstream failure"
                 );
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;

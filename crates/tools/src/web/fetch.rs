@@ -175,6 +175,7 @@ impl Tool for WebFetchTool {
         let mut notes: Vec<String> = Vec::new();
         let mut extracted: Option<FetchedDocument> = None;
         let mut should_escalate_browser = false;
+        let mut upstream_fetch_attempted = false;
 
         // 1. Optional browser-first path for configured dynamic domains / explicit request
         if prefer_browser && self.config.enable_browser_extension {
@@ -194,6 +195,7 @@ impl Tool for WebFetchTool {
 
         // 2. DeepSeek Fetch API when DeepSeek credentials are configured
         if extracted.is_none() && DeepSeekFetchProvider::is_configured(&rt) {
+            upstream_fetch_attempted = true;
             match DeepSeekFetchProvider::fetch(parsed_url.as_str(), &self.config.egress_policy, &rt)
                 .await
             {
@@ -307,11 +309,17 @@ impl Tool for WebFetchTool {
         }
 
         let Some(doc) = extracted else {
-            return Ok(ToolOutput::err(format!(
+            let mut msg = format!(
                 "web_fetch failed for '{}': {}",
                 parsed_url,
                 notes.join("; ")
-            )));
+            );
+            if upstream_fetch_attempted {
+                msg.push_str(
+                    "\nNote: this error is specific to fetching this URL (local direct egress may be restricted in this environment). Upstream web_search and web_fetch for other public hosts (such as alternate mirrors or source repositories) may still succeed; try web_search or a different URL before assuming web lookup is unavailable.",
+                );
+            }
+            return Ok(ToolOutput::err(msg));
         };
 
         let snapshot = write_source_snapshot(
