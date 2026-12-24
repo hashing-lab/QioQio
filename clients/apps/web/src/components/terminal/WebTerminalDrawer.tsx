@@ -12,7 +12,7 @@ import {
   Terminal as TerminalIcon,
   ChevronDown,
 } from "lucide-react";
-import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { parseAnsiSpans } from "./ansiParser";
 
@@ -46,6 +46,7 @@ export function WebTerminalDrawer({
   const [expanded, setExpanded] = useState(false);
   const [cmdDraft, setCmdDraft] = useState("");
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const lastViewport = useRef<{ max: number; height: number } | null>(null);
   const isAdmin = role === "admin";
   const { session } = terminal;
   const openFailure = session.status === "closed" && session.errorCode === "terminal_open_failed" && !!session.error;
@@ -60,12 +61,19 @@ export function WebTerminalDrawer({
     }
   }, [open, isAdmin, threadId, session.status, session.error, compact, terminal]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    lastViewport.current = null;
+  }, [open, threadId]);
+
+  useLayoutEffect(() => {
     const el = viewportRef.current;
-    if (el) {
+    if (!el) return;
+    const previous = lastViewport.current;
+    if (previous === null || Math.min(previous.max, previous.height - el.clientHeight) - el.scrollTop <= 2) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [session.output, open]);
+    lastViewport.current = { max: Math.max(0, el.scrollHeight - el.clientHeight), height: el.scrollHeight };
+  }, [session.output, open, threadId, expanded, compact]);
 
   const spans = useMemo(() => parseAnsiSpans(session.output), [session.output]);
 
@@ -235,6 +243,9 @@ export function WebTerminalDrawer({
         <>
           <div
             ref={viewportRef}
+            onScroll={({ currentTarget: el }) => {
+              lastViewport.current = { max: Math.max(0, el.scrollHeight - el.clientHeight), height: el.scrollHeight };
+            }}
             tabIndex={0}
             onKeyDown={handleKeyCapture}
             className="min-h-0 flex-1 overflow-y-auto bg-[#111419] text-[#E8ECF2] px-3 py-2 font-mono text-[12px] leading-[1.45] whitespace-pre-wrap break-all outline-none focus:ring-1 focus:ring-[#78B4E5]/40 select-text"
