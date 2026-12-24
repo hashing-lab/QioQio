@@ -5,6 +5,7 @@ export interface MarkdownRendererProps {
   markdown: string;
   className?: string;
   interactiveLinks?: boolean;
+  wrapCodeLines?: boolean;
 }
 
 type Block =
@@ -186,7 +187,7 @@ function renderInline(text: string, interactiveLinks: boolean): ReactNode[] {
 }
 
 export function MarkdownRenderer({
-  markdown, className = "", interactiveLinks = true,
+  markdown, className = "", interactiveLinks = true, wrapCodeLines = false,
 }: MarkdownRendererProps) {
   const blocks = parseBlocks(markdown);
 
@@ -197,7 +198,7 @@ export function MarkdownRenderer({
       {blocks.map((block, idx) => {
         switch (block.type) {
           case "code":
-            return <ShikiCodeBlock key={idx} code={block.code} language={block.language} />;
+            return <ShikiCodeBlock key={idx} code={block.code} language={block.language} wrapLines={wrapCodeLines} />;
           case "heading": {
             const Heading = block.tag;
             const cls =

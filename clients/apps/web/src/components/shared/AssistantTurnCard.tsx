@@ -137,7 +137,7 @@ export const AssistantTurnCard = memo(function AssistantTurnCard({
         )}
 
         {item.markdown ? (
-          <MarkdownRenderer markdown={item.markdown} className="[overflow-wrap:anywhere]" />
+          <MarkdownRenderer wrapCodeLines markdown={item.markdown} className="[overflow-wrap:anywhere]" />
         ) : (
           item.is_streaming && (
             <div className="text-[var(--qio-font-sm)] text-[var(--qio-muted)] italic">

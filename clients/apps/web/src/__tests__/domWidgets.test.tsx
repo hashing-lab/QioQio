@@ -112,3 +112,13 @@ it("keeps a diff file status and exposes the exact path when its title is trunca
   expect(screen.getByText("-1")).toBeVisible();
   expect(screen.getByRole("region", { name: `Diff for ${path}` })).toBeVisible();
 });
+
+it("wraps fenced code only when the caller opts in", () => {
+  const markdown = "```\n" + "abcdef".repeat(80) + "\n下一行\n```";
+  const view = render(<MarkdownRenderer markdown={markdown} wrapCodeLines />);
+  const cell = () => screen.getByText("abcdef".repeat(80));
+  expect(cell()).toHaveClass("whitespace-pre-wrap");
+  expect(screen.getAllByRole("row")).toHaveLength(2);
+  view.rerender(<MarkdownRenderer markdown={markdown} />);
+  expect(cell()).toHaveClass("whitespace-pre");
+});

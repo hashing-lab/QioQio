@@ -8,6 +8,7 @@ export interface ShikiCodeBlockProps {
   code: string;
   language?: string;
   showLineNumbers?: boolean;
+  wrapLines?: boolean;
   maxHeightPx?: number;
   viewportMaxHeight?: string;
   horizontalScroll?: { left: number };
@@ -59,6 +60,7 @@ export function ShikiCodeBlock({
   code,
   language,
   showLineNumbers = true,
+  wrapLines = false,
   maxHeightPx,
   viewportMaxHeight,
   horizontalScroll,
@@ -134,7 +136,7 @@ export function ShikiCodeBlock({
                       {idx + 1}
                     </td>
                   )}
-                  <td className="whitespace-pre text-[var(--qio-text)]">
+                  <td className={`text-[var(--qio-text)] ${wrapLines ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"}`}>
                     {lineTokens
                       ? lineTokens.map((tok, tIdx) => (
                           <span key={tIdx} style={tok.color ? { color: tok.color } : undefined}>
