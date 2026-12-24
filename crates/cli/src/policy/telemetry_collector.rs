@@ -14,6 +14,7 @@ use qioqio_core::{
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
 use qioqio_plugins::m14_frontier_ledger::{FrontierMatrix, load_frontier_summary};
+use qioqio_plugins::m17_radix_control::RadixControlPlugin;
 use qioqio_profiles::ProfileConfig;
 use serde_json::Value;
 
@@ -37,6 +38,7 @@ pub struct HarnessTelemetryCollector {
     blackboard: Arc<dyn BlackboardStore>,
     event_log: Arc<dyn EventLog>,
     progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
+    radix_control: RwLock<Option<Arc<RadixControlPlugin>>>,
     active_masks: SharedActiveMasks,
     shared_guards: RwLock<Arc<RwLock<Vec<Arc<PrefixStabilityGuard>>>>>,
     sandbox_mode: RwLock<String>,
@@ -72,6 +74,7 @@ impl HarnessTelemetryCollector {
             blackboard,
             event_log,
             progressive_skills,
+            radix_control: RwLock::new(None),
             active_masks,
             shared_guards: RwLock::new(Arc::new(RwLock::new(Vec::new()))),
             sandbox_mode: RwLock::new(initial_sandbox),
@@ -79,6 +82,17 @@ impl HarnessTelemetryCollector {
             work_mode: RwLock::new("act".to_owned()),
             active_role: RwLock::new(initial_role),
             last_snapshot: RwLock::new(None),
+        }
+    }
+
+    pub fn with_radix_control(self, plugin: Arc<RadixControlPlugin>) -> Self {
+        self.set_radix_control(Some(plugin));
+        self
+    }
+
+    pub fn set_radix_control(&self, plugin: Option<Arc<RadixControlPlugin>>) {
+        if let Ok(mut g) = self.radix_control.write() {
+            *g = plugin;
         }
     }
 
@@ -225,6 +239,24 @@ impl HarnessTelemetryCollector {
                     next_priority_target,
                 }),
             )
+        } else if let Some(radix) = self.radix_control.read().ok().and_then(|g| g.clone()) {
+            let snap = radix.hud_snapshot();
+            if snap.total > 0 || snap.verified_goals > 0 {
+                (
+                    Some(format!("{}/{}", snap.covered, snap.total)),
+                    Some(FrontierHudProgress {
+                        covered: snap.covered,
+                        total: snap.total,
+                        uncovered_high_priority: snap.uncovered_high_priority,
+                        reopen_candidates: snap.reopen_candidates,
+                        expandable_scoped_tried: 0,
+                        wave_phase: Some(snap.stage.as_str().to_owned()),
+                        next_priority_target: snap.next_priority_target,
+                    }),
+                )
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
         };
@@ -724,5 +756,51 @@ impl HarnessTelemetryCollector {
             Some(raw_bytes.saturating_sub(output.content.len() as u64))
         }).fold(0u64, u64::saturating_add);
         (user_asst, tool_io, msg_count, spill_saved_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::{InMemoryBlackboardStore, InMemoryEventLog};
+    use qioqio_plugins::m17_radix_control::RadixControlConfig;
+
+    #[tokio::test]
+    async fn collect_projects_m17_radix_frontier_progress_when_m14_empty() {
+        let mut profile = ProfileConfig::default();
+        profile.plugins.enabled.push("m17_radix_control".to_owned());
+        let reg = Arc::new(RwLock::new(ToolRegistry::new()));
+        let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
+        let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+        let m17 = Arc::new(RadixControlPlugin::new(RadixControlConfig::default()));
+        m17.shared_state().write_state(|s| {
+            s.upsert_frontier("http://10.0.0.2/admin", "method:GET", 90, 1000);
+        });
+        let collector = HarnessTelemetryCollector::new(
+            profile,
+            PathBuf::from("."),
+            SessionId::new(),
+            reg,
+            bb,
+            log,
+            None,
+            Arc::new(RwLock::new(BTreeMap::new())),
+        )
+        .with_radix_control(m17);
+
+        let snap = collector.collect(None).await;
+        assert_eq!(snap.modules.frontier.as_deref(), Some("0/1"));
+        let fp = snap
+            .modules
+            .frontier_progress
+            .expect("radix frontier_progress");
+        assert_eq!(fp.covered, 0);
+        assert_eq!(fp.total, 1);
+        assert_eq!(fp.uncovered_high_priority, 1);
+        assert_eq!(fp.wave_phase.as_deref(), Some("stage1_fast"));
+        assert_eq!(
+            fp.next_priority_target.as_deref(),
+            Some("http://10.0.0.2/admin [method:GET]")
+        );
     }
 }

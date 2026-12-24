@@ -1,0 +1,262 @@
+//! Layer-2 async short-window non-reasoning semantic mapper for `m17_radix_control`.
+//!
+//! Runs out-of-band via `tokio::spawn` strictly on longer runs (`elapsed >= 60s` or
+//! `total_steps >= 10` with `unmapped_steps >= 6`), parses strict JSON deltas into
+//! typed `RadixState` structures, and silently degrades on error/timeout.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use qioqio_core::{ChatMessage, LlmProvider, LlmRequest, ReasoningEffort};
+use serde::Deserialize;
+
+use super::RadixControlConfig;
+use super::observer::clip_chars;
+use super::state::{IdentityScope, RadixSharedState};
+
+struct InFlightResetGuard {
+    flag: Arc<RadixSharedState>,
+}
+
+impl Drop for InFlightResetGuard {
+    fn drop(&mut self) {
+        self.flag.mapper_in_flight.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SurfaceDeltaItem {
+    Plain(String),
+    Structured {
+        surface: String,
+        #[serde(default = "default_condition")]
+        condition: String,
+        #[serde(default = "default_priority")]
+        priority: u8,
+    },
+}
+
+fn default_condition() -> String {
+    "semantic".to_owned()
+}
+
+fn default_priority() -> u8 {
+    80
+}
+
+#[derive(Debug, Deserialize)]
+struct IdentityDeltaItem {
+    id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default = "default_identity_kind")]
+    kind: String,
+}
+
+fn default_identity_kind() -> String {
+    "discovered".to_owned()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MapperDelta {
+    #[serde(default)]
+    surfaces: Vec<SurfaceDeltaItem>,
+    #[serde(default)]
+    identities: Vec<IdentityDeltaItem>,
+    #[serde(default)]
+    pivot_hosts: Vec<String>,
+    #[serde(default)]
+    reopen_surfaces: Vec<String>,
+    #[serde(default)]
+    raw_evidence_refs: Vec<String>,
+}
+
+pub fn should_trigger_mapper(config: &RadixControlConfig, shared: &RadixSharedState) -> bool {
+    if !config.mapper_enabled {
+        return false;
+    }
+    if shared.mapper_in_flight.load(Ordering::Acquire) {
+        return false;
+    }
+    let unmapped = shared.unmapped_steps.load(Ordering::Acquire);
+    if unmapped < config.mapper_interval_steps.max(1) {
+        return false;
+    }
+    let now_ms = shared.now_ms();
+    shared.read_state(|s| {
+        let elapsed_secs = now_ms.saturating_sub(s.telemetry.started_at_ms) / 1000;
+        elapsed_secs >= config.mapper_min_elapsed_secs
+            || s.telemetry.total_steps >= config.mapper_min_steps
+    })
+}
+
+pub fn maybe_spawn_mapper(
+    config: &RadixControlConfig,
+    shared: &Arc<RadixSharedState>,
+    mapper_llm: Option<&Arc<dyn LlmProvider>>,
+    mapper_model: Option<&str>,
+) {
+    let Some(llm) = mapper_llm else {
+        return;
+    };
+    if !should_trigger_mapper(config, shared) {
+        return;
+    }
+    if shared
+        .mapper_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    shared.unmapped_steps.store(0, Ordering::Release);
+
+    let prompt = build_mapper_prompt(shared, config.mapper_max_input_chars);
+    let model = mapper_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("deepseek-flash")
+        .to_owned();
+    let shared_cloned = Arc::clone(shared);
+    let llm_cloned = Arc::clone(llm);
+
+    tokio::spawn(async move {
+        let _guard = InFlightResetGuard {
+            flag: Arc::clone(&shared_cloned),
+        };
+        let req = LlmRequest {
+            model,
+            static_system_prefix: MAPPER_SYSTEM_PROMPT.to_owned(),
+            messages: vec![ChatMessage::user(prompt)],
+            tools: Vec::new(),
+            visible_tool_mask: None,
+            reasoning_effort: Some(ReasoningEffort::Zero),
+            cache_hint: None,
+            temperature: Some(0.0),
+            max_tokens: Some(1024),
+            timeout_ms: Some(15_000),
+        };
+
+        let Ok(resp) = llm_cloned.complete(req).await else {
+            return;
+        };
+        let Some(delta) = parse_mapper_delta(&resp.content) else {
+            return;
+        };
+        apply_mapper_delta(&shared_cloned, delta);
+    });
+}
+
+const MAPPER_SYSTEM_PROMPT: &str = "\
+You are a strictly structured state-mapping sidecar. Extract ONLY factual newly discovered \
+surfaces, identity scopes/credentials, pivot hosts, and surfaces that merit reopening from the \
+provided evidence slices. Output valid JSON ONLY matching:\n\
+{\"surfaces\":[],\"identities\":[{\"id\":\"\",\"label\":\"\",\"kind\":\"\"}],\
+\"pivot_hosts\":[],\"reopen_surfaces\":[],\"raw_evidence_refs\":[]}\n\
+Never output prose explanations or negative impossibility claims.";
+
+fn build_mapper_prompt(shared: &RadixSharedState, max_chars: usize) -> String {
+    let mut out = String::new();
+    let slices = shared.recent_slices();
+    shared.read_state(|s| {
+        let id_list: Vec<&str> = s.identities.iter().map(|i| i.id.as_str()).collect();
+        let _ = writeln!(out, "Known identities: {}", id_list.join(", "));
+        let _ = writeln!(out, "Current open frontier (top 12):");
+        for entry in s.prioritized_open_frontier(12) {
+            let _ = writeln!(
+                out,
+                "- {} [{}] prio={} status={:?}",
+                entry.surface, entry.condition, entry.priority, entry.status
+            );
+        }
+    });
+    out.push_str("\nRecent raw evidence slices:\n");
+    for slice in slices {
+        let _ = writeln!(out, "{slice}");
+    }
+    clip_chars(&out, max_chars.max(512))
+}
+
+pub fn strip_json_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_mapper_delta(raw: &str) -> Option<MapperDelta> {
+    let cleaned = strip_json_fences(raw);
+    if cleaned.is_empty() || !cleaned.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<MapperDelta>(cleaned).ok()
+}
+
+fn apply_mapper_delta(shared: &RadixSharedState, delta: MapperDelta) {
+    let now_ms = shared.now_ms();
+    let changed = shared.write_state(|state| {
+        let step = state.telemetry.total_steps;
+        let mut any = false;
+
+        for ident in delta.identities {
+            if ident.id.trim().is_empty() {
+                continue;
+            }
+            let label = if ident.label.trim().is_empty() {
+                ident.id.clone()
+            } else {
+                ident.label
+            };
+            any |= state.register_identity(
+                IdentityScope {
+                    id: ident.id,
+                    label,
+                    kind: ident.kind,
+                    discovered_at_step: step,
+                },
+                now_ms,
+            );
+        }
+
+        for surf in delta.surfaces {
+            match surf {
+                SurfaceDeltaItem::Plain(s) => {
+                    any |= state.upsert_frontier(&s, "semantic", 80, now_ms);
+                }
+                SurfaceDeltaItem::Structured {
+                    surface,
+                    condition,
+                    priority,
+                } => {
+                    any |= state.upsert_frontier(&surface, &condition, priority, now_ms);
+                }
+            }
+        }
+
+        for host in delta.pivot_hosts {
+            any |= state.upsert_frontier(&host, "pivot:host", 85, now_ms);
+        }
+
+        for reopen in delta.reopen_surfaces {
+            any |= state.reopen_surface(&reopen, 92, now_ms);
+        }
+
+        for ev_ref in delta.raw_evidence_refs {
+            let trimmed = ev_ref.trim();
+            if !trimmed.is_empty() {
+                any |= state.record_verified_asset(trimmed, now_ms);
+            }
+        }
+        any
+    });
+
+    if changed {
+        shared.persist();
+    }
+}

@@ -673,7 +673,7 @@ mod tests {
     fn catalog_matches_known_plugin_ids_one_to_one() {
         let catalog_ids: Vec<&str> = HOT_PLUG_MODULES.iter().map(|m| m.id).collect();
         assert_eq!(catalog_ids, qioqio_profiles::KNOWN_PLUGIN_IDS);
-        assert_eq!(HOT_PLUG_MODULES.len(), 16);
+        assert_eq!(HOT_PLUG_MODULES.len(), 17);
     }
 
     #[test]

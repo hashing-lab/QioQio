@@ -94,10 +94,29 @@ impl ProfileConfig {
             .enabled
             .iter()
             .any(|id| id == "m14_frontier_ledger");
+        let m17_enabled = self
+            .plugins
+            .enabled
+            .iter()
+            .any(|id| id == "m17_radix_control");
         if m04_enabled && m14_enabled {
             return Err(ProfileError::validation(
                 "plugins.enabled",
                 "m04_state_blackboard and m14_frontier_ledger are physically isolated and cannot both be enabled on the same profile layer",
+            ));
+        }
+        if m14_enabled && m17_enabled {
+            return Err(ProfileError::validation(
+                "plugins.enabled",
+                "m14_frontier_ledger and m17_radix_control are mutually exclusive and cannot both be enabled on the same profile",
+            ));
+        }
+        if let Some(m17) = &self.plugins.config.m17_radix_control
+            && m17.max_nudge_chars < 256
+        {
+            return Err(ProfileError::validation(
+                "plugins.config.m17_radix_control.max_nudge_chars",
+                "max_nudge_chars must be >= 256",
             ));
         }
 
@@ -417,5 +436,27 @@ mod tests {
 
         profile.plugins.config.m05_context_hygiene.compaction_trigger_pct = 65;
         profile.validate().unwrap();
+    }
+
+    #[test]
+    fn m17_radix_control_rejects_m14_coexistence_and_small_nudge_budget() {
+        let mut profile = ProfileConfig::default();
+        profile.plugins.enabled.push("m14_frontier_ledger".to_owned());
+        profile.plugins.enabled.push("m17_radix_control".to_owned());
+        profile.plugins.enabled.retain(|id| id != "m04_state_blackboard");
+        let err = profile.validate().unwrap_err();
+        assert!(err.to_string().contains("m17_radix_control"));
+
+        let mut valid = ProfileConfig::default();
+        valid.plugins.enabled.push("m17_radix_control".to_owned());
+        valid.plugins.config.m17_radix_control = Some(super::super::M17RadixControlConfig {
+            max_nudge_chars: 128,
+            ..Default::default()
+        });
+        let nudge_err = valid.validate().unwrap_err();
+        assert!(nudge_err.to_string().contains("max_nudge_chars"));
+
+        valid.plugins.config.m17_radix_control.as_mut().unwrap().max_nudge_chars = 256;
+        valid.validate().unwrap();
     }
 }

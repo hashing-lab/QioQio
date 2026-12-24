@@ -17,6 +17,7 @@ pub mod m13_output_compressor;
 pub mod m14_frontier_ledger;
 pub mod m15_fact_cloud;
 pub mod m16_asset_space;
+pub mod m17_radix_control;
 pub mod state_bridge;
 pub mod storage_quota;
 
@@ -106,6 +107,12 @@ pub use m14_frontier_ledger::{
 };
 pub use m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig, PLUGIN_ID as M15_PLUGIN_ID};
 pub use m16_asset_space::{AssetSpaceConfig, AssetSpacePlugin, PLUGIN_ID as M16_PLUGIN_ID};
+pub use m17_radix_control::{
+    AdvisorHypothesis, ConditionDim, ExtractorMode, FrontierEntry, FrontierStatus, IdentityScope,
+    OutcomeClass, PLUGIN_ID as M17_PLUGIN_ID, ProgressTelemetry, RADIX_STATE_SCHEMA_VERSION,
+    RadixControlConfig, RadixControlPlugin, RadixHudSnapshot, RadixSharedState, RadixStage,
+    RadixState, ScopedObservation, SurfaceKey,
+};
 pub use state_bridge::{
     BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,
     InFlightLlmGuard, InFlightToolGuard, LivenessObservingSession, LivenessSnapshot,

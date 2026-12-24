@@ -79,6 +79,22 @@ pub(crate) fn make_agent_task(
     if skip_stop_critic {
         metadata.insert("skip_stop_critic".to_owned(), json!(true));
     }
+    if !cfg!(test)
+        && let Ok(raw) = std::env::var("QIOQIO_RADIX_TARGET_GOALS")
+        && let Ok(parsed) = raw.trim().parse::<u64>()
+        && parsed > 0
+    {
+        metadata.insert("target_flags".to_owned(), json!(parsed));
+    } else if profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m17_radix_control")
+        && let Some(m17) = &profile.plugins.config.m17_radix_control
+        && m17.target_goals > 0
+    {
+        metadata.insert("target_flags".to_owned(), json!(m17.target_goals));
+    }
 
     AgentTask {
         task_id: TaskId::new(),
@@ -364,6 +380,11 @@ pub(super) async fn exec_run_inner(
         .effective_enabled()
         .iter()
         .any(|id| id == "m14_frontier_ledger");
+    let m17_enabled = profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m17_radix_control");
     let bb_backend = if m14_enabled {
         profile.plugins.config.m14_frontier_ledger.backend
     } else {
@@ -657,8 +678,17 @@ pub(super) async fn exec_run_inner(
         "QIOQIO_BLACKBOARD_PATH".to_owned(),
         bb_path.display().to_string(),
     );
-    if m14_enabled {
-        let raw_sink = session_dir.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME);
+    if m14_enabled || m17_enabled {
+        let raw_sink = if !m14_enabled {
+            std::env::var_os(qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    session_dir.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME)
+                })
+        } else {
+            session_dir.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME)
+        };
         let sink_path = if raw_sink.is_relative() {
             std::env::current_dir()?.join(raw_sink)
         } else {
@@ -668,6 +698,8 @@ pub(super) async fn exec_run_inner(
             qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR.to_owned(),
             sink_path.display().to_string(),
         );
+    }
+    if m14_enabled {
         let env_artifacts =
             std::env::var(qioqio_plugins::m14_frontier_ledger::ARTIFACTS_DIR_ENV_VAR).ok();
         let raw_artifacts =
@@ -694,6 +726,21 @@ pub(super) async fn exec_run_inner(
                 raw_shared.trim().to_owned(),
             );
         }
+    }
+    if m17_enabled {
+        let raw_state = std::env::var_os("QIOQIO_RADIX_STATE_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| session_dir.join("radix_state.json"));
+        let state_path = if raw_state.is_relative() {
+            std::env::current_dir()?.join(raw_state)
+        } else {
+            raw_state
+        };
+        base_env.insert(
+            "QIOQIO_RADIX_STATE_PATH".to_owned(),
+            state_path.display().to_string(),
+        );
     }
 
     let mut base_ctx = ExecutionContext {

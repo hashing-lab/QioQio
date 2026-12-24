@@ -926,6 +926,62 @@ pub fn resolve_named_tier_env_llm_chain(tier: &str) -> Option<EnvLlmChainSpec> {
     resolve_named_tier_env_llm_chain_with(tier, |k| std::env::var(k).ok())
 }
 
+/// Resolves the async strategic advisor LLM chain for `m17_radix_control` from
+/// `QIOQIO_RADIX_ADVISOR_*`, falling back to `resolve_named_tier_env_llm_chain_with("frontier", ...)`.
+pub fn resolve_radix_advisor_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let base_chain = resolve_env_llm_chain_with(&get_env);
+    resolve_named_tier_chain_for_prefix(
+        &get_env,
+        "radix-advisor",
+        "QIOQIO_RADIX_ADVISOR",
+        "QIOQIO_RADIX_ADVISOR",
+        base_chain.as_ref(),
+    )
+    .or_else(|| resolve_named_tier_env_llm_chain_with("frontier", get_env))
+}
+
+pub fn resolve_radix_advisor_env_llm_chain() -> Option<EnvLlmChainSpec> {
+    if cfg!(test) {
+        return None;
+    }
+    resolve_radix_advisor_env_llm_chain_with(|k| std::env::var(k).ok())
+}
+
+/// Resolves the Layer-2 semantic mapper LLM chain for `m17_radix_control` from
+/// `QIOQIO_RADIX_MAPPER_LLM_*` or shorthand `QIOQIO_RADIX_MAPPER_MODEL`, falling
+/// back to the primary `QIOQIO_LLM_*` chain.
+pub fn resolve_radix_mapper_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let base_chain = resolve_env_llm_chain_with(&get_env);
+    resolve_named_tier_chain_for_prefix(
+        &get_env,
+        "radix-mapper",
+        "QIOQIO_RADIX_MAPPER_LLM",
+        "QIOQIO_RADIX_MAPPER_LLM",
+        base_chain.as_ref(),
+    )
+    .or_else(|| {
+        resolve_named_tier_chain_for_prefix(
+            &get_env,
+            "radix-mapper",
+            "QIOQIO_RADIX_MAPPER",
+            "QIOQIO_RADIX_MAPPER",
+            base_chain.as_ref(),
+        )
+    })
+    .or(base_chain)
+}
+
+pub fn resolve_radix_mapper_env_llm_chain() -> Option<EnvLlmChainSpec> {
+    if cfg!(test) {
+        return None;
+    }
+    resolve_radix_mapper_env_llm_chain_with(|k| std::env::var(k).ok())
+}
+
 pub fn collect_env_llm_chain_secrets_with(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
@@ -944,6 +1000,8 @@ pub fn collect_env_llm_chain_secrets_with(
         resolve_named_tier_env_llm_chain_with("fast", &get_env),
         resolve_named_tier_env_llm_chain_with("default", &get_env),
         resolve_named_tier_env_llm_chain_with("frontier", &get_env),
+        resolve_radix_advisor_env_llm_chain_with(&get_env),
+        resolve_radix_mapper_env_llm_chain_with(&get_env),
     ]
     .into_iter()
     .flatten()
@@ -962,6 +1020,9 @@ pub fn collect_env_llm_chain_secrets_with(
         "QIOQIO_TIER_FAST_LLM",
         "QIOQIO_TIER_DEFAULT_LLM",
         "QIOQIO_TIER_FRONTIER_LLM",
+        "QIOQIO_RADIX_ADVISOR",
+        "QIOQIO_RADIX_MAPPER_LLM",
+        "QIOQIO_RADIX_MAPPER",
         "TSEC_ELITE_LLM",
         "TSEC_FAST_LLM",
     ] {
@@ -1761,5 +1822,38 @@ mod tests {
             ])),
             5
         );
+    }
+
+    #[test]
+    fn resolves_radix_advisor_and_mapper_chains_and_collects_secrets() {
+        let env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://primary.local/anthropic"),
+            ("QIOQIO_LLM_MODEL", "glm-5.3"),
+            ("QIOQIO_LLM_KEY", "sk-primary-1111"),
+            ("QIOQIO_TIER_FRONTIER_LLM_MODEL", "frontier-fallback"),
+            ("QIOQIO_RADIX_ADVISOR_URL", "https://advisor.local/v1"),
+            ("QIOQIO_RADIX_ADVISOR_MODEL", "glm-5.3-advisor"),
+            ("QIOQIO_RADIX_ADVISOR_KEY", "sk-advisor-secret-2222"),
+            ("QIOQIO_RADIX_ADVISOR_PROTOCOL", "openai"),
+            ("QIOQIO_RADIX_MAPPER_MODEL", "deepseek-flash"),
+            ("QIOQIO_RADIX_MAPPER_LLM_KEY", "sk-mapper-secret-3333"),
+        ]);
+
+        let advisor = resolve_radix_advisor_env_llm_chain_with(&env).expect("advisor resolves");
+        assert_eq!(advisor.primary().model, "glm-5.3-advisor");
+        assert_eq!(advisor.primary().protocol, EnvLlmProtocol::OpenAi);
+        assert_eq!(
+            advisor.primary().api_key.as_deref(),
+            Some("sk-advisor-secret-2222")
+        );
+
+        let mapper = resolve_radix_mapper_env_llm_chain_with(&env).expect("mapper resolves");
+        assert_eq!(mapper.primary().model, "deepseek-flash");
+        assert_eq!(mapper.primary().url, "https://primary.local/anthropic");
+        assert_eq!(mapper.primary().api_key.as_deref(), Some("sk-primary-1111"));
+
+        let secrets = collect_env_llm_chain_secrets_with(&env);
+        assert!(secrets.contains(&"sk-advisor-secret-2222".to_owned()));
+        assert!(secrets.contains(&"sk-mapper-secret-3333".to_owned()));
     }
 }

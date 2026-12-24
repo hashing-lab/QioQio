@@ -107,6 +107,7 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
     "cyber-arena",
     "cyber-commander",
     "cyber-container",
+    "cyber-radix",
     "cyber-session",
     "deep-research",
     "openfact-curator",
@@ -511,4 +512,146 @@ async fn general_profiles_mount_isolated_engineering_ops_and_native_guards() {
             "{scenario} must keep browser_research disabled"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor() {
+    let tmp = InvarianceTempDir::new("cyber_radix");
+    let (profile, assembled) = assemble_cyber_scenario("cyber-radix", tmp.path());
+
+    assert_eq!(profile.profile_name, "cyber-radix");
+    assert_eq!(profile.scenario.id, "cyber");
+    assert_eq!(profile.scenario.driver, qioqio_profiles::DriverKind::Session);
+    assert!(!profile.model.harness_hud_enabled);
+
+    let enabled = profile.plugins.effective_enabled();
+    assert!(enabled.iter().any(|id| id == "m17_radix_control"));
+    assert!(!enabled.iter().any(|id| id == "m14_frontier_ledger"));
+
+    let m17 = assembled
+        .radix_control
+        .as_ref()
+        .expect("cyber-radix must mount m17_radix_control");
+    assert_eq!(
+        m17.config().extractor_mode,
+        qioqio_plugins::m17_radix_control::ExtractorMode::Cyber
+    );
+
+    assert!(
+        profile.model.model_overrides.iter().any(|ov| {
+            ov.model_pattern == "*"
+                && ov
+                    .reasoning_guard
+                    .as_ref()
+                    .and_then(|g| g.supervisor.as_ref())
+                    .and_then(|s| s.enabled)
+                    == Some(false)
+        }),
+        "cyber-radix must keep reasoning_guard.supervisor.enabled = false"
+    );
+
+    let specs = assembled.tool_registry.read().unwrap().all_specs();
+    let names: BTreeSet<String> = specs.iter().map(|s| s.name.clone()).collect();
+    for required in [
+        "audited_rg",
+        "bash_pty",
+        "edit",
+        "glob",
+        "ls",
+        "mux_session",
+        "read",
+        "skill_load",
+        "spawn_subagent",
+        "steer_subagent",
+        "wait_subagent",
+        "web_fetch",
+        "web_search",
+        "write",
+    ] {
+        assert!(names.contains(required), "cyber-radix must expose {required}");
+    }
+    for forbidden in [
+        "pump_frontier_wave",
+        "frontier_upsert",
+        "frontier_record_result",
+        "frontier_record_evidence",
+        "frontier_register_invariant",
+        "seed_code_surfaces",
+        "browser_research",
+        "todo",
+        "update_plan",
+        "schedule",
+        "screenshot",
+    ] {
+        assert!(
+            !names.contains(forbidden),
+            "cyber-radix must not expose {forbidden}"
+        );
+    }
+
+    let orch = assembled
+        .orchestrator
+        .as_ref()
+        .expect("cyber-radix must mount m11_multi_agent_orchestrator");
+    assert_eq!(orch.runtime_options().max_subagent_depth, 2);
+    assert_eq!(orch.runtime_options().max_concurrent_child_subagents, 3);
+
+    // With a mock LLM provider, NativeSubagentRuntime is constructed and inherits M17.
+    let profiles_dir = resolve_profiles_dir(None);
+    let mock_script = Arc::new(crate::mock_script::ScriptedMockLlm::from_script(
+        "mock",
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "turns": []
+        }))
+        .unwrap(),
+    ));
+    let log = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let exec_reg = Arc::new(ExecutorRegistry::new());
+    let hitl = Arc::new(StdinHitlApprover);
+    let radix_profile =
+        load_effective_profile(&profiles_dir, None, Some("cyber-radix"), &[], None)
+            .expect("load cyber-radix");
+    let assembled_with_mock = assemble_plugins_and_tools_with_handles(
+        &radix_profile,
+        tmp.path(),
+        session,
+        bb,
+        None,
+        None,
+        exec_reg,
+        Some(&mock_script),
+        None,
+        Vec::new(),
+        None,
+        hitl,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("assemble cyber-radix with mock");
+    let rt = assembled_with_mock
+        .orchestrator
+        .as_ref()
+        .unwrap()
+        .runtime_options()
+        .native_runtime
+        .as_ref()
+        .expect("cyber-radix must build NativeSubagentRuntime when LLM available");
+    assert!(
+        rt.base_plugins
+            .iter()
+            .any(|p| p.metadata().id == qioqio_plugins::M17_PLUGIN_ID),
+        "m17_radix_control must propagate into NativeSubagentRuntime::base_plugins"
+    );
 }

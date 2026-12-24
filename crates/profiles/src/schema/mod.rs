@@ -27,7 +27,8 @@ pub use plugins::{
     M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
     M13OutputCompressorConfig, M14FrontierLedgerConfig, M15FactCloudConfig, M16AssetSpaceConfig,
-    PluginConfigs, PluginsConfig, SurfaceCanonicalizationMode, WebResearchToolsConfig,
+    M17RadixControlConfig, PluginConfigs, PluginsConfig, RadixExtractorMode,
+    SurfaceCanonicalizationMode, WebResearchToolsConfig,
 };
 pub use safety_sandbox::{BudgetProfileConfig, SafetyConfig, SandboxConfig};
 
@@ -50,6 +51,7 @@ pub const KNOWN_PLUGIN_IDS: &[&str] = &[
     "m14_frontier_ledger",
     "m15_fact_cloud",
     "m16_asset_space",
+    "m17_radix_control",
 ];
 
 pub const SCAFFOLD_PLUGIN_IDS: &[&str] = &["m12_temporary_scaffolds"];

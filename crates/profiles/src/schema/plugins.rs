@@ -35,6 +35,7 @@ impl Default for PluginsConfig {
                     id != "m14_frontier_ledger"
                         && id != "m15_fact_cloud"
                         && id != "m16_asset_space"
+                        && id != "m17_radix_control"
                 })
                 .map(|id| (*id).to_owned())
                 .collect(),
@@ -162,6 +163,8 @@ pub struct PluginConfigs {
     pub m15_fact_cloud: M15FactCloudConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m16_asset_space: Option<M16AssetSpaceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m17_radix_control: Option<M17RadixControlConfig>,
     #[serde(default)]
     pub web_research: WebResearchToolsConfig,
 }
@@ -1068,6 +1071,67 @@ impl Default for M16AssetSpaceConfig {
             allow_agent_writes: true,
             max_blob_bytes: None,
             allowed_external_roots: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadixExtractorMode {
+    #[default]
+    Generic,
+    Cyber,
+}
+
+/// Configuration for `M17` (`m17_radix_control`): Cybernetic Radix Control & Active SLAM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M17RadixControlConfig {
+    pub extractor_mode: RadixExtractorMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_path: Option<String>,
+    pub target_goals: usize,
+    pub initial_verified_goals: usize,
+    pub mapper_enabled: bool,
+    pub mapper_min_elapsed_secs: u64,
+    pub mapper_min_steps: usize,
+    pub mapper_interval_steps: usize,
+    pub mapper_max_input_chars: usize,
+    pub stagnation_steps_nudge: usize,
+    pub stage2_trigger_secs_single: u64,
+    pub stage2_trigger_secs_multi: u64,
+    pub yield_stagnation_secs_single: u64,
+    pub yield_stagnation_secs_multi: u64,
+    pub advisor_cooldown_secs: u64,
+    pub max_advisor_calls_per_stage: u32,
+    pub max_stop_retries: usize,
+    pub max_nudge_chars: usize,
+}
+
+impl Default for M17RadixControlConfig {
+    fn default() -> Self {
+        Self {
+            extractor_mode: RadixExtractorMode::Generic,
+            state_path: None,
+            sink_path: None,
+            target_goals: 1,
+            initial_verified_goals: 0,
+            mapper_enabled: true,
+            mapper_min_elapsed_secs: 60,
+            mapper_min_steps: 10,
+            mapper_interval_steps: 6,
+            mapper_max_input_chars: 12_000,
+            stagnation_steps_nudge: 5,
+            stage2_trigger_secs_single: 240,
+            stage2_trigger_secs_multi: 360,
+            yield_stagnation_secs_single: 660,
+            yield_stagnation_secs_multi: 1140,
+            advisor_cooldown_secs: 240,
+            max_advisor_calls_per_stage: 2,
+            max_stop_retries: 3,
+            max_nudge_chars: 1_500,
         }
     }
 }

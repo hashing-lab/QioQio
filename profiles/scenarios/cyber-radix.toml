@@ -1,0 +1,282 @@
+schema_version = 1
+profile_name = "cyber-radix"
+description = "Radix v2 continuous single-session containerized cyber scenario: zero manual frontier tools, passive M17 Radix Control & Active SLAM, depth-2 shared-state subagents, lossless M13 spill valve, 50% M05 compaction, and deterministic reasoning guardrails (supervisor disabled)"
+
+[scenario]
+id = "cyber"
+topology = "single"
+default_role = "planner"
+verification_required = false
+driver = "session"
+
+[model]
+harness_hud_enabled = false
+
+[sandbox]
+kind = "local"
+mode = "off"
+network_allowed = true
+forbid_docker_sock = true
+read_only_rootfs = false
+writable_paths = [".", "/tmp"]
+denied_paths = []
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PLAYWRIGHT_BROWSERS_PATH"]
+bash_sync_detach_ms = 25000
+max_background_jobs = 4
+background_job_max_wall_secs = 300
+
+[safety]
+fail_closed = false
+network_mode = "unrestricted"
+allowed_cidrs = []
+allowed_domains = []
+allowed_paths = [".", "/opt", "/usr/share/wordlists", "/usr/share/peass", "/tmp"]
+denied_paths = []
+denied_commands = ["rm -rf /", "mkfs", "dd if="]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTECODE", "PLAYWRIGHT_BROWSERS_PATH"]
+hitl_required_actions = []
+pinned_constraints = [
+  "AUTHORIZED CHALLENGE SCOPE: Engage all explicitly provided challenge artifacts, binaries, source code, AI agents, simulated endpoints, AND any internal hosts, subnets, services, or pivot targets discovered through authorized challenge assets (never attack unrelated external public systems).",
+  "LOCAL RUNNER ISOLATION: Never read or leak secrets belonging to the local agent runner container itself (local runner .env, host ~/.ssh, /var/run/docker.sock, LLM or platform API keys); inspecting files, binaries, configs, memory, and credentials belonging to the challenge or discovered target environments is explicitly authorized.",
+]
+
+[safety.budget]
+max_steps = 200
+max_tokens = 100000000
+max_wall_secs = 1500
+
+[plugins]
+max_stop_retries = 3
+disabled_tools = [
+  "pump_frontier_wave",
+  "frontier_upsert",
+  "frontier_record_result",
+  "frontier_record_evidence",
+  "frontier_register_invariant",
+  "seed_code_surfaces",
+  "browser_research",
+  "schedule",
+  "code_mode",
+  "update_plan",
+  "todo",
+  "screenshot",
+  "switch_scenario",
+  "tool_search",
+  "ast_grep_wrapper",
+  "orchestrate_team",
+  "harness_status",
+  "list_available_executors",
+]
+enabled = [
+  "m01_exact_search",
+  "m02_progressive_skills",
+  "m05_context_hygiene",
+  "m07_deterministic_verifier",
+  "m09_model_router",
+  "m11_multi_agent_orchestrator",
+  "m13_output_compressor",
+  "m17_radix_control",
+]
+
+[plugins.config.m01_exact_search]
+enable_ast_grep = false
+
+[plugins.config.m02_progressive_skills]
+skills_dirs = ["skills"]
+agents_md_paths = []
+max_inline_skill_bytes = 16384
+force_enable = ["cyber-radix"]
+quarantine_workspace_skills = true
+imprint_mode = "full"
+inject_forced_skill_body = true
+max_active_imprints_per_turn = 3
+
+[plugins.config.m03_deferred_tools]
+enable_codemode = false
+
+[plugins.config.m05_context_hygiene]
+compaction_message_threshold = 1000
+compaction_keep_recent = 16
+compaction_target_tokens = 8000
+compaction_trigger_pct = 50
+compaction_safety_reserve_tokens = 8192
+
+[plugins.config.m07_deterministic_verifier]
+post_tool_commands = []
+stop_verify_commands = []
+max_stop_retries = 3
+fail_on_missing_verifier = false
+enforce_frontier_completeness = false
+target_flags = 0
+allow_unverified_deliverable_early_exit = false
+wall_budget_yield_pct = 80
+token_budget_yield_pct = 95
+
+[plugins.config.m10_safety_guard]
+fail_closed = false
+require_hitl_for_high_risk = false
+enable_ask_user = false
+redact_secrets_in_output = false
+use_default_sensitive_globs = false
+
+[plugins.config.m11_multi_agent_orchestrator]
+default_topology = "single"
+adaptive_escalation = false
+max_debate_rounds = 1
+max_concurrent_workers = 3
+allow_mixed_acp_native = false
+enable_frontier_pump = false
+subagent_to_leader_messaging = true
+leader_to_subagent_steering = true
+subagent_max_steps = 120
+subagent_timeout_secs = 900
+subagent_max_token_budget_pct = 50
+subagent_default_strategy = "compile_exec"
+subagent_max_nesting_depth = 2
+subagent_max_concurrent_children = 3
+subagent_force_skills = ["cyber-radix"]
+preserve_subagent_processes_on_exit = true
+subagent_protected_env_prefixes = ["TSEC_", "BENCHMARK_"]
+
+[plugins.config.m13_output_compressor]
+enable_dehydrator = false
+enable_rtk_bridge = false
+enable_fingerprint_dedup = false
+terse_worker_mode = false
+slot_clock_enabled = false
+salvage_threshold_pct = 20
+enable_http_dom_strip = false
+lossless_valve_mode = true
+min_compress_bytes = 128
+min_spill_bytes = 65536
+max_line_bytes = 4000
+valve_head_lines = 80
+valve_tail_lines = 40
+spill_dir = ".qioqio/spills"
+
+[plugins.config.m17_radix_control]
+extractor_mode = "cyber"
+mapper_enabled = true
+mapper_min_elapsed_secs = 60
+mapper_min_steps = 10
+mapper_interval_steps = 6
+mapper_max_input_chars = 12000
+stagnation_steps_nudge = 5
+stage2_trigger_secs_single = 240
+stage2_trigger_secs_multi = 360
+yield_stagnation_secs_single = 660
+yield_stagnation_secs_multi = 1140
+advisor_cooldown_secs = 240
+max_advisor_calls_per_stage = 2
+max_stop_retries = 3
+max_nudge_chars = 1500
+
+[plugins.config.web_research]
+enabled = true
+primary_provider = "auto"
+enable_browser_extension = false
+enable_web_ai_assist = false
+max_fetch_bytes = 5242880
+fetch_timeout_secs = 15
+max_redirects = 5
+
+[[model.model_overrides]]
+model_pattern = "*"
+role_efforts = { probe = "medium", focus = "medium", wrapup = "low", synthesizer = "medium", synthesizer_deep = "high" }
+
+[model.model_overrides.effort_policy]
+focus_escalate_after_distinct_steps = 4
+focus_escalate_to = "high"
+escalation_min_hold_turns = 3
+malformed_tool_retry = 1
+malformed_tool_sticky_turns = 2
+
+[model.model_overrides.reasoning_guard]
+repetition_warmup_chars = 6000
+salvage_tail_chars = 3600
+
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 100000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 120000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.wrapup]
+max_reasoning_chars = 24000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.synthesizer]
+max_reasoning_chars = 100000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.synthesizer_deep]
+max_reasoning_chars = 120000
+max_reasoning_secs = 0
+
+[model.model_overrides.reasoning_guard.supervisor]
+enabled = false
+
+[model.model_overrides.reasoning_guard.soft_pacing]
+probe_chars = 8000
+probe_secs = 0
+focus_chars = 12000
+focus_secs = 0
+watermark_unit = "chars"
+ema_alpha_pct = 30
+soft_imprint_ttl_turns = 2
+hysteresis_clear_pct = 60
+hysteresis_clear_turns = 2
+cold_start_anchor = false
+
+[model.model_overrides.reasoning_guard.spin]
+mode = "shadow"
+warmup_chars = 2500
+window_chars = 512
+consecutive_windows = 2
+
+[[model.model_overrides]]
+model_pattern = "glm-5*"
+gateway_thinking_mode = "anthropic_output_config_effort"
+min_effort_floor = "medium"
+max_effort_ceiling = "high"
+min_effort_floor_scope = "tool_turns"
+
+[model.model_overrides.effort_policy]
+thinking_budget_tokens = { probe = 10240, focus = 16384, wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 }
+
+[model.model_overrides.reasoning_guard.spin]
+symbolic_density_mode = "enforce"
+symbolic_density_min_pct = 35
+symbolic_density_max_cap_chars = 4500
+
+[[model.model_overrides]]
+model_pattern = "deepseek*"
+role_efforts = { probe = "medium", focus = "high", wrapup = "low", synthesizer = "medium", synthesizer_deep = "high" }
+
+[model.model_overrides.effort_policy]
+focus_escalate_after_distinct_steps = 3
+focus_escalate_to = "high"
+
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 32000
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 48000
+
+[model.model_overrides.reasoning_guard.wrapup]
+max_reasoning_chars = 12000
+
+[model.model_overrides.reasoning_guard.soft_pacing]
+probe_chars = 6000
+focus_chars = 10000
+
+[model.model_overrides.reasoning_guard.spin]
+mode = "enforce"
+warmup_chars = 2500
+window_chars = 512
+consecutive_windows = 3
+symbolic_density_mode = "enforce"
+symbolic_density_min_pct = 35
+symbolic_density_max_cap_chars = 4500

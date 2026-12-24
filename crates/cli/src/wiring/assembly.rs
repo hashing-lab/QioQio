@@ -33,6 +33,7 @@ use qioqio_plugins::m12_temporary_scaffolds::{
 };
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
+use qioqio_plugins::m17_radix_control::RadixControlPlugin;
 use qioqio_plugins::state_bridge::{DigestAnchorProvider, StopGateProvider};
 use qioqio_profiles::{NetworkPolicy, ProfileConfig};
 use qioqio_tools::{
@@ -59,7 +60,7 @@ use super::plugin_configs::{
     bake_frontier_static_skills, bake_static_skills_bundle, build_m06_sandbox_config,
     build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
     build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin,
-    build_m16_plugin, regex_escape_pattern,
+    build_m16_plugin, build_m17_plugin, regex_escape_pattern,
 };
 pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
@@ -178,6 +179,8 @@ pub(crate) struct AssembledPlugins {
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub radix_control: Option<Arc<RadixControlPlugin>>,
     pub frontier_worker_static_prefix: String,
     pub forced_skill_iron_rules: Vec<String>,
     pub forced_skill_synthesizer_rules: Vec<String>,
@@ -343,6 +346,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut frontier_ledger_opt: Option<Arc<FrontierLedgerPlugin>> = None;
     let mut fact_cloud_opt: Option<Arc<qioqio_plugins::FactCloudPlugin>> = None;
     let mut asset_space_opt: Option<Arc<qioqio_plugins::AssetSpacePlugin>> = None;
+    let mut radix_control_opt: Option<Arc<RadixControlPlugin>> = None;
     let mut deterministic_verifier_opt: Option<Arc<DeterministicVerifierPlugin>> = None;
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
@@ -379,6 +383,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             .push("m16_asset_space".to_owned());
     }
     let enabled_ids = effective_profile.plugins.effective_enabled();
+    let m17_enabled = enabled_ids.iter().any(|id| id == "m17_radix_control");
     let policy = RuntimePolicyPlugin::with_shared_redactor(
         effective_profile,
         active_contexts,
@@ -424,7 +429,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     mount_plan.sort_by_key(|(id, _)| match id.as_str() {
         "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
         "m10_safety_guard" | "m13_output_compressor" => 1u8,
-        "m15_fact_cloud" | "m16_asset_space" => 2u8,
+        "m15_fact_cloud" | "m16_asset_space" | "m17_radix_control" => 2u8,
         "m11_multi_agent_orchestrator" => 4u8,
         _ => 3u8,
     });
@@ -436,6 +441,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 "m14_frontier_ledger",
                 "m15_fact_cloud",
                 "m16_asset_space",
+                "m17_radix_control",
             ])
             .chain(
                 crate::policy::telemetry::KNOWN_MODULE_IDS
@@ -450,6 +456,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                                 | "m14_frontier_ledger"
                                 | "m15_fact_cloud"
                                 | "m16_asset_space"
+                                | "m17_radix_control"
                         )
                     }),
             )
@@ -673,6 +680,18 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 asset_space_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
+            "m17_radix_control" => {
+                let plugin = build_m17_plugin(
+                    profile,
+                    workspace_root,
+                    session_dir,
+                    mock_script,
+                    Some(Arc::clone(&rate_limit_tracker)),
+                    llm_trace,
+                );
+                radix_control_opt = Some(Arc::clone(&plugin));
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
+            }
             "m05_context_hygiene" => {
                 let m05 = &profile.plugins.config.m05_context_hygiene;
                 let spill_path = {
@@ -725,6 +744,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 if m16_enabled && let Some(m16) = &asset_space_opt {
                     m05_plugin =
                         m05_plugin.with_digest_anchor_provider(Arc::clone(m16) as Arc<dyn DigestAnchorProvider>);
+                }
+                if m17_enabled && let Some(m17) = &radix_control_opt {
+                    m05_plugin =
+                        m05_plugin.with_digest_anchor_provider(Arc::clone(m17) as Arc<dyn DigestAnchorProvider>);
                 }
                 let plugin = Arc::new(m05_plugin);
                 context_hygiene_opt = Some(Arc::clone(&plugin));
@@ -1097,6 +1120,18 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         };
                         runtime.base_plugins.push(p);
                     }
+                    if let Some(radix_control) = &radix_control_opt {
+                        let sub_radix = Arc::new(radix_control.clone_for_subagent());
+                        let p: Arc<dyn HarnessPlugin> = if is_hosted {
+                            Arc::new(DynamicEnabledPlugin::new(
+                                sub_radix as Arc<dyn HarnessPlugin>,
+                                Arc::clone(&runtime_policy),
+                            ))
+                        } else {
+                            sub_radix as Arc<dyn HarnessPlugin>
+                        };
+                        runtime.base_plugins.push(p);
+                    }
                     if let Some(hygiene) = &context_hygiene_opt {
                         runtime.base_plugins.push(Arc::clone(hygiene) as Arc<dyn HarnessPlugin>);
                     }
@@ -1198,7 +1233,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
 
     // Build shared telemetry collector, register read-only built-in `harness_status` tool,
     // and mount the passive zero-KV-cache-breakage `<harness_hud .../>` introspection plugin.
-    let telemetry = Arc::new(HarnessTelemetryCollector::new(
+    let mut telemetry_collector = HarnessTelemetryCollector::new(
         profile.clone(),
         workspace_root.to_path_buf(),
         session.session_id().clone(),
@@ -1207,7 +1242,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         session.event_log(),
         progressive_skills_opt.clone(),
         runtime_policy.active_masks(),
-    ));
+    );
+    if let Some(m17) = &radix_control_opt {
+        telemetry_collector = telemetry_collector.with_radix_control(Arc::clone(m17));
+    }
+    let telemetry = Arc::new(telemetry_collector);
     let mut switch = ScenarioSwitchController::new(
         Arc::clone(&runtime_policy),
         Arc::clone(&telemetry),
@@ -1314,6 +1353,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         orchestrator: orchestrator_opt,
         blackboard_plugin: blackboard_plugin_opt,
         frontier_ledger: frontier_ledger_opt,
+        radix_control: radix_control_opt,
         frontier_worker_static_prefix: baked.static_prefix,
         forced_skill_iron_rules: baked.iron_rules,
         forced_skill_synthesizer_rules: baked.synthesizer_rules,

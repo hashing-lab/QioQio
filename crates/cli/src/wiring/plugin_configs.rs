@@ -25,8 +25,10 @@ use qioqio_plugins::m14_frontier_ledger::{
 };
 use qioqio_plugins::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig};
 use qioqio_plugins::m16_asset_space::{AssetSpaceConfig, AssetSpacePlugin};
+use qioqio_plugins::m17_radix_control::{ExtractorMode, RadixControlConfig, RadixControlPlugin};
 use qioqio_profiles::{
-    M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, SurfaceCanonicalizationMode,
+    M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, RadixExtractorMode,
+    SurfaceCanonicalizationMode,
 };
 use qioqio_sandbox::{
     DockerConfig, DockerProvider, GitWorktreeProvider, LocalProcessProvider, LocalSandboxConfig,
@@ -723,6 +725,200 @@ pub(crate) fn build_m16_plugin(
     Arc::new(plugin)
 }
 
+pub(crate) fn build_m17_plugin(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session_dir: Option<&Path>,
+    mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+) -> Arc<RadixControlPlugin> {
+    build_m17_plugin_with(
+        profile,
+        workspace_root,
+        session_dir,
+        mock_script,
+        rate_limit_tracker,
+        llm_trace,
+        |k| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(k).ok()
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_m17_plugin_with(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session_dir: Option<&Path>,
+    mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Arc<RadixControlPlugin> {
+    let m17 = profile.plugins.config.m17_radix_control.as_ref();
+    let defaults = qioqio_profiles::M17RadixControlConfig::default();
+    let m17_ref = m17.unwrap_or(&defaults);
+
+    let non_empty_env = |key: &str| -> Option<String> {
+        get_env(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let parse_usize_env = |key: &str| -> Option<usize> {
+        non_empty_env(key).and_then(|v| v.parse::<usize>().ok())
+    };
+    let parse_u64_env = |key: &str| -> Option<u64> {
+        non_empty_env(key)
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+    };
+
+    let state_path = non_empty_env("QIOQIO_RADIX_STATE_PATH")
+        .map(PathBuf::from)
+        .or_else(|| {
+            m17_ref
+                .state_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| session_dir.map(|d| d.join("radix_state.json")))
+        .or_else(|| {
+            (!workspace_root.as_os_str().is_empty())
+                .then(|| workspace_root.join(".qioqio").join("radix_state.json"))
+        });
+
+    let sink_path = non_empty_env(qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR)
+        .map(PathBuf::from)
+        .or_else(|| {
+            m17_ref
+                .sink_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            session_dir
+                .map(|d| d.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME))
+        });
+
+    let extractor_mode = match m17_ref.extractor_mode {
+        RadixExtractorMode::Generic => ExtractorMode::Generic,
+        RadixExtractorMode::Cyber => ExtractorMode::Cyber,
+    };
+    let target_goals = parse_usize_env("QIOQIO_RADIX_TARGET_GOALS").unwrap_or(m17_ref.target_goals);
+    let initial_verified_goals = parse_usize_env("QIOQIO_RADIX_INITIAL_VERIFIED_GOALS")
+        .unwrap_or(m17_ref.initial_verified_goals);
+
+    let stage2_override = parse_u64_env("QIOQIO_RADIX_STAGE2_SECS");
+    let yield_override = parse_u64_env("QIOQIO_RADIX_YIELD_SECS");
+
+    let stage2_trigger_secs_single = stage2_override
+        .or_else(|| parse_u64_env("QIOQIO_RADIX_SINGLE_STAGE2_SECS"))
+        .unwrap_or(m17_ref.stage2_trigger_secs_single);
+    let stage2_trigger_secs_multi = stage2_override
+        .or_else(|| parse_u64_env("QIOQIO_RADIX_MULTI_STAGE2_SECS"))
+        .unwrap_or(m17_ref.stage2_trigger_secs_multi);
+    let yield_stagnation_secs_single = yield_override
+        .or_else(|| parse_u64_env("QIOQIO_RADIX_SINGLE_YIELD_SECS"))
+        .unwrap_or(m17_ref.yield_stagnation_secs_single);
+    let yield_stagnation_secs_multi = yield_override
+        .or_else(|| parse_u64_env("QIOQIO_RADIX_MULTI_YIELD_SECS"))
+        .unwrap_or(m17_ref.yield_stagnation_secs_multi);
+
+    let cfg = RadixControlConfig {
+        extractor_mode,
+        state_path,
+        sink_path,
+        target_goals,
+        initial_verified_goals,
+        mapper_enabled: m17_ref.mapper_enabled,
+        mapper_min_elapsed_secs: m17_ref.mapper_min_elapsed_secs,
+        mapper_min_steps: m17_ref.mapper_min_steps,
+        mapper_interval_steps: m17_ref.mapper_interval_steps,
+        mapper_max_input_chars: m17_ref.mapper_max_input_chars,
+        stagnation_steps_nudge: m17_ref.stagnation_steps_nudge,
+        stage2_trigger_secs_single,
+        stage2_trigger_secs_multi,
+        yield_stagnation_secs_single,
+        yield_stagnation_secs_multi,
+        advisor_cooldown_secs: m17_ref.advisor_cooldown_secs,
+        max_advisor_calls_per_stage: m17_ref.max_advisor_calls_per_stage,
+        max_stop_retries: m17_ref.max_stop_retries,
+        max_nudge_chars: m17_ref.max_nudge_chars.max(256),
+        is_subagent: false,
+    };
+
+    let mut plugin = RadixControlPlugin::new(cfg);
+    let is_offline = parse_bool_env(&get_env, "QIOQIO_OFFLINE").unwrap_or(false)
+        || (!cfg!(test) && super::profile::is_offline_env());
+    if mock_script.is_none() && !is_offline {
+        if let Some(mapper_spec) = super::llm_chain::resolve_radix_mapper_env_llm_chain_with(&get_env)
+        {
+            match super::llm_chain::build_env_llm_pool(
+                profile,
+                &mapper_spec,
+                rate_limit_tracker.clone(),
+            ) {
+                Ok((provider, guard)) => {
+                    let unguarded = guard
+                        .as_ref()
+                        .map(|g| Arc::clone(g.inner()))
+                        .unwrap_or(provider);
+                    let traced = crate::policy::TracingLlmProvider::wrap_optional(
+                        unguarded,
+                        "radix-mapper",
+                        llm_trace,
+                    );
+                    plugin = plugin.with_mapper_llm(traced, mapper_spec.primary().model.clone());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to build m17 radix mapper LLM provider; Layer-2 mapper disabled"
+                    );
+                }
+            }
+        }
+        if let Some(advisor_spec) =
+            super::llm_chain::resolve_radix_advisor_env_llm_chain_with(&get_env)
+        {
+            match super::llm_chain::build_env_llm_pool(
+                profile,
+                &advisor_spec,
+                rate_limit_tracker,
+            ) {
+                Ok((provider, guard)) => {
+                    let unguarded = guard
+                        .as_ref()
+                        .map(|g| Arc::clone(g.inner()))
+                        .unwrap_or(provider);
+                    let traced = crate::policy::TracingLlmProvider::wrap_optional(
+                        unguarded,
+                        "radix-advisor",
+                        llm_trace,
+                    );
+                    plugin = plugin.with_advisor_llm(traced, advisor_spec.primary().model.clone());
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to build m17 radix advisor LLM provider; Stage-2 advisor disabled"
+                    );
+                }
+            }
+        }
+    }
+    Arc::new(plugin)
+}
+
 fn parse_bool_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<bool> {
     get_env(key).and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -1347,5 +1543,42 @@ mod tests {
         assert!(rt.tier_llms.contains_key(&ModelTier::Fast));
         assert!(rt.tier_llms.contains_key(&ModelTier::Default));
         assert!(rt.tier_llms.contains_key(&ModelTier::Frontier));
+    }
+
+    #[test]
+    fn build_m17_plugin_with_resolves_paths_goals_and_threshold_overrides() {
+        let mut profile = ProfileConfig::default();
+        profile.plugins.config.m17_radix_control = Some(qioqio_profiles::M17RadixControlConfig {
+            extractor_mode: RadixExtractorMode::Cyber,
+            target_goals: 1,
+            ..Default::default()
+        });
+        let ws = Path::new("/tmp/ws");
+        let sess = Path::new("/tmp/sess");
+        let plugin = build_m17_plugin_with(
+            &profile,
+            ws,
+            Some(sess),
+            None,
+            None,
+            None,
+            env_lookup(&[
+                ("QIOQIO_OFFLINE", "1"),
+                ("QIOQIO_RADIX_TARGET_GOALS", "6"),
+                ("QIOQIO_RADIX_INITIAL_VERIFIED_GOALS", "2"),
+                ("QIOQIO_RADIX_STAGE2_SECS", "300"),
+                ("QIOQIO_RADIX_YIELD_SECS", "900"),
+            ]),
+        );
+        let cfg = plugin.config();
+        assert_eq!(cfg.extractor_mode, ExtractorMode::Cyber);
+        assert_eq!(cfg.state_path.as_deref(), Some(Path::new("/tmp/sess/radix_state.json")));
+        assert_eq!(cfg.sink_path.as_deref(), Some(Path::new("/tmp/sess/frontier_sink.jsonl")));
+        assert_eq!(cfg.target_goals, 6);
+        assert_eq!(cfg.initial_verified_goals, 2);
+        assert_eq!(cfg.stage2_trigger_secs_single, 300);
+        assert_eq!(cfg.stage2_trigger_secs_multi, 300);
+        assert_eq!(cfg.yield_stagnation_secs_single, 900);
+        assert_eq!(cfg.yield_stagnation_secs_multi, 900);
     }
 }

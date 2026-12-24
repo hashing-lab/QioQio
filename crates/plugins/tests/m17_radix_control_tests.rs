@@ -1,0 +1,774 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use qioqio_core::{
+    AgentId, AgentRunOutcome, AgentStartContext, BudgetLimits, ChatMessage, CoreResult,
+    DefaultSessionState, ExecutorKind, FinishReason, HarnessPlugin, HookDecision,
+    InMemoryBlackboardStore, InMemoryEventLog, LlmProvider, LlmRequest, LlmResponse,
+    ModelHookContext, PluginContext, ReasoningEffort, RunTermination, SessionId, SessionState,
+    StopContext, TaskId, TokenUsage, ToolCallId, ToolCallNext, ToolCallSpec, ToolContext,
+    ToolOutput,
+};
+use qioqio_plugins::m17_radix_control::{
+    ExtractorMode, FrontierStatus, IdentityScope, OutcomeClass, RadixControlConfig,
+    RadixControlPlugin, RadixStage, RadixState, ScopedObservation,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct DelayedMockLlm {
+    id: &'static str,
+    delay: Duration,
+    response_content: String,
+    calls: AtomicUsize,
+    require_empty_tools: bool,
+    expected_reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl DelayedMockLlm {
+    fn new(id: &'static str, delay: Duration, response_content: impl Into<String>) -> Self {
+        Self {
+            id,
+            delay,
+            response_content: response_content.into(),
+            calls: AtomicUsize::new(0),
+            require_empty_tools: true,
+            expected_reasoning_effort: None,
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for DelayedMockLlm {
+    fn provider_id(&self) -> &str {
+        self.id
+    }
+
+    async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+        if self.require_empty_tools {
+            assert!(
+                request.tools.is_empty(),
+                "{} must never receive tools",
+                self.id
+            );
+        }
+        if let Some(expected) = self.expected_reasoning_effort {
+            assert_eq!(request.reasoning_effort, Some(expected));
+        }
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        Ok(LlmResponse {
+            model: request.model,
+            content: self.response_content.clone(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::Stop,
+            opaque_state: None,
+        })
+    }
+}
+
+fn make_plugin_ctx(ws: &Path) -> PluginContext {
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits {
+            max_steps: 200,
+            max_tokens: 1_000_000,
+            max_wall_secs: 3_600,
+        },
+        Vec::new(),
+    ));
+    PluginContext {
+        session_id: session.session_id().clone(),
+        agent_id: AgentId::from_string("radix-test-agent"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.to_path_buf(),
+        work_dir: ws.to_path_buf(),
+        session,
+        event_log: log,
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn make_start_ctx(ws: &Path, env: BTreeMap<String, String>) -> AgentStartContext {
+    AgentStartContext {
+        static_system_prefix: "SYS".to_owned(),
+        work_dir: ws.to_path_buf(),
+        sandbox_handle: None,
+        env,
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn make_tool_ctx(ctx: &PluginContext, env: BTreeMap<String, String>) -> ToolContext {
+    ToolContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        workspace_root: ctx.workspace_root.clone(),
+        work_dir: ctx.work_dir.clone(),
+        read_only: false,
+        env,
+        sandbox: None,
+        sandbox_handle: None,
+        cancel: None,
+        tool_runner: None,
+    }
+}
+
+async fn run_tool_step(
+    plugin: &RadixControlPlugin,
+    ctx: &PluginContext,
+    tool_ctx: &ToolContext,
+    call_id: &str,
+    tool_name: &str,
+    arguments: Value,
+    output_text: &str,
+) -> ToolOutput {
+    let call = ToolCallSpec::new(ToolCallId::from_string(call_id), tool_name, arguments);
+    let out = ToolOutput::ok(output_text);
+    let next_out = out.clone();
+    let next = ToolCallNext::new(move |_| {
+        let val = next_out.clone();
+        Box::pin(async move { Ok(val) })
+    });
+    plugin
+        .wrap_tool_call(ctx, tool_ctx, call, next)
+        .await
+        .expect("wrap_tool_call")
+}
+
+async fn call_before_model(
+    plugin: &RadixControlPlugin,
+    ctx: &PluginContext,
+    messages: &mut Vec<ChatMessage>,
+    step: usize,
+) -> HookDecision {
+    let mut mask: Option<BTreeSet<String>> = None;
+    let mut mctx = ModelHookContext {
+        step,
+        static_system_prefix: "SYS",
+        messages,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "planner",
+    };
+    plugin.before_model(ctx, &mut mctx).await.unwrap()
+}
+
+#[tokio::test]
+async fn kv_cache_silent_before_model_on_normal_progress_and_empty_tools() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        stagnation_steps_nudge: 5,
+        ..Default::default()
+    });
+    assert!(plugin.tools().is_empty(), "M17 must expose zero manual tools");
+
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    assert_eq!(plugin.before_agent(&ctx, &mut start).await.unwrap(), HookDecision::Continue);
+
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "c1",
+        "bash_pty",
+        json!({"command": "curl -s -i http://10.0.0.5/health"}),
+        "HTTP/1.1 200 OK\nok",
+    )
+    .await;
+
+    let mut messages = vec![
+        ChatMessage::user("Enumerate target"),
+        ChatMessage::assistant("Running curl"),
+    ];
+    let snapshot = messages.clone();
+    let decision = call_before_model(&plugin, &ctx, &mut messages, 1).await;
+    assert_eq!(decision, HookDecision::Continue);
+    assert_eq!(messages, snapshot, "normal progress must make ZERO message mutations");
+}
+
+#[tokio::test]
+async fn access_denied_403_401_reopens_on_new_identity_scope() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+    run_tool_step(&plugin, &ctx, &tctx, "c1", "bash_pty", json!({"command": "curl -i http://10.0.0.5/admin"}), "HTTP/1.1 403 Forbidden").await;
+    run_tool_step(&plugin, &ctx, &tctx, "c2", "bash_pty", json!({"command": "curl -i http://10.0.0.5/vault"}), "HTTP/1.1 401 Unauthorized").await;
+
+    let epoch_before = plugin.shared_state().read_state(|s| {
+        assert_eq!(s.observations.len(), 2);
+        assert!(s.observations.iter().all(|o| {
+            o.identity == "anonymous" && o.outcome_class == OutcomeClass::AccessDenied
+        }));
+        s.telemetry.progress_epoch
+    });
+
+    // Discovering a new credential/role automatically reopens prior 403/401 surfaces.
+    run_tool_step(&plugin, &ctx, &tctx, "c3", "bash_pty", json!({"command": "curl -s http://10.0.0.5/login"}), "{\"role\": \"admin\", \"token\": \"tok_xyz_12345\"}").await;
+
+    plugin.shared_state().read_state(|s| {
+        assert!(s.identities.iter().any(|i| i.id == "role:admin"));
+        assert!(s.telemetry.progress_epoch > epoch_before);
+        for surf in ["http://10.0.0.5/admin", "http://10.0.0.5/vault"] {
+            let entry = s
+                .frontier
+                .iter()
+                .find(|e| e.surface == surf && e.condition == "auth:role:admin")
+                .expect("reopened entry for new identity");
+            assert_eq!(entry.status, FrontierStatus::Reopened);
+            assert!(entry.priority >= 90);
+            assert_eq!(entry.reopened_by_identity.as_deref(), Some("role:admin"));
+        }
+    });
+}
+
+#[tokio::test]
+async fn stagnation_nudge_async_stage2_advisor_and_yield_gating() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let advisor_llm = Arc::new(DelayedMockLlm::new(
+        "mock-glm-5.3",
+        Duration::from_millis(80),
+        r#"{"hypotheses":[{"id":"h1","summary":"Replay admin cookie against /admin","target_surface":"http://10.0.0.5/admin","suggested_identity":"role:admin","confidence":0.92}]}"#,
+    ));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        stagnation_steps_nudge: 5,
+        stage2_trigger_secs_single: 240,
+        yield_stagnation_secs_single: 660,
+        max_nudge_chars: 1_500,
+        ..Default::default()
+    })
+    .with_advisor_llm(advisor_llm.clone(), "glm-5.3");
+
+    let shared = plugin.shared_state();
+    let t0 = shared.now_ms();
+    shared.clock_override_ms.store(t0, Ordering::Release);
+
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 5 identical zero-gain tool steps trigger step-stagnation tail nudge.
+    for idx in 1..=5 {
+        run_tool_step(
+            &plugin,
+            &ctx,
+            &tctx,
+            &format!("s{idx}"),
+            "bash_pty",
+            json!({"command": "ls -la"}),
+            "total 0",
+        )
+        .await;
+    }
+
+    let mut messages = vec![
+        ChatMessage::user("Solve challenge"),
+        ChatMessage::assistant("Checking workspace"),
+    ];
+    let prefix_before = messages.clone();
+    call_before_model(&plugin, &ctx, &mut messages, 5).await;
+    assert_eq!(messages.len(), 3);
+    assert_eq!(&messages[..2], &prefix_before[..], "must append at tail only");
+    assert!(messages[2].content.contains("[Radix Nudge]"));
+    assert!(messages[2].content.chars().count() <= 1_500);
+
+    // Advance clock past Stage 2 (240s) -> non-blocking spawn + Stage 2 notice (NOT absorbed yet).
+    shared
+        .clock_override_ms
+        .store(t0 + 250_000, Ordering::Release);
+    let started = Instant::now();
+    call_before_model(&plugin, &ctx, &mut messages, 6).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(60),
+        "before_model must not block waiting on async advisor"
+    );
+    assert_eq!(messages.len(), 4);
+    assert!(messages[3].content.contains("[Radix Stage 2]"));
+
+    // Even past 660s, yield must NOT fire before advisor hypotheses are absorbed.
+    shared
+        .clock_override_ms
+        .store(t0 + 700_000, Ordering::Release);
+    shared.read_state(|s| {
+        assert_eq!(s.telemetry.stage, RadixStage::Stage2AdvisorActive);
+        assert!(s.telemetry.advisor_absorbed_ms.is_none());
+        assert!(!s.telemetry.yield_requested);
+    });
+
+    // Wait for async advisor completion.
+    for _ in 0..40 {
+        if !shared.advisor_in_flight.load(Ordering::Acquire)
+            && shared.read_state(|s| !s.pending_advice.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(advisor_llm.calls.load(Ordering::Acquire), 1);
+
+    // Next before_model delivers [Radix Advisor] once, sets advisor_absorbed_ms.
+    call_before_model(&plugin, &ctx, &mut messages, 7).await;
+    assert_eq!(messages.len(), 5);
+    assert!(messages[4].content.contains("[Radix Advisor]"));
+    shared.read_state(|s| {
+        assert!(s.telemetry.advisor_absorbed_ms.is_some());
+        assert!(s.pending_advice.iter().all(|h| h.delivered));
+        assert!(!s.telemetry.yield_requested);
+    });
+
+    // Subsequent before_model past yield threshold transitions to YieldSuggested.
+    call_before_model(&plugin, &ctx, &mut messages, 8).await;
+    assert_eq!(messages.len(), 5, "delivered advice must not re-inject");
+    shared.read_state(|s| {
+        assert_eq!(s.telemetry.stage, RadixStage::YieldSuggested);
+        assert!(s.telemetry.yield_requested);
+    });
+}
+
+#[tokio::test]
+async fn on_stop_active_slam_gate_and_subagent_retry_goal_exemptions() {
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        target_goals: 1,
+        max_stop_retries: 2,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    plugin.shared_state().write_state(|s| {
+        s.upsert_frontier("http://10.0.0.5/secret", "method:GET", 85, 1_000);
+    });
+
+    let stop_ctx = StopContext {
+        stop_retry_count: 0,
+        max_stop_retries: 3,
+        last_response: None,
+        last_head_event_id: None,
+        work_dir: dir.path().to_path_buf(),
+        diagnostics: Vec::new(),
+    };
+    let res = plugin.on_stop(&ctx, &stop_ctx).await.unwrap();
+    match res {
+        HookDecision::Retry { feedback } => {
+            assert!(feedback.contains("[Radix Stop Gate]"));
+            assert!(feedback.contains("http://10.0.0.5/secret"));
+        }
+        other => panic!("expected Retry, got {other:?}"),
+    }
+
+    // Subagent handle shares state but never blocks on_stop.
+    let sub = plugin.clone_for_subagent();
+    assert_eq!(
+        sub.on_stop(&ctx, &stop_ctx).await.unwrap(),
+        HookDecision::Continue
+    );
+
+    // Reaching max_stop_retries allows clean exit.
+    let stop_capped = StopContext {
+        stop_retry_count: 2,
+        ..stop_ctx.clone()
+    };
+    assert_eq!(
+        plugin.on_stop(&ctx, &stop_capped).await.unwrap(),
+        HookDecision::Continue
+    );
+
+    // Achieving target_goals allows clean exit.
+    plugin.shared_state().write_state(|s| {
+        s.update_verified_goals(Some(1), true, 2_000);
+    });
+    assert_eq!(
+        plugin.on_stop(&ctx, &stop_ctx).await.unwrap(),
+        HookDecision::Continue
+    );
+}
+
+#[tokio::test]
+async fn radix_state_persistence_and_requeue_recovery() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let ctx = make_plugin_ctx(dir.path());
+
+    {
+        let plugin = RadixControlPlugin::new(RadixControlConfig {
+            extractor_mode: ExtractorMode::Cyber,
+            state_path: Some(state_path.clone()),
+            target_goals: 2,
+            ..Default::default()
+        });
+        let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+        plugin.before_agent(&ctx, &mut start).await.unwrap();
+        plugin.shared_state().write_state(|s| {
+            s.telemetry.total_steps = 4;
+            s.telemetry.stage = RadixStage::YieldSuggested;
+            s.telemetry.yield_requested = true;
+            s.record_observation(
+                ScopedObservation {
+                    surface: "http://10.0.0.5/admin".to_owned(),
+                    identity: "anonymous".to_owned(),
+                    condition: "method:GET".to_owned(),
+                    outcome_code: Some(403),
+                    outcome_class: OutcomeClass::AccessDenied,
+                    raw_evidence_ref: "step:2".to_owned(),
+                    observed_at_step: 2,
+                    timestamp_ms: 1_000,
+                },
+                1_000,
+            );
+            s.register_identity(
+                IdentityScope {
+                    id: "role:ops".to_owned(),
+                    label: "ops".to_owned(),
+                    kind: "token".to_owned(),
+                    discovered_at_step: 3,
+                },
+                1_100,
+            );
+            s.record_verified_asset("token:ops", 1_100);
+            s.update_verified_goals(Some(1), false, 1_200);
+        });
+        let mut outcome = AgentRunOutcome {
+            task_id: TaskId::new(),
+            agent_id: ctx.agent_id.clone(),
+            executor_kind: ExecutorKind::Native,
+            final_output: String::new(),
+            steps: 4,
+            usage: TokenUsage::default(),
+            head_event_id: None,
+            verified: false,
+            termination: RunTermination::BudgetExceeded {
+                reason: "wall".to_owned(),
+            },
+        };
+        plugin.after_agent(&ctx, &mut outcome).await.unwrap();
+    }
+
+    assert!(state_path.is_file());
+    let raw_loaded = RadixState::load_if_exists(&state_path).unwrap().unwrap();
+    assert_eq!(raw_loaded.telemetry.verified_goals, 1);
+
+    let advisor_llm = Arc::new(DelayedMockLlm::new(
+        "requeue-advisor",
+        Duration::from_millis(10),
+        r#"{"hypotheses":[{"id":"rq1","summary":"Use role:ops on /admin","target_surface":"http://10.0.0.5/admin","suggested_identity":"role:ops","confidence":0.95}]}"#,
+    ));
+    let recovered = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path.clone()),
+        target_goals: 2,
+        ..Default::default()
+    })
+    .with_advisor_llm(advisor_llm.clone(), "glm-5.3");
+
+    let mut start_env = BTreeMap::new();
+    start_env.insert("QIOQIO_RADIX_REQUEUE_COUNT".to_owned(), "1".to_owned());
+    let mut start2 = make_start_ctx(dir.path(), start_env);
+    recovered.before_agent(&ctx, &mut start2).await.unwrap();
+
+    for _ in 0..30 {
+        if advisor_llm.calls.load(Ordering::Acquire) > 0
+            && !recovered.shared_state().advisor_in_flight.load(Ordering::Acquire)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(advisor_llm.calls.load(Ordering::Acquire), 1);
+    recovered.shared_state().read_state(|s| {
+        assert_eq!(s.telemetry.requeue_count, 1);
+        assert_eq!(s.telemetry.stage, RadixStage::Stage1Fast);
+        assert!(!s.telemetry.yield_requested);
+        assert_eq!(s.telemetry.verified_goals, 1);
+        assert_eq!(s.observations.len(), 1);
+        assert!(s.identities.iter().any(|i| i.id == "role:ops"));
+        assert!(s.verified_assets.iter().any(|a| a == "token:ops"));
+        assert!(
+            s.frontier
+                .iter()
+                .any(|f| f.surface == "http://10.0.0.5/admin" && f.status == FrontierStatus::Reopened)
+        );
+    });
+}
+
+#[tokio::test]
+async fn layer2_async_semantic_mapper_gating_and_identity_reopen() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let mut mapper_llm = DelayedMockLlm::new(
+        "mock-deepseek-flash",
+        Duration::from_millis(20),
+        r#"```json
+{"surfaces":[{"surface":"http://10.0.0.5/audit","condition":"method:GET","priority":88}],"identities":[{"id":"role:auditor","label":"auditor","kind":"jwt"}],"pivot_hosts":[],"reopen_surfaces":[],"raw_evidence_refs":[]}
+```"#,
+    );
+    mapper_llm.expected_reasoning_effort = Some(ReasoningEffort::Zero);
+    let mapper_llm = Arc::new(mapper_llm);
+
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        mapper_enabled: true,
+        mapper_min_elapsed_secs: 60,
+        mapper_min_steps: 4,
+        mapper_interval_steps: 2,
+        ..Default::default()
+    })
+    .with_mapper_llm(mapper_llm.clone(), "deepseek-flash");
+
+    let shared = plugin.shared_state();
+    shared.clock_override_ms.store(1_766_552_000_000, Ordering::Release);
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // Step 1: record 403 under anonymous.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "m1",
+        "bash_pty",
+        json!({"command": "curl -i http://10.0.0.5/admin"}),
+        "HTTP/1.1 403 Forbidden",
+    )
+    .await;
+    // Steps 2-3: still below mapper_min_steps=4 -> must not spawn mapper.
+    for idx in 2..=3 {
+        run_tool_step(
+            &plugin,
+            &ctx,
+            &tctx,
+            &format!("m{idx}"),
+            "bash_pty",
+            json!({"command": "echo probe"}),
+            "ok",
+        )
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(mapper_llm.calls.load(Ordering::Acquire), 0);
+
+    // Step 4 reaches mapper_min_steps=4 with unmapped_steps >= 2 -> spawns mapper.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "m4",
+        "bash_pty",
+        json!({"command": "echo step4"}),
+        "hint auditor",
+    )
+    .await;
+
+    for _ in 0..30 {
+        if mapper_llm.calls.load(Ordering::Acquire) > 0
+            && !shared.mapper_in_flight.load(Ordering::Acquire)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(mapper_llm.calls.load(Ordering::Acquire), 1);
+    shared.read_state(|s| {
+        assert!(s.identities.iter().any(|i| i.id == "role:auditor"));
+        assert!(
+            s.frontier
+                .iter()
+                .any(|f| f.surface == "http://10.0.0.5/audit" && f.status == FrontierStatus::Unexplored)
+        );
+        assert!(s.frontier.iter().any(|f| {
+            f.surface == "http://10.0.0.5/admin"
+                && f.status == FrontierStatus::Reopened
+                && f.reopened_by_identity.as_deref() == Some("role:auditor")
+        }));
+    });
+}
+
+#[tokio::test]
+async fn tsec_submit_and_frontier_sink_monotonic_goals_plus_profile_smoke() {
+    let dir = TempDir::new().unwrap();
+    let sink_path = dir.path().join("session").join("frontier_sink.jsonl");
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        sink_path: Some(sink_path.clone()),
+        target_goals: 3,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 1) tsec-submit JSON stdout sets verified_goals = 1.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "g1",
+        "bash_pty",
+        json!({"command": "tsec-submit 'flag{one}'"}),
+        r#"{"ok": true, "correct": true, "correct_flag_count": 1, "total_flag_count": 3, "all_solved": false}"#,
+    )
+    .await;
+    assert_eq!(plugin.hud_snapshot().verified_goals, 1);
+
+    // 2) Repeated identical output must remain 1 (no blind += 1).
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "g2",
+        "bash_pty",
+        json!({"command": "tsec-submit 'flag{one}'"}),
+        r#"{"ok": true, "correct": true, "correct_flag_count": 1, "total_flag_count": 3, "all_solved": false}"#,
+    )
+    .await;
+    assert_eq!(plugin.hud_snapshot().verified_goals, 1);
+
+    // 3) Incremental $QIOQIO_FRONTIER_SINK goal JSONL updates monotonically to 2, then all_solved -> 3.
+    std::fs::create_dir_all(sink_path.parent().unwrap()).unwrap();
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sink_path)
+        .unwrap();
+    writeln!(
+        f,
+        r#"{{"record_kind":"goal","correct_flag_count":2,"total_flag_count":3,"all_solved":false}}"#
+    )
+    .unwrap();
+    run_tool_step(&plugin, &ctx, &tctx, "g3", "bash_pty", json!({"command": "echo check"}), "ok").await;
+    assert_eq!(plugin.hud_snapshot().verified_goals, 2);
+
+    writeln!(
+        f,
+        r#"{{"record_kind":"goal","correct_flag_count":3,"total_flag_count":3,"all_solved":true}}"#
+    )
+    .unwrap();
+    run_tool_step(&plugin, &ctx, &tctx, "g4", "bash_pty", json!({"command": "echo done"}), "ok").await;
+    assert_eq!(plugin.hud_snapshot().verified_goals, 3);
+
+    // Verify cyber-radix.toml is present on disk with expected M17 & supervisor=false configuration.
+    let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../profiles/scenarios/cyber-radix.toml");
+    let raw_toml = std::fs::read_to_string(&profile_path).expect("cyber-radix.toml readable");
+    assert!(raw_toml.contains("profile_name = \"cyber-radix\""));
+    assert!(raw_toml.contains("\"m17_radix_control\""));
+    assert!(raw_toml.contains("extractor_mode = \"cyber\""));
+    assert!(raw_toml.contains("[model.model_overrides.reasoning_guard.supervisor]\nenabled = false"));
+}
+
+#[tokio::test]
+async fn stage2_without_advisor_llm_marks_absorbed_and_allows_yield() {
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        stage2_trigger_secs_single: 240,
+        yield_stagnation_secs_single: 660,
+        ..Default::default()
+    });
+    let shared = plugin.shared_state();
+    let t0 = shared.now_ms();
+    shared.clock_override_ms.store(t0, Ordering::Release);
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    let mut messages = vec![ChatMessage::user("Stall without advisor")];
+    shared.clock_override_ms.store(t0 + 250_000, Ordering::Release);
+    call_before_model(&plugin, &ctx, &mut messages, 1).await;
+    shared.read_state(|s| {
+        assert_eq!(s.telemetry.stage, RadixStage::Stage2AdvisorActive);
+        assert!(s.telemetry.advisor_absorbed_ms.is_some());
+        assert!(!s.telemetry.yield_requested);
+    });
+
+    shared.clock_override_ms.store(t0 + 670_000, Ordering::Release);
+    call_before_model(&plugin, &ctx, &mut messages, 2).await;
+    shared.read_state(|s| {
+        assert_eq!(s.telemetry.stage, RadixStage::YieldSuggested);
+        assert!(s.telemetry.yield_requested);
+    });
+}
+
+#[tokio::test]
+async fn non_requeue_restart_resets_stale_stage_and_clock_without_spawning_advisor() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let t0 = 1_800_000_000_000u64;
+    let mut stale = RadixState::new(t0 - 900_000, 2, 1);
+    stale.telemetry.total_steps = 8;
+    stale.telemetry.stagnation_steps = 8;
+    stale.telemetry.stagnation_secs = 900;
+    stale.telemetry.stage = RadixStage::YieldSuggested;
+    stale.telemetry.stage2_entered_ms = Some(t0 - 600_000);
+    stale.telemetry.advisor_absorbed_ms = Some(t0 - 500_000);
+    stale.telemetry.advisor_invocations = 2;
+    stale.telemetry.last_advisor_call_ms = Some(t0 - 550_000);
+    stale.telemetry.yield_requested = true;
+    stale.record_observation(ScopedObservation { surface: "http://10.0.0.5/admin".into(), identity: "anonymous".into(), condition: "method:GET".into(), outcome_code: Some(403), outcome_class: OutcomeClass::AccessDenied, raw_evidence_ref: "s2".into(), observed_at_step: 2, timestamp_ms: t0 - 800_000 }, t0 - 800_000);
+    stale.register_identity(IdentityScope { id: "role:ops".into(), label: "ops".into(), kind: "token".into(), discovered_at_step: 3 }, t0 - 700_000);
+    stale.save_atomic(&state_path).unwrap();
+
+    let advisor = Arc::new(DelayedMockLlm::new("adv", Duration::from_millis(5), "{}"));
+    let plugin = RadixControlPlugin::new(RadixControlConfig { state_path: Some(state_path), target_goals: 2, ..Default::default() })
+        .with_advisor_llm(advisor.clone(), "glm-5.3");
+    plugin.shared_state().clock_override_ms.store(t0, Ordering::Release);
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::from([("QIOQIO_RADIX_REQUEUE_COUNT".into(), "0".into())]));
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    let mut msgs = vec![ChatMessage::user("Turn 1 after container restart")];
+    call_before_model(&plugin, &ctx, &mut msgs, 1).await;
+    assert_eq!(msgs.len(), 1, "Turn 1 after non-requeue restart must remain silent");
+    assert_eq!(advisor.calls.load(Ordering::Acquire), 0);
+    plugin.shared_state().read_state(|s| {
+        assert_eq!((s.telemetry.stage, s.telemetry.yield_requested, s.telemetry.requeue_count), (RadixStage::Stage1Fast, false, 0));
+        assert_eq!((s.telemetry.stage2_entered_ms, s.telemetry.advisor_absorbed_ms, s.telemetry.last_advisor_call_ms), (None, None, None));
+        assert_eq!((s.telemetry.advisor_invocations, s.telemetry.stagnation_steps, s.telemetry.stagnation_secs), (0, 0, 0));
+        assert_eq!((s.telemetry.last_progress_ms, s.telemetry.started_at_ms, s.telemetry.verified_goals), (t0, t0, 1));
+        assert_eq!(s.observations.len(), 1);
+        assert!(s.identities.iter().any(|i| i.id == "role:ops"));
+        assert!(s.frontier.iter().any(|f| f.status == FrontierStatus::Reopened));
+    });
+}

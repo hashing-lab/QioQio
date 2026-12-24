@@ -615,8 +615,8 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
     assert_eq!(models.len(), 3, "expected 3 model TOMLs, got {models:?}");
     assert_eq!(
         scenarios.len(),
-        13,
-        "expected 13 scenario TOMLs, got {scenarios:?}"
+        14,
+        "expected 14 scenario TOMLs, got {scenarios:?}"
     );
     assert_eq!(
         all_discovered.len(),

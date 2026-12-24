@@ -211,8 +211,11 @@ impl ModulePreset {
                     && module_id != "m14_frontier_ledger"
                     && module_id != "m15_fact_cloud"
                     && module_id != "m16_asset_space"
+                    && module_id != "m17_radix_control"
             }
-            Self::Full => module_id != "m14_frontier_ledger",
+            Self::Full => {
+                module_id != "m14_frontier_ledger" && module_id != "m17_radix_control"
+            }
             Self::SafetyOnly => {
                 matches!(module_id, "m06_sandbox_isolation" | "m10_safety_guard")
             }
@@ -767,6 +770,19 @@ pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
         detail_zh: "基于本地 SQLite WAL + Contentless FTS5 的三层资产空间（Global / Project / Session），支持去重二进制存储、渐进式读取句柄与敏感资产跨层晋升硬隔离。",
         durability: ModuleDurability::Capability,
         kv_impact: ModuleKvImpact::ResetPrefix,
+        default_enabled: false,
+    },
+    ModuleSpec {
+        code: "M17",
+        id: "m17_radix_control",
+        title_en: "Radix Control",
+        title_zh: "基数控制与主动建图",
+        desc_en: "Zero-ceremony passive observation, identity-scoped frontier reopening & KV-safe tail advisor",
+        desc_zh: "零手工工具被动观测、跨身份前沿重开、KV 缓存保活与异步战略顾问",
+        detail_en: "Passively extracts scoped observations in wrap_tool_call, reopens prior AccessDenied surfaces on new identity discovery, preserves KV-cache prefix stability during normal progress, and gates premature stops.",
+        detail_zh: "在工具调用旁路零延迟提取作用域观测，发现新身份时自动重开先前被拒表面，正常推进期严格零前缀扰动，并在停滞时异步调度战略顾问。",
+        durability: ModuleDurability::Capability,
+        kv_impact: ModuleKvImpact::Live,
         default_enabled: false,
     },
 ];

@@ -1,0 +1,284 @@
+//! Cybernetic `before_model` (KV-cache-preserving tail injection + stage clock)
+//! and `on_stop` (Active SLAM stop gate) controller for `m17_radix_control`.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use qioqio_core::{
+    ChatMessage, CoreResult, HookDecision, LlmProvider, ModelHookContext, PluginContext,
+    StopContext,
+};
+
+use super::advisor::maybe_spawn_advisor;
+use super::observer::clip_chars;
+use super::state::{FrontierStatus, RadixSharedState, RadixStage};
+use super::{PLUGIN_ID, RadixControlConfig};
+
+#[allow(clippy::too_many_arguments)]
+pub fn handle_before_model(
+    config: &RadixControlConfig,
+    shared: &Arc<RadixSharedState>,
+    advisor_llm: Option<&Arc<dyn LlmProvider>>,
+    advisor_model: Option<&str>,
+    model_ctx: &mut ModelHookContext<'_>,
+) -> CoreResult<HookDecision> {
+    let now_ms = shared.now_ms();
+    let (entered_stage2, state_changed) = shared.write_state(|state| {
+        let stag_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
+        state.telemetry.stagnation_secs = stag_secs;
+
+        let stage2_thresh = if state.telemetry.target_goals >= 2 {
+            config.stage2_trigger_secs_multi
+        } else {
+            config.stage2_trigger_secs_single
+        };
+        let yield_thresh = if state.telemetry.target_goals >= 2 {
+            config.yield_stagnation_secs_multi
+        } else {
+            config.yield_stagnation_secs_single
+        };
+
+        let mut entered_s2 = false;
+        let mut changed = false;
+
+        if state.telemetry.stage == RadixStage::Stage1Fast
+            && !config.is_subagent
+            && stag_secs >= stage2_thresh
+        {
+            state.telemetry.stage = RadixStage::Stage2AdvisorActive;
+            state.telemetry.stage2_entered_ms = Some(now_ms);
+            shared.stage2_notice_pending.store(true, Ordering::Release);
+            entered_s2 = true;
+            changed = true;
+        }
+
+        if state.telemetry.stage == RadixStage::Stage2AdvisorActive
+            && state.telemetry.advisor_absorbed_ms.is_none()
+            && shared.advisor_terminal_no_items.load(Ordering::Acquire)
+            && !shared.advisor_in_flight.load(Ordering::Acquire)
+            && !state.pending_advice.iter().any(|h| !h.delivered)
+        {
+            state.telemetry.advisor_absorbed_ms = Some(now_ms);
+            changed = true;
+        }
+
+        if state.telemetry.stage == RadixStage::Stage2AdvisorActive
+            && !config.is_subagent
+            && state.telemetry.advisor_absorbed_ms.is_some()
+            && stag_secs >= yield_thresh
+            && !state.telemetry.yield_requested
+        {
+            state.telemetry.stage = RadixStage::YieldSuggested;
+            state.telemetry.yield_requested = true;
+            changed = true;
+        }
+
+        (entered_s2, changed)
+    });
+
+    if state_changed {
+        shared.persist();
+    }
+
+    if entered_stage2 {
+        maybe_spawn_advisor(config, shared, advisor_llm, advisor_model, false);
+    }
+
+    // Priority 1: Deliver newly arrived async advisor hypotheses.
+    let advice_msg = shared.write_state(|state| {
+        let undelivered: Vec<usize> = state
+            .pending_advice
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| !h.delivered)
+            .map(|(i, _)| i)
+            .collect();
+        if undelivered.is_empty() {
+            return None;
+        }
+        let mut out = String::from("[Radix Advisor] Strategic hypotheses:\n");
+        for idx in undelivered {
+            let h = &mut state.pending_advice[idx];
+            h.delivered = true;
+            let surf = h.target_surface.as_deref().unwrap_or("any");
+            let ident = h.suggested_identity.as_deref().unwrap_or("any");
+            let _ = writeln!(
+                out,
+                "- [{}] (surface={surf}, identity={ident}, conf={:.2}): {}",
+                h.id, h.confidence, h.summary
+            );
+        }
+        state.telemetry.advisor_absorbed_ms = Some(now_ms);
+        shared.stage2_notice_pending.store(false, Ordering::Release);
+        Some(out)
+    });
+
+    if let Some(msg) = advice_msg {
+        shared.persist();
+        let clipped = clip_chars(&msg, config.max_nudge_chars);
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+        return Ok(HookDecision::Continue);
+    }
+
+    // Priority 2: Bare Stage-2 transition notice (does NOT set advisor_absorbed_ms).
+    if shared.stage2_notice_pending.swap(false, Ordering::AcqRel) {
+        let notice = build_stage2_notice(shared);
+        let clipped = clip_chars(&notice, config.max_nudge_chars);
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+        return Ok(HookDecision::Continue);
+    }
+
+    // Priority 3: Step-based stagnation damping nudge.
+    let nudge_msg = shared.read_state(|state| {
+        let stag = state.telemetry.stagnation_steps;
+        let last_nudged = shared.last_nudged_stagnation_step.load(Ordering::Acquire);
+        if stag < config.stagnation_steps_nudge
+            || stag < last_nudged.saturating_add(config.stagnation_steps_nudge)
+        {
+            return None;
+        }
+        Some((stag, build_stagnation_nudge(state)))
+    });
+
+    if let Some((stag, msg)) = nudge_msg {
+        shared
+            .last_nudged_stagnation_step
+            .store(stag, Ordering::Release);
+        let clipped = clip_chars(&msg, config.max_nudge_chars);
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+        return Ok(HookDecision::Continue);
+    }
+
+    // KV-Cache Iron Rule: 100% silent on normal progress (ZERO message mutations).
+    Ok(HookDecision::Continue)
+}
+
+fn build_stage2_notice(shared: &RadixSharedState) -> String {
+    shared.read_state(|state| {
+        let mut out = format!(
+            "[Radix Stage 2] No frontier delta for {}s; shifted to Stage 2 in-session (async strategic advisor requested). Pivot away from repeated actions.",
+            state.telemetry.stagnation_secs
+        );
+        let top = state.prioritized_open_frontier(5);
+        if !top.is_empty() {
+            out.push_str("\nTop open/reopened frontier:");
+            for entry in top {
+                let tag = if entry.status == FrontierStatus::Reopened {
+                    "REOPENED"
+                } else {
+                    "unexplored"
+                };
+                let _ = write!(out, "\n- [{tag}] {} [{}]", entry.surface, entry.condition);
+            }
+        }
+        out
+    })
+}
+
+fn build_stagnation_nudge(state: &super::state::RadixState) -> String {
+    let mut out = format!(
+        "[Radix Nudge] {} steps without new frontier/identity delta. Shift to untested conditions or open frontier:",
+        state.telemetry.stagnation_steps
+    );
+    let top = state.prioritized_open_frontier(5);
+    if top.is_empty() {
+        out.push_str("\n- Enumerate unexplored paths, parameters, or alternate identities.");
+    } else {
+        for entry in top {
+            let tag = match entry.status {
+                FrontierStatus::Reopened => {
+                    let who = entry.reopened_by_identity.as_deref().unwrap_or("new_id");
+                    format!("REOPENED by {who}")
+                }
+                _ => format!("prio={}", entry.priority),
+            };
+            let _ = write!(out, "\n- ({tag}) {} [{}]", entry.surface, entry.condition);
+        }
+    }
+    out
+}
+
+pub async fn handle_on_stop(
+    config: &RadixControlConfig,
+    shared: &Arc<RadixSharedState>,
+    ctx: &PluginContext,
+    stop_ctx: &StopContext,
+) -> CoreResult<HookDecision> {
+    if config.is_subagent {
+        return Ok(HookDecision::Continue);
+    }
+
+    let limits = ctx.session.budget_limits().await;
+    let usage = ctx.session.budget_usage().await;
+    let budget_exhausted = (limits.max_steps > 0 && usage.steps >= limits.max_steps)
+        || (limits.max_tokens > 0 && usage.total_tokens >= limits.max_tokens)
+        || (limits.max_wall_secs > 0 && usage.elapsed_secs >= limits.max_wall_secs);
+    if budget_exhausted {
+        return Ok(HookDecision::Continue);
+    }
+
+    let effective_cap = config.max_stop_retries.min(stop_ctx.max_stop_retries);
+    if stop_ctx.stop_retry_count >= effective_cap {
+        return Ok(HookDecision::Continue);
+    }
+
+    let feedback_opt = shared.read_state(|state| {
+        if state.telemetry.target_goals > 0
+            && state.telemetry.verified_goals >= state.telemetry.target_goals
+        {
+            return None;
+        }
+
+        let mut candidates: Vec<&super::state::FrontierEntry> = state
+            .frontier
+            .iter()
+            .filter(|e| {
+                e.status == FrontierStatus::Reopened
+                    || (e.status == FrontierStatus::Unexplored && e.priority >= 70)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        candidates.sort_by(|a, b| {
+            let a_reopen = u8::from(a.status == FrontierStatus::Reopened);
+            let b_reopen = u8::from(b.status == FrontierStatus::Reopened);
+            b_reopen
+                .cmp(&a_reopen)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+        candidates.truncate(5);
+
+        let mut out = format!(
+            "[Radix Stop Gate] Verified goals {}/{}; high-priority frontier remains unexplored/reopened. Probe these before stopping:",
+            state.telemetry.verified_goals, state.telemetry.target_goals
+        );
+        for entry in candidates {
+            let tag = if entry.status == FrontierStatus::Reopened {
+                "REOPENED"
+            } else {
+                "unexplored"
+            };
+            let _ = write!(
+                out,
+                "\n- [{tag} p={}] {} [{}]",
+                entry.priority, entry.surface, entry.condition
+            );
+        }
+        Some(clip_chars(&out, config.max_nudge_chars))
+    });
+
+    match feedback_opt {
+        Some(feedback) => Ok(HookDecision::Retry { feedback }),
+        None => Ok(HookDecision::Continue),
+    }
+}
