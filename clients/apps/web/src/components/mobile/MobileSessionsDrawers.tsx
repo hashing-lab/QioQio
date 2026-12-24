@@ -191,12 +191,21 @@ export function MobileNewThreadDrawer({
 }: MobileNewThreadDrawerProps) {
   const { t } = useUiPrefs();
   const catalog = workspace.catalog;
-  const [projectId, setProjectId] = useState(workspace.projects[0]?.id ?? "");
+  const [projectId, setProjectId] = useState<string | null | undefined>(workspace.projects[0]?.id);
   const [workdirOverride, setWorkdirOverride] = useState<string | null>(null);
   const [scenario, setScenario] = useState(catalog?.default_scenario ?? "minimal");
   const [workMode, setWorkMode] = useState("act");
   const [useWorktree, setUseWorktree] = useState(false);
   const [prompt, setPrompt] = useState("");
+
+  // undefined: no project has loaded yet; null: the displayed project disappeared.
+  const firstProjectId = workspace.projects[0]?.id;
+  const selectedProjectId = projectId === undefined ? firstProjectId
+    : workspace.projects.some((p) => p.id === projectId) ? projectId : null;
+  useEffect(() => {
+    if (selectedProjectId !== projectId) setProjectId(selectedProjectId);
+  }, [projectId, selectedProjectId]);
+  const needsWorkspace = selectedProjectId === null && !workdirOverride;
 
   const scenarioOptions = (
     catalog?.scenarios?.length ? catalog.scenarios : [{ id: "minimal", label: "Minimal" }]
@@ -225,13 +234,14 @@ export function MobileNewThreadDrawer({
                 {workspace.projects.map((p) => (
                   <button
                     key={p.id}
+                    aria-pressed={!workdirOverride && selectedProjectId === p.id}
                     type="button"
                     onClick={() => {
                       setWorkdirOverride(null);
                       setProjectId(p.id);
                     }}
                     className={`min-h-[38px] px-3 rounded-xl border text-xs cursor-pointer ${
-                      !workdirOverride && projectId === p.id
+                      !workdirOverride && selectedProjectId === p.id
                         ? "border-[var(--qio-accent)] bg-[var(--qio-selection)] font-medium text-[var(--qio-text)]"
                         : "border-[var(--qio-line)] bg-[var(--qio-raised)] text-[var(--qio-secondary)]"
                     }`}
@@ -277,6 +287,7 @@ export function MobileNewThreadDrawer({
               </div>
             </div>
 
+            {needsWorkspace && <p role="status" className="text-xs text-[var(--qio-secondary)]">{t("Workspace unavailable. Choose a workspace or directory.", "原工作区不可用，请重新选择工作区或目录。")}</p>}
             <label className="flex items-center gap-2 text-xs text-[var(--qio-text)]">
               <input
                 type="checkbox"
@@ -296,11 +307,13 @@ export function MobileNewThreadDrawer({
 
             <button
               type="button"
+              disabled={needsWorkspace}
               onClick={() => {
+                if (needsWorkspace) return;
                 void workspace.createThread({
                   project_id: workdirOverride
                     ? null
-                    : projectId || workspace.projects[0]?.id || null,
+                    : selectedProjectId ?? null,
                   workdir_override: workdirOverride,
                   scenario,
                   work_mode: workMode,
@@ -309,7 +322,7 @@ export function MobileNewThreadDrawer({
                 });
                 onOpenChange(false);
               }}
-              className="w-full min-h-[44px] rounded-xl bg-[var(--qio-accent)] text-[var(--qio-on-accent)] text-sm font-medium cursor-pointer"
+              className="w-full min-h-[44px] rounded-xl bg-[var(--qio-accent)] text-[var(--qio-on-accent)] text-sm font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {t("Create Thread", "创建对话")}
             </button>
