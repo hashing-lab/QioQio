@@ -68,6 +68,7 @@ enabled = [
   "m11_multi_agent_orchestrator",
   "m13_output_compressor",
   "m14_frontier_ledger",
+  "m15_fact_cloud",
 ]
 
 [plugins.config.m02_progressive_skills]
@@ -123,6 +124,14 @@ surface_canonicalization = "exact_document_uri"
 single_carrier_auto_focus = false
 final_synthesis_mode = "deliverable_report"
 enable_provenance_schema = true
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/research"]
+write_vault = "domain/research"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = true
 
 [plugins.config.web_research]
 enabled = true

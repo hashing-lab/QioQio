@@ -34,7 +34,7 @@ use qioqio_plugins::m12_temporary_scaffolds::{
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
 use qioqio_plugins::m17_radix_control::RadixControlPlugin;
-use qioqio_plugins::state_bridge::{DigestAnchorProvider, StopGateProvider};
+use qioqio_plugins::state_bridge::{DigestAnchorProvider, FactRecallProvider, StopGateProvider};
 use qioqio_profiles::{NetworkPolicy, ProfileConfig};
 use qioqio_tools::{
     AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig, DeferredToolMask, EditTool,
@@ -424,14 +424,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
-    // Mount M04/M14 first (bridge handles), then M10/M13, then M15/M16 (anchor providers),
-    // then M05 and other plugins, and finally M11 so cold probes inherit all base plugins.
+    // Mount M04/M14 first (bridge handles), then M10/M13, then M15/M16 (anchor & recall providers),
+    // then M17 (consumes M15 FactRecallProvider), then M05 and other plugins, and finally M11 so
+    // cold probes inherit all base plugins.
     mount_plan.sort_by_key(|(id, _)| match id.as_str() {
         "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
         "m10_safety_guard" | "m13_output_compressor" => 1u8,
-        "m15_fact_cloud" | "m16_asset_space" | "m17_radix_control" => 2u8,
-        "m11_multi_agent_orchestrator" => 4u8,
-        _ => 3u8,
+        "m15_fact_cloud" | "m16_asset_space" => 2u8,
+        "m17_radix_control" => 3u8,
+        "m11_multi_agent_orchestrator" => 5u8,
+        _ => 4u8,
     });
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
@@ -681,6 +683,14 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m17_radix_control" => {
+                let m15_enabled = enabled_ids.iter().any(|id| id == "m15_fact_cloud");
+                let fact_recall = if m15_enabled {
+                    fact_cloud_opt
+                        .as_ref()
+                        .map(|m15| Arc::clone(m15) as Arc<dyn FactRecallProvider>)
+                } else {
+                    None
+                };
                 let plugin = build_m17_plugin(
                     profile,
                     workspace_root,
@@ -688,6 +698,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     mock_script,
                     Some(Arc::clone(&rate_limit_tracker)),
                     llm_trace,
+                    fact_recall,
                 );
                 radix_control_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
@@ -1448,6 +1459,12 @@ mod web_research_mount_tests {
             "audited_rg",
             "bash_pty",
             "edit",
+            "fact_feedback",
+            "fact_get",
+            "fact_graph",
+            "fact_record",
+            "fact_revise",
+            "fact_search",
             "frontier_record_evidence",
             "frontier_record_result",
             "frontier_register_invariant",
@@ -1520,6 +1537,12 @@ mod web_research_mount_tests {
             "audited_rg",
             "bash_pty",
             "edit",
+            "fact_feedback",
+            "fact_get",
+            "fact_graph",
+            "fact_record",
+            "fact_revise",
+            "fact_search",
             "glob",
             "ls",
             "mux_session",

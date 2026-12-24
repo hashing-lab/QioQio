@@ -168,14 +168,24 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   interleaved-thinking wipes), tightened imprint triggers/caps/decay (`decay_turns: 1`) across
 //   `cyber-session` & `cyber-container`, fixed `nc`/`ncat` `forbid_cmd_regex` false blocks, and
 //   added targeted `wait_subagent` `last_seq` & `writeup_dir` isolation guards in `cyber-commander`.
+// - Enabled `m15_fact_cloud` (Local Fact Cloud + 6 `fact_*` tools) by default across all cyber
+//   benchmark profiles (`cyber-{radix,session,commander,container,tsecbench}.toml`); M02 Stage-1
+//   catalog, static prefixes, worker prefixes, iron rules, prohibitions, and forced imprint counts
+//   remain 100% byte-identical.
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "1e53de71126ea0392ff3722c870e7e4dbe722f52f373caf4b72e7050d238f0dc",
+        profile_sha256: "4eebf23e3f0e109aa1a6db847a20674064b7a8c3233865f0265ef0ca1ba50b93",
         tool_names: &[
             "audited_rg",
             "bash_pty",
             "edit",
+            "fact_feedback",
+            "fact_get",
+            "fact_graph",
+            "fact_record",
+            "fact_revise",
+            "fact_search",
             "glob",
             "ls",
             "mux_session",
@@ -189,7 +199,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "f7197da5d16e344b5d7d5b60d0dc8e03261a7828e768f7718d5f84de8c1d0a2a",
+        tool_specs_sha256: "d56f2b0be205a1b48fa0d34e5b9c3fb0ef6f27d4b1f3826c931ed0de2d91e47d",
         static_prefix_sha256: "f607813737a32902c188c9774c40b53a641e66c8880889df10698242f1a70f82",
         worker_prefix_sha256: Some(
             "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
@@ -201,11 +211,17 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-session",
-        profile_sha256: "4391b2992600923f0e295add4b7b915d3ea3f3bf1779d8fe65d459eefb82f728",
+        profile_sha256: "7b2939b64611bbde4f2336692a1d7640c80986967c02df640fc98f3b98ec0b85",
         tool_names: &[
             "audited_rg",
             "bash_pty",
             "edit",
+            "fact_feedback",
+            "fact_get",
+            "fact_graph",
+            "fact_record",
+            "fact_revise",
+            "fact_search",
             "glob",
             "ls",
             "mux_session",
@@ -219,7 +235,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "15014b97c7841dc70db85ecca488d1f0446d2fc0a91bdc9f08644a2f5f173cb6",
+        tool_specs_sha256: "2e527153923861af173639d9d6283593547a93344ffe5491a5f8db07eee3a331",
         static_prefix_sha256: "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
         worker_prefix_sha256: Some(
             "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
@@ -231,11 +247,17 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-tsecbench",
-        profile_sha256: "951583a5f7a723cefc09a1aee4a117b89eb5223516fa0c37ef5d8e4497345fc3",
+        profile_sha256: "458a420cedb3ccd7b8d83f9ec6831720791da2b754f2a49d747e288dc0fd642f",
         tool_names: &[
             "audited_rg",
             "bash_pty",
             "edit",
+            "fact_feedback",
+            "fact_get",
+            "fact_graph",
+            "fact_record",
+            "fact_revise",
+            "fact_search",
             "frontier_record_evidence",
             "frontier_record_result",
             "frontier_register_invariant",
@@ -251,7 +273,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "cda0095f8532a8f0114ade8e891fc3e479814b8031d75219665fa8001cb03587",
+        tool_specs_sha256: "5396c529cfe778c2ae570e083d6bb6911f629150ed8fe936a46942c25ab5fcdc",
         static_prefix_sha256: "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
         worker_prefix_sha256: Some(
             "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
@@ -263,13 +285,19 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-container",
-        profile_sha256: "56da2f2de960477861bcfcb4f460851b2793d3fc4007e7514c57a82568a98a28",
+        profile_sha256: "d99710d83751f31ae39cd22ec23cfec88d35379ee898b671df9906fcea1696cf",
         tool_names: &[
             "ast_grep_wrapper",
             "audited_rg",
             "bash_pty",
             "code_mode",
             "edit",
+            "fact_feedback",
+            "fact_get",
+            "fact_graph",
+            "fact_record",
+            "fact_revise",
+            "fact_search",
             "frontier_record_evidence",
             "frontier_record_result",
             "frontier_register_invariant",
@@ -292,7 +320,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "3fa82ce6aa5abb9f41ed88ebc77efa927bd040b37b35bb6e7a6daf4cf4263f4d",
+        tool_specs_sha256: "9438d4cb4da64c8b83602050d84477d6d52378fe3e9bea27239f9f0176707ed5",
         static_prefix_sha256: "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
         worker_prefix_sha256: Some(
             "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
@@ -526,6 +554,7 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
 
     let enabled = profile.plugins.effective_enabled();
     assert!(enabled.iter().any(|id| id == "m17_radix_control"));
+    assert!(enabled.iter().any(|id| id == "m15_fact_cloud"));
     assert!(!enabled.iter().any(|id| id == "m14_frontier_ledger"));
 
     let m17 = assembled
@@ -535,6 +564,10 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
     assert_eq!(
         m17.config().extractor_mode,
         qioqio_plugins::m17_radix_control::ExtractorMode::Cyber
+    );
+    assert!(
+        m17.has_fact_recall(),
+        "cyber-radix must wire m15_fact_cloud into m17_radix_control as FactRecallProvider"
     );
     assert_eq!(
         profile.plugins.config.m05_context_hygiene.compaction_max_tokens,
@@ -573,6 +606,12 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
         "audited_rg",
         "bash_pty",
         "edit",
+        "fact_feedback",
+        "fact_get",
+        "fact_graph",
+        "fact_record",
+        "fact_revise",
+        "fact_search",
         "glob",
         "ls",
         "mux_session",
@@ -670,5 +709,11 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
             .iter()
             .any(|p| p.metadata().id == qioqio_plugins::M17_PLUGIN_ID),
         "m17_radix_control must propagate into NativeSubagentRuntime::base_plugins"
+    );
+    assert!(
+        rt.base_plugins
+            .iter()
+            .any(|p| p.metadata().id == qioqio_plugins::M15_PLUGIN_ID),
+        "m15_fact_cloud must propagate into NativeSubagentRuntime::base_plugins"
     );
 }

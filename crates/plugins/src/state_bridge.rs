@@ -102,6 +102,9 @@ impl SpillRegistry {
 /// Maximum character budget (~300 tokens) for any single [`DigestAnchorProvider`] snapshot.
 pub const MAX_DIGEST_ANCHOR_CHARS: usize = 1_200;
 
+/// Maximum character budget for a compact passive fact recall snippet injected on state events.
+pub const MAX_FACT_RECALL_CHARS: usize = 900;
+
 /// Uniform stop-gate verdict returned by state plugins (`M04`, `M14`, etc.) to `M07::on_stop`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopDecision {
@@ -131,6 +134,26 @@ pub trait DigestAnchorProvider: Send + Sync {
     fn provider_id(&self) -> &str;
     /// Renders a compact (`<= 300` tokens / `<= 1200` chars) state snapshot for compaction headers.
     async fn render_digest_anchor(&self, ctx: &PluginContext) -> CoreResult<Option<String>>;
+}
+
+/// Plugin-layer read-only compact fact recall provider implemented by `M15::FactCloudPlugin`
+/// and optionally consumed by event-driven controllers (such as `M17::RadixControlPlugin`).
+pub trait FactRecallProvider: Send + Sync {
+    fn provider_id(&self) -> &str;
+    /// Returns `false` when recall/hints are disabled (e.g. blind-safe `harvest_only` mode).
+    fn is_recall_enabled(&self) -> bool {
+        true
+    }
+    /// Queries authorized read vaults against one or more concise observed cues and returns
+    /// a compact, epistemically separated summary (`<= max_chars`), or `None` when disabled,
+    /// unavailable, or zero relevant facts match.
+    fn recall_compact(
+        &self,
+        ctx: &PluginContext,
+        cues: &[String],
+        limit: usize,
+        max_chars: usize,
+    ) -> Option<String>;
 }
 
 /// Domain-agnostic surface candidate passed from `M01` static indexers into `M14` via

@@ -30,7 +30,9 @@ use qioqio_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::state_bridge::{DigestAnchorProvider, MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor};
+use crate::state_bridge::{
+    DigestAnchorProvider, FactRecallProvider, MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor,
+};
 
 pub use observer::{ExtractorMode, now_epoch_ms};
 pub use state::{
@@ -101,6 +103,7 @@ pub struct RadixControlPlugin {
     mapper_model: Option<String>,
     advisor_llm: Option<Arc<dyn LlmProvider>>,
     advisor_model: Option<String>,
+    fact_recall: Option<Arc<dyn FactRecallProvider>>,
     sink_cursors: Arc<StdMutex<HashMap<PathBuf, u64>>>,
 }
 
@@ -126,8 +129,18 @@ impl RadixControlPlugin {
             mapper_model: None,
             advisor_llm: None,
             advisor_model: None,
+            fact_recall: None,
             sink_cursors: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_fact_recall(mut self, provider: Arc<dyn FactRecallProvider>) -> Self {
+        self.fact_recall = Some(provider);
+        self
+    }
+
+    pub fn has_fact_recall(&self) -> bool {
+        self.fact_recall.is_some()
     }
 
     pub fn with_mapper_llm(
@@ -163,6 +176,7 @@ impl RadixControlPlugin {
             mapper_model: self.mapper_model.clone(),
             advisor_llm: None,
             advisor_model: None,
+            fact_recall: None,
             sink_cursors: Arc::clone(&self.sink_cursors),
         }
     }
@@ -350,6 +364,7 @@ impl HarnessPlugin for RadixControlPlugin {
             .store(false, std::sync::atomic::Ordering::Release);
         self.shared.clear_platform_hint_state();
         self.shared.reset_alert_streaks();
+        self.shared.reset_recall_state();
         self.shared
             .advisor_terminal_no_items
             .store(false, std::sync::atomic::Ordering::Release);
@@ -377,7 +392,7 @@ impl HarnessPlugin for RadixControlPlugin {
 
     async fn before_model(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
         controller::handle_before_model(
@@ -385,6 +400,8 @@ impl HarnessPlugin for RadixControlPlugin {
             &self.shared,
             self.advisor_llm.as_ref(),
             self.advisor_model.as_deref(),
+            self.fact_recall.as_ref(),
+            ctx,
             model_ctx,
         )
     }

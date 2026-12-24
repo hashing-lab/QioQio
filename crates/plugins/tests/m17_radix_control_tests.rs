@@ -1743,3 +1743,275 @@ async fn p1_p2_review_regressions_filter_closure_same_epoch_ipv6_subagent_and_st
         assert_eq!(entry.status, FrontierStatus::Unexplored);
     });
 }
+
+#[tokio::test]
+async fn m17_passive_fact_recall_fires_once_on_fingerprint_dedups_and_respects_blind_mode() {
+    use qioqio_facts::{
+        EvidenceKind, FactKind, FactStore, NewEvidenceInput, NewFactInput, OriginRef, ScopeSpec,
+        VerificationStatus, Visibility,
+    };
+    use qioqio_plugins::{FactCloudPlugin, FactCloudPluginConfig, FactRecallProvider};
+
+    let ws_dir = TempDir::new().unwrap();
+    let facts_dir = TempDir::new().unwrap();
+
+    // Seed two realistic facts (one verified mechanism, one bounded negative finding) outside workspace.
+    let store = FactStore::open_dir(facts_dir.path()).unwrap();
+    let origin = OriginRef::agent("bench", "curator", "seed", "seed-1");
+    store
+        .record_fact(NewFactInput {
+            vault: "global".to_owned(),
+            visibility: Visibility::Shareable,
+            kind: FactKind::Mechanism,
+            title: "Nginx + PHP-FPM error.log poisoning".to_owned(),
+            claim: "Request-line injection into nginx error.log executes via LFI using short echo tags.".to_owned(),
+            excerpt: None,
+            surface: "nginx+php-fpm::lfi".to_owned(),
+            dimension: Default::default(),
+            sub_anchors: vec!["nginx".to_owned(), "php".to_owned()],
+            scope: ScopeSpec {
+                subject: "web".to_owned(),
+                component: "nginx+php-fpm".to_owned(),
+                version_range: "1.18+".to_owned(),
+                ..Default::default()
+            },
+            testability: Default::default(),
+            requested_status: Some(VerificationStatus::Verified),
+            lifecycle: None,
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: Default::default(),
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: vec!["nginx".to_owned(), "php".to_owned()],
+            origin: origin.clone(),
+            evidence: vec![NewEvidenceInput {
+                relation: Default::default(),
+                evidence_kind: EvidenceKind::HumanReview,
+                locator: "seed://nginx-php".to_owned(),
+                content_sha256: None,
+                summary: "verified mechanism".to_owned(),
+                upstream_lineage_key: None,
+                ext: Default::default(),
+            }],
+            host_verified_evidence: true,
+            source_bundle_id: None,
+            ext: Default::default(),
+        })
+        .unwrap();
+    store
+        .record_fact(NewFactInput {
+            vault: "global".to_owned(),
+            visibility: Visibility::Shareable,
+            kind: FactKind::NegativeFinding,
+            title: "OpenSSH 8.9 Ubuntu PerSourcePenalties throttles rapid auth probes".to_owned(),
+            claim: "Rapid concurrent password retries trigger escalating lockout delays on Ubuntu 8.9p1.".to_owned(),
+            excerpt: None,
+            surface: "openssh::auth".to_owned(),
+            dimension: Default::default(),
+            sub_anchors: vec!["openssh".to_owned()],
+            scope: ScopeSpec {
+                subject: "ssh".to_owned(),
+                component: "openssh".to_owned(),
+                version_range: "8.9p1".to_owned(),
+                ..Default::default()
+            },
+            testability: Default::default(),
+            requested_status: Some(VerificationStatus::Verified),
+            lifecycle: None,
+            closure_proof: None,
+            tested_scope: Some("password auth retries from single source IP".to_owned()),
+            untested_gap: Some("key-based auth and slow-paced valid credentials".to_owned()),
+            outcome_class: Default::default(),
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: vec!["openssh".to_owned()],
+            origin,
+            evidence: vec![NewEvidenceInput {
+                relation: Default::default(),
+                evidence_kind: EvidenceKind::HumanReview,
+                locator: "seed://openssh".to_owned(),
+                content_sha256: None,
+                summary: "verified penalty bound".to_owned(),
+                upstream_lineage_key: None,
+                ext: Default::default(),
+            }],
+            host_verified_evidence: true,
+            source_bundle_id: None,
+            ext: Default::default(),
+        })
+        .unwrap();
+
+    let m15 = Arc::new(FactCloudPlugin::with_store(
+        FactCloudPluginConfig {
+            facts_dir: facts_dir.path().to_path_buf(),
+            read_vaults: vec!["global".to_owned()],
+            write_vault: "engagement/bench/t1".to_owned(),
+            inject_session_hint: true,
+            max_hint_chars: 1200,
+            allow_agent_writes: true,
+            subject_hint: None,
+            untrusted_repo: true,
+            auto_harvest_m14_on_stop: false,
+        },
+        store,
+    ));
+
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stagnation_steps_nudge: 5,
+        ..Default::default()
+    })
+    .with_fact_recall(Arc::clone(&m15) as Arc<dyn FactRecallProvider>);
+    assert!(plugin.has_fact_recall());
+
+    let ctx = make_plugin_ctx(ws_dir.path());
+    let mut start = make_start_ctx(ws_dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 1. Observing HTTP Server/X-Powered-By (including `curl -v` `< ` prefix) triggers one compact recall.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -v http://10.0.0.10/"}),
+        "< HTTP/1.1 200 OK\r\n< Server: nginx/1.18.0 (Ubuntu) Python/3.11.4\r\n< X-Powered-By: PHP/7.4.3\r\n\r\nhi",
+        false,
+    )
+    .await;
+    let mut msgs = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs, 1).await;
+    assert_eq!(msgs.len(), 1, "first matching fingerprint must inject one recall note");
+    assert!(msgs[0].content.contains("[FactCloud M15 Recall]"));
+    assert!(msgs[0].content.contains("Nginx + PHP-FPM"));
+    assert!(msgs[0].content.contains("[verified|"));
+    assert!(
+        !msgs[0].content.contains("python/3.11.4"),
+        "generic runtime token Python/x in Server header must be filtered from passive recall cues"
+    );
+
+    // 2. Repeating the exact same fingerprint stays 100% silent (deduped).
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.10/login"}),
+        "HTTP/1.1 200 OK\r\nServer: nginx/1.18.0 (Ubuntu)\r\n\r\nlogin",
+        false,
+    )
+    .await;
+    msgs.clear();
+    call_before_model(&plugin, &ctx, &mut msgs, 2).await;
+    assert!(msgs.is_empty(), "already-recalled fingerprint must not spam before_model");
+
+    // 3. Unmatched fingerprint stays 100% silent (KV-cache Iron Rule).
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.10:8443/"}),
+        "HTTP/1.1 200 OK\r\nServer: Caddy/2.7.5\r\n\r\nok",
+        false,
+    )
+    .await;
+    msgs.clear();
+    call_before_model(&plugin, &ctx, &mut msgs, 3).await;
+    assert!(msgs.is_empty(), "unmatched fingerprint must produce zero message mutations");
+
+    // 4. fact_* tool outputs must never self-trigger passive recall.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "fact_search",
+        json!({"query": "openssh"}),
+        "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.14",
+        false,
+    )
+    .await;
+    msgs.clear();
+    call_before_model(&plugin, &ctx, &mut msgs, 4).await;
+    assert!(msgs.is_empty(), "fact_* tool outputs must not self-trigger passive recall");
+
+    // 5. Real SSH banner observed via bash_pty recalls the bounded negative finding with gap.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "nc -nv -w 2 10.0.0.10 22"}),
+        "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.14",
+        false,
+    )
+    .await;
+    msgs.clear();
+    call_before_model(&plugin, &ctx, &mut msgs, 5).await;
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].content.contains("[bounded_neg|"));
+    assert!(msgs[0].content.contains("gap:"));
+
+    // 6. Stagnation nudge includes concise Fact Cloud reminder when FactRecallProvider is attached.
+    plugin.shared_state().write_state(|s| {
+        s.telemetry.stagnation_steps = 5;
+    });
+    msgs.clear();
+    call_before_model(&plugin, &ctx, &mut msgs, 6).await;
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].content.contains("[Radix Nudge]"));
+    assert!(msgs[0].content.contains("fact_search"));
+
+    // 7. Blind-safe mode (`inject_session_hint = false`) suppresses passive recall completely.
+    let blind_store = FactStore::open_dir(facts_dir.path()).unwrap();
+    let m15_blind = Arc::new(FactCloudPlugin::with_store(
+        FactCloudPluginConfig {
+            facts_dir: facts_dir.path().to_path_buf(),
+            read_vaults: vec!["global".to_owned()],
+            write_vault: "engagement/bench/t1".to_owned(),
+            inject_session_hint: false,
+            max_hint_chars: 1200,
+            allow_agent_writes: true,
+            subject_hint: None,
+            untrusted_repo: true,
+            auto_harvest_m14_on_stop: false,
+        },
+        blind_store,
+    ));
+    let plugin_blind = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        ..Default::default()
+    })
+    .with_fact_recall(m15_blind as Arc<dyn FactRecallProvider>);
+    let mut start_b = make_start_ctx(ws_dir.path(), BTreeMap::new());
+    plugin_blind.before_agent(&ctx, &mut start_b).await.unwrap();
+    call_wrap(
+        &plugin_blind,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.10/"}),
+        "HTTP/1.1 200 OK\r\nServer: nginx/1.18.0 (Ubuntu)\r\n\r\nhi",
+        false,
+    )
+    .await;
+    msgs.clear();
+    call_before_model(&plugin_blind, &ctx, &mut msgs, 1).await;
+    assert!(msgs.is_empty(), "blind-safe M15 (inject_session_hint=false) must emit zero passive recalls");
+
+    // Blind-safe mode must also omit `fact_search` hints from stagnation nudges (tools are disabled in harvest_only).
+    plugin_blind.shared_state().write_state(|s| {
+        s.telemetry.stagnation_steps = 5;
+    });
+    msgs.clear();
+    call_before_model(&plugin_blind, &ctx, &mut msgs, 2).await;
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].content.contains("[Radix Nudge]"));
+    assert!(
+        !msgs[0].content.contains("fact_search"),
+        "blind-safe M15 must not instruct the agent to call disabled fact_search on stagnation"
+    );
+}

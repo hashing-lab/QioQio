@@ -348,3 +348,97 @@ fn m15_tool_specs_emit_valid_json_schema_object_properties() {
     assert!(props.contains_key("claim"));
     assert!(props.contains_key("kind"));
 }
+
+#[tokio::test]
+async fn m15_read_only_mode_omits_write_tools_and_write_hints() {
+    use crate::state_bridge::DigestAnchorProvider;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let facts_dir = tmp.path().join("facts_home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Seed one active fact so render_digest_anchor also emits an anchor.
+    let seed_store = qioqio_facts::FactStore::open_dir(&facts_dir).unwrap();
+    seed_store
+        .record_fact(qioqio_facts::NewFactInput {
+            vault: "domain/cyber".to_owned(),
+            visibility: qioqio_facts::Visibility::Private,
+            kind: qioqio_facts::FactKind::Invariant,
+            title: "Read-only seed".to_owned(),
+            claim: "Reverse proxy normalizes duplicate slashes before auth.".to_owned(),
+            excerpt: None,
+            surface: "edge::proxy".to_owned(),
+            dimension: qioqio_facts::AnalysisAspect::StructureAndSurface,
+            sub_anchors: vec![],
+            scope: qioqio_facts::ScopeSpec::default(),
+            testability: qioqio_facts::Testability::TestableNow,
+            requested_status: Some(qioqio_facts::VerificationStatus::Verified),
+            lifecycle: None,
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: qioqio_facts::OutcomeClass::TargetBehavior,
+            wait_condition: None,
+            skill_refs: vec![],
+            tags: vec![],
+            origin: qioqio_facts::OriginRef::human("tester"),
+            evidence: vec![],
+            host_verified_evidence: true,
+            source_bundle_id: None,
+            ext: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: vec!["global".to_owned(), "domain/cyber".to_owned()],
+        write_vault: "engagement/cyber".to_owned(),
+        inject_session_hint: true,
+        max_hint_chars: 1200,
+        allow_agent_writes: false,
+        subject_hint: None,
+        untrusted_repo: true,
+        auto_harvest_m14_on_stop: true,
+    });
+
+    let tool_names: Vec<String> = plugin.tools().into_iter().map(|t| t.spec().name).collect();
+    assert_eq!(tool_names, vec!["fact_search", "fact_get", "fact_graph"]);
+
+    let pctx = test_plugin_ctx(&ws);
+    let mut start = AgentStartContext {
+        static_system_prefix: "base".to_owned(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    plugin.before_agent(&pctx, &mut start).await.unwrap();
+    assert!(start.static_system_prefix.contains("(read-only)"));
+    assert!(!start.static_system_prefix.contains("fact_record"));
+    assert!(!start.static_system_prefix.contains("write_vault"));
+
+    let mut msgs = Vec::new();
+    let mut mask = None;
+    let mut mctx = ModelHookContext {
+        step: 0,
+        static_system_prefix: &start.static_system_prefix,
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx).await.unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].content.contains("(read-only)"));
+    assert!(!msgs[0].content.contains("write_vault"));
+
+    let anchor = plugin
+        .render_digest_anchor(&pctx)
+        .await
+        .unwrap()
+        .expect("non-empty anchor");
+    assert!(anchor.contains("(read-only)"));
+    assert!(!anchor.contains("write_vault"));
+}

@@ -73,6 +73,7 @@ enabled = [
   "m11_multi_agent_orchestrator",
   "m13_output_compressor",
   "m14_frontier_ledger",
+  "m15_fact_cloud",
 ]
 
 [plugins.config.m02_progressive_skills]
@@ -134,3 +135,13 @@ enable_http_dom_strip = true
 min_compress_bytes = 128
 min_spill_bytes = 4096
 spill_dir = ".qioqio/spills"
+
+# Real-world authorized engagements use read-only fact retrieval during active probing
+# (zero manual write ceremony for workers) + automatic post-session M14 harvest.
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/cyber", "domain/code-audit"]
+write_vault = "engagement/cyber"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = false
+auto_harvest_m14_on_stop = true

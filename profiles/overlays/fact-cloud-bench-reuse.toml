@@ -5,7 +5,7 @@
 "$append" = ["m15_fact_cloud"]
 
 [plugins.config.m15_fact_cloud]
-read_vaults = ["global", "domain/code-audit", "domain/bench-cards", "engagement/bench"]
+read_vaults = ["global", "domain/cyber", "domain/code-audit", "domain/bench-cards", "engagement/bench"]
 write_vault = "engagement/bench"
 inject_session_hint = true
 max_hint_chars = 1200

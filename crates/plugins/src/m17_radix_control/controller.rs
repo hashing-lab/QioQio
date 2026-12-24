@@ -15,6 +15,9 @@ use super::advisor::maybe_spawn_advisor;
 use super::observer::clip_chars;
 use super::state::{FrontierStatus, RadixSharedState, RadixStage};
 use super::{PLUGIN_ID, RadixControlConfig};
+use crate::state_bridge::{FactRecallProvider, MAX_FACT_RECALL_CHARS};
+
+const MAX_PASSIVE_FACT_RECALLS: usize = 4;
 
 #[allow(clippy::too_many_arguments)]
 pub fn handle_before_model(
@@ -22,6 +25,8 @@ pub fn handle_before_model(
     shared: &Arc<RadixSharedState>,
     advisor_llm: Option<&Arc<dyn LlmProvider>>,
     advisor_model: Option<&str>,
+    fact_recall: Option<&Arc<dyn FactRecallProvider>>,
+    ctx: &PluginContext,
     model_ctx: &mut ModelHookContext<'_>,
 ) -> CoreResult<HookDecision> {
     if config.is_subagent {
@@ -211,7 +216,8 @@ pub fn handle_before_model(
 
     // Priority 2: Bare Stage-2 transition notice (does NOT set advisor_absorbed_ms).
     if shared.stage2_notice_pending.swap(false, Ordering::AcqRel) {
-        let notice = build_stage2_notice(shared);
+        let mut notice = build_stage2_notice(shared);
+        append_fact_guidance(&mut notice, shared, fact_recall, ctx, 450);
         let clipped = clip_chars(&notice, config.max_nudge_chars);
         model_ctx
             .messages
@@ -231,10 +237,11 @@ pub fn handle_before_model(
         Some((stag, build_stagnation_nudge(state)))
     });
 
-    if let Some((stag, msg)) = nudge_msg {
+    if let Some((stag, mut msg)) = nudge_msg {
         shared
             .last_nudged_stagnation_step
             .store(stag, Ordering::Release);
+        append_fact_guidance(&mut msg, shared, fact_recall, ctx, 450);
         let clipped = clip_chars(&msg, config.max_nudge_chars);
         model_ctx
             .messages
@@ -242,8 +249,57 @@ pub fn handle_before_model(
         return Ok(HookDecision::Continue);
     }
 
+    // Priority 4: Event-driven compact Fact Cloud recall when newly observed component cues match.
+    // Strictly silent (zero message mutation) if disabled or no new cues match authorized read vaults.
+    if let Some(provider) = fact_recall
+        && provider.is_recall_enabled()
+        && shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS
+    {
+        let new_cues = shared.take_pending_recall_cues();
+        if !new_cues.is_empty() {
+            let cap = MAX_FACT_RECALL_CHARS.min(config.max_nudge_chars);
+            if let Some(hits) = provider.recall_compact(ctx, &new_cues, 3, cap) {
+                shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
+                let msg = format!(
+                    "[FactCloud M15 Recall] Matched observed cues [{}]:\n{hits}\n(Treat as scope-bounded clues; call `fact_get` / `fact_search` for full evidence.)",
+                    new_cues.join(", ")
+                );
+                let clipped = clip_chars(&msg, config.max_nudge_chars);
+                model_ctx
+                    .messages
+                    .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+                return Ok(HookDecision::Continue);
+            }
+        }
+    }
+
     // KV-Cache Iron Rule: 100% silent on normal progress (ZERO message mutations).
     Ok(HookDecision::Continue)
+}
+
+fn append_fact_guidance(
+    out: &mut String,
+    shared: &RadixSharedState,
+    fact_recall: Option<&Arc<dyn FactRecallProvider>>,
+    ctx: &PluginContext,
+    max_recall_chars: usize,
+) {
+    let Some(provider) = fact_recall.filter(|p| p.is_recall_enabled()) else {
+        return;
+    };
+    if shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS {
+        let new_cues = shared.take_pending_recall_cues();
+        if !new_cues.is_empty()
+            && let Some(hits) = provider.recall_compact(ctx, &new_cues, 2, max_recall_chars)
+        {
+            shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
+            let _ = write!(out, "\n[FactCloud M15 Recall]\n{hits}");
+            return;
+        }
+    }
+    out.push_str(
+        "\n- Fact Cloud: query `fact_search` / `fact_graph` for component mechanics or bounded negative findings before repeating failed probes.",
+    );
 }
 
 fn poll_platform_hint(shared: &RadixSharedState, max_chars: usize) -> Option<String> {

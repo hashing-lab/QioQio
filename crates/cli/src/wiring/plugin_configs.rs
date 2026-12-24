@@ -725,6 +725,7 @@ pub(crate) fn build_m16_plugin(
     Arc::new(plugin)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_m17_plugin(
     profile: &ProfileConfig,
     workspace_root: &Path,
@@ -732,8 +733,9 @@ pub(crate) fn build_m17_plugin(
     mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
     llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+    fact_recall: Option<Arc<dyn qioqio_plugins::FactRecallProvider>>,
 ) -> Arc<RadixControlPlugin> {
-    build_m17_plugin_with(
+    let mut plugin = build_m17_plugin_with(
         profile,
         workspace_root,
         session_dir,
@@ -747,7 +749,11 @@ pub(crate) fn build_m17_plugin(
                 std::env::var(k).ok()
             }
         },
-    )
+    );
+    if let Some(provider) = fact_recall {
+        plugin = plugin.with_fact_recall(provider);
+    }
+    Arc::new(plugin)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -759,7 +765,7 @@ pub(crate) fn build_m17_plugin_with(
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
     llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
     get_env: impl Fn(&str) -> Option<String>,
-) -> Arc<RadixControlPlugin> {
+) -> RadixControlPlugin {
     let m17 = profile.plugins.config.m17_radix_control.as_ref();
     let defaults = qioqio_profiles::M17RadixControlConfig::default();
     let m17_ref = m17.unwrap_or(&defaults);
@@ -916,7 +922,7 @@ pub(crate) fn build_m17_plugin_with(
             }
         }
     }
-    Arc::new(plugin)
+    plugin
 }
 
 fn parse_bool_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<bool> {

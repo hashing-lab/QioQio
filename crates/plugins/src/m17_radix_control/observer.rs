@@ -162,6 +162,7 @@ pub struct ExtractedSignals {
     pub identities: Vec<NewIdentitySignal>,
     pub observations: Vec<ObservedOutcome>,
     pub verified_assets: Vec<String>,
+    pub recall_cues: Vec<String>,
     pub reported_verified_goals: Option<usize>,
     pub goal_rejected_count: u32,
     pub all_solved: bool,
@@ -227,6 +228,12 @@ pub fn observe_tool_call(
 
     if let Some(sink_path) = resolve_sink_path(tool_ctx, config_sink_path) {
         ingest_sink_incremental(&sink_path, sink_cursors, extractor_mode, &mut signals);
+    }
+
+    if call.name.starts_with("fact_") {
+        signals.recall_cues.clear();
+    } else if !signals.recall_cues.is_empty() {
+        shared.record_recall_cues(&signals.recall_cues);
     }
 
     let has_non_transient_obs = signals.observations.iter().any(|o| {
@@ -337,6 +344,7 @@ fn merge_signals(dst: &mut ExtractedSignals, src: ExtractedSignals) {
     dst.identities.extend(src.identities);
     dst.observations.extend(src.observations);
     dst.verified_assets.extend(src.verified_assets);
+    dst.recall_cues.extend(src.recall_cues);
     if let Some(g) = src.reported_verified_goals {
         dst.reported_verified_goals = Some(dst.reported_verified_goals.map_or(g, |c| c.max(g)));
     }
@@ -468,6 +476,14 @@ fn parse_sink_value(val: &Value, extractor_mode: ExtractorMode, signals: &mut Ex
                 signals.surfaces.push(NewSurfaceSignal {
                     surface: ep.to_owned(), condition: "service:endpoint".to_owned(), priority: 80,
                 });
+            }
+            if let Some(cue) = map_str(obj, &["cue", "component", "product"]) {
+                signals.recall_cues.push(cue.to_owned());
+            }
+        }
+        "cue" | "component" => {
+            if let Some(cue) = map_str(obj, &["cue", "component", "product", "name"]) {
+                signals.recall_cues.push(cue.to_owned());
             }
         }
         "evidence" => {

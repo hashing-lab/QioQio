@@ -114,10 +114,10 @@ pub use m17_radix_control::{
     RadixState, ScopedObservation, SurfaceKey,
 };
 pub use state_bridge::{
-    BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FrontierSinkHandle,
-    InFlightLlmGuard, InFlightToolGuard, LivenessObservingSession, LivenessSnapshot,
-    LivenessTracker, MAX_DIGEST_ANCHOR_CHARS, SpillRecord, SpillRegistry, StopDecision,
-    StopGateProvider,
+    BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FactRecallProvider,
+    FrontierSinkHandle, InFlightLlmGuard, InFlightToolGuard, LivenessObservingSession,
+    LivenessSnapshot, LivenessTracker, MAX_DIGEST_ANCHOR_CHARS, MAX_FACT_RECALL_CHARS, SpillRecord,
+    SpillRegistry, StopDecision, StopGateProvider,
 };
 pub use storage_quota::{
     DEFAULT_EVICTION_DENOMINATOR, DEFAULT_EVICTION_NUMERATOR, DEFAULT_SESSION_SPILLS_QUOTA_BYTES,

@@ -21,6 +21,7 @@ pub const MAX_RAW_SLICE_CHARS: usize = 1_000;
 const MAX_OBSERVATIONS: usize = 512;
 const MAX_FRONTIER_ENTRIES: usize = 512;
 const MAX_VERIFIED_ASSETS: usize = 256;
+const MAX_OBSERVED_RECALL_CUES: usize = 24;
 
 pub fn is_ephemeral_identity(id: &str, kind: &str) -> bool {
     let id_l = id.trim().to_ascii_lowercase();
@@ -607,6 +608,10 @@ pub struct RadixSharedState {
     last_action_fingerprint: StdMutex<Option<(String, String)>>,
     last_delivered_hint_hash: StdMutex<Option<String>>,
     latest_platform_hint: StdMutex<Option<String>>,
+    observed_recall_cues: StdMutex<Vec<String>>,
+    pending_recall_cues: StdMutex<Vec<String>>,
+    recalled_cue_keys: StdMutex<BTreeSet<String>>,
+    pub fact_recalls_emitted: AtomicUsize,
     pub clock_override_ms: AtomicU64,
 }
 
@@ -627,8 +632,85 @@ impl RadixSharedState {
             last_action_fingerprint: StdMutex::new(None),
             last_delivered_hint_hash: StdMutex::new(None),
             latest_platform_hint: StdMutex::new(None),
+            observed_recall_cues: StdMutex::new(Vec::new()),
+            pending_recall_cues: StdMutex::new(Vec::new()),
+            recalled_cue_keys: StdMutex::new(BTreeSet::new()),
+            fact_recalls_emitted: AtomicUsize::new(0),
             clock_override_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn reset_recall_state(&self) {
+        self.fact_recalls_emitted.store(0, Ordering::Release);
+        if let Ok(mut g) = self.observed_recall_cues.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.pending_recall_cues.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.recalled_cue_keys.lock() {
+            g.clear();
+        }
+    }
+
+    pub fn record_recall_cues(&self, cues: &[String]) {
+        if cues.is_empty() {
+            return;
+        }
+        let mut observed = self
+            .observed_recall_cues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
+            .pending_recall_cues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let recalled = self
+            .recalled_cue_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        for raw in cues {
+            let trimmed = raw.trim();
+            if trimmed.len() < 3 {
+                continue;
+            }
+            let norm = trimmed.to_ascii_lowercase();
+            if !observed.iter().any(|c| c.eq_ignore_ascii_case(&norm)) {
+                if observed.len() >= MAX_OBSERVED_RECALL_CUES {
+                    observed.remove(0);
+                }
+                observed.push(norm.clone());
+            }
+            if !recalled.contains(&norm)
+                && !pending.iter().any(|c| c.eq_ignore_ascii_case(&norm))
+                && pending.len() < 8
+            {
+                pending.push(norm);
+            }
+        }
+    }
+
+    pub fn take_pending_recall_cues(&self) -> Vec<String> {
+        let mut pending = self
+            .pending_recall_cues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let mut recalled = self
+            .recalled_cue_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drained = std::mem::take(&mut *pending);
+        let mut fresh = Vec::new();
+        for cue in drained {
+            if recalled.insert(cue.clone()) {
+                fresh.push(cue);
+            }
+        }
+        fresh
     }
 
     pub fn reset_alert_streaks(&self) {

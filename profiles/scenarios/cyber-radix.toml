@@ -75,6 +75,7 @@ enabled = [
   "m09_model_router",
   "m11_multi_agent_orchestrator",
   "m13_output_compressor",
+  "m15_fact_cloud",
   "m17_radix_control",
 ]
 
@@ -154,6 +155,14 @@ max_line_bytes = 4000
 valve_head_lines = 80
 valve_tail_lines = 40
 spill_dir = ".qioqio/spills"
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/cyber", "domain/code-audit", "domain/bench-cards", "engagement/bench"]
+write_vault = "engagement/bench"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = false
 
 [plugins.config.m17_radix_control]
 extractor_mode = "cyber"

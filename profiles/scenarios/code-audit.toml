@@ -51,6 +51,7 @@ enabled = [
   "m12_temporary_scaffolds",
   "m13_output_compressor",
   "m14_frontier_ledger",
+  "m15_fact_cloud",
 ]
 
 [plugins.config.m01_exact_search]
@@ -107,3 +108,11 @@ enable_frontier_pump = true
 frontier_pump_concurrency = 3
 frontier_pump_max_steps = 6
 isolate_worker_cwd = false
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/code-audit", "domain/smart-contract"]
+write_vault = "engagement/audit"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+auto_harvest_m14_on_stop = true

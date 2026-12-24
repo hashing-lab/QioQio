@@ -281,6 +281,12 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "ls",
         "audited_rg",
         "skill_load",
+        "fact_search",
+        "fact_get",
+        "fact_graph",
+        "fact_record",
+        "fact_revise",
+        "fact_feedback",
         "frontier_upsert",
         "frontier_record_result",
         "frontier_record_evidence",
@@ -294,8 +300,8 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
     }
     assert_eq!(
         guard.all_specs().len(),
-        17,
-        "lean cyber-tsecbench M14 toolset (zero M04/free-text tools)"
+        23,
+        "lean cyber-tsecbench M14+M15 toolset (zero M04/free-text tools)"
     );
 }
 

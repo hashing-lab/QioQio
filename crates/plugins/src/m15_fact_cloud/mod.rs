@@ -12,7 +12,8 @@ pub mod tools;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -22,12 +23,16 @@ use qioqio_core::{
     HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionId, Tool,
 };
 use qioqio_facts::{
-    FactStore, M14HarvestOptions, QueryStatus, Visibility, harvest_from_m14_blackboard,
+    FactKind, FactQuery, FactSearchHit, FactStore, M14HarvestOptions, QueryStatus, Visibility,
+    harvest_from_m14_blackboard,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::m10_safety_guard::Redactor;
-use crate::state_bridge::{DigestAnchorProvider, MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor};
+use crate::state_bridge::{
+    DigestAnchorProvider, FactRecallProvider, MAX_DIGEST_ANCHOR_CHARS, MAX_FACT_RECALL_CHARS,
+    clip_digest_anchor,
+};
 
 pub const PLUGIN_ID: &str = "m15_fact_cloud";
 
@@ -214,10 +219,16 @@ impl HarnessPlugin for FactCloudPlugin {
         let hint = match self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
             Ok(_) => {
                 let vaults_disp = self.config.read_vaults.join(", ");
-                format!(
-                    "\n\n[FactCloud M15] read_vaults=[{vaults_disp}], write_vault='{}'. Use `fact_search` / `fact_graph` on demand; before calling `fact_record`, search existing facts and prefer `fact_revise` to update/consolidate rather than duplicating. Persist reusable component/protocol mechanics and scope-bounded negative findings (never ephemeral instance IPs/ports, temporary artifact filenames, or raw secrets); treat retrieved facts as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
-                    self.config.write_vault,
-                )
+                if self.config.allow_agent_writes {
+                    format!(
+                        "\n\n[FactCloud M15] read_vaults=[{vaults_disp}], write_vault='{}'. Use `fact_search` / `fact_graph` on demand; before calling `fact_record`, search existing facts and prefer `fact_revise` to update/consolidate rather than duplicating. Persist reusable component/protocol mechanics and scope-bounded negative findings (never ephemeral instance IPs/ports, temporary artifact filenames, or raw secrets); treat retrieved facts as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
+                        self.config.write_vault,
+                    )
+                } else {
+                    format!(
+                        "\n\n[FactCloud M15] read_vaults=[{vaults_disp}] (read-only). Use `fact_search` / `fact_get` / `fact_graph` on demand; treat retrieved facts as scope-bounded clues, never auto-stop investigation on bounded negative findings.",
+                    )
+                }
             }
             Err(reason) => {
                 format!("\n\n[FactCloud M15] unavailable: {reason}")
@@ -260,9 +271,16 @@ impl HarnessPlugin for FactCloudPlugin {
                     } else {
                         format!("; subjects=[{}]", sum.top_subjects.join(", "))
                     };
+                    let scope_label = if self.config.allow_agent_writes {
+                        format!(
+                            "read_vaults=[{vaults_disp}], write_vault='{}'",
+                            self.config.write_vault
+                        )
+                    } else {
+                        format!("read_vaults=[{vaults_disp}] (read-only)")
+                    };
                     Some(format!(
-                        "[FactCloud M15 Catalog] read_vaults=[{vaults_disp}], write_vault='{}': {} active ({} verified: {} invariants, {} mechanisms, {} observations, {} constraints; {} hypotheses; {} bounded negative findings; {} contested{subjects}).",
-                        self.config.write_vault,
+                        "[FactCloud M15 Catalog] {scope_label}: {} active ({} verified: {} invariants, {} mechanisms, {} observations, {} constraints; {} hypotheses; {} bounded negative findings; {} contested{subjects}).",
                         sum.total_active,
                         verified_total,
                         sum.verified_invariants,
@@ -391,9 +409,16 @@ impl DigestAnchorProvider for FactCloudPlugin {
         } else {
             format!("; subjects=[{}]", sum.top_subjects.join(", "))
         };
+        let scope_label = if self.config.allow_agent_writes {
+            format!(
+                "read_vaults=[{vaults_disp}], write_vault='{}'",
+                self.config.write_vault
+            )
+        } else {
+            format!("read_vaults=[{vaults_disp}] (read-only)")
+        };
         let anchor = format!(
-            "[FactCloud M15 Anchor] read_vaults=[{vaults_disp}], write_vault='{}': {} active ({} verified, {} hypotheses, {} bounded negative, {} contested{subjects}). Use `fact_search`/`fact_graph` before re-testing settled bounds.",
-            self.config.write_vault,
+            "[FactCloud M15 Anchor] {scope_label}: {} active ({} verified, {} hypotheses, {} bounded negative, {} contested{subjects}). Use `fact_search`/`fact_graph` before re-testing settled bounds.",
             sum.total_active,
             verified_total,
             sum.hypotheses,
@@ -401,5 +426,170 @@ impl DigestAnchorProvider for FactCloudPlugin {
             sum.contested,
         );
         Ok(Some(clip_digest_anchor(&anchor, MAX_DIGEST_ANCHOR_CHARS)))
+    }
+}
+
+fn split_cue_product_version(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (prod_raw, ver_raw) = if let Some((l, r)) = trimmed.split_once('/') {
+        (l.trim(), Some(r.trim()))
+    } else if let Some((l, r)) = trimmed.split_once(' ') {
+        let r_trim = r.trim();
+        if r_trim.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            (l.trim(), Some(r_trim))
+        } else {
+            (trimmed, None)
+        }
+    } else {
+        (trimmed, None)
+    };
+    let prod = prod_raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+    if prod.len() < 3 || !prod.chars().any(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let ver = ver_raw
+        .map(|v| v.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_'))
+        .filter(|v| !v.is_empty() && v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(str::to_owned);
+    Some((prod.to_ascii_lowercase(), ver))
+}
+
+fn clip_inline_chars(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let prefix: String = compact.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{prefix}...")
+    } else {
+        head
+    }
+}
+
+impl FactRecallProvider for FactCloudPlugin {
+    fn provider_id(&self) -> &str {
+        PLUGIN_ID
+    }
+
+    fn is_recall_enabled(&self) -> bool {
+        self.config.inject_session_hint && self.config.max_hint_chars > 0
+    }
+
+    fn recall_compact(
+        &self,
+        ctx: &PluginContext,
+        cues: &[String],
+        limit: usize,
+        max_chars: usize,
+    ) -> Option<String> {
+        if !self.config.inject_session_hint
+            || self.config.max_hint_chars == 0
+            || limit == 0
+            || max_chars == 0
+            || cues.is_empty()
+        {
+            return None;
+        }
+        let store = self
+            .open_store_checked(&ctx.workspace_root, &ctx.work_dir)
+            .ok()?;
+
+        let mut best_by_id: HashMap<String, (FactSearchHit, &'static str)> = HashMap::new();
+        let mut seen_queries: BTreeSet<String> = BTreeSet::new();
+
+        for raw_cue in cues.iter().take(6) {
+            let Some((product, version)) = split_cue_product_version(raw_cue) else {
+                continue;
+            };
+            let dedup_key = format!(
+                "{product}|{}",
+                version.as_deref().unwrap_or("")
+            );
+            if !seen_queries.insert(dedup_key) {
+                continue;
+            }
+            let query = FactQuery {
+                query: product,
+                vaults: self.config.read_vaults.clone(),
+                target_version: version,
+                limit: limit.clamp(1, 5),
+                ..FactQuery::default()
+            };
+            let Ok(resp) = store.search(&query) else {
+                continue;
+            };
+            for (bucket_label, hits) in [
+                ("verified", resp.verified_and_active),
+                ("hypothesis", resp.hypotheses),
+                ("bounded_neg", resp.bounded_negative_findings),
+            ] {
+                for hit in hits {
+                    let score = hit.score_breakdown.final_score;
+                    best_by_id
+                        .entry(hit.fact.id.clone())
+                        .and_modify(|cur| {
+                            if score > cur.0.score_breakdown.final_score {
+                                *cur = (hit.clone(), bucket_label);
+                            }
+                        })
+                        .or_insert((hit, bucket_label));
+                }
+            }
+        }
+
+        if best_by_id.is_empty() {
+            return None;
+        }
+
+        let mut ranked: Vec<(FactSearchHit, &'static str)> = best_by_id.into_values().collect();
+        ranked.sort_by(|a, b| {
+            b.0.score_breakdown
+                .final_score
+                .total_cmp(&a.0.score_breakdown.final_score)
+                .then_with(|| a.0.fact.id.cmp(&b.0.fact.id))
+        });
+        ranked.truncate(limit.clamp(1, 5));
+
+        let mut out = String::new();
+        for (idx, (hit, bucket)) in ranked.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let short_id: String = hit.fact.id.chars().take(8).collect();
+            let comp = hit.fact.scope.component.trim();
+            let comp_tag = if comp.is_empty() {
+                String::new()
+            } else {
+                format!("|{comp}")
+            };
+            let title = clip_inline_chars(&hit.fact.title, 72);
+            let claim = clip_inline_chars(&hit.fact.claim, 130);
+            let _ = write!(out, "- [{bucket}|{short_id}{comp_tag}] {title}: {claim}");
+            if hit.fact.kind == FactKind::NegativeFinding
+                && let Some(gap) = hit
+                    .fact
+                    .untested_gap
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let _ = write!(out, " (gap: {})", clip_inline_chars(gap, 64));
+            }
+            if let Some(warn) = hit
+                .scope_warning
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = write!(out, " [scope: {}]", clip_inline_chars(warn, 48));
+            }
+        }
+
+        let cap = max_chars.min(MAX_FACT_RECALL_CHARS).min(self.config.max_hint_chars);
+        let clipped = clip_digest_anchor(&out, cap);
+        (!clipped.is_empty()).then_some(clipped)
     }
 }

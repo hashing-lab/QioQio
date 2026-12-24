@@ -96,6 +96,46 @@ fn route_hint_regex() -> &'static Regex {
     })
 }
 
+fn http_fingerprint_header_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?im)^(?:<\s*)?(?:server|x-powered-by|x-generator|x-aspnet-version|x-framework):\s*([^\r\n]{2,120})")
+            .expect("valid http fingerprint header regex")
+    })
+}
+
+fn html_generator_meta_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)<meta[^>]+name=['"]generator['"][^>]+content=['"]([^'"]{2,80})['"]"#)
+            .expect("valid html generator regex")
+    })
+}
+
+fn ssh_banner_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bSSH-2\.0-([A-Za-z][A-Za-z0-9._-]{2,60})")
+            .expect("valid ssh banner regex")
+    })
+}
+
+fn service_220_banner_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?im)^220[- ]+\(?([A-Za-z][A-Za-z0-9._-]{2,32})(?:\s+([0-9][A-Za-z0-9._-]{0,20}))?")
+            .expect("valid 220 banner regex")
+    })
+}
+
+fn nmap_open_service_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\d{1,5}/(?:tcp|udp)\s+open\s+([A-Za-z0-9_?.-]{2,24})(?:\s+([A-Za-z][A-Za-z0-9._-]{2,32})(?:\s+([0-9][A-Za-z0-9._-]{0,20}))?)?")
+            .expect("valid nmap open service regex")
+    })
+}
+
 pub fn extract_cyber_signals(
     tool_name: &str,
     args: &Value,
@@ -198,6 +238,9 @@ pub fn extract_cyber_signals(
 
     if !is_error {
         extract_identities(output, &mut signals);
+        if !tool_name.starts_with("fact_") {
+            extract_fingerprint_cues(output, &mut signals);
+        }
     }
 
     let active_identity = infer_active_identity(&args_text, known_identities);
@@ -505,6 +548,129 @@ fn parse_tsec_submit_output(args_text: &str, output: &str, signals: &mut Extract
             signals
                 .verified_assets
                 .push(format!("verified_goal:{}", clip_chars(flag_val, 64)));
+        }
+    }
+}
+
+fn push_cue(seen: &mut BTreeSet<String>, out: &mut Vec<String>, raw_prod: &str, raw_ver: Option<&str>) {
+    if out.len() >= 8 {
+        return;
+    }
+    let prod = raw_prod
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .to_ascii_lowercase();
+    if prod.len() < 3 || !prod.chars().any(|c| c.is_ascii_alphabetic()) {
+        return;
+    }
+    if matches!(
+        prod.as_str(),
+        "http"
+            | "https"
+            | "tcp"
+            | "udp"
+            | "unknown"
+            | "linux"
+            | "ubuntu"
+            | "debian"
+            | "unix"
+            | "windows"
+            | "alpine"
+            | "service"
+            | "server"
+            | "python"
+            | "openssl"
+            | "libressl"
+            | "mod_ssl"
+            | "zlib"
+    ) {
+        return;
+    }
+    let ver = raw_ver
+        .map(|v| v.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_'))
+        .filter(|v| !v.is_empty() && v.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let cue = match ver {
+        Some(v) => format!("{prod}/{v}"),
+        None => prod,
+    };
+    if seen.insert(cue.clone()) {
+        out.push(cue);
+    }
+}
+
+fn strip_parenthetical_segments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn extract_fingerprint_cues(output: &str, signals: &mut ExtractedSignals) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for cap in http_fingerprint_header_regex().captures_iter(output) {
+        let Some(raw) = cap.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let cleaned = strip_parenthetical_segments(raw);
+        for tok in cleaned.split_whitespace() {
+            if let Some((prod, ver)) = tok.split_once('/') {
+                push_cue(&mut seen, &mut signals.recall_cues, prod, Some(ver));
+            } else {
+                push_cue(&mut seen, &mut signals.recall_cues, tok, None);
+            }
+        }
+    }
+
+    for cap in html_generator_meta_regex().captures_iter(output) {
+        let Some(raw) = cap.get(1).map(|m| m.as_str().trim()) else {
+            continue;
+        };
+        let mut parts = raw.split_whitespace();
+        if let Some(prod) = parts.next() {
+            push_cue(&mut seen, &mut signals.recall_cues, prod, parts.next());
+        }
+    }
+
+    for cap in ssh_banner_regex().captures_iter(output) {
+        let Some(raw) = cap.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        if let Some((prod, ver)) = raw.split_once('_') {
+            push_cue(&mut seen, &mut signals.recall_cues, prod, Some(ver));
+        } else {
+            push_cue(&mut seen, &mut signals.recall_cues, raw, None);
+        }
+    }
+
+    for cap in service_220_banner_regex().captures_iter(output) {
+        if let Some(prod) = cap.get(1).map(|m| m.as_str()) {
+            push_cue(
+                &mut seen,
+                &mut signals.recall_cues,
+                prod,
+                cap.get(2).map(|m| m.as_str()),
+            );
+        }
+    }
+
+    for cap in nmap_open_service_regex().captures_iter(output) {
+        if let Some(prod) = cap.get(2).map(|m| m.as_str()) {
+            push_cue(
+                &mut seen,
+                &mut signals.recall_cues,
+                prod,
+                cap.get(3).map(|m| m.as_str()),
+            );
+        } else if let Some(svc) = cap.get(1).map(|m| m.as_str()) {
+            push_cue(&mut seen, &mut signals.recall_cues, svc, None);
         }
     }
 }

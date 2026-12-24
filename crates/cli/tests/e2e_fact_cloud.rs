@@ -438,3 +438,86 @@ async fn fact_ui_loopback_http_api_and_csrf_guard() {
     cancel.cancel();
     let _ = handle.await;
 }
+
+#[test]
+fn scenario_profiles_enable_m15_only_in_appropriate_long_horizon_scenarios() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let scen_dir = repo_root.join("profiles/scenarios");
+
+    let load = |name: &str| {
+        let p = scen_dir.join(format!("{name}.toml"));
+        let src = qioqio_profiles::ProfileSource::file(&p);
+        qioqio_profiles::ProfileLoader::load_five_layer(&qioqio_profiles::FiveLayerSources {
+            scenario: Some(&src),
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("failed to load scenario {name}: {e}"))
+        .profile
+    };
+
+    // Long-horizon & cyber benchmark scenarios where cross-session Fact Cloud compounds value:
+    for (name, expect_writes, expect_harvest) in [
+        ("commander", true, false),
+        ("infinity", true, false),
+        ("code-audit", true, true),
+        ("deep-research", true, true),
+        ("cyber", false, true),
+        ("cyber-radix", true, false),
+        ("cyber-session", true, false),
+        ("cyber-commander", true, false),
+        ("cyber-container", true, true),
+        ("cyber-tsecbench", true, true),
+    ] {
+        let prof = load(name);
+        assert!(
+            prof.plugins.enabled.iter().any(|p| p == "m15_fact_cloud"),
+            "expected scenario '{name}' to enable m15_fact_cloud"
+        );
+        let cfg = &prof.plugins.config.m15_fact_cloud;
+        assert_eq!(
+            cfg.allow_agent_writes, expect_writes,
+            "unexpected allow_agent_writes for '{name}'"
+        );
+        assert_eq!(
+            cfg.auto_harvest_m14_on_stop, expect_harvest,
+            "unexpected auto_harvest_m14_on_stop for '{name}'"
+        );
+    }
+
+    // Explicit opt-out via `--unset plugins.enabled[m15_fact_cloud]` cleanly disables M15:
+    let radix_src = qioqio_profiles::ProfileSource::file(scen_dir.join("cyber-radix.toml"));
+    let mut opt_out = qioqio_profiles::CliOverrides::default();
+    opt_out.unset("plugins.enabled[m15_fact_cloud]").unwrap();
+    let opted_out = qioqio_profiles::ProfileLoader::load_five_layer(
+        &qioqio_profiles::FiveLayerSources {
+            scenario: Some(&radix_src),
+            cli_overrides: Some(&opt_out),
+            ..Default::default()
+        },
+    )
+    .expect("cyber-radix with --unset plugins.enabled[m15_fact_cloud] must load")
+    .profile;
+    assert!(
+        !opted_out.plugins.enabled.iter().any(|p| p == "m15_fact_cloud"),
+        "explicit --unset plugins.enabled[m15_fact_cloud] must disable M15"
+    );
+
+    // Fast single-session / lightweight scenarios keep M15 opt-in:
+    for name in [
+        "minimal",
+        "software-dev",
+        "research-fast",
+        "general-collab-proposal",
+    ] {
+        let prof = load(name);
+        assert!(
+            !prof.plugins.enabled.iter().any(|p| p == "m15_fact_cloud"),
+            "expected scenario '{name}' to keep m15_fact_cloud off by default"
+        );
+    }
+}
