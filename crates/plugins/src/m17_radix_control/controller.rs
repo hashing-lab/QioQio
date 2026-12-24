@@ -47,11 +47,16 @@ pub fn handle_before_model(
         let mut entered_s2 = false;
         let mut changed = false;
 
-        if state.telemetry.stage == RadixStage::Stage1Fast && stag_secs >= stage2_thresh {
+        let goal_rej_fast = state.telemetry.consecutive_goal_rejections >= 2;
+        if state.telemetry.stage == RadixStage::Stage1Fast
+            && (stag_secs >= stage2_thresh || goal_rej_fast)
+        {
             state.telemetry.stage = RadixStage::Stage2AdvisorActive;
             state.telemetry.stage2_entered_ms = Some(now_ms);
             state.telemetry.advisor_absorbed_ms = None;
-            shared.stage2_notice_pending.store(true, Ordering::Release);
+            if !goal_rej_fast {
+                shared.stage2_notice_pending.store(true, Ordering::Release);
+            }
             entered_s2 = true;
             changed = true;
         }
@@ -135,6 +140,75 @@ pub fn handle_before_model(
         return Ok(HookDecision::Continue);
     }
 
+    // Priority 1.5a: Fast structural trigger on consecutive rejected goal submissions (>= 2).
+    let goal_rej_alert = shared.read_state(|state| {
+        let streak = state.telemetry.consecutive_goal_rejections as usize;
+        let last = shared
+            .last_alerted_goal_rejection_streak
+            .load(Ordering::Acquire);
+        if streak < 2 || streak < last.saturating_add(2) {
+            return None;
+        }
+        Some((
+            streak,
+            format!(
+                "[Radix Alert] {streak} consecutive goal verification attempts rejected. Stop resubmitting variants; re-verify extraction, decoding, or format directly against live evidence, or pivot to an alternate surface/identity."
+            ),
+        ))
+    });
+    if let Some((streak, msg)) = goal_rej_alert {
+        shared
+            .last_alerted_goal_rejection_streak
+            .store(streak, Ordering::Release);
+        let clipped = clip_chars(&msg, config.max_nudge_chars);
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+        return Ok(HookDecision::Continue);
+    }
+
+    // Priority 1.5b: Target saturation / transient error backpressure (>= 3 consecutive).
+    let transient_alert = shared.read_state(|state| {
+        let streak = state.telemetry.consecutive_transient_errors as usize;
+        let last = shared.last_alerted_transient_streak.load(Ordering::Acquire);
+        if streak < 3 || streak < last.saturating_add(3) {
+            return None;
+        }
+        Some((
+            streak,
+            format!(
+                "[Radix Backpressure] {streak} consecutive transient/timeout/5xx responses observed — target may be saturated or unstable. Avoid spawning new concurrent subagents, lower request concurrency, and verify connectivity with a single bounded probe."
+            ),
+        ))
+    });
+    if let Some((streak, msg)) = transient_alert {
+        shared
+            .last_alerted_transient_streak
+            .store(streak, Ordering::Release);
+        let clipped = clip_chars(&msg, config.max_nudge_chars);
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+        return Ok(HookDecision::Continue);
+    }
+
+    // Priority 1.5c: Repeated identical tool error fingerprint (>= 3 consecutive).
+    let err_streak = shared.consecutive_same_error_streak();
+    let last_err_alert = shared.last_alerted_error_streak.load(Ordering::Acquire);
+    if err_streak >= 3 && err_streak >= last_err_alert.saturating_add(3) {
+        shared
+            .last_alerted_error_streak
+            .store(err_streak, Ordering::Release);
+        let msg = format!(
+            "[Radix Nudge] {err_streak} consecutive identical tool error fingerprints. Change arguments, inspect the underlying failure, or switch approach instead of retrying the same failing call."
+        );
+        let clipped = clip_chars(&msg, config.max_nudge_chars);
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+        return Ok(HookDecision::Continue);
+    }
+
     // Priority 2: Bare Stage-2 transition notice (does NOT set advisor_absorbed_ms).
     if shared.stage2_notice_pending.swap(false, Ordering::AcqRel) {
         let notice = build_stage2_notice(shared);
@@ -205,9 +279,16 @@ fn build_stage2_notice(shared: &RadixSharedState) -> String {
                 };
                 let _ = write!(out, "\n- [{tag}] {} [{}]", entry.surface, entry.condition);
             }
+            append_primary_alias_note(&mut out, &state.primary_hosts);
         }
         out
     })
+}
+
+fn append_primary_alias_note(out: &mut String, primary_hosts: &[String]) {
+    if !primary_hosts.is_empty() && out.contains("://primary") {
+        let _ = write!(out, "\n(alias: primary={})", primary_hosts[0]);
+    }
 }
 
 fn build_stagnation_nudge(state: &super::state::RadixState) -> String {
@@ -222,13 +303,14 @@ fn build_stagnation_nudge(state: &super::state::RadixState) -> String {
         for entry in top {
             let tag = match entry.status {
                 FrontierStatus::Reopened => {
-                    let who = entry.reopened_by_identity.as_deref().unwrap_or("new_id");
+                    let who = entry.reopened_by_identity.as_deref().unwrap_or("reopen");
                     format!("REOPENED by {who}")
                 }
                 _ => format!("prio={}", entry.priority),
             };
             let _ = write!(out, "\n- ({tag}) {} [{}]", entry.surface, entry.condition);
         }
+        append_primary_alias_note(&mut out, &state.primary_hosts);
     }
     out
 }
@@ -305,6 +387,7 @@ pub async fn handle_on_stop(
                 entry.priority, entry.surface, entry.condition
             );
         }
+        append_primary_alias_note(&mut out, &state.primary_hosts);
         Some(clip_chars(&out, config.max_nudge_chars))
     });
 

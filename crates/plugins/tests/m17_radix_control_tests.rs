@@ -151,6 +151,32 @@ async fn run_tool_step(
         .expect("wrap_tool_call")
 }
 
+async fn call_wrap(
+    plugin: &RadixControlPlugin,
+    ctx: &PluginContext,
+    tool_ctx: &ToolContext,
+    tool_name: &str,
+    arguments: Value,
+    output_text: &str,
+    is_error: bool,
+) -> ToolOutput {
+    let call = ToolCallSpec::new(ToolCallId::from_string("tc-wrap"), tool_name, arguments);
+    let out = if is_error {
+        ToolOutput::err(output_text)
+    } else {
+        ToolOutput::ok(output_text)
+    };
+    let next_out = out.clone();
+    let next = ToolCallNext::new(move |_| {
+        let val = next_out.clone();
+        Box::pin(async move { Ok(val) })
+    });
+    plugin
+        .wrap_tool_call(ctx, tool_ctx, call, next)
+        .await
+        .expect("wrap_tool_call")
+}
+
 async fn call_before_model(
     plugin: &RadixControlPlugin,
     ctx: &PluginContext,
@@ -457,6 +483,8 @@ async fn radix_state_persistence_and_requeue_recovery() {
                     label: "ops".to_owned(),
                     kind: "token".to_owned(),
                     discovered_at_step: 3,
+                    ephemeral: false,
+                    stale: false,
                 },
                 1_100,
             );
@@ -747,7 +775,7 @@ async fn non_requeue_restart_resets_stale_stage_and_clock_without_spawning_advis
     stale.telemetry.last_advisor_call_ms = Some(t0 - 550_000);
     stale.telemetry.yield_requested = true;
     stale.record_observation(ScopedObservation { surface: "http://10.0.0.5/admin".into(), identity: "anonymous".into(), condition: "method:GET".into(), outcome_code: Some(403), outcome_class: OutcomeClass::AccessDenied, raw_evidence_ref: "s2".into(), observed_at_step: 2, timestamp_ms: t0 - 800_000 }, t0 - 800_000);
-    stale.register_identity(IdentityScope { id: "role:ops".into(), label: "ops".into(), kind: "token".into(), discovered_at_step: 3 }, t0 - 700_000);
+    stale.register_identity(IdentityScope { id: "role:ops".into(), label: "ops".into(), kind: "token".into(), discovered_at_step: 3, ephemeral: false, stale: false }, t0 - 700_000);
     stale.save_atomic(&state_path).unwrap();
 
     let advisor = Arc::new(DelayedMockLlm::new("adv", Duration::from_millis(5), "{}"));
@@ -1064,5 +1092,396 @@ async fn stage2_second_advisor_reinvocation_and_on_stop_honors_yield_requested()
     shared.read_state(|s| {
         assert!(!s.telemetry.yield_requested);
         assert_eq!(s.telemetry.stage, RadixStage::Stage2AdvisorActive);
+    });
+}
+
+#[tokio::test]
+async fn transient_error_never_closes_frontier_and_waf_block_reopens_bypass() {
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 1. High-priority unexplored endpoint receives 502 TransientError -> MUST stay Unexplored.
+    plugin.shared_state().write_state(|s| {
+        s.upsert_frontier("http://10.0.0.8:8080/api/secret", "method:GET", 90, 1_000);
+    });
+    let epoch_before_502 = plugin
+        .shared_state()
+        .read_state(|s| s.telemetry.progress_epoch);
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i http://10.0.0.8:8080/api/secret"}),
+        "HTTP/1.1 502 Bad Gateway\r\n\r\nupstream error",
+        false,
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        let entry = s
+            .frontier
+            .iter()
+            .find(|e| e.surface == "http://10.0.0.8:8080/api/secret")
+            .unwrap();
+        assert_eq!(
+            entry.status,
+            FrontierStatus::Unexplored,
+            "TransientError must NEVER mark an open frontier entry as Explored"
+        );
+        assert_eq!(entry.last_outcome_class, Some(OutcomeClass::TransientError));
+        assert_eq!(
+            s.telemetry.progress_epoch, epoch_before_502,
+            "TransientError must NOT advance progress_epoch"
+        );
+        assert_eq!(s.telemetry.consecutive_transient_errors, 1);
+    });
+
+    // 2. Endpoint succeeds (200 OK) under anonymous, then returns 403 under same identity -> BlockedByFilter!
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i http://10.0.0.8:8080/api/search?q=hello"}),
+        "HTTP/1.1 200 OK\r\n\r\nresults",
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i 'http://10.0.0.8:8080/api/search?q=1%20OR%201=1'"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\nBlocked by WAF",
+        false,
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        assert_eq!(s.telemetry.consecutive_transient_errors, 0);
+        assert!(
+            s.observations.iter().any(|o| {
+                o.surface == "http://10.0.0.8:8080/api/search"
+                    && o.outcome_class == OutcomeClass::BlockedByFilter
+            }),
+            "403 after prior 200 on same (surface, identity) must promote to BlockedByFilter"
+        );
+        assert!(
+            s.frontier.iter().any(|e| {
+                e.surface == "http://10.0.0.8:8080/api/search"
+                    && e.condition == "bypass:filter"
+                    && e.status == FrontierStatus::Reopened
+                    && e.priority >= 90
+            }),
+            "BlockedByFilter must reopen bypass:filter frontier entry"
+        );
+    });
+}
+
+#[tokio::test]
+async fn subagent_wrap_tool_call_never_increments_leader_stagnation_steps() {
+    let dir = TempDir::new().unwrap();
+    let leader = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stagnation_steps_nudge: 5,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    leader.before_agent(&ctx, &mut start).await.unwrap();
+    let sub = leader.clone_for_subagent();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // Subagent executes 6 no-delta calls -> leader stagnation_steps MUST remain 0.
+    for i in 0..6 {
+        call_wrap(
+            &sub,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": format!("echo sub-noop-{i}")}),
+            "ok",
+            false,
+        )
+        .await;
+    }
+    leader.shared_state().read_state(|s| {
+        assert_eq!(
+            s.telemetry.stagnation_steps, 0,
+            "subagent no-delta steps must never pollute leader stagnation_steps"
+        );
+    });
+
+    // Leader no-delta call still increments stagnation_steps normally.
+    call_wrap(
+        &leader,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "echo leader-noop"}),
+        "ok",
+        false,
+    )
+    .await;
+    leader.shared_state().read_state(|s| {
+        assert_eq!(s.telemetry.stagnation_steps, 1);
+    });
+}
+
+#[tokio::test]
+async fn fast_structural_triggers_fire_on_rejected_goals_backpressure_and_repeated_errors() {
+    let dir = TempDir::new().unwrap();
+    let advisor_llm = Arc::new(DelayedMockLlm::new(
+        "mock-adv",
+        Duration::from_millis(5),
+        r#"{"hypotheses":[{"id":"h1","summary":"Verify encoding offset","confidence":0.9}]}"#,
+    ));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stage2_trigger_secs_single: 240,
+        ..Default::default()
+    })
+    .with_advisor_llm(advisor_llm.clone(), "glm-5.3");
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 1. Two consecutive rejected tsec-submit calls trigger immediate Stage-2 escalation + [Radix Alert].
+    for bad in ["flag{wrong1}", "flag{wrong2}"] {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": format!("tsec-submit '{bad}'")}),
+            r#"{"correct": false, "correct_flag_count": 0, "all_solved": false}"#,
+            false,
+        )
+        .await;
+    }
+    let mut msgs = vec![ChatMessage::user("Solve")];
+    call_before_model(&plugin, &ctx, &mut msgs, 1).await;
+    assert_eq!(
+        plugin.shared_state().read_state(|s| s.telemetry.stage),
+        RadixStage::Stage2AdvisorActive,
+        "2 consecutive rejected goals must escalate to Stage2AdvisorActive immediately"
+    );
+    assert!(
+        msgs.iter().any(|m| m.content.contains("[Radix Alert]")),
+        "expected immediate [Radix Alert] tail nudge on 2 consecutive rejected goals"
+    );
+    // Subsequent call without more rejections must NOT spam duplicate alert (only advisor if ready).
+    let alert_count_1 = msgs.iter().filter(|m| m.content.contains("[Radix Alert]")).count();
+    call_before_model(&plugin, &ctx, &mut msgs, 2).await;
+    let alert_count_2 = msgs.iter().filter(|m| m.content.contains("[Radix Alert]")).count();
+    assert_eq!(alert_count_1, alert_count_2);
+
+    // Accepted goal resets consecutive_goal_rejections to 0.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "tsec-submit 'flag{real}'"}),
+        r#"{"correct": true, "correct_flag_count": 1, "all_solved": false}"#,
+        false,
+    )
+    .await;
+    assert_eq!(
+        plugin
+            .shared_state()
+            .read_state(|s| s.telemetry.consecutive_goal_rejections),
+        0
+    );
+
+    // 2. Three consecutive 503 TransientErrors trigger [Radix Backpressure].
+    for i in 0..3 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": format!("curl -i http://10.0.0.9:8080/p{i}")}),
+            "HTTP/1.1 503 Service Unavailable\r\n\r\noverloaded",
+            false,
+        )
+        .await;
+    }
+    call_before_model(&plugin, &ctx, &mut msgs, 3).await;
+    assert!(
+        msgs.iter().any(|m| m.content.contains("[Radix Backpressure]")),
+        "3 consecutive transient errors must emit [Radix Backpressure]"
+    );
+
+    // Clear transient streak with a 200 OK, then trigger 3 identical tool errors -> [Radix Nudge].
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i http://10.0.0.9:8080/ok"}),
+        "HTTP/1.1 200 OK\r\n\r\nok",
+        false,
+    )
+    .await;
+    for _ in 0..3 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": "badcmd"}),
+            "bash: badcmd: command not found",
+            true,
+        )
+        .await;
+    }
+    call_before_model(&plugin, &ctx, &mut msgs, 4).await;
+    assert!(
+        msgs.iter()
+            .any(|m| m.content.contains("identical tool error fingerprints")),
+        "3 consecutive identical tool errors must emit immediate [Radix Nudge]"
+    );
+}
+
+#[tokio::test]
+async fn primary_host_alias_and_ephemeral_stale_identities_survive_container_restart() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+
+    // Round 1: container IP 10.201.0.10, discovers ephemeral cookie + durable role + foothold script.
+    let plugin1 = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path.clone()),
+        target_goals: 6,
+        ..Default::default()
+    });
+    let ctx1 = make_plugin_ctx(dir.path());
+    let mut start1 = make_start_ctx(
+        dir.path(),
+        BTreeMap::from([
+            ("QIOQIO_RADIX_PRIMARY_HOSTS".into(), "10.201.0.10".into()),
+            ("QIOQIO_RADIX_ENV_EPOCH".into(), "epoch-1".into()),
+        ]),
+    );
+    plugin1.before_agent(&ctx1, &mut start1).await.unwrap();
+    let tctx1 = make_tool_ctx(&ctx1, BTreeMap::new());
+
+    // Probing primary IP normalizes to `primary`; different IP `10.201.0.100` stays untouched!
+    call_wrap(
+        &plugin1,
+        &ctx1,
+        &tctx1,
+        "bash_pty",
+        json!({"command": "curl -i http://10.201.0.10:8080/admin"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\nDenied",
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin1,
+        &ctx1,
+        &tctx1,
+        "bash_pty",
+        json!({"command": "curl -i http://10.201.0.100:8080/other"}),
+        "HTTP/1.1 200 OK\r\n\r\nOther host",
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin1,
+        &ctx1,
+        &tctx1,
+        "bash_pty",
+        json!({"command": "curl -i http://10.201.0.10:8080/login"}),
+        "HTTP/1.1 200 OK\r\nSet-Cookie: sid=live-session-123456; Path=/\r\n\r\n{\"role\":\"admin\"}",
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin1,
+        &ctx1,
+        &tctx1,
+        "write",
+        json!({"path": "foothold_stage2.py", "content": "print('ok')"}),
+        "wrote foothold_stage2.py",
+        false,
+    )
+    .await;
+
+    plugin1.shared_state().read_state(|s| {
+        assert!(
+            s.observations
+                .iter()
+                .any(|o| o.surface == "http://primary:8080/admin"),
+            "primary IP must canonicalize to logical host `primary`"
+        );
+        assert!(
+            s.observations
+                .iter()
+                .any(|o| o.surface == "http://10.201.0.100:8080/other"),
+            "distinct IP sharing prefix must NOT be rewritten to primary"
+        );
+        assert!(
+            s.verified_assets
+                .iter()
+                .any(|a| a == "replayer:foothold_stage2.py"),
+            "foothold script must register as replayer: asset"
+        );
+    });
+
+    // Round 2: container recreated on brand-new IP 10.201.9.44 + new env epoch.
+    let plugin2 = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        target_goals: 6,
+        ..Default::default()
+    });
+    let ctx2 = make_plugin_ctx(dir.path());
+    let mut start2 = make_start_ctx(
+        dir.path(),
+        BTreeMap::from([
+            ("QIOQIO_RADIX_PRIMARY_HOSTS".into(), "10.201.9.44".into()),
+            ("QIOQIO_RADIX_ENV_EPOCH".into(), "epoch-2".into()),
+            ("QIOQIO_RADIX_REQUEUE_COUNT".into(), "1".into()),
+        ]),
+    );
+    plugin2.before_agent(&ctx2, &mut start2).await.unwrap();
+    plugin2.shared_state().read_state(|s| {
+        let sid = s.identities.iter().find(|i| i.id.starts_with("cookie:sid:")).unwrap();
+        assert!(sid.ephemeral && sid.stale, "runtime cookie must be marked stale on container restart");
+        let role = s.identities.iter().find(|i| i.id == "role:admin").unwrap();
+        assert!(!role.stale, "durable role identity must stay non-stale across restart");
+        assert_eq!(s.primary_hosts, vec!["10.201.9.44".to_owned()]);
+    });
+
+    // Probing new IP `10.201.9.44:8080/admin` maps to the exact same logical surface `http://primary:8080/admin`!
+    let tctx2 = make_tool_ctx(&ctx2, BTreeMap::new());
+    call_wrap(
+        &plugin2,
+        &ctx2,
+        &tctx2,
+        "bash_pty",
+        json!({"command": "curl -i http://10.201.9.44:8080/admin"}),
+        "HTTP/1.1 200 OK\r\n\r\nDashboard",
+        false,
+    )
+    .await;
+    plugin2.shared_state().read_state(|s| {
+        assert!(
+            s.observations.iter().any(|o| {
+                o.surface == "http://primary:8080/admin"
+                    && o.outcome_class == OutcomeClass::Success
+            }),
+            "new container IP must converge onto preserved logical surface `http://primary:8080/admin`"
+        );
     });
 }

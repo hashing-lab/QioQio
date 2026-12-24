@@ -223,6 +223,24 @@ pub fn extract_cyber_signals(
     }
 
     let _ = tool_name;
+    if !is_error
+        && matches!(tool_name, "write" | "apply_patch" | "hashline_edit")
+        && let Some(path) = ["path", "file_path"]
+            .iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let lower = path.to_ascii_lowercase();
+        let is_script = lower.ends_with(".py") || lower.ends_with(".sh");
+        let is_foothold = lower.contains("foothold")
+            || lower.contains("replayer")
+            || lower.contains("repro")
+            || lower.contains("exploit");
+        if is_script && is_foothold {
+            signals.verified_assets.push(format!("replayer:{path}"));
+        }
+    }
     signals
 }
 
@@ -468,6 +486,14 @@ fn parse_tsec_submit_output(args_text: &str, output: &str, signals: &mut Extract
         }
         if obj.get("all_solved").and_then(Value::as_bool) == Some(true) {
             signals.all_solved = true;
+        }
+        let batch_accepted = obj.get("accepted").and_then(Value::as_u64).unwrap_or(0);
+        let batch_rejected = obj.get("rejected").and_then(Value::as_u64).unwrap_or(0);
+        let single_rejected = obj.get("correct").and_then(Value::as_bool) == Some(false)
+            && batch_accepted == 0;
+        let batch_only_rejected = batch_rejected > 0 && batch_accepted == 0;
+        if single_rejected || batch_only_rejected {
+            signals.goal_rejected_count = signals.goal_rejected_count.saturating_add(1);
         }
         if let Some(flag_val) = obj.get("flag").and_then(Value::as_str).filter(|s| !s.is_empty())
             && (obj.get("correct").and_then(Value::as_bool) == Some(true)

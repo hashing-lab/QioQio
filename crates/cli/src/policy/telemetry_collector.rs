@@ -23,7 +23,7 @@ use crate::wiring::DEFAULT_STATIC_PREFIX;
 use super::telemetry::{
     ContextBreakdown, FrontierHudProgress, HarnessTelemetrySnapshot, KNOWN_MODULE_IDS,
     McpServerTelemetry, ModulesStatus, SharedActiveMasks, SkillTelemetryEntry, SkillsStatus,
-    ToolTelemetryEntry, ToolTokenEntry, ToolsMcpStatus, autocompact_threshold_with_factors,
+    ToolTelemetryEntry, ToolTokenEntry, ToolsMcpStatus, autocompact_threshold_with_cap,
     detect_mcp_server_name, effective_context_window, effective_output_ceiling_tokens,
     estimate_text_tokens, estimate_tool_spec_tokens, short_module_id,
 };
@@ -295,12 +295,13 @@ impl HarnessTelemetryCollector {
         let output_ceiling_source = output_ceiling_src.to_owned();
 
         let m05 = &profile.plugins.config.m05_context_hygiene;
-        let autocompact_trigger_tokens = autocompact_threshold_with_factors(
+        let autocompact_trigger_tokens = autocompact_threshold_with_cap(
             window_tokens,
             output_ceiling_tokens,
             profile.model.compaction_token_threshold,
             m05.compaction_trigger_pct,
             m05.compaction_safety_reserve_tokens,
+            m05.compaction_max_tokens,
         );
         let autocompact_trigger_pct = ((u128::from(autocompact_trigger_tokens) * 100
             + u128::from(window_tokens) / 2)

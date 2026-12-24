@@ -536,6 +536,23 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
         m17.config().extractor_mode,
         qioqio_plugins::m17_radix_control::ExtractorMode::Cyber
     );
+    assert_eq!(
+        profile.plugins.config.m05_context_hygiene.compaction_max_tokens,
+        Some(80_000),
+        "cyber-radix must cap M05 autocompact threshold at 80k tokens"
+    );
+    assert_eq!(
+        profile.plugins.config.m13_output_compressor.min_spill_bytes,
+        24_576,
+        "cyber-radix must use 24KB lossless spill valve"
+    );
+    let eng_cfg =
+        crate::policy::telemetry::effective_engine_config_for_profile(&profile, Some("deepseek-flash"));
+    assert_eq!(
+        eng_cfg.compaction_token_threshold,
+        Some(80_000),
+        "cyber-radix effective compaction threshold must clamp to compaction_max_tokens=80000"
+    );
 
     assert!(
         profile.model.model_overrides.iter().any(|ov| {

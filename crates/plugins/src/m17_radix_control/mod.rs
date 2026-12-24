@@ -223,6 +223,32 @@ fn parse_env_u32(env: &BTreeMap<String, String>, key: &str) -> Option<u32> {
         })
 }
 
+fn parse_env_string(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    env.get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+}
+
+fn parse_primary_hosts_env(env: &BTreeMap<String, String>) -> Vec<String> {
+    parse_env_string(env, "QIOQIO_RADIX_PRIMARY_HOSTS")
+        .map(|raw| {
+            raw.split([',', ';', ' '])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_metadata_usize(meta: &BTreeMap<String, Value>, key: &str) -> Option<usize> {
     meta.get(key)
         .and_then(Value::as_u64)
@@ -258,6 +284,9 @@ impl HarnessPlugin for RadixControlPlugin {
         let initial_verified = parse_env_usize(&start.env, "QIOQIO_RADIX_INITIAL_VERIFIED_GOALS")
             .unwrap_or(self.config.initial_verified_goals);
         let env_requeue = parse_env_u32(&start.env, "QIOQIO_RADIX_REQUEUE_COUNT");
+        let primary_hosts = parse_primary_hosts_env(&start.env);
+        let env_epoch = parse_env_string(&start.env, "QIOQIO_RADIX_ENV_EPOCH")
+            .or_else(|| parse_env_string(&start.env, "QIOQIO_ENV_EPOCH"));
         let now_ms = self.shared.now_ms();
 
         let loaded = match RadixState::load_if_exists(&state_path) {
@@ -271,11 +300,16 @@ impl HarnessPlugin for RadixControlPlugin {
         let trigger_requeue_advisor = self.shared.write_state(|state| {
             if let Some(prev) = loaded {
                 let restarted_prior = prev.telemetry.total_steps > 0;
+                let prev_env_epoch = prev.telemetry.last_env_epoch.clone();
                 *state = prev;
                 if let Some(rq) = env_requeue {
                     state.telemetry.requeue_count = state.telemetry.requeue_count.max(rq);
                 } else if restarted_prior {
                     state.telemetry.requeue_count = state.telemetry.requeue_count.saturating_add(1);
+                }
+                let env_epoch_changed = env_epoch.is_some() && prev_env_epoch != env_epoch;
+                if restarted_prior || env_epoch_changed {
+                    state.mark_ephemeral_identities_stale();
                 }
                 // Always reset per-container session clock & stage when resuming from disk
                 // (even when `requeue_count == 0`, e.g. container_dead / llm_outage / timeout).
@@ -286,11 +320,18 @@ impl HarnessPlugin for RadixControlPlugin {
                 state.telemetry.last_advisor_call_ms = None;
                 state.telemetry.stagnation_steps = 0;
                 state.telemetry.stagnation_secs = 0;
+                state.telemetry.consecutive_goal_rejections = 0;
+                state.telemetry.consecutive_transient_errors = 0;
                 state.telemetry.last_progress_ms = now_ms;
                 state.telemetry.started_at_ms = now_ms;
                 state.telemetry.yield_requested = false;
             } else if let Some(rq) = env_requeue {
                 state.telemetry.requeue_count = state.telemetry.requeue_count.max(rq);
+            }
+
+            state.set_primary_hosts(primary_hosts);
+            if env_epoch.is_some() {
+                state.telemetry.last_env_epoch = env_epoch;
             }
 
             if target_goals > 0 {
@@ -306,6 +347,7 @@ impl HarnessPlugin for RadixControlPlugin {
             .cancelled
             .store(false, std::sync::atomic::Ordering::Release);
         self.shared.clear_platform_hint_state();
+        self.shared.reset_alert_streaks();
         self.shared
             .advisor_terminal_no_items
             .store(false, std::sync::atomic::Ordering::Release);
@@ -358,6 +400,7 @@ impl HarnessPlugin for RadixControlPlugin {
             &self.sink_cursors,
             self.config.extractor_mode,
             self.config.sink_path.as_ref(),
+            self.config.is_subagent,
             tool_ctx,
             &call,
             &output,
@@ -409,7 +452,12 @@ impl DigestAnchorProvider for RadixControlPlugin {
             {
                 return None;
             }
-            let ids: Vec<&str> = s.identities.iter().map(|i| i.id.as_str()).collect();
+            let ids: Vec<&str> = s
+                .identities
+                .iter()
+                .filter(|i| !i.stale)
+                .map(|i| i.id.as_str())
+                .collect();
             let mut out = format!(
                 "[Radix M17 Anchor] stage={}, epoch={}, goals={}/{}, identities=[{}]",
                 s.telemetry.stage.as_str(),

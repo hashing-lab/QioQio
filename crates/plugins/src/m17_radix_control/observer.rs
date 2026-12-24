@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::cyber_extractor;
-use super::state::{IdentityScope, OutcomeClass, RadixSharedState, ScopedObservation};
+use super::state::{
+    IdentityScope, OutcomeClass, RadixSharedState, ScopedObservation, is_ephemeral_identity,
+};
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -51,6 +53,58 @@ pub fn canonicalize_surface(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+pub fn canonicalize_surface_with_aliases(raw: &str, primary_hosts: &[String]) -> String {
+    let norm = canonicalize_surface(raw);
+    if norm.is_empty() || primary_hosts.is_empty() {
+        return norm;
+    }
+    let Some((scheme, rest)) = norm.split_once("://") else {
+        return norm;
+    };
+    let (auth, path) = rest
+        .find('/')
+        .map_or((rest, ""), |i| (&rest[..i], &rest[i..]));
+    let (userinfo_prefix, host_port) = auth
+        .rsplit_once('@')
+        .map_or(("", auth), |(u, hp)| (u, hp));
+    let (host, port_suffix) = split_authority_host_port(host_port);
+    if host.is_empty() {
+        return norm;
+    }
+    let host_l = host.to_ascii_lowercase();
+    let Some(idx) = primary_hosts.iter().position(|h| h == &host_l) else {
+        return norm;
+    };
+    let alias = if idx == 0 {
+        "primary".to_owned()
+    } else {
+        format!("primary-{idx}")
+    };
+    if userinfo_prefix.is_empty() {
+        format!("{scheme}://{alias}{port_suffix}{path}")
+    } else {
+        format!("{scheme}://{userinfo_prefix}@{alias}{port_suffix}{path}")
+    }
+}
+
+fn split_authority_host_port(host_port: &str) -> (&str, &str) {
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            let host = &host_port[..close + 2];
+            let rest = &host_port[close + 2..];
+            return (host, rest);
+        }
+        return (host_port, "");
+    }
+    if let Some(colon) = host_port.rfind(':') {
+        let port_part = &host_port[colon + 1..];
+        if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
+            return (&host_port[..colon], &host_port[colon..]);
+        }
+    }
+    (host_port, "")
 }
 
 pub fn clip_chars(raw: &str, max_chars: usize) -> String {
@@ -109,6 +163,7 @@ pub struct ExtractedSignals {
     pub observations: Vec<ObservedOutcome>,
     pub verified_assets: Vec<String>,
     pub reported_verified_goals: Option<usize>,
+    pub goal_rejected_count: u32,
     pub all_solved: bool,
 }
 
@@ -146,6 +201,7 @@ pub fn observe_tool_call(
     sink_cursors: &Arc<StdMutex<HashMap<PathBuf, u64>>>,
     extractor_mode: ExtractorMode,
     config_sink_path: Option<&PathBuf>,
+    is_subagent: bool,
     tool_ctx: &ToolContext,
     call: &ToolCallSpec,
     output: &ToolOutput,
@@ -154,6 +210,9 @@ pub fn observe_tool_call(
     let args_hash = fnv1a_hex(canonical_json_string(&call.arguments).as_bytes());
     let _ = shared.update_action_fingerprint(&call.name, &args_hash);
     let snippet = bounded_utf8_prefix(&output.content, MAX_SNIPPET_BYTES);
+    if !is_subagent {
+        let _ = shared.record_tool_error_fingerprint(&call.name, output.is_error, snippet);
+    }
 
     let mut signals = ExtractedSignals::default();
     extract_generic_tool_signals(call, output, &mut signals);
@@ -170,6 +229,17 @@ pub fn observe_tool_call(
         ingest_sink_incremental(&sink_path, sink_cursors, extractor_mode, &mut signals);
     }
 
+    let has_non_transient_obs = signals.observations.iter().any(|o| {
+        !matches!(
+            o.outcome_class,
+            OutcomeClass::TransientError | OutcomeClass::Unknown
+        )
+    });
+    let has_transient_obs = signals
+        .observations
+        .iter()
+        .any(|o| o.outcome_class == OutcomeClass::TransientError);
+
     let step_num = shared.write_state(|state| {
         state.telemetry.total_steps = state.telemetry.total_steps.saturating_add(1);
         let current_step = state.telemetry.total_steps;
@@ -177,10 +247,13 @@ pub fn observe_tool_call(
         let evidence_ref = format!("step:{current_step}:{}", call.call_id);
 
         for ident in &signals.identities {
+            let ephemeral = is_ephemeral_identity(&ident.id, &ident.kind);
             state.register_identity(
                 IdentityScope {
                     id: ident.id.clone(), label: ident.label.clone(),
                     kind: ident.kind.clone(), discovered_at_step: current_step,
+                    ephemeral,
+                    stale: false,
                 },
                 now_ms,
             );
@@ -202,10 +275,30 @@ pub fn observe_tool_call(
         for asset in &signals.verified_assets {
             state.record_verified_asset(asset, now_ms);
         }
-        state.update_verified_goals(signals.reported_verified_goals, signals.all_solved, now_ms);
+        let goals_advanced =
+            state.update_verified_goals(signals.reported_verified_goals, signals.all_solved, now_ms);
+        if goals_advanced {
+            shared
+                .last_alerted_goal_rejection_streak
+                .store(0, std::sync::atomic::Ordering::Release);
+        } else if signals.goal_rejected_count > 0 {
+            state.record_goal_rejection(signals.goal_rejected_count);
+        }
+
+        if has_non_transient_obs {
+            state.telemetry.consecutive_transient_errors = 0;
+            shared
+                .last_alerted_transient_streak
+                .store(0, std::sync::atomic::Ordering::Release);
+        } else if has_transient_obs {
+            state.telemetry.consecutive_transient_errors =
+                state.telemetry.consecutive_transient_errors.saturating_add(1);
+        }
 
         if state.telemetry.progress_epoch == prev_epoch {
-            state.telemetry.stagnation_steps = state.telemetry.stagnation_steps.saturating_add(1);
+            if !is_subagent {
+                state.telemetry.stagnation_steps = state.telemetry.stagnation_steps.saturating_add(1);
+            }
         } else {
             shared.last_nudged_stagnation_step.store(0, std::sync::atomic::Ordering::Release);
         }
@@ -242,6 +335,7 @@ fn merge_signals(dst: &mut ExtractedSignals, src: ExtractedSignals) {
     if let Some(g) = src.reported_verified_goals {
         dst.reported_verified_goals = Some(dst.reported_verified_goals.map_or(g, |c| c.max(g)));
     }
+    dst.goal_rejected_count = dst.goal_rejected_count.saturating_add(src.goal_rejected_count);
     dst.all_solved |= src.all_solved;
 }
 
@@ -337,6 +431,9 @@ fn parse_sink_value(val: &Value, extractor_mode: ExtractorMode, signals: &mut Ex
             }
             if obj.get("all_solved").and_then(Value::as_bool) == Some(true) {
                 signals.all_solved = true;
+            }
+            if obj.get("rejected").and_then(Value::as_bool) == Some(true) {
+                signals.goal_rejected_count = signals.goal_rejected_count.saturating_add(1);
             }
         }
         "artifact" => {

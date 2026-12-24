@@ -215,18 +215,40 @@ fn build_advisor_briefing(shared: &RadixSharedState) -> String {
     shared.read_state(|s| {
         let _ = writeln!(
             out,
-            "State: stage={}, epoch={}, steps={}, verified_goals={}/{}, requeue={}",
+            "State: stage={}, epoch={}, steps={}, verified_goals={}/{}, requeue={}, goal_rejections={}, transient_errors={}",
             s.telemetry.stage.as_str(),
             s.telemetry.progress_epoch,
             s.telemetry.total_steps,
             s.telemetry.verified_goals,
             s.telemetry.target_goals,
             s.telemetry.requeue_count,
+            s.telemetry.consecutive_goal_rejections,
+            s.telemetry.consecutive_transient_errors,
         );
+        if !s.primary_hosts.is_empty() {
+            let aliases: Vec<String> = s
+                .primary_hosts
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    if i == 0 {
+                        format!("primary={h}")
+                    } else {
+                        format!("primary-{i}={h}")
+                    }
+                })
+                .collect();
+            let _ = writeln!(out, "Primary host aliases: {}", aliases.join(", "));
+        }
 
         let _ = writeln!(out, "\nDiscovered identities ({}):", s.identities.len());
         for id in &s.identities {
-            let _ = writeln!(out, "- {} (kind={}, label={})", id.id, id.kind, id.label);
+            let stale_tag = if id.stale { ", STALE - re-authenticate" } else { "" };
+            let _ = writeln!(
+                out,
+                "- {} (kind={}, label={}{stale_tag})",
+                id.id, id.kind, id.label
+            );
         }
 
         let _ = writeln!(out, "\nConditional observations (latest 24):");

@@ -364,6 +364,8 @@ pub struct M05ContextHygieneConfig {
     pub compaction_target_tokens: usize,
     #[serde(default = "default_compaction_trigger_pct")]
     pub compaction_trigger_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_max_tokens: Option<u64>,
     #[serde(default = "default_compaction_safety_reserve_tokens")]
     pub compaction_safety_reserve_tokens: u64,
     pub pin_safety_rules: bool,
@@ -378,6 +380,7 @@ impl Default for M05ContextHygieneConfig {
             compaction_keep_recent: 16,
             compaction_target_tokens: 4000,
             compaction_trigger_pct: default_compaction_trigger_pct(),
+            compaction_max_tokens: None,
             compaction_safety_reserve_tokens: default_compaction_safety_reserve_tokens(),
             pin_safety_rules: true,
         }

@@ -108,6 +108,34 @@ pub(crate) fn autocompact_threshold_with_factors(
     }
 }
 
+/// Computes the unified token-budget compaction threshold using configurable scenario factors:
+/// `min(context_window * trigger_pct / 100, context_window.saturating_sub(output_ceiling + safety_reserve_tokens), max_tokens_cap)`
+/// unless an explicit positive `configured` override is supplied.
+pub(crate) fn autocompact_threshold_with_cap(
+    window_tokens: u64,
+    output_ceiling_tokens: u32,
+    configured: Option<u64>,
+    trigger_pct: u8,
+    safety_reserve_tokens: u64,
+    max_tokens_cap: Option<u64>,
+) -> u64 {
+    if let Some(explicit) = configured.filter(|&v| v > 0) {
+        return explicit;
+    }
+    let base = autocompact_threshold_with_factors(
+        window_tokens,
+        output_ceiling_tokens,
+        None,
+        trigger_pct,
+        safety_reserve_tokens,
+    );
+    if let Some(cap) = max_tokens_cap.filter(|&v| v > 0) {
+        base.min(cap).max(1)
+    } else {
+        base
+    }
+}
+
 /// Single shared `EngineConfig` builder across headless `run`, interactive CLI, and daemon/Desktop
 /// sessions, unifying 80% token-budget autocompact derivation whenever `m05_context_hygiene` is enabled.
 pub(crate) fn effective_engine_config_for_profile(
@@ -127,12 +155,13 @@ pub(crate) fn effective_engine_config_for_profile(
     } else if m05_enabled {
         let window = effective_context_window(profile, model_override);
         let (output_ceiling, _) = effective_output_ceiling_tokens(profile, None);
-        Some(autocompact_threshold_with_factors(
+        Some(autocompact_threshold_with_cap(
             window,
             output_ceiling,
             None,
             m05.compaction_trigger_pct,
             m05.compaction_safety_reserve_tokens,
+            m05.compaction_max_tokens,
         ))
     } else {
         None

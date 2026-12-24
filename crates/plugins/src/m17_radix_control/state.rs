@@ -11,7 +11,9 @@ use std::sync::{Mutex as StdMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use super::observer::{canonicalize_surface, clip_chars, normalize_identity_id, now_epoch_ms};
+use super::observer::{
+    canonicalize_surface_with_aliases, clip_chars, normalize_identity_id, now_epoch_ms,
+};
 
 pub const RADIX_STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_RAW_SLICES: usize = 12;
@@ -20,8 +22,28 @@ const MAX_OBSERVATIONS: usize = 512;
 const MAX_FRONTIER_ENTRIES: usize = 512;
 const MAX_VERIFIED_ASSETS: usize = 256;
 
+pub fn is_ephemeral_identity(id: &str, kind: &str) -> bool {
+    let id_l = id.trim().to_ascii_lowercase();
+    let kind_l = kind.trim().to_ascii_lowercase();
+    matches!(kind_l.as_str(), "cookie" | "session")
+        || id_l.starts_with("cookie:")
+        || id_l.starts_with("jwt:")
+        || id_l.starts_with("cred:session")
+        || id_l.starts_with("cred:access_token")
+        || id_l.starts_with("cred:token:")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentityScope { pub id: String, pub label: String, pub kind: String, pub discovered_at_step: usize }
+pub struct IdentityScope {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub discovered_at_step: usize,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub stale: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SurfaceKey(pub String);
@@ -32,7 +54,7 @@ pub struct ConditionDim(pub String);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeClass {
-    Success, AccessDenied, NotFound, ValidationError, TransientError,
+    Success, AccessDenied, BlockedByFilter, NotFound, ValidationError, TransientError,
     #[default]
     Unknown,
 }
@@ -42,6 +64,7 @@ impl OutcomeClass {
         match code {
             200..=399 => Self::Success,
             401 | 403 => Self::AccessDenied,
+            406 => Self::BlockedByFilter,
             404 | 410 => Self::NotFound,
             400 | 405 | 422 => Self::ValidationError,
             408 | 429 | 500..=599 => Self::TransientError,
@@ -52,6 +75,7 @@ impl OutcomeClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Success => "success", Self::AccessDenied => "access_denied",
+            Self::BlockedByFilter => "blocked_by_filter",
             Self::NotFound => "not_found", Self::ValidationError => "validation_error",
             Self::TransientError => "transient_error", Self::Unknown => "unknown",
         }
@@ -104,6 +128,12 @@ pub struct ProgressTelemetry {
     pub frontier_covered: usize, pub frontier_total: usize, pub verified_goals: usize,
     pub target_goals: usize, pub advisor_invocations: u32, pub last_advisor_call_ms: Option<u64>,
     pub requeue_count: u32, pub yield_requested: bool,
+    #[serde(default)]
+    pub consecutive_goal_rejections: u32,
+    #[serde(default)]
+    pub consecutive_transient_errors: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_env_epoch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +150,8 @@ pub struct RadixState {
     pub observations: Vec<ScopedObservation>, pub frontier: Vec<FrontierEntry>,
     pub verified_assets: Vec<String>, pub telemetry: ProgressTelemetry,
     pub pending_advice: Vec<AdvisorHypothesis>,
+    #[serde(skip)]
+    pub primary_hosts: Vec<String>,
 }
 
 impl Default for RadixState {
@@ -137,6 +169,8 @@ impl RadixState {
                 label: "unauthenticated".to_owned(),
                 kind: "default".to_owned(),
                 discovered_at_step: 0,
+                ephemeral: false,
+                stale: false,
             }],
             observations: Vec::new(),
             frontier: Vec::new(),
@@ -149,7 +183,56 @@ impl RadixState {
                 ..ProgressTelemetry::default()
             },
             pending_advice: Vec::new(),
+            primary_hosts: Vec::new(),
         }
+    }
+
+    pub fn set_primary_hosts(&mut self, hosts: Vec<String>) {
+        let mut deduped = Vec::new();
+        for raw in hosts {
+            let clean = raw.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !deduped.iter().any(|h| h == &clean) {
+                deduped.push(clean);
+            }
+        }
+        self.primary_hosts = deduped;
+    }
+
+    pub fn normalize_surface(&self, raw: &str) -> String {
+        canonicalize_surface_with_aliases(raw, &self.primary_hosts)
+    }
+
+    /// Marks ephemeral runtime session identities (`cookie:*`, `jwt:*`, runtime tokens) as stale
+    /// after an environment restart/requeue while keeping durable credentials and routes intact.
+    pub fn mark_ephemeral_identities_stale(&mut self) -> usize {
+        let mut stale_ids = BTreeSet::new();
+        for ident in &mut self.identities {
+            if ident.id == "anonymous" {
+                continue;
+            }
+            if ident.ephemeral || is_ephemeral_identity(&ident.id, &ident.kind) {
+                ident.ephemeral = true;
+                ident.stale = true;
+                stale_ids.insert(ident.id.clone());
+            }
+        }
+        if !stale_ids.is_empty() {
+            for entry in &mut self.frontier {
+                if entry.status == FrontierStatus::Reopened
+                    && entry
+                        .reopened_by_identity
+                        .as_deref()
+                        .is_some_and(|id| stale_ids.contains(id))
+                {
+                    entry.reopened_by_identity = None;
+                    if entry.condition.starts_with("auth:") {
+                        entry.condition = "reopen:reauth".to_owned();
+                    }
+                }
+            }
+        }
+        self.recompute_frontier_counts();
+        stale_ids.len()
     }
 
     pub fn mark_progress(&mut self, now_ms: u64) {
@@ -178,11 +261,24 @@ impl RadixState {
     /// surfaces recorded under other identities into `FrontierStatus::Reopened` (`prio >= 90`).
     pub fn register_identity(&mut self, mut scope: IdentityScope, now_ms: u64) -> bool {
         scope.id = normalize_identity_id(&scope.id);
-        if scope.id.is_empty() || self.identities.iter().any(|i| i.id == scope.id) {
+        if scope.id.is_empty() {
             return false;
         }
+        scope.stale = false;
+        scope.ephemeral = scope.ephemeral || is_ephemeral_identity(&scope.id, &scope.kind);
         let new_id = scope.id.clone();
-        self.identities.push(scope);
+        if let Some(existing) = self.identities.iter_mut().find(|i| i.id == new_id) {
+            if !existing.stale {
+                return false;
+            }
+            existing.stale = false;
+            existing.label = scope.label;
+            existing.kind = scope.kind;
+            existing.discovered_at_step = scope.discovered_at_step;
+            existing.ephemeral = scope.ephemeral;
+        } else {
+            self.identities.push(scope);
+        }
 
         let mut seen = BTreeSet::new();
         let denied: Vec<(String, String)> = self.observations.iter()
@@ -203,26 +299,40 @@ impl RadixState {
         &mut self, surface: &str, condition: &str, identity_id: Option<&str>,
         evidence_ref: Option<String>, min_priority: u8,
     ) {
-        let norm_surface = canonicalize_surface(surface);
+        self.reopen_with_outcome(
+            surface,
+            condition,
+            identity_id,
+            OutcomeClass::AccessDenied,
+            evidence_ref,
+            min_priority,
+        );
+    }
+
+    fn reopen_with_outcome(
+        &mut self, surface: &str, condition: &str, identity_id: Option<&str>,
+        outcome_class: OutcomeClass, evidence_ref: Option<String>, min_priority: u8,
+    ) {
+        let norm_surface = self.normalize_surface(surface);
         if norm_surface.is_empty() { return; }
         let prio = min_priority.max(90);
         if let Some(e) = self.frontier.iter_mut().find(|e| e.surface == norm_surface && e.condition == condition) {
             e.status = FrontierStatus::Reopened;
             e.reopened_by_identity = identity_id.map(str::to_owned).or(e.reopened_by_identity.take());
             e.priority = e.priority.max(prio);
-            e.last_outcome_class = Some(OutcomeClass::AccessDenied);
+            e.last_outcome_class = Some(outcome_class);
             if evidence_ref.is_some() { e.last_evidence_ref = evidence_ref; }
         } else if self.frontier.len() < MAX_FRONTIER_ENTRIES {
             self.frontier.push(FrontierEntry {
                 surface: norm_surface, condition: condition.to_owned(), priority: prio,
                 status: FrontierStatus::Reopened, reopened_by_identity: identity_id.map(str::to_owned),
-                last_outcome_class: Some(OutcomeClass::AccessDenied), last_evidence_ref: evidence_ref, attempts: 0,
+                last_outcome_class: Some(outcome_class), last_evidence_ref: evidence_ref, attempts: 0,
             });
         }
     }
 
     pub fn upsert_frontier(&mut self, raw_surface: &str, raw_cond: &str, prio: u8, now_ms: u64) -> bool {
-        let surface = canonicalize_surface(raw_surface);
+        let surface = self.normalize_surface(raw_surface);
         let condition = raw_cond.trim().to_owned();
         if surface.is_empty() || condition.is_empty() {
             return false;
@@ -248,7 +358,7 @@ impl RadixState {
     }
 
     pub fn reopen_surface(&mut self, raw_surface: &str, priority: u8, now_ms: u64) -> bool {
-        let surface = canonicalize_surface(raw_surface);
+        let surface = self.normalize_surface(raw_surface);
         if surface.is_empty() {
             return false;
         }
@@ -271,29 +381,47 @@ impl RadixState {
     }
 
     pub fn record_observation(&mut self, mut obs: ScopedObservation, now_ms: u64) -> bool {
-        obs.surface = canonicalize_surface(&obs.surface);
+        obs.surface = self.normalize_surface(&obs.surface);
         obs.identity = normalize_identity_id(&obs.identity);
         if obs.identity.is_empty() { obs.identity = "anonymous".to_owned(); }
         obs.condition = obs.condition.trim().to_owned();
         if obs.condition.is_empty() { obs.condition = "default".to_owned(); }
         if obs.surface.is_empty() { return false; }
 
-        let novel = !self.observations.iter().any(|e| {
-            e.surface == obs.surface && e.identity == obs.identity
-                && e.condition == obs.condition && e.outcome_class == obs.outcome_class
-        });
+        // Adaptive intermediary/filter detection: if the same (surface, identity) previously
+        // succeeded (2xx/3xx) and now returns 403/AccessDenied, classify as BlockedByFilter
+        // rather than missing authorization.
+        if obs.outcome_class == OutcomeClass::AccessDenied
+            && self.observations.iter().any(|o| {
+                o.surface == obs.surface
+                    && o.identity == obs.identity
+                    && o.outcome_class == OutcomeClass::Success
+            })
+        {
+            obs.outcome_class = OutcomeClass::BlockedByFilter;
+        }
+
+        let is_transient = obs.outcome_class == OutcomeClass::TransientError;
+        let novel = !is_transient
+            && !self.observations.iter().any(|e| {
+                e.surface == obs.surface && e.identity == obs.identity
+                    && e.condition == obs.condition && e.outcome_class == obs.outcome_class
+            });
         if let Some(e) = self.observations.iter_mut().find(|e| {
             e.surface == obs.surface && e.identity == obs.identity && e.condition == obs.condition
         }) {
-            e.outcome_code = obs.outcome_code;
-            e.outcome_class = obs.outcome_class;
-            e.raw_evidence_ref = obs.raw_evidence_ref.clone();
-            e.observed_at_step = obs.observed_at_step;
-            e.timestamp_ms = obs.timestamp_ms;
+            // Never overwrite a durable non-transient observation with a transient transport error.
+            if !is_transient || e.outcome_class == OutcomeClass::TransientError {
+                e.outcome_code = obs.outcome_code;
+                e.outcome_class = obs.outcome_class;
+                e.raw_evidence_ref = obs.raw_evidence_ref.clone();
+                e.observed_at_step = obs.observed_at_step;
+                e.timestamp_ms = obs.timestamp_ms;
+            }
         } else {
             if self.observations.len() >= MAX_OBSERVATIONS {
                 let pos = self.observations.iter()
-                    .position(|o| o.outcome_class != OutcomeClass::AccessDenied)
+                    .position(|o| !matches!(o.outcome_class, OutcomeClass::AccessDenied | OutcomeClass::BlockedByFilter))
                     .unwrap_or(0);
                 self.observations.remove(pos);
             }
@@ -307,14 +435,18 @@ impl RadixState {
                 || e.condition == auth_cond
                 || matches!(
                     e.condition.as_str(),
-                    "default" | "semantic" | "reopen:semantic" | "service:endpoint" | "evidence"
+                    "default" | "semantic" | "reopen:semantic" | "reopen:reauth" | "service:endpoint" | "evidence"
                 );
             if e.surface == obs.surface && cond_matches {
                 matched = true;
                 e.attempts = e.attempts.saturating_add(1);
                 e.last_outcome_class = Some(obs.outcome_class);
                 e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
-                if matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened) {
+                // Non-monotonic invariant: TransientError (timeout/429/5xx) must NEVER close
+                // an open or reopened frontier entry.
+                if !is_transient
+                    && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
+                {
                     e.status = FrontierStatus::Explored;
                 }
             }
@@ -322,14 +454,15 @@ impl RadixState {
         if !matched && self.frontier.len() < MAX_FRONTIER_ENTRIES {
             self.frontier.push(FrontierEntry {
                 surface: obs.surface.clone(), condition: obs.condition.clone(), priority: 75,
-                status: FrontierStatus::Explored, reopened_by_identity: None,
+                status: if is_transient { FrontierStatus::Unexplored } else { FrontierStatus::Explored },
+                reopened_by_identity: None,
                 last_outcome_class: Some(obs.outcome_class),
                 last_evidence_ref: Some(obs.raw_evidence_ref.clone()), attempts: 1,
             });
         }
         if obs.outcome_class == OutcomeClass::AccessDenied {
             let others: Vec<String> = self.identities.iter()
-                .filter(|id| id.id != obs.identity && id.id != "anonymous")
+                .filter(|id| !id.stale && id.id != obs.identity && id.id != "anonymous")
                 .map(|id| id.id.clone()).collect();
             for other in others {
                 if !self.observations.iter().any(|o| o.surface == obs.surface && o.identity == other) {
@@ -339,6 +472,15 @@ impl RadixState {
                     );
                 }
             }
+        } else if obs.outcome_class == OutcomeClass::BlockedByFilter {
+            self.reopen_with_outcome(
+                &obs.surface,
+                "bypass:filter",
+                Some(&obs.identity),
+                OutcomeClass::BlockedByFilter,
+                Some(obs.raw_evidence_ref.clone()),
+                92,
+            );
         }
         self.recompute_frontier_counts();
         if novel { self.mark_progress(now_ms); }
@@ -365,10 +507,18 @@ impl RadixState {
         }
         if next > self.telemetry.verified_goals {
             self.telemetry.verified_goals = next;
+            self.telemetry.consecutive_goal_rejections = 0;
             self.mark_progress(now_ms);
             true
         } else {
             false
+        }
+    }
+
+    pub fn record_goal_rejection(&mut self, count: u32) {
+        if count > 0 {
+            self.telemetry.consecutive_goal_rejections =
+                self.telemetry.consecutive_goal_rejections.saturating_add(count);
         }
     }
 
@@ -436,6 +586,10 @@ pub struct RadixSharedState {
     pub cancelled: AtomicBool,
     pub unmapped_steps: AtomicUsize,
     pub last_nudged_stagnation_step: AtomicUsize,
+    pub last_alerted_goal_rejection_streak: AtomicUsize,
+    pub last_alerted_transient_streak: AtomicUsize,
+    pub last_alerted_error_streak: AtomicUsize,
+    consecutive_error_tracker: StdMutex<(Option<String>, usize)>,
     last_action_fingerprint: StdMutex<Option<(String, String)>>,
     last_delivered_hint_hash: StdMutex<Option<String>>,
     latest_platform_hint: StdMutex<Option<String>>,
@@ -452,11 +606,60 @@ impl RadixSharedState {
             advisor_terminal_no_items: AtomicBool::new(false), stage2_notice_pending: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             unmapped_steps: AtomicUsize::new(0), last_nudged_stagnation_step: AtomicUsize::new(0),
+            last_alerted_goal_rejection_streak: AtomicUsize::new(0),
+            last_alerted_transient_streak: AtomicUsize::new(0),
+            last_alerted_error_streak: AtomicUsize::new(0),
+            consecutive_error_tracker: StdMutex::new((None, 0)),
             last_action_fingerprint: StdMutex::new(None),
             last_delivered_hint_hash: StdMutex::new(None),
             latest_platform_hint: StdMutex::new(None),
             clock_override_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn reset_alert_streaks(&self) {
+        self.last_alerted_goal_rejection_streak.store(0, Ordering::Release);
+        self.last_alerted_transient_streak.store(0, Ordering::Release);
+        self.last_alerted_error_streak.store(0, Ordering::Release);
+        if let Ok(mut g) = self.consecutive_error_tracker.lock() {
+            *g = (None, 0);
+        }
+    }
+
+    pub fn record_tool_error_fingerprint(&self, tool_name: &str, is_error: bool, output_snippet: &str) -> usize {
+        let mut guard = self
+            .consecutive_error_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_error {
+            *guard = (None, 0);
+            self.last_alerted_error_streak.store(0, Ordering::Release);
+            return 0;
+        }
+        let first_line = output_snippet
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        let fp = format!(
+            "{tool_name}:{}",
+            qioqio_core::fnv1a_hex(clip_chars(first_line, 160).as_bytes())
+        );
+        if guard.0.as_deref() == Some(fp.as_str()) {
+            guard.1 = guard.1.saturating_add(1);
+        } else {
+            guard.0 = Some(fp);
+            guard.1 = 1;
+            self.last_alerted_error_streak.store(0, Ordering::Release);
+        }
+        guard.1
+    }
+
+    pub fn consecutive_same_error_streak(&self) -> usize {
+        self.consecutive_error_tracker
+            .lock()
+            .map(|g| g.1)
+            .unwrap_or(0)
     }
 
     pub fn is_cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }

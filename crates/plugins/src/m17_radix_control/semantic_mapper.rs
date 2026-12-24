@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use super::RadixControlConfig;
 use super::observer::clip_chars;
-use super::state::{IdentityScope, RadixSharedState};
+use super::state::{IdentityScope, RadixSharedState, is_ephemeral_identity};
 
 struct InFlightResetGuard {
     flag: Arc<RadixSharedState>,
@@ -221,12 +221,15 @@ fn apply_mapper_delta(shared: &RadixSharedState, delta: MapperDelta) {
             } else {
                 ident.label
             };
+            let ephemeral = is_ephemeral_identity(&ident.id, &ident.kind);
             any |= state.register_identity(
                 IdentityScope {
                     id: ident.id,
                     label,
                     kind: ident.kind,
                     discovered_at_step: step,
+                    ephemeral,
+                    stale: false,
                 },
                 now_ms,
             );
