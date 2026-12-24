@@ -160,9 +160,10 @@ impl HarnessPlugin for SubagentScopePlugin {
                         m.content
                     ));
                 }
-                model_ctx
-                    .messages
-                    .push(qioqio_core::ChatMessage::user(lines.join("\n")));
+                model_ctx.messages.push(qioqio_core::ChatMessage::plugin_context(
+                    "m11_child_subagent_comm",
+                    lines.join("\n"),
+                ));
             }
         }
         Ok(HookDecision::Continue)

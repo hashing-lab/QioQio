@@ -459,7 +459,9 @@ fn parse_session_events_for_fts(dir: &Path, events_path: &Path) -> Result<Parsed
                 }
                 entries.push((ev_ts, "user".to_owned(), content));
             }
-            EventPayload::SteeringInject { content, .. } if !content.trim().is_empty() => {
+            EventPayload::SteeringInject { content, source }
+                if !content.trim().is_empty() && !qioqio_core::is_plugin_context_source(&source) =>
+            {
                 entries.push((ev_ts, "steering".to_owned(), content));
             }
             EventPayload::ModelResponse { content, .. } => {

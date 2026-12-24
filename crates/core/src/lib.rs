@@ -26,8 +26,9 @@ pub use executor::{
 };
 pub use model::{
     CacheHint, CacheMode, ChatMessage, FinishReason, LlmProvider, LlmRequest, LlmResponse,
-    LlmStream, LlmStreamChunk, ModelStreamUpdate, Role, ToolCallSpec, ToolSpec, canonical_json_string,
-    canonicalize_json_value, hash_static_prefix,
+    LlmStream, LlmStreamChunk, ModelStreamUpdate, PLUGIN_CONTEXT_SOURCE_PREFIX, Role,
+    ToolCallSpec, ToolSpec, canonical_json_string, canonicalize_json_value, hash_static_prefix,
+    is_plugin_context_source,
 };
 pub use plugin::{
     AgentStartContext, BoxFuture, CompactContext, HarnessPlugin, HookDecision, ModelCallNext,

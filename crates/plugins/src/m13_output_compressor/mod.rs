@@ -299,7 +299,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
         if !parts.is_empty() {
             model_ctx
                 .messages
-                .push(ChatMessage::user(parts.join("\n")));
+                .push(ChatMessage::plugin_context(PLUGIN_ID, parts.join("\n")));
         }
 
         Ok(HookDecision::Continue)

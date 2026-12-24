@@ -846,7 +846,25 @@ impl HarnessEngine {
                 };
 
                 match bm_decision {
-                    HookDecision::Continue => {}
+                    HookDecision::Continue => {
+                        for msg in &mut turn_messages {
+                            if let Some(source) = msg.plugin_context_source().map(str::to_owned) {
+                                msg.opaque_state = None;
+                                ctx.session
+                                    .append_event(EventEnvelope::new(
+                                        None,
+                                        ctx.agent_id.clone(),
+                                        executor_kind.clone(),
+                                        EventPayload::SteeringInject {
+                                            content: msg.content.clone(),
+                                            source,
+                                        },
+                                    ))
+                                    .await?;
+                                messages.push(ChatMessage::user(msg.content.clone()));
+                            }
+                        }
+                    }
                     HookDecision::Block { reason } => {
                         let plugin_id = bm_plugin.unwrap_or_else(|| "unknown".to_owned());
                         ctx.session

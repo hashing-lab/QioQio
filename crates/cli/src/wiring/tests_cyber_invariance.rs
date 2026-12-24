@@ -159,6 +159,9 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   `subagent_max_concurrent_children = 3` in `cyber-commander.toml`, `max_concurrent_workers = 3`
 //   in `cyber-session.toml`) with isolated per-Worker `SubagentCommHub`/`ConcurrencyGate`, zero
 //   `PrefixStabilityGuard` drift, cascading cancellation, and cache-preserving skill discipline.
+// - Losslessly deduplicated `skills/cyber-commander/SKILL.md` (33.2KB -> 18.3KB, -44.8%), removing
+//   repeated KB-clause copies & tool-schema prose while preserving 100% of iron rules, MCP contracts,
+//   priority/lease/handoff/hint/endgame invariants (`iron_rules_sha256` & `worker_prefix_sha256` unchanged).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
@@ -181,9 +184,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "f7197da5d16e344b5d7d5b60d0dc8e03261a7828e768f7718d5f84de8c1d0a2a",
-        static_prefix_sha256: "ed9282d8763b5e90e5a1ef6bb3ff2ecd7ec81620a135ad8bcd5ccf5a0987cd69",
+        static_prefix_sha256: "9bdf96f498cb52be679340a7a81b1b95c64a171d4c11a475196ec21f6adda256",
         worker_prefix_sha256: Some(
-            "75d9963963f6501cad893a2428545d69a9a550481a894eed62275a60b016c67a",
+            "738dfbbcdfe038c7a72d3f16dd8d6ef5df644cacb11359979df84aaaa3c95d66",
         ),
         iron_rules_sha256: "f18d3b91ace5a26fcf37b1037c2b73c8fffcc29940b7dba57acdd5286e471bd7",
         reasoning_prohibitions_sha256:
@@ -211,9 +214,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "15014b97c7841dc70db85ecca488d1f0446d2fc0a91bdc9f08644a2f5f173cb6",
-        static_prefix_sha256: "75d9963963f6501cad893a2428545d69a9a550481a894eed62275a60b016c67a",
+        static_prefix_sha256: "738dfbbcdfe038c7a72d3f16dd8d6ef5df644cacb11359979df84aaaa3c95d66",
         worker_prefix_sha256: Some(
-            "75d9963963f6501cad893a2428545d69a9a550481a894eed62275a60b016c67a",
+            "738dfbbcdfe038c7a72d3f16dd8d6ef5df644cacb11359979df84aaaa3c95d66",
         ),
         iron_rules_sha256: "34780107e41cf70f4944b7b4649357ada302481214b8b356732f68eeb315b1eb",
         reasoning_prohibitions_sha256:

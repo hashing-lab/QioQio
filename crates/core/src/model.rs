@@ -231,6 +231,21 @@ pub struct ChatMessage {
     pub opaque_state: Option<Value>,
 }
 
+/// Canonical `EventPayload::SteeringInject::source` prefix for append-only context
+/// messages emitted by plugins during `before_model` (e.g., `plugin_context:m15_fact_cloud`).
+///
+/// Persisting these messages into conversation history and `EventLog` keeps wire requests
+/// strictly append-only across turns and `--resume` (preventing Sliding Window Attention
+/// and prefix KV-cache invalidation), while user-facing UIs and memory indexers can filter
+/// them out cleanly via [`is_plugin_context_source`].
+pub const PLUGIN_CONTEXT_SOURCE_PREFIX: &str = "plugin_context:";
+
+const PLUGIN_CONTEXT_OPAQUE_KEY: &str = "qioqio_plugin_context_source";
+
+pub fn is_plugin_context_source(source: &str) -> bool {
+    source.starts_with(PLUGIN_CONTEXT_SOURCE_PREFIX)
+}
+
 impl ChatMessage {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
@@ -254,6 +269,30 @@ impl ChatMessage {
             reasoning_content: None,
             opaque_state: None,
         }
+    }
+
+    /// Constructs a `Role::User` message emitted during `before_model` that `HarnessEngine`
+    /// should persist append-only into conversation history and `EventLog`.
+    pub fn plugin_context(source: impl Into<String>, content: impl Into<String>) -> Self {
+        let mut msg = Self::user(content);
+        let raw_source = source.into();
+        let tagged = if is_plugin_context_source(&raw_source) {
+            raw_source
+        } else {
+            format!("{PLUGIN_CONTEXT_SOURCE_PREFIX}{raw_source}")
+        };
+        msg.opaque_state = Some(serde_json::json!({ PLUGIN_CONTEXT_OPAQUE_KEY: tagged }));
+        msg
+    }
+
+    /// Returns the canonical `plugin_context:*` source tag if this message was created with
+    /// [`ChatMessage::plugin_context`] and has not yet been persisted by `HarnessEngine`.
+    pub fn plugin_context_source(&self) -> Option<&str> {
+        self.opaque_state
+            .as_ref()
+            .and_then(|v| v.get(PLUGIN_CONTEXT_OPAQUE_KEY))
+            .and_then(Value::as_str)
+            .filter(|s| is_plugin_context_source(s))
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {

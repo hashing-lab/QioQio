@@ -65,6 +65,7 @@ pub fn append_ephemeral_tail(messages: &mut Vec<ChatMessage>, blocks: &[String])
     let suffix = payload.join("\n");
     if let Some(last) = messages.last_mut()
         && matches!(last.role, Role::User)
+        && last.plugin_context_source().is_none()
     {
         if !last.content.is_empty() && !last.content.ends_with('\n') {
             last.content.push('\n');
@@ -73,6 +74,43 @@ pub fn append_ephemeral_tail(messages: &mut Vec<ChatMessage>, blocks: &[String])
     } else {
         messages.push(ChatMessage::user(suffix));
     }
+}
+
+/// Appends non-empty dynamic blocks as a dedicated append-only [`ChatMessage::plugin_context`]
+/// tail message so `HarnessEngine` persists them verbatim into conversation history and
+/// `EventLog`, keeping Sliding Window Attention (SWA) and prefix KV caches monotonic across
+/// turns and `--resume`.
+pub fn append_persistent_plugin_tail(
+    messages: &mut Vec<ChatMessage>,
+    source: &str,
+    blocks: &[String],
+) {
+    let payload: Vec<&str> = blocks
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if payload.is_empty() {
+        return;
+    }
+    messages.push(ChatMessage::plugin_context(source, payload.join("\n")));
+}
+
+/// Returns `true` when `content` is a persisted internal plugin context block (`M13`/`M15`/`M16`/
+/// `M11`) that must not self-trigger `M02` context regexes or explicit skill mentions.
+pub fn is_internal_plugin_context_message(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed.starts_with("[FactCloud M15 Catalog]")
+        || trimmed.starts_with("[AssetSpace M16 Catalog]")
+        || trimmed.starts_with("[Background Jobs]")
+        || trimmed.starts_with("[Clock:")
+        || trimmed.starts_with("[Terse Worker Mode]")
+        || trimmed.starts_with("[Incoming Subagent Messages]")
+        || trimmed.starts_with("[Incoming Child Subagent Messages]")
+        || trimmed.starts_with("[Multi-Agent Blackboard Context]")
+        || trimmed.starts_with("[Interactive & Persistent Terminal Rule]")
+        || trimmed.starts_with("<harness_hud ")
+        || trimmed.starts_with("<room_members>")
 }
 
 fn re_harness_injected_blocks() -> &'static Regex {
@@ -101,7 +139,10 @@ pub fn strip_harness_injected_blocks(text: &str) -> String {
 pub fn extract_user_context_text(messages: &[ChatMessage]) -> String {
     let mut parts = Vec::new();
     for msg in messages {
-        if msg.role != Role::User {
+        if msg.role != Role::User
+            || msg.plugin_context_source().is_some()
+            || is_internal_plugin_context_message(&msg.content)
+        {
             continue;
         }
         let trimmed = strip_harness_injected_blocks(&msg.content);

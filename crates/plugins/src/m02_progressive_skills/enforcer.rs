@@ -26,9 +26,9 @@ use serde_json::{Value, json};
 
 use super::imprints::{
     CompactionObserver, CompiledImprintRule, ImprintCoordinatorConfig, ImprintToolOutcome,
-    RecencyImprintCoordinator, SkillImprintMode, StandaloneActivityObserver, append_ephemeral_tail,
-    compile_skill_imprints, effective_visible_tool_names, extract_user_context_text,
-    filter_imprints_by_mode,
+    RecencyImprintCoordinator, SkillImprintMode, StandaloneActivityObserver,
+    append_persistent_plugin_tail, compile_skill_imprints, effective_visible_tool_names,
+    extract_user_context_text, filter_imprints_by_mode, is_internal_plugin_context_message,
 };
 use super::rules::parse_skill_md;
 use super::sha256::sha256_hex;
@@ -143,7 +143,10 @@ pub fn extract_explicit_skill_mentions(messages: &[ChatMessage]) -> Vec<String> 
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for msg in messages {
-        if msg.role != Role::User {
+        if msg.role != Role::User
+            || msg.plugin_context_source().is_some()
+            || is_internal_plugin_context_message(&msg.content)
+        {
             continue;
         }
         let cleaned = strip_untrusted_user_blocks(&msg.content);
@@ -502,7 +505,7 @@ pub async fn enforce_skills_before_model(
 
     if !dynamic_blocks.is_empty() {
         let payload = dynamic_blocks.join("\n");
-        messages.push(ChatMessage::user(payload));
+        messages.push(ChatMessage::plugin_context("m02_forced_skill", payload));
     }
 
     Ok(())
@@ -810,7 +813,7 @@ impl HarnessPlugin for StaticSkillCommandGuardPlugin {
             slot.coordinator
                 .render_for_turn(is_wrapup, visible_tools.as_ref())
         });
-        append_ephemeral_tail(model_ctx.messages, &blocks);
+        append_persistent_plugin_tail(model_ctx.messages, "m02_imprints", &blocks);
         Ok(HookDecision::Continue)
     }
 

@@ -163,9 +163,11 @@ impl ActorState {
                 changed = true;
             }
             EventPayload::SteeringInject { content, source } => {
-                self.hud
-                    .push_agent_line(agent_key, format!("[steering:{source}] {content}"));
-                changed = true;
+                if !qioqio_core::is_plugin_context_source(source) {
+                    self.hud
+                        .push_agent_line(agent_key, format!("[steering:{source}] {content}"));
+                    changed = true;
+                }
             }
             EventPayload::ExternalAgentOutput {
                 executor_id,

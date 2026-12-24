@@ -75,7 +75,17 @@ pub fn event_to_transcript_entry(env: &EventEnvelope) -> Option<TranscriptEntry>
     let event_id = Some(env.id.clone());
     let (kind, content) = match &env.payload {
         EventPayload::UserInput { content, .. } => (TranscriptKind::User, content.clone()),
-        EventPayload::SteeringInject { content, source } => (TranscriptKind::Steering { source: source.clone() }, content.clone()),
+        EventPayload::SteeringInject { content, source } => {
+            if qioqio_core::is_plugin_context_source(source) {
+                return None;
+            }
+            (
+                TranscriptKind::Steering {
+                    source: source.clone(),
+                },
+                content.clone(),
+            )
+        }
         EventPayload::ModelRequest { .. } => return None,
         EventPayload::ModelResponse { model, content, reasoning_content, tool_calls, .. } => {
             if content.trim().is_empty() && !tool_calls.is_empty() {

@@ -1133,3 +1133,197 @@ async fn after_agent_mutation_sets_failed_status_and_runs_before_set_status_erro
     );
     assert_eq!(session2.status().await, SessionStatus::Failed);
 }
+
+#[tokio::test]
+async fn before_model_plugin_context_persists_append_only_for_swa_kv_cache_and_skips_on_block() {
+    struct OneShotPluginContext {
+        meta: PluginMetadata,
+        step_injections: BTreeMap<usize, (&'static str, &'static str)>,
+        block_on_step: Option<usize>,
+    }
+
+    #[async_trait]
+    impl HarnessPlugin for OneShotPluginContext {
+        fn metadata(&self) -> &PluginMetadata {
+            &self.meta
+        }
+
+        async fn before_model(
+            &self,
+            _ctx: &PluginContext,
+            model_ctx: &mut ModelHookContext<'_>,
+        ) -> CoreResult<HookDecision> {
+            if let Some(&(source, body)) = self.step_injections.get(&model_ctx.step) {
+                model_ctx
+                    .messages
+                    .push(ChatMessage::plugin_context(source, body));
+            }
+            if self.block_on_step == Some(model_ctx.step) {
+                return Ok(HookDecision::Block {
+                    reason: "blocked on step".to_owned(),
+                });
+            }
+            Ok(HookDecision::Continue)
+        }
+    }
+
+    let mut step_injections = BTreeMap::new();
+    step_injections.insert(0, ("m15_fact_cloud", "[FactCloud M15 Catalog] 3 active"));
+    step_injections.insert(
+        1,
+        (
+            "m02_imprints",
+            "<skill_imprint id=\"demo\">Check routes</skill_imprint>",
+        ),
+    );
+
+    let plugin = Arc::new(OneShotPluginContext {
+        meta: PluginMetadata {
+            id: "swa-ctx-test".to_owned(),
+            name: "swa-ctx-test".to_owned(),
+            version: "0.1.0".to_owned(),
+            durability: Durability::Substrate,
+            description: "emits one-shot plugin_context messages on steps 0 and 1".to_owned(),
+        },
+        step_injections,
+        block_on_step: None,
+    });
+
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(SimpleTool {
+        name: "echo".to_owned(),
+        safe: true,
+    }))
+    .unwrap();
+    let plugins = Arc::new(PluginManager::new(2));
+    plugins.mount(plugin, &mut reg).unwrap();
+
+    let llm = Arc::new(ScriptedMockLlm::new(vec![
+        tool_resp(vec![ToolCallSpec::new(
+            "c1".into(),
+            "echo",
+            json!({"text": "one"}),
+        )]),
+        tool_resp(vec![ToolCallSpec::new(
+            "c2".into(),
+            "echo",
+            json!({"text": "two"}),
+        )]),
+        text_resp("all done"),
+    ]));
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm.clone(),
+        plugins,
+        Arc::new(RwLock::new(reg)),
+    );
+    let outcome = engine
+        .run(
+            make_task("start task", BudgetLimits::default()),
+            &make_ctx(session.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.verified);
+
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 3);
+
+    // Every wire message has its transient opaque_state marker stripped.
+    for req in &reqs {
+        for msg in &req.messages {
+            assert!(
+                msg.plugin_context_source().is_none(),
+                "wire message leaked transient plugin_context marker: {msg:?}"
+            );
+        }
+    }
+
+    // Strict SWA append-only monotonicity: Turn k's messages must be an exact prefix of Turn k+1.
+    assert_eq!(
+        &reqs[1].messages[..reqs[0].messages.len()],
+        reqs[0].messages.as_slice(),
+        "Turn 0 messages must stay an exact byte-identical prefix of Turn 1"
+    );
+    assert_eq!(
+        &reqs[2].messages[..reqs[1].messages.len()],
+        reqs[1].messages.as_slice(),
+        "Turn 1 messages must stay an exact byte-identical prefix of Turn 2"
+    );
+    assert!(reqs[0].messages.last().unwrap().content.contains("[FactCloud M15 Catalog]"));
+    assert!(reqs[1].messages.last().unwrap().content.contains("<skill_imprint id=\"demo\">"));
+    assert!(session.drain_steering().await.unwrap().is_empty());
+
+    // EventLog persisted both internal SteeringInject events for exact --resume / Sticky Resume replay.
+    let events = log.all_events().await.unwrap();
+    let sources: Vec<String> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::SteeringInject { source, .. }
+                if crate::is_plugin_context_source(source) =>
+            {
+                Some(source.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        vec![
+            "plugin_context:m15_fact_cloud".to_owned(),
+            "plugin_context:m02_imprints".to_owned(),
+        ]
+    );
+
+    // Blocked turn must NOT persist discarded plugin_context messages into EventLog.
+    let mut blocked_inj = BTreeMap::new();
+    blocked_inj.insert(0, ("m15_fact_cloud", "[FactCloud M15 Catalog] blocked"));
+    let blocker = Arc::new(OneShotPluginContext {
+        meta: PluginMetadata {
+            id: "swa-ctx-block".to_owned(),
+            name: "swa-ctx-block".to_owned(),
+            version: "0.1.0".to_owned(),
+            durability: Durability::Substrate,
+            description: "blocks after injecting plugin_context".to_owned(),
+        },
+        step_injections: blocked_inj,
+        block_on_step: Some(0),
+    });
+    let mut reg_b = ToolRegistry::new();
+    let plugins_b = Arc::new(PluginManager::new(2));
+    plugins_b.mount(blocker, &mut reg_b).unwrap();
+    let log_b = Arc::new(InMemoryEventLog::new());
+    let session_b = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log_b.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let engine_b = HarnessEngine::with_default_dispatcher(
+        Arc::new(ScriptedMockLlm::new(vec![text_resp("never")])),
+        plugins_b,
+        Arc::new(RwLock::new(reg_b)),
+    );
+    let err = engine_b
+        .run(
+            make_task("blocked task", BudgetLimits::default()),
+            &make_ctx(session_b),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::HookBlocked { .. }));
+    let evs_b = log_b.all_events().await.unwrap();
+    assert!(
+        !evs_b
+            .iter()
+            .any(|e| matches!(e.payload, EventPayload::SteeringInject { .. })),
+        "blocked before_model must not persist plugin_context into EventLog"
+    );
+}

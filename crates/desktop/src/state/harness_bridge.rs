@@ -526,13 +526,17 @@ pub fn translate_server_frame_with_baseline(
                     author: author.as_str().to_owned(),
                 }],
                 EventPayload::SteeringInject { content, source } => {
-                    vec![HarnessUiDelta::SteeringInjected {
-                        thread_id: thread_id.to_owned(),
-                        turn_id: turn_id.to_owned(),
-                        content,
-                        source,
-                        is_historical,
-                    }]
+                    if qioqio_core::is_plugin_context_source(&source) {
+                        Vec::new()
+                    } else {
+                        vec![HarnessUiDelta::SteeringInjected {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            content,
+                            source,
+                            is_historical,
+                        }]
+                    }
                 }
                 EventPayload::ToolCall {
                     call_id,

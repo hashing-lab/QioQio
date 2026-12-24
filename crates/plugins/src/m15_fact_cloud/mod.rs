@@ -289,7 +289,9 @@ impl HarnessPlugin for FactCloudPlugin {
 
         if let Some(msg) = summary_msg {
             let clipped: String = msg.chars().take(self.config.max_hint_chars).collect();
-            model_ctx.messages.push(ChatMessage::user(clipped));
+            model_ctx
+                .messages
+                .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
         }
 
         Ok(HookDecision::Continue)

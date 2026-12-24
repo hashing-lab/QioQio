@@ -42,9 +42,9 @@ pub use imprints::{
     DEFAULT_OUTPUT_SCAN_HEAD_BYTES, DEFAULT_OUTPUT_SCAN_TAIL_BYTES, DEFAULT_SUPPRESS_WINDOW_TURNS,
     ImprintCoordinatorConfig, ImprintPriority, ImprintRuleStateSnapshot, ImprintToolOutcome,
     ImprintTriggerSpec, RecencyImprintCoordinator, SkillImprintMode, SkillImprintSpec,
-    StandaloneActivityObserver, SuppressionScope, append_ephemeral_tail, compile_skill_imprints,
-    effective_visible_tool_names, extract_user_context_text, filter_imprints_by_mode,
-    strip_harness_injected_blocks,
+    StandaloneActivityObserver, SuppressionScope, append_ephemeral_tail,
+    append_persistent_plugin_tail, compile_skill_imprints, effective_visible_tool_names,
+    extract_user_context_text, filter_imprints_by_mode, strip_harness_injected_blocks,
 };
 
 pub use overlay::{
@@ -898,7 +898,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             let rendered = slot
                 .coordinator
                 .render_for_turn(is_wrapup, visible_tools.as_ref());
-            append_ephemeral_tail(model_ctx.messages, &rendered);
+            append_persistent_plugin_tail(model_ctx.messages, "m02_imprints", &rendered);
         }
 
         Ok(HookDecision::Continue)

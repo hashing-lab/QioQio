@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use qioqio_core::{
-    ChatMessage, CoreResult, Durability, HarnessPlugin, LlmRequest, LlmResponse, ModelCallNext,
+    ChatMessage, CoreResult, Durability, HarnessPlugin, HookDecision, LlmRequest, ModelHookContext,
     PluginContext, PluginMetadata, Role, Tool, ToolContext, ToolOutput, ToolSpec,
 };
 use serde_json::{Value, json};
@@ -93,14 +93,14 @@ impl Tool for HarnessStatusTool {
     }
 }
 
-/// Passive LLM HUD plugin that attaches a compact `<harness_hud ... />` summary
-/// onto the trailing message of each outgoing `LlmRequest` inside `wrap_model_call`.
+/// Passive LLM HUD plugin that appends a compact `<harness_hud ... />` summary as an
+/// append-only [`ChatMessage::plugin_context`] message during `before_model`.
 ///
-/// Guarantees **zero KV-cache prefix breakage**:
-/// - Never mutates `req.static_system_prefix`
-/// - Never mutates `req.tools`
-/// - Never mutates earlier history messages (`req.messages[..len-1]`)
-/// - Never persists the ephemeral HUD tag back into `HarnessEngine`'s history
+/// Guarantees **zero KV-cache prefix breakage** (including DeepSeek Sliding Window Attention
+/// whole-unit prefix caching):
+/// - Never mutates `static_system_prefix` or `tools`
+/// - Never mutates earlier history messages (`messages[..len]`) in place
+/// - Persists cleanly via `HarnessEngine` so Turn `k` stays a byte-identical prefix of Turn `k+1`
 pub struct HarnessIntrospectionPlugin {
     meta: PluginMetadata,
     collector: Arc<HarnessTelemetryCollector>,
@@ -114,7 +114,7 @@ impl HarnessIntrospectionPlugin {
                 name: "cli_harness_introspection".to_owned(),
                 version: "0.1.0".to_owned(),
                 durability: Durability::Substrate,
-                description: "Appends ephemeral <harness_hud ... /> tail notes to outgoing LLM requests without mutating static_system_prefix.".to_owned(),
+                description: "Appends append-only <harness_hud ... /> context notes during before_model without mutating static_system_prefix or prior messages.".to_owned(),
             },
             collector,
         }
@@ -125,15 +125,14 @@ impl HarnessIntrospectionPlugin {
     }
 }
 
-/// Appends the ephemeral HUD tag onto the trailing message of `req.messages`
-/// (preferring an existing trailing `User` or `Tool` message, otherwise pushing
-/// a trailing `User` message so providers never hoist it into the system prompt).
+/// Appends a HUD tag onto the trailing message of `req.messages` (retained for direct helpers).
 pub fn attach_hud_tail_note(req: &mut LlmRequest, hud_note: &str) {
     if hud_note.trim().is_empty() {
         return;
     }
     if let Some(last) = req.messages.last_mut()
         && matches!(last.role, Role::User | Role::Tool)
+        && last.plugin_context_source().is_none()
     {
         if last.content.contains("<harness_hud ") {
             return;
@@ -153,17 +152,33 @@ impl HarnessPlugin for HarnessIntrospectionPlugin {
         &self.meta
     }
 
-    async fn wrap_model_call<'a>(
+    async fn before_model(
         &self,
         _ctx: &PluginContext,
-        mut req: LlmRequest,
-        next: ModelCallNext<'a>,
-    ) -> CoreResult<LlmResponse> {
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
         if self.collector.is_hud_enabled() {
-            let snap = self.collector.collect(Some(&req)).await;
+            let req_view = LlmRequest {
+                model: String::new(),
+                static_system_prefix: model_ctx.static_system_prefix.to_owned(),
+                messages: model_ctx.messages.clone(),
+                tools: model_ctx.tools.to_vec(),
+                visible_tool_mask: model_ctx.visible_tool_mask.clone(),
+                reasoning_effort: None,
+                cache_hint: None,
+                temperature: None,
+                max_tokens: None,
+                timeout_ms: None,
+            };
+            let snap = self.collector.collect(Some(&req_view)).await;
             let hud_note = format_harness_hud_tag(&snap);
-            attach_hud_tail_note(&mut req, &hud_note);
+            if !hud_note.trim().is_empty() {
+                model_ctx.messages.push(ChatMessage::plugin_context(
+                    "cli_harness_introspection",
+                    hud_note,
+                ));
+            }
         }
-        next.call(req).await
+        Ok(HookDecision::Continue)
     }
 }

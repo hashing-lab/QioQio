@@ -493,12 +493,37 @@ async fn runtime_policy_merges_interactive_terminal_rule_into_trailing_user_mess
         role: "worker",
     };
     plugin.before_model(&pctx, &mut mctx).await.unwrap();
-    assert_eq!(messages.len(), 1, "must merge into trailing Role::User instead of pushing extra message");
+    assert_eq!(
+        messages.len(),
+        2,
+        "must emit append-only plugin_context message instead of mutating trailing Role::User in place"
+    );
     assert_eq!(messages[0].role, Role::User);
-    assert!(messages[0].content.contains("user task"));
-    assert!(messages[0].content.contains(qioqio_tools::INTERACTIVE_TERMINAL_RULE));
+    assert_eq!(messages[0].content, "user task");
+    assert_eq!(messages[1].role, Role::User);
+    assert_eq!(
+        messages[1].plugin_context_source(),
+        Some("plugin_context:cli_runtime_policy")
+    );
+    assert!(messages[1].content.contains(qioqio_tools::INTERACTIVE_TERMINAL_RULE));
 
-    // When static_system_prefix already carries INTERACTIVE_TERMINAL_RULE, do not duplicate in user tail.
+    // Once persisted in earlier history, subsequent turns must NOT re-emit the terminal rule.
+    messages[1].opaque_state = None;
+    messages.push(ChatMessage::assistant("ack"));
+    messages.push(ChatMessage::user("follow up"));
+    let mut mctx_next = ModelHookContext {
+        step: 1,
+        static_system_prefix: "FROZEN",
+        messages: &mut messages,
+        tools: &tools,
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx_next).await.unwrap();
+    assert_eq!(messages.len(), 4, "must not duplicate terminal rule once present in history");
+
+    // When static_system_prefix already carries INTERACTIVE_TERMINAL_RULE, do not duplicate in messages.
     let mut messages2 = vec![ChatMessage::user("user task 2")];
     let mut mask2 = None;
     let prefix_with_rule = format!("FROZEN\n{}", qioqio_tools::INTERACTIVE_TERMINAL_RULE);

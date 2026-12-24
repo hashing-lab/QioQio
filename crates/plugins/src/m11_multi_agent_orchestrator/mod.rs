@@ -431,7 +431,9 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
                     m.content
                 ));
             }
-            model_ctx.messages.push(ChatMessage::user(lines.join("\n")));
+            model_ctx
+                .messages
+                .push(ChatMessage::plugin_context(PLUGIN_ID, lines.join("\n")));
         }
         if let Some(disp) = self.current_room_dispatcher() {
             let summary = disp.members_summary();
@@ -444,7 +446,11 @@ Wait on completions via `wait_subagent(wait_any=true)` and steer or cancel via `
 Omit `roster_role` (or use an unnamed role) for private ephemeral subagents.\n\
 </room_members>"
                 );
-                crate::m02_progressive_skills::append_ephemeral_tail(model_ctx.messages, &[block]);
+                if !model_ctx.messages.iter().any(|m| m.content == block) {
+                    model_ctx
+                        .messages
+                        .push(ChatMessage::plugin_context("m11_room_members", block));
+                }
             }
         }
         if !self.config.multi_agent_projection {
@@ -481,7 +487,12 @@ Omit `roster_role` (or use an unnamed role) for private ephemeral subagents.\n\
         if rendered.chars().count() > 8_192 {
             rendered = format!("{}\n... [truncated]", rendered.chars().take(8_192).collect::<String>());
         }
-        crate::m02_progressive_skills::append_ephemeral_tail(model_ctx.messages, &[rendered]);
+        if !model_ctx.messages.iter().any(|m| m.content == rendered) {
+            model_ctx.messages.push(ChatMessage::plugin_context(
+                "m11_blackboard_projection",
+                rendered,
+            ));
+        }
         Ok(HookDecision::Continue)
     }
 

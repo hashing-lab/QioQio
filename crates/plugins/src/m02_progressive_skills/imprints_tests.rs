@@ -1563,3 +1563,22 @@ Body.
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn persisted_plugin_context_messages_do_not_trigger_context_gates_or_skill_mentions() {
+    let msgs = vec![
+        ChatMessage::user("Audit plain local app"),
+        ChatMessage::user(
+            "[FactCloud M15 Catalog] read_vaults=[global]: 4 active; subjects=[@skill:fake-skill, special-cms]",
+        ),
+        ChatMessage::user("[AssetSpace M16 Catalog] session: 2 assets (2 host)"),
+        ChatMessage::user("[Background Jobs]\n- bg_1 (`@skill:bg-skill`): RUNNING (5s)"),
+        ChatMessage::plugin_context("m11_multi_agent_orchestrator", "@skill:sub-skill"),
+    ];
+    let ctx_text = super::extract_user_context_text(&msgs);
+    assert_eq!(ctx_text, "Audit plain local app");
+    assert!(
+        crate::m02_progressive_skills::enforcer::extract_explicit_skill_mentions(&msgs).is_empty(),
+        "internal plugin context blocks must not trigger explicit skill mentions"
+    );
+}
