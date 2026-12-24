@@ -143,3 +143,25 @@ it("distinguishes standalone dashes from a possible Setext underline", () => {
   view.rerender(<MarkdownRenderer markdown={"before\n---\nafter"} />);
   expect(screen.queryByRole("separator")).toBeNull();
 });
+
+it("renders paragraph underlines without promoting list or fenced content", () => {
+  render(<MarkdownRenderer markdown={"First\nsecond\n===\n\nOther\n---\n\n- item\n\n---\n\n```\nDemo\n---\n```"} />);
+  expect(screen.getByRole("heading", {level:1})).toHaveTextContent("First second");
+  expect(screen.getByRole("heading", {level:2})).toHaveTextContent("Other");
+  expect(screen.getAllByRole("heading")).toHaveLength(2);
+  expect(screen.getByRole("separator")).toBeVisible();
+  expect(screen.getByRole("listitem")).toHaveTextContent("item");
+});
+
+it.each(["-", "-  ", "  -  "])("prioritizes the Setext underline %j", marker => {
+  render(<MarkdownRenderer markdown={`Title\n${marker}`} />);
+  expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Title");
+});
+
+it.each([["Title\n- item","li"],["Title\n- - -","hr"],["Title\n    ---","p"],["===","p"]])(
+  "does not promote %j to a heading", (markdown, tag) => {
+    const { container } = render(<MarkdownRenderer markdown={markdown} />);
+    expect(container.querySelector(tag)).not.toBeNull();
+    expect(screen.queryByRole("heading")).toBeNull();
+  },
+);

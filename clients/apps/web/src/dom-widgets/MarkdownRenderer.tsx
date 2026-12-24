@@ -20,6 +20,7 @@ const headingTags = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 // ATX headings may be indented up to three spaces. A seventh hash is literal.
 const atxHeading = /^ {0,3}(#{1,6})(?:[ \t]+(.*))?$/;
 
+const setextUnderline = /^ {0,3}(=+|-+)[ \t]*$/;
 const thematicBreak = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 
 function parseBlocks(markdown: string): Block[] {
@@ -97,17 +98,21 @@ function parseBlocks(markdown: string): Block[] {
     }
 
     const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i]!.trim() !== "" &&
-      !/^```/.test(lines[i]!) &&
-      !atxHeading.test(lines[i]!) &&
-      // Dashes after prose may be a Setext underline, not a separator.
-      !(thematicBreak.test(lines[i]!) && !lines[i]!.includes("-")) &&
-      !lines[i]!.startsWith(">") &&
-      !/^\s*[-*+]\s+/.test(lines[i]!) &&
-      !/^\s*\d+\.\s+/.test(lines[i]!)
-    ) {
+    let setext: "h1" | "h2" | undefined;
+    while (i < lines.length && lines[i]!.trim() !== "") {
+      const next = lines[i]!;
+      // A Setext underline takes precedence over a separator or empty list marker.
+      const underline = paraLines.length && !/^(?: {4}| {0,3}\t)/.test(paraLines[0]!)
+        ? setextUnderline.exec(next) : null;
+      if (underline) {
+        setext = underline[1]![0] === "=" ? "h1" : "h2";
+        i += 1;
+        break;
+      }
+      if (
+        /^```/.test(next) || atxHeading.test(next) || thematicBreak.test(next) ||
+        next.startsWith(">") || /^\s*[-*+]\s+/.test(next) || /^\s*\d+\.\s+/.test(next)
+      ) break;
       paraLines.push(lines[i]!);
       i += 1;
     }
@@ -116,7 +121,8 @@ function parseBlocks(markdown: string): Block[] {
       paraLines.push(line);
       i += 1;
     }
-    blocks.push({ type: "paragraph", text: paraLines.join("\n") });
+    const text = paraLines.join("\n");
+    blocks.push(setext ? { type: "heading", tag: setext, text } : { type: "paragraph", text });
   }
 
   return blocks;
