@@ -3,6 +3,8 @@ imprints:
     priority: high
     decay_turns: 1
     cooldown_turns: 8
+    suppression_scope: rolling_window
+    suppress_window_turns: 12
     max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:

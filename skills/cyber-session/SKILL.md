@@ -8,7 +8,7 @@ unlock_tools:
   - mux_session
 forbid_cmd_regex:
   - '(?m)(?:^|[;&|]\s*)gdb(?:-multiarch)?(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
-  - '(?m)(?:^|[;&|]\s*)(?:r2|radare2|rizin)(?:\s+(?:[^-\s]\S*|-(?:[^c\s-][^c\s]*|-[^\s]+)))*\s*$'
+  - '(?m)(?:^|[;&|]\s*)(?:r2|radare2|rizin)(?:\s+(?:[^-\s]\S*|-(?:[^civVh\s-][^ci\s]*|-(?:[^vh\s]\S*|v(?:[^e\s]\S*)?|h(?:[^e\s]\S*)?))))*\s*$'
   - '(?m)(?:^|[;&|]\s*)(?:nc|ncat)\b[^;\n|&]*\s+(?:-[a-zA-Z]*l[a-zA-Z]*\b|--listen\b)'
 forbid_cmd_hint: "REQUIRED: Interactive debuggers and persistent listeners are STRICTLY FORBIDDEN in `bash_pty`. You MUST invoke `mux_session` (`action=\"new_session\"`, `session_id=\"...\"`, `command=\"...\"`, followed by `send_keys`/`capture_pane`/`wait_for`), or for one-shot disassembly/inspection pass explicit batch flags (`gdb -batch`, `gdb-multiarch -batch`, `rizin -q -c`, `r2 -q -c`). Do NOT retry bare interactive commands in `bash_pty`."
 iron_rules:

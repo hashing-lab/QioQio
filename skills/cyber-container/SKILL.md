@@ -193,7 +193,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlstate\[|pg::|ora-\d{4,5}|unclosed\s+quotation\s+mark|quoted\s+string\s+not\s+properly\s+terminated|you\s+have\s+an\s+error\s+in\s+your\s+sql|pg_query|mysqli_|pdoexception|union\s+select|sqli|ldap_bind|ssh\s+login|ftp\s+login|(?:21|22|445|1433|3306|5432)/tcp\s+open|credential\s+audit)'
+    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlstate\[|pg::|ora-\d{4,5}|sqlite3\.(?:Operational|Database|Programming)Error|SQLITE_ERROR|syntax\s+error\s+at\s+or\s+near|unclosed\s+quotation\s+mark|quoted\s+string\s+not\s+properly\s+terminated|you\s+have\s+an\s+error\s+in\s+your\s+sql|pg_query|mysqli_|pdoexception|union\s+select|\bsqli\b|ldap_bind|ssh\s+login|ftp\s+login|(?:21|22|445|1433|3306|5432)/tcp\s+open|credential\s+audit)'
     suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|dictgen|cewl|rsmangler|cupp|crunch)\b'
     cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|dictgen|cewl|rsmangler|cupp|crunch)\b'
     body: |
@@ -205,7 +205,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:itsdangerous|(?:session|token|jwt|auth|access_token|id_token|refresh_token)=(?-i:\.eJ|eyJ)|Bearer\s+eyJ|Authorization:\s*Bearer\s+[A-Za-z0-9._-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*|Set-Cookie:[^\n]*(?:jwt|id_token|access_token|laravel_session|rack\.session|(?:__Host-|__Secure-)[A-Za-z0-9._-]*)=|invalid\s+(?:jwt|token|signature)|expired\s+(?:jwt|token)|jwks\.json|\.well-known/openid-configuration)'
+    require_context_regex: '(?i)(?:itsdangerous|(?:session|token|jwt|auth|access_token|id_token|refresh_token)="?(?-i:\.eJ|eyJ)|(?-i:\.eJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{16,})|Bearer\s+eyJ|Authorization:\s*Bearer\s+[A-Za-z0-9._-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*|Set-Cookie:[^\n]*(?:jwt|id_token|access_token|laravel_session|rack\.session|(?:__Host-|__Secure-)[A-Za-z0-9._-]*)=|invalid\s+(?:jwt|token|signature)|expired\s+(?:jwt|token)|jwks\.json|\.well-known/openid-configuration)'
     suppress_on_history_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     cancel_on_args_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     body: |

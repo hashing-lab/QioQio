@@ -10,7 +10,7 @@ imprints:
     trigger:
       kind: tool_call_outcome
       tool_names: [bash_pty, bash, shell]
-      args_regex: '(?i)(?:https?://[^\s''"]+\?[^\s''"]*(?:url|target|host|endpoint|uri|proxy|addr|dest)=[^\s''"]*(?:172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|10\.\d{1,3}\.\d{1,3}\.|[a-z0-9][a-z0-9_-]*\.(?:internal|local|svc|lan|corp))|(?:\bcurl\b|\bpython3?\b)[^\n]*https?://[^\s''"]+[^\n]*[''"](?:url|target|host|endpoint|uri|proxy|addr|dest)[''"]\s*:\s*[''"]https?://(?:172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|10\.\d{1,3}\.\d{1,3}\.|[a-z0-9][a-z0-9_-]*\.(?:internal|local|svc|lan|corp)))'
+      args_regex: '(?i)(?:https?://[^\s''"]+\?[^\s''"]*(?:url|target|host|endpoint|uri|proxy|addr|dest)=[^\s''"]*(?:172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|10\.\d{1,3}\.\d{1,3}\.|[a-z0-9][a-z0-9_-]*\.(?:internal|local|svc|lan|corp))|(?:\bcurl\b|\bpython3?\b)[^\n]*https?://[^\s''"]+[^\n]*(?:(?:-d|--data(?:-urlencode|-raw)?)\s+[''"]?(?:url|target|host|endpoint|uri|proxy|addr|dest)=[^\s''"]*|[''"](?:url|target|host|endpoint|uri|proxy|addr|dest)[''"]\s*:\s*[''"](?:https?://)?)(?:172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|10\.\d{1,3}\.\d{1,3}\.|[a-z0-9][a-z0-9_-]*\.(?:internal|local|svc|lan|corp)))'
     require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|\.(?:internal|local|svc\.cluster\.local)\b)'
     cancel_on_args_regex: '(?i)(?:\b(?:chisel|frps?|frpc|suo5|neoreg|stowaway|ligolo|proxychains4?|sshuttle|gost|iodine|dnscat)\b|--socks5(?:-hostname)?|socks5h?://|record_kind.*lease)'
     suppress_on_history_regex: '(?i)(?:127\.0\.0\.1:\d+\s*->|SOCKS5\s+listening|socks5h?://127\.0\.0\.1|--socks5(?:-hostname)?\s+127\.0\.0\.1|proxychains4\s+-q\s+-f)'

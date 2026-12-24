@@ -420,7 +420,7 @@ pub(super) fn to_genai_request(
                 && m.content
                     .joined_texts()
                     .as_deref()
-                    .is_some_and(|t| !t.is_empty())
+                    .is_some_and(|t| !t.trim().is_empty())
         }) {
             last_sys.options = Some(genai::chat::MessageOptions::from(cc.clone()));
             placed_static_cache = true;
@@ -432,7 +432,7 @@ pub(super) fn to_genai_request(
                         || m.content
                             .joined_texts()
                             .as_deref()
-                            .is_some_and(|t| !t.is_empty())))
+                            .is_some_and(|t| !t.trim().is_empty())))
         }) {
             last_turn.options = Some(genai::chat::MessageOptions::from(cc.clone()));
         }

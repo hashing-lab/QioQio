@@ -9,7 +9,7 @@ imprints:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
       regex: '(?i)(?:HTTP/\d(?:\.\d)?\s+(?:429|503|504)\b|504\s+gateway\s+time-?out|too\s+many\s+(?:requests|connections|authentication\s+failures)|connection\s+reset\s+by\s+peer|connection\s+closed\s+by\s+(?:remote\s+host|\d+\.\d+\.\d+\.\d+)|kex_exchange_identification|maxstartups|rate\s*limit(?:ed|ing)?|temporarily\s+blocked|retry[- ]after:|operation\s+timed\s+out|connection\s+timed\s+out|\bHTTP=000\b)'
-    cancel_on_args_regex: '(?i)(?:backoff|rate[_-]?limit|kill_session|--connect-timeout|-m\s+[1-6]\b|concurrency\s*=\s*1)'
+    cancel_on_args_regex: '(?i)(?:backoff|rate[_-]?limit|kill_session|concurrency\s*=\s*1)'
     body: |
       Transport-layer rate limiting, connection resets, or backend worker-pool saturation detected:
       - NEVER treat connection resets, `504`/timeouts, `HTTP=000`, `429`/`503`, or handshake drops as genuine application-level negatives, and never keep hammering at the same concurrency.

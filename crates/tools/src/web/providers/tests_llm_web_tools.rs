@@ -973,3 +973,62 @@ async fn bigmodel_clamps_70_char_query_uses_string_search_intent_and_falls_back_
 
     server.abort();
 }
+
+#[tokio::test]
+async fn bigmodel_thinking_400_fallback_preserves_429_retry_error_for_coding_plan_failover() {
+    let (addr, server) = spawn_mock_server(|req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        if req.path == "/api/paas/v4/chat/completions" {
+            if body.get("thinking").is_some() {
+                return MockResp::err(
+                    "400 Bad Request",
+                    json!({"error": {"code": "1210", "message": "API 调用参数有误: thinking not supported"}}),
+                );
+            }
+            return MockResp::err(
+                "429 Too Many Requests",
+                json!({"error": {"code": "1113", "message": "余额不足或无可用资源包"}}),
+            );
+        }
+        if req.path == "/api/coding/paas/v4/chat/completions" {
+            if body.get("thinking").is_some() {
+                return MockResp::err(
+                    "400 Bad Request",
+                    json!({"error": {"code": "1210", "message": "thinking not supported"}}),
+                );
+            }
+            return MockResp::ok(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "ok" } }],
+                "web_search": [{
+                    "title": "Coding Plan After Thinking Fallback",
+                    "link": "https://example.org/coding-plan-thinking-fallback",
+                    "content": "Resolved cleanly after 400/1210 -> 429/1113 failover."
+                }]
+            }));
+        }
+        MockResp::err("404 Not Found", json!({"error": "unexpected"}))
+    })
+    .await;
+
+    let rt = WebResearchRuntimeConfig {
+        bigmodel_api_key: Some("sk-coding-thinking-fb".to_owned()),
+        bigmodel_base_url: format!("http://{addr}/api/anthropic"),
+        ..WebResearchRuntimeConfig::default()
+    };
+
+    let out = BigModelSearchProvider
+        .search(
+            &SearchQuery {
+                query: "CVE-2026-99999".to_owned(),
+                max_results: 5,
+                ..SearchQuery::default()
+            },
+            &rt,
+        )
+        .await
+        .expect("must preserve retry 429/1113 and fail over to coding plan");
+    assert_eq!(out.hits.len(), 1);
+    assert_eq!(out.hits[0].title, "Coding Plan After Thinking Fallback");
+
+    server.abort();
+}

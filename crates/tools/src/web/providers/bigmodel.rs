@@ -449,10 +449,7 @@ async fn search_via_chat_completions(
                     if let Some(obj) = fallback.as_object_mut() {
                         obj.remove("thinking");
                     }
-                    match post_bigmodel_json(&client, &ep, &api_key, &fallback).await {
-                        Ok(val) => Ok(val),
-                        Err(_) => Err(first_err),
-                    }
+                    post_bigmodel_json(&client, &ep, &api_key, &fallback).await
                 }
                 Err(err) => Err(err),
             }
