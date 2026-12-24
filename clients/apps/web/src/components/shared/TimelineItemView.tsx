@@ -59,7 +59,8 @@ export const TimelineItemView = memo(function TimelineItemView({
       const chips = item.chips ?? [];
       const handleCopy = async () => {
         try {
-          await navigator.clipboard?.writeText(item.text);
+          if (!navigator.clipboard) return;
+          await navigator.clipboard.writeText(item.text);
           setCopied(true);
           setTimeout(() => setCopied(false), 1400);
         } catch {
