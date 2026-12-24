@@ -1,15 +1,16 @@
 imprints:
   - id: cyber_session_re_vm_whitebox_gate
     priority: high
-    decay_turns: 2
-    cooldown_turns: 6
+    decay_turns: 1
+    cooldown_turns: 8
     max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: zero_variance_streak
-      min_steps: 2
+      min_steps: 4
     require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf(?:64|32)|Disassembly\s+of\s+section|ELF\s+Header|Class:\s+ELF(?:64|32)|\bbytecode\b|\bopcode\b|jump\s*table|vm_dispatch|\.rodata)'
-    cancel_on_args_regex: '(?i)\b(?:z3|angr|unicorn|gdb(?:-multiarch)?\s+-batch)\b'
+    suppress_on_history_regex: '(?i)(?:reverse-pwn-elf|\b(?:z3|angr|unicorn|gdb(?:-multiarch)?\s+-batch)\b)'
+    cancel_on_args_regex: '(?i)(?:reverse-pwn-elf|\b(?:z3|angr|unicorn|gdb(?:-multiarch)?\s+-batch)\b)'
     body: |
       Zero-variance reversing loop detected — switch from ad-hoc transform guessing to deterministic static & dynamic inspection:
       1. Run `findcrypt <bin>` to check standard crypto constants/alphabets, audit all functions, data cross-references (`rizin -q -c "aaa; afl; axt <addr>" <bin>`), and `.init_array` constructors, then inspect decompiled pseudo-C (`pdg`) cross-checked against raw assembly (`objdump -d -M intel <bin>` / `pdf`).

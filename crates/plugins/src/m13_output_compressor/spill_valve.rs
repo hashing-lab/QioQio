@@ -9,12 +9,148 @@
 //!   single-line minified blobs) plus the canonical `[Spill: <path> | <bytes>B | <lines>L | <hint>]`
 //!   pointer parsed by `M05`.
 
+use std::borrow::Cow;
+
 pub const DEFAULT_PASSTHROUGH_MAX_BYTES: usize = 16_384;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 4_000;
 pub const VALVE_HEAD_LINES: usize = 80;
 pub const VALVE_TAIL_LINES: usize = 40;
 const VALVE_MINIFIED_HEAD_CHARS: usize = 1_500;
 const VALVE_MINIFIED_TAIL_CHARS: usize = 600;
+
+/// Losslessly normalizes terminal display artifacts on non-binary PTY output:
+/// 1. Strips ANSI CSI (`ESC [ ... <0x40..=0x7e>`) and bounded OSC (`ESC ] ... (BEL | ESC \)`) sequences.
+/// 2. Preserves `\r\n` verbatim while collapsing bare `\r` progress-bar overwrites on a line to
+///    the final non-empty rendered frame (preventing hundreds of overwritten progress frames
+///    from tripping `max_line_bytes` spills or inflating tokens).
+///
+/// Fast-path returns `Cow::Borrowed(raw)` with zero allocation when neither `\x1b` nor bare `\r`
+/// appears in `raw`.
+fn has_bare_cr(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(idx + 1) != Some(&b'\n') {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn normalize_terminal_display(raw: &str) -> Cow<'_, str> {
+    let has_esc = raw.contains('\x1b');
+    let has_cr = has_bare_cr(raw);
+    if !has_esc && !has_cr {
+        return Cow::Borrowed(raw);
+    }
+
+    // Pass 1: strip ANSI CSI / OSC escape sequences while preserving valid UTF-8.
+    let bytes = raw.as_bytes();
+    let mut no_ansi = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i > chunk_start {
+                no_ansi.push_str(&raw[chunk_start..i]);
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: ESC [ <ASCII params/intermediates 0x20..=0x3f>* <final 0x40..=0x7e>
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] < 0x80 && !(0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                i = if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                    j + 1
+                } else {
+                    j
+                };
+                chunk_start = i;
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // Bounded OSC sequence: ESC ] ... (BEL 0x07 | ST ESC \), never crossing `\n` or 512B
+                // so a stray/unterminated `ESC ]` cannot swallow subsequent stdout.
+                let mut j = i + 2;
+                let max_j = (i + 2 + 512).min(bytes.len());
+                let mut terminated = false;
+                while j < max_j && bytes[j] != b'\n' {
+                    if bytes[j] == 0x07 {
+                        j += 1;
+                        terminated = true;
+                        break;
+                    }
+                    if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                        j += 2;
+                        terminated = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = if terminated { j } else { i + 2 };
+                chunk_start = i;
+                continue;
+            } else if i + 2 < bytes.len()
+                && matches!(bytes[i + 1], b'(' | b')' | b'*' | b'+')
+                && bytes[i + 2] < 0x80
+            {
+                // Charset designation: ESC ( B etc. (strictly ASCII)
+                i += 3;
+                chunk_start = i;
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] < 0x80 {
+                // Other 2-byte ASCII ESC sequence (e.g., ESC =, ESC >, ESC M)
+                i += 2;
+                chunk_start = i;
+                continue;
+            } else {
+                // Bare trailing/non-ASCII ESC byte
+                i += 1;
+                chunk_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if chunk_start < raw.len() {
+        no_ansi.push_str(&raw[chunk_start..]);
+    }
+
+    if !has_bare_cr(&no_ansi) {
+        return Cow::Owned(no_ansi);
+    }
+
+    // Pass 2: preserve `\r\n` verbatim while collapsing bare `\r` progress-bar overwrites per line.
+    let mut out = String::with_capacity(no_ansi.len());
+    let mut segs = no_ansi.split('\n').peekable();
+    let mut first = true;
+    while let Some(raw_line) = segs.next() {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let has_following_nl = segs.peek().is_some();
+        let (line, had_crlf) = if has_following_nl {
+            match raw_line.strip_suffix('\r') {
+                Some(stripped) => (stripped, true),
+                None => (raw_line, false),
+            }
+        } else {
+            (raw_line, false)
+        };
+        if !line.contains('\r') {
+            out.push_str(raw_line);
+        } else {
+            let rendered = line
+                .rsplit('\r')
+                .find(|seg| !seg.trim().is_empty())
+                .unwrap_or("");
+            out.push_str(rendered);
+            if had_crlf {
+                out.push('\r');
+            }
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// Returns `true` when `raw` contains NUL bytes or a high ratio of non-printable control bytes
 /// (excluding `\t`, `\n`, `\r`, and ANSI CSI ESC `0x1b`).
@@ -135,4 +271,30 @@ pub fn render_lossless_head_tail_with_lines(
     let tail = lines[lines.len() - tail_keep..].join("\n");
     let omitted = lines.len().saturating_sub(head_keep + tail_keep);
     format!("{head}\n... [{omitted} lines omitted] ...\n{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_terminal_display_strips_ansi_and_collapses_cr_progress_bars() {
+        assert!(matches!(
+            normalize_terminal_display("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nplain\n"),
+            Cow::Borrowed(_)
+        ));
+        let raw = "\x1b[32mHTTP/1.1 200 OK\x1b[0m\r\nServer: test\r\n\r\n10%\r50%\r100% done\r\x1b]0;title\x07\n中文\x1b(中文";
+        let cleaned = normalize_terminal_display(raw);
+        assert_eq!(
+            cleaned.as_ref(),
+            "HTTP/1.1 200 OK\r\nServer: test\r\n\r\n100% done\r\n中文中文"
+        );
+        // Trailing bare `\r` without `\n` collapses cleanly without leaving a stray `\r`.
+        assert_eq!(normalize_terminal_display("10%\r50%\r").as_ref(), "50%");
+        // Unterminated OSC must NOT swallow stdout past newline.
+        assert_eq!(
+            normalize_terminal_display("head\x1b]unterminated\nkeep_me").as_ref(),
+            "headunterminated\nkeep_me"
+        );
+    }
 }

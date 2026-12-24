@@ -358,20 +358,89 @@ pub(super) fn is_tool_choice_none_unsupported_error(err: &genai::Error) -> bool 
         || lower.contains("thinking")
 }
 
+pub(super) fn map_messages_for_openai(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending_tool: Option<ToolResponse> = None;
+    for msg in messages {
+        // Coalesce append-only `plugin_context` notes emitted immediately after `Role::Tool`
+        // onto that trailing `ToolResponse` content. This preserves both strict append-only
+        // SWA KV-cache prefix immutability AND OpenAI/DeepSeek V3.2 interleaved thinking
+        // (`last_user_idx` never advances mid-tool-loop on synthetic plugin context).
+        if msg.role == Role::User
+            && msg.plugin_context_source().is_some()
+            && let Some(tool_resp) = pending_tool.as_mut()
+        {
+            if !msg.content.is_empty() {
+                if !tool_resp.content.is_empty() {
+                    tool_resp.content.push_str("\n\n");
+                }
+                tool_resp.content.push_str(&msg.content);
+            }
+            continue;
+        }
+        if let Some(tool_resp) = pending_tool.take() {
+            out.push(GenaiMessage::from(tool_resp));
+        }
+        if msg.role == Role::Tool {
+            pending_tool = Some(to_genai_tool_response(msg));
+        } else {
+            out.push(to_genai_message(msg));
+        }
+    }
+    if let Some(tool_resp) = pending_tool.take() {
+        out.push(GenaiMessage::from(tool_resp));
+    }
+    out
+}
+
 pub(super) fn to_genai_request(
     req: &LlmRequest,
     use_previous_response_id: bool,
     coalesce_anthropic_user_turns: bool,
     preserve_wrapup_tools: bool,
+    anthropic_cache_control: Option<CacheControl>,
 ) -> ChatRequest {
-    let messages: Vec<GenaiMessage> = if coalesce_anthropic_user_turns {
+    let mut messages: Vec<GenaiMessage> = if coalesce_anthropic_user_turns {
         map_messages_for_anthropic(&req.messages)
     } else {
-        req.messages.iter().map(to_genai_message).collect()
+        map_messages_for_openai(&req.messages)
     };
+
+    let mut placed_static_cache = false;
+    let mut deferred_system_prefix = !req.static_system_prefix.is_empty();
+    if coalesce_anthropic_user_turns
+        && let Some(ref cc) = anthropic_cache_control
+    {
+        if deferred_system_prefix {
+            messages.insert(0, GenaiMessage::system(req.static_system_prefix.clone()));
+            deferred_system_prefix = false;
+        }
+        if let Some(last_sys) = messages.iter_mut().rev().find(|m| {
+            matches!(m.role, genai::chat::ChatRole::System)
+                && m.content
+                    .joined_texts()
+                    .as_deref()
+                    .is_some_and(|t| !t.is_empty())
+        }) {
+            last_sys.options = Some(genai::chat::MessageOptions::from(cc.clone()));
+            placed_static_cache = true;
+        }
+        if let Some(last_turn) = messages.iter_mut().rev().find(|m| {
+            matches!(m.role, genai::chat::ChatRole::Tool)
+                || (matches!(m.role, genai::chat::ChatRole::User)
+                    && (!m.content.is_text_only()
+                        || m.content
+                            .joined_texts()
+                            .as_deref()
+                            .is_some_and(|t| !t.is_empty())))
+        }) {
+            last_turn.options = Some(genai::chat::MessageOptions::from(cc.clone()));
+        }
+    }
+
     let mut chat_req = ChatRequest::new(messages);
 
-    if !req.static_system_prefix.is_empty() {
+    if deferred_system_prefix {
         chat_req = chat_req.with_system(req.static_system_prefix.clone());
     }
 
@@ -381,7 +450,14 @@ pub(super) fn to_genai_request(
         req.effective_tools()
     };
     if !wire_tools.is_empty() {
-        let tools: Vec<Tool> = wire_tools.into_iter().map(to_genai_tool).collect();
+        let mut tools: Vec<Tool> = wire_tools.into_iter().map(to_genai_tool).collect();
+        if coalesce_anthropic_user_turns
+            && !placed_static_cache
+            && let Some(ref cc) = anthropic_cache_control
+            && let Some(last_tool) = tools.last_mut()
+        {
+            last_tool.cache_control = Some(cc.clone());
+        }
         chat_req = chat_req.with_tools(tools);
     }
 
@@ -471,6 +547,20 @@ fn map_reasoning_effort(effort: ReasoningEffort) -> GenaiReasoningEffort {
         ReasoningEffort::High => GenaiReasoningEffort::High,
         ReasoningEffort::Max => GenaiReasoningEffort::Max,
     }
+}
+
+pub(super) fn resolved_anthropic_cache_control(
+    req: &LlmRequest,
+    config: &GenaiProviderConfig,
+    coalesce_anthropic_user_turns: bool,
+) -> Option<CacheControl> {
+    if !coalesce_anthropic_user_turns {
+        return None;
+    }
+    req.cache_hint
+        .as_ref()
+        .or(config.default_cache_hint.as_ref())
+        .and_then(|hint| map_cache_mode(hint.mode))
 }
 
 fn map_cache_mode(mode: CacheMode) -> Option<CacheControl> {

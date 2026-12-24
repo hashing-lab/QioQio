@@ -440,13 +440,22 @@ impl MuxSessionManager {
                     .map(|g| g.last_non_empty_line(96))
                     .unwrap_or_default();
                 if alive {
-                    let elapsed_s = now.saturating_sub(sess.info.created_at_ms) / 1000;
-                    if tail.is_empty() {
-                        lines.push(format!("- {id} (`{cmd_preview}`): RUNNING ({elapsed_s}s)"));
-                    } else {
-                        lines.push(format!(
-                            "- {id} (`{cmd_preview}`): RUNNING ({elapsed_s}s) | last=\"{tail}\""
-                        ));
+                    const RUNNING_HEARTBEAT_MS: u64 = 60_000;
+                    let first_projection = sess.last_projected_tail.is_none();
+                    let tail_changed = sess.last_projected_tail.as_deref() != Some(tail.as_str());
+                    let heartbeat_due =
+                        now.saturating_sub(sess.last_projected_at_ms) >= RUNNING_HEARTBEAT_MS;
+                    if first_projection || tail_changed || heartbeat_due {
+                        sess.last_projected_tail = Some(tail.clone());
+                        sess.last_projected_at_ms = now;
+                        let elapsed_s = now.saturating_sub(sess.info.created_at_ms) / 1000;
+                        if tail.is_empty() {
+                            lines.push(format!("- {id} (`{cmd_preview}`): RUNNING ({elapsed_s}s)"));
+                        } else {
+                            lines.push(format!(
+                                "- {id} (`{cmd_preview}`): RUNNING ({elapsed_s}s) | last=\"{tail}\""
+                            ));
+                        }
                     }
                 } else if !sess.done_notified {
                     let dur_s = sess

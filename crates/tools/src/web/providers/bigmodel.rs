@@ -413,6 +413,8 @@ async fn search_via_chat_completions(
     let payload = json!({
         "model": resolved_bigmodel_model(rt),
         "stream": false,
+        "max_tokens": 64,
+        "thinking": { "type": "disabled" },
         "messages": [
             { "role": "user", "content": user_msg }
         ],
@@ -429,7 +431,34 @@ async fn search_via_chat_completions(
         BigModelWebProtocol::ChatCompletions,
     );
     let client = build_llm_web_client(rt).map_err(BigModelCallError::fatal)?;
-    let parsed = match post_bigmodel_json(&client, &endpoint, api_key, &payload).await {
+    let post_with_thinking_fallback = |ep: String, body: Value| {
+        let client = client.clone();
+        let api_key = api_key.to_owned();
+        async move {
+            match post_bigmodel_json(&client, &ep, &api_key, &body).await {
+                Ok(val) => Ok(val),
+                Err(first_err)
+                    if (first_err.message.contains("HTTP 400")
+                        || first_err.message.contains("HTTP 422")
+                        || first_err.message.contains("API error response"))
+                        && (first_err.message.to_ascii_lowercase().contains("thinking")
+                            || first_err.message.contains("思考")
+                            || first_err.message.contains("1210")) =>
+                {
+                    let mut fallback = body;
+                    if let Some(obj) = fallback.as_object_mut() {
+                        obj.remove("thinking");
+                    }
+                    match post_bigmodel_json(&client, &ep, &api_key, &fallback).await {
+                        Ok(val) => Ok(val),
+                        Err(_) => Err(first_err),
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+    };
+    let parsed = match post_with_thinking_fallback(endpoint.clone(), payload.clone()).await {
         Ok(val) => val,
         Err(first_err)
             if rt.bigmodel_protocol == BigModelWebProtocol::Auto
@@ -445,7 +474,7 @@ async fn search_via_chat_completions(
                 ) =>
         {
             let coding_ep = derive_bigmodel_coding_endpoint(&rt.bigmodel_base_url);
-            match post_bigmodel_json(&client, &coding_ep, api_key, &payload).await {
+            match post_with_thinking_fallback(coding_ep, payload).await {
                 Ok(val) => val,
                 Err(_) => return Err(first_err),
             }

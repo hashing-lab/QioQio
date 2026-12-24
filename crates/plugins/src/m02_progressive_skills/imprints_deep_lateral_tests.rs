@@ -389,7 +389,7 @@ fn privesc_exploit_lookup_fires_on_local_cves_and_cancels_on_searchsploit_or_kb_
     assert_eq!(spec.id, "container_privesc_exploit_lookup");
     assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
     assert_eq!(spec.suppress_window_turns, Some(10));
-    assert_eq!(spec.max_fires_per_session, Some(3));
+    assert_eq!(spec.max_fires_per_session, Some(2));
 
     // Positive triggers: les.sh/linpeas CVE hits + vulnerable local binary versions.
     for (command, output) in [
@@ -487,7 +487,7 @@ fn privesc_escape_triage_cancels_once_handled_and_rearms_after_quiet_window() {
     // "Handled" commands carry no target id: a rolling quiet window, not per-target suppression.
     assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
     assert_eq!(spec.suppress_window_turns, Some(12));
-    assert_eq!(spec.max_fires_per_session, Some(4));
+    assert_eq!(spec.max_fires_per_session, Some(2));
 
     let mut coord = coord_for(TRIAGE);
     exec(
@@ -651,7 +651,7 @@ fn internal_service_boundary_audit_fires_on_topology_and_dataplane_artifacts_onl
     assert_eq!(spec.id, "container_internal_service_boundary_audit");
     assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
     assert_eq!(spec.suppress_window_turns, Some(10));
-    assert_eq!(spec.max_fires_per_session, Some(3));
+    assert_eq!(spec.max_fires_per_session, Some(2));
 
     // Positive triggers: reverse-proxy upstreams/directives, internal vhosts, DB/cache/broker
     // connection URIs, and internal secrets/config service endpoints.
@@ -1033,14 +1033,14 @@ fn widened_imprint_blind_spots_fire_and_preserve_hygiene() {
     //    loops (not only SSRF/JS-sandbox), while staying silent on unrelated non-web context.
     let mut pivot_web = coord_for("pivot-and-bridge-hypotheses.yaml");
     pivot_web.observe_context("HTTP/1.1 403 Forbidden\nmultipart/form-data upload rejected");
-    pivot_web.on_zero_variance_streak(3);
+    pivot_web.on_zero_variance_streak(4);
     let web_cards = pivot_web.render_for_turn(false, None);
     assert_eq!(web_cards.len(), 1, "must fire on Web/upload zero-variance streak");
     assert!(web_cards[0].contains("web_search"));
 
     let mut pivot_math = coord_for("pivot-and-bridge-hypotheses.yaml");
     pivot_math.observe_context("Factoring 1024-bit semiprime modulus N with e=65537");
-    pivot_math.on_zero_variance_streak(3);
+    pivot_math.on_zero_variance_streak(4);
     assert!(
         pivot_math.render_for_turn(false, None).is_empty(),
         "must stay silent on unrelated crypto/math context"
@@ -1049,7 +1049,7 @@ fn widened_imprint_blind_spots_fire_and_preserve_hygiene() {
     // 4. `web-parser-quirks.yaml`: unlocks on modern HTTP/2 / uvicorn contexts and mentions non-PHP stacks.
     let mut wpq = coord_for("web-parser-quirks.yaml");
     wpq.observe_context("HTTP/2 422\nServer: uvicorn\n");
-    wpq.on_zero_variance_streak(2);
+    wpq.on_zero_variance_streak(4);
     let wpq_cards = wpq.render_for_turn(false, None);
     assert_eq!(wpq_cards.len(), 1);
     assert!(wpq_cards[0].contains("Non-PHP"));

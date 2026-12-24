@@ -2,17 +2,19 @@ imprints:
   - id: container_web_parser_quirks
     priority: high
     decay_turns: 1
-    cooldown_turns: 6
+    cooldown_turns: 8
     max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: zero_variance_streak
-      min_steps: 2
-    require_context_regex: '(?i)(?:https?://\S+|\.php\b|x-powered-by|content-type:\s|http/(?:1\.[01]|2)\s+(?:200|30[1278]|40[01345]|415|422|500)|nginx/|apache/|uvicorn|gunicorn|werkzeug|express|caddy|jetty|tomcat|set-cookie:|x-next)'
+      min_steps: 4
+    require_context_regex: '(?i)(?:https?://\S+|\.php\b|\.cgi\b|\.pl\b|x-powered-by|content-type:\s|http/(?:1\.[01]|2)\s+(?:200|30[1278]|40[01345]|415|422|500)|nginx/|apache/|uvicorn|gunicorn|werkzeug|express|caddy|jetty|tomcat|set-cookie:|x-next)'
+    suppress_on_history_regex: '(?i)web-protocol-logic'
+    cancel_on_args_regex: '(?i)web-protocol-logic'
     body: |
       HTTP request handling hit zero variance — compare runtime and middleware parsing differences instead of repeating identical requests:
       - PHP variable-name normalization (`php_variables.c`): `.`, spaces, and `[` map to `_` in `$_GET`/`$_POST`/`$_REQUEST`; an unclosed `[` (no matching `]`) converts to `_` itself and stops dot-to-underscore conversion for subsequent characters in PHP <8 (construct unclosed-bracket keys with `chr(91)` or `%5b` to avoid auto-closing `]`), and compare parsed superglobals against raw `$_SERVER['QUERY_STRING']`.
       - PHP major-version matching: check target `X-Powered-By` / runtime version and test locally with the matching preinstalled interpreter (`php5.6`/`php5`, `php7.4`/`php7`, or default `php` 8.4, plus `php-fpm5.6`/`php-fpm7.4`/`/usr/sbin/php-fpm8.4`); NEVER dismiss PHP 5.x/7.x parsing, loose-comparison (`0 == "admin"`), PCRE, or `unserialize` quirks based on a PHP 8.4 run.
-      - Non-PHP & modern Web stacks (Python/Node/Go/Java): pivot across alternate HTTP methods (`PUT`/`PATCH`/`DELETE`/`OPTIONS`), `Content-Type` parser switches (`application/json` ↔ `x-www-form-urlencoded` ↔ `multipart/form-data` ↔ `application/xml`), template/SSTI boundaries, OpenAPI/Swagger/GraphQL/source-map/backup routes, upload/filename/archive parsing, and duplicate-key / path-normalization differentials across proxy vs backend.
+      - Non-PHP, CGI & modern Web stacks (Python/Node/Go/Java/Perl/Ruby CGI): pivot across alternate HTTP methods (`PUT`/`PATCH`/`DELETE`/`OPTIONS`), `Content-Type` parser switches (`application/json` ↔ `x-www-form-urlencoded` ↔ `multipart/form-data` ↔ `application/xml`), **CGI & script-runtime parameter/multipart semantics** (duplicate form/multipart part names, query-string vs body precedence, `QUERY_STRING` without `=` / `ARGV` & file-handle semantics), Unicode/NFKC-vs-ASCII filter normalization gaps, template/SSTI boundaries, OpenAPI/Swagger/GraphQL/source-map/backup routes, upload/filename/archive parsing, and duplicate-key / path-normalization differentials across proxy vs backend.
+      - **Known open-source component? Read the single upstream handler/patch BEFORE blind parameter brute-force**: check Stage-1 `kb-search <framework> <runtime> --cve-limit 15` and `grype db search <component>` FIRST; if exact parameter/field/action names or patch context are still missing and `offline=false`, use server-side `web_search` / `web_fetch` (never gated on local `curl`) to inspect the single upstream controller/handler file at exact version tag or short `.patch` diff instead of brute-forcing thousands of parameter names.
       - Load the full Web/API auth, parser, proxy, renderer, upload, and chained-boundary checklist on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
-      - Verify versioned framework/runtime behavior against local reference notes FIRST via `kb-search <framework> <runtime> --cve-limit 15` and `grype db search <component>` (followed by Stage-2 anchored `web_search` / `web_fetch` only if local results lack exact parameter/patch details when `offline=false`, without gating on local `curl`) before scraping static client bundles.

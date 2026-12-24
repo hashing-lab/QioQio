@@ -29,7 +29,8 @@ pub(crate) use config::model_glob_matches;
 use config::{apply_endpoint_override, longest_prefix_override};
 use request_map::{
     is_budget_tokens_unsupported_error, is_tool_choice_none_unsupported_error,
-    should_preserve_wrapup_tools, to_genai_options, to_genai_request,
+    resolved_anthropic_cache_control, should_preserve_wrapup_tools, to_genai_options,
+    to_genai_request,
 };
 use response_map::from_genai_response;
 use stream_exec::hint_stream;
@@ -242,11 +243,14 @@ impl GenaiLlmProvider {
             || self.config.uses_anthropic_adapter(&request.model);
         let allow_wrapup_tc = self.wrapup_tool_choice_none_supported.load(Ordering::Relaxed);
         let preserve_wrapup_tools = should_preserve_wrapup_tools(request, allow_wrapup_tc);
+        let anthropic_cc =
+            resolved_anthropic_cache_control(request, &self.config, coalesce_anthropic);
         let chat_req = to_genai_request(
             request,
             self.config.use_previous_response_id,
             coalesce_anthropic,
             preserve_wrapup_tools,
+            anthropic_cc,
         );
         let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
         let built = to_genai_options(

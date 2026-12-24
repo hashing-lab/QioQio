@@ -42,13 +42,14 @@ Use this Stage-3 reference during authorized audits when inspecting non-text HTT
   - Query `kb-search <component> <version> --limit 8` (e.g., `kb-search imagemagick ghostscript weasyprint ffmpeg`) to pull version-specific parser boundaries and hardening checklists from `/opt/cheatsheet` and `/opt/pocs`.
 
 ## 3. Object Storage, Signed URLs, Queues, RPC & Reverse-Proxy Chains
-- **Internal S3 / MinIO verification**:
+- **Internal S3 / MinIO, IAM/STS & Local Mock Cloud Endpoints**:
   ```bash
   aws --endpoint-url http://<host>:<port> --no-sign-request s3 ls
   aws --endpoint-url http://<host>:<port> s3api list-object-versions --bucket <bucket>
   aws --endpoint-url http://<host>:<port> s3api get-bucket-policy --bucket <bucket>
   ```
-  - Compare path-style (`http://host:9000/bucket/key`) vs virtual-host-style (`http://bucket.host:9000/key`) bucket routing and verify presigned upload policies strictly constrain key prefixes, `Content-Type`, and max object size.
+  - Compare path-style (`http://host:9000/bucket/key`) vs virtual-host-style (`http://bucket.host:9000/key`) bucket routing and verify presigned upload/POST policies strictly constrain key prefixes, `Content-Type`, and `content-length-range`.
+  - For IAM/STS services (standard AWS-compatible mocks like LocalStack/Moto or custom mini-cloud endpoints), inspect `sts get-caller-identity`, public bucket architecture/policy docs, trust-policy conditions (`ExternalId`, session tags, `PassRole`, OIDC `sub`/`aud`), and IMDSv2 token headers (`PUT /latest/api/token`). If a custom/mock STS endpoint ignores standard SigV4 `Authorization`, use error-message differentials to test candidate custom auth headers/schemes and query/body parameters in bounded batches (staying below HTTP 431 header-count limits) and binary-split on differences.
 - **Signed URL, HMAC & workflow-state verification**:
   - Confirm signature inputs bind HTTP method, canonicalized path, bucket/resource identifier, expiration, and every security-sensitive query parameter.
   - Audit for path-normalization differentials between signer and verifier, duplicate query-parameter precedence, unsigned workflow-state/callback fields, and raw prefix-hash MACs (`H(secret || msg)` instead of standard `HMAC`, which lacks Merkle-Damgard length-extension resistance; inspect algorithm/MAC properties offline in Python).

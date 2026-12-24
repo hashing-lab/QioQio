@@ -5,7 +5,7 @@ imprints:
     cooldown_turns: 6
     suppression_scope: rolling_window
     suppress_window_turns: 10
-    max_fires_per_session: 3
+    max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: tool_output_regex
@@ -21,7 +21,7 @@ imprints:
     cancel_on_args_regex: '(?i)(?:web-protocol-logic|\b(?:spa-recon|js-beautify|jsbeautifier|searchsploit)\b|\bnode\s+(?:-e|-p|--eval|\S+\.[cm]?js)\b|\bphp\s+(?:-r|-a|\S+\.php)\b|\bkb-search\s+[^\n]*(?:next|nuxt|svelte|vite|express|nest|sourcemap|webpack|prototype|unserialize|phar|pickle|jackson|fastjson|yaml|deserialize|ssr|template|jinja|twig|freemarker|ejs|pug))'
     body: |
       Modern JS/SSR bundle, SourceMap, or serialized-object marker detected — inspect stack boundaries and deserialization paths systematically:
-      1. **Load the Stage-3 checklist on demand**: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
+      1. **Load the Stage-3 checklist only if stalled or auditing multi-step chains**: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
       2. **Inventory routes, SourceMaps & chunks (`spa-recon` + `js-beautify`)**: run `spa-recon <local_dir_or_url> [--fetch -k]` to recursively inventory JS chunks, `.js.map` `sourcesContent`, OpenAPI specs, GraphQL ops, and auth headers; format minified bundles locally with `js-beautify <in.js> -o pretty.js` and search with `rg` for internal API routes, server actions, middleware auth boundaries, hydration leaks (`__NEXT_DATA__`/`__NUXT__`), and prototype-chain merge sinks.
       3. **Check stack versions offline FIRST (Stage-2 anchored online only if gaps remain)**: run `kb-search <framework> <runtime> --cve-limit 15`, `grype db search <framework>`, and `searchsploit --disable-colour <framework> <version>` FIRST; ONLY if exact parameter/patch details are missing and `offline=false`, follow with anchored built-in `web_search` / `web_fetch` (server-side, never gated on local `curl`) before ad-hoc probing.
       4. **Verify serialization & parsing locally**: inspect JS/Node logic with `node` and PHP/Java/Python (`pickle`/YAML) serialized envelopes offline (`php -r`, `kb-search unserialize`, or schema/type-boundary checks) before sending live mutations.

@@ -485,7 +485,7 @@ fn reverse_proxy_routing_triage_fires_only_on_concrete_proxy_or_cache_signals() 
     assert_eq!(spec.id, "container_reverse_proxy_routing_triage");
     assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
     assert_eq!(spec.suppress_window_turns, Some(10));
-    assert_eq!(spec.max_fires_per_session, Some(3));
+    assert_eq!(spec.max_fires_per_session, Some(2));
 
     for (command, output) in [
         (
@@ -695,7 +695,7 @@ fn js_ssr_bundle_and_serialization_triage_fires_only_on_concrete_markers() {
     assert_eq!(spec.id, "container_js_ssr_bundle_and_serialization_triage");
     assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
     assert_eq!(spec.suppress_window_turns, Some(10));
-    assert_eq!(spec.max_fires_per_session, Some(3));
+    assert_eq!(spec.max_fires_per_session, Some(2));
 
     for (command, output) in [
         (

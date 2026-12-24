@@ -178,6 +178,8 @@ pub(super) struct BuiltinSession {
     pub(super) max_wall_secs: Option<u64>,
     pub(super) is_auto_background: bool,
     pub(super) done_notified: bool,
+    pub(super) last_projected_tail: Option<String>,
+    pub(super) last_projected_at_ms: u64,
     pub(super) owner_session: Option<String>,
 }
 
@@ -472,6 +474,8 @@ pub(super) fn spawn_builtin_shell_session(
         max_wall_secs: None,
         is_auto_background: false,
         done_notified: false,
+        last_projected_tail: None,
+        last_projected_at_ms: 0,
         owner_session: None,
     })
 }

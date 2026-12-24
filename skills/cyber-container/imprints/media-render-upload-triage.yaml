@@ -5,7 +5,7 @@ imprints:
     cooldown_turns: 6
     suppression_scope: rolling_window
     suppress_window_turns: 10
-    max_fires_per_session: 3
+    max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: tool_output_regex
@@ -20,8 +20,8 @@ imprints:
     cancel_on_args_regex: '(?i)(?:media-pipeline-and-cloud-chain|\b(?:exiftool|pdfinfo|pdftotext|pdfdetach|pdfimages)\b|\bpypdf\b|\bkb-search\s+[^\n]*(?:imagemagick|ghostscript|ffmpeg|wkhtmltopdf|weasyprint|puppeteer|chromium|exiftool|svg|pdf|hls|zip|tar|archive|upload))'
     body: |
       Media, document rendering, or file-upload processing surface detected — inspect upload boundaries, rendered artifacts, and parser isolation systematically:
-      1. **Load the Stage-3 checklist on demand**: `skill_load(name="cyber-container", section="appendix", appendix_name="media-pipeline-and-cloud-chain")`.
-      2. **Audit web file-upload & archive boundaries**: test filename canonicalization (`../` path traversal, null/control bytes, trailing dots/spaces), extension vs MIME vs magic-byte differentials (double/case extensions, SVG/HTML/server-script landing, polyglot headers), archive extraction (`ZipSlip` `../` entries, tar symlinks), and post-upload static/download/metadata endpoints.
+      1. **Load the Stage-3 checklist ONLY when binary/rendered/media/archive/cloud signals appear** (skip loading this heavy appendix on plain HTML forms): `skill_load(name="cyber-container", section="appendix", appendix_name="media-pipeline-and-cloud-chain")`.
+      2. **Audit web file-upload & multipart handler boundaries**: test server-side multipart & runtime parameter-parsing semantics FIRST (duplicate form/file field names, query-string vs multipart field interactions, handler/stdlib file-handle quirks), then check filename canonicalization (`../`, null/control bytes, trailing dots/spaces), extension vs MIME vs magic-byte differentials, archive extraction (`ZipSlip`, symlinks), and post-upload static/download/metadata endpoints.
       3. **Inspect binary/rendered outputs instead of discarding `200 OK` bodies**: save responses (`curl -sS -D resp.hdr -o artifact.bin <url>`) and run `file`, `exiftool artifact.bin`, `pdfinfo` / `pdftotext` / `pdfdetach -list` (or Python `pypdf`), and `unzip -l` / `tar -tvf`.
       4. **Audit pipeline isolation**: check ImageMagick `policy.xml`, PNG `tEXt`/`zTXt` metadata handling, SVG/XML DTD & external-entity settings, Ghostscript `-dSAFER`, HTML-to-PDF `file://`/attachment/egress controls, FFmpeg `-protocol_whitelist`/`--` argv separation, and archive `realpath`/symlink boundaries.
       5. **Query local offline references FIRST (Stage-2 anchored online only if gaps remain)**: run `kb-search <component> <version> --cve-limit 15` and `grype db search <component>` FIRST; ONLY if exact parameter/patch details are missing and `offline=false`, follow with anchored built-in `web_search` / `web_fetch` (server-side, never gated on local `curl`) for concise version-specific advisories before repeated probing.

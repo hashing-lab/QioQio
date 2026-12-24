@@ -683,8 +683,23 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         workspace_root.join(p)
                     }
                 };
+                let m13_enabled = enabled_ids.iter().any(|id| id == "m13_output_compressor");
+                // Delegate M05 L1 spill to M13 ONLY in non-hosted mode where M13 cannot be
+                // dynamically toggled OFF mid-session via `DynamicEnabledPlugin`.
+                let l1_skip_tools = if !is_hosted
+                    && m13_enabled
+                    && profile.plugins.config.m13_output_compressor.lossless_valve_mode
+                {
+                    output_compressor_opt
+                        .as_ref()
+                        .map(|comp| comp.config().enabled_tools.clone())
+                        .unwrap_or_default()
+                } else {
+                    std::collections::BTreeSet::new()
+                };
                 let mut cfg = ContextHygieneConfig {
                     l1_spill_threshold_bytes: m05.spill_threshold_bytes,
+                    l1_skip_tools,
                     spill_dir: Some(spill_path),
                     ..ContextHygieneConfig::default()
                 };

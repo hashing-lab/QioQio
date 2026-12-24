@@ -15,7 +15,7 @@ use qioqio_core::{
 };
 use tokio::sync::mpsc;
 
-use super::request_map::{to_genai_options, to_genai_request};
+use super::request_map::{resolved_anthropic_cache_control, to_genai_options, to_genai_request};
 use super::response_map::from_stream_end;
 use super::stream::{EventAction, ToolCallTrack, process_stream_event};
 use super::{AttemptError, GenaiLlmProvider};
@@ -87,11 +87,14 @@ impl GenaiLlmProvider {
         let allow_wrapup_tc = self.wrapup_tool_choice_none_supported.load(Ordering::Relaxed);
         let preserve_wrapup_tools =
             super::request_map::should_preserve_wrapup_tools(request, allow_wrapup_tc);
+        let anthropic_cc =
+            resolved_anthropic_cache_control(request, &self.config, coalesce_anthropic);
         let chat_req = to_genai_request(
             request,
             self.config.use_previous_response_id,
             coalesce_anthropic,
             preserve_wrapup_tools,
+            anthropic_cc,
         );
         let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
         let built = to_genai_options(

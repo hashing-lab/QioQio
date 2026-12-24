@@ -1,8 +1,8 @@
 imprints:
   - id: container_stack_inventory_lookup
     priority: high
-    decay_turns: 2
-    cooldown_turns: 6
+    decay_turns: 1
+    cooldown_turns: 8
     max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:

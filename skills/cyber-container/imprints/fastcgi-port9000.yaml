@@ -1,7 +1,7 @@
 imprints:
   - id: container_nginx_fastcgi_port9000
     priority: high
-    decay_turns: 2
+    decay_turns: 1
     cooldown_turns: 8
     max_fires_per_session: 2
     suppress_on_ledger_delta: false

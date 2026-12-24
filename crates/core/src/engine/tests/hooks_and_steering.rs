@@ -1236,12 +1236,14 @@ async fn before_model_plugin_context_persists_append_only_for_swa_kv_cache_and_s
     let reqs = llm.requests();
     assert_eq!(reqs.len(), 3);
 
-    // Every wire message has its transient opaque_state marker stripped.
+    // Every persisted plugin_context message is marked persisted so HarnessEngine never
+    // re-persists it on subsequent turns, while retaining `plugin_context_source()` for
+    // deterministic wire-layer coalescing and M02 self-match exclusion.
     for req in &reqs {
         for msg in &req.messages {
             assert!(
-                msg.plugin_context_source().is_none(),
-                "wire message leaked transient plugin_context marker: {msg:?}"
+                msg.unpersisted_plugin_context_source().is_none(),
+                "wire message leaked unpersisted plugin_context marker: {msg:?}"
             );
         }
     }

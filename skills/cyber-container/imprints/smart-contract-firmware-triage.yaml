@@ -6,9 +6,9 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:\.sol\b|pragma\s+solidity|\bevm\b|\bsolidity\b|\bfoundry\b|eip-?1967|\bslither\b|\bechidna\b|\bfirmware\b|\bsquashfs\b|\bubifs\b|\bjffs2\b|DECIMAL\s+HEXADECIMAL\s+DESCRIPTION|\bbinwalk\b|\bnvram\b|\buClibc\b|\bbusybox\b)'
+    require_context_regex: '(?i)(?:\.sol\b|pragma\s+solidity|\bevm\b|\bsolidity\b|\bfoundry\b|eip-?1967|\bslither\b|\bechidna\b|\bfirmware\b|\bsquashfs\b|\bubifs\b|\bjffs2\b|DECIMAL\s+HEXADECIMAL\s+DESCRIPTION|\bbinwalk3?\b|\bnvram\b|\buClibc\b)'
     cancel_on_args_regex: '(?i)smart-contract-firmware'
     suppress_on_history_regex: 'smart-contract-firmware'
     body: |
-      Smart-contract (EVM) or embedded-firmware context detected — verify EVM storage packing/EIP-1967 proxy slots & state invariants (`forge inspect`/`cast storage`), or firmware entropy (`binwalk -E` before `-Me`) + exact arch/endianness/sysroot (`qemu-<arch>-static -L ./rootfs`, `LD_PRELOAD` NVRAM shim).
-      - Load the full Smart Contract & Embedded Firmware handbook: `skill_load(name="cyber-container", section="appendix", appendix_name="smart-contract-firmware")`.
+      Smart-contract (EVM) or embedded-firmware context detected — verify EVM storage packing/EIP-1967 proxy slots & state invariants (`forge inspect`/`cast storage`), or firmware entropy (`binwalk3 -E` before `-Me`) + exact arch/endianness/sysroot (`qemu-<arch> -L ./rootfs`, `LD_PRELOAD` NVRAM shim).
+      - Load the full Smart Contract & Embedded Firmware handbook on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="smart-contract-firmware")`.

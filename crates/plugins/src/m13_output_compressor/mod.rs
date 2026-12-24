@@ -333,9 +333,6 @@ impl HarnessPlugin for OutputCompressorPlugin {
             return Ok(out);
         }
 
-        let raw_content = out.content.clone();
-        let raw_len = raw_content.len();
-        let total_lines = raw_content.lines().count().max(1);
         let exit_code = out
             .metadata
             .get("exit_code")
@@ -344,11 +341,33 @@ impl HarnessPlugin for OutputCompressorPlugin {
         let is_error = out.is_error;
 
         // Lossless physical spill valve ("dumb-pipe") mode:
-        // - <= min_spill_bytes, printable, and no single line > max_line_bytes -> 100% byte-identical passthrough.
-        // - Otherwise spill 100% raw bytes and return verbatim Head(80)+Tail(40) + unified `[Spill: ...]` tag.
+        // - For PTY shell tools (`bash_pty`/`mux_session`/`bash`/`shell`) with non-binary output,
+        //   normalize ANSI CSI/OSC escapes and `\r` progress-bar overwrites to their final visible
+        //   frame BEFORE spill evaluation (preventing false `max_line_bytes` spills while staying
+        //   100% lossless with respect to visible terminal text).
+        // - <= min_spill_bytes, printable, and no single line > max_line_bytes -> passthrough.
+        // - Otherwise spill the normalized visible text (or raw bytes for non-PTY/binary output)
+        //   and return verbatim Head(80)+Tail(40) + unified `[Spill: ...]` tag.
         if self.config.lossless_valve_mode {
+            if matches!(
+                tool_name.as_str(),
+                "bash_pty" | "mux_session" | "bash" | "shell"
+            ) && !spill_valve::contains_binary_garbage(&out.content)
+                && let std::borrow::Cow::Owned(cleaned) =
+                    spill_valve::normalize_terminal_display(&out.content)
+            {
+                let saved = u64::try_from(out.content.len().saturating_sub(cleaned.len()))
+                    .unwrap_or(0);
+                if saved > 0 {
+                    self.saved_bytes.fetch_add(saved, Ordering::Relaxed);
+                }
+                out.content = cleaned;
+            }
+            let effective_content = out.content.as_str();
+            let raw_len = effective_content.len();
+            let total_lines = effective_content.lines().count().max(1);
             if !needs_physical_spill(
-                &raw_content,
+                effective_content,
                 self.config.min_spill_bytes,
                 self.config.max_line_bytes,
             ) {
@@ -365,7 +384,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
             let (spill_abs_dir, spill_abs_path) = match write_spill_with_fallback(
                 &primary_dir,
                 &filename,
-                raw_content.as_bytes(),
+                effective_content.as_bytes(),
                 ctx.session_id.as_str(),
             )
             .await
@@ -397,9 +416,10 @@ impl HarnessPlugin for OutputCompressorPlugin {
             } else {
                 abs_disp.clone()
             };
-            let hint = detect_structural_hint_with_limit(&raw_content, self.config.max_line_bytes);
+            let hint =
+                detect_structural_hint_with_limit(effective_content, self.config.max_line_bytes);
             let preview = render_lossless_head_tail_with_lines(
-                &raw_content,
+                effective_content,
                 self.config.max_line_bytes,
                 self.config.valve_head_lines,
                 self.config.valve_tail_lines,
@@ -434,6 +454,10 @@ impl HarnessPlugin for OutputCompressorPlugin {
             out.content = body;
             return Ok(out);
         }
+
+        let raw_content = out.content.clone();
+        let raw_len = raw_content.len();
+        let total_lines = raw_content.lines().count().max(1);
 
         let target_key = if !command.is_empty() {
             format!("{tool_name}:{command}")

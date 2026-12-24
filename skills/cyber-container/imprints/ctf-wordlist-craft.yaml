@@ -9,14 +9,14 @@ imprints:
     trigger:
       kind: tool_output_regex
       tool_names: [bash_pty, bash, shell]
-      regex: '(?i)(?:permission\s+denied\s*\([^)]*password|530\s+login\s+incorrect|authentication\s+failed|invalid\s+(?:username\s+or\s+)?password|invalid\s+credentials|incorrect\s+(?:username\s+or\s+)?password|login\s+failed|用户名或密码错误|密码错误|0\s+valid\s+password|hits\s*[:=]\s*(?:0|\[\]))'
+      regex: '(?i)(?:permission\s+denied\s*\([^)]*password|530\s+login\s+incorrect|authentication\s+failed|invalid\s+(?:username\s+or\s+)?password|invalid\s+credentials|incorrect\s+(?:username\s+or\s+)?password|login\s+failed|用户名或密码错误|密码错误|0\s+valid\s+password)'
     require_context_regex: '(?i)(?:login|ssh|ftp|smb|password|credential|hydra|brute|wordlist|auth|登录|密码|认证|口令)'
     cancel_on_args_regex: '(?i)\b(?:dictgen|cewl|rsmangler|cupp|crunch)\b'
     suppress_on_history_regex: '(?i)\b(?:dictgen|cewl|rsmangler|cupp|crunch)\b'
     body: |
       Baseline authentication attempts missed — if orthogonal routes/leaks are already cleared, switch to the **round-escalating, cross-round deduplicated** `dictgen` pipeline instead of blind or repeated spraying:
-      1. **Entity-First Seed Extraction (NEVER abandon auth after hand-typed generic words)**:
-         Before concluding credentials are absent or deprioritizing an authentication surface, ALWAYS run the first `dictgen` batch seeded with EVERY explicit product, vendor, system, or service name mentioned in the original task brief and discovered host notes (e.g. `--keywords "<product_name>,<vendor_or_app>,<service_role>"`). Only pivot away from credential verification after that entity-seeded `dictgen` batch + `enterprise` head has genuinely completed with zero hits.
+      1. **Check routes, config leaks & logic FIRST; then Entity-First Seed Extraction**:
+         Exhaust unenumerated routes, source/config leaks, and auth-logic/injection checks BEFORE launching credential batches. Once credential testing is genuinely warranted, run the first `dictgen` batch seeded with EVERY explicit product, vendor, system, or service name mentioned in the task brief and discovered host notes (e.g. `--keywords "<product_name>,<vendor_or_app>,<service_role>"`) before pivoting away from credential verification.
       2. **Persistent Job Directory (CRITICAL — NEVER use ephemeral `$PWD` for background jobs)**:
          Cold worker slices automatically wipe their ephemeral `worker_scratch/` directory on exit. ALWAYS place candidate lists, runner scripts, and logs inside a persistent directory (`JOB_DIR="${TSEC_DICT_STATE_DIR:-${TMPDIR:-.}/qioqio_bg}/jobs/<scope>"; mkdir -p "$JOB_DIR"`) BEFORE launching any background or `mux_session` task!
       3. **Unified Progressive Command (auto-scales by `$TSEC_CURRENT_ROUND` + auto-dedups via `$TSEC_DICT_STATE_DIR`)**:

@@ -241,6 +241,7 @@ pub struct ChatMessage {
 pub const PLUGIN_CONTEXT_SOURCE_PREFIX: &str = "plugin_context:";
 
 const PLUGIN_CONTEXT_OPAQUE_KEY: &str = "qioqio_plugin_context_source";
+const PLUGIN_CONTEXT_PERSISTED_KEY: &str = "qioqio_plugin_context_persisted";
 
 pub fn is_plugin_context_source(source: &str) -> bool {
     source.starts_with(PLUGIN_CONTEXT_SOURCE_PREFIX)
@@ -285,14 +286,48 @@ impl ChatMessage {
         msg
     }
 
-    /// Returns the canonical `plugin_context:*` source tag if this message was created with
-    /// [`ChatMessage::plugin_context`] and has not yet been persisted by `HarnessEngine`.
+    /// Reconstructs an already-persisted `plugin_context:*` message (e.g., when replaying
+    /// `EventPayload::SteeringInject` during `--resume` / Sticky Resume) so downstream
+    /// plugins and wire adapters keep byte-identical behavior without re-persisting it.
+    pub fn persisted_plugin_context(source: impl Into<String>, content: impl Into<String>) -> Self {
+        let mut msg = Self::plugin_context(source, content);
+        msg.mark_plugin_context_persisted();
+        msg
+    }
+
+    /// Returns the canonical `plugin_context:*` source tag for any plugin-injected context
+    /// message (both newly emitted and already persisted).
     pub fn plugin_context_source(&self) -> Option<&str> {
         self.opaque_state
             .as_ref()
             .and_then(|v| v.get(PLUGIN_CONTEXT_OPAQUE_KEY))
             .and_then(Value::as_str)
             .filter(|s| is_plugin_context_source(s))
+    }
+
+    /// Returns the canonical `plugin_context:*` source tag ONLY if this message has not yet
+    /// been persisted into `EventLog` and conversation history by `HarnessEngine`.
+    pub fn unpersisted_plugin_context_source(&self) -> Option<&str> {
+        let persisted = self
+            .opaque_state
+            .as_ref()
+            .and_then(|v| v.get(PLUGIN_CONTEXT_PERSISTED_KEY))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if persisted {
+            None
+        } else {
+            self.plugin_context_source()
+        }
+    }
+
+    /// Marks a `plugin_context` message as already persisted into `EventLog` and `messages`.
+    pub fn mark_plugin_context_persisted(&mut self) {
+        if let Some(Value::Object(map)) = self.opaque_state.as_mut()
+            && map.contains_key(PLUGIN_CONTEXT_OPAQUE_KEY)
+        {
+            map.insert(PLUGIN_CONTEXT_PERSISTED_KEY.to_owned(), Value::Bool(true));
+        }
     }
 
     pub fn assistant(content: impl Into<String>) -> Self {

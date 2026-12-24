@@ -51,6 +51,11 @@ pub struct ContextHygieneConfig {
     pub l1_max_line_bytes: usize,
     pub l1_preview_head_chars: usize,
     pub l1_preview_tail_chars: usize,
+    /// Optional set of tool names whose L1 output spilling is delegated to another plugin
+    /// (e.g., `M13` in `lossless_valve_mode`) so `M05` does not crush their outputs with
+    /// smaller defaults before `M13` evaluates them. Does NOT affect L2 compaction.
+    #[serde(default)]
+    pub l1_skip_tools: std::collections::BTreeSet<String>,
     pub spill_dir: Option<PathBuf>,
     pub policy_constraint_patterns: Vec<String>,
     pub max_summary_chars: usize,
@@ -64,6 +69,7 @@ impl Default for ContextHygieneConfig {
             l1_max_line_bytes: default_l1_max_line_bytes(),
             l1_preview_head_chars: 1_500,
             l1_preview_tail_chars: 1_000,
+            l1_skip_tools: std::collections::BTreeSet::new(),
             spill_dir: None,
             policy_constraint_patterns: vec![
                 r"(?i)^\s*(never|must not|do not|don't|forbidden|prohibited|scope)\b".to_owned(),
@@ -230,6 +236,10 @@ impl HarnessPlugin for ContextHygienePlugin {
     ) -> CoreResult<ToolOutput> {
         let mut out = next.call(call.clone()).await?;
         if out.offloaded_path.is_some() {
+            return Ok(out);
+        }
+
+        if self.config.l1_skip_tools.contains(&call.name) {
             return Ok(out);
         }
 
@@ -455,8 +465,15 @@ fn push_rebuilt_message_from_payload(payload: &EventPayload, rebuilt: &mut Vec<C
         EventPayload::UserInput { content, .. } => {
             rebuilt.push(ChatMessage::user(content.clone()));
         }
-        EventPayload::SteeringInject { content, .. } => {
-            rebuilt.push(ChatMessage::user(content.clone()));
+        EventPayload::SteeringInject { content, source } => {
+            if qioqio_core::is_plugin_context_source(source) {
+                rebuilt.push(ChatMessage::persisted_plugin_context(
+                    source.clone(),
+                    content.clone(),
+                ));
+            } else {
+                rebuilt.push(ChatMessage::user(content.clone()));
+            }
         }
         EventPayload::ModelResponse {
             content,

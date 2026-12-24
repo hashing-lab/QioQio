@@ -848,8 +848,10 @@ impl HarnessEngine {
                 match bm_decision {
                     HookDecision::Continue => {
                         for msg in &mut turn_messages {
-                            if let Some(source) = msg.plugin_context_source().map(str::to_owned) {
-                                msg.opaque_state = None;
+                            if let Some(source) =
+                                msg.unpersisted_plugin_context_source().map(str::to_owned)
+                            {
+                                msg.mark_plugin_context_persisted();
                                 ctx.session
                                     .append_event(EventEnvelope::new(
                                         None,
@@ -861,7 +863,7 @@ impl HarnessEngine {
                                         },
                                     ))
                                     .await?;
-                                messages.push(ChatMessage::user(msg.content.clone()));
+                                messages.push(msg.clone());
                             }
                         }
                     }

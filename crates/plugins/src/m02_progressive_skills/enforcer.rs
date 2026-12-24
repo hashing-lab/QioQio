@@ -415,6 +415,14 @@ pub async fn enforce_skills_before_model(
         return Ok(());
     }
 
+    let latest_turn_mentions: BTreeSet<String> = messages
+        .iter()
+        .rev()
+        .find(|m| m.plugin_context_source().is_none())
+        .filter(|m| m.role == Role::User)
+        .map(|m| extract_explicit_skill_mentions(std::slice::from_ref(m)).into_iter().collect())
+        .unwrap_or_default();
+
     let mut static_prefix_blocks = Vec::new();
     let mut dynamic_blocks = Vec::new();
     for skill_name in requested {
@@ -441,16 +449,21 @@ pub async fn enforce_skills_before_model(
             messages_contain_forced_skill_sha(messages, &contract.name, &contract.sha256);
 
         if already_in_context {
-            let short_sha = &contract.sha256[..contract.sha256.len().min(12)];
-            let unlocked = if contract.unlock_tools.is_empty() {
-                "none".to_owned()
-            } else {
-                contract.unlock_tools.join(",")
-            };
-            dynamic_blocks.push(format!(
-                "<forced_skill_reminder name=\"{}\" sha256=\"{short_sha}\">Contract active (unlocked={unlocked}; obey pinned iron rules).</forced_skill_reminder>",
-                contract.name
-            ));
+            // Only emit a compact `<forced_skill_reminder>` when the user explicitly re-invoked
+            // `@skill:<name>` / `/skill:<name>` in the trailing message; silent subsequent tool
+            // turns already carry the full `<forced_skill>` body in active history.
+            if latest_turn_mentions.contains(&skill_name) {
+                let short_sha = &contract.sha256[..contract.sha256.len().min(12)];
+                let unlocked = if contract.unlock_tools.is_empty() {
+                    "none".to_owned()
+                } else {
+                    contract.unlock_tools.join(",")
+                };
+                dynamic_blocks.push(format!(
+                    "<forced_skill_reminder name=\"{}\" sha256=\"{short_sha}\">Contract active (unlocked={unlocked}; obey pinned iron rules).</forced_skill_reminder>",
+                    contract.name
+                ));
+            }
         } else {
             let block = if inject_forced_skill_body || !static_force_set.contains(&skill_name) {
                 format!(

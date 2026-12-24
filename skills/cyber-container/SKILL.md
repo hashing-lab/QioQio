@@ -126,8 +126,8 @@ imprints:
     trigger:
       kind: worker_cold_start
     require_context_regex: '(?i)(?:\.pcap(?:ng)?\b|wireshark|packet\s+capture|traffic\s+analysis|流量分析)'
-    suppress_on_history_regex: '(?i)\b(?:tshark|tcpdump)\b'
-    cancel_on_args_regex: '(?i)\b(?:tshark|tcpdump)\b'
+    suppress_on_history_regex: '(?i)(?:\b(?:tshark|tcpdump)\b|forensics-recovery-pcap)'
+    cancel_on_args_regex: '(?i)(?:\b(?:tshark|tcpdump)\b|forensics-recovery-pcap)'
     body: |
       Packet capture context detected — analyze offline with `tshark -r <file.pcap> -q -z conv,tcp` and `tshark -r <file.pcap> -Y "<filter>" -T fields` (or `tcpdump` for live inspection), and load `skill_load(name="cyber-container", section="appendix", appendix_name="forensics-recovery-pcap")` for USB HID, TLS keylog, DNS/ICMP exfil, and file-carving checklists.
   - id: container_ocr_captcha
@@ -162,8 +162,8 @@ imprints:
     trigger:
       kind: worker_cold_start
     require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf(?:64|32)|Disassembly\s+of\s+section|ELF\s+Header|Class:\s+ELF(?:64|32)|\bRELRO\b|mach-o|pe32\+?|vm\s+bytecode|opcode\s+handler|stripped\s+binary|\.rodata|\.(?:jar|apk|dex|wasm)\b|(?:(?-i:[A-Z][A-Za-z0-9_$]*)|/[^\s''"`]+)\.class\b)'
-    suppress_on_history_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
-    cancel_on_args_regex: '(?i)\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b'
+    suppress_on_history_regex: '(?i)(?:\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b|reverse-pwn-elf)'
+    cancel_on_args_regex: '(?i)(?:\b(?:pdg|findcrypt|xortool(?:-xor)?|rzpipe|angr|sympy|cfr|jadx)\b|reverse-pwn-elf)'
     body: |
       Binary/bytecode reverse-engineering toolkit available offline:
       - Fast pseudo-C & crypto triage first: `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra` decompiler before manually tracing raw `objdump` switch/jump tables), `findcrypt <bin>` (scan standard AES/SM4/DES/TEA/SHA/MD5/CRC32 constants & custom Base64 alphabets), and `xortool <file>` / `xortool-xor` (XOR period & frequency analysis on opaque byte blobs).
@@ -173,10 +173,10 @@ imprints:
     priority: high
     decay_turns: 1
     cooldown_turns: 8
-    max_fires_per_session: 2
+    max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+|jump[_-]?host|\bbastion\b|pivot\s+to\s+\d|multi[- ]?hop|second[- ]?hop|internal\s+(?:subnet|network|segment)|\.(?:internal|corp|lan|svc\.cluster\.local)\b)'
+    require_context_regex: '(?i)(?:jump[_-]?host|\bbastion\b|pivot\s+to\s+\d|multi[- ]?hop|second[- ]?hop|internal\s+(?:subnet|network|segment)|\.(?:internal|corp|lan|svc\.cluster\.local)\b)'
     suppress_on_history_regex: '(?i)(?:SOCKS5\s+listening|socks5h?://127\.0\.0\.1|--socks5(?:-hostname)?\s+127\.0\.0\.1|proxychains4\s+-q\s+-f)'
     cancel_on_args_regex: '(?i)(?:\b(?:chisel|frps?|frpc|suo5|neoreg|stowaway|ligolo|proxychains4?|sshuttle|gost|iodine|dnscat)\b|--socks5(?:-hostname)?|socks5h?://)'
     body: |
@@ -193,11 +193,11 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlstate\[|pg::|ora-\d{4,5}|psycopg2|pymysql|sqlite3|mysql|mariadb|postgresql|mssql|sqlalchemy|sequelize|prisma|typeorm|hibernate|unclosed\s+quotation\s+mark|quoted\s+string\s+not\s+properly\s+terminated|you\s+have\s+an\s+error\s+in\s+your\s+sql|pg_query|mysqli_|pdoexception|union\s+select|sqli|ldap_bind|ssh\s+login|ftp\s+login|(?:21|22|445|1433|3306|5432)/tcp\s+open|credential\s+audit)'
-    suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
-    cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|cewl|rsmangler|cupp|crunch)\b'
+    require_context_regex: '(?i)(?:sql\s+syntax|sql\s+error|sqlstate\[|pg::|ora-\d{4,5}|unclosed\s+quotation\s+mark|quoted\s+string\s+not\s+properly\s+terminated|you\s+have\s+an\s+error\s+in\s+your\s+sql|pg_query|mysqli_|pdoexception|union\s+select|sqli|ldap_bind|ssh\s+login|ftp\s+login|(?:21|22|445|1433|3306|5432)/tcp\s+open|credential\s+audit)'
+    suppress_on_history_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|dictgen|cewl|rsmangler|cupp|crunch)\b'
+    cancel_on_args_regex: '(?i)\b(?:sqlmap|hydra|kerbrute|dictgen|cewl|rsmangler|cupp|crunch)\b'
     body: |
-      Database/auth verification context detected — use automated local tools (`sqlmap --batch --level=2`, `hydra -L/-P` with `/opt/wordlists`, or `kerbrute`) rather than slow single-request shell loops. Defer unguided password guessing behind unenumerated routes, extension-aware endpoint discovery, and application logic checks unless concrete credential clues exist; when credential testing is warranted, derive a compact 3-tier CTF wordlist first (short Python infix-separator + year rule from prompt/`cewl` seeds -> `rsmangler --file seeds.txt -p` / complexity-aware Top baseline -> `crunch` only for known mask constraints), pre-filter by known policy, and pace serially if rate-limited.
+      Database/auth verification context detected — use automated local tools (`sqlmap --batch --level=2`, `hydra -L/-P` with `/opt/wordlists`, or `kerbrute`) rather than slow single-request shell loops. Defer unguided credential guessing behind unenumerated routes, extension-aware discovery, and application logic checks unless concrete credential clues exist; when credential testing is warranted, generate an entity-seeded deduplicated batch with `dictgen --mode passwords --preset enterprise --keywords "..." --scope "<service_role>_<proto>_<user>"` (reserving `crunch` for exact mask constraints) and pace serially if rate-limited.
   - id: container_session_cookie_jwt
     priority: normal
     decay_turns: 1
@@ -205,7 +205,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:flask|werkzeug|itsdangerous|(?:session|token|jwt|auth|access_token|id_token|refresh_token)=eyJ|Bearer\s+eyJ|Authorization:\s*Bearer\s+[A-Za-z0-9._-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*|Set-Cookie:[^\n]*(?:session|jwt|token|auth|sid|remember|csrftoken|access|refresh|_session|laravel_session|rack\.session|ASP\.NET_SessionId|__Host-|__Secure-|connect\.sid|PHPSESSID|JSESSIONID)=|invalid\s+(?:jwt|token|signature)|expired\s+(?:jwt|token)|jwks\.json|\.well-known/openid-configuration)'
+    require_context_regex: '(?i)(?:itsdangerous|(?:session|token|jwt|auth|access_token|id_token|refresh_token)=(?-i:\.eJ|eyJ)|Bearer\s+eyJ|Authorization:\s*Bearer\s+[A-Za-z0-9._-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*|Set-Cookie:[^\n]*(?:jwt|id_token|access_token|laravel_session|rack\.session|(?:__Host-|__Secure-)[A-Za-z0-9._-]*)=|invalid\s+(?:jwt|token|signature)|expired\s+(?:jwt|token)|jwks\.json|\.well-known/openid-configuration)'
     suppress_on_history_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     cancel_on_args_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     body: |
@@ -217,7 +217,7 @@ imprints:
     max_fires_per_session: 1
     trigger:
       kind: worker_cold_start
-    require_context_regex: '(?i)(?:169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|gopher://|dict://|metadata\.google\.internal|metadata\.azure\.com|https?://(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0|host\.docker\.internal)|url[_-]?fetch|(?:webhook|callback|fetch|import|proxy|avatar|target|source|file|image|img|feed|rss|link|remote|download|endpoint|preview|pdf|icon|site)[_-]?url|redirect[_-]?uri|server-side\s+request\s+forgery|ssrf_(?:probe|oracle|target|bypass|chain))'
+    require_context_regex: '(?i)(?:169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|gopher://|dict://|metadata\.google\.internal|metadata\.azure\.com|url[_-]?fetch|(?:webhook|callback|fetch|import|proxy|target|remote|endpoint|preview|pdf)[_-]?url|redirect[_-]?uri|server-side\s+request\s+forgery|ssrf_(?:probe|oracle|target|bypass|chain))'
     suppress_on_history_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
     cancel_on_args_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
     body: |

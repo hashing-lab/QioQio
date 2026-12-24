@@ -116,7 +116,7 @@ fn media_render_upload_triage_fires_only_on_concrete_media_or_renderer_evidence(
     assert_eq!(spec.id, "container_media_render_upload_triage");
     assert_eq!(spec.suppression_scope, SuppressionScope::RollingWindow);
     assert_eq!(spec.suppress_window_turns, Some(10));
-    assert_eq!(spec.max_fires_per_session, Some(3));
+    assert_eq!(spec.max_fires_per_session, Some(2));
 
     for (command, output) in [
         (

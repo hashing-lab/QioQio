@@ -7,8 +7,10 @@ imprints:
     suppress_on_ledger_delta: false
     trigger:
       kind: zero_variance_streak
-      min_steps: 3
+      min_steps: 4
     require_context_regex: '(?i)(?:elf\s+(?:64|32)-bit|file\s+format\s+elf|stripped|most\s+probable\s+key\s+length|undefined\d?\s+\w+\(|keystream|ciphertext|disas|bytecode|jumptable|rodata|dead[_ -]?code|printable|\bcrib\b)'
+    suppress_on_history_regex: '(?i)reverse-pwn-elf'
+    cancel_on_args_regex: '(?i)reverse-pwn-elf'
     body: |
       Zero-variance streak on opaque binary/ciphertext analysis — stop testing isolated linear/XOR guesses one by one and pivot to systematic synthesis:
       - Check whether visible control flow is already fully reversed yet still disconnected from the output sink (obfuscated, masked, or compiler-elided inner logic).

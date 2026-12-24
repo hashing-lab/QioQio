@@ -5,7 +5,7 @@ imprints:
     cooldown_turns: 6
     suppression_scope: rolling_window
     suppress_window_turns: 10
-    max_fires_per_session: 3
+    max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: tool_output_regex
@@ -20,7 +20,7 @@ imprints:
     cancel_on_args_regex: '(?i)(?:web-protocol-logic|\bcurl\s+[^\n]*(?:--path-as-is|--http2\b)|\bh2c\b|\bkb-search\s+[^\n]*(?:nginx|openresty|envoy|haproxy|traefik|varnish|caddy|apache|h2c|http2|cache|deception|poison|smuggl|x-accel|alias|merge_slashes|reverse.?proxy))'
     body: |
       Reverse-proxy, edge ACL, or caching boundary detected — verify proxy-vs-upstream parsing consistency instead of repeating identical requests:
-      1. **Load the Stage-3 checklist on demand**: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
+      1. **Load the Stage-3 checklist only if stalled or auditing multi-step chains**: `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")`.
       2. **Compare path & header normalization (and Root-403 subdirectory derivation)**: check proxy-vs-upstream path normalization (`curl --path-as-is`, Nginx `alias`/`merge_slashes`/`X-Accel-Redirect`, Apache/Tomcat/Spring `;` path params), edge stripping of forwarding/identity headers (`X-Forwarded-Host`, `X-Original-URL`, `X-Rewrite-URL`), and when `/` returns `403`, derive product/alias/schema subdirectory stems from discovered artifacts & `kb-search` hits rather than stopping at generic wordlists.
       3. **Verify HTTP/2 (`h2`) / H2C framing & cache-key completeness**: compare `curl --http1.1` vs `curl --http2` behavior, check `Upgrade: h2c` isolation, and audit cache keys for unkeyed headers (Web Cache Poisoning) or static-suffix caching on dynamic routes (Web Cache Deception).
       4. **Query local offline references**: run `kb-search nginx h2c cache deception --limit 8` (or the observed proxy/version) before broad probing.

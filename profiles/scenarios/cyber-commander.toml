@@ -9,6 +9,9 @@ default_role = "planner"
 verification_required = false
 driver = "session"
 
+[model]
+harness_hud_enabled = false
+
 # Depth-0 Commander is a pure MCP + subagent dispatcher; keep planner effort low so
 # acquire -> spawn_subagent dispatch completes in ~2-5s instead of 15-30s (depth-1/2
 # Workers run as subagent-* roles and keep full medium->high model reasoning effort).

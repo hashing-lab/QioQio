@@ -35,7 +35,8 @@ Use this Stage-3 reference when tackling cryptographic math, custom ciphers, PRN
 ## 5. Block & Stream Cipher Mode Properties
 - **ECB**: Stateless deterministic block permutation (identical plaintext blocks produce identical ciphertext blocks; blocks can be reordered/spliced independently).
 - **CBC**: $P_i = D_K(C_i) \oplus C_{i-1}$ (flipping bits in $C_{i-1}$ applies the exact XOR delta to $P_i$; binary padding-validity feedback exposes final-byte boundary constraints).
-- **CTR / Stream ciphers**: Additive keystream mask ($C = P \oplus KS$); `(Key, Nonce)` reuse yields $C_1 \oplus C_2 = P_1 \oplus P_2$ (pure linear XOR equations) and bit-level malleability.
+- **CTR / Stream & AEAD ciphers**: Additive keystream mask ($C = P \oplus KS$); `(Key, Nonce)` reuse yields $C_1 \oplus C_2 = P_1 \oplus P_2$ (linear XOR equations) and bit-level malleability; under **AES-GCM**, nonce reuse leaks the `GHASH` polynomial authentication key $H$ over $\mathbb{F}_{2^{128}}$ (enabling arbitrary tag forgery).
+- **MAC & Hash Constructions**: Raw prefix-hash constructions $H(\text{secret} \| m)$ over Merkle-Damgård hashes (MD5/SHA-1/SHA-256) admit length-extension without knowing the secret; variable-length CBC-MAC with fixed IV allows block-splicing forgery; check DH/ElGamal prime order $p - 1$ for smooth factors (Pohlig-Hellman / `sympy.discrete_log`) and small-subgroup confinement.
 
 ## 6. PRNG State Reversibility
 - **LCG** ($s_{t+1} \equiv a s_t + c \pmod m$): Full-word consecutive outputs recover $m$ via GCD of 2nd-order difference determinants, then solve $a, c$ linearly; truncated outputs -> lattice model.

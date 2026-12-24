@@ -782,3 +782,101 @@ async fn wire_max_effort_ceiling_caps_max_to_high_and_combines_native_thinking_b
         Some(&serde_json::json!(10240))
     );
 }
+
+#[test]
+fn openai_wire_coalesces_plugin_context_onto_trailing_tool_response_without_touching_real_user() {
+    use super::request_map::map_messages_for_openai;
+    use genai::chat::ChatRole;
+    use qioqio_core::{ToolCallId, ToolCallSpec};
+
+    let msgs = vec![
+        ChatMessage::user("initial prompt"),
+        ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCallSpec {
+                call_id: ToolCallId::from("c1"),
+                name: "bash_pty".to_owned(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+                opaque_state: None,
+            }],
+        ),
+        ChatMessage::tool_result(ToolCallId::from("c1"), "bash_pty", "hi"),
+        ChatMessage::persisted_plugin_context("m02_imprints", "<skill_imprint>note</skill_imprint>"),
+        ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCallSpec {
+                call_id: ToolCallId::from("c2"),
+                name: "bash_pty".to_owned(),
+                arguments: serde_json::json!({"command": "pwd"}),
+                opaque_state: None,
+            }],
+        ),
+        ChatMessage::tool_result(ToolCallId::from("c2"), "bash_pty", "/work"),
+        ChatMessage::user("real user steer"),
+    ];
+
+    let mapped = map_messages_for_openai(&msgs);
+    // Expected roles: [User, Assistant, Tool(merged with imprint), Assistant, Tool, User(real steer)]
+    assert_eq!(mapped.len(), 6);
+    assert!(matches!(mapped[0].role, ChatRole::User));
+    assert!(matches!(mapped[1].role, ChatRole::Assistant));
+    assert!(matches!(mapped[2].role, ChatRole::Tool));
+    let merged_tool = format!("{:?}", mapped[2].content);
+    assert!(merged_tool.contains("hi"));
+    assert!(merged_tool.contains("<skill_imprint>note</skill_imprint>"));
+    assert!(matches!(mapped[3].role, ChatRole::Assistant));
+    assert!(matches!(mapped[4].role, ChatRole::Tool));
+    assert!(matches!(mapped[5].role, ChatRole::User));
+    assert_eq!(mapped[5].content.joined_texts().as_deref(), Some("real user steer"));
+}
+
+#[test]
+fn anthropic_wire_places_dual_cache_control_breakpoints_on_system_and_trailing_turn() {
+    use super::request_map::to_genai_request;
+    use genai::chat::{CacheControl, ChatRole};
+    use qioqio_core::{ToolCallId, ToolCallSpec};
+
+    let req = LlmRequest {
+        model: "claude-sonnet-4-5".to_owned(),
+        static_system_prefix: "Static system prefix".to_owned(),
+        messages: vec![
+            ChatMessage::user("initial prompt"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCallSpec {
+                    call_id: ToolCallId::from("c1"),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                    opaque_state: None,
+                }],
+            ),
+            ChatMessage::tool_result(ToolCallId::from("c1"), "read", "contents"),
+        ],
+        tools: Vec::new(),
+        visible_tool_mask: None,
+        reasoning_effort: None,
+        cache_hint: None,
+        temperature: None,
+        max_tokens: None,
+        timeout_ms: None,
+    };
+
+    let chat_req = to_genai_request(&req, false, true, false, Some(CacheControl::Ephemeral));
+    assert!(chat_req.system.is_none());
+    let sys_msg = chat_req
+        .messages
+        .iter()
+        .find(|m| matches!(m.role, ChatRole::System))
+        .expect("static system prefix inserted as System message for explicit cache_control");
+    assert!(sys_msg.options.as_ref().and_then(|o| o.cache_control.as_ref()).is_some());
+    let last_msg = chat_req.messages.last().unwrap();
+    assert!(matches!(last_msg.role, ChatRole::Tool | ChatRole::User));
+    assert!(
+        last_msg
+            .options
+            .as_ref()
+            .and_then(|o| o.cache_control.as_ref())
+            .is_some(),
+        "trailing conversation turn must carry rolling Anthropic cache_control breakpoint"
+    );
+}

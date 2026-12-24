@@ -574,8 +574,18 @@ pub fn sanitize_unpaired_tool_calls(messages: &mut Vec<ChatMessage>) {
 
 fn push_message_from_payload(payload: &EventPayload, rebuilt: &mut Vec<ChatMessage>) {
     match payload {
-        EventPayload::UserInput { content, .. } | EventPayload::SteeringInject { content, .. } => {
+        EventPayload::UserInput { content, .. } => {
             rebuilt.push(ChatMessage::user(content.clone()));
+        }
+        EventPayload::SteeringInject { content, source } => {
+            if qioqio_core::is_plugin_context_source(source) {
+                rebuilt.push(ChatMessage::persisted_plugin_context(
+                    source.clone(),
+                    content.clone(),
+                ));
+            } else {
+                rebuilt.push(ChatMessage::user(content.clone()));
+            }
         }
         EventPayload::ModelResponse {
             content,

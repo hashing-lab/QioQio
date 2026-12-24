@@ -552,13 +552,16 @@ async fn background_jobs_are_isolated_per_owner_session_and_do_not_steal_done() 
 
     // Wait for Worker A's job to finish, then poll Worker B FIRST to verify Worker B
     // CANNOT steal Worker A's one-shot DONE notification.
+    // Note: Worker B's unchanged RUNNING job may now be dedup-suppressed (`None`) within the
+    // heartbeat interval; either way it must never see Worker A's DONE notification.
     let _ = wait_for_pane_contains(&mgr, &sid_a, "WORKER_A_DONE", Duration::from_secs(4)).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let proj_b_after = mgr
+    if let Some(proj_b_after) = mgr
         .background_status_projection_for_session(Some(ctx_b.session_id.as_str()))
         .await
-        .expect("Worker B still sees only its running job");
-    assert!(!proj_b_after.contains(&sid_a), "Worker B leaked Worker A DONE: {proj_b_after}");
+    {
+        assert!(!proj_b_after.contains(&sid_a), "Worker B leaked Worker A DONE: {proj_b_after}");
+    }
 
     let mut saw_a_done = false;
     for _ in 0..20 {
@@ -575,6 +578,89 @@ async fn background_jobs_are_isolated_per_owner_session_and_do_not_steal_done() 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(saw_a_done, "Worker A must still receive its own one-shot DONE notification");
+
+    mgr.cleanup_all().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_background_running_projection_dedups_until_tail_change_or_done() {
+    let ws = tempfile::TempDir::new().unwrap();
+    let mgr = Arc::new(MuxSessionManager::new(MuxConfig::default(), ws.path()).unwrap());
+    let detach_cfg = AutoDetachConfig {
+        sync_detach_ms: 150,
+        max_background_jobs: 2,
+        background_job_max_wall_secs: 30,
+    };
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(Arc::clone(&mgr), detach_cfg);
+    let ctx = ToolContext::new(
+        SessionId::new(),
+        AgentId::from_string("worker-dedup"),
+        ws.path().to_path_buf(),
+    );
+
+    let out = bash
+        .execute(
+            json!({
+                "command": "echo DEDUP_PHASE_1; sleep 0.4; echo DEDUP_PHASE_2; sleep 0.25; echo DEDUP_DONE",
+                "background": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let sid = out.metadata["mux_session_id"].as_str().unwrap().to_owned();
+
+    let p1 = wait_for_pane_contains(&mgr, &sid, "DEDUP_PHASE_1", Duration::from_secs(4)).await;
+    assert!(p1.contains("DEDUP_PHASE_1"), "phase 1 output never appeared: {p1}");
+
+    // First projection emits RUNNING with phase 1 tail.
+    let first = mgr
+        .background_status_projection_for_session(Some(ctx.session_id.as_str()))
+        .await
+        .expect("first RUNNING projection must emit");
+    assert!(first.contains(&sid) && first.contains("RUNNING"), "first={first}");
+
+    // Immediate re-poll with unchanged tail must be suppressed (None) to protect KV cache.
+    let second = mgr
+        .background_status_projection_for_session(Some(ctx.session_id.as_str()))
+        .await;
+    assert!(
+        second.is_none(),
+        "unchanged RUNNING job must not re-emit inside heartbeat window, got: {second:?}"
+    );
+
+    // Wait for phase 2 tail change and verify re-emission before completion or immediate DONE.
+    let p2 = wait_for_pane_contains(&mgr, &sid, "DEDUP_PHASE_2", Duration::from_secs(4)).await;
+    assert!(p2.contains("DEDUP_PHASE_2"), "phase 2 output never appeared: {p2}");
+    let mut saw_update = false;
+    let mut saw_done = false;
+    for _ in 0..40 {
+        if let Some(proj) = mgr
+            .background_status_projection_for_session(Some(ctx.session_id.as_str()))
+            .await
+        {
+            if proj.contains("DEDUP_PHASE_2") || proj.contains("DEDUP_DONE") {
+                saw_update = true;
+            }
+            if proj.contains("DONE exit=0") {
+                saw_done = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(saw_update, "tail change must trigger a new projection");
+    assert!(saw_done, "job completion must emit one-shot DONE immediately");
+
+    // After one-shot DONE, subsequent poll is empty.
+    assert!(
+        mgr.background_status_projection_for_session(Some(ctx.session_id.as_str()))
+            .await
+            .is_none()
+    );
 
     mgr.cleanup_all().await.unwrap();
 }

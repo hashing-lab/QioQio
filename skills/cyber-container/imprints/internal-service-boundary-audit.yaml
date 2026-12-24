@@ -5,7 +5,7 @@ imprints:
     cooldown_turns: 6
     suppression_scope: rolling_window
     suppress_window_turns: 10
-    max_fires_per_session: 3
+    max_fires_per_session: 2
     suppress_on_ledger_delta: false
     trigger:
       kind: tool_output_regex

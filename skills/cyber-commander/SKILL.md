@@ -24,7 +24,7 @@ Full parameter schemas are in your tool definitions; honor these invariants:
   - `submit_flag` auto-releases the lease when `all_solved=true`; `get_prior_notes` marks `prior_notes_read=true` and adds a skeptical disclaimer.
 - **Async Subagent Lifecycle**:
   - `spawn_subagent(background=true, strategy="compile_exec", work_dir=prep.workspace_dir, env=prep.worker_env, max_steps=..., max_wall_secs=..., roster_role=unique_code, model_tier?, resume_subagent_id?, branch_group_id?, cancel_siblings_on_success?, task=...)`
-  - `wait_subagent(wait_any=true, timeout_secs=240..360, wake_on_message=true, after_seq=last_seq)` — **NEVER pass `subagent_id` when `wait_any=true`**; update `last_seq = res.latest_seq` on every return. Active leases auto-renew in the background (do NOT wake solely to renew leases).
+  - `wait_subagent(wait_any=true, timeout_secs=240..360, wake_on_message=true, after_seq=last_seq)` — **NEVER pass `subagent_id` when `wait_any=true`**; update `last_seq = res.latest_seq` ONLY on untargeted `wait_any=true` returns (NEVER advance `last_seq` on targeted `wait_subagent(subagent_id=...)` handoff waits, so sibling completions settled during that window are not masked). Active leases auto-renew in the background (do NOT wake solely to renew leases).
   - `steer_subagent(target=subagent_id, cancel=false|true, message=...)` — NEVER cold-cancel (`cancel=true`) an active Worker before the 2-step handoff (except after `all_solved=true` or if confirmed hard-unresponsive).
 
 ## 2. Startup & Queue Priority
@@ -74,7 +74,7 @@ Workers already inherit `cyber-session` + `cyber-container` (scope, runner isola
    - Container reset/re-acquire: external/internal IPs, sessions, and dynamic flags rotated (re-verify mappings before reusing scripts/facts).
    - `has_prior_notes=true` on fresh 0-flag Worker: *"Run independent Turn-1 recon + local KB first; only read `tsec-env prior-notes` skeptically if stalled."*
    - Non-empty `series_notes` / `distilled_notes`: concise `VERIFY-FIRST` bullets.
-   - `writeup_enabled=true`: *"On `all_solved=true` (or depth-2 `writeup_delegated_to_parent`) write `<= writeup_max_chars` writeup to `writeup_path`, then stop immediately with a 4-line summary."* Otherwise: *"On `all_solved=true`, stop IMMEDIATELY with a 4-line summary and zero follow-up tool calls."*
+   - `writeup_enabled=true`: *"On `all_solved=true` (or depth-2 `writeup_delegated_to_parent`) write `<= writeup_max_chars` writeup to `writeup_path` (keep ALL scratch files/scripts/tokens strictly in `$PWD`, never inside `writeup_dir`), then stop immediately with a 4-line summary."* Otherwise: *"On `all_solved=true`, stop IMMEDIATELY with a 4-line summary and zero follow-up tool calls."*
 
 ## 5. Stall Watchdog, Steering, Handoff & Replacement
 Inspect `active_workers[]` (`elapsed_secs`, `zero_flag_elapsed_secs`, `stall_alert`, `suggested_action`, `tool_calls`, messages) on every `wait_subagent` return and `campaign_status()`.

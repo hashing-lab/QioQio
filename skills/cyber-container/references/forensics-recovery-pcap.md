@@ -35,3 +35,5 @@ Format: **Signal / Feature** -> `Standard Commands / Libraries` -> **Common Blin
 6. **Container / OCI image layers** (files removed in later layers or leaked build metadata):
    - `crane manifest <ref>`, `crane config <ref>`, `crane export <ref> - | tar -tvf -`, or unpack saved OCI tarballs with `tar -xf`.
    - **Blind spots**: Upper-layer deletions only create `.wh.` whiteout markers — original files remain intact in lower-layer tarballs; `ENV` and build args persist in the image config JSON.
+7. **SQLite databases & WAL recovery**:
+   - Inspect `-wal` and `-shm` sidecar files on a read-only copy BEFORE opening read-write (which checkpoints and discards unmerged frames), check `sqlite_master` + `PRAGMA freelist_count`, and scan raw pages/freelist bytes for deleted rows.

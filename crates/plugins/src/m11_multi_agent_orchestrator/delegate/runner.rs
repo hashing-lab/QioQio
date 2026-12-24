@@ -628,12 +628,23 @@ impl OrchestratorSubagentDelegate {
             guard: self.options.static_skill_guard.clone(),
             session_id: session_id.clone(),
         };
+        let mut initial_pinned = Vec::new();
+        for msg in &prior_history {
+            if !matches!(msg.role, qioqio_core::Role::System | qioqio_core::Role::User) {
+                continue;
+            }
+            for line in msg.content.lines().map(str::trim) {
+                if line.starts_with("[PINNED]") && !initial_pinned.iter().any(|p| p == line) {
+                    initial_pinned.push(line.to_owned());
+                }
+            }
+        }
         let sub_session: Arc<dyn SessionState> = Arc::new(BudgetForwardingSessionState {
             inner: DefaultSessionState::new(
                 session_id.clone(),
                 Arc::clone(&log),
                 sub_budget,
-                Vec::new(),
+                initial_pinned,
             ),
             parent_session: self.options.parent_session.clone(),
             steer_signal: parent_steer_signal.clone(),
@@ -1460,7 +1471,24 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     ),
                 ));
             }
-            let _ = validate_resume_subagent_id(resume_id)?;
+            let validated = validate_resume_subagent_id(resume_id)?;
+            let Some(logs_dir) = self
+                .options
+                .native_runtime
+                .as_ref()
+                .and_then(|rt| rt.subagent_logs_dir.as_ref())
+            else {
+                return Err(CoreError::InvalidState(
+                    "subagent_logs_dir is not configured for sticky resume".to_owned(),
+                ));
+            };
+            let log_path = logs_dir.join(&validated).join("events.jsonl");
+            if !log_path.is_file() {
+                return Err(CoreError::NotFound(format!(
+                    "cannot resume subagent '{validated}': persisted log '{}' not found",
+                    log_path.display()
+                )));
+            }
         }
         if req.branch_group_id.is_some() && !self.options.hypothesis_branching_enabled {
             let msg = "hypothesis branching is disabled in M11 configuration".to_owned();
