@@ -1,7 +1,8 @@
 import type { UseWorkspaceResult } from "@qioqio/client-core";
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Pin, PinOff, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { ConversationConfirmation } from "../shared/ConversationConfirmation";
+import { useEffect, useState } from "react";
 import { Drawer } from "vaul";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { BrowseHostDirPanel } from "../shared/BrowseHostDirPanel";
@@ -27,10 +28,18 @@ export function MobileSessionsDrawer({
   const { t } = useUiPrefs();
   const [archivedOpen, setArchivedOpen] = useState(false);
 
+  const [pending, setPending] = useState<{id: string; opener: HTMLButtonElement} | null>(null);
+  useEffect(() => { setPending(null); }, [activeThreadId, open, canInteract]);
+  const target = pending && workspace.threads.find(th => th.id === pending.id);
+
   const activeThreads = workspace.threads.filter((th) => !th.archived);
   const pinned = activeThreads.filter((th) => Boolean(th.pinned));
   const normal = activeThreads.filter((th) => !th.pinned);
   const archived = workspace.threads.filter((th) => Boolean(th.archived));
+
+  useEffect(() => {
+    if (pending && !target) setPending(null);
+  }, [pending, target]);
 
   const renderCard = (th: RemoteThreadSummary) => (
     <div
@@ -87,7 +96,7 @@ export function MobileSessionsDrawer({
           </button>
           <button
             type="button"
-            onClick={() => void workspace.deleteThread(th.id)}
+            onClick={e => setPending({id: th.id, opener: e.currentTarget})}
             className="ml-auto min-h-[30px] px-2 rounded-lg text-[var(--qio-danger)] hover:bg-[var(--qio-danger-soft)] inline-flex items-center gap-1 cursor-pointer"
           >
             <Trash2 className="w-3 h-3" />
@@ -102,7 +111,7 @@ export function MobileSessionsDrawer({
     <Drawer.Root open={open} onOpenChange={onOpenChange}>
       <Drawer.Portal>
         <Drawer.Overlay className="fixed inset-0 z-40 bg-black/45" />
-        <Drawer.Content className="fixed bottom-0 left-0 right-0 z-50 rounded-t-2xl border-t border-[var(--qio-line)] bg-[var(--qio-surface)] max-h-[82dvh] flex flex-col">
+        <Drawer.Content onEscapeKeyDown={e => { if (open && canInteract && target) e.preventDefault(); }} className="fixed bottom-0 left-0 right-0 z-50 rounded-t-2xl border-t border-[var(--qio-line)] bg-[var(--qio-surface)] max-h-[82dvh] flex flex-col">
           <div className="mx-auto w-10 h-1 rounded-full bg-[var(--qio-line)] my-2.5 shrink-0" />
           <div className="flex items-center justify-between px-4 pb-2 border-b border-[var(--qio-line)]">
             <Drawer.Title className="text-sm font-semibold text-[var(--qio-text)]">
@@ -154,6 +163,15 @@ export function MobileSessionsDrawer({
               </div>
             )}
           </div>
+          {open && canInteract && target && pending && (
+            <ConversationConfirmation
+              headline={t("Delete conversation?", "删除会话？")} subject={target.title}
+              description={t("This cannot be undone.", "此操作无法撤销。")}
+              confirmLabel={t("Delete", "删除")} danger opener={pending.opener}
+              onClose={() => setPending(null)}
+              onConfirm={() => { setPending(null); void workspace.deleteThread(target.id); }}
+            />
+          )}
         </Drawer.Content>
       </Drawer.Portal>
     </Drawer.Root>
