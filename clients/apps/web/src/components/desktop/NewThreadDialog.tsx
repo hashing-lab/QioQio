@@ -1,6 +1,6 @@
 import type { UseWorkspaceResult } from "@qioqio/client-core";
 import { X } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { BrowseHostDirPanel } from "../shared/BrowseHostDirPanel";
 import { FloatingSelect } from "../ui/FloatingMenu";
@@ -24,21 +24,47 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
   const [useGitWorktree, setUseGitWorktree] = useState(false);
   const [initialPrompt, setInitialPrompt] = useState("");
 
+  const attempt = useRef<symbol | null>(null);
+  const [pending, setPending] = useState(false);
+  const [sendError, setSendError] = useState(false);
+  useLayoutEffect(() => {
+    setPending(false);
+    setSendError(false);
+    return () => { attempt.current = null; };
+  }, [open]);
+
   if (!open) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    void workspace.createThread({
-      project_id: workdirOverride ? null : projectId || workspace.projects[0]?.id || null,
-      workdir_override: workdirOverride,
-      title: title.trim() || null,
-      scenario: scenario || "minimal",
-      work_mode: workMode || "act",
-      model_id: modelId || null,
-      agent_backend: agentBackend || null,
-      use_git_worktree: useGitWorktree,
-      initial_prompt: initialPrompt.trim() || null,
-    });
+    if (attempt.current) return;
+    const token = Symbol();
+    attempt.current = token;
+    setPending(true);
+    setSendError(false);
+    let sent = false;
+    try {
+      sent = await workspace.createThread({
+        project_id: workdirOverride ? null : projectId || workspace.projects[0]?.id || null,
+        workdir_override: workdirOverride,
+        title: title.trim() || null,
+        scenario: scenario || "minimal",
+        work_mode: workMode || "act",
+        model_id: modelId || null,
+        agent_backend: agentBackend || null,
+        use_git_worktree: useGitWorktree,
+        initial_prompt: initialPrompt.trim() || null,
+      });
+    } catch {
+      // Sending can fail before the transport accepts the request.
+    }
+    if (attempt.current !== token) return;
+    attempt.current = null;
+    setPending(false);
+    if (!sent) {
+      setSendError(true);
+      return;
+    }
     onClose();
   };
 
@@ -229,6 +255,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
             />
           </label>
 
+          {sendError && <p role="alert" className="min-w-0 [overflow-wrap:anywhere] text-[var(--qio-danger)]">{t("Could not send the request. Check the connection and try again.", "请求未能发送。请检查连接后重试。")}</p>}
           <div className="flex justify-end gap-2 pt-2 border-t border-[var(--qio-line-subtle)]">
             <button
               type="button"
@@ -239,7 +266,8 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
             </button>
             <button
               type="submit"
-              className="h-8 px-4 rounded-[var(--qio-radius-md)] bg-[var(--qio-accent)] text-[var(--qio-on-accent)] font-medium hover:opacity-90 cursor-pointer"
+              disabled={pending}
+              className="h-8 px-4 rounded-[var(--qio-radius-md)] bg-[var(--qio-accent)] text-[var(--qio-on-accent)] font-medium hover:opacity-90 cursor-pointer disabled:cursor-wait disabled:opacity-50"
             >
               {t("Create Thread", "创建对话")}
             </button>
