@@ -1,7 +1,5 @@
-use gpui_kit::img;
-
 use super::super::*;
-use crate::ui::rail::brand_logo_path;
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 
 /// Settings -> About / 关于 tab displaying application version, build metadata, and runtime info.
 pub(super) fn render_settings_about_tab(
@@ -14,7 +12,6 @@ pub(super) fn render_settings_about_tab(
     let version_for_copy = version.clone();
     let pkg_name = env!("CARGO_PKG_NAME");
     let platform = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
-    let logo_path = brand_logo_path();
     let st_copy = app_state.clone();
 
     v_flex()
@@ -51,7 +48,7 @@ pub(super) fn render_settings_about_tab(
                                 .flex_shrink_0()
                                 .rounded_lg()
                                 .overflow_hidden()
-                                .child(img(logo_path).size(px(36.0))),
+                                .child(render_brand_icon(BrandIcon::QioQio, px(36.0), palette)),
                         )
                         .child(
                             v_flex()

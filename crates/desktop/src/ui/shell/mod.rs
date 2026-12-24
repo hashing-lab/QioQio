@@ -12,7 +12,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, actions, div, px,
 };
 
-use crate::domain::{ResolvedTheme, RightDockTab, ToastLevel};
+use crate::domain::{ResolvedTheme, RightDockTab, TimelineItem, ToastLevel};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{
     AppState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, SummaryQuickAddTarget,
@@ -24,6 +24,7 @@ use crate::ui::call_trace_view::render_call_trace_view;
 use crate::ui::chat_header::render_chat_header;
 use crate::ui::composer::render_composer;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::lens_rings::{RingArtwork, SessionRings};
 use crate::ui::messages_timeline::{
     render_empty_hero_header, render_empty_quick_actions, render_messages_timeline,
 };
@@ -107,6 +108,9 @@ pub struct DesktopShell {
     settings_search_input: Entity<InputState>,
     composer_input: Entity<TextareaState>,
     composer_thread_id: Option<String>,
+    session_rings: SessionRings,
+    welcome_rings: Option<RingArtwork>,
+    last_ring_turn: Option<String>,
     palette_input: Entity<InputState>,
     palette_focus_scope: FocusHandle,
     palette_scroll: ScrollHandle,
@@ -329,7 +333,8 @@ impl Render for DesktopShell {
             timeline_scrolling_to_bottom,
         } = self.prepare_frame(window, cx);
         let timeline_scroll_y = f32::from(self.timeline_scroll.offset().y);
-        let store = &self.app_state.read(cx).store;
+        let app_state = self.app_state.read(cx);
+        let store = &app_state.store;
         let locale = store.active_locale();
         let primary_mode = store.primary_mode;
         self.page_motion.update(store);
@@ -357,8 +362,17 @@ impl Render for DesktopShell {
         let overlays = OverlayState::capture(store);
         let room_member_modal_open = store.room_member_modal.is_some();
         let active_thread_id = store.active_thread_id.clone();
-        let is_empty_thread = store.active_timeline().is_empty();
+        let active_timeline = store.active_timeline();
+        let is_empty_thread = active_timeline.is_empty();
         let toasts = store.toasts.clone();
+        let first_prompt = app_state.last_submitted_turn.as_ref().is_some_and(|(thread, turn)| {
+            if self.last_ring_turn.as_ref() == Some(turn) {
+                return false;
+            }
+            self.last_ring_turn = Some(turn.clone());
+            active_thread_id.as_ref() == Some(thread)
+                && matches!(active_timeline, [TimelineItem::UserMessage { .. }, TimelineItem::AssistantTurn { id, .. }, ..] if id == turn)
+        });
 
         self.scheduled_toast_ids
             .retain(|id| toasts.iter().any(|t| t.id == *id));
@@ -421,6 +435,23 @@ impl Render for DesktopShell {
             |_, _| (false, None),
         );
         let workspace_visible = primary_mode == PrimaryMode::Workspace && !dock_review_expanded;
+        let rings_visible = workspace_visible && !overlays.covers_workspace();
+        self.session_rings.update(
+            active_thread_id.as_deref(),
+            workspace_visible && is_empty_thread,
+            first_prompt,
+            rings_visible && window.is_window_active() && !cx.reduce_motion(),
+        );
+        if overlays.welcome_open() {
+            self.welcome_rings.get_or_insert_with(RingArtwork::default);
+        } else {
+            self.welcome_rings = None;
+        }
+        let rings_height = if terminal_open {
+            px(106.0)
+        } else {
+            (window.viewport_size().height * 0.245).clamp(px(120.0), px(219.0))
+        };
         let member_strip = workspace_visible
             .then(|| crate::ui::room::render_member_strip(&self.app_state, &palette, window, cx))
             .flatten();
@@ -474,6 +505,14 @@ impl Render for DesktopShell {
                         cx.notify();
                     });
                 })
+                .children(self.session_rings.active().map(|artwork| {
+                    artwork.view(
+                        palette.text_primary,
+                        rings_height,
+                        rings_visible,
+                        !self.composer_input.read(cx).value().trim_start().is_empty(),
+                    )
+                }))
                 .child(render_empty_hero_header(&self.app_state, &palette, cx))
                 .child(render_composer(
                     &self.app_state,
@@ -535,6 +574,7 @@ impl Render for DesktopShell {
                     window,
                     cx,
                 ))
+                .children(self.session_rings.fading_view(palette.text_primary))
                 .child(render_composer(
                     &self.app_state,
                     &self.composer_input,

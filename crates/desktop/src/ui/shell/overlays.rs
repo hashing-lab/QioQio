@@ -49,6 +49,29 @@ pub(super) struct OverlayState {
 }
 
 impl OverlayState {
+    pub(super) fn welcome_open(&self) -> bool {
+        self.onboarding_open
+    }
+
+    pub(super) fn covers_workspace(&self) -> bool {
+        self.command_palette_open
+            || self.settings_open
+            || self.git_modal_open
+            || self.remote_ssh_modal_open
+            || self.remote_access_modal_open
+            || self.new_project_modal_open
+            || self.feedback_modal_open
+            || self.onboarding_open
+            || self.add_provider_open
+            || self.credential_scan_modal_open
+            || self.delete_confirm_modal.is_some()
+            || self.pending_large_asset_import.is_some()
+            || self.attachment_preview.is_some()
+            || self.room_member_modal.is_some()
+            || self.pending_agent_switch.is_some()
+            || self.pending_undo_confirm.is_some()
+    }
+
     pub(super) fn capture(store: &DesktopStore) -> Self {
         Self {
             command_palette_open: store.command_palette_open,
@@ -92,7 +115,7 @@ impl DesktopShell {
             remote_access_modal_open,
             new_project_modal_open,
             feedback_modal_open,
-            onboarding_open,
+            onboarding_open: _,
             add_provider_open,
             credential_scan_modal_open,
             delete_confirm_modal,
@@ -182,8 +205,8 @@ impl DesktopShell {
                     cx,
                 ))
             })
-            .when(onboarding_open, |this| {
-                this.child(render_welcome_view(&self.app_state, palette, window, cx))
+            .when_some(self.welcome_rings.as_ref(), |this, artwork| {
+                this.child(render_welcome_view(&self.app_state, palette, artwork, cx))
             })
             .when(add_provider_open, |this| {
                 this.child(render_provider_modal(

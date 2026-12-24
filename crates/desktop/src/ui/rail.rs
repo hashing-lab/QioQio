@@ -1,37 +1,20 @@
-use std::path::PathBuf;
-
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
+use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
-
-pub(crate) fn brand_logo_path() -> PathBuf {
-    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons/icon.png");
-    if local.exists() {
-        return local;
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(macos_dir) = exe.parent()
-    {
-        let bundle_res = macos_dir.join("../Resources/icon.png");
-        if bundle_res.exists() {
-            return bundle_res;
-        }
-    }
-    local
-}
 
 /// Calm 48px primary Icon Rail (single primary switcher — zero duplication in TitleBar).
 ///
-/// Top: official unredrawn QioQio Cat-Q mark + `Workspace` / `Resources` / `Integrations`.
+/// Top: QioQio double-ring mark + `Workspace` / `Resources` / `Integrations`.
 /// Bottom-pinned: `Settings`. Approvals stay in the TitleBar trigger + drawer + in-session HITL.
 pub fn render_primary_rail(
     app_state: &Entity<AppState>,
@@ -40,7 +23,6 @@ pub fn render_primary_rail(
     cx: &App,
 ) -> impl IntoElement {
     let active = app_state.read(cx).store.primary_mode;
-    let logo_path = brand_logo_path();
 
     let top_modes = [
         (PrimaryMode::Workspace, LucideIcon::SquareTerminal, "Workspace"),
@@ -144,7 +126,7 @@ pub fn render_primary_rail(
                             .h(px(30.0))
                             .rounded_md()
                             .overflow_hidden()
-                            .child(img(logo_path).size(px(30.0))),
+                            .child(render_brand_icon(BrandIcon::QioQio, px(30.0), palette)),
                     ),
             )
         })

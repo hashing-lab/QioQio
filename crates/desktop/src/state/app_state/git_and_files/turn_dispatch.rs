@@ -304,6 +304,9 @@ impl AppState {
         }
 
         let maybe_job = self.store.submit_composer_text(&raw_text);
+        if let Some((thread, turn, _)) = &maybe_job {
+            self.last_submitted_turn = Some((thread.clone(), turn.clone()));
+        }
         if matches!(trimmed.split_whitespace().next(), Some("/diff"))
             && self.store.right_dock_open
             && self.store.right_dock_tab == RightDockTab::Diff

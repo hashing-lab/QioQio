@@ -2,7 +2,10 @@ use super::*;
 
 impl AppState {
     pub fn new(store: DesktopStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            last_submitted_turn: None,
+        }
     }
 
     /// Confirms switching agents from an active session: creates a brand-new thread bound to the

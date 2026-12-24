@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AssetSource, Easing, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
     ParentElement as _, Pixels, Result,
@@ -29,8 +29,8 @@ const BRAND_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/icons/qioqio-wordmark.svg"),
     ),
     (
-        "brands/qioqio-cat-q.svg",
-        include_bytes!("../../assets/icons/qioqio-agent-icon.svg"),
+        "brands/qioqio-double-ring.svg",
+        include_bytes!("../../assets/icons/double-ring.svg"),
     ),
     (
         "brands/claude.svg",
@@ -183,7 +183,7 @@ impl BrandIcon {
     #[must_use]
     pub fn svg_path(self) -> Option<&'static str> {
         match self {
-            Self::QioQio => Some("brands/qioqio-cat-q.svg"),
+            Self::QioQio => Some("brands/qioqio-double-ring.svg"),
             Self::Claude => Some("brands/claude.svg"),
             Self::Anthropic => Some("brands/anthropic.svg"),
             Self::OpenAi => Some("brands/openai.svg"),
@@ -227,12 +227,19 @@ impl BrandIcon {
 /// Renders the horizontal `QioQio` vector wordmark SVG tinted with `palette.text_primary`
 /// (crisp ink on Cream/Light, crisp ivory/white on Midnight/Night).
 pub fn render_brand_wordmark(height_px: Pixels, palette: &DesktopPalette) -> AnyElement {
-    svg()
-        .path("brands/qioqio-wordmark.svg")
-        .w(height_px * 4.0)
-        .h(height_px)
+    h_flex()
+        .items_center()
+        .gap_1()
         .flex_shrink_0()
-        .text_color(palette.text_primary)
+        .child(render_brand_icon(BrandIcon::QioQio, height_px, palette))
+        .child(
+            svg()
+                .path("brands/qioqio-wordmark.svg")
+                .w(height_px * 4.0)
+                .h(height_px)
+                .flex_shrink_0()
+                .text_color(palette.text_primary),
+        )
         .into_any_element()
 }
 
@@ -253,8 +260,8 @@ pub fn render_brand_icon(brand: BrandIcon, size_px: Pixels, palette: &DesktopPal
 }
 
 /// Renders a compact (14–16px) Agent Runtime icon strictly by `AgentBackend`.
-/// For `AgentBackend::Native`, uses the monochrome Cat-Q silhouette SVG
-/// (`brands/qioqio-cat-q.svg`) tinted with `palette.text_primary` (crisp black on light
+/// For `AgentBackend::Native`, uses the monochrome double-ring SVG
+/// (`brands/qioqio-double-ring.svg`) tinted with `palette.text_primary` (crisp black on light
 /// themes, crisp white on dark themes) matching OpenAI/Codex monochrome agent styling.
 pub fn render_agent_runtime_icon(
     backend: AgentBackend,
@@ -612,7 +619,7 @@ mod tests {
             BrandIcon::for_agent_backend(AgentBackend::Native),
             BrandIcon::QioQio
         );
-        assert_eq!(BrandIcon::QioQio.svg_path(), Some("brands/qioqio-cat-q.svg"));
+        assert_eq!(BrandIcon::QioQio.svg_path(), Some("brands/qioqio-double-ring.svg"));
         let cream = DesktopPalette::qioqio_cream();
         let midnight = DesktopPalette::qioqio_midnight();
         assert_eq!(BrandIcon::QioQio.tint(&cream), cream.text_primary);

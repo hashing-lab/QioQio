@@ -16,6 +16,7 @@ pub mod feedback_modal;
 pub mod file_icons;
 pub mod file_tree_panel;
 pub mod git_modal;
+mod lens_rings;
 pub mod messages_timeline;
 pub mod modules_popup;
 pub mod motion;

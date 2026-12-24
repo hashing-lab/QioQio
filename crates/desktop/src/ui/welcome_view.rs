@@ -4,7 +4,7 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::i18n::{Locale, UiText, t, tr};
@@ -12,13 +12,14 @@ use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_brand_icon};
 use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
+use crate::ui::lens_rings::RingArtwork;
 
 /// Welcome & Setup view: clean left-label / right-content
 /// onboarding flow for Agents (incl. ACP Registry), Project Import, and Remote Daemon/Phone.
-pub fn render_welcome_view(
+pub(super) fn render_welcome_view(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    artwork: &RingArtwork,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -60,20 +61,30 @@ pub fn render_welcome_view(
                 .gap_5()
                 // Headline
                 .child(
-                    v_flex()
-                        .gap_1()
+                    h_flex()
+                        .justify_between()
+                        .gap_3()
                         .child(
-                            div()
-                                .text_size(palette.fs(22.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(t(locale, UiText::WelcomeTitle)),
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(22.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(t(locale, UiText::WelcomeTitle)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .text_color(palette.text_muted)
+                                        .child(t(locale, UiText::WelcomeSub)),
+                                ),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_muted)
-                                .child(t(locale, UiText::WelcomeSub)),
+                            div().w(px(88.0)).flex_shrink_0().child(
+                                artwork.view(palette.text_primary, px(78.0), true, false),
+                            ),
                         ),
                 )
                 // Row 1: Agents

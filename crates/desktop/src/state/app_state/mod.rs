@@ -896,6 +896,7 @@ pub struct AcpHarnessRoute {
 /// GPUI reactive entity wrapping [`DesktopStore`] and driving Tokio async mock tasks.
 pub struct AppState {
     pub store: DesktopStore,
+    pub(crate) last_submitted_turn: Option<(String, String)>,
 }
 
 
