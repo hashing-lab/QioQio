@@ -73,7 +73,7 @@ pub fn canonicalize_surface_with_aliases(raw: &str, primary_hosts: &[String]) ->
     if host.is_empty() {
         return norm;
     }
-    let host_l = host.to_ascii_lowercase();
+    let host_l = host.trim_matches(['[', ']']).to_ascii_lowercase();
     let Some(idx) = primary_hosts.iter().position(|h| h == &host_l) else {
         return norm;
     };
@@ -208,9 +208,9 @@ pub fn observe_tool_call(
 ) {
     let now_ms = shared.now_ms();
     let args_hash = fnv1a_hex(canonical_json_string(&call.arguments).as_bytes());
-    let _ = shared.update_action_fingerprint(&call.name, &args_hash);
     let snippet = bounded_utf8_prefix(&output.content, MAX_SNIPPET_BYTES);
     if !is_subagent {
+        let _ = shared.update_action_fingerprint(&call.name, &args_hash);
         let _ = shared.record_tool_error_fingerprint(&call.name, output.is_error, snippet);
     }
 
@@ -281,18 +281,20 @@ pub fn observe_tool_call(
             shared
                 .last_alerted_goal_rejection_streak
                 .store(0, std::sync::atomic::Ordering::Release);
-        } else if signals.goal_rejected_count > 0 {
+        } else if !is_subagent && signals.goal_rejected_count > 0 {
             state.record_goal_rejection(signals.goal_rejected_count);
         }
 
-        if has_non_transient_obs {
-            state.telemetry.consecutive_transient_errors = 0;
-            shared
-                .last_alerted_transient_streak
-                .store(0, std::sync::atomic::Ordering::Release);
-        } else if has_transient_obs {
-            state.telemetry.consecutive_transient_errors =
-                state.telemetry.consecutive_transient_errors.saturating_add(1);
+        if !is_subagent {
+            if has_non_transient_obs {
+                state.telemetry.consecutive_transient_errors = 0;
+                shared
+                    .last_alerted_transient_streak
+                    .store(0, std::sync::atomic::Ordering::Release);
+            } else if has_transient_obs {
+                state.telemetry.consecutive_transient_errors =
+                    state.telemetry.consecutive_transient_errors.saturating_add(1);
+            }
         }
 
         if state.telemetry.progress_epoch == prev_epoch {
@@ -320,7 +322,10 @@ fn extract_generic_tool_signals(call: &ToolCallSpec, output: &ToolOutput, signal
     if output.is_error {
         return;
     }
-    if matches!(call.name.as_str(), "write" | "apply_patch" | "hashline_edit")
+    if matches!(
+        call.name.as_str(),
+        "write" | "edit" | "apply_patch" | "hashline_edit"
+    )
         && let Some(path) = str_field(&call.arguments, &["path", "file_path"])
     {
         signals.verified_assets.push(format!("artifact:{path}"));

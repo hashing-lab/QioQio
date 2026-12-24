@@ -307,8 +307,10 @@ impl HarnessPlugin for RadixControlPlugin {
                 } else if restarted_prior {
                     state.telemetry.requeue_count = state.telemetry.requeue_count.saturating_add(1);
                 }
-                let env_epoch_changed = env_epoch.is_some() && prev_env_epoch != env_epoch;
-                if restarted_prior || env_epoch_changed {
+                let same_env_epoch = env_epoch.is_some() && prev_env_epoch == env_epoch;
+                let env_epoch_changed =
+                    env_epoch.is_some() && prev_env_epoch.is_some() && prev_env_epoch != env_epoch;
+                if env_epoch_changed || (restarted_prior && !same_env_epoch) {
                     state.mark_ephemeral_identities_stale();
                 }
                 // Always reset per-container session clock & stage when resuming from disk

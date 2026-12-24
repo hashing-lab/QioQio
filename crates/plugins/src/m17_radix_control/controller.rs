@@ -287,7 +287,18 @@ fn build_stage2_notice(shared: &RadixSharedState) -> String {
 
 fn append_primary_alias_note(out: &mut String, primary_hosts: &[String]) {
     if !primary_hosts.is_empty() && out.contains("://primary") {
-        let _ = write!(out, "\n(alias: primary={})", primary_hosts[0]);
+        let aliases: Vec<String> = primary_hosts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                if i == 0 {
+                    format!("primary={h}")
+                } else {
+                    format!("primary-{i}={h}")
+                }
+            })
+            .collect();
+        let _ = write!(out, "\n(alias: {})", aliases.join(", "));
     }
 }
 
@@ -354,7 +365,11 @@ pub async fn handle_on_stop(
             .iter()
             .filter(|e| {
                 e.status == FrontierStatus::Reopened
-                    || (e.status == FrontierStatus::Unexplored && e.priority >= 70)
+                    || (e.status == FrontierStatus::Unexplored
+                        && e.priority >= 70
+                        && !(e.last_outcome_class
+                            == Some(super::state::OutcomeClass::TransientError)
+                            && e.attempts >= 3))
             })
             .collect();
         if candidates.is_empty() {

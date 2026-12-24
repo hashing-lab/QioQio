@@ -190,7 +190,10 @@ impl RadixState {
     pub fn set_primary_hosts(&mut self, hosts: Vec<String>) {
         let mut deduped = Vec::new();
         for raw in hosts {
-            let clean = raw.trim().to_ascii_lowercase();
+            let clean = raw
+                .trim()
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
             if !clean.is_empty() && !deduped.iter().any(|h| h == &clean) {
                 deduped.push(clean);
             }
@@ -388,14 +391,19 @@ impl RadixState {
         if obs.condition.is_empty() { obs.condition = "default".to_owned(); }
         if obs.surface.is_empty() { return false; }
 
-        // Adaptive intermediary/filter detection: if the same (surface, identity) previously
-        // succeeded (2xx/3xx) and now returns 403/AccessDenied, classify as BlockedByFilter
-        // rather than missing authorization.
+        // Adaptive intermediary/filter detection: if the same (surface, identity, condition)
+        // previously succeeded (or was already filter-blocked) and now returns 403 (not 401),
+        // classify as BlockedByFilter rather than missing authorization.
         if obs.outcome_class == OutcomeClass::AccessDenied
+            && obs.outcome_code != Some(401)
             && self.observations.iter().any(|o| {
                 o.surface == obs.surface
                     && o.identity == obs.identity
-                    && o.outcome_class == OutcomeClass::Success
+                    && o.condition == obs.condition
+                    && matches!(
+                        o.outcome_class,
+                        OutcomeClass::Success | OutcomeClass::BlockedByFilter
+                    )
             })
         {
             obs.outcome_class = OutcomeClass::BlockedByFilter;
@@ -435,7 +443,13 @@ impl RadixState {
                 || e.condition == auth_cond
                 || matches!(
                     e.condition.as_str(),
-                    "default" | "semantic" | "reopen:semantic" | "reopen:reauth" | "service:endpoint" | "evidence"
+                    "default"
+                        | "semantic"
+                        | "reopen:semantic"
+                        | "reopen:reauth"
+                        | "bypass:filter"
+                        | "service:endpoint"
+                        | "evidence"
                 );
             if e.surface == obs.surface && cond_matches {
                 matched = true;

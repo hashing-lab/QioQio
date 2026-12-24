@@ -1485,3 +1485,261 @@ async fn primary_host_alias_and_ephemeral_stale_identities_survive_container_res
         );
     });
 }
+
+#[tokio::test]
+async fn p1_p2_review_regressions_filter_closure_same_epoch_ipv6_subagent_and_stop_cap() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path.clone()),
+        target_goals: 2,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(
+        dir.path(),
+        BTreeMap::from([
+            ("QIOQIO_RADIX_PRIMARY_HOSTS".into(), "fd00::1,10.201.0.10".into()),
+            ("QIOQIO_RADIX_ENV_EPOCH".into(), "epoch-same".into()),
+        ]),
+    );
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // P2 #7: IPv6 bracketed primary host aliases cleanly to `primary`.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i http://[fd00::1]:8080/items"}),
+        "HTTP/1.1 200 OK\r\nSet-Cookie: live=sess-abcdef12; Path=/\r\n\r\nok",
+        false,
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        assert!(s.observations.iter().any(|o| o.surface == "http://primary:8080/items"));
+    });
+
+    // P1 #2: Cross-method POST 403 and same-method 401 MUST stay AccessDenied (not BlockedByFilter).
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i -X POST http://[fd00::1]:8080/items -d x=1"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\nadmin required",
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i http://[fd00::1]:8080/items"}),
+        "HTTP/1.1 401 Unauthorized\r\n\r\nlogin required",
+        false,
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        assert!(s.observations.iter().any(|o| {
+            o.surface == "http://primary:8080/items"
+                && o.condition == "method:POST"
+                && o.outcome_class == OutcomeClass::AccessDenied
+        }));
+        assert!(s.observations.iter().any(|o| {
+            o.surface == "http://primary:8080/items"
+                && o.condition == "method:GET"
+                && o.outcome_class == OutcomeClass::AccessDenied
+        }));
+    });
+
+    // P1 #1 & P1 #2: Same-method 200 -> 403 promotes to BlockedByFilter; 2nd consecutive 403 stays
+    // BlockedByFilter without epoch flip-flop; subsequent 200 closes `bypass:filter` to Explored!
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i http://[fd00::1]:8080/waf"}),
+        "HTTP/1.1 200 OK\r\n\r\nnormal",
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i 'http://[fd00::1]:8080/waf?x=union'"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\nWAF",
+        false,
+    )
+    .await;
+    let epoch_after_waf1 = plugin.shared_state().read_state(|s| s.telemetry.progress_epoch);
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i 'http://[fd00::1]:8080/waf?x=select'"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\nWAF",
+        false,
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        assert_eq!(
+            s.telemetry.progress_epoch, epoch_after_waf1,
+            "2nd consecutive WAF 403 must stay BlockedByFilter without epoch flip-flop"
+        );
+        assert!(s.observations.iter().any(|o| {
+            o.surface == "http://primary:8080/waf"
+                && o.outcome_class == OutcomeClass::BlockedByFilter
+        }));
+    });
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -i 'http://[fd00::1]:8080/waf?x=bypassed'"}),
+        "HTTP/1.1 200 OK\r\n\r\nbypassed",
+        false,
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        let bf = s
+            .frontier
+            .iter()
+            .find(|e| e.surface == "http://primary:8080/waf" && e.condition == "bypass:filter")
+            .unwrap();
+        assert_eq!(
+            bf.status,
+            FrontierStatus::Explored,
+            "bypass:filter must close to Explored once bypassed"
+        );
+    });
+
+    // P2 #5: Subagent rejected submit & transient errors must not pollute leader streaks.
+    let sub = plugin.clone_for_subagent();
+    for _ in 0..3 {
+        call_wrap(
+            &sub,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": "tsec-submit 'flag{sub_bad}'"}),
+            r#"{"correct": false, "correct_flag_count": 0, "all_solved": false}"#,
+            false,
+        )
+        .await;
+        call_wrap(
+            &sub,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": "curl -i http://10.201.0.10:8080/flaky"}),
+            "HTTP/1.1 503 Service Unavailable\r\n\r\nerr",
+            false,
+        )
+        .await;
+    }
+    plugin.shared_state().read_state(|s| {
+        assert_eq!(s.telemetry.consecutive_goal_rejections, 0);
+        assert_eq!(s.telemetry.consecutive_transient_errors, 0);
+    });
+
+    // P2 #8: `edit` tool registers `replayer:` asset; persistently-500 route after 3 attempts
+    // stays Unexplored in state yet does not trap `on_stop`.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "edit",
+        json!({"path": "repro_chain.py"}),
+        "edited",
+        false,
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        assert!(s.verified_assets.iter().any(|a| a == "replayer:repro_chain.py"));
+    });
+
+    // P1 #4: Same-container warm restart with IDENTICAL env_epoch keeps live cookie non-stale.
+    let plugin_warm = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        target_goals: 2,
+        ..Default::default()
+    });
+    let ctx_w = make_plugin_ctx(dir.path());
+    let mut start_w = make_start_ctx(
+        dir.path(),
+        BTreeMap::from([
+            ("QIOQIO_RADIX_PRIMARY_HOSTS".into(), "fd00::1,10.201.0.10".into()),
+            ("QIOQIO_RADIX_ENV_EPOCH".into(), "epoch-same".into()),
+            ("QIOQIO_RADIX_REQUEUE_COUNT".into(), "0".into()),
+        ]),
+    );
+    plugin_warm.before_agent(&ctx_w, &mut start_w).await.unwrap();
+    plugin_warm.shared_state().read_state(|s| {
+        let live_cookie = s
+            .identities
+            .iter()
+            .find(|i| i.id.starts_with("cookie:live:"))
+            .unwrap();
+        assert!(
+            !live_cookie.stale,
+            "same-container warm restart with unchanged env_epoch must keep ephemeral cookie active"
+        );
+    });
+
+    // Verify P2 #8 stop-gate exclusion for >=3-attempt TransientError Unexplored entry.
+    let plugin_stop = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        target_goals: 1,
+        ..Default::default()
+    });
+    let ctx_s = make_plugin_ctx(dir.path());
+    let mut start_s = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin_stop.before_agent(&ctx_s, &mut start_s).await.unwrap();
+    let tctx_s = make_tool_ctx(&ctx_s, BTreeMap::new());
+    plugin_stop.shared_state().write_state(|s| {
+        s.upsert_frontier("http://10.0.0.5/broken500", "method:GET", 85, 1_000);
+    });
+    for _ in 0..3 {
+        call_wrap(
+            &plugin_stop,
+            &ctx_s,
+            &tctx_s,
+            "bash_pty",
+            json!({"command": "curl -i http://10.0.0.5/broken500"}),
+            "HTTP/1.1 500 Internal Server Error\r\n\r\ncrash",
+            false,
+        )
+        .await;
+    }
+    let stop_ctx = StopContext {
+        stop_retry_count: 0,
+        max_stop_retries: 3,
+        last_response: None,
+        last_head_event_id: None,
+        work_dir: dir.path().to_path_buf(),
+        diagnostics: Vec::new(),
+    };
+    assert_eq!(
+        plugin_stop.on_stop(&ctx_s, &stop_ctx).await.unwrap(),
+        HookDecision::Continue,
+        "persistently-500 Unexplored entry with attempts >= 3 must not burn stop retries"
+    );
+    plugin_stop.shared_state().read_state(|s| {
+        let entry = s
+            .frontier
+            .iter()
+            .find(|e| e.surface == "http://10.0.0.5/broken500")
+            .unwrap();
+        assert_eq!(entry.status, FrontierStatus::Unexplored);
+    });
+}

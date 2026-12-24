@@ -224,7 +224,10 @@ pub fn extract_cyber_signals(
 
     let _ = tool_name;
     if !is_error
-        && matches!(tool_name, "write" | "apply_patch" | "hashline_edit")
+        && matches!(
+            tool_name,
+            "write" | "edit" | "apply_patch" | "hashline_edit"
+        )
         && let Some(path) = ["path", "file_path"]
             .iter()
             .find_map(|k| args.get(*k).and_then(Value::as_str))

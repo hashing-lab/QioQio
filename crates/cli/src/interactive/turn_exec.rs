@@ -25,7 +25,6 @@ use crate::interactive::stream_session::{ObservedSession, SessionObservation};
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{EventEnrichingSession, SecretRedactor};
 use crate::progress::ProgressReporter;
-use crate::wiring::exec_run::engine_config_for_profile;
 use crate::wiring::llm::RoleLlmWithGuard;
 use crate::wiring::{
     build_acp_executor, build_generic_cli_executor, build_llm_for_role,
@@ -384,7 +383,8 @@ fn build_native_role_executor(rt: &TurnRuntime, role: &str) -> Result<Arc<dyn Ag
         if let (Some(plugins), Some(tool_registry)) =
             (&rt.base_ctx.plugin_manager, &rt.base_ctx.tool_registry)
         {
-            let engine_config = engine_config_for_profile(&rt.profile);
+            let engine_config =
+                crate::policy::telemetry::effective_engine_config_for_profile(&rt.profile, None);
             let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(
                 crate::policy::SafetyObservingDispatcher::new(
                     Arc::new(qioqio_tools::ToolScheduler::new()),
