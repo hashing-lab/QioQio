@@ -98,6 +98,8 @@ const POLL_TICK_MS: u64 = 25;
 const EXPLICIT_BG_SETTLE_MS: u64 = 150;
 const READER_DRAIN_TIMEOUT_MS: u64 = 200;
 const MAX_RETAINED_FINISHED_BG_JOBS: usize = 8;
+const MAX_GLOBAL_FINISHED_BG_JOBS: usize = 24;
+const FINISHED_BG_TTL_MS: u64 = 600_000;
 
 /// Scenario-configurable parameters governing `bash_pty` auto-detach behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,26 +141,30 @@ pub enum BashRunOrDetach {
     },
 }
 
-pub(super) fn should_strip_secret_env_key(key: &str) -> bool {
-    let u = key.to_ascii_uppercase();
-    let is_runner_llm_secret = (u.starts_with("QIOQIO_") || u.starts_with("TSEC_"))
-        && (u.contains("_LLM_") || u.contains("_COUNCIL_"))
-        && (u.ends_with("_KEY") || u.ends_with("_KEYS"));
-    is_runner_llm_secret
-        || matches!(
-            u.as_str(),
-            "ANTHROPIC_API_KEY"
-                | "ANTHROPIC_AUTH_TOKEN"
-                | "OPENAI_API_KEY"
-                | "DEEPSEEK_API_KEY"
-                | "GEMINI_API_KEY"
-                | "GOOGLE_API_KEY"
-                | "OPENROUTER_API_KEY"
-                | "OPEN_ROUTER_API_KEY"
-                | "GROQ_API_KEY"
-                | "TSEC_TOKEN"
-                | "BENCHMARK_TOKEN"
-        )
+pub(super) use qioqio_sandbox::should_strip_secret_env_key;
+
+/// Validates caller-supplied `env` overrides on `bash_pty` and `mux_session`, rejecting
+/// malformed keys and harness/benchmark control prefixes (`QIOQIO_*`, `TSEC_*`, `BENCHMARK_*`)
+/// while permitting legitimate debugging/tunnel variables (`LD_PRELOAD`, `HTTP_PROXY`, etc.).
+pub fn validate_tool_env_overrides(tool: &str, env: &BTreeMap<String, String>) -> ToolsResult<()> {
+    for (k, v) in env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            return Err(ToolError::InvalidInput {
+                tool: tool.to_owned(),
+                message: format!("invalid environment variable entry '{k}'"),
+            });
+        }
+        let u = k.to_ascii_uppercase();
+        if u.starts_with("QIOQIO_") || u.starts_with("TSEC_") || u.starts_with("BENCHMARK_") {
+            return Err(ToolError::InvalidInput {
+                tool: tool.to_owned(),
+                message: format!(
+                    "overriding harness/runtime control variable '{k}' via tool env is forbidden"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn build_sanitized_bash_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -193,7 +199,9 @@ impl MuxSessionManager {
         let mut active_bg = 0usize;
         {
             let mut sessions = self.builtin_sessions.lock().await;
-            for sess in sessions.values_mut() {
+            let mut stale_finished: Vec<(u64, String)> = Vec::new();
+            let mut expired_finished_ids: Vec<String> = Vec::new();
+            for (id, sess) in sessions.iter_mut() {
                 if !sess.is_auto_background {
                     continue;
                 }
@@ -213,6 +221,23 @@ impl MuxSessionManager {
                     {
                         active_bg += 1;
                     }
+                } else {
+                    let fin_ts = sess.finished_at_ms.unwrap_or(sess.info.created_at_ms);
+                    if now.saturating_sub(fin_ts) >= FINISHED_BG_TTL_MS {
+                        expired_finished_ids.push(id.clone());
+                    } else {
+                        stale_finished.push((fin_ts, id.clone()));
+                    }
+                }
+            }
+            for id in expired_finished_ids {
+                sessions.remove(&id);
+            }
+            if stale_finished.len() > MAX_GLOBAL_FINISHED_BG_JOBS {
+                stale_finished.sort_by_key(|(ts, _)| *ts);
+                let drop_n = stale_finished.len() - MAX_GLOBAL_FINISHED_BG_JOBS;
+                for (_, id) in stale_finished.into_iter().take(drop_n) {
+                    sessions.remove(&id);
                 }
             }
         }
@@ -296,33 +321,40 @@ impl MuxSessionManager {
             true,
         )?;
 
-        let detach_deadline_ms: Option<u64> = if explicit_background {
+        let mut detach_deadline_ms: Option<u64> = if explicit_background {
             Some(EXPLICIT_BG_SETTLE_MS.min(timeout_ms))
-        } else if detach_cfg.sync_detach_ms > 0 && active_bg < max_bg {
-            Some(detach_cfg.sync_detach_ms.min(timeout_ms))
+        } else if detach_cfg.sync_detach_ms > 0
+            && timeout_ms > detach_cfg.sync_detach_ms
+            && active_bg < max_bg
+        {
+            Some(detach_cfg.sync_detach_ms)
         } else {
             None
         };
 
         loop {
             if !sess.check_alive() {
-                let tasks = std::mem::take(&mut sess.reader_tasks);
+                let mut tasks = std::mem::take(&mut sess.reader_tasks);
                 let _ = tokio::time::timeout(
                     Duration::from_millis(READER_DRAIN_TIMEOUT_MS),
                     async {
-                        for task in tasks {
+                        for task in &mut tasks {
                             let _ = task.await;
                         }
                     },
                 )
                 .await;
+                for task in tasks {
+                    task.abort();
+                }
                 let (output, truncated) = sess
                     .output
                     .lock()
                     .map(|g| g.raw_text_capped(max_output_bytes))
                     .unwrap_or_else(|_| (String::new(), false));
                 let exit_code = sess.exit_code.unwrap_or(0);
-                sess.kill().await;
+                sess.writer = None;
+                drop(sess);
                 return Ok(BashRunOrDetach::Completed {
                     exit_code,
                     output,
@@ -351,32 +383,72 @@ impl MuxSessionManager {
             }
 
             let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if !explicit_background && elapsed_ms >= timeout_ms {
+                let (output, truncated) = sess
+                    .output
+                    .lock()
+                    .map(|g| g.raw_text_capped(max_output_bytes))
+                    .unwrap_or_else(|_| (String::new(), false));
+                sess.kill().await;
+                return Ok(BashRunOrDetach::Completed {
+                    exit_code: 124,
+                    output,
+                    duration_ms: elapsed_ms,
+                    truncated,
+                    timed_out: true,
+                    cancelled: false,
+                });
+            }
+
             if let Some(soft_ms) = detach_deadline_ms
                 && elapsed_ms >= soft_ms
             {
-                let initial_output = sess
-                    .output
-                    .lock()
-                    .map(|g| g.raw_text_capped(max_output_bytes.min(8_192)).0)
-                    .unwrap_or_default();
-                let wall_cap = detach_cfg
-                    .background_job_max_wall_secs
-                    .max(timeout_ms.div_ceil(1000))
-                    .max(30);
-                sess.is_auto_background = true;
-                sess.max_wall_secs = Some(wall_cap);
-                sess.done_notified = false;
-                sess.owner_session = owner_session.map(str::to_owned);
-                {
-                    let mut sessions = self.builtin_sessions.lock().await;
-                    sessions.insert(session_id.clone(), sess);
+                let mut cur_active = 0usize;
+                let mut sessions = self.builtin_sessions.lock().await;
+                for existing in sessions.values_mut() {
+                    if existing.is_auto_background
+                        && existing.check_alive()
+                        && owner_session
+                            .is_none_or(|o| existing.owner_session.as_deref() == Some(o))
+                    {
+                        cur_active += 1;
+                    }
                 }
-                return Ok(BashRunOrDetach::Detached {
-                    session_id,
-                    initial_output,
-                    elapsed_ms,
-                    explicit_background,
-                });
+                if cur_active < max_bg {
+                    let initial_output = sess
+                        .output
+                        .lock()
+                        .map(|g| g.raw_text_tail_capped(max_output_bytes.min(8_192)).0)
+                        .unwrap_or_default();
+                    let wall_cap = detach_cfg
+                        .background_job_max_wall_secs
+                        .max(timeout_ms.div_ceil(1000))
+                        .max(30);
+                    sess.is_auto_background = true;
+                    sess.max_wall_secs = Some(wall_cap);
+                    sess.done_notified = false;
+                    sess.owner_session = owner_session.map(str::to_owned);
+                    sessions.insert(session_id.clone(), sess);
+                    drop(sessions);
+                    return Ok(BashRunOrDetach::Detached {
+                        session_id,
+                        initial_output,
+                        elapsed_ms,
+                        explicit_background,
+                    });
+                }
+                drop(sessions);
+                if explicit_background {
+                    sess.kill().await;
+                    return Err(ToolError::Conflict {
+                        tool: "bash_pty".to_owned(),
+                        message: format!(
+                            "background job limit reached ({cur_active}/{max_bg} running); inspect or kill an existing bg_* session via mux_session first"
+                        ),
+                    });
+                }
+                // Quota filled concurrently during sync wait; continue waiting synchronously up to `timeout_ms`.
+                detach_deadline_ms = None;
             }
 
             if elapsed_ms >= timeout_ms {
@@ -513,9 +585,22 @@ mod secret_env_tests {
             "QIOQIO_DEEP_REPLAN_LLM_KEY",
             "QIOQIO_COUNCIL_1_LLM_KEY",
             "QIOQIO_COUNCIL_2_LLM_KEYS",
+            "QIOQIO_SEARCH_BIGMODEL_API_KEY",
+            "QIOQIO_SEARCH_DEEPSEEK_API_KEY",
+            "QIOQIO_GATEWAY_TOKEN",
+            "QIOQIO_DAEMON_TOKEN",
+            "QIOQIO_TURN_SECRET",
+            "QIOQIO_KEYCHAIN_FILE",
             "TSEC_SUPERVISOR_LLM_KEYS",
+            "TSEC_MCP_BRIDGE_TOKEN",
             "TSEC_TOKEN",
+            "BENCHMARK_TOKEN",
             "ANTHROPIC_API_KEY",
+            "BIGMODEL_API_KEY",
+            "ZHIPU_API_KEY",
+            "TAVILY_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
         ] {
             assert!(
                 should_strip_secret_env_key(secret),
@@ -527,6 +612,12 @@ mod secret_env_tests {
             "QIOQIO_ARTIFACTS_DIR",
             "QIOQIO_FRONTIER_SINK",
             "QIOQIO_LLM_MODEL",
+            "TSEC_LOCAL_SUBMIT_NONCE",
+            "TSEC_LOCAL_SUBMIT_URL",
+            "TSEC_CURRENT_ROUND",
+            "TSEC_OFFLINE",
+            "LD_PRELOAD",
+            "HTTP_PROXY",
             "TMPDIR",
             "PATH",
         ] {

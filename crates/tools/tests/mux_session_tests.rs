@@ -664,3 +664,344 @@ async fn test_background_running_projection_dedups_until_tail_change_or_done() {
 
     mgr.cleanup_all().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_pty_short_timeout_respects_hard_timeout_without_detaching() {
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(
+            Arc::clone(&mgr),
+            AutoDetachConfig {
+                sync_detach_ms: 500,
+                max_background_jobs: 2,
+                background_job_max_wall_secs: 30,
+            },
+        );
+    let ctx = test_ctx(ws.path());
+
+    let out = bash
+        .execute(json!({"command": "sleep 5", "timeout_ms": 150}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(out.metadata["timed_out"], json!(true));
+    assert_eq!(out.metadata["exit_code"], json!(124));
+    assert!(!out.metadata.contains_key("auto_detached"));
+    assert!(
+        mgr.list_sessions().await.unwrap().is_empty(),
+        "short hard-timeout command must not leak a detached bg_* session"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mux_session_tool_enforces_owner_session_isolation() {
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(
+            Arc::clone(&mgr),
+            AutoDetachConfig {
+                sync_detach_ms: 200,
+                max_background_jobs: 2,
+                background_job_max_wall_secs: 30,
+            },
+        );
+    let mux_tool = MuxSessionTool::new(Arc::clone(&mgr));
+
+    let ctx_a = ToolContext::new(SessionId::new(), AgentId::from_string("owner-a"), ws.path().to_path_buf());
+    let ctx_b = ToolContext::new(SessionId::new(), AgentId::from_string("owner-b"), ws.path().to_path_buf());
+
+    mux_tool
+        .execute(
+            json!({"action": "new_session", "session_id": "priv_a", "command": "sh"}),
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+    let bg_a = bash
+        .execute(json!({"command": "sleep 30", "background": true}), &ctx_a)
+        .await
+        .unwrap();
+    let sid_a = bg_a.metadata["mux_session_id"].as_str().unwrap().to_owned();
+
+    // Owner B cannot list, read, write, wait on, or kill Owner A's sessions.
+    let list_b = mux_tool
+        .execute(json!({"action": "list_sessions"}), &ctx_b)
+        .await
+        .unwrap();
+    assert_eq!(list_b.metadata["count"], json!(0));
+    assert!(!list_b.content.contains("priv_a"));
+    assert!(!list_b.content.contains(&sid_a));
+
+    for target in ["priv_a", sid_a.as_str()] {
+        assert!(
+            mux_tool
+                .execute(json!({"action": "capture_pane", "session_id": target}), &ctx_b)
+                .await
+                .is_err(),
+            "ctx_b must not capture_pane {target}"
+        );
+        assert!(
+            mux_tool
+                .execute(
+                    json!({"action": "send_keys", "session_id": target, "keys": "echo pwn"}),
+                    &ctx_b,
+                )
+                .await
+                .is_err(),
+            "ctx_b must not send_keys to {target}"
+        );
+        assert!(
+            mux_tool
+                .execute(
+                    json!({"action": "wait_for", "session_id": target, "pattern": ".*", "timeout_ms": 500}),
+                    &ctx_b,
+                )
+                .await
+                .is_err(),
+            "ctx_b must not wait_for {target}"
+        );
+        assert!(
+            mux_tool
+                .execute(json!({"action": "kill_session", "session_id": target}), &ctx_b)
+                .await
+                .is_err(),
+            "ctx_b must not kill_session {target}"
+        );
+    }
+
+    // Owner A still sees and can kill both sessions cleanly.
+    let list_a = mux_tool
+        .execute(json!({"action": "list_sessions"}), &ctx_a)
+        .await
+        .unwrap();
+    assert_eq!(list_a.metadata["count"], json!(2));
+    mux_tool
+        .execute(json!({"action": "kill_session", "session_id": "priv_a"}), &ctx_a)
+        .await
+        .unwrap();
+    mux_tool
+        .execute(json!({"action": "kill_session", "session_id": sid_a}), &ctx_a)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn env_sanitization_strips_secrets_blocks_control_overrides_and_preserves_tsec_and_debug_vars()
+{
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(
+            Arc::clone(&mgr),
+            AutoDetachConfig {
+                sync_detach_ms: 2_000,
+                max_background_jobs: 2,
+                background_job_max_wall_secs: 30,
+            },
+        );
+    let mux_tool = MuxSessionTool::new(Arc::clone(&mgr));
+
+    let mut ctx = test_ctx(ws.path());
+    ctx.env
+        .insert("TSEC_LOCAL_SUBMIT_NONCE".to_owned(), "nonce_ok_123".to_owned());
+    ctx.env
+        .insert("QIOQIO_LLM_KEY".to_owned(), "sk-secret-must-strip".to_owned());
+    ctx.env
+        .insert("BIGMODEL_API_KEY".to_owned(), "zhipu-secret-must-strip".to_owned());
+
+    // Control env overrides are rejected on both bash_pty and mux_session.
+    for (k, v) in [("QIOQIO_LLM_MODEL", "evil"), ("TSEC_TOKEN", "evil")] {
+        assert!(
+            bash.execute(json!({"command": "true", "env": {k: v}}), &ctx)
+                .await
+                .is_err(),
+            "bash_pty must reject control env override {k}"
+        );
+        assert!(
+            mux_tool
+                .execute(
+                    json!({"action": "new_session", "session_id": "bad_env", "command": "sh", "env": {k: v}}),
+                    &ctx,
+                )
+                .await
+                .is_err(),
+            "mux_session must reject control env override {k}"
+        );
+    }
+
+    // Legitimate debugging/proxy overrides remain allowed; TSEC submit nonce survives while API keys are stripped.
+    let out = bash
+        .execute(
+            json!({
+                "command": "printf 'NONCE=%s|KEY=%s|BIG=%s|PROXY=%s|DBG=%s' \"$TSEC_LOCAL_SUBMIT_NONCE\" \"$QIOQIO_LLM_KEY\" \"$BIGMODEL_API_KEY\" \"$HTTP_PROXY\" \"$APP_DEBUG\"",
+                "env": {
+                    "HTTP_PROXY": "http://127.0.0.1:8080",
+                    "LD_PRELOAD": "",
+                    "APP_DEBUG": "1"
+                }
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.content
+            .contains("NONCE=nonce_ok_123|KEY=|BIG=|PROXY=http://127.0.0.1:8080|DBG=1"),
+        "unexpected sanitized env output: {}",
+        out.content
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn carriage_return_progress_and_large_banner_preserve_tail_on_detach() {
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(
+            Arc::clone(&mgr),
+            AutoDetachConfig {
+                sync_detach_ms: 250,
+                max_background_jobs: 2,
+                background_job_max_wall_secs: 30,
+            },
+        );
+    let ctx = test_ctx(ws.path());
+
+    // Emit > 9 KiB banner followed by carriage-return progress frames, then stay alive past detach.
+    let detached = bash
+        .execute(
+            json!({
+                "command": "printf '%09500d\\n' 0; printf 'progress 1%%\\rprogress 99%%'; sleep 1.2",
+                "timeout_ms": 10000
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(detached.metadata["auto_detached"], json!(true));
+    assert!(
+        detached.content.contains("progress 99%"),
+        "detach initial_output must preserve tail past 8 KiB banner, got tail: {:?}",
+        &detached.content[detached.content.len().saturating_sub(200)..]
+    );
+
+    let proj = mgr
+        .background_status_projection_for_session(Some(ctx.session_id.as_str()))
+        .await
+        .expect("running bg projection");
+    assert!(
+        proj.contains("last=\"progress 99%\""),
+        "last_non_empty_line must reflect latest \\r progress frame, got: {proj}"
+    );
+
+    mgr.cleanup_all().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wait_for_fast_fails_when_builtin_session_exits_early() {
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let mux_tool = MuxSessionTool::new(Arc::clone(&mgr));
+    let ctx = test_ctx(ws.path());
+
+    // 1. Pattern never appears and child exits quickly -> wait_for fails fast (< 2s) instead of waiting 10s.
+    mux_tool
+        .execute(
+            json!({"action": "new_session", "session_id": "early_exit", "command": "sh -c 'echo EARLY_LINE; exit 7'"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let err = mux_tool
+        .execute(
+            json!({"action": "wait_for", "session_id": "early_exit", "pattern": "NEVER_MATCHES", "timeout_ms": 10000}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "wait_for should fail fast when session exits, took {elapsed:?}"
+    );
+    assert!(
+        err.to_string().contains("exited") && err.to_string().contains("7"),
+        "expected exit code diagnostic, got: {err}"
+    );
+
+    // 2. Pattern printed right before exit must still match successfully!
+    mux_tool
+        .execute(
+            json!({"action": "new_session", "session_id": "fast_hit", "command": "sh -c 'echo FAST_HIT_OK; exit 0'"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let hit = mux_tool
+        .execute(
+            json!({"action": "wait_for", "session_id": "fast_hit", "pattern": "FAST_HIT_OK", "timeout_ms": 5000}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hit.metadata["matched"], json!(true));
+    assert!(hit.content.contains("FAST_HIT_OK"), "got: {}", hit.content);
+
+    mgr.cleanup_all().await.unwrap();
+}

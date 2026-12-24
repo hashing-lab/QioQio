@@ -55,9 +55,11 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 3. **Truthful Accounting & Capabilities**: Separate single-request `last_input_tokens`, turn-total `last_turn_input_tokens`, owner `active_context_tokens_est` (live `ServerFrame::StatusUpdate`), and `Unknown` (`None`) windows (v5 migration clears legacy v3 placeholders preserving `timeline_items`); advertise compaction as `Supported | Unsupported | ProbeFailed | Unknown`.
 4. **Persistence-Verified Commit**: Reject compaction during active turns, queue Desktop turns during `compaction_in_flight`, and roll back uncommitted UI state on DB failure. Legacy pre-`a085b06` embedded-history `UserInput` records are preserved verbatim; Unified Daemon (`qioqiod`) restart recovery remains a tracked follow-up.
 
-## Review & Edge-Case Policy
-- Keep security/policy guards (`m10_safety_guard/`, `policy/`, `acp.rs`) practical and aligned with stated requirements.
-- Do NOT iterate on exotic adversarial lexing, URI-chaining, or micro-edge-case bypasses (e.g. multi-round Challenger loops) once core functional & safety tests pass; lock the current boundary and advance to remaining milestones.
+## Review, SKILL Stability & Edge-Case Policy
+- **Review Focus (Underlying Mechanisms First)**: Prioritize verifying core runtime mechanics for broken links, privilege/isolation bypasses, secret leaks, resource/FD/orphan leaks, timeout/boundary inversions, and permanent deadlocks (e.g. `bash_pty` auto-detach, `mux_session`, lease/session lifecycle).
+- **SKILL Stability (Keep SKILL, Stop Endless Tweaking)**: Retain `skills/` playbooks for fast route discovery, but relax fragile hard-block regex fences in favor of runtime self-healing (`Auto-Detach`/tool guardrails) and keep only objective facts, interface contracts, and simple wide-trigger imprints bounded by engine caps (`decay_turns: 1`, `max_active_imprints_per_turn`).
+- **Incremental Knowledge Only**: Do NOT tweak main `SKILL.md` / imprint regexes from static speculation; modify main skills only on verified live-run blockers or interface changes, and append new domain lessons exclusively to additive offline KB indices or on-demand `references/*.md` appendices.
+- Keep security/policy guards (`m10_safety_guard/`, `policy/`, `acp.rs`) practical and aligned with stated requirements; do NOT loop on exotic adversarial lexing/micro-edge-case bypasses once core functional & safety tests pass.
 
 ## Compliance & Anti-Abuse Redlines (Hard Rule — Antigravity Only)
 - **NEVER reverse-proxy Antigravity**. This redline applies specifically to **Antigravity** (`antigravity` / `agy`).

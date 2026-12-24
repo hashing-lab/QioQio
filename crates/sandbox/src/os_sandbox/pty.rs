@@ -70,25 +70,56 @@ fn collect_pty_session(
     })
 }
 
-fn should_strip_unsandboxed_env_key(key: &str) -> bool {
+/// Returns `true` for host/runner secret environment variables that MUST NOT leak
+/// into tool child shells (`bash_pty`, `mux_session`, `tmux`, `rmux`), while
+/// preserving per-challenge runtime bridge variables (e.g. `TSEC_LOCAL_SUBMIT_NONCE`)
+/// and safe metadata.
+pub fn should_strip_secret_env_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
-    let is_runner_llm_secret = (u.starts_with("QIOQIO_") || u.starts_with("TSEC_"))
-        && (u.contains("_LLM_") || u.contains("_COUNCIL_"))
-        && (u.ends_with("_KEY") || u.ends_with("_KEYS"));
-    is_runner_llm_secret
+    if matches!(
+        u.as_str(),
+        "TSEC_LOCAL_SUBMIT_NONCE"
+            | "TSEC_LOCAL_SUBMIT_URL"
+            | "TSEC_CURRENT_ROUND"
+            | "TSEC_OFFLINE"
+    ) {
+        return false;
+    }
+    let is_runner_secret = (u.starts_with("QIOQIO_") || u.starts_with("TSEC_"))
+        && (u.ends_with("_KEY")
+            || u.ends_with("_KEYS")
+            || u.ends_with("_TOKEN")
+            || u.ends_with("_SECRET")
+            || u.ends_with("_KEYCHAIN_FILE"));
+    is_runner_secret
         || matches!(
             u.as_str(),
             "ANTHROPIC_API_KEY"
                 | "ANTHROPIC_AUTH_TOKEN"
                 | "OPENAI_API_KEY"
                 | "DEEPSEEK_API_KEY"
+                | "BIGMODEL_API_KEY"
+                | "ZHIPU_API_KEY"
+                | "ZHIPUAI_API_KEY"
                 | "GEMINI_API_KEY"
                 | "GOOGLE_API_KEY"
                 | "OPENROUTER_API_KEY"
                 | "OPEN_ROUTER_API_KEY"
                 | "GROQ_API_KEY"
+                | "MOONSHOT_API_KEY"
+                | "MINIMAX_API_KEY"
+                | "XAI_API_KEY"
+                | "COHERE_API_KEY"
+                | "MISTRAL_API_KEY"
+                | "TAVILY_API_KEY"
+                | "BRAVE_API_KEY"
+                | "EXA_API_KEY"
                 | "TSEC_TOKEN"
                 | "BENCHMARK_TOKEN"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_SESSION_TOKEN"
+                | "GITHUB_TOKEN"
+                | "GH_TOKEN"
         )
 }
 
@@ -104,9 +135,13 @@ pub async fn run_local_unsandboxed_pty(
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> CoreResult<SandboxedPtyOutput> {
     let mut eff_env: BTreeMap<String, String> = std::env::vars()
-        .filter(|(k, _)| !should_strip_unsandboxed_env_key(k))
+        .filter(|(k, _)| !should_strip_secret_env_key(k))
         .collect();
-    eff_env.extend(env_map);
+    for (k, v) in env_map {
+        if !should_strip_secret_env_key(&k) {
+            eff_env.insert(k, v);
+        }
+    }
     let args = vec!["-c".to_owned(), command];
     let cmd = prepare_command("bash", &args, &cwd, &eff_env);
     let sandbox = Sandbox::new(ResourceAuthority::new(ResourceProfile::Expanded));

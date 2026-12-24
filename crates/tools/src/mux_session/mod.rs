@@ -24,7 +24,7 @@ use crate::error::{ToolError, ToolsResult};
 
 pub use background_jobs::{
     AutoDetachConfig, BashRunOrDetach, pin_persistent_background_pid,
-    unpin_persistent_background_pid,
+    unpin_persistent_background_pid, validate_tool_env_overrides,
 };
 use builtin::{BuiltinSession, BuiltinWriter, spawn_builtin_session, write_builtin_keys};
 use rmux_backend::RmuxBackend;
@@ -155,13 +155,23 @@ pub fn validate_session_id(id: &str) -> ToolsResult<()> {
     Ok(())
 }
 
+pub(super) fn owner_matches(session_owner: Option<&str>, caller_owner: Option<&str>) -> bool {
+    match (session_owner, caller_owner) {
+        (Some(s), Some(c)) => s == c,
+        _ => true,
+    }
+}
+
 pub(super) fn format_shell_with_env(command: &str, env: &BTreeMap<String, String>) -> String {
     if env.is_empty() {
         return command.to_owned();
     }
     let mut exports = String::new();
     for (k, v) in env {
-        if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !k.is_empty() {
+        if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !k.is_empty()
+            && !qioqio_sandbox::should_strip_secret_env_key(k)
+        {
             let escaped = v.replace('\'', "'\"'\"'");
             exports.push_str(&format!("export {k}='{escaped}'; "));
         }
@@ -313,6 +323,18 @@ impl MuxSessionManager {
         cwd: &Path,
         env: &BTreeMap<String, String>,
     ) -> ToolsResult<MuxSessionInfo> {
+        self.new_session_for_session(id, command, cwd, env, None)
+            .await
+    }
+
+    pub async fn new_session_for_session(
+        &self,
+        id: &str,
+        command: &str,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<MuxSessionInfo> {
         validate_session_id(id)?;
         if command.trim().is_empty() {
             return Err(ToolError::InvalidInput {
@@ -327,8 +349,12 @@ impl MuxSessionManager {
             });
         }
         match &self.backend_impl {
-            BackendImpl::Tmux(b) => b.new_session(id, command, cwd, env).await,
-            BackendImpl::Rmux(b) => b.new_session(id, command, cwd, env).await,
+            BackendImpl::Tmux(b) => {
+                b.new_session(id, command, cwd, env, owner_session).await
+            }
+            BackendImpl::Rmux(b) => {
+                b.new_session(id, command, cwd, env, owner_session).await
+            }
             BackendImpl::Builtin => {
                 let mut sessions = self.builtin_sessions.lock().await;
                 if sessions.contains_key(id) {
@@ -337,7 +363,8 @@ impl MuxSessionManager {
                         message: format!("session '{id}' already exists"),
                     });
                 }
-                let sess = spawn_builtin_session(id, command, cwd, env, &self.config)?;
+                let mut sess = spawn_builtin_session(id, command, cwd, env, &self.config)?;
+                sess.owner_session = owner_session.map(str::to_owned);
                 let info = sess.info.clone();
                 sessions.insert(id.to_owned(), sess);
                 Ok(info)
@@ -346,11 +373,31 @@ impl MuxSessionManager {
     }
 
     pub async fn send_keys(&self, id: &str, keys: &str, enter: bool) -> ToolsResult<()> {
-        self.send_keys_with_mode(id, keys, enter, MuxSendMode::Auto).await
+        self.send_keys_with_mode(id, keys, enter, MuxSendMode::Auto)
+            .await
     }
 
     pub(super) async fn has_builtin_session(&self, id: &str) -> bool {
         self.builtin_sessions.lock().await.contains_key(id)
+    }
+
+    /// Returns `Some(Some(exit_code))` if `id` is an exited builtin session, `Some(None)` if it
+    /// is a live builtin session, or `None` if `id` is not a builtin session (or not owned).
+    pub(super) async fn builtin_exit_state(
+        &self,
+        id: &str,
+        owner_session: Option<&str>,
+    ) -> Option<Option<i32>> {
+        let mut sessions = self.builtin_sessions.lock().await;
+        let sess = sessions.get_mut(id)?;
+        if !owner_matches(sess.owner_session.as_deref(), owner_session) {
+            return None;
+        }
+        if sess.check_alive() {
+            Some(None)
+        } else {
+            Some(Some(sess.exit_code.unwrap_or(0)))
+        }
     }
 
     pub async fn send_keys_with_mode(
@@ -360,17 +407,41 @@ impl MuxSessionManager {
         enter: bool,
         mode: MuxSendMode,
     ) -> ToolsResult<()> {
+        self.send_keys_with_mode_for_session(id, keys, enter, mode, None)
+            .await
+    }
+
+    pub async fn send_keys_with_mode_for_session(
+        &self,
+        id: &str,
+        keys: &str,
+        enter: bool,
+        mode: MuxSendMode,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<()> {
         validate_session_id(id)?;
         let builtin_target = {
             let mut sessions = self.builtin_sessions.lock().await;
             if let Some(sess) = sessions.get_mut(id) {
+                if !owner_matches(sess.owner_session.as_deref(), owner_session) {
+                    return Err(ToolError::NotFound {
+                        tool: "mux_session".to_owned(),
+                        target: id.to_owned(),
+                    });
+                }
                 if !sess.check_alive() {
                     return Err(ToolError::Conflict {
                         tool: "mux_session".to_owned(),
                         message: format!("session '{id}' has already exited"),
                     });
                 }
-                let writer = match &sess.writer {
+                let Some(ref raw_writer) = sess.writer else {
+                    return Err(ToolError::Conflict {
+                        tool: "mux_session".to_owned(),
+                        message: format!("session '{id}' writer is closed"),
+                    });
+                };
+                let writer = match raw_writer {
                     BuiltinWriter::Pty(w) => BuiltinWriter::Pty(Arc::clone(w)),
                     BuiltinWriter::Pipe(w) => BuiltinWriter::Pipe(Arc::clone(w)),
                 };
@@ -383,8 +454,8 @@ impl MuxSessionManager {
             return write_builtin_keys(writer, is_pty, keys, enter, mode).await;
         }
         match &self.backend_impl {
-            BackendImpl::Tmux(b) => b.send_keys(id, keys, enter, mode).await,
-            BackendImpl::Rmux(b) => b.send_keys(id, keys, enter, mode).await,
+            BackendImpl::Tmux(b) => b.send_keys(id, keys, enter, mode, owner_session).await,
+            BackendImpl::Rmux(b) => b.send_keys(id, keys, enter, mode, owner_session).await,
             BackendImpl::Builtin => Err(ToolError::NotFound {
                 tool: "mux_session".to_owned(),
                 target: id.to_owned(),
@@ -393,13 +464,32 @@ impl MuxSessionManager {
     }
 
     pub async fn capture_pane(&self, id: &str, tail_lines: Option<usize>) -> ToolsResult<String> {
+        self.capture_pane_for_session(id, tail_lines, None).await
+    }
+
+    pub async fn capture_pane_for_session(
+        &self,
+        id: &str,
+        tail_lines: Option<usize>,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<String> {
         validate_session_id(id)?;
         let lines = tail_lines
             .unwrap_or(self.config.default_pane_lines)
             .clamp(1, MAX_PANE_LINES);
         let builtin_output = {
             let sessions = self.builtin_sessions.lock().await;
-            sessions.get(id).map(|sess| Arc::clone(&sess.output))
+            if let Some(sess) = sessions.get(id) {
+                if !owner_matches(sess.owner_session.as_deref(), owner_session) {
+                    return Err(ToolError::NotFound {
+                        tool: "mux_session".to_owned(),
+                        target: id.to_owned(),
+                    });
+                }
+                Some(Arc::clone(&sess.output))
+            } else {
+                None
+            }
         };
         if let Some(output) = builtin_output {
             let guard = output.lock().map_err(|_| ToolError::Conflict {
@@ -409,8 +499,8 @@ impl MuxSessionManager {
             return Ok(guard.capture(lines));
         }
         match &self.backend_impl {
-            BackendImpl::Tmux(b) => b.capture_pane(id, Some(lines)).await,
-            BackendImpl::Rmux(b) => b.capture_pane(id, Some(lines)).await,
+            BackendImpl::Tmux(b) => b.capture_pane(id, Some(lines), owner_session).await,
+            BackendImpl::Rmux(b) => b.capture_pane(id, Some(lines), owner_session).await,
             BackendImpl::Builtin => Err(ToolError::NotFound {
                 tool: "mux_session".to_owned(),
                 target: id.to_owned(),
@@ -419,13 +509,23 @@ impl MuxSessionManager {
     }
 
     pub async fn list_sessions(&self) -> ToolsResult<Vec<MuxSessionInfo>> {
+        self.list_sessions_for_session(None).await
+    }
+
+    pub async fn list_sessions_for_session(
+        &self,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<Vec<MuxSessionInfo>> {
         let mut result = match &self.backend_impl {
-            BackendImpl::Tmux(b) => b.list_sessions().await?,
-            BackendImpl::Rmux(b) => b.list_sessions().await?,
+            BackendImpl::Tmux(b) => b.list_sessions(owner_session).await?,
+            BackendImpl::Rmux(b) => b.list_sessions(owner_session).await?,
             BackendImpl::Builtin => Vec::new(),
         };
         let mut sessions = self.builtin_sessions.lock().await;
         for sess in sessions.values_mut() {
+            if !owner_matches(sess.owner_session.as_deref(), owner_session) {
+                continue;
+            }
             sess.check_alive();
             if !result.iter().any(|existing| existing.id == sess.info.id) {
                 result.push(sess.info.clone());
@@ -435,18 +535,36 @@ impl MuxSessionManager {
     }
 
     pub async fn kill_session(&self, id: &str) -> ToolsResult<()> {
+        self.kill_session_for_session(id, None).await
+    }
+
+    pub async fn kill_session_for_session(
+        &self,
+        id: &str,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<()> {
         validate_session_id(id)?;
         let removed_builtin = {
             let mut sessions = self.builtin_sessions.lock().await;
-            sessions.remove(id)
+            if let Some(sess) = sessions.get(id) {
+                if !owner_matches(sess.owner_session.as_deref(), owner_session) {
+                    return Err(ToolError::NotFound {
+                        tool: "mux_session".to_owned(),
+                        target: id.to_owned(),
+                    });
+                }
+                sessions.remove(id)
+            } else {
+                None
+            }
         };
         if let Some(mut sess) = removed_builtin {
             sess.kill().await;
             return Ok(());
         }
         match &self.backend_impl {
-            BackendImpl::Tmux(b) => b.kill_session(id).await,
-            BackendImpl::Rmux(b) => b.kill_session(id).await,
+            BackendImpl::Tmux(b) => b.kill_session(id, owner_session).await,
+            BackendImpl::Rmux(b) => b.kill_session(id, owner_session).await,
             BackendImpl::Builtin => Err(ToolError::NotFound {
                 tool: "mux_session".to_owned(),
                 target: id.to_owned(),

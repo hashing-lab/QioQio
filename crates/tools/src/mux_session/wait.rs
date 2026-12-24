@@ -38,6 +38,18 @@ impl MuxSessionManager {
         is_regex: bool,
         timeout_ms: u64,
     ) -> ToolsResult<String> {
+        self.wait_for_session(id, pattern, is_regex, timeout_ms, None)
+            .await
+    }
+
+    pub async fn wait_for_session(
+        &self,
+        id: &str,
+        pattern: &str,
+        is_regex: bool,
+        timeout_ms: u64,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<String> {
         if pattern.is_empty() {
             return Err(ToolError::InvalidInput {
                 tool: "mux_session".to_owned(),
@@ -47,6 +59,12 @@ impl MuxSessionManager {
         let timeout_ms = timeout_ms.clamp(50, MAX_WAIT_FOR_MS);
         let compiled = is_regex.then(|| compile_regex(pattern)).transpose()?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+
+        // Enforce ownership before attempting rmux native wait.
+        let initial = self.capture_pane_for_session(id, None, owner_session).await?;
+        if matches_pattern(&initial, pattern, compiled.as_ref()) {
+            return Ok(initial);
+        }
 
         // rmux SDK native wait stream for plain substrings: the daemon arms
         // the wait server-side instead of us polling snapshots (skip for builtin bg_* sessions).
@@ -60,19 +78,46 @@ impl MuxSessionManager {
 
         let mut delay_ms = POLL_START_MS;
         loop {
-            let text = self.capture_pane(id, None).await?;
-            if matches_pattern(&text, pattern, compiled.as_ref()) {
-                return Ok(text);
+            if let Some(Some(exit_code)) = self.builtin_exit_state(id, owner_session).await {
+                // Brief drain so any trailing output produced right before exit is captured.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let final_text = self.capture_pane_for_session(id, None, owner_session).await?;
+                if matches_pattern(&final_text, pattern, compiled.as_ref()) {
+                    return Ok(final_text);
+                }
+                let tail: String = final_text
+                    .lines()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Err(ToolError::Conflict {
+                    tool: "mux_session".to_owned(),
+                    message: format!(
+                        "session '{id}' exited (exit={exit_code}) before matching pattern '{pattern}'; tail:\n{tail}"
+                    ),
+                });
             }
+
             let now = tokio::time::Instant::now();
-            if now + Duration::from_millis(delay_ms) >= deadline {
+            if now >= deadline {
                 return Err(ToolError::Timeout {
                     tool: "mux_session".to_owned(),
                     timeout_ms,
                 });
             }
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let remaining = deadline.saturating_duration_since(now);
+            let sleep_dur = Duration::from_millis(delay_ms).min(remaining);
+            tokio::time::sleep(sleep_dur).await;
             delay_ms = (delay_ms * 3 / 2).clamp(POLL_START_MS, POLL_MAX_MS);
+
+            let text = self.capture_pane_for_session(id, None, owner_session).await?;
+            if matches_pattern(&text, pattern, compiled.as_ref()) {
+                return Ok(text);
+            }
         }
     }
 

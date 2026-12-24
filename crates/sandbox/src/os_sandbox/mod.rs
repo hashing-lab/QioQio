@@ -29,7 +29,10 @@ mod linux_bwrap;
 
 pub use exec::{maybe_start_scoped_proxy, run_sandboxed_exec};
 pub use policy::{SandboxPolicyInputs, ensure_os_sandbox_supported};
-pub use pty::{SandboxedPtyOutput, run_local_sandboxed_pty, run_local_unsandboxed_pty};
+pub use pty::{
+    SandboxedPtyOutput, run_local_sandboxed_pty, run_local_unsandboxed_pty,
+    should_strip_secret_env_key,
+};
 pub use streaming::{StreamingExecOutcome, prepare_confined_command, run_confined_streaming};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

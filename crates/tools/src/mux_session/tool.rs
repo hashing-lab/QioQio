@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use crate::error::{ToolError, ToolsResult};
 use crate::fs_tools::{build_object_schema, resolve_workspace_path};
 
-use super::{MAX_PANE_LINES, MAX_WAIT_MS, MuxSendMode, MuxSessionManager};
+use super::{
+    MAX_PANE_LINES, MAX_WAIT_MS, MuxSendMode, MuxSessionManager, validate_tool_env_overrides,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -242,6 +244,7 @@ impl Tool for MuxSessionTool {
             .into());
         }
 
+        let owner = Some(ctx.session_id.as_str());
         match parsed.action {
             MuxAction::NewSession => {
                 let id = require_id()?;
@@ -253,6 +256,7 @@ impl Tool for MuxSessionTool {
                     }
                     .into());
                 }
+                validate_tool_env_overrides("mux_session", &parsed.env)?;
                 // Persistent mux sessions outlive isolated worker scratch dirs; when `cwd` is
                 // omitted, prefer the durable `workspace_root` over an ephemeral `work_dir`.
                 let resolved_cwd = match parsed.cwd.as_deref() {
@@ -272,7 +276,7 @@ impl Tool for MuxSessionTool {
                 merged_env.extend(parsed.env);
                 let info = self
                     .manager
-                    .new_session(&id, command, &resolved_cwd, &merged_env)
+                    .new_session_for_session(&id, command, &resolved_cwd, &merged_env, owner)
                     .await?;
                 if let Some(ms) = parsed.wait_ms
                     && ms > 0
@@ -289,7 +293,7 @@ impl Tool for MuxSessionTool {
                 let keys = parsed.keys.as_deref().unwrap_or("");
                 let mode = parsed.send_mode.unwrap_or_default();
                 self.manager
-                    .send_keys_with_mode(&id, keys, parsed.enter, mode)
+                    .send_keys_with_mode_for_session(&id, keys, parsed.enter, mode, owner)
                     .await?;
                 if let Some(ms) = parsed.wait_ms
                     && ms > 0
@@ -307,7 +311,10 @@ impl Tool for MuxSessionTool {
                 {
                     tokio::time::sleep(Duration::from_millis(ms.min(MAX_WAIT_MS))).await;
                 }
-                let text = self.manager.capture_pane(&id, parsed.tail_lines).await?;
+                let text = self
+                    .manager
+                    .capture_pane_for_session(&id, parsed.tail_lines, owner)
+                    .await?;
                 Ok(ToolOutput::ok(text)
                     .with_metadata("session_id", json!(id))
                     .with_metadata("backend", json!(self.manager.backend_kind())))
@@ -319,7 +326,7 @@ impl Tool for MuxSessionTool {
                 let timeout_ms = parsed.timeout_ms.unwrap_or(10_000);
                 let text = self
                     .manager
-                    .wait_for(&id, pattern, is_regex, timeout_ms)
+                    .wait_for_session(&id, pattern, is_regex, timeout_ms, owner)
                     .await?;
                 Ok(ToolOutput::ok(text)
                     .with_metadata("session_id", json!(id))
@@ -327,14 +334,14 @@ impl Tool for MuxSessionTool {
                     .with_metadata("matched", json!(true)))
             }
             MuxAction::ListSessions => {
-                let list = self.manager.list_sessions().await?;
+                let list = self.manager.list_sessions_for_session(owner).await?;
                 Ok(ToolOutput::ok(serde_json::to_string_pretty(&list)?)
                     .with_metadata("count", json!(list.len()))
                     .with_metadata("backend", json!(self.manager.backend_kind())))
             }
             MuxAction::KillSession => {
                 let id = require_id()?;
-                self.manager.kill_session(&id).await?;
+                self.manager.kill_session_for_session(&id, owner).await?;
                 Ok(ToolOutput::ok(format!("killed session '{id}'"))
                     .with_metadata("session_id", json!(id))
                     .with_metadata("backend", json!(self.manager.backend_kind())))

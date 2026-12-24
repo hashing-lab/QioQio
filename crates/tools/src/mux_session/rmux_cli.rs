@@ -41,8 +41,17 @@ impl RmuxCliRunner {
             cmd.arg("-S").arg(sock);
         }
         cmd.args(args);
+        for (k, _) in std::env::vars() {
+            if qioqio_sandbox::should_strip_secret_env_key(&k) {
+                cmd.env_remove(&k);
+            }
+        }
         cmd.env(RMUX_NO_TMUX_FALLBACK, "1");
-        cmd.envs(env);
+        for (k, v) in env {
+            if !qioqio_sandbox::should_strip_secret_env_key(k) {
+                cmd.env(k, v);
+            }
+        }
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());

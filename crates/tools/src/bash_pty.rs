@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use crate::error::ToolError;
 use crate::fs_tools::{build_object_schema, resolve_workspace_path};
-use crate::mux_session::{AutoDetachConfig, BashRunOrDetach, MuxSessionManager};
+use crate::mux_session::{
+    AutoDetachConfig, BashRunOrDetach, MuxSessionManager, validate_tool_env_overrides,
+};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
@@ -220,6 +222,7 @@ impl Tool for BashPtyTool {
             .into());
         }
 
+        validate_tool_env_overrides("bash_pty", &parsed.env)?;
         let mut merged_env = ctx.env.clone();
         merged_env.extend(parsed.env);
 
@@ -317,9 +320,10 @@ impl Tool for BashPtyTool {
                         "AUTO-DETACHED"
                     };
                     body.push_str(&format!(
-                        "[{mode_tag} -> mux_session=\"{session_id}\" (running, {elapsed_ms}ms). \
+                        "[{mode_tag} -> mux_session=\"{session_id}\" (running, {elapsed_ms}ms, session-scoped). \
                          Do NOT sleep/poll; continue orthogonal exploration now — progress/completion is pushed via [Background Jobs], \
-                         or inspect/stop via mux_session(action=\"capture_pane\"|\"kill_session\", session_id=\"{session_id}\").]"
+                         or inspect/stop via mux_session(action=\"capture_pane\"|\"kill_session\", session_id=\"{session_id}\"). \
+                         For cross-round persistent services/tunnels use mux_session(action=\"new_session\").]"
                     ));
                     return Ok(ToolOutput::ok(body)
                         .with_metadata("auto_detached", json!(true))

@@ -23,6 +23,7 @@ use super::{MuxBackendKind, MuxConfig, MuxSendMode, MuxSessionInfo, now_ms};
 pub(super) struct RingOutputBuffer {
     bytes: VecDeque<u8>,
     max_bytes: usize,
+    overflowed: bool,
 }
 
 impl RingOutputBuffer {
@@ -30,11 +31,15 @@ impl RingOutputBuffer {
         Self {
             bytes: VecDeque::new(),
             max_bytes: max_bytes.max(1024),
+            overflowed: false,
         }
     }
 
     pub(super) fn push_chunk(&mut self, chunk: &[u8]) {
         if chunk.len() >= self.max_bytes {
+            if !self.bytes.is_empty() || chunk.len() > self.max_bytes {
+                self.overflowed = true;
+            }
             self.bytes.clear();
             let start = chunk.len() - self.max_bytes;
             self.bytes.extend(&chunk[start..]);
@@ -42,6 +47,7 @@ impl RingOutputBuffer {
         }
         let overflow = (self.bytes.len() + chunk.len()).saturating_sub(self.max_bytes);
         if overflow > 0 {
+            self.overflowed = true;
             self.bytes.drain(0..overflow);
         }
         self.bytes.extend(chunk);
@@ -63,7 +69,10 @@ impl RingOutputBuffer {
 
     pub(super) fn raw_text_capped(&self, max_bytes: usize) -> (String, bool) {
         if self.bytes.is_empty() {
-            return (String::new(), false);
+            return (String::new(), self.overflowed);
+        }
+        if self.overflowed {
+            return self.raw_text_tail_capped(max_bytes);
         }
         let raw_vec: Vec<u8> = self.bytes.iter().copied().collect();
         let truncated = raw_vec.len() > max_bytes;
@@ -76,6 +85,28 @@ impl RingOutputBuffer {
                 end -= 1;
             }
             &raw_vec[..end]
+        } else {
+            &raw_vec[..]
+        };
+        (String::from_utf8_lossy(slice).into_owned(), truncated)
+    }
+
+    /// Returns the trailing `max_bytes` slice aligned to a valid UTF-8 character boundary.
+    /// Used for auto-detach `initial_output` and overflowed ring buffers so recent prompts
+    /// and error tails are never hidden behind startup banners or middle slices.
+    pub(super) fn raw_text_tail_capped(&self, max_bytes: usize) -> (String, bool) {
+        if self.bytes.is_empty() {
+            return (String::new(), self.overflowed);
+        }
+        let raw_vec: Vec<u8> = self.bytes.iter().copied().collect();
+        let truncated = self.overflowed || raw_vec.len() > max_bytes;
+        let slice = if raw_vec.len() > max_bytes {
+            let mut start = raw_vec.len() - max_bytes;
+            let limit = (start + 4).min(raw_vec.len());
+            while start < limit && (raw_vec[start] & 0b1100_0000) == 0b1000_0000 {
+                start += 1;
+            }
+            &raw_vec[start..]
         } else {
             &raw_vec[..]
         };
@@ -139,22 +170,56 @@ impl BuiltinOutput {
         self.ring.raw_text_capped(max_bytes)
     }
 
+    pub(super) fn raw_text_tail_capped(&self, max_bytes: usize) -> (String, bool) {
+        self.ring.raw_text_tail_capped(max_bytes)
+    }
+
     pub(super) fn last_non_empty_line(&self, max_chars: usize) -> String {
-        let text = self.ring.tail_lines(20);
-        let line = text
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("");
-        if line.chars().count() <= max_chars {
-            line.to_owned()
+        // Prefer the `vt100` screen's last non-empty visible row so `\r` progress bars
+        // (`ffuf`, `curl -#`, `gobuster`, `tqdm`) and ANSI-colored prompts report the latest
+        // live frame cleanly instead of getting stuck on frame 1 or raw escape bytes.
+        let screen_line = self.screen.as_ref().and_then(|parser| {
+            let contents = parser.screen().contents();
+            contents
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_owned)
+        });
+        let raw_line = screen_line.unwrap_or_else(|| {
+            let text = self.ring.tail_lines(20);
+            text.lines()
+                .rev()
+                .map(|l| l.rsplit('\r').find(|seg| !seg.trim().is_empty()).unwrap_or(l).trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_owned()
+        });
+        if raw_line.chars().count() <= max_chars {
+            raw_line
         } else {
-            let kept: String = line.chars().take(max_chars.saturating_sub(3)).collect();
+            let kept: String = raw_line.chars().take(max_chars.saturating_sub(3)).collect();
             format!("{kept}...")
         }
     }
 }
+
+#[cfg(unix)]
+fn kill_unix_process_group(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn kill_unix_process_group(_pid: u32) {}
 
 pub(super) enum BuiltinWriter {
     Pty(Arc<AsyncMutex<PtyWriter>>),
@@ -169,7 +234,7 @@ pub(super) enum BuiltinProcess {
 pub(super) struct BuiltinSession {
     pub(super) info: MuxSessionInfo,
     pub(super) output: Arc<StdMutex<BuiltinOutput>>,
-    pub(super) writer: BuiltinWriter,
+    pub(super) writer: Option<BuiltinWriter>,
     pub(super) process: BuiltinProcess,
     pub(super) reader_tasks: Vec<JoinHandle<()>>,
     pub(super) is_pty: bool,
@@ -196,13 +261,16 @@ impl ReapedBuiltinHandles {
         match self.process {
             Some(BuiltinProcess::Pty(child_lock)) => {
                 let taken = child_lock.lock().ok().and_then(|mut g| g.take());
-                if let Some(child) = taken {
-                    let _ = tokio::task::spawn_blocking(move || drop(child)).await;
+                if let Some(mut child) = taken {
+                    let _ = child.cancel(Default::default()).await;
                 }
             }
             Some(BuiltinProcess::Pipe(child_lock)) => {
                 let mut guard = child_lock.lock().await;
                 if let Some(mut child) = guard.take() {
+                    if let Some(pid) = child.id() {
+                        kill_unix_process_group(pid);
+                    }
                     let _ = child.kill().await;
                 }
             }
@@ -214,6 +282,7 @@ impl ReapedBuiltinHandles {
 impl Drop for BuiltinSession {
     fn drop(&mut self) {
         self.info.alive = false;
+        self.writer = None;
         for task in self.reader_tasks.drain(..) {
             task.abort();
         }
@@ -221,6 +290,9 @@ impl Drop for BuiltinSession {
             && let Ok(mut guard) = child_lock.try_lock()
             && let Some(child) = guard.as_mut()
         {
+            if let Some(pid) = child.id() {
+                kill_unix_process_group(pid);
+            }
             let _ = child.start_kill();
         }
     }
@@ -242,6 +314,7 @@ impl BuiltinSession {
 
     pub(super) fn detach_handles_for_reap(&mut self) -> ReapedBuiltinHandles {
         self.info.alive = false;
+        self.writer = None;
         let reader_tasks = std::mem::take(&mut self.reader_tasks);
         let process = match &self.process {
             BuiltinProcess::Pty(child_lock) => {
@@ -267,6 +340,7 @@ impl BuiltinSession {
                     && let Ok(Some(status)) = child.try_wait()
                 {
                     self.info.alive = false;
+                    self.writer = None;
                     self.exit_code = status.code().or(Some(0));
                     self.finished_at_ms = Some(now_ms());
                 }
@@ -277,6 +351,7 @@ impl BuiltinSession {
                     && let Ok(Some(status)) = child.try_wait()
                 {
                     self.info.alive = false;
+                    self.writer = None;
                     self.exit_code = status.code().or(Some(0));
                     self.finished_at_ms = Some(now_ms());
                 }
@@ -287,19 +362,23 @@ impl BuiltinSession {
 
     pub(super) async fn kill(&mut self) {
         self.info.alive = false;
+        self.writer = None;
         for task in self.reader_tasks.drain(..) {
             task.abort();
         }
         match &self.process {
             BuiltinProcess::Pty(child_lock) => {
                 let taken = child_lock.lock().ok().and_then(|mut g| g.take());
-                if let Some(child) = taken {
-                    let _ = tokio::task::spawn_blocking(move || drop(child)).await;
+                if let Some(mut child) = taken {
+                    let _ = child.cancel(Default::default()).await;
                 }
             }
             BuiltinProcess::Pipe(child_lock) => {
                 let mut guard = child_lock.lock().await;
                 if let Some(mut child) = guard.take() {
+                    if let Some(pid) = child.id() {
+                        kill_unix_process_group(pid);
+                    }
                     let _ = child.kill().await;
                 }
             }
@@ -465,7 +544,7 @@ pub(super) fn spawn_builtin_shell_session(
     Ok(BuiltinSession {
         info,
         output,
-        writer,
+        writer: Some(writer),
         process,
         reader_tasks,
         is_pty,

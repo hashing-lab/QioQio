@@ -30,6 +30,7 @@ pub use os_sandbox::{
     LocalSandboxConfig, OsNetworkMode, SandboxPolicyInputs, SandboxedPtyOutput,
     StreamingExecOutcome, ensure_os_sandbox_supported, permissive_confinement_mode,
     run_confined_streaming, run_local_sandboxed_pty, run_local_unsandboxed_pty, run_sandboxed_exec,
+    should_strip_secret_env_key,
 };
 pub use rightkit_sandbox::ConfinementMode;
 pub use snapshot::{

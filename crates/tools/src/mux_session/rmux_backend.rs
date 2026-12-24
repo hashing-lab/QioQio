@@ -20,7 +20,16 @@ use crate::error::{ToolError, ToolsResult};
 use super::MuxSendMode;
 use super::chunked_io::{CHUNK_TARGET_BYTES, CHUNK_YIELD_MS, needs_bridge, stage_bridge_file, write_chunked};
 use super::rmux_cli::RmuxCliRunner;
-use super::{MuxBackendKind, MuxConfig, MuxSessionInfo, MAX_PANE_LINES, now_ms, validate_session_id};
+use super::{
+    MAX_PANE_LINES, MuxBackendKind, MuxConfig, MuxSessionInfo, now_ms, owner_matches,
+    validate_session_id,
+};
+
+#[derive(Clone, Debug)]
+struct RmuxTrackedSession {
+    info: MuxSessionInfo,
+    owner_session: Option<String>,
+}
 
 enum RmuxTransport {
     Sdk(Arc<Rmux>),
@@ -34,7 +43,7 @@ pub(super) struct RmuxBackend {
     sdk: AsyncMutex<Option<Arc<Rmux>>>,
     cli_mode: AtomicBool,
     cli: RmuxCliRunner,
-    sessions: AsyncMutex<BTreeMap<String, MuxSessionInfo>>,
+    sessions: AsyncMutex<BTreeMap<String, RmuxTrackedSession>>,
 }
 
 impl RmuxBackend {
@@ -120,6 +129,7 @@ impl RmuxBackend {
         command: &str,
         cwd: &Path,
         env: &BTreeMap<String, String>,
+        owner_session: Option<&str>,
     ) -> ToolsResult<MuxSessionInfo> {
         validate_session_id(id)?;
         {
@@ -132,12 +142,18 @@ impl RmuxBackend {
             }
         }
         let name = Self::session_name(id)?;
+        let sanitized_env: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(k, _)| !qioqio_sandbox::should_strip_secret_env_key(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         match self.transport().await? {
             RmuxTransport::Sdk(facade) => {
-                let mut process = ProcessSpec::shell(super::format_shell_with_env(command, env));
-                if !env.is_empty() {
+                let mut process =
+                    ProcessSpec::shell(super::format_shell_with_env(command, &sanitized_env));
+                if !sanitized_env.is_empty() {
                     process.environment =
-                        Some(env.iter().map(|(k, v)| format!("{k}={v}")).collect());
+                        Some(sanitized_env.iter().map(|(k, v)| format!("{k}={v}")).collect());
                 }
                 let ensure = EnsureSession::named(name)
                     .policy(EnsureSessionPolicy::CreateOnly)
@@ -157,7 +173,7 @@ impl RmuxBackend {
                     })?;
             }
             RmuxTransport::Cli => {
-                let shell_cmd = super::format_shell_with_env(command, env);
+                let shell_cmd = super::format_shell_with_env(command, &sanitized_env);
                 let cols_s = self.config.default_cols.to_string();
                 let rows_s = self.config.default_rows.to_string();
                 let cwd_s = cwd.to_string_lossy().into_owned();
@@ -168,7 +184,7 @@ impl RmuxBackend {
                             "new-session", "-d", "-s", id, "-x", &cols_s, "-y", &rows_s,
                             "-c", &cwd_s, "--", "sh", "-c", &shell_cmd,
                         ],
-                        env,
+                        &sanitized_env,
                     )
                     .await?;
                 if code != 0 {
@@ -192,7 +208,13 @@ impl RmuxBackend {
             socket_path,
             created_at_ms: now_ms(),
         };
-        self.sessions.lock().await.insert(id.to_owned(), info.clone());
+        self.sessions.lock().await.insert(
+            id.to_owned(),
+            RmuxTrackedSession {
+                info: info.clone(),
+                owner_session: owner_session.map(str::to_owned),
+            },
+        );
         Ok(info)
     }
 
@@ -202,10 +224,17 @@ impl RmuxBackend {
         keys: &str,
         enter: bool,
         mode: MuxSendMode,
+        owner_session: Option<&str>,
     ) -> ToolsResult<()> {
         {
             let sessions = self.sessions.lock().await;
-            if !sessions.contains_key(id) {
+            let Some(entry) = sessions.get(id) else {
+                return Err(ToolError::NotFound {
+                    tool: "mux_session".to_owned(),
+                    target: id.to_owned(),
+                });
+            };
+            if !owner_matches(entry.owner_session.as_deref(), owner_session) {
                 return Err(ToolError::NotFound {
                     tool: "mux_session".to_owned(),
                     target: id.to_owned(),
@@ -307,13 +336,20 @@ impl RmuxBackend {
         &self,
         id: &str,
         tail_lines: Option<usize>,
+        owner_session: Option<&str>,
     ) -> ToolsResult<String> {
         let lines = tail_lines
             .unwrap_or(self.config.default_pane_lines)
             .clamp(1, MAX_PANE_LINES);
         {
             let sessions = self.sessions.lock().await;
-            if !sessions.contains_key(id) {
+            let Some(entry) = sessions.get(id) else {
+                return Err(ToolError::NotFound {
+                    tool: "mux_session".to_owned(),
+                    target: id.to_owned(),
+                });
+            };
+            if !owner_matches(entry.owner_session.as_deref(), owner_session) {
                 return Err(ToolError::NotFound {
                     tool: "mux_session".to_owned(),
                     target: id.to_owned(),
@@ -356,7 +392,10 @@ impl RmuxBackend {
         }
     }
 
-    pub(super) async fn list_sessions(&self) -> ToolsResult<Vec<MuxSessionInfo>> {
+    pub(super) async fn list_sessions(
+        &self,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<Vec<MuxSessionInfo>> {
         let names: Vec<String> = match self.transport().await? {
             RmuxTransport::Sdk(facade) => facade
                 .list_sessions()
@@ -381,10 +420,12 @@ impl RmuxBackend {
         let mut tracked = self.sessions.lock().await;
         let mut result = Vec::new();
         for name in names {
-            if let Some(info) = tracked.get_mut(&name) {
-                info.alive = true;
-                result.push(info.clone());
-            } else {
+            if let Some(entry) = tracked.get_mut(&name) {
+                entry.info.alive = true;
+                if owner_matches(entry.owner_session.as_deref(), owner_session) {
+                    result.push(entry.info.clone());
+                }
+            } else if owner_session.is_none() {
                 result.push(MuxSessionInfo {
                     id: name.clone(),
                     backend: MuxBackendKind::Rmux,
@@ -402,16 +443,31 @@ impl RmuxBackend {
         Ok(result)
     }
 
-    pub(super) async fn kill_session(&self, id: &str) -> ToolsResult<()> {
+    pub(super) async fn kill_session(
+        &self,
+        id: &str,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<()> {
         {
             let mut sessions = self.sessions.lock().await;
-            if sessions.remove(id).is_none() {
+            let Some(entry) = sessions.get(id) else {
+                return Err(ToolError::NotFound {
+                    tool: "mux_session".to_owned(),
+                    target: id.to_owned(),
+                });
+            };
+            if !owner_matches(entry.owner_session.as_deref(), owner_session) {
                 return Err(ToolError::NotFound {
                     tool: "mux_session".to_owned(),
                     target: id.to_owned(),
                 });
             }
+            sessions.remove(id);
         }
+        self.kill_remote_session(id).await
+    }
+
+    async fn kill_remote_session(&self, id: &str) -> ToolsResult<()> {
         let name = Self::session_name(id)?;
         match self.transport().await? {
             RmuxTransport::Sdk(facade) => {
@@ -435,7 +491,7 @@ impl RmuxBackend {
             std::mem::take(&mut *sessions).into_keys().collect()
         };
         for id in ids {
-            let _ = self.kill_session(&id).await;
+            let _ = self.kill_remote_session(&id).await;
         }
         Ok(())
     }

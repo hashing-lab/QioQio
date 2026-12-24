@@ -16,13 +16,14 @@ use super::chunked_io::{
     CHUNK_TARGET_BYTES, CHUNK_YIELD_MS, needs_bridge, stage_bridge_file, write_chunked,
 };
 use super::{
-    MuxBackendKind, MuxConfig, MuxSendMode, MuxSessionInfo, MAX_PANE_LINES, now_ms,
+    MAX_PANE_LINES, MuxBackendKind, MuxConfig, MuxSendMode, MuxSessionInfo, now_ms, owner_matches,
     validate_session_id,
 };
 
 #[derive(Clone, Debug)]
 pub(super) struct TmuxTrackedSession {
     pub(super) info: MuxSessionInfo,
+    pub(super) owner_session: Option<String>,
 }
 
 pub(super) struct TmuxBackend {
@@ -58,7 +59,16 @@ impl TmuxBackend {
         let mut cmd = TokioCommand::new(&self.config.tmux_binary);
         cmd.arg("-f").arg("/dev/null").arg("-S").arg(&sock_str);
         cmd.args(args);
-        cmd.envs(env);
+        for (k, _) in std::env::vars() {
+            if qioqio_sandbox::should_strip_secret_env_key(&k) {
+                cmd.env_remove(&k);
+            }
+        }
+        for (k, v) in env {
+            if !qioqio_sandbox::should_strip_secret_env_key(k) {
+                cmd.env(k, v);
+            }
+        }
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -84,6 +94,7 @@ impl TmuxBackend {
         command: &str,
         cwd: &Path,
         env: &BTreeMap<String, String>,
+        owner_session: Option<&str>,
     ) -> ToolsResult<MuxSessionInfo> {
         validate_session_id(id)?;
         let mut sessions = self.sessions.lock().await;
@@ -141,7 +152,13 @@ impl TmuxBackend {
             socket_path: Some(self.socket_path.clone()),
             created_at_ms: now_ms(),
         };
-        sessions.insert(id.to_owned(), TmuxTrackedSession { info: info.clone() });
+        sessions.insert(
+            id.to_owned(),
+            TmuxTrackedSession {
+                info: info.clone(),
+                owner_session: owner_session.map(str::to_owned),
+            },
+        );
         Ok(info)
     }
 
@@ -151,10 +168,17 @@ impl TmuxBackend {
         keys: &str,
         enter: bool,
         mode: MuxSendMode,
+        owner_session: Option<&str>,
     ) -> ToolsResult<()> {
         {
             let sessions = self.sessions.lock().await;
-            if !sessions.contains_key(id) {
+            let Some(entry) = sessions.get(id) else {
+                return Err(ToolError::NotFound {
+                    tool: "mux_session".to_owned(),
+                    target: id.to_owned(),
+                });
+            };
+            if !owner_matches(entry.owner_session.as_deref(), owner_session) {
                 return Err(ToolError::NotFound {
                     tool: "mux_session".to_owned(),
                     target: id.to_owned(),
@@ -252,13 +276,20 @@ impl TmuxBackend {
         &self,
         id: &str,
         tail_lines: Option<usize>,
+        owner_session: Option<&str>,
     ) -> ToolsResult<String> {
         let lines = tail_lines
             .unwrap_or(self.config.default_pane_lines)
             .clamp(1, MAX_PANE_LINES);
         {
             let sessions = self.sessions.lock().await;
-            if !sessions.contains_key(id) {
+            let Some(entry) = sessions.get(id) else {
+                return Err(ToolError::NotFound {
+                    tool: "mux_session".to_owned(),
+                    target: id.to_owned(),
+                });
+            };
+            if !owner_matches(entry.owner_session.as_deref(), owner_session) {
                 return Err(ToolError::NotFound {
                     tool: "mux_session".to_owned(),
                     target: id.to_owned(),
@@ -282,7 +313,10 @@ impl TmuxBackend {
         Ok(all_lines[start..].join("\n"))
     }
 
-    pub(super) async fn list_sessions(&self) -> ToolsResult<Vec<MuxSessionInfo>> {
+    pub(super) async fn list_sessions(
+        &self,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<Vec<MuxSessionInfo>> {
         let empty_env = BTreeMap::new();
         let (code, stdout, stderr) = self
             .run(
@@ -319,8 +353,10 @@ impl TmuxBackend {
             let cur_cmd = cols.next().map(str::trim).unwrap_or("");
             if let Some(entry) = tracked.get_mut(name) {
                 entry.info.alive = !pane_dead;
-                result.push(entry.info.clone());
-            } else {
+                if owner_matches(entry.owner_session.as_deref(), owner_session) {
+                    result.push(entry.info.clone());
+                }
+            } else if owner_session.is_none() {
                 result.push(MuxSessionInfo {
                     id: name.to_owned(),
                     backend: MuxBackendKind::Tmux,
@@ -335,14 +371,25 @@ impl TmuxBackend {
         Ok(result)
     }
 
-    pub(super) async fn kill_session(&self, id: &str) -> ToolsResult<()> {
+    pub(super) async fn kill_session(
+        &self,
+        id: &str,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<()> {
         let mut sessions = self.sessions.lock().await;
-        if sessions.remove(id).is_none() {
+        let Some(entry) = sessions.get(id) else {
+            return Err(ToolError::NotFound {
+                tool: "mux_session".to_owned(),
+                target: id.to_owned(),
+            });
+        };
+        if !owner_matches(entry.owner_session.as_deref(), owner_session) {
             return Err(ToolError::NotFound {
                 tool: "mux_session".to_owned(),
                 target: id.to_owned(),
             });
         }
+        sessions.remove(id);
         let empty_env = BTreeMap::new();
         let _ = self.run(&["kill-session", "-t", id], &empty_env).await;
         if sessions.is_empty() {
