@@ -61,8 +61,33 @@ fn canonical_tool_schema(spec: &ToolSpec) -> Value {
     }
 }
 
+/// Workaround for `jeremychone/rust-genai#224`: `genai 0.7.5` unconditionally rewrites any tool
+/// named `"web_search"` into a provider built-in server tool (`web_search_20250305` on Anthropic,
+/// `{"type": "web_search"}` on OpenAI Responses), dropping our `input_schema` and causing the
+/// Anthropic streamer to skip `server_tool_use` / `web_search_tool_result` blocks so search results
+/// vanish from history. Aliasing `"web_search"` <-> `"web_search_query"` at the wire boundary keeps
+/// our client `WebSearchTool` executing reliably with full history persistence and zero prefix drift.
+pub(super) const WEB_SEARCH_CANONICAL_NAME: &str = "web_search";
+pub(super) const WEB_SEARCH_WIRE_ALIAS: &str = "web_search_query";
+
+pub(super) fn encode_wire_tool_name(name: &str) -> String {
+    if name == WEB_SEARCH_CANONICAL_NAME {
+        WEB_SEARCH_WIRE_ALIAS.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+pub(super) fn decode_wire_tool_name(name: &str) -> String {
+    if name == WEB_SEARCH_WIRE_ALIAS {
+        WEB_SEARCH_CANONICAL_NAME.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
 fn to_genai_tool(spec: &ToolSpec) -> Tool {
-    Tool::new(spec.name.clone())
+    Tool::new(encode_wire_tool_name(&spec.name))
         .with_description(spec.description.clone())
         .with_schema(canonical_tool_schema(spec))
 }
@@ -102,7 +127,7 @@ fn to_genai_tool_call(call: &ToolCallSpec, include_thought_signatures: bool) -> 
     };
     ToolCall {
         call_id: call.call_id.as_str().to_owned(),
-        fn_name: call.name.clone(),
+        fn_name: encode_wire_tool_name(&call.name),
         fn_arguments: canonicalize_json_value(&call.arguments),
         thought_signatures: (!sigs.is_empty()).then_some(sigs),
     }
@@ -136,7 +161,7 @@ fn to_genai_tool_response(msg: &ChatMessage) -> ToolResponse {
         .unwrap_or_default();
     let mut response = ToolResponse::new(call_id, msg.content.clone());
     if let Some(tool_name) = &msg.tool_name {
-        response = response.with_fn_name(tool_name.clone());
+        response = response.with_fn_name(encode_wire_tool_name(tool_name));
     }
     response
 }
@@ -158,9 +183,14 @@ fn to_genai_message_inner(msg: &ChatMessage, strip_unpaired_signatures: bool) ->
             if let Some(opaque) = &msg.opaque_state
                 && opaque.get("genai_v").and_then(Value::as_u64) == Some(OPAQUE_STATE_VERSION)
                 && let Some(parts_val) = opaque.get("parts")
-                && let Ok(parts) = serde_json::from_value::<Vec<ContentPart>>(parts_val.clone())
+                && let Ok(mut parts) = serde_json::from_value::<Vec<ContentPart>>(parts_val.clone())
                 && !parts.is_empty()
             {
+                for part in &mut parts {
+                    if let ContentPart::ToolCall(tc) = part {
+                        tc.fn_name = encode_wire_tool_name(&tc.fn_name);
+                    }
+                }
                 let parts = if strip_unpaired_signatures {
                     sanitize_anthropic_assistant_parts(parts)
                 } else {

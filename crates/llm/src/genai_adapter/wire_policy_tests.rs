@@ -880,3 +880,124 @@ fn anthropic_wire_places_dual_cache_control_breakpoints_on_system_and_trailing_t
         "trailing conversation turn must carry rolling Anthropic cache_control breakpoint"
     );
 }
+
+#[tokio::test]
+async fn web_search_wire_alias_prevents_genai_builtin_hijack_and_round_trips_cleanly() {
+    use qioqio_core::{ToolCallId, ToolCallSpec, ToolSpec};
+    use serde_json::json;
+
+    let tool_use_reply = r#"{
+        "id": "msg_ws_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "deepseek-flash",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_ws_1",
+                "name": "web_search_query",
+                "input": { "query": "example project github handler.rs" }
+            }
+        ],
+        "stop_reason": "tool_use",
+        "usage": { "input_tokens": 120, "output_tokens": 30 }
+    }"#;
+    let final_reply = anthropic_json_reply("ok-1");
+
+    let (base_url, server) = spawn_recording_http_server(vec![
+        ("200 OK", "application/json", tool_use_reply),
+        ("200 OK", "application/json", final_reply),
+    ])
+    .await;
+
+    let provider = GenaiLlmProvider::new(GenaiProviderConfig::new("custom-anthropic").with_endpoint(
+        EndpointOverride::new()
+            .with_base_url(base_url)
+            .with_adapter_kind("anthropic")
+            .with_api_key("test-key"),
+    ))
+    .unwrap();
+
+    let mut schema = std::collections::BTreeMap::new();
+    schema.insert("type".to_owned(), json!("object"));
+    schema.insert(
+        "properties".to_owned(),
+        json!({ "query": { "type": "string" } }),
+    );
+    schema.insert("required".to_owned(), json!(["query"]));
+    let ws_tool = ToolSpec::new("web_search", "Search the public web.", schema);
+
+    let req1 = LlmRequest {
+        model: "deepseek-flash".to_owned(),
+        static_system_prefix: "System".to_owned(),
+        messages: vec![ChatMessage::user("search something")],
+        tools: vec![ws_tool.clone()],
+        visible_tool_mask: None,
+        reasoning_effort: None,
+        cache_hint: None,
+        temperature: None,
+        max_tokens: Some(1024),
+        timeout_ms: None,
+    };
+
+    let resp1 = provider.complete(req1).await.expect("turn 1 ok");
+    assert_eq!(resp1.tool_calls.len(), 1);
+    assert_eq!(
+        resp1.tool_calls[0].name, "web_search",
+        "wire alias must decode back to canonical 'web_search' tool name"
+    );
+
+    let req2 = LlmRequest {
+        model: "deepseek-flash".to_owned(),
+        static_system_prefix: "System".to_owned(),
+        messages: vec![
+            ChatMessage::user("search something"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![ToolCallSpec {
+                    call_id: ToolCallId::from("toolu_ws_1"),
+                    name: "web_search".to_owned(),
+                    arguments: json!({ "query": "example project github handler.rs" }),
+                    opaque_state: None,
+                }],
+            ),
+            ChatMessage::tool_result(
+                ToolCallId::from("toolu_ws_1"),
+                "web_search",
+                "=== Full Search Findings ===\nResult body",
+            ),
+        ],
+        tools: vec![ws_tool],
+        visible_tool_mask: None,
+        reasoning_effort: None,
+        cache_hint: None,
+        temperature: None,
+        max_tokens: Some(1024),
+        timeout_ms: None,
+    };
+    let resp2 = provider.complete(req2).await.expect("turn 2 ok");
+    assert_eq!(resp2.content, "ok-1");
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 2);
+
+    // 1. Outgoing Anthropic tool schema MUST NOT be rewritten to builtin `web_search_20250305`.
+    let sent_tool = &bodies[0]["tools"][0];
+    assert_eq!(sent_tool["name"], "web_search_query");
+    assert!(
+        sent_tool.get("type").is_none(),
+        "genai must NOT inject builtin server tool 'type' field: {sent_tool}"
+    );
+    assert_eq!(sent_tool["input_schema"]["type"], "object");
+
+    // 2. Follow-up assistant tool_use history MUST carry matching wire alias `web_search_query`.
+    let hist_tool_use = bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap()["content"][0]
+        .clone();
+    assert_eq!(hist_tool_use["type"], "tool_use");
+    assert_eq!(hist_tool_use["name"], "web_search_query");
+}

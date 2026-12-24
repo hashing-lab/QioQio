@@ -5,6 +5,7 @@ use tracing::warn;
 use qioqio_core::{FinishReason, LlmResponse, TokenUsage, ToolCallSpec};
 
 use super::OPAQUE_STATE_VERSION;
+use super::request_map::decode_wire_tool_name;
 
 fn map_usage(usage: &Usage) -> TokenUsage {
     let to_u64 = |v: Option<i32>| -> u64 { v.and_then(|n| u64::try_from(n).ok()).unwrap_or(0) };
@@ -64,7 +65,7 @@ fn map_tool_call_out(tc: &ToolCall) -> ToolCallSpec {
         .map(|sigs| json!({ "thought_signatures": sigs }));
     ToolCallSpec {
         call_id: tc.call_id.clone().into(),
-        name: tc.fn_name.clone(),
+        name: decode_wire_tool_name(&tc.fn_name),
         arguments: tc.fn_arguments.clone(),
         opaque_state,
     }

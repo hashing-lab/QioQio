@@ -1045,6 +1045,11 @@ async fn web_fetch_upstream_failure_notes_per_url_scope_when_local_fallback_fail
         "expected web_search fallback hint, got: {}",
         out.content
     );
+    assert!(
+        !out.content.contains("local fetch error: DNS resolution failed"),
+        "misleading local DNS failure noise must be suppressed when upstream reader already reported an error, got: {}",
+        out.content
+    );
 
     gw.abort();
 }

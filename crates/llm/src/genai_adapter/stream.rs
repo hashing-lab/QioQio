@@ -3,6 +3,8 @@ use serde_json::Value;
 
 use qioqio_core::{CoreResult, LlmStreamChunk};
 
+use super::request_map::decode_wire_tool_name;
+
 #[derive(Default)]
 pub(super) struct ToolCallTrack {
     call_id: String,
@@ -56,7 +58,7 @@ fn extract_incremental_delta(
     };
 
     let call_id = (!tc.call_id.is_empty()).then(|| tc.call_id.clone());
-    let name = (!tc.fn_name.is_empty()).then(|| tc.fn_name.clone());
+    let name = (!tc.fn_name.is_empty()).then(|| decode_wire_tool_name(&tc.fn_name));
     (slot_idx, call_id, name, arguments_delta)
 }
 

@@ -189,6 +189,7 @@ impl Tool for WebFetchTool {
         let mut extracted: Option<FetchedDocument> = None;
         let mut should_escalate_browser = false;
         let mut upstream_fetch_attempted = false;
+        let mut upstream_fetch_err: Option<String> = None;
 
         // 1. Optional browser-first path for configured dynamic domains / explicit request
         if prefer_browser && self.config.enable_browser_extension {
@@ -242,6 +243,7 @@ impl Tool for WebFetchTool {
                     }
                 }
                 Err(err) => {
+                    upstream_fetch_err = Some(err.clone());
                     notes.push(format!("deepseek fetch fallback: {err}"));
                 }
             }
@@ -294,7 +296,19 @@ impl Tool for WebFetchTool {
                     }
                 }
                 Err(err) => {
-                    notes.push(format!("local fetch error: {err}"));
+                    let err_s = err.to_string();
+                    let err_low = err_s.to_ascii_lowercase();
+                    let is_local_egress_noise = upstream_fetch_err.is_some()
+                        && (err_low.contains("dns resolution failed")
+                            || err_low.contains("failed to lookup address")
+                            || err_low.contains("blocked")
+                            || err_low.contains("egress")
+                            || err_low.contains("connection refused")
+                            || err_low.contains("network is unreachable")
+                            || err_low.contains("timed out"));
+                    if !is_local_egress_noise {
+                        notes.push(format!("local fetch error: {err_s}"));
+                    }
                 }
             }
         }
@@ -333,15 +347,15 @@ impl Tool for WebFetchTool {
                 let lower_notes = joined_notes.to_ascii_lowercase();
                 if lower_notes.contains("url_not_allowed") {
                     msg.push_str(
-                        "\nNote: this error is specific to fetching this URL — this host/domain is outside the upstream URL reader's allowed scope (common for raw/CDN/archive domains). Switch to web_search for direct findings or fetch a standard repository web view URL instead, using extract_focus for large files.",
+                        "\nNote: this error is specific to fetching this URL — this host is outside the upstream URL reader's allowed domains (common for raw/CDN/archive hosts). Online web_search and web_fetch for other public hosts ARE available; use web_search to find complete details or a standard repository web view URL (e.g. searching '<project> github <filename>'), then call web_fetch on that page with extract_focus.",
                     );
                 } else if lower_notes.contains("url_not_accessible") {
                     msg.push_str(
-                        "\nNote: this error is specific to fetching this URL — the target host rejected or failed upstream retrieval (e.g., HTTP 403/404 or parser error). Switch to web_search for complete search findings and alternate public mirrors before retrying web_fetch on a different host.",
+                        "\nNote: this error is specific to fetching this URL — the target host rejected or failed upstream retrieval (e.g. HTTP 403/404 or parser error). Online web_search and web_fetch for other public hosts ARE available; do NOT retry this host — use web_search to locate an alternate public mirror or repository web page (e.g. searching '<project> github <filename>'), then call web_fetch on that mirror with extract_focus.",
                     );
                 } else {
                     msg.push_str(
-                        "\nNote: this error is specific to fetching this URL (local direct egress may be restricted in this environment). Upstream web_search and web_fetch for other public hosts (such as alternate mirrors or source repositories) may still succeed; try web_search or a different URL before assuming web lookup is unavailable.",
+                        "\nNote: this error is specific to fetching this URL. Online web_search and web_fetch for other public hosts may still succeed; try web_search to locate an alternate mirror or source repository (e.g. '<project> github <filename>') before assuming web lookup is unavailable.",
                     );
                 }
             }
