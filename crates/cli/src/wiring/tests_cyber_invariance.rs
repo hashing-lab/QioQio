@@ -593,7 +593,7 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
         .orchestrator
         .as_ref()
         .expect("cyber-radix must mount m11_multi_agent_orchestrator");
-    assert_eq!(orch.runtime_options().max_subagent_depth, 2);
+    assert_eq!(orch.runtime_options().max_subagent_depth, 1);
     assert_eq!(orch.runtime_options().max_concurrent_child_subagents, 3);
 
     // With a mock LLM provider, NativeSubagentRuntime is constructed and inherits M17.

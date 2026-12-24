@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use qioqio_core::{ChatMessage, LlmProvider, LlmRequest, ReasoningEffort};
 use serde::Deserialize;
@@ -101,6 +102,13 @@ pub fn maybe_spawn_mapper(
     let Some(llm) = mapper_llm else {
         return;
     };
+    let Some(model) = mapper_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+    else {
+        return;
+    };
     if !should_trigger_mapper(config, shared) {
         return;
     }
@@ -114,11 +122,6 @@ pub fn maybe_spawn_mapper(
     shared.unmapped_steps.store(0, Ordering::Release);
 
     let prompt = build_mapper_prompt(shared, config.mapper_max_input_chars);
-    let model = mapper_model
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or("deepseek-flash")
-        .to_owned();
     let shared_cloned = Arc::clone(shared);
     let llm_cloned = Arc::clone(llm);
 
@@ -139,9 +142,14 @@ pub fn maybe_spawn_mapper(
             timeout_ms: Some(15_000),
         };
 
-        let Ok(resp) = llm_cloned.complete(req).await else {
+        let Ok(Ok(resp)) =
+            tokio::time::timeout(Duration::from_secs(20), llm_cloned.complete(req)).await
+        else {
             return;
         };
+        if shared_cloned.is_cancelled() {
+            return;
+        }
         let Some(delta) = parse_mapper_delta(&resp.content) else {
             return;
         };

@@ -7,8 +7,9 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use qioqio_core::{ChatMessage, LlmProvider, LlmRequest};
+use qioqio_core::{ChatMessage, LlmProvider, LlmRequest, ReasoningEffort};
 use serde::Deserialize;
 
 use super::RadixControlConfig;
@@ -65,26 +66,40 @@ pub fn maybe_spawn_advisor(
     }
 
     let now_ms = shared.now_ms();
-    let can_invoke = shared.read_state(|s| {
+    let (can_invoke, cap_exhausted_without_absorb) = shared.read_state(|s| {
         if !force_on_requeue && s.telemetry.stage != RadixStage::Stage2AdvisorActive {
-            return false;
+            return (false, false);
         }
         if s.telemetry.advisor_invocations >= config.max_advisor_calls_per_stage {
-            return false;
+            let needs_terminal = s.telemetry.advisor_absorbed_ms.is_none()
+                && !shared.advisor_in_flight.load(Ordering::Acquire)
+                && !s.pending_advice.iter().any(|h| !h.delivered);
+            return (false, needs_terminal);
         }
         if !force_on_requeue
             && let Some(last_ms) = s.telemetry.last_advisor_call_ms
             && (now_ms.saturating_sub(last_ms) / 1000) < config.advisor_cooldown_secs
         {
-            return false;
+            return (false, false);
         }
-        true
+        (true, false)
     });
     if !can_invoke {
+        if cap_exhausted_without_absorb {
+            mark_advisor_terminal_unavailable(shared, now_ms);
+        }
         return;
     }
 
     let Some(llm) = advisor_llm else {
+        mark_advisor_terminal_unavailable(shared, now_ms);
+        return;
+    };
+    let Some(model) = advisor_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned)
+    else {
         mark_advisor_terminal_unavailable(shared, now_ms);
         return;
     };
@@ -107,11 +122,6 @@ pub fn maybe_spawn_advisor(
     shared.persist();
 
     let briefing = build_advisor_briefing(shared);
-    let model = advisor_model
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or("glm-5.3")
-        .to_owned();
     let shared_cloned = Arc::clone(shared);
     let llm_cloned = Arc::clone(llm);
 
@@ -125,35 +135,53 @@ pub fn maybe_spawn_advisor(
             messages: vec![ChatMessage::user(briefing)],
             tools: Vec::new(),
             visible_tool_mask: None,
-            reasoning_effort: None,
+            reasoning_effort: Some(ReasoningEffort::Medium),
             cache_hint: None,
-            temperature: Some(0.2),
-            max_tokens: Some(2048),
+            temperature: None,
+            max_tokens: None,
             timeout_ms: Some(45_000),
         };
 
-        let result = llm_cloned.complete(req).await;
+        let result = tokio::time::timeout(Duration::from_secs(50), llm_cloned.complete(req)).await;
+        if shared_cloned.is_cancelled() {
+            return;
+        }
         let done_ms = shared_cloned.now_ms();
         match result {
-            Ok(resp) => {
+            Ok(Ok(resp)) => {
                 let items = parse_advisor_hypotheses(&resp.content);
                 if items.is_empty() {
                     mark_advisor_terminal_unavailable(&shared_cloned, done_ms);
                 } else {
-                    shared_cloned.write_state(|s| {
+                    let pushed = shared_cloned.write_state(|s| {
+                        let mut count = 0usize;
                         for item in items {
+                            while s.pending_advice.len() >= 12 {
+                                if let Some(pos) = s.pending_advice.iter().position(|h| h.delivered)
+                                {
+                                    s.pending_advice.remove(pos);
+                                } else {
+                                    break;
+                                }
+                            }
                             if s.pending_advice.len() < 12 {
                                 s.pending_advice.push(item);
+                                count += 1;
                             }
                         }
+                        count
                     });
-                    shared_cloned
-                        .advisor_terminal_no_items
-                        .store(false, Ordering::Release);
-                    shared_cloned.persist();
+                    if pushed == 0 {
+                        mark_advisor_terminal_unavailable(&shared_cloned, done_ms);
+                    } else {
+                        shared_cloned
+                            .advisor_terminal_no_items
+                            .store(false, Ordering::Release);
+                        shared_cloned.persist();
+                    }
                 }
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 mark_advisor_terminal_unavailable(&shared_cloned, done_ms);
             }
         }
@@ -233,6 +261,10 @@ fn build_advisor_briefing(shared: &RadixSharedState) -> String {
             }
         }
     });
+
+    if let Some(hint) = shared.latest_platform_hint() {
+        let _ = writeln!(out, "\nPlatform Hint:\n{hint}");
+    }
 
     if !slices.is_empty() {
         out.push_str("\nRecent raw evidence slices:\n");

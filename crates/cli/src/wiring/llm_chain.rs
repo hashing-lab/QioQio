@@ -935,10 +935,19 @@ pub fn resolve_radix_advisor_env_llm_chain_with(
     resolve_named_tier_chain_for_prefix(
         &get_env,
         "radix-advisor",
-        "QIOQIO_RADIX_ADVISOR",
-        "QIOQIO_RADIX_ADVISOR",
+        "QIOQIO_RADIX_ADVISOR_LLM",
+        "QIOQIO_RADIX_ADVISOR_LLM",
         base_chain.as_ref(),
     )
+    .or_else(|| {
+        resolve_named_tier_chain_for_prefix(
+            &get_env,
+            "radix-advisor",
+            "QIOQIO_RADIX_ADVISOR",
+            "QIOQIO_RADIX_ADVISOR",
+            base_chain.as_ref(),
+        )
+    })
     .or_else(|| resolve_named_tier_env_llm_chain_with("frontier", get_env))
 }
 
@@ -1020,6 +1029,7 @@ pub fn collect_env_llm_chain_secrets_with(
         "QIOQIO_TIER_FAST_LLM",
         "QIOQIO_TIER_DEFAULT_LLM",
         "QIOQIO_TIER_FRONTIER_LLM",
+        "QIOQIO_RADIX_ADVISOR_LLM",
         "QIOQIO_RADIX_ADVISOR",
         "QIOQIO_RADIX_MAPPER_LLM",
         "QIOQIO_RADIX_MAPPER",

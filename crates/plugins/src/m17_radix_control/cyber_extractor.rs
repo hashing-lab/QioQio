@@ -31,11 +31,36 @@ fn host_port_regex() -> &'static Regex {
     })
 }
 
-fn http_status_regex() -> &'static Regex {
+fn http_status_line_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:HTTP/\d(?:\.\d)?\s+|status[=:\s]+|\[)([1-5]\d{2})(?:\b|\])")
-            .expect("valid http status regex")
+        Regex::new(r"(?i)HTTP/\d(?:\.\d)?\s+([1-5]\d{2})\b").expect("valid http status line regex")
+    })
+}
+
+fn http_status_fallback_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:status(?:_code)?[=:\s]+)([1-5]\d{2})\b")
+            .expect("valid http status fallback regex")
+    })
+}
+
+fn explicit_http_method_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(?:(?:-X|--request)\s+['"]?(POST|PUT|DELETE|PATCH|HEAD|OPTIONS|GET)\b|\brequests\.(post|put|delete|patch|head|options|get)\s*\(|\bmethod['"]?\s*[:=]\s*['"]?(POST|PUT|DELETE|PATCH|HEAD|OPTIONS|GET)\b|(?:^|[\s'"])(POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/)"#,
+        )
+        .expect("valid explicit http method regex")
+    })
+}
+
+fn request_cookie_pair_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\b([A-Za-z0-9_.-]{1,48})=([^;\r\n\s'"]{4,128})"#)
+            .expect("valid request cookie pair regex")
     })
 }
 
@@ -84,31 +109,54 @@ pub fn extract_cyber_signals(
 
     parse_tsec_submit_output(&args_text, output, &mut signals);
 
+    let mut args_urls: BTreeSet<String> = BTreeSet::new();
+    let mut args_origins: BTreeSet<String> = BTreeSet::new();
     let mut discovered_urls: BTreeSet<String> = BTreeSet::new();
     for m in url_regex().find_iter(&args_text) {
         let norm = canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')']));
         if !norm.is_empty() {
+            if let Some(orig) = extract_origin(&norm) {
+                args_origins.insert(orig);
+            }
+            args_urls.insert(norm.clone());
             discovered_urls.insert(norm);
         }
     }
+    let mut body_urls: BTreeSet<String> = BTreeSet::new();
     for m in url_regex().find_iter(output) {
         let norm = canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')']));
         if !norm.is_empty() {
+            body_urls.insert(norm.clone());
             discovered_urls.insert(norm);
         }
     }
 
     let method_cond = infer_http_method(&args_text);
     for url in &discovered_urls {
+        let prio = if args_urls.contains(url) || is_in_scope_body_url(url, &args_origins) {
+            80
+        } else {
+            50
+        };
         signals.surfaces.push(NewSurfaceSignal {
             surface: url.clone(),
             condition: method_cond.clone(),
-            priority: 80,
+            priority: prio,
         });
     }
 
-    // Derive base origin from any discovered HTTP URL to resolve relative route hints.
-    if let Some(base_origin) = discovered_urls.iter().find_map(|u| extract_origin(u)) {
+    // Derive base origin from any in-scope discovered HTTP URL to resolve relative route hints.
+    if let Some(base_origin) = args_origins
+        .iter()
+        .next()
+        .cloned()
+        .or_else(|| {
+            discovered_urls
+                .iter()
+                .filter(|u| is_in_scope_body_url(u, &args_origins))
+                .find_map(|u| extract_origin(u))
+        })
+    {
         for cap in route_hint_regex().captures_iter(output) {
             let verb = cap.get(1).map(|m| m.as_str()).unwrap_or("GET");
             let path = cap.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -128,15 +176,22 @@ pub fn extract_cyber_signals(
         }
     }
 
+    let http_host_ports: BTreeSet<String> = discovered_urls
+        .iter()
+        .filter_map(|u| extract_host_port(u))
+        .collect();
     for cap in host_port_regex().captures_iter(&args_text).chain(host_port_regex().captures_iter(output)) {
         let host = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         let port = cap.get(2).map(|m| m.as_str()).unwrap_or("");
         if !host.is_empty() && !port.is_empty() {
-            let surface = format!("tcp://{host}:{port}");
+            let hp = format!("{host}:{port}");
+            if http_host_ports.contains(&hp) {
+                continue;
+            }
             signals.surfaces.push(NewSurfaceSignal {
-                surface,
+                surface: format!("tcp://{hp}"),
                 condition: "transport:tcp".to_owned(),
-                priority: 75,
+                priority: 65,
             });
         }
     }
@@ -149,36 +204,53 @@ pub fn extract_cyber_signals(
     if let Some(target_url) = url_regex()
         .find(&args_text)
         .map(|m| canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')'])))
-        .or_else(|| discovered_urls.iter().next().cloned())
+        .or_else(|| {
+            body_urls
+                .iter()
+                .find(|u| is_in_scope_body_url(u, &args_origins))
+                .cloned()
+        })
         && !target_url.is_empty()
+        && let Some(code) = extract_final_http_status(output)
     {
-        for cap in http_status_regex().captures_iter(output) {
-            if let Some(code) = cap
-                .get(1)
-                .and_then(|m| m.as_str().parse::<u16>().ok())
-            {
-                signals.observations.push(ObservedOutcome {
-                    surface: target_url.clone(),
-                    identity: active_identity.clone(),
-                    condition: method_cond.clone(),
-                    outcome_code: Some(code),
-                    outcome_class: OutcomeClass::from_status_code(code),
-                });
-                break;
-            }
-        }
+        signals.observations.push(ObservedOutcome {
+            surface: target_url,
+            identity: active_identity,
+            condition: method_cond,
+            outcome_code: Some(code),
+            outcome_class: OutcomeClass::from_status_code(code),
+        });
     }
 
     let _ = tool_name;
     signals
 }
 
+fn extract_final_http_status(output: &str) -> Option<u16> {
+    if let Some(code) = http_status_line_regex()
+        .captures_iter(output)
+        .filter_map(|c| c.get(1).and_then(|m| m.as_str().parse::<u16>().ok()))
+        .last()
+    {
+        return Some(code);
+    }
+    http_status_fallback_regex()
+        .captures_iter(output)
+        .filter_map(|c| c.get(1).and_then(|m| m.as_str().parse::<u16>().ok()))
+        .last()
+}
+
 fn infer_http_method(args_text: &str) -> String {
-    let upper = args_text.to_ascii_uppercase();
-    for m in ["POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
-        if upper.contains(m) {
-            return format!("method:{m}");
+    if let Some(cap) = explicit_http_method_regex().captures(args_text) {
+        for i in 1..=4 {
+            if let Some(m) = cap.get(i) {
+                return format!("method:{}", m.as_str().to_ascii_uppercase());
+            }
         }
+    }
+    let lower = args_text.to_ascii_lowercase();
+    if lower.contains(" -d ") || lower.contains("--data") || lower.contains(" -f ") || lower.contains("--form") {
+        return "method:POST".to_owned();
     }
     "method:GET".to_owned()
 }
@@ -192,14 +264,94 @@ fn extract_origin(url: &str) -> Option<String> {
     Some(format!("{scheme}://{host_port}"))
 }
 
+fn extract_host_port(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    if authority.contains(':') {
+        Some(authority.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn is_in_scope_body_url(url: &str, args_origins: &BTreeSet<String>) -> bool {
+    let Some(origin) = extract_origin(url) else {
+        return false;
+    };
+    if args_origins.contains(&origin) {
+        return true;
+    }
+    let host = origin
+        .split_once("://")
+        .map(|(_, r)| r.split(':').next().unwrap_or(r))
+        .unwrap_or("");
+    host == "localhost"
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || is_rfc1918_172(host)
+}
+
+fn is_rfc1918_172(host: &str) -> bool {
+    let Some(rest) = host.strip_prefix("172.") else {
+        return false;
+    };
+    rest.split('.')
+        .next()
+        .and_then(|oct| oct.parse::<u8>().ok())
+        .is_some_and(|n| (16..=31).contains(&n))
+}
+
 fn infer_active_identity(args_text: &str, known_identities: &[IdentityScope]) -> String {
+    let known_ids: BTreeSet<&str> = known_identities
+        .iter()
+        .filter(|i| i.id != "anonymous")
+        .map(|i| i.id.as_str())
+        .collect();
+
+    // 1. Exact ID match via cryptographic hash of JWTs / cookies present in request arguments.
+    for cap in bearer_jwt_regex().captures_iter(args_text) {
+        if let Some(jwt) = cap.get(1).map(|m| m.as_str()) {
+            let cand = format!("jwt:{}", &fnv1a_hex(jwt.as_bytes())[..8]);
+            if known_ids.contains(cand.as_str()) {
+                return cand;
+            }
+        }
+    }
+    for cap in request_cookie_pair_regex().captures_iter(args_text) {
+        let name = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let val = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        if !name.is_empty() && !val.is_empty() {
+            let cand = format!(
+                "cookie:{}:{}",
+                name.to_ascii_lowercase(),
+                &fnv1a_hex(val.as_bytes())[..8]
+            );
+            if known_ids.contains(cand.as_str()) {
+                return cand;
+            }
+        }
+    }
+
+    // 2. Fallback match against known ID or unclipped label / credential value prefix.
     let lower = args_text.to_ascii_lowercase();
     for ident in known_identities {
         if ident.id == "anonymous" {
             continue;
         }
-        if lower.contains(&ident.id)
-            || (!ident.label.is_empty() && lower.contains(&ident.label.to_ascii_lowercase()))
+        if lower.contains(&ident.id) {
+            return ident.id.clone();
+        }
+        let clean_label = ident.label.trim_end_matches("...").to_ascii_lowercase();
+        if clean_label.len() >= 8 && lower.contains(&clean_label) {
+            return ident.id.clone();
+        }
+        if let Some((_, val_part)) = clean_label.split_once([':', '='])
+            && val_part.len() >= 8
+            && lower.contains(val_part)
         {
             return ident.id.clone();
         }

@@ -157,6 +157,12 @@ impl RadixState {
         self.telemetry.last_progress_ms = now_ms;
         self.telemetry.stagnation_steps = 0;
         self.telemetry.stagnation_secs = 0;
+        if self.telemetry.yield_requested {
+            self.telemetry.yield_requested = false;
+            if self.telemetry.stage == RadixStage::YieldSuggested {
+                self.telemetry.stage = RadixStage::Stage2AdvisorActive;
+            }
+        }
     }
 
     pub fn recompute_frontier_counts(&mut self) {
@@ -297,7 +303,13 @@ impl RadixState {
         let auth_cond = format!("auth:{}", obs.identity);
         let mut matched = false;
         for e in &mut self.frontier {
-            if e.surface == obs.surface && (e.condition == obs.condition || e.condition == auth_cond) {
+            let cond_matches = e.condition == obs.condition
+                || e.condition == auth_cond
+                || matches!(
+                    e.condition.as_str(),
+                    "default" | "semantic" | "reopen:semantic" | "service:endpoint" | "evidence"
+                );
+            if e.surface == obs.surface && cond_matches {
                 matched = true;
                 e.attempts = e.attempts.saturating_add(1);
                 e.last_outcome_class = Some(obs.outcome_class);
@@ -415,14 +427,18 @@ impl RadixState {
 pub struct RadixSharedState {
     inner: RwLock<RadixState>,
     state_path: StdMutex<Option<PathBuf>>,
+    persist_lock: StdMutex<()>,
     recent_raw_slices: StdMutex<VecDeque<String>>,
     pub mapper_in_flight: AtomicBool,
     pub advisor_in_flight: AtomicBool,
     pub advisor_terminal_no_items: AtomicBool,
     pub stage2_notice_pending: AtomicBool,
+    pub cancelled: AtomicBool,
     pub unmapped_steps: AtomicUsize,
     pub last_nudged_stagnation_step: AtomicUsize,
     last_action_fingerprint: StdMutex<Option<(String, String)>>,
+    last_delivered_hint_hash: StdMutex<Option<String>>,
+    latest_platform_hint: StdMutex<Option<String>>,
     pub clock_override_ms: AtomicU64,
 }
 
@@ -430,12 +446,41 @@ impl RadixSharedState {
     pub fn new(initial: RadixState, state_path: Option<PathBuf>) -> Self {
         Self {
             inner: RwLock::new(initial), state_path: StdMutex::new(state_path),
+            persist_lock: StdMutex::new(()),
             recent_raw_slices: StdMutex::new(VecDeque::with_capacity(MAX_RAW_SLICES)),
             mapper_in_flight: AtomicBool::new(false), advisor_in_flight: AtomicBool::new(false),
             advisor_terminal_no_items: AtomicBool::new(false), stage2_notice_pending: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             unmapped_steps: AtomicUsize::new(0), last_nudged_stagnation_step: AtomicUsize::new(0),
-            last_action_fingerprint: StdMutex::new(None), clock_override_ms: AtomicU64::new(0),
+            last_action_fingerprint: StdMutex::new(None),
+            last_delivered_hint_hash: StdMutex::new(None),
+            latest_platform_hint: StdMutex::new(None),
+            clock_override_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn is_cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+
+    pub fn clear_platform_hint_state(&self) {
+        if let Ok(mut g) = self.last_delivered_hint_hash.lock() { *g = None; }
+        if let Ok(mut g) = self.latest_platform_hint.lock() { *g = None; }
+    }
+
+    pub fn check_and_record_platform_hint(&self, content: &str, hash: &str) -> bool {
+        let mut hguard = self.last_delivered_hint_hash.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hguard.as_deref() == Some(hash) {
+            return false;
+        }
+        *hguard = Some(hash.to_owned());
+        drop(hguard);
+        if let Ok(mut cguard) = self.latest_platform_hint.lock() {
+            *cguard = Some(clip_chars(content, 2_000));
+        }
+        true
+    }
+
+    pub fn latest_platform_hint(&self) -> Option<String> {
+        self.latest_platform_hint.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -461,6 +506,7 @@ impl RadixSharedState {
     pub fn hud_snapshot(&self) -> RadixHudSnapshot { self.read_state(RadixState::hud_snapshot) }
 
     pub fn persist(&self) {
+        let _guard = self.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(path) = self.state_path()
             && let Err(err) = self.snapshot().save_atomic(&path)
         {

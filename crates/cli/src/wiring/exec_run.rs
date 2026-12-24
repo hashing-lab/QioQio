@@ -79,17 +79,19 @@ pub(crate) fn make_agent_task(
     if skip_stop_critic {
         metadata.insert("skip_stop_critic".to_owned(), json!(true));
     }
-    if !cfg!(test)
+    let m17_active = profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m17_radix_control");
+    if m17_active
+        && !cfg!(test)
         && let Ok(raw) = std::env::var("QIOQIO_RADIX_TARGET_GOALS")
         && let Ok(parsed) = raw.trim().parse::<u64>()
         && parsed > 0
     {
         metadata.insert("target_flags".to_owned(), json!(parsed));
-    } else if profile
-        .plugins
-        .effective_enabled()
-        .iter()
-        .any(|id| id == "m17_radix_control")
+    } else if m17_active
         && let Some(m17) = &profile.plugins.config.m17_radix_control
         && m17.target_goals > 0
     {
@@ -683,6 +685,17 @@ pub(super) async fn exec_run_inner(
             std::env::var_os(qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
+                .or_else(|| {
+                    profile
+                        .plugins
+                        .config
+                        .m17_radix_control
+                        .as_ref()
+                        .and_then(|c| c.sink_path.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
                 .unwrap_or_else(|| {
                     session_dir.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME)
                 })
@@ -731,6 +744,17 @@ pub(super) async fn exec_run_inner(
         let raw_state = std::env::var_os("QIOQIO_RADIX_STATE_PATH")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .or_else(|| {
+                profile
+                    .plugins
+                    .config
+                    .m17_radix_control
+                    .as_ref()
+                    .and_then(|c| c.state_path.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
             .unwrap_or_else(|| session_dir.join("radix_state.json"));
         let state_path = if raw_state.is_relative() {
             std::env::current_dir()?.join(raw_state)

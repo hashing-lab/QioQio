@@ -633,9 +633,6 @@ pub(super) fn to_genai_options(
         }
     }
 
-    if let Some(temp) = req.temperature {
-        opts = opts.with_temperature(f64::from(temp));
-    }
     if let Some(max_tokens) = max_tokens {
         opts = opts.with_max_tokens(max_tokens);
     }
@@ -646,7 +643,10 @@ pub(super) fn to_genai_options(
         MinEffortFloorScope::All => wire.min_reasoning_effort,
         MinEffortFloorScope::ToolTurns => has_tools.then_some(wire.min_reasoning_effort).flatten(),
     };
-    let requested_budget_tokens = if req.reasoning_effort == Some(ReasoningEffort::Minimal) {
+    let requested_budget_tokens = if matches!(
+        req.reasoning_effort,
+        Some(ReasoningEffort::Zero | ReasoningEffort::Minimal)
+    ) {
         None
     } else {
         current_thinking_budget_tokens()
@@ -656,6 +656,7 @@ pub(super) fn to_genai_options(
                 wire.thinking_budget_tokens.and_then(|b| b.for_tier(tier))
             })
             .filter(|&tokens| tokens > 0)
+            .filter(|&tokens| max_tokens.is_none_or(|m| m > tokens))
     };
     let active_budget_tokens = if budget_tokens_allowed {
         requested_budget_tokens
@@ -723,6 +724,13 @@ pub(super) fn to_genai_options(
         } else {
             opts = opts.with_reasoning_effort(GenaiReasoningEffort::Budget(budget));
         }
+    }
+
+    // Anthropic-compatible endpoints reject non-1.0 temperature whenever `thinking.type == "enabled"`.
+    if let Some(temp) = req.temperature
+        && !(relay_anthropic_effort && sent_budget_tokens)
+    {
+        opts = opts.with_temperature(f64::from(temp));
     }
 
     if preserve_wrapup_tools {

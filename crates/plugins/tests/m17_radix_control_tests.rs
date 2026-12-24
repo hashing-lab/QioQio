@@ -772,3 +772,297 @@ async fn non_requeue_restart_resets_stale_stage_and_clock_without_spawning_advis
         assert!(s.frontier.iter().any(|f| f.status == FrontierStatus::Reopened));
     });
 }
+
+#[tokio::test]
+async fn subagent_before_model_never_steals_leader_advisor_or_stage2_notice() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let advisor_llm = Arc::new(DelayedMockLlm::new(
+        "mock-glm-5.3",
+        Duration::from_millis(10),
+        r#"{"hypotheses":[{"id":"h1","summary":"Try admin token on /vault","target_surface":"http://10.0.0.5/vault","suggested_identity":"role:admin","confidence":0.9}]}"#,
+    ));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        stage2_trigger_secs_single: 240,
+        yield_stagnation_secs_single: 660,
+        ..Default::default()
+    })
+    .with_advisor_llm(advisor_llm.clone(), "glm-5.3");
+    let shared = plugin.shared_state();
+    let t0 = shared.now_ms();
+    shared.clock_override_ms.store(t0, Ordering::Release);
+
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    // Enter Stage 2 on leader, wait for advisor hypothesis to arrive.
+    shared.clock_override_ms.store(t0 + 250_000, Ordering::Release);
+    let mut leader_msgs = vec![ChatMessage::user("Solve")];
+    call_before_model(&plugin, &ctx, &mut leader_msgs, 1).await;
+    for _ in 0..30 {
+        if !shared.advisor_in_flight.load(Ordering::Acquire)
+            && shared.read_state(|s| !s.pending_advice.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Subagent calling before_model FIRST must NOT steal advisor hypotheses or set absorbed.
+    let sub = plugin.clone_for_subagent();
+    let mut sub_msgs = vec![ChatMessage::user("Subagent probe")];
+    call_before_model(&sub, &ctx, &mut sub_msgs, 2).await;
+    assert_eq!(sub_msgs.len(), 1, "subagent before_model must remain silent");
+    shared.read_state(|s| {
+        assert!(s.pending_advice.iter().any(|h| !h.delivered));
+        assert!(s.telemetry.advisor_absorbed_ms.is_none());
+    });
+
+    // Leader still receives [Radix Advisor] cleanly.
+    call_before_model(&plugin, &ctx, &mut leader_msgs, 3).await;
+    assert!(leader_msgs.last().unwrap().content.contains("[Radix Advisor]"));
+    shared.read_state(|s| {
+        assert!(s.pending_advice.iter().all(|h| h.delivered));
+        assert!(s.telemetry.advisor_absorbed_ms.is_some());
+    });
+}
+
+#[tokio::test]
+async fn radix_hint_sidecar_delivered_once_to_leader_only() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let hint_path = dir.path().join("session").join("radix_hint.txt");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    std::fs::write(&hint_path, "Inspect /internal/export with X-Role header\n").unwrap();
+
+    // Subagent must ignore radix_hint.txt.
+    let sub = plugin.clone_for_subagent();
+    let mut sub_msgs = vec![ChatMessage::user("Subagent")];
+    call_before_model(&sub, &ctx, &mut sub_msgs, 1).await;
+    assert_eq!(sub_msgs.len(), 1);
+
+    // Leader receives hint once; repeated calls do not re-inject unchanged hint.
+    let mut leader_msgs = vec![ChatMessage::user("Leader")];
+    call_before_model(&plugin, &ctx, &mut leader_msgs, 1).await;
+    assert_eq!(leader_msgs.len(), 2);
+    assert!(leader_msgs[1].content.contains("[Radix Platform Hint]"));
+    assert!(leader_msgs[1].content.contains("/internal/export"));
+
+    call_before_model(&plugin, &ctx, &mut leader_msgs, 2).await;
+    assert_eq!(leader_msgs.len(), 2, "unchanged hint must not re-inject");
+    assert_eq!(
+        plugin.shared_state().latest_platform_hint().as_deref(),
+        Some("Inspect /internal/export with X-Role header")
+    );
+}
+
+#[tokio::test]
+async fn jwt_reopen_closes_to_explored_and_extractor_filters_noise_and_query_fuzzing() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        target_goals: 1,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 1) Redirect chain 302 -> 403 must record final 403 AccessDenied, skip duplicate tcp://,
+    //    and demote external W3C/CDN body URLs below on_stop high-priority threshold (<70).
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "r1",
+        "bash_pty",
+        json!({"command": "curl -iL http://10.0.0.5:8080/admin | head -n 40"}),
+        "HTTP/1.1 302 Found\r\nLocation: /admin\r\n\r\nHTTP/1.1 403 Forbidden\r\n\r\n<html xmlns=\"http://www.w3.org/1999/xhtml\">[200 bytes]</html>",
+    )
+    .await;
+
+    plugin.shared_state().read_state(|s| {
+        assert!(!s.frontier.iter().any(|f| f.surface == "tcp://10.0.0.5:8080"));
+        let obs = s
+            .observations
+            .iter()
+            .find(|o| o.surface == "http://10.0.0.5:8080/admin")
+            .expect("admin observation");
+        assert_eq!(obs.condition, "method:GET", "| head must not misclassify GET as HEAD");
+        assert_eq!(obs.outcome_code, Some(403));
+        assert_eq!(obs.outcome_class, OutcomeClass::AccessDenied);
+        if let Some(ext) = s.frontier.iter().find(|f| f.surface.contains("w3.org")) {
+            assert!(ext.priority < 70, "external CDN/W3C URL must stay below stop-gate prio");
+        }
+    });
+
+    // 2) Long JWT (>24 chars, clipped with "...") auto-reopens /admin and closes cleanly on replay.
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYWRtaW4ifQ.sig9876543210";
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "r2",
+        "bash_pty",
+        json!({"command": "curl -s -X POST http://10.0.0.5:8080/login"}),
+        &format!("HTTP/1.1 200 OK\r\n\r\n{{\"token\":\"{jwt}\"}}"),
+    )
+    .await;
+
+    let jwt_id = plugin.shared_state().read_state(|s| {
+        let id = s
+            .identities
+            .iter()
+            .find(|i| i.id.starts_with("jwt:"))
+            .expect("jwt identity registered")
+            .id
+            .clone();
+        assert!(s.frontier.iter().any(|f| {
+            f.surface == "http://10.0.0.5:8080/admin"
+                && f.condition == format!("auth:{id}")
+                && f.status == FrontierStatus::Reopened
+        }));
+        id
+    });
+
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "r3",
+        "bash_pty",
+        json!({"command": format!("curl -i -H 'Authorization: Bearer {jwt}' http://10.0.0.5:8080/admin")}),
+        "HTTP/1.1 200 OK\r\n\r\nwelcome admin",
+    )
+    .await;
+
+    plugin.shared_state().read_state(|s| {
+        let entry = s
+            .frontier
+            .iter()
+            .find(|f| f.surface == "http://10.0.0.5:8080/admin" && f.condition == format!("auth:{jwt_id}"))
+            .expect("reopened jwt entry");
+        assert_eq!(
+            entry.status,
+            FrontierStatus::Explored,
+            "replaying exact JWT must close Reopened frontier to Explored"
+        );
+    });
+
+    // 3) Query-string fuzzing (?id=1, ?id=2) canonicalizes to one surface and increments stagnation.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "q1",
+        "bash_pty",
+        json!({"command": "curl -i 'http://10.0.0.5:8080/search?id=1'"}),
+        "HTTP/1.1 200 OK\r\n\r\nempty",
+    )
+    .await;
+    let stag_after_q1 = plugin.shared_state().read_state(|s| s.telemetry.stagnation_steps);
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "q2",
+        "bash_pty",
+        json!({"command": "curl -i 'http://10.0.0.5:8080/search?id=2'"}),
+        "HTTP/1.1 200 OK\r\n\r\nempty",
+    )
+    .await;
+    let stag_after_q2 = plugin.shared_state().read_state(|s| s.telemetry.stagnation_steps);
+    assert_eq!(stag_after_q2, stag_after_q1 + 1, "query fuzzing must not reset stagnation");
+}
+
+#[tokio::test]
+async fn stage2_second_advisor_reinvocation_and_on_stop_honors_yield_requested() {
+    let dir = TempDir::new().unwrap();
+    let advisor_llm = Arc::new(DelayedMockLlm::new(
+        "mock-glm-5.3",
+        Duration::from_millis(10),
+        r#"{"hypotheses":[{"id":"h1","summary":"Try alternate endpoint","confidence":0.85}]}"#,
+    ));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        stage2_trigger_secs_single: 240,
+        yield_stagnation_secs_single: 660,
+        advisor_cooldown_secs: 240,
+        max_advisor_calls_per_stage: 2,
+        target_goals: 1,
+        ..Default::default()
+    })
+    .with_advisor_llm(advisor_llm.clone(), "glm-5.3");
+    let shared = plugin.shared_state();
+    let t0 = shared.now_ms();
+    shared.clock_override_ms.store(t0, Ordering::Release);
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    shared.write_state(|s| {
+        s.upsert_frontier("http://10.0.0.5/open", "method:GET", 85, t0);
+    });
+
+    // 1st advisor call at t0 + 250s.
+    let mut msgs = vec![ChatMessage::user("Solve")];
+    shared.clock_override_ms.store(t0 + 250_000, Ordering::Release);
+    call_before_model(&plugin, &ctx, &mut msgs, 1).await;
+    for _ in 0..30 {
+        if !shared.advisor_in_flight.load(Ordering::Acquire) && advisor_llm.calls.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(advisor_llm.calls.load(Ordering::Acquire), 1);
+    call_before_model(&plugin, &ctx, &mut msgs, 2).await;
+
+    // 2nd advisor call fires after 240s cooldown inside Stage 2 (t0 + 500s).
+    shared.clock_override_ms.store(t0 + 500_000, Ordering::Release);
+    call_before_model(&plugin, &ctx, &mut msgs, 3).await;
+    for _ in 0..30 {
+        if !shared.advisor_in_flight.load(Ordering::Acquire) && advisor_llm.calls.load(Ordering::Acquire) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(advisor_llm.calls.load(Ordering::Acquire), 2);
+    call_before_model(&plugin, &ctx, &mut msgs, 4).await;
+
+    // Advance past yield (660s) -> yield_requested=true -> on_stop must return Continue!
+    shared.clock_override_ms.store(t0 + 670_000, Ordering::Release);
+    call_before_model(&plugin, &ctx, &mut msgs, 5).await;
+    assert!(shared.read_state(|s| s.telemetry.yield_requested));
+    let stop_ctx = StopContext {
+        stop_retry_count: 0,
+        max_stop_retries: 3,
+        last_response: None,
+        last_head_event_id: None,
+        work_dir: dir.path().to_path_buf(),
+        diagnostics: Vec::new(),
+    };
+    assert_eq!(
+        plugin.on_stop(&ctx, &stop_ctx).await.unwrap(),
+        HookDecision::Continue,
+        "on_stop must honor yield_requested=true"
+    );
+
+    // Recovery progress clears yield_requested and reverts stage back to Stage2AdvisorActive.
+    shared.write_state(|s| s.mark_progress(t0 + 680_000));
+    shared.read_state(|s| {
+        assert!(!s.telemetry.yield_requested);
+        assert_eq!(s.telemetry.stage, RadixStage::Stage2AdvisorActive);
+    });
+}

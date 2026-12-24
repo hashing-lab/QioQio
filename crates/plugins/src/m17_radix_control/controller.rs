@@ -2,12 +2,13 @@
 //! and `on_stop` (Active SLAM stop gate) controller for `m17_radix_control`.
 
 use std::fmt::Write as _;
+use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use qioqio_core::{
     ChatMessage, CoreResult, HookDecision, LlmProvider, ModelHookContext, PluginContext,
-    StopContext,
+    StopContext, fnv1a_hex,
 };
 
 use super::advisor::maybe_spawn_advisor;
@@ -23,8 +24,12 @@ pub fn handle_before_model(
     advisor_model: Option<&str>,
     model_ctx: &mut ModelHookContext<'_>,
 ) -> CoreResult<HookDecision> {
+    if config.is_subagent {
+        return Ok(HookDecision::Continue);
+    }
+
     let now_ms = shared.now_ms();
-    let (entered_stage2, state_changed) = shared.write_state(|state| {
+    let (entered_stage2, stage2_active_stalled, state_changed) = shared.write_state(|state| {
         let stag_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
         state.telemetry.stagnation_secs = stag_secs;
 
@@ -42,12 +47,10 @@ pub fn handle_before_model(
         let mut entered_s2 = false;
         let mut changed = false;
 
-        if state.telemetry.stage == RadixStage::Stage1Fast
-            && !config.is_subagent
-            && stag_secs >= stage2_thresh
-        {
+        if state.telemetry.stage == RadixStage::Stage1Fast && stag_secs >= stage2_thresh {
             state.telemetry.stage = RadixStage::Stage2AdvisorActive;
             state.telemetry.stage2_entered_ms = Some(now_ms);
+            state.telemetry.advisor_absorbed_ms = None;
             shared.stage2_notice_pending.store(true, Ordering::Release);
             entered_s2 = true;
             changed = true;
@@ -64,7 +67,6 @@ pub fn handle_before_model(
         }
 
         if state.telemetry.stage == RadixStage::Stage2AdvisorActive
-            && !config.is_subagent
             && state.telemetry.advisor_absorbed_ms.is_some()
             && stag_secs >= yield_thresh
             && !state.telemetry.yield_requested
@@ -74,15 +76,25 @@ pub fn handle_before_model(
             changed = true;
         }
 
-        (entered_s2, changed)
+        let s2_stalled = state.telemetry.stage == RadixStage::Stage2AdvisorActive
+            && stag_secs >= stage2_thresh;
+        (entered_s2, s2_stalled, changed)
     });
 
     if state_changed {
         shared.persist();
     }
 
-    if entered_stage2 {
+    if entered_stage2 || stage2_active_stalled {
         maybe_spawn_advisor(config, shared, advisor_llm, advisor_model, false);
+    }
+
+    // Priority 0: Deliver newly written platform hint sidecar (`radix_hint.txt`) once.
+    if let Some(hint_msg) = poll_platform_hint(shared, config.max_nudge_chars) {
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, hint_msg));
+        return Ok(HookDecision::Continue);
     }
 
     // Priority 1: Deliver newly arrived async advisor hypotheses.
@@ -160,6 +172,22 @@ pub fn handle_before_model(
     Ok(HookDecision::Continue)
 }
 
+fn poll_platform_hint(shared: &RadixSharedState, max_chars: usize) -> Option<String> {
+    let state_path = shared.state_path()?;
+    let hint_path = state_path.parent()?.join("radix_hint.txt");
+    let raw = fs::read_to_string(hint_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hash = fnv1a_hex(trimmed.as_bytes());
+    if !shared.check_and_record_platform_hint(trimmed, &hash) {
+        return None;
+    }
+    let formatted = format!("[Radix Platform Hint]\n{trimmed}");
+    Some(clip_chars(&formatted, max_chars))
+}
+
 fn build_stage2_notice(shared: &RadixSharedState) -> String {
     shared.read_state(|state| {
         let mut out = format!(
@@ -230,6 +258,9 @@ pub async fn handle_on_stop(
     }
 
     let feedback_opt = shared.read_state(|state| {
+        if state.telemetry.yield_requested {
+            return None;
+        }
         if state.telemetry.target_goals > 0
             && state.telemetry.verified_goals >= state.telemetry.target_goals
         {

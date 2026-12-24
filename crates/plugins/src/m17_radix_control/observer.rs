@@ -35,9 +35,17 @@ pub fn canonicalize_surface(raw: &str) -> String {
         return String::new();
     }
     if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let (auth, path) = rest.find('/').map_or((rest, ""), |i| (&rest[..i], &rest[i..]));
+        let scheme_l = scheme.to_ascii_lowercase();
+        let rest_clean = if scheme_l == "http" || scheme_l == "https" {
+            rest.split(['?', '#']).next().unwrap_or(rest)
+        } else {
+            rest
+        };
+        let (auth, path) = rest_clean
+            .find('/')
+            .map_or((rest_clean, ""), |i| (&rest_clean[..i], &rest_clean[i..]));
         let norm_path = if path.len() > 1 { path.trim_end_matches('/') } else { path };
-        format!("{}://{}{norm_path}", scheme.to_ascii_lowercase(), auth.to_ascii_lowercase())
+        format!("{scheme_l}://{}{norm_path}", auth.to_ascii_lowercase())
     } else if trimmed.starts_with('/') && trimmed.len() > 1 {
         trimmed.trim_end_matches('/').to_owned()
     } else {
@@ -144,7 +152,7 @@ pub fn observe_tool_call(
 ) {
     let now_ms = shared.now_ms();
     let args_hash = fnv1a_hex(canonical_json_string(&call.arguments).as_bytes());
-    let _repeated = shared.update_action_fingerprint(&call.name, &args_hash);
+    let _ = shared.update_action_fingerprint(&call.name, &args_hash);
     let snippet = bounded_utf8_prefix(&output.content, MAX_SNIPPET_BYTES);
 
     let mut signals = ExtractedSignals::default();
@@ -159,7 +167,7 @@ pub fn observe_tool_call(
     }
 
     if let Some(sink_path) = resolve_sink_path(tool_ctx, config_sink_path) {
-        ingest_sink_incremental(&sink_path, sink_cursors, &mut signals);
+        ingest_sink_incremental(&sink_path, sink_cursors, extractor_mode, &mut signals);
     }
 
     let step_num = shared.write_state(|state| {
@@ -240,17 +248,14 @@ fn merge_signals(dst: &mut ExtractedSignals, src: ExtractedSignals) {
 pub fn ingest_sink_incremental(
     path: &Path,
     cursors: &Arc<StdMutex<HashMap<PathBuf, u64>>>,
+    extractor_mode: ExtractorMode,
     signals: &mut ExtractedSignals,
 ) {
+    let mut guard = cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Ok(mut file) = File::open(path) else { return };
     let Ok(meta) = file.metadata() else { return };
     let file_len = meta.len();
-    let mut cursor = cursors
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(path)
-        .copied()
-        .unwrap_or(0);
+    let mut cursor = guard.get(path).copied().unwrap_or(0);
     if file_len < cursor { cursor = 0; }
     if file_len == cursor || file.seek(SeekFrom::Start(cursor)).is_err() { return; }
 
@@ -260,12 +265,12 @@ pub fn ingest_sink_incremental(
     if n == 0 { return; }
     buf.truncate(n);
 
-    let chunk = String::from_utf8_lossy(&buf);
     let (mut consumed, mut offset) = (0usize, 0usize);
-    for segment in chunk.split_inclusive('\n') {
-        let seg_len = segment.len();
-        let has_nl = segment.ends_with('\n');
-        let trimmed = segment.trim();
+    for raw_seg in buf.split_inclusive(|&b| b == b'\n') {
+        let seg_len = raw_seg.len();
+        let has_nl = raw_seg.ends_with(b"\n");
+        let text = String::from_utf8_lossy(raw_seg);
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             if has_nl { consumed = offset + seg_len; }
             offset += seg_len;
@@ -273,7 +278,7 @@ pub fn ingest_sink_incremental(
         }
         match serde_json::from_str::<Value>(trimmed) {
             Ok(val) => {
-                parse_sink_value(&val, signals);
+                parse_sink_value(&val, extractor_mode, signals);
                 consumed = offset + seg_len;
             }
             Err(_) if has_nl => consumed = offset + seg_len,
@@ -283,7 +288,6 @@ pub fn ingest_sink_incremental(
     }
 
     if consumed > 0 {
-        let mut guard = cursors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert(path.to_path_buf(), cursor.saturating_add(consumed as u64));
     }
 }
@@ -314,14 +318,21 @@ fn push_surface_or_obs(obj: &Map<String, Value>, surface: &str, cond: String, pr
     }
 }
 
-fn parse_sink_value(val: &Value, signals: &mut ExtractedSignals) {
+fn parse_sink_value(val: &Value, extractor_mode: ExtractorMode, signals: &mut ExtractedSignals) {
     let Some(obj) = val.as_object() else { return };
     let kind = obj.get("record_kind").and_then(Value::as_str).unwrap_or("surface").trim().to_ascii_lowercase();
     match kind.as_str() {
         "goal" => {
-            if let Some(count) = obj.get("correct_flag_count").or_else(|| obj.get("verified_goals"))
-                .and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok())
-            {
+            let goal_count = obj
+                .get("verified_goals")
+                .or_else(|| {
+                    (extractor_mode == ExtractorMode::Cyber)
+                        .then(|| obj.get("correct_flag_count"))
+                        .flatten()
+                })
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok());
+            if let Some(count) = goal_count {
                 signals.reported_verified_goals = Some(signals.reported_verified_goals.map_or(count, |c| c.max(count)));
             }
             if obj.get("all_solved").and_then(Value::as_bool) == Some(true) {

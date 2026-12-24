@@ -303,6 +303,10 @@ impl HarnessPlugin for RadixControlPlugin {
         });
 
         self.shared
+            .cancelled
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.shared.clear_platform_hint_state();
+        self.shared
             .advisor_terminal_no_items
             .store(false, std::sync::atomic::Ordering::Release);
         self.shared
@@ -381,6 +385,9 @@ impl HarnessPlugin for RadixControlPlugin {
         _outcome: &mut AgentRunOutcome,
     ) -> CoreResult<()> {
         if !self.config.is_subagent {
+            self.shared
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
             self.shared.persist();
         }
         Ok(())
