@@ -20,6 +20,8 @@ const headingTags = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 // ATX headings may be indented up to three spaces. A seventh hash is literal.
 const atxHeading = /^ {0,3}(#{1,6})(?:[ \t]+(.*))?$/;
 
+const thematicBreak = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+
 function parseBlocks(markdown: string): Block[] {
   const lines = markdown.split(/\r?\n/);
   const blocks: Block[] = [];
@@ -46,7 +48,7 @@ function parseBlocks(markdown: string): Block[] {
       continue;
     }
 
-    if (/^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line)) {
+    if (thematicBreak.test(line)) {
       blocks.push({ type: "hr" });
       i += 1;
       continue;
@@ -100,6 +102,8 @@ function parseBlocks(markdown: string): Block[] {
       lines[i]!.trim() !== "" &&
       !/^```/.test(lines[i]!) &&
       !atxHeading.test(lines[i]!) &&
+      // Dashes after prose may be a Setext underline, not a separator.
+      !(thematicBreak.test(lines[i]!) && !lines[i]!.includes("-")) &&
       !lines[i]!.startsWith(">") &&
       !/^\s*[-*+]\s+/.test(lines[i]!) &&
       !/^\s*\d+\.\s+/.test(lines[i]!)

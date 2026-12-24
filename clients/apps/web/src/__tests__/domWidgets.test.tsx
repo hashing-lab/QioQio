@@ -122,3 +122,24 @@ it("wraps fenced code only when the caller opts in", () => {
   view.rerender(<MarkdownRenderer markdown={markdown} />);
   expect(cell()).toHaveClass("whitespace-pre");
 });
+
+
+it.each(["***", "___", "* * *", "_ _ _"])("separates %s immediately after prose", marker => {
+  render(<MarkdownRenderer markdown={["before", marker, "after"].join("\n")} />);
+  expect(screen.getByRole("separator")).toBeVisible();
+  expect(screen.getByText("before")).toBeVisible();
+  expect(screen.getByText("after")).toBeVisible();
+});
+
+it("preserves fenced separator text", () => {
+  render(<MarkdownRenderer markdown={["```", "***", "```"].join("\n")} />);
+  expect(screen.queryByRole("separator")).toBeNull();
+  expect(screen.getByText("***")).toBeVisible();
+});
+
+it("distinguishes standalone dashes from a possible Setext underline", () => {
+  const view = render(<MarkdownRenderer markdown="---" />);
+  expect(screen.getByRole("separator")).toBeVisible();
+  view.rerender(<MarkdownRenderer markdown={"before\n---\nafter"} />);
+  expect(screen.queryByRole("separator")).toBeNull();
+});
