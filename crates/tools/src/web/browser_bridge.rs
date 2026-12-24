@@ -269,6 +269,7 @@ impl BrowserExtensionClient {
                     provider: "browser_extension".to_owned(),
                     query_used: query.to_owned(),
                     hits: Vec::new(),
+                    answer_summary: None,
                     warnings: vec![format!(
                         "browser search triggered human_action_required at {}",
                         resp.challenge_url.as_deref().unwrap_or("(unknown URL)")
@@ -309,6 +310,7 @@ impl BrowserExtensionClient {
                 provider: "browser_extension".to_owned(),
                 query_used: query.to_owned(),
                 hits,
+                answer_summary: None,
                 warnings: Vec::new(),
             },
             Some(resp),

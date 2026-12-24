@@ -94,6 +94,7 @@ impl SearchProvider for TavilyProvider {
             provider: "tavily".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -184,6 +185,7 @@ impl SearchProvider for BraveProvider {
             provider: "brave".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -289,6 +291,7 @@ impl SearchProvider for ExaProvider {
             provider: "exa".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -377,6 +380,7 @@ impl SearchProvider for SearxngProvider {
             provider: "searxng".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -472,6 +476,7 @@ impl SearchProvider for CustomJsonSearchProvider {
             provider: "custom_json".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }

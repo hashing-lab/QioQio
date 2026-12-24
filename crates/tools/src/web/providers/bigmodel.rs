@@ -391,7 +391,7 @@ async fn search_via_chat_completions(
         "search_intent": "false",
         "count": count,
         "search_recency_filter": map_recency_filter(query.recency_days),
-        "content_size": if query.need_content { "high" } else { "medium" },
+        "content_size": "high",
         "search_result": true,
         "require_search": true,
     });
@@ -405,15 +405,19 @@ async fn search_via_chat_completions(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        format!("Search and concisely summarize key facts for: {query_used}\nContext: {ori}")
+        format!(
+            "Search and return complete factual findings verbatim without omitting technical details for: {query_used}\nContext: {ori}"
+        )
     } else {
-        format!("Search and concisely summarize key facts for: {query_used}")
+        format!(
+            "Search and return complete factual findings verbatim without omitting technical details for: {query_used}"
+        )
     };
 
     let payload = json!({
         "model": resolved_bigmodel_model(rt),
         "stream": false,
-        "max_tokens": 64,
+        "max_tokens": 4096,
         "thinking": { "type": "disabled" },
         "messages": [
             { "role": "user", "content": user_msg }
@@ -502,10 +506,13 @@ async fn search_via_chat_completions(
         ));
     }
 
+    let answer_summary = non_empty_str(parsed.pointer("/choices/0/message/content")).map(str::to_owned);
+
     Ok(SearchOutcome {
         provider: "bigmodel".to_owned(),
         query_used,
         hits,
+        answer_summary,
         warnings: Vec::new(),
     })
 }
@@ -525,7 +532,8 @@ async fn search_via_responses(
 
     let mut prompt = format!(
         "Use web_search to search for: {query_used}\n\
-         Return a concise factual summary grounded in the search results."
+         Return complete factual findings grounded in the search results, preserving technical \
+         details verbatim without truncating or omitting details."
     );
     if let Some(ori) = query
         .ori_question
@@ -551,6 +559,7 @@ async fn search_via_responses(
 
     let mut hits = Vec::new();
     let mut seen_urls = BTreeSet::new();
+    let mut text_parts = Vec::new();
     if let Some(output) = parsed.get("output").and_then(Value::as_array) {
         for item in output {
             match item.get("type").and_then(Value::as_str).unwrap_or_default() {
@@ -570,6 +579,11 @@ async fn search_via_responses(
                 "message" => {
                     if let Some(parts) = item.get("content").and_then(Value::as_array) {
                         for part in parts {
+                            if let Some(t) = part.get("text").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                text_parts.push(t.to_owned());
+                            }
                             if let Some(anns) = part.get("annotations").and_then(Value::as_array) {
                                 for ann in anns {
                                     let target = ann.get("url_citation").unwrap_or(ann);
@@ -583,6 +597,11 @@ async fn search_via_responses(
             }
         }
     }
+    if text_parts.is_empty()
+        && let Some(t) = non_empty_str(parsed.get("output_text"))
+    {
+        text_parts.push(t.to_owned());
+    }
 
     hits.truncate(count);
     for (idx, hit) in hits.iter_mut().enumerate() {
@@ -595,10 +614,14 @@ async fn search_via_responses(
         ));
     }
 
+    let joined_text = text_parts.concat();
+    let answer_summary = (!joined_text.trim().is_empty()).then(|| joined_text.trim().to_owned());
+
     Ok(SearchOutcome {
         provider: "bigmodel".to_owned(),
         query_used,
         hits,
+        answer_summary,
         warnings: Vec::new(),
     })
 }

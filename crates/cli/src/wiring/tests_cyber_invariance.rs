@@ -175,6 +175,10 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 // - Added `compaction_max_tokens = 80000` to `cyber-commander.toml` and `cyber-session.toml` (matching
 //   `cyber-radix.toml`) so 1M-window models (DeepSeek/GLM) do not run uncompacted up to 512k when
 //   rolling back to legacy modes; all prefixes, tool specs, iron rules, and imprints remain identical.
+// - Added optional `extract_focus` parameter to `web_fetch` and bumped `web_search` default
+//   `max_results` from 10 to 20 (with full untruncated synthesis output); updates `tool_specs_sha256`
+//   for `cyber-commander` and `cyber-session` only (all prefixes, profiles, iron rules, and imprints
+//   remain 100% byte-identical).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
@@ -202,7 +206,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "d56f2b0be205a1b48fa0d34e5b9c3fb0ef6f27d4b1f3826c931ed0de2d91e47d",
+        tool_specs_sha256: "6b985a084c83d04d7bde6e16d9f086dae2bef5a3c984faeb06a98dd182f920e5",
         static_prefix_sha256: "f607813737a32902c188c9774c40b53a641e66c8880889df10698242f1a70f82",
         worker_prefix_sha256: Some(
             "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
@@ -238,7 +242,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "2e527153923861af173639d9d6283593547a93344ffe5491a5f8db07eee3a331",
+        tool_specs_sha256: "93a9a35e56263d154f5a7e8a2cbd13b833567f2af1afd979ce9add4c1a6326f4",
         static_prefix_sha256: "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
         worker_prefix_sha256: Some(
             "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",

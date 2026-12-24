@@ -20,7 +20,7 @@ use super::providers::{
 use super::snapshot::{SearchLogEntry, append_search_log, write_source_snapshot};
 use super::wrap_untrusted_source;
 
-const DEFAULT_MAX_RESULTS: usize = 10;
+const DEFAULT_MAX_RESULTS: usize = 20;
 
 /// Built-in read-only web search tool (`web_search`).
 pub struct WebSearchTool {
@@ -49,7 +49,7 @@ impl Tool for WebSearchTool {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 50,
-                    "description": "Maximum number of results to return (default: 10, max: 50)."
+                    "description": "Maximum number of results to return (default: 20, max: 50)."
                 },
                 "provider": {
                     "type": "string",
@@ -245,6 +245,16 @@ impl Tool for WebSearchTool {
         }
 
         let mut raw_hits_text = String::new();
+        if let Some(summary) = outcome
+            .answer_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            raw_hits_text.push_str("=== Full Search Findings ===\n");
+            raw_hits_text.push_str(summary);
+            raw_hits_text.push_str("\n\n=== Search Results ===\n");
+        }
         for hit in &outcome.hits {
             raw_hits_text.push_str(&format!("[{}] {}\nURL: {}\n", hit.rank, hit.title, hit.url));
             if let Some(pub_at) = hit.published_at.as_deref() {
@@ -258,6 +268,11 @@ impl Tool for WebSearchTool {
             }
             if let Some(summary) = hit.summary.as_deref() {
                 raw_hits_text.push_str(&format!("Summary: {summary}\n"));
+            }
+            if let Some(body) = hit.content.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && body != hit.snippet.trim()
+            {
+                raw_hits_text.push_str(&format!("Content:\n{body}\n"));
             }
             if let Some((sid, path)) = precached_paths.get(&hit.rank) {
                 raw_hits_text.push_str(&format!("Cached Snapshot: source_id={sid} path={path}\n"));

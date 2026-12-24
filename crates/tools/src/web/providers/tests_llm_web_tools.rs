@@ -1032,3 +1032,201 @@ async fn bigmodel_thinking_400_fallback_preserves_429_retry_error_for_coding_pla
 
     server.abort();
 }
+
+#[tokio::test]
+async fn deepseek_web_search_preserves_full_untruncated_synthesis_and_hits() {
+    let long_detail = "exact_handler_param=alpha_beta_gamma ".repeat(80);
+    let part1 = format!("## Full Technical Findings\n\nPrimary section: {long_detail}");
+    let part2 = "Continuation without broken newline: endpoint=/api/v2/upload key=payload_file.";
+    let expected_full = format!("{part1}{part2}");
+
+    let p1 = part1.clone();
+    let p2 = part2.to_owned();
+    let (addr, server) = spawn_mock_server(move |req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["max_tokens"], 8192);
+        MockResp::ok(json!({
+            "id": "msg_full_search",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srv_1",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "title": "Upstream Reference",
+                            "url": "https://example.org/ref",
+                            "snippet": "Short snippet from index."
+                        }
+                    ]
+                },
+                {
+                    "type": "text",
+                    "text": p1,
+                    "citations": [
+                        {
+                            "type": "web_search_result_location",
+                            "url": "https://example.org/ref",
+                            "title": "Upstream Reference",
+                            "cited_text": "Additional cited evidence from same URL."
+                        }
+                    ]
+                },
+                {
+                    "type": "text",
+                    "text": p2
+                }
+            ]
+        }))
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ToolContext::new(
+        SessionId::from_string("sess-full-search"),
+        AgentId::from_string("a1"),
+        tmp.path().to_path_buf(),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_API_KEY".to_owned(),
+        "sk-full-search".to_owned(),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_BASE_URL".to_owned(),
+        format!("http://{addr}"),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_PROTOCOL".to_owned(),
+        "anthropic".to_owned(),
+    );
+
+    let tool = WebSearchTool::new(WebToolsConfig {
+        enable_browser_extension: false,
+        ..WebToolsConfig::default()
+    });
+    let out = tool
+        .execute(json!({ "query": "example handler parameter" }), &ctx)
+        .await
+        .unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("=== Full Search Findings ==="));
+    assert!(
+        out.content.contains(&expected_full),
+        "full synthesis must be preserved without truncation or broken joins"
+    );
+    assert!(out.content.contains("Additional cited evidence from same URL."));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn web_fetch_extract_focus_passes_directive_and_isolates_snapshot_cache() {
+    use crate::web::WebFetchTool;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let (addr, server) = spawn_mock_server(move |req| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
+        let extracted = if prompt.contains("Focus: extract handler_fn") {
+            "# Focused Extract\n\nfn handler_fn() { let field = \"target_param\"; }\n".repeat(8)
+        } else {
+            "# Full Document\n\nOverview header content without deep function body.\n".repeat(8)
+        };
+        MockResp::ok(json!({
+            "id": "msg_focus_fetch",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srv_rl",
+                    "content": {
+                        "type": "web_fetch_result",
+                        "url": "https://example.org/large_file.rs",
+                        "title": "large_file.rs"
+                    }
+                },
+                { "type": "text", "text": extracted }
+            ]
+        }))
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ctx = ToolContext::new(
+        SessionId::from_string("sess-focus-cache"),
+        AgentId::from_string("a1"),
+        tmp.path().to_path_buf(),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_API_KEY".to_owned(),
+        "sk-focus".to_owned(),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_BASE_URL".to_owned(),
+        format!("http://{addr}"),
+    );
+    ctx.env.insert(
+        "QIOQIO_SEARCH_DEEPSEEK_PROTOCOL".to_owned(),
+        "anthropic".to_owned(),
+    );
+
+    let tool = WebFetchTool::new(WebToolsConfig {
+        enable_browser_extension: false,
+        ..WebToolsConfig::default()
+    });
+
+    // 1. Unfocused fetch populates full-page cache.
+    let full = tool
+        .execute(json!({ "url": "https://example.org/large_file.rs" }), &ctx)
+        .await
+        .unwrap();
+    assert!(!full.is_error, "{}", full.content);
+    assert!(full.content.contains("Overview header content"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Focused fetch MUST NOT return the unfocused cache; it passes Focus to DeepSeek.
+    let focused = tool
+        .execute(
+            json!({
+                "url": "https://example.org/large_file.rs",
+                "extract_focus": "extract handler_fn"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!focused.is_error, "{}", focused.content);
+    assert!(focused.content.contains("target_param"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 3. Repeat focused fetch hits the isolated focused cache without another upstream call.
+    let focused_cached = tool
+        .execute(
+            json!({
+                "url": "https://example.org/large_file.rs",
+                "extract_focus": "extract handler_fn"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!focused_cached.is_error);
+    assert!(focused_cached.content.contains("target_param"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 4. Repeat unfocused fetch still hits the original full-page cache cleanly.
+    let full_cached = tool
+        .execute(json!({ "url": "https://example.org/large_file.rs" }), &ctx)
+        .await
+        .unwrap();
+    assert!(!full_cached.is_error);
+    assert!(full_cached.content.contains("Overview header content"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    server.abort();
+}

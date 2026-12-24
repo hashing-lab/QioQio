@@ -421,7 +421,9 @@ fn prepare_search_query_string(query: &SearchQuery, max_chars: usize) -> Result<
 fn build_search_user_prompt(query_used: &str, query: &SearchQuery) -> String {
     let mut prompt = format!(
         "Search the web using deepseek_web_search for: {query_used}\n\
-         Return a concise factual summary grounded strictly in the search results."
+         Return complete, comprehensive factual findings grounded strictly in the search results. \
+         Preserve all exact technical details, identifiers, parameter names, code snippets, \
+         version numbers, paths, and URLs verbatim without truncating or omitting details."
     );
     if let Some(ori) = query.ori_question.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("\nContext question: {ori}"));
@@ -507,7 +509,7 @@ async fn search_via_anthropic(
     );
     let payload = json!({
         "model": resolved_deepseek_model(rt),
-        "max_tokens": 4096,
+        "max_tokens": 8192,
         "stream": false,
         "thinking": { "type": "disabled" },
         "tools": [
@@ -530,6 +532,7 @@ async fn search_via_anthropic(
     let mut hits = Vec::new();
     let mut seen_urls = BTreeSet::new();
     let mut tool_errors = Vec::new();
+    let mut text_parts = Vec::new();
 
     if let Some(blocks) = parsed.get("content").and_then(Value::as_array) {
         for block in blocks {
@@ -562,6 +565,11 @@ async fn search_via_anthropic(
                     }
                 }
                 "text" => {
+                    if let Some(t) = block.get("text").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        text_parts.push(t.to_owned());
+                    }
                     if let Some(citations) = block.get("citations").and_then(Value::as_array) {
                         for cite in citations {
                             push_citation_hit(cite, &mut hits, &mut seen_urls);
@@ -573,7 +581,14 @@ async fn search_via_anthropic(
         }
     }
 
-    finalize_web_tool_search_outcome(query_used, query.max_results, hits, tool_errors)
+    let answer_summary = non_empty_trimmed(text_parts.concat());
+    finalize_web_tool_search_outcome(
+        query_used,
+        query.max_results,
+        hits,
+        answer_summary,
+        tool_errors,
+    )
 }
 
 async fn search_via_responses(
@@ -589,7 +604,7 @@ async fn search_via_responses(
     );
     let payload = json!({
         "model": resolved_deepseek_model(rt),
-        "max_output_tokens": 4096,
+        "max_output_tokens": 8192,
         "stream": false,
         "reasoning": { "effort": "none" },
         "tools": [
@@ -610,6 +625,7 @@ async fn search_via_responses(
     let mut hits = Vec::new();
     let mut seen_urls = BTreeSet::new();
     let mut tool_errors = Vec::new();
+    let mut text_parts = Vec::new();
 
     if let Some(items) = parsed.get("output").and_then(Value::as_array) {
         for item in items {
@@ -635,6 +651,11 @@ async fn search_via_responses(
                 "message" => {
                     if let Some(parts) = item.get("content").and_then(Value::as_array) {
                         for part in parts {
+                            if let Some(t) = part.get("text").and_then(Value::as_str)
+                                && !t.is_empty()
+                            {
+                                text_parts.push(t.to_owned());
+                            }
                             if let Some(anns) = part.get("annotations").and_then(Value::as_array) {
                                 for ann in anns {
                                     push_citation_hit(ann, &mut hits, &mut seen_urls);
@@ -647,8 +668,20 @@ async fn search_via_responses(
             }
         }
     }
+    if text_parts.is_empty()
+        && let Some(t) = non_empty_str(parsed.get("output_text"))
+    {
+        text_parts.push(t.to_owned());
+    }
 
-    finalize_web_tool_search_outcome(query_used, query.max_results, hits, tool_errors)
+    let answer_summary = non_empty_trimmed(text_parts.concat());
+    finalize_web_tool_search_outcome(
+        query_used,
+        query.max_results,
+        hits,
+        answer_summary,
+        tool_errors,
+    )
 }
 
 async fn search_via_chat_completions(
@@ -664,7 +697,7 @@ async fn search_via_chat_completions(
     );
     let payload = json!({
         "model": resolved_deepseek_model(rt),
-        "max_tokens": 4096,
+        "max_tokens": 8192,
         "stream": false,
         "thinking": { "type": "disabled" },
         "tools": [
@@ -687,8 +720,12 @@ async fn search_via_chat_completions(
     let mut hits = Vec::new();
     let mut seen_urls = BTreeSet::new();
     let mut tool_errors = Vec::new();
+    let mut answer_summary = None;
 
     if let Some(msg) = parsed.pointer("/choices/0/message") {
+        if let Some(content) = non_empty_str(msg.get("content")) {
+            answer_summary = Some(content.to_owned());
+        }
         if let Some(steps) = msg.get("server_tool_calls").and_then(Value::as_array) {
             for step in steps {
                 if let Some(calls) = step.get("calls").and_then(Value::as_array) {
@@ -720,13 +757,20 @@ async fn search_via_chat_completions(
         }
     }
 
-    finalize_web_tool_search_outcome(query_used, query.max_results, hits, tool_errors)
+    finalize_web_tool_search_outcome(
+        query_used,
+        query.max_results,
+        hits,
+        answer_summary,
+        tool_errors,
+    )
 }
 
 fn finalize_web_tool_search_outcome(
     query_used: String,
     max_results: usize,
     mut hits: Vec<SearchHit>,
+    answer_summary: Option<String>,
     tool_errors: Vec<String>,
 ) -> Result<SearchOutcome, ProtocolCallError> {
     if hits.is_empty() {
@@ -756,6 +800,7 @@ fn finalize_web_tool_search_outcome(
         provider: "deepseek".to_owned(),
         query_used,
         hits,
+        answer_summary,
         warnings,
     })
 }
@@ -817,6 +862,7 @@ async fn search_legacy_tools(
         provider: "deepseek".to_owned(),
         query_used,
         hits,
+        answer_summary: None,
         warnings,
     })
 }
@@ -847,6 +893,17 @@ impl DeepSeekFetchProvider {
         egress_policy: &WebEgressPolicy,
         rt: &WebResearchRuntimeConfig,
     ) -> Result<DeepSeekFetchOutcome, String> {
+        Self::fetch_with_focus(raw_url, None, egress_policy, rt).await
+    }
+
+    /// Like [`Self::fetch`], with an optional `extract_focus` directive instructing `deepseek_read_url`
+    /// to extract matching sections/code/identifiers verbatim from large documents.
+    pub async fn fetch_with_focus(
+        raw_url: &str,
+        extract_focus: Option<&str>,
+        egress_policy: &WebEgressPolicy,
+        rt: &WebResearchRuntimeConfig,
+    ) -> Result<DeepSeekFetchOutcome, String> {
         let api_key = rt
             .deepseek_api_key
             .as_deref()
@@ -855,6 +912,7 @@ impl DeepSeekFetchProvider {
 
         let parsed_url = parse_and_validate_url_syntax(raw_url).map_err(|e| e.to_string())?;
         validate_url_static_policy(&parsed_url, egress_policy).map_err(|e| e.to_string())?;
+        let focus = extract_focus.map(str::trim).filter(|s| !s.is_empty());
 
         let candidates = resolve_deepseek_protocol_candidates(
             rt.deepseek_protocol,
@@ -870,13 +928,13 @@ impl DeepSeekFetchProvider {
                     fetch_legacy_tools(parsed_url.as_str(), api_key, rt).await
                 }
                 DeepSeekWebProtocol::Anthropic | DeepSeekWebProtocol::Auto => {
-                    fetch_via_anthropic(parsed_url.as_str(), api_key, rt).await
+                    fetch_via_anthropic(parsed_url.as_str(), focus, api_key, rt).await
                 }
                 DeepSeekWebProtocol::Responses => {
-                    fetch_via_responses(parsed_url.as_str(), api_key, rt).await
+                    fetch_via_responses(parsed_url.as_str(), focus, api_key, rt).await
                 }
                 DeepSeekWebProtocol::ChatCompletions => {
-                    fetch_via_chat_completions(parsed_url.as_str(), api_key, rt).await
+                    fetch_via_chat_completions(parsed_url.as_str(), focus, api_key, rt).await
                 }
             };
             match attempt {
@@ -894,7 +952,17 @@ impl DeepSeekFetchProvider {
     }
 }
 
-fn build_read_url_prompt(url: &str) -> String {
+fn build_read_url_prompt(url: &str, extract_focus: Option<&str>) -> String {
+    if let Some(focus) = extract_focus.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!(
+            "Read the following webpage using deepseek_read_url and faithfully extract verbatim all \
+             sections, code blocks, identifiers, parameters, tables, and technical details matching \
+             this focus:\n\nFocus: {focus}\n\nPreserve exact source code, names, and values verbatim \
+             without omitting details. If the retrieved page is truncated before or inside the \
+             requested section, state that explicitly and do not invent information outside the \
+             page:\n\n{url}"
+        );
+    }
     format!(
         "Read the following webpage using deepseek_read_url and faithfully extract its full factual \
          content in clean Markdown (preserve headings, code blocks, version numbers, tables, and \
@@ -904,6 +972,7 @@ fn build_read_url_prompt(url: &str) -> String {
 
 async fn fetch_via_anthropic(
     url: &str,
+    extract_focus: Option<&str>,
     api_key: &str,
     rt: &WebResearchRuntimeConfig,
 ) -> Result<DeepSeekFetchOutcome, ProtocolCallError> {
@@ -924,7 +993,7 @@ async fn fetch_via_anthropic(
             { "type": "deepseek_read_url", "name": "deepseek_read_url" }
         ],
         "messages": [
-            { "role": "user", "content": build_read_url_prompt(url) }
+            { "role": "user", "content": build_read_url_prompt(url, extract_focus) }
         ]
     });
     let client = build_llm_web_client(rt).map_err(ProtocolCallError::fatal)?;
@@ -996,6 +1065,7 @@ async fn fetch_via_anthropic(
 
 async fn fetch_via_responses(
     url: &str,
+    extract_focus: Option<&str>,
     api_key: &str,
     rt: &WebResearchRuntimeConfig,
 ) -> Result<DeepSeekFetchOutcome, ProtocolCallError> {
@@ -1012,7 +1082,7 @@ async fn fetch_via_responses(
         "tools": [
             { "type": "deepseek_read_url" }
         ],
-        "input": build_read_url_prompt(url)
+        "input": build_read_url_prompt(url, extract_focus)
     });
     let client = build_llm_web_client(rt).map_err(ProtocolCallError::fatal)?;
     let parsed = post_deepseek_json(
@@ -1093,6 +1163,7 @@ async fn fetch_via_responses(
 
 async fn fetch_via_chat_completions(
     url: &str,
+    extract_focus: Option<&str>,
     api_key: &str,
     rt: &WebResearchRuntimeConfig,
 ) -> Result<DeepSeekFetchOutcome, ProtocolCallError> {
@@ -1110,7 +1181,7 @@ async fn fetch_via_chat_completions(
             { "type": "deepseek_read_url" }
         ],
         "messages": [
-            { "role": "user", "content": build_read_url_prompt(url) }
+            { "role": "user", "content": build_read_url_prompt(url, extract_focus) }
         ]
     });
     let client = build_llm_web_client(rt).map_err(ProtocolCallError::fatal)?;
@@ -1304,24 +1375,42 @@ fn push_citation_hit(cite: &Value, hits: &mut Vec<SearchHit>, seen_urls: &mut BT
     let Some(url) = non_empty_str(cite.get("url")) else {
         return;
     };
+    let cited_text = non_empty_str(cite.get("cited_text")).unwrap_or_default();
     if !seen_urls.insert(url.to_owned()) {
+        if !cited_text.is_empty()
+            && let Some(existing) = hits.iter_mut().find(|h| h.url == url)
+            && !existing.snippet.contains(cited_text)
+        {
+            if existing.snippet.is_empty() {
+                existing.snippet = cited_text.to_owned();
+            } else {
+                existing.snippet.push('\n');
+                existing.snippet.push_str(cited_text);
+            }
+        }
         return;
     }
     let title = non_empty_str(cite.get("title")).unwrap_or(url).to_owned();
-    let snippet = non_empty_str(cite.get("cited_text"))
-        .unwrap_or_default()
-        .to_owned();
     hits.push(SearchHit {
         rank: hits.len() + 1,
         title,
         url: url.to_owned(),
-        snippet,
+        snippet: cited_text.to_owned(),
         summary: None,
         content: None,
         published_at: None,
         provider: "deepseek".to_owned(),
         score: None,
     });
+}
+
+fn non_empty_trimmed(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
 }
 
 fn non_empty_str(v: Option<&Value>) -> Option<&str> {

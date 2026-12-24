@@ -55,6 +55,7 @@ impl SearchProvider for ArxivProvider {
             provider: "arxiv".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -211,6 +212,7 @@ impl SearchProvider for OpenAlexProvider {
             provider: "openalex".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -326,6 +328,7 @@ impl SearchProvider for CrossrefProvider {
             provider: "crossref".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -415,6 +418,7 @@ impl SearchProvider for WikipediaProvider {
             provider: "wikipedia".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits,
+            answer_summary: None,
             warnings: Vec::new(),
         })
     }
@@ -488,6 +492,7 @@ impl SearchProvider for PublicAcademicFallbackProvider {
             provider: "public_academic".to_owned(),
             query_used: query.query.trim().to_owned(),
             hits: merged,
+            answer_summary: None,
             warnings,
         })
     }

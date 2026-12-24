@@ -72,6 +72,8 @@ pub struct SearchOutcome {
     pub provider: String,
     pub query_used: String,
     pub hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_summary: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

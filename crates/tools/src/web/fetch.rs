@@ -22,8 +22,8 @@ use super::egress::{
 use super::html_md::{decode_html_bytes, html_to_markdown};
 use super::providers::{DeepSeekFetchProvider, WebResearchRuntimeConfig};
 use super::snapshot::{
-    HeadingAnchor, PersistedSnapshot, find_cached_snapshot_by_url, format_heading_outline,
-    read_numbered_window, write_source_snapshot,
+    HeadingAnchor, PersistedSnapshot, find_cached_snapshot_by_url_and_focus, format_heading_outline,
+    read_numbered_window, write_source_snapshot_with_focus,
 };
 use super::wrap_untrusted_source;
 
@@ -68,6 +68,10 @@ impl Tool for WebFetchTool {
                     "minimum": 256,
                     "maximum": 65536,
                     "description": "Maximum characters to return in this page window (default: 12000)."
+                },
+                "extract_focus": {
+                    "type": "string",
+                    "description": "Optional targeted extraction focus for upstream URL readers (e.g., a function name, section heading, table, or code block to extract verbatim from large pages/files). Omit to extract the full document."
                 },
                 "force_refresh": {
                     "type": "boolean",
@@ -121,6 +125,11 @@ impl Tool for WebFetchTool {
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(DEFAULT_WINDOW_MAX_CHARS)
             .clamp(256, 65_536);
+        let extract_focus = args
+            .get("extract_focus")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let force_refresh = args
             .get("force_refresh")
             .and_then(Value::as_bool)
@@ -143,8 +152,12 @@ impl Tool for WebFetchTool {
 
         // Fast path: paginate directly from on-disk session cache without re-downloading.
         if !force_refresh
-            && let Some(cached) =
-                find_cached_snapshot_by_url(&ctx.work_dir, ctx.session_id.as_str(), parsed_url.as_str())
+            && let Some(cached) = find_cached_snapshot_by_url_and_focus(
+                &ctx.work_dir,
+                ctx.session_id.as_str(),
+                parsed_url.as_str(),
+                extract_focus,
+            )
         {
             return Ok(format_snapshot_output(
                 &cached,
@@ -196,8 +209,13 @@ impl Tool for WebFetchTool {
         // 2. DeepSeek Fetch API when DeepSeek credentials are configured
         if extracted.is_none() && DeepSeekFetchProvider::is_configured(&rt) {
             upstream_fetch_attempted = true;
-            match DeepSeekFetchProvider::fetch(parsed_url.as_str(), &self.config.egress_policy, &rt)
-                .await
+            match DeepSeekFetchProvider::fetch_with_focus(
+                parsed_url.as_str(),
+                extract_focus,
+                &self.config.egress_policy,
+                &rt,
+            )
+            .await
             {
                 Ok(ds) => {
                     if ds.content.chars().count() < JS_SKELETON_MIN_CHARS {
@@ -309,20 +327,28 @@ impl Tool for WebFetchTool {
         }
 
         let Some(doc) = extracted else {
-            let mut msg = format!(
-                "web_fetch failed for '{}': {}",
-                parsed_url,
-                notes.join("; ")
-            );
+            let joined_notes = notes.join("; ");
+            let mut msg = format!("web_fetch failed for '{parsed_url}': {joined_notes}");
             if upstream_fetch_attempted {
-                msg.push_str(
-                    "\nNote: this error is specific to fetching this URL (local direct egress may be restricted in this environment). Upstream web_search and web_fetch for other public hosts (such as alternate mirrors or source repositories) may still succeed; try web_search or a different URL before assuming web lookup is unavailable.",
-                );
+                let lower_notes = joined_notes.to_ascii_lowercase();
+                if lower_notes.contains("url_not_allowed") {
+                    msg.push_str(
+                        "\nNote: this error is specific to fetching this URL — this host/domain is outside the upstream URL reader's allowed scope (common for raw/CDN/archive domains). Switch to web_search for direct findings or fetch a standard repository web view URL instead, using extract_focus for large files.",
+                    );
+                } else if lower_notes.contains("url_not_accessible") {
+                    msg.push_str(
+                        "\nNote: this error is specific to fetching this URL — the target host rejected or failed upstream retrieval (e.g., HTTP 403/404 or parser error). Switch to web_search for complete search findings and alternate public mirrors before retrying web_fetch on a different host.",
+                    );
+                } else {
+                    msg.push_str(
+                        "\nNote: this error is specific to fetching this URL (local direct egress may be restricted in this environment). Upstream web_search and web_fetch for other public hosts (such as alternate mirrors or source repositories) may still succeed; try web_search or a different URL before assuming web lookup is unavailable.",
+                    );
+                }
             }
             return Ok(ToolOutput::err(msg));
         };
 
-        let snapshot = write_source_snapshot(
+        let snapshot = write_source_snapshot_with_focus(
             &ctx.work_dir,
             ctx.session_id.as_str(),
             parsed_url.as_str(),
@@ -331,6 +357,7 @@ impl Tool for WebFetchTool {
             &doc.channel,
             &doc.markdown,
             doc.headings,
+            extract_focus,
         )?;
 
         Ok(format_snapshot_output(

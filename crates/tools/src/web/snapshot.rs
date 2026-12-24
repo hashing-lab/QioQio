@@ -49,6 +49,8 @@ pub struct SourceSnapshotMeta {
     pub title: String,
     pub fetched_at_utc: String,
     pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_focus: Option<String>,
     #[serde(default)]
     pub headings: Vec<HeadingAnchor>,
 }
@@ -241,11 +243,46 @@ pub fn write_source_snapshot(
     markdown: &str,
     headings_override: Option<Vec<HeadingAnchor>>,
 ) -> ToolsResult<PersistedSnapshot> {
+    write_source_snapshot_with_focus(
+        work_dir,
+        session_id,
+        requested_url,
+        final_url,
+        title,
+        channel,
+        markdown,
+        headings_override,
+        None,
+    )
+}
+
+/// Like [`write_source_snapshot`], isolating snapshots captured with a non-empty `extract_focus`
+/// into a distinct cache key so focused extractions never overwrite or shadow full-page snapshots.
+#[allow(clippy::too_many_arguments)]
+pub fn write_source_snapshot_with_focus(
+    work_dir: &Path,
+    session_id: &str,
+    requested_url: &str,
+    final_url: &str,
+    title: &str,
+    channel: &str,
+    markdown: &str,
+    headings_override: Option<Vec<HeadingAnchor>>,
+    extract_focus: Option<&str>,
+) -> ToolsResult<PersistedSnapshot> {
     let sources_dir = session_sources_dir(work_dir, session_id);
     fs::create_dir_all(&sources_dir)?;
     let canon_sources = fs::canonicalize(&sources_dir)?;
 
-    let hash_full = sha256_hex(final_url.as_bytes());
+    let norm_focus = extract_focus
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let hash_input = match norm_focus.as_deref() {
+        Some(focus) => format!("{final_url}\0focus={focus}"),
+        None => final_url.to_owned(),
+    };
+    let hash_full = sha256_hex(hash_input.as_bytes());
     let short_hash = &hash_full[..12];
     let slug = slugify_url(final_url, MAX_SLUG_LEN);
     let stem = format!("{short_hash}_{slug}");
@@ -279,6 +316,7 @@ pub fn write_source_snapshot(
         title: title.trim().to_owned(),
         fetched_at_utc: Utc::now().to_rfc3339(),
         channel: channel.to_owned(),
+        extract_focus: norm_focus,
         headings,
     };
 
@@ -294,18 +332,29 @@ pub fn write_source_snapshot(
     })
 }
 
-/// Looks up a previously persisted snapshot in `<work_dir>/.qioqio/research/<session_id>/sources/`
-/// matching `url` by either `requested_url` or `final_url` (normalized trim).
+/// Looks up a previously persisted full-page snapshot in
+/// `<work_dir>/.qioqio/research/<session_id>/sources/` matching `url`.
 pub fn find_cached_snapshot_by_url(
     work_dir: &Path,
     session_id: &str,
     url: &str,
+) -> Option<PersistedSnapshot> {
+    find_cached_snapshot_by_url_and_focus(work_dir, session_id, url, None)
+}
+
+/// Looks up a previously persisted snapshot matching `url` and exact `extract_focus` variant.
+pub fn find_cached_snapshot_by_url_and_focus(
+    work_dir: &Path,
+    session_id: &str,
+    url: &str,
+    extract_focus: Option<&str>,
 ) -> Option<PersistedSnapshot> {
     let sources_dir = session_sources_dir(work_dir, session_id);
     if !sources_dir.is_dir() {
         return None;
     }
     let needle = url.trim();
+    let wanted_focus = extract_focus.map(str::trim).filter(|s| !s.is_empty());
     let entries = fs::read_dir(&sources_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -321,7 +370,13 @@ pub fn find_cached_snapshot_by_url(
         let Ok(meta) = serde_json::from_str::<SourceSnapshotMeta>(&raw_meta) else {
             continue;
         };
-        if meta.requested_url == needle || meta.final_url == needle {
+        let meta_focus = meta
+            .extract_focus
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if (meta.requested_url == needle || meta.final_url == needle) && meta_focus == wanted_focus
+        {
             let md_name = fname.trim_end_matches(".meta.json");
             let md_path = sources_dir.join(format!("{md_name}.md"));
             if let Ok(markdown) = fs::read_to_string(&md_path) {
