@@ -39,6 +39,8 @@ export function ModelPickerPopover({
 }: ModelPickerPopoverProps) {
   const { t } = useUiPrefs();
   const [query, setQuery] = useState("");
+  const [activeRow, setActiveRow] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const [favorites, setFavorites] = useState<string[]>(loadFavoriteModels);
@@ -88,7 +90,7 @@ export function ModelPickerPopover({
           type="button"
           ref={triggerRef}
           disabled={disabled}
-          onClick={toggle}
+          onClick={() => { setActiveRow(null); toggle(); }}
           aria-label={t("Model", "模型")}
           title={active?.label || undefined}
           aria-expanded={open}
@@ -117,7 +119,28 @@ export function ModelPickerPopover({
                 role="searchbox"
                 aria-label={t("Filter models or providers", "搜索模型或提供商")}
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => { setActiveRow(null); setQuery(e.target.value); }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 ||
+                      e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+                      !["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
+                  const rows = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("button[data-model-row]") ?? []);
+                  const current = rows.findIndex(row => row.dataset.modelRow === activeRow);
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!rows.length) return;
+                  if (e.key === "Enter") {
+                    if (!e.repeat) {
+                      rows[Math.max(0, current)].click();
+                      triggerRef.current?.focus({ preventScroll: true });
+                    }
+                    return;
+                  }
+                  const next = e.key === "ArrowDown" ? Math.min(current + 1, rows.length - 1)
+                    : current < 0 ? rows.length - 1 : Math.max(0, current - 1);
+                  setActiveRow(rows[next].dataset.modelRow ?? null);
+                  rows[next].scrollIntoView({ block: "nearest" });
+                }}
                 placeholder={t("Filter models or providers…", "搜索模型或提供商…")}
                 className="min-w-0 flex-1 bg-transparent text-[length:var(--qio-font-xs)] text-[var(--qio-text)] placeholder:text-[var(--qio-muted)] focus:outline-none"
               />
@@ -126,6 +149,7 @@ export function ModelPickerPopover({
                   type="button"
                   aria-label={t("Clear model search", "清空模型搜索")}
                   onClick={() => {
+                    setActiveRow(null);
                     setQuery("");
                     searchRef.current?.focus();
                   }}
@@ -137,13 +161,15 @@ export function ModelPickerPopover({
             </div>
           </div>
 
-          <div className="max-h-[min(16rem,max(3rem,calc(50dvh-3rem)))] overflow-y-auto overscroll-y-contain qio-scrollbar space-y-1">
+          <div ref={listRef} className="max-h-[min(16rem,max(3rem,calc(50dvh-3rem)))] overflow-y-auto overscroll-y-contain qio-scrollbar space-y-1">
             {favItems.length > 0 && (
               <div>
                 <BubbleSectionLabel>{t("Favorites", "常用收藏")}</BubbleSectionLabel>
                 {favItems.map((m) => (
                   <ModelRow
                     key={`fav:${m.id}`}
+                    rowKey={`fav:${m.id}`}
+                    highlighted={activeRow === `fav:${m.id}`}
                     model={m}
                     selected={m.id === value}
                     favorite
@@ -169,6 +195,8 @@ export function ModelPickerPopover({
                   {list.map((m) => (
                     <ModelRow
                       key={m.id}
+                    rowKey={`group:${m.id}`}
+                    highlighted={activeRow === `group:${m.id}`}
                       model={m}
                       selected={m.id === value}
                       favorite={favorites.includes(m.id)}
@@ -190,12 +218,16 @@ export function ModelPickerPopover({
 }
 
 function ModelRow({
+  highlighted,
+  rowKey,
   model,
   selected,
   favorite,
   onToggleFav,
   onSelect,
 }: {
+  rowKey: string;
+  highlighted: boolean;
   model: RemoteModelOption;
   selected: boolean;
   favorite: boolean;
@@ -204,7 +236,7 @@ function ModelRow({
 }) {
   return (
     <div
-      className={`w-full rounded-[var(--qio-radius-md)] px-2 py-1.5 flex items-center justify-between gap-1.5 text-[var(--qio-font-xs)] ${
+      className={`${highlighted ? "outline outline-1 -outline-offset-1 outline-[var(--qio-focus)]" : ""} w-full rounded-[var(--qio-radius-md)] px-2 py-1.5 flex items-center justify-between gap-1.5 text-[var(--qio-font-xs)] ${
         selected
           ? "bg-[var(--qio-selection)] text-[var(--qio-text)] font-medium"
           : "text-[var(--qio-text)] hover:bg-[var(--qio-hover)]"
@@ -212,6 +244,7 @@ function ModelRow({
     >
       <button
         type="button"
+        data-model-row={rowKey}
         onClick={onSelect}
         className="flex-1 min-w-0 text-left flex items-center gap-1.5 cursor-pointer"
       >
