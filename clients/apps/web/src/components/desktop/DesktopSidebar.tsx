@@ -386,7 +386,7 @@ export function DesktopSidebar({
           <button
             type="button"
             onClick={onOpenSearch}
-            title={t("Search QioQio (Ctrl/⌘+K)", "搜索 QioQio (Ctrl/⌘+K)")}
+            title={t("Search QioQio", "搜索 QioQio")}
             aria-label={t("Search", "搜索")}
             aria-keyshortcuts="Control+K Meta+K"
             className={`w-7 h-7 rounded-[var(--qio-radius-md)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] transition-colors cursor-pointer ${shellIconFocus}`}
