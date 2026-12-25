@@ -228,7 +228,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
   }, [onRememberTabs, openTabs, selectedPath]);
 
   const readAttempt = useRef(0);
-  const [readError, setReadError] = useState<"unsent" | "unknown" | null>(null);
+  const [readError, setReadError] = useState<"unsent" | "unknown" | "list-unsent" | "list-unknown" | null>(null);
   useLayoutEffect(() => {
     setReadError(null);
     return () => { readAttempt.current++; };
@@ -237,6 +237,17 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
   function clearReadError() {
     readAttempt.current++;
     setReadError(null);
+  }
+
+  async function requestListing(dir: string | null) {
+    clearReadError();
+    const attempt = readAttempt.current;
+    try {
+      const sent = await dock.listFiles(dir);
+      if (sent === false && attempt === readAttempt.current) setReadError("list-unsent");
+    } catch {
+      if (attempt === readAttempt.current) setReadError("list-unknown");
+    }
   }
 
   function chooseFile(path: string, keyboard = false) {
@@ -389,7 +400,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
               {parentDir !== null && (
                 <button
                   type="button"
-                  onClick={() => { clearReadError(); void dock.listFiles(parentDir || null); }}
+                  onClick={() => { void requestListing(parentDir || null); }}
                   title={t("Parent directory", "上一级目录")}
                   aria-label={t("Parent directory", "上一级目录")}
                   className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
@@ -401,7 +412,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
             </div>
             <button
               type="button"
-              onClick={() => { clearReadError(); void dock.listFiles(dock.currentDir || null); }}
+              onClick={() => { void requestListing(dock.currentDir || null); }}
               ref={refreshFiles}
               aria-label={t("Refresh files", "刷新文件列表")}
               className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
@@ -411,7 +422,9 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
           </div>
 
           {readError && <p role="alert" className="px-1 text-[var(--qio-danger)] [overflow-wrap:anywhere]">
-            {readError === "unsent" ? t("Could not send the file request.", "未能发送文件读取请求。") : t("Could not confirm the file request.", "无法确认文件读取请求状态。")}
+            {readError === "list-unsent" ? t("Could not send the directory listing request.", "未能发送目录列表请求。")
+              : readError === "list-unknown" ? t("Could not confirm the directory listing request.", "无法确认目录列表请求状态。")
+              : readError === "unsent" ? t("Could not send the file request.", "未能发送文件读取请求。") : t("Could not confirm the file request.", "无法确认文件读取请求状态。")}
           </p>}
           {dock.files.length === 0 ? (
             <div className="py-10 text-center text-[var(--qio-muted)]">
@@ -425,10 +438,9 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
                   type="button"
                   onClick={(event) => {
                     if (entry.is_dir) {
-                      clearReadError();
                       keyboardOpenPath.current = null;
                       desiredPath.current = null;
-                      void dock.listFiles(entry.rel_path);
+                      void requestListing(entry.rel_path);
                     } else {
                       chooseFile(entry.rel_path, event.detail === 0 && document.activeElement === event.currentTarget);
                     }
