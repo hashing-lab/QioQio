@@ -110,7 +110,7 @@ export function MobileComposerDock({
           className={chipClass}
         >
           <Compass className="w-3.5 h-3.5" />
-          <span>{summary?.scenario ?? "minimal"}</span>
+          <span className="max-w-[124px] truncate" title={summary?.scenario ?? "minimal"}>{summary?.scenario ?? "minimal"}</span>
         </button>
         <button
           type="button"
