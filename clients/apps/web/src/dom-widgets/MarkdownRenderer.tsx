@@ -261,3 +261,22 @@ export function MarkdownRenderer({
     </div>
   );
 }
+
+/** Searchable document body only, excluding controls and link destinations. */
+export function markdownBodyText(markdown: string): string {
+  const inline = (s: string) => renderInline(s, false).map(n =>
+    typeof n === "string" ? n :
+      n && typeof n === "object" && "props" in n &&
+      typeof (n.props as {children?:unknown}).children === "string"
+        ? (n.props as {children:string}).children : ""
+  ).join("");
+  return parseBlocks(markdown).map(b => {
+    switch (b.type) {
+      case "code": return b.code;
+      case "heading": case "paragraph": return inline(b.text);
+      case "blockquote": return b.lines.map(inline).join("\n");
+      case "list": return b.items.map(inline).join("\n");
+      case "hr": return "";
+    }
+  }).join("\n");
+}
