@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use qioqio_core::{BlackboardStore, SessionId};
+use qioqio_core::{BlackboardStore, ExecutorKindTag, SessionId};
 use qioqio_daemon::local_session::LocalWorkMode;
-use qioqio_profiles::{BlackboardBackend, NetworkPolicy, ProfileConfig, TopologyKind};
+use qioqio_profiles::{
+    AcpPermissionPolicyConfig, BlackboardBackend, NetworkPolicy, ProfileConfig, TopologyKind,
+};
 use serde::{Deserialize, Serialize};
 
 use super::mode_switch::{
@@ -247,5 +249,77 @@ pub(crate) fn constrain_hosted_profile(profile: &mut ProfileConfig, untrusted: b
         for binding in profile.roles.values_mut() {
             binding.role_prompt = None;
         }
+    }
+}
+
+/// Aligns a Desktop hosted session using external ACP executor(s) with the active scenario
+/// and read-only / Plan-mode boundaries:
+/// - Single-agent Desktop ACP sessions (`roles.worker = acp`, all other roles native) keep
+///   `Single` topology + `default_role = "worker"` across scenario switches so `code-audit`,
+///   `general-collab-proposal`, and `research-*` do not fall back to unconfigured Native roles.
+/// - Read-only, Plan-mode, or partial-`writable_paths` sessions clamp ACP roles to explicit
+///   fail-closed read-only policies (`approve_safe_only` / `approve_safe_and_blackboard` /
+///   `deny_all`) with `read_only_rootfs = true` and `writable_paths = []`.
+pub(crate) fn constrain_hosted_acp_profile(
+    profile: &mut ProfileConfig,
+    workspace_root: &Path,
+    interaction_mode: InteractionMode,
+) {
+    let has_acp = profile
+        .roles
+        .values()
+        .any(|role| role.executor == ExecutorKindTag::Acp);
+    if !has_acp {
+        return;
+    }
+
+    let single_acp_worker = profile
+        .roles
+        .get("worker")
+        .is_some_and(|role| role.executor == ExecutorKindTag::Acp)
+        && profile
+            .roles
+            .iter()
+            .all(|(name, role)| name == "worker" || role.executor == ExecutorKindTag::Native);
+    if single_acp_worker {
+        profile.scenario.topology = TopologyKind::Single;
+        profile.scenario.default_role = "worker".to_owned();
+    }
+
+    let covers_ws = crate::wiring::external_writable_paths_cover_workspace(profile, workspace_root);
+    let needs_read_only = interaction_mode == InteractionMode::PlanMode
+        || profile.sandbox.read_only_rootfs
+        || !covers_ws;
+    if !needs_read_only {
+        return;
+    }
+
+    profile.sandbox.read_only_rootfs = true;
+    profile.sandbox.writable_paths.clear();
+    let allow_blackboard = interaction_mode != InteractionMode::PlanMode
+        && matches!(
+            profile.scenario.id.as_str(),
+            "code-audit" | "cyber" | "research-fast" | "deep-research"
+        );
+    for role in profile.roles.values_mut() {
+        if role.executor != ExecutorKindTag::Acp {
+            continue;
+        }
+        let resolved_policy = role
+            .resolve_acp(&profile.acp_templates)
+            .ok()
+            .and_then(|resolved| resolved.acp_permission_policy);
+        let clamped = match resolved_policy {
+            Some(AcpPermissionPolicyConfig::DenyAll) => AcpPermissionPolicyConfig::DenyAll,
+            Some(AcpPermissionPolicyConfig::ApproveSafeOnly) => {
+                AcpPermissionPolicyConfig::ApproveSafeOnly
+            }
+            Some(AcpPermissionPolicyConfig::ApproveSafeAndBlackboard) if allow_blackboard => {
+                AcpPermissionPolicyConfig::ApproveSafeAndBlackboard
+            }
+            _ if allow_blackboard => AcpPermissionPolicyConfig::ApproveSafeAndBlackboard,
+            _ => AcpPermissionPolicyConfig::ApproveSafeOnly,
+        };
+        role.acp_permission_policy = Some(clamped);
     }
 }

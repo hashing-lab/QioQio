@@ -23,7 +23,8 @@ use crate::interactive::history::{
 };
 use crate::interactive::hitl::{ChannelHitlApprover, HitlUiRequest};
 use crate::interactive::hosted_state::{
-    HostedSessionOptions, HostedSessionState, hosted_interaction_mode,
+    HostedSessionOptions, HostedSessionState, constrain_hosted_acp_profile,
+    hosted_interaction_mode,
 };
 use crate::interactive::hud::SwarmHudState;
 use crate::interactive::mode_switch::{
@@ -172,6 +173,8 @@ async fn spawn_controller_with_role_llms(
         if profile.scenario.id == "cyber" {
             profile.sandbox.kind = qioqio_core::SandboxKind::Local;
         }
+        let hosted_mode = hosted_interaction_mode(host_options.work_mode, &profile);
+        constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode);
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, saved.read_grants);
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, [session_dir.join(".spills")]);
         hosted.save_scenario(&profile.scenario.id, saved.locked)?;

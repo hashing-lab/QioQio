@@ -95,7 +95,10 @@ pub use eval_cmd::exec_eval;
 pub use exec_run::{exec_run, exec_run_with_resume};
 pub use stream_json::{exec_run_stream_json, exec_run_stream_json_with_resume};
 pub(crate) use exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
-pub(crate) use external_exec::{build_external_sandbox_spec, execute_external_with_guards};
+pub(crate) use external_exec::{
+    build_external_sandbox_spec, execute_external_with_guards,
+    external_writable_paths_cover_workspace,
+};
 #[allow(unused_imports)]
 pub(crate) use llm::{build_llm_for_role, build_llm_for_role_with_guard};
 pub(crate) use orchestration::run_hybrid_orchestration;

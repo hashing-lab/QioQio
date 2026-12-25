@@ -40,7 +40,7 @@ pub(super) fn normalize_external_rule_path(raw: &str, base: &Path) -> PathBuf {
     std::fs::canonicalize(&lexical).unwrap_or(lexical)
 }
 
-pub(super) fn external_writable_paths_cover_workspace(profile: &ProfileConfig, workspace_root: &Path) -> bool {
+pub(crate) fn external_writable_paths_cover_workspace(profile: &ProfileConfig, workspace_root: &Path) -> bool {
     let canon_ws =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     profile.sandbox.writable_paths.iter().any(|raw| {

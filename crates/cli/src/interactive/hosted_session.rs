@@ -15,6 +15,7 @@ use qioqio_daemon::local_session::{
 };
 use qioqio_plugins::m14_frontier_ledger::is_entry_stale;
 use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
+use qioqio_profiles::AcpPermissionPolicyConfig;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -157,10 +158,20 @@ impl LocalHost {
         self.write_status().await?;
         let profile = self.switch.current_profile();
         if (self.controller.is_plan_mode() || profile.sandbox.read_only_rootfs)
-            && profile
-                .roles
-                .values()
-                .any(|role| role.executor != ExecutorKindTag::Native)
+            && profile.roles.values().any(|role| match role.executor {
+                ExecutorKindTag::Native => false,
+                ExecutorKindTag::Acp => !matches!(
+                    role.resolve_acp(&profile.acp_templates)
+                        .ok()
+                        .and_then(|resolved| resolved.acp_permission_policy),
+                    Some(
+                        AcpPermissionPolicyConfig::ApproveSafeOnly
+                            | AcpPermissionPolicyConfig::ApproveSafeAndBlackboard
+                            | AcpPermissionPolicyConfig::DenyAll
+                    )
+                ),
+                ExecutorKindTag::GenericCli => true,
+            })
         {
             bail!("Select the native backend to run a read-only Desktop session");
         }

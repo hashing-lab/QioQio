@@ -728,3 +728,237 @@ async fn desktop_child_receipt_requires_the_delegated_native_session() {
     assert!(!parent_log.contains(note));
     eprintln!("Verified child {id} received the message without a parent history entry.");
 }
+
+fn mock_acp_fixture_path() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/mock_acp_agent.py");
+    assert!(path.is_file(), "missing mock ACP fixture at {}", path.display());
+    path
+}
+
+async fn run_desktop_host_raw(
+    workspace: &Workspace,
+    action: LocalSessionAction,
+    work_mode: LocalWorkMode,
+    executor: Option<&str>,
+    overlay: Option<&Path>,
+) -> (std::process::ExitStatus, Vec<Value>, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    command
+        .args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(workspace.work())
+        .arg("--session-dir")
+        .arg(workspace.session())
+        .env("QIOQIO_HOME", workspace.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .env_remove("QIOQIO_BLACKBOARD_PATH")
+        .env_remove("QIOQIO_UNTRUSTED_REPO")
+        .env_remove("QIOQIO_ADAPTIVE_PLUGINS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(exec) = executor {
+        command.arg("--executor").arg(exec);
+    }
+    if let Some(ov) = overlay {
+        command.arg("--profile-overlay").arg(ov);
+    }
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let start_line = format!(
+        "{}\n",
+        serde_json::to_string(&LocalSessionStart {
+            action,
+            work_mode,
+            previous_scenario: None,
+        })
+        .unwrap()
+    );
+    stdin.write_all(start_line.as_bytes()).await.unwrap();
+    let frames = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut frames = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Ok(frame) = serde_json::from_str::<Value>(&line) {
+                if let Ok(LocalSessionOutput::LocalApproval { approval }) =
+                    serde_json::from_value(frame.clone())
+                {
+                    let reply = format!(
+                        "{}\n",
+                        serde_json::to_string(&LocalSessionInput::Resolve {
+                            request_id: approval.id,
+                            choice: Some(0),
+                        })
+                        .unwrap()
+                    );
+                    stdin.write_all(reply.as_bytes()).await.unwrap();
+                }
+                frames.push(frame);
+            }
+        }
+        frames
+    })
+    .await
+    .expect("desktop host finished");
+    let output = child.wait_with_output().await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status, frames, stderr)
+}
+
+fn final_acp_option_id(frames: &[Value]) -> String {
+    let raw = frames
+        .iter()
+        .rev()
+        .find(|f| f["type"] == "final_result")
+        .and_then(|f| f.pointer("/result/final_output"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("missing final_result output in {frames:?}"));
+    let parsed: Value =
+        serde_json::from_str(raw).unwrap_or_else(|e| panic!("non-JSON ACP output {raw:?}: {e}"));
+    parsed["optionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing optionId in {parsed:?}"))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn desktop_acp_scenario_switches_and_plan_mode_enforce_read_only_without_failing() {
+    let mock_acp = mock_acp_fixture_path();
+    let read_prompt = r#"[perm_id:ro-read] [perm_title:read_file src/lib.rs] [perm_name:read_file] [perm_kind:read] [perm_locations:["src/lib.rs"]] [perm_input_json:{"path":"src/lib.rs"}]"#;
+    let write_prompt = r#"[perm_id:ro-write] [perm_title:write_file src/lib.rs] [perm_name:write_file] [perm_kind:edit] [perm_locations:["src/lib.rs"]] [perm_input_json:{"path":"src/lib.rs","content":"mutated"}]"#;
+    let bb_write_prompt = r#"[perm_id:ro-bb] [perm_title:bb_write audit/finding] [perm_name:bb_write] [perm_kind:other] [perm_input_json:{"key":"audit/finding","value":{"ok":true}}]"#;
+
+    let cases = [
+        ("code-audit", LocalWorkMode::Act, "allow-once"),
+        ("cyber", LocalWorkMode::Act, "allow-once"),
+        ("general-collab-proposal", LocalWorkMode::Act, "reject-once"),
+        ("research-fast", LocalWorkMode::Act, "allow-once"),
+        ("minimal", LocalWorkMode::Plan, "reject-once"),
+    ];
+
+    for (scenario, mode, expected_bb_write) in cases {
+        let ws = Workspace::new();
+        std::fs::create_dir_all(ws.work().join("src")).unwrap();
+        std::fs::write(ws.work().join("src/lib.rs"), "pub fn safe() {}\n").unwrap();
+        let overlay = ws.0.join("acp_overlay.toml");
+        std::fs::write(
+            &overlay,
+            format!(
+                r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission"]
+supports_mcp_injection = false
+"#,
+                mock_acp.display()
+            ),
+        )
+        .unwrap();
+
+        if scenario != "minimal" {
+            let (st, frames, stderr) = run_desktop_host_raw(
+                &ws,
+                LocalSessionAction::SwitchScenario {
+                    scenario: scenario.to_owned(),
+                },
+                LocalWorkMode::Act,
+                None,
+                None,
+            )
+            .await;
+            assert!(st.success(), "switch to {scenario} failed: {stderr}");
+            assert_eq!(status(&frames).scenario, scenario);
+        }
+
+        let (st_r, frames_r, stderr_r) = run_desktop_host_raw(
+            &ws,
+            turn(read_prompt),
+            mode,
+            Some("acp:antigravity"),
+            Some(&overlay),
+        )
+        .await;
+        assert!(st_r.success(), "{scenario} ({mode:?}) read turn failed: {stderr_r}");
+        assert_eq!(status(&frames_r).scenario, scenario);
+        assert_eq!(
+            final_acp_option_id(&frames_r),
+            "allow-once",
+            "{scenario} ({mode:?}) must allow safe read"
+        );
+
+        let (st_w, frames_w, stderr_w) = run_desktop_host_raw(
+            &ws,
+            turn(write_prompt),
+            mode,
+            Some("acp:antigravity"),
+            Some(&overlay),
+        )
+        .await;
+        assert!(st_w.success(), "{scenario} ({mode:?}) write turn failed: {stderr_w}");
+        assert_eq!(
+            final_acp_option_id(&frames_w),
+            "reject-once",
+            "{scenario} ({mode:?}) must fail-closed deny workspace writes"
+        );
+
+        let (st_bb, frames_bb, stderr_bb) = run_desktop_host_raw(
+            &ws,
+            turn(bb_write_prompt),
+            mode,
+            Some("acp:antigravity"),
+            Some(&overlay),
+        )
+        .await;
+        assert!(st_bb.success(), "{scenario} ({mode:?}) bb_write turn failed: {stderr_bb}");
+        assert_eq!(
+            final_acp_option_id(&frames_bb),
+            expected_bb_write,
+            "{scenario} ({mode:?}) bb_write decision mismatch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn desktop_generic_cli_still_fails_closed_in_read_only_session() {
+    let ws = Workspace::new();
+    let overlay = ws.0.join("generic_cli_overlay.toml");
+    std::fs::write(
+        &overlay,
+        r#"
+[roles.worker]
+executor = "generic_cli"
+cli_command = "sh"
+cli_args = ["-c", "echo should-not-run"]
+"#,
+    )
+    .unwrap();
+
+    let (st_sw, _, stderr_sw) = run_desktop_host_raw(
+        &ws,
+        LocalSessionAction::SwitchScenario {
+            scenario: "code-audit".to_owned(),
+        },
+        LocalWorkMode::Act,
+        None,
+        None,
+    )
+    .await;
+    assert!(st_sw.success(), "switch failed: {stderr_sw}");
+
+    let (st, _, stderr) = run_desktop_host_raw(
+        &ws,
+        turn("audit this"),
+        LocalWorkMode::Act,
+        None,
+        Some(&overlay),
+    )
+    .await;
+    assert!(!st.success(), "generic_cli must still fail closed in read-only Desktop sessions");
+    assert!(
+        stderr.contains("Select the native backend to run a read-only Desktop session"),
+        "expected fail-closed message, got: {stderr}"
+    );
+}
