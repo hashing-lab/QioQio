@@ -137,7 +137,6 @@ export function ThreadDockPanel({
   useEffect(() => {
     if (!visible || !threadId) return;
     if (tab === "diff") void dock.refreshGitStatus();
-    else if (tab === "files") void dock.listFiles(dock.currentDir || null);
     else if (tab === "blackboard") void dock.refreshBlackboard();
     else if (tab === "tasks") void dock.refreshTasks();
     else if (tab === "tree") void dock.refreshSessionTree();
@@ -260,6 +259,7 @@ export function ThreadDockPanel({
           <div hidden={tab !== "files"}>
             <FilesDockTab
               key={threadId}
+              listingActive={visible && tab === "files"}
               dock={dock}
               restoredTabs={fileTabs.current.get(threadId)}
               onRememberTabs={rememberTabs}

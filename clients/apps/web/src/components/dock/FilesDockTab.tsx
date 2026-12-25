@@ -9,6 +9,7 @@ import { ShellIcon } from "../ui/ShellIcon";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 
 export interface FilesDockTabProps {
+  listingActive?: boolean;
   dock: UseThreadDockResult;
   restoredTabs?: FileTabSnapshot;
   onRememberTabs?: (snapshot: FileTabSnapshot) => void;
@@ -158,7 +159,7 @@ function FilePreview({
   );
 }
 
-export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded, onFileExpandedChange, onReferenceFile }: FilesDockTabProps) {
+export function FilesDockTab({ dock, listingActive = false, restoredTabs, onRememberTabs, fileExpanded, onFileExpandedChange, onReferenceFile }: FilesDockTabProps) {
   const { t } = useUiPrefs();
 
   const [openTabs, setOpenTabs] = useState<FileTab[]>(() =>
@@ -249,6 +250,12 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
       if (attempt === readAttempt.current) setReadError("list-unknown");
     }
   }
+
+  useEffect(() => {
+    if (listingActive) void requestListing(dock.currentDir || null);
+    // Refresh on activation, not when a listing response updates the directory.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listingActive]);
 
   function chooseFile(path: string, keyboard = false) {
     clearReadError();
