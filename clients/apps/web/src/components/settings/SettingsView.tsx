@@ -46,6 +46,12 @@ export function SettingsView({
   const { theme, setTheme, locale, toggleLocale, t } = useUiPrefs();
   const [tab, setTab] = useState<WebSettingsTab>("preferences");
   const [navQuery, setNavQuery] = useState("");
+  const brandSelected = theme !== "light" && theme !== "night";
+  const brandMode = theme === "light" ? "cream" : theme === "night" ? "midnight" : theme;
+  const families = [
+    ...WEB_THEME_OPTIONS.filter(opt => opt.id === "light" || opt.id === "night"),
+    { id: brandMode, labelEn: "QioQio", labelZh: "QioQio", swatch: WEB_THEME_OPTIONS.find(opt => opt.id === "system")?.swatch },
+  ];
   const themeLabelId = useId();
   const navSearch = useRef<HTMLInputElement>(null);
 
@@ -242,9 +248,9 @@ export function SettingsView({
                     {t("Brand Theme", "主题配色")}
                   </div>
                   <div role="group" aria-labelledby={themeLabelId} className={compact ? "grid grid-cols-2 gap-2 sm:grid-cols-3" : "grid grid-cols-1 gap-2 @[18.5rem]:grid-cols-2 @[28rem]:grid-cols-3"}>
-                    {WEB_THEME_OPTIONS.map((opt) => (
+                    {families.map((opt) => (
                       <button
-                        key={opt.id}
+                        key={opt.labelEn}
                         type="button"
                         aria-pressed={theme === opt.id}
                         onClick={() => setTheme(opt.id)}
@@ -265,6 +271,22 @@ export function SettingsView({
                       </button>
                     ))}
                   </div>
+                  {brandSelected && (
+                    <div role="group" aria-label={t("Brand appearance", "品牌外观")} className="inline-flex max-w-full flex-wrap gap-1 rounded-[var(--qio-radius-md)] bg-[var(--qio-sunken)] p-1">
+                      {([
+                        ["cream", t("Cream", "暖白")],
+                        ["midnight", t("Midnight", "午夜")],
+                        ["system", t("Follow System", "跟随系统")],
+                      ] as const).map(([mode, label]) => (
+                        <button key={mode} type="button" aria-pressed={theme === mode} onClick={() => setTheme(mode)}
+                          className={`rounded-[var(--qio-radius-md)] px-2 py-1 cursor-pointer ${shellIconFocus} ${theme === mode
+                            ? "bg-[var(--qio-surface)] text-[var(--qio-text)] font-medium"
+                            : "text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)]"}`}>
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </section>
 
                 <section aria-label={t("Interface", "界面")} className="grid w-full max-w-[28rem] grid-cols-[minmax(0,1fr)_minmax(0,10rem)] items-center gap-x-3 gap-y-2 border-t border-[var(--qio-line-subtle)] pt-3">
