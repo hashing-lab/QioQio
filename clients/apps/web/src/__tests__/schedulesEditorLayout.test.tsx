@@ -3,9 +3,9 @@ import { expect, it, vi } from "vitest";
 import { SchedulesView, type SchedulesViewProps } from "../components/schedules/SchedulesView";
 
 vi.mock("../hooks/useThemeAndLocale", () => ({ useUiPrefs: () => ({ t: (en: string) => en }) }));
-function setup(role: SchedulesViewProps["role"], schedules: unknown[] = []) {
+function setup(role: SchedulesViewProps["role"], schedules: unknown[] = [], recentRuns: unknown[] = []) {
   const upsertSchedule = vi.fn();
-  const state = { recentRuns: [], schedules, refreshSchedules: vi.fn(), upsertSchedule } as unknown as SchedulesViewProps["state"];
+  const state = { recentRuns, schedules, refreshSchedules: vi.fn(), upsertSchedule } as unknown as SchedulesViewProps["state"];
   render(<SchedulesView role={role} state={state} workspace={{ projects: [] } as unknown as SchedulesViewProps["workspace"]} activeThreadId={null} />);
   return upsertSchedule;
 }
@@ -44,5 +44,14 @@ it("exposes paused status and non-default settings when editing without expandin
   expect(screen.getByText("Paused")).toBeTruthy();
   expect(screen.getByText("Plan only · 3 runs max")).toBeTruthy();
   expect(screen.getByText("More options").closest("details")?.open).toBe(false);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("labels known history states and preserves unknown status for viewers", () => {
+  const statuses = ["running", "succeeded", "failed", "missed", "queued", "idle", "future-state"];
+  const save = setup("viewer", [], statuses.map(status => ({ run_id: status, schedule_id: "demo", status })));
+  for (const label of ["Running", "Succeeded", "Failed", "Missed", "Queued", "Ready", "future-state"]) {
+    expect(screen.getByText(label, {exact: true})).toBeTruthy();
+  }
   expect(save).not.toHaveBeenCalled();
 });

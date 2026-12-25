@@ -25,6 +25,18 @@ export interface SchedulesViewProps {
   onBack?: () => void;
 }
 
+function runStatusLabel(status: string, t: (en: string, zh: string) => string): string {
+  switch (status) {
+    case "running": return t("Running", "运行中");
+    case "succeeded": return t("Succeeded", "成功");
+    case "failed": return t("Failed", "失败");
+    case "missed": return t("Missed", "错过");
+    case "queued": return t("Queued", "排队中");
+    case "idle": return t("Ready", "待运行");
+    default: return status;
+  }
+}
+
 function fmtTs(ms: number | null | undefined): string {
   if (!ms) return "—";
   try {
@@ -418,7 +430,7 @@ export function SchedulesView({
                     </div>
                     <div className="flex items-center gap-2 shrink-0 font-mono text-[11px]">
                       <span className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] text-[var(--qio-secondary)]">
-                        {run.status}
+                        {runStatusLabel(run.status, t)}
                       </span>
                       <span className="text-[var(--qio-muted)]">{fmtTs(run.started_at_ms)}</span>
                     </div>
