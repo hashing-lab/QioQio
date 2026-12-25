@@ -213,6 +213,7 @@ export interface FloatingSelectProps {
   options: FloatingSelectOption[];
   leading?: ReactNode;
   disabled?: boolean;
+  fitVertical?: boolean;
   placement?: "top" | "bottom";
   align?: "start" | "end";
   maxLabelWidthClass?: string;
@@ -231,6 +232,7 @@ export function FloatingSelect({
   options,
   leading,
   disabled = false,
+  fitVertical = false,
   placement = "top",
   align = "start",
   maxLabelWidthClass = "max-w-[140px]",
@@ -246,6 +248,7 @@ export function FloatingSelect({
     <FloatingPopover
       placement={placement}
       align={align}
+      fitVertical={fitVertical}
       fitViewport="clip"
       widthClass="w-max"
       onEscapeInside={() => triggerRef.current?.focus()}

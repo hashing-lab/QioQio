@@ -131,6 +131,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
                   disabled={Boolean(workdirOverride)}
                   value={projectId || projectOptions[0]!.value}
                   options={projectOptions}
+                  fitVertical
                   placement="bottom"
                   maxLabelWidthClass="max-w-[360px]"
                   onChange={setProjectId}
@@ -184,6 +185,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
                   ariaLabel={t("Scenario", "场景")}
                   value={scenario}
                   options={scenarioOptions}
+                  fitVertical
                   placement="bottom"
                   onChange={setScenario}
                 />
@@ -198,6 +200,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
                   ariaLabel={t("Work Mode", "执行挡位")}
                   value={workMode}
                   options={modeOptions}
+                  fitVertical
                   placement="bottom"
                   mono
                   onChange={setWorkMode}
@@ -211,6 +214,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
                   ariaLabel={t("Agent", "智能体")}
                   value={agentBackend}
                   options={agentOptions}
+                  fitVertical
                   placement="bottom"
                   onChange={setAgentBackend}
                 />
