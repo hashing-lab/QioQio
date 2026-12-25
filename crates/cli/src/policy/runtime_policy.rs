@@ -426,6 +426,9 @@ impl HarnessPlugin for RuntimePolicyPlugin {
             }
         }
 
+        if req.reasoning_effort.is_none() {
+            req.reasoning_effort = profile.model.reasoning_effort;
+        }
         if req.temperature.is_none() {
             req.temperature = profile.model.temperature;
         }

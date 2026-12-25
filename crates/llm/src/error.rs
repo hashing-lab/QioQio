@@ -45,14 +45,17 @@ pub const TIER_REJECTION_TAG_PREFIX: &str = "[tier:";
 /// an ordinary malformed prompt.
 fn looks_like_thinking_param_rejection(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    lower.contains("thinking")
+    let en_match = lower.contains("thinking")
         && (lower.contains("budget_tokens")
             || lower.contains("unsupported")
             || lower.contains("not supported")
             || lower.contains("invalid")
             || lower.contains("disable")
             || lower.contains("must be")
-            || lower.contains("cannot be"))
+            || lower.contains("cannot be"));
+    let zh_match = body.contains("思考")
+        && (body.contains("不支持") || body.contains("请使用") || body.contains("无效"));
+    en_match || zh_match
 }
 
 /// Returns `true` when a client-error (400/403/422) response body looks like a content

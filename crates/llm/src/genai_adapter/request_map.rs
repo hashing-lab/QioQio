@@ -622,12 +622,41 @@ pub(super) fn is_budget_tokens_unsupported_error(err: &genai::Error) -> bool {
         || lower.contains("must be")
 }
 
+/// Returns `true` when a gateway rejection error indicates that `medium` reasoning effort
+/// is unsupported on the target endpoint/model (e.g. mandatory-thinking endpoints that only
+/// accept `low`, `high`, or `max`).
+pub(super) fn is_medium_effort_unsupported_error(err: &genai::Error) -> bool {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let is_client_400 = lower.contains("400") || lower.contains("invalid_request_error");
+    if !is_client_400 {
+        return false;
+    }
+    let mentions_reasoning = lower.contains("effort")
+        || lower.contains("thinking")
+        || raw.contains("思考");
+    if !mentions_reasoning {
+        return false;
+    }
+    let lists_low_high_without_medium =
+        lower.contains("low") && lower.contains("high") && !lower.contains("medium");
+    let rejects_medium_explicitly = lower.contains("medium")
+        && (lower.contains("not supported")
+            || lower.contains("unsupported")
+            || lower.contains("invalid")
+            || lower.contains("not allowed")
+            || raw.contains("不支持")
+            || raw.contains("无效"));
+    lists_low_high_without_medium || rejects_medium_explicitly
+}
+
 /// Constructed `ChatOptions` alongside wire metadata needed for capability fallback and
 /// observation attribution.
 pub(super) struct BuiltChatOptions {
     pub options: ChatOptions,
     pub sent_budget_tokens: bool,
     pub sent_tool_choice_none: bool,
+    pub sent_medium_effort: bool,
     pub wire_effort_label: Option<String>,
 }
 
@@ -640,6 +669,7 @@ pub(super) fn to_genai_options(
     max_tokens: Option<u32>,
     budget_tokens_allowed: bool,
     preserve_wrapup_tools: bool,
+    medium_effort_allowed: bool,
 ) -> BuiltChatOptions {
     let mut opts = ChatOptions::default()
         .with_capture_reasoning_content(config.capture_reasoning_content)
@@ -699,17 +729,22 @@ pub(super) fn to_genai_options(
         && config.uses_anthropic_adapter(&req.model);
     let mut sent_budget_tokens = false;
     let mut sent_tool_choice_none = false;
+    let mut sent_medium_effort = false;
     let mut wire_effort_label: Option<String> = None;
     let mut extra_body_map = serde_json::Map::new();
 
     if let Some(raw_effort) = req.reasoning_effort.or(effective_floor) {
-        let effort = clamp_effort_bounds(
+        let mut effort = clamp_effort_bounds(
             raw_effort,
             effective_floor,
             wire.max_reasoning_effort,
             wire.min_effort_floor_scope,
             has_tools,
         );
+        if !medium_effort_allowed && effort == ReasoningEffort::Medium {
+            effort = ReasoningEffort::High;
+        }
+        sent_medium_effort = effort == ReasoningEffort::Medium;
         if relay_anthropic_effort {
             let label = anthropic_effort_label(effort);
             wire_effort_label = Some(label.to_owned());
@@ -791,6 +826,7 @@ pub(super) fn to_genai_options(
         options: opts,
         sent_budget_tokens,
         sent_tool_choice_none,
+        sent_medium_effort,
         wire_effort_label,
     }
 }

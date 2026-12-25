@@ -495,7 +495,17 @@ pub fn supported_reasoning_efforts(
             default: ReasoningEffort::Medium,
         });
     }
-    if s.contains("glm-5") || s.contains("glm-4.5") || s.contains("thinking") {
+    if s.contains("glm-5") {
+        return Some(ReasoningEffortSupport {
+            levels: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ],
+            default: ReasoningEffort::High,
+        });
+    }
+    if s.contains("glm-4.5") || s.contains("thinking") {
         return Some(ReasoningEffortSupport {
             levels: vec![ReasoningEffort::Low, ReasoningEffort::High],
             default: ReasoningEffort::High,

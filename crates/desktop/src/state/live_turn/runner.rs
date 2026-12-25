@@ -165,8 +165,9 @@ async fn run_host(
         let mut out = String::new();
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            let clean = strip_ansi_escapes(&line);
             if out.len() < 4096 {
-                out.extend(line.chars().take(4096 - out.len()));
+                out.extend(clean.chars().take(4096 - out.len()));
                 out.push('\n');
             }
         }
@@ -289,6 +290,28 @@ async fn run_host(
     }
 }
 
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[2m`, `\x1b[31m`, `\x1b[0m`) from subprocess
+/// stderr so desktop error banners and toasts never display raw terminal escape codes.
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for seq_ch in chars.by_ref() {
+                    if ('@'..='~').contains(&seq_ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 async fn write_frame(
     stdin: &mut tokio::process::ChildStdin,
     value: &impl serde::Serialize,
@@ -300,4 +323,18 @@ async fn write_frame(
         .await
         .map_err(|err| err.to_string())?;
     stdin.flush().await.map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_ansi_escapes;
+
+    #[test]
+    fn strip_ansi_escapes_removes_tracing_color_codes() {
+        let raw = "\x1b[2m2026-12-25T14:38:41.852424Z\x1b[0m \x1b[31mERROR\x1b[0m Error: HTTP 400";
+        assert_eq!(
+            strip_ansi_escapes(raw),
+            "2026-12-25T14:38:41.852424Z ERROR Error: HTTP 400"
+        );
+    }
 }

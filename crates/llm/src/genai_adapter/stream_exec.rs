@@ -97,6 +97,7 @@ impl GenaiLlmProvider {
             anthropic_cc,
         );
         let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
+        let allow_medium = self.medium_effort_supported.load(Ordering::Relaxed);
         let built = to_genai_options(
             request,
             &self.config,
@@ -104,9 +105,11 @@ impl GenaiLlmProvider {
             attempt.max_tokens,
             allow_budget,
             preserve_wrapup_tools,
+            allow_medium,
         );
         let sent_budget_tokens = built.sent_budget_tokens;
         let sent_tool_choice_none = built.sent_tool_choice_none;
+        let sent_medium_effort = built.sent_medium_effort;
         if let Some(label) = &built.wire_effort_label {
             crate::reasoning_guard::record_active_wire_effort(label);
         }
@@ -124,6 +127,7 @@ impl GenaiLlmProvider {
             err,
             sent_budget_tokens,
             sent_tool_choice_none,
+            sent_medium_effort,
         })?;
 
         let resolved_model = {
@@ -149,6 +153,7 @@ impl GenaiLlmProvider {
                         err,
                         sent_budget_tokens,
                         sent_tool_choice_none,
+                        sent_medium_effort,
                     });
                 }
                 None => {

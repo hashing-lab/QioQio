@@ -282,6 +282,15 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
             other => anyhow::bail!("invalid --effort '{other}'; expected low | medium | high | max"),
         };
         profile.model.reasoning_effort = Some(norm);
+        for binding in profile.roles.values_mut() {
+            binding.reasoning_effort = Some(norm);
+        }
+        let default_role = profile.scenario.default_role.clone();
+        profile
+            .roles
+            .entry(default_role)
+            .or_default()
+            .reasoning_effort = Some(norm);
         Some(norm)
     } else {
         None
@@ -421,6 +430,15 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
             scenario_profile.scenario.id = scenario.to_owned();
             if let Some(eff) = explicit_effort {
                 scenario_profile.model.reasoning_effort = Some(eff);
+                for binding in scenario_profile.roles.values_mut() {
+                    binding.reasoning_effort = Some(eff);
+                }
+                let default_role = scenario_profile.scenario.default_role.clone();
+                scenario_profile
+                    .roles
+                    .entry(default_role)
+                    .or_default()
+                    .reasoning_effort = Some(eff);
             }
             profiles.insert(scenario.to_owned(), scenario_profile);
         }

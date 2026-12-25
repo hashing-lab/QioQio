@@ -21,6 +21,7 @@ fn init_tracing() -> SharedLogSink {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(log_sink.clone())
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_target(false)
         .try_init();
 
@@ -54,6 +55,7 @@ async fn run_chat_or_print(
     let mut set_overrides = Vec::new();
     if let Some(eff) = args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         set_overrides.push(format!("model.reasoning_effort=\"{eff}\""));
+        set_overrides.push(format!("roles.worker.reasoning_effort=\"{eff}\""));
     }
     if let Some(exec_raw) = args.executor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let base = qioqio_profiles::ProfileConfig::default();

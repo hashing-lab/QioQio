@@ -1341,3 +1341,59 @@ supports_mcp_injection = true
         "cyber read-only deny after mid-turn switch must not prompt HITL"
     );
 }
+
+#[tokio::test]
+async fn desktop_native_respects_explicit_effort_over_core_default_medium() {
+    let ws = Workspace::new();
+    let script = ws.script(vec![response("Done at high effort.", vec![])]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    command
+        .args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(ws.work())
+        .arg("--session-dir")
+        .arg(ws.session())
+        .args(["--effort", "high"])
+        .arg("--mock-script")
+        .arg(&script)
+        .env("QIOQIO_HOME", ws.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let start_line = format!(
+        "{}\n",
+        serde_json::to_string(&LocalSessionStart {
+            action: turn("Check effort"),
+            work_mode: LocalWorkMode::Act,
+            previous_scenario: None,
+        })
+        .unwrap()
+    );
+    stdin.write_all(start_line.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("\"local_done\"") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("native effort session finished");
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events_raw = std::fs::read_to_string(ws.session().join("events.jsonl")).unwrap();
+    assert!(
+        events_raw.contains(r#""type":"model_request""#)
+            && events_raw.contains(r#""reasoning_effort":"high""#),
+        "explicit --effort high must override default worker medium effort in Native mode: {events_raw}"
+    );
+}
