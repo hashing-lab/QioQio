@@ -1,3 +1,4 @@
+import { messageHighlightRanges } from "./messageHighlightRanges";
 import { markdownBodyText } from "../../dom-widgets/MarkdownRenderer";
 import type {
   DeviceRole,
@@ -115,6 +116,7 @@ export function TimelineList({
       return text.toLowerCase().includes(needle) ? [index] : [];
     });
   }, [finding, history, query]);
+  const listMounted = items.length !== 0;
   const current = Math.min(ordinal, matches.length - 1);
   const index = matches[current];
   useEffect(() => {
@@ -126,6 +128,35 @@ export function TimelineList({
       (origin.current?.isConnected ? origin.current : trigger.current ?? scrollRef.current)?.focus({ preventScroll: true });
     }
   }, [finding]);
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!finding || !query.trim() || !root || !globalThis.CSS?.highlights || typeof Highlight === "undefined") return;
+    const registry = CSS.highlights;
+    const name = "qio-thread-search";
+    let layer = registry.get(name) ?? new Highlight();
+    const matchingRows = new Set(matches);
+    const owned: Range[] = [];
+    function refresh() {
+      for (const r of owned) layer.delete(r);
+      owned.length = 0;
+      layer = registry.get(name) ?? layer;
+      for (const el of root!.querySelectorAll("[data-search-body], .qio-search-prose > :is(p,h1,h2,h3,h4,h5,h6,blockquote,ul,ol), .qio-search-prose [role=region] tr > td:last-child")) {
+        const row = el.closest("[data-index]");
+        if (!row || !matchingRows.has(Number(row.getAttribute("data-index")))) continue;
+        for (const r of messageHighlightRanges(el, query)) { owned.push(r); layer.add(r); }
+      }
+      registry.set(name, layer);
+    }
+    refresh();
+    const observer = new MutationObserver(refresh);
+    observer.observe(root, {subtree:true, childList:true, characterData:true});
+    return () => {
+      observer.disconnect();
+      for (const r of owned) layer.delete(r);
+      if (!layer.size && registry.get(name) === layer) registry.delete(name);
+    };
+  }, [finding, query, matches, listMounted]);
+
   function step(delta: number) {
     if (matches.length) setOrdinal((current + delta + matches.length) % matches.length);
   }
