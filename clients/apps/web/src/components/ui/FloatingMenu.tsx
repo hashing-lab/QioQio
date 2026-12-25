@@ -159,12 +159,12 @@ export function BubbleMenuRow({
     >
       {leading && <span className="shrink-0 inline-flex items-center">{leading}</span>}
       <span
-        className={`flex-1 min-w-0 truncate text-[var(--qio-font-xs)] ${mono ? "font-mono" : ""}`}
+        className={`flex-1 min-w-0 truncate text-[length:var(--qio-font-xs)] ${mono ? "font-mono" : ""}`}
       >
         {label}
       </span>
       {meta && (
-        <span className="shrink-0 text-[var(--qio-font-micro)] text-[var(--qio-muted)] truncate max-w-[120px]">
+        <span className="shrink-0 text-[length:var(--qio-font-micro)] text-[var(--qio-muted)] truncate max-w-[120px]">
           {meta}
         </span>
       )}
@@ -238,7 +238,7 @@ export function FloatingSelect({
           aria-expanded={open}
           disabled={disabled}
           onClick={toggle}
-          className={`h-[var(--qio-control-compact-h)] rounded-[var(--qio-radius-md)] inline-flex items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${compactOnNarrow ? "gap-1 px-1.5 text-[length:var(--qio-font-xs)] sm:gap-1.5 sm:px-2" : "gap-1.5 px-2 text-[var(--qio-font-xs)]"} ${
+          className={`h-[var(--qio-control-compact-h)] rounded-[var(--qio-radius-md)] inline-flex items-center transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${compactOnNarrow ? "gap-1 px-1.5 text-[length:var(--qio-font-xs)] sm:gap-1.5 sm:px-2" : "gap-1.5 px-2 text-[length:var(--qio-font-xs)]"} ${
             open
               ? "bg-[var(--qio-selection)] text-[var(--qio-text)]"
               : "text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)]"
