@@ -10,6 +10,7 @@ use gpui_kit::{
 
 use crate::theme::DesktopPalette;
 
+#[allow(dead_code)]
 #[derive(IntoElement)]
 struct CodeViewport {
     id: ElementId,
@@ -19,6 +20,7 @@ struct CodeViewport {
     scroll: Option<ScrollHandle>,
 }
 
+#[allow(dead_code)]
 pub(super) fn code_viewport_with_handle(
     id: impl Into<ElementId>,
     palette: &DesktopPalette,

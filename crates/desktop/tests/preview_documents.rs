@@ -1,9 +1,6 @@
 //! Local fixtures only. No browser or agent backend is needed for preview.
 mod ui_harness;
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{
-    AppContext as _, InputEvent as _, ScrollDelta, ScrollEvent, TestAppContext, point, px,
-};
+use gpui_kit::{TestAppContext, px};
 use qioqio_desktop::domain::{ContextChip, ContextChipKind, RightDockTab};
 use std::fs;
 use ui_harness::UiDriver;
@@ -40,27 +37,15 @@ fn preview_documents_switch_in_both_surfaces_and_scroll_source(cx: &mut TestAppC
         ui.store_read(cx, |s| s.file_tree_preview_content.clone()),
         Some(html)
     );
-    let initial = ui.bounds(cx, "ft-preview-source-body");
+    let wrapped = ui.bounds(cx, "ft-preview-source-body");
     let panel = ui.bounds(cx, "ft-preview-card");
-    assert!(initial.right() > panel.right() + px(180.));
-    cx.update_window(ui.handle.into(), |_, window, cx| {
-        window.dispatch_event(
-            ScrollEvent {
-                position: point(initial.left() + px(60.), initial.top() + px(14.)),
-                delta: ScrollDelta::Pixels(point(px(-10000.), px(0.))),
-                ..Default::default()
-            }
-            .to_platform_input(),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .unwrap();
-    ui.render(cx);
-    let end = ui.bounds(cx, "ft-preview-source-body");
     assert!(
-        end.left() < initial.left() && end.right() <= panel.right() + px(1.),
-        "{initial:?} {end:?} in {panel:?}"
+        wrapped.right() <= panel.right() + px(1.),
+        "file preview source must soft-wrap within panel width: {wrapped:?} in {panel:?}"
+    );
+    assert!(
+        wrapped.size.height > px(40.),
+        "long source line must wrap vertically across multiple rows: {wrapped:?}"
     );
     ui.click(cx, "ft-preview-rendered");
     ui.assert_visible(cx, "ft-preview-document");

@@ -9,7 +9,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _,
-    RenderOnce, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    RenderOnce, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use std::sync::Arc;
 
@@ -225,40 +225,36 @@ impl RenderOnce for DocumentPreview {
                     .into_any_element()
             }
         } else {
-            // Keep normal source unwrapped. Wrap exceptionally long/minified
-            // lines at a bounded width so the layout stays within GPU limits.
-            let columns = content
-                .lines()
-                .map(|line| {
-                    line.chars()
-                        .map(|c| match c {
-                            '\t' => 4,
-                            c if c.is_ascii() => 1,
-                            _ => 2,
-                        })
-                        .sum::<usize>()
-                })
-                .max()
-                .unwrap_or(0)
-                .min(1024);
-            let width = palette.code_font_size * (columns as f32 * 0.62) + px(48.);
+            // Soft-wrap source lines inside the preview viewport so narrow dock panels never clip
+            // long statements while `WrappedCodeWithGutter` keeps real file line numbers aligned.
             let key = format!("{surface}-preview");
-            super::preview_scroll::code_viewport_with_handle(
-                (document, "source-scroll"),
-                &palette,
-                true,
-                v_flex().min_w_full().flex_none().p_3().child(
-                    div()
-                        .id(id("source-body"))
-                        .w(width)
-                        .min_w_full()
-                        .flex_shrink_0()
-                        .child(render_selectable_code_body(&key, &ext, &content, &palette))
-                        .test_support(),
-                ),
-                Some(source_scroll),
-            )
-            .into_any_element()
+            let wrapped = v_flex()
+                .id(id("source-body"))
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .p_3()
+                .child(render_selectable_code_body(&key, &ext, &content, &palette))
+                .test_support();
+            v_flex()
+                .relative()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    v_flex()
+                        .id((document, "source-scroll"))
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&source_scroll)
+                        .child(wrapped),
+                )
+                .vertical_scrollbar(&source_scroll)
+                .into_any_element()
         };
         panel = match dock {
             Some((path, expanded)) => panel.child(

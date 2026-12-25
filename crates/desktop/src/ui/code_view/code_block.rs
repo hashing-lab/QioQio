@@ -553,12 +553,13 @@ pub fn render_treesitter_code_card(
     locale: Locale,
 ) -> AnyElement {
     render_code_card_with_header(
-        app_state, key, None, language, code, None, false, true, None, palette, locale,
+        app_state, key, None, language, code, None, false, false, None, palette, locale,
     )
 }
 
 /// Fenced code block card for Chat Markdown with `Ctrl+F` / `Cmd+F` search range highlights
-/// and line-level reveal scrolling.
+/// and line-level reveal scrolling (without synthetic `1..N` gutter numbers that clash with
+/// excerpted source snippets).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_treesitter_code_card_searchable(
     app_state: &Entity<AppState>,
@@ -595,24 +596,6 @@ pub(crate) fn render_treesitter_code_card_searchable(
         palette,
         Some(BaseTextView::new(&state).on_reveal(reveal_handler)),
     );
-    let line_count = body.split('\n').count().max(1);
-    let gutter_w = if line_count >= 1000 {
-        36.0
-    } else if line_count >= 100 {
-        30.0
-    } else {
-        26.0
-    };
-    let wrapped_body = WrappedCodeWithGutter {
-        gutter_w: px(gutter_w),
-        gap: px(12.0),
-        code_text: SharedString::from(body.to_owned()),
-        mono_font_family: SharedString::from(palette.mono_font_family),
-        font_size: palette.code_font_size,
-        line_number_color: ct.line_number,
-        code_el,
-    }
-    .into_any_element();
 
     let copy_code = code.to_owned();
     let st_cp = app_state.clone();
@@ -694,7 +677,7 @@ pub(crate) fn render_treesitter_code_card_searchable(
                 .min_w_0()
                 .px_3p5()
                 .py_3()
-                .child(wrapped_body)
+                .child(code_el)
                 .test_support(),
         )
         .into_any_element()

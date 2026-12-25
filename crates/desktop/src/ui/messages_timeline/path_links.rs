@@ -179,7 +179,7 @@ fn resolve_candidate_path(
         }
     }
 
-    // 2. Virtual / remote workspace index fallback
+    // 2. Virtual / remote workspace index fallback (exact path, unique basename, or directory)
     if !workspace_files.is_empty() && !path_part.starts_with('/') {
         let norm = path_part.trim_start_matches("./").trim_end_matches('/');
         if is_safe_relative_path(norm) {
@@ -189,6 +189,21 @@ fn resolve_candidate_path(
                     line,
                     line_label,
                 });
+            }
+            if !norm.contains('/') {
+                let suffix = format!("/{norm}");
+                let mut matched = workspace_files
+                    .iter()
+                    .filter(|f| f.ends_with(&suffix));
+                if let Some(first) = matched.next()
+                    && matched.next().is_none()
+                {
+                    return Some(WorkspacePathTarget::File {
+                        rel_path: first.clone(),
+                        line,
+                        line_label,
+                    });
+                }
             }
             let dir_prefix = format!("{norm}/");
             if workspace_files.iter().any(|f| f.starts_with(&dir_prefix)) {
@@ -292,20 +307,26 @@ pub(crate) fn rewrite_markdown_path_links(
                             let label =
                                 fold_path_display_label(&rel_path, false, line_label.as_deref());
                             let encoded = percent_encode_uri_path(&rel_path);
+                            let icon_key = crate::ui::file_icons::file_icon_kind_for_path(&rel_path)
+                                .key();
+                            let icon_scheme = crate::ui::file_icons::QIOQIO_ICON_SCHEME;
                             if let Some(ref ll) = line_label {
                                 out.push_str(&format!(
-                                    "[`{label}`]({QIOQIO_FILE_SCHEME}{encoded}#L{ll})"
+                                    "[![]({icon_scheme}{icon_key}){label}]({QIOQIO_FILE_SCHEME}{encoded}#L{ll})"
                                 ));
                             } else {
                                 out.push_str(&format!(
-                                    "[`{label}`]({QIOQIO_FILE_SCHEME}{encoded})"
+                                    "[![]({icon_scheme}{icon_key}){label}]({QIOQIO_FILE_SCHEME}{encoded})"
                                 ));
                             }
                         }
                         WorkspacePathTarget::Directory { rel_dir } => {
                             let label = fold_path_display_label(&rel_dir, true, None);
                             let encoded = percent_encode_uri_path(&rel_dir);
-                            out.push_str(&format!("[`{label}`]({QIOQIO_DIR_SCHEME}{encoded})"));
+                            let icon_scheme = crate::ui::file_icons::QIOQIO_ICON_SCHEME;
+                            out.push_str(&format!(
+                                "[![]({icon_scheme}dir){label}]({QIOQIO_DIR_SCHEME}{encoded})"
+                            ));
                         }
                     }
                     i = close + 1;
@@ -404,10 +425,10 @@ mod tests {
         let md = "源码 `audit_0xEE030ec6/src/`，报告 `audit_0xEE030ec6/AUDIT_REPORT.md`，定位 `audit_0xEE030ec6/src/contracts/SwapCall.sol:148-160`，跳过 `remoteSwap/remoteCall` 与 `isProxy: false`。";
         let rewritten = rewrite_markdown_path_links(md, Some(root), &[]);
 
-        assert!(rewritten.contains("[`src/`](qioqio-dir://audit_0xEE030ec6/src)"));
-        assert!(rewritten.contains("[`AUDIT_REPORT.md`](qioqio-file://audit_0xEE030ec6/AUDIT_REPORT.md)"));
+        assert!(rewritten.contains("[![](qioqio-icon://dir)src/](qioqio-dir://audit_0xEE030ec6/src)"));
+        assert!(rewritten.contains("[![](qioqio-icon://md)AUDIT_REPORT.md](qioqio-file://audit_0xEE030ec6/AUDIT_REPORT.md)"));
         assert!(rewritten.contains(
-            "[`SwapCall.sol:148-160`](qioqio-file://audit_0xEE030ec6/src/contracts/SwapCall.sol#L148-160)"
+            "[![](qioqio-icon://sol)SwapCall.sol:148-160](qioqio-file://audit_0xEE030ec6/src/contracts/SwapCall.sol#L148-160)"
         ));
         assert!(rewritten.contains("`remoteSwap/remoteCall`"));
         assert!(rewritten.contains("`isProxy: false`"));
@@ -441,6 +462,6 @@ mod tests {
         let md = "See [`crates/core/src/engine.rs`](https://example.com) and `crates/core/src/engine.rs`.";
         let out = rewrite_markdown_path_links(md, None, &files);
         assert!(out.contains("[`crates/core/src/engine.rs`](https://example.com)"));
-        assert!(out.contains("and [`engine.rs`](qioqio-file://crates/core/src/engine.rs)."));
+        assert!(out.contains("and [![](qioqio-icon://rs)engine.rs](qioqio-file://crates/core/src/engine.rs)."));
     }
 }

@@ -72,7 +72,7 @@ fn base_markdown_text_view_style(
     BaseTextViewStyle::default()
         .with_foreground(text_color)
         .with_muted_foreground(palette.text_muted)
-        .with_link(palette.accent)
+        .with_link(palette.markdown_link_fg())
         .with_selection(palette.accent.opacity(if palette.is_dark { 0.34 } else { 0.22 }))
         .with_code_background(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.65 }))
         .with_border(palette.border_subtle)
@@ -180,6 +180,7 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
     let pal = *palette;
     let tip_root = project_root.map(str::to_owned);
     let click_root = project_root.map(str::to_owned);
+    let is_dark = palette.is_dark;
     BaseTextView::markdown(ElementId::Name(id.to_owned().into()), rendered)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
@@ -188,6 +189,15 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
         .line_height(line_height)
         .text_size(font_size)
         .text_color(text_color)
+        .image_source(move |uri| {
+            if let Some(icon_img) =
+                crate::ui::file_icons::resolve_markdown_icon_image(uri.as_ref(), is_dark)
+            {
+                gpui_kit::ImageSource::Image(icon_img)
+            } else {
+                gpui_kit::ImageSource::from(uri.clone())
+            }
+        })
         .link_tooltip(move |url, window, cx| {
             let label = if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
                 match locale {
@@ -338,6 +348,7 @@ pub(crate) fn render_searchable_markdown_chunk(
     let click_root = project_root.map(str::to_owned);
     let reveal_handler =
         thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
+    let is_dark = palette.is_dark;
     BaseTextView::new(&state)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
@@ -346,6 +357,15 @@ pub(crate) fn render_searchable_markdown_chunk(
         .line_height(line_height)
         .text_size(font_size)
         .text_color(text_color)
+        .image_source(move |uri| {
+            if let Some(icon_img) =
+                crate::ui::file_icons::resolve_markdown_icon_image(uri.as_ref(), is_dark)
+            {
+                gpui_kit::ImageSource::Image(icon_img)
+            } else {
+                gpui_kit::ImageSource::from(uri.clone())
+            }
+        })
         .on_reveal(reveal_handler)
         .link_tooltip(move |url, window, cx| {
             let label = if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
@@ -483,6 +503,7 @@ pub(crate) fn render_searchable_plain_markdown(
     );
     let reveal_handler =
         thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
+    let is_dark = palette.is_dark;
     BaseTextView::new(&state)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
@@ -491,5 +512,14 @@ pub(crate) fn render_searchable_plain_markdown(
         .line_height(line_height)
         .text_size(font_size)
         .text_color(text_color)
+        .image_source(move |uri| {
+            if let Some(icon_img) =
+                crate::ui::file_icons::resolve_markdown_icon_image(uri.as_ref(), is_dark)
+            {
+                gpui_kit::ImageSource::Image(icon_img)
+            } else {
+                gpui_kit::ImageSource::from(uri.clone())
+            }
+        })
         .on_reveal(reveal_handler)
 }

@@ -472,6 +472,18 @@ impl DesktopPalette {
         }
     }
 
+    /// Unmistakable, calm clickable link color across all theme families (including
+    /// monochrome Classic Light / Night where `accent` is graphite or silver).
+    #[must_use]
+    pub fn markdown_link_fg(&self) -> Hsla {
+        match self.theme {
+            ResolvedTheme::Light => rgb(0x1D5FA7).into(),
+            ResolvedTheme::QioQioCream => self.accent,
+            ResolvedTheme::Night => rgb(0x6CB4EE).into(),
+            ResolvedTheme::QioQioMidnight => self.accent,
+        }
+    }
+
     /// Proportional monospace size for inline code pills (`~0.80x` of the enclosing prose size,
     /// rounded to `0.5px`) so wide monospace glyphs do not visually overpower CJK/Latin prose.
     #[must_use]

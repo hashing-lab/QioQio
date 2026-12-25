@@ -116,7 +116,17 @@ pub(super) fn render_tab_strip(
                     dismiss_middle(window, cx);
                 })
                 .on_click(move |_, _, cx| activate(&select_state, &select_item, cx))
-                .child(Icon::new(icon).size(palette.controls.icon_sm).flex_shrink_0())
+                .child(match item {
+                    DockItem::File(path) => crate::ui::file_icons::render_file_type_icon(
+                        path,
+                        palette.controls.icon_sm,
+                        palette,
+                    ),
+                    _ => Icon::new(icon)
+                        .size(palette.controls.icon_sm)
+                        .flex_shrink_0()
+                        .into_any_element(),
+                })
                 .child(div().min_w_0().truncate().child(label))
                 .child(close);
             if matches!(item, DockItem::File(_) | DockItem::Child(_)) {

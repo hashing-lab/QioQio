@@ -3883,23 +3883,54 @@ fn capture_markdown_outline_hierarchy_shots() {
         std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
             .unwrap_or_else(|_| "/tmp/qioqio-outline-shots".to_owned()),
     );
+    let tmp_ws = TempDir::new().expect("temp workspace for outline shot");
+    let src_dir = tmp_ws.path().join("audit_0xEE030/src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("SwapCall.sol"),
+        concat!(
+            "// SPDX-License-Identifier: UNLICENSED — ButterRouterV3 SwapCall long header comment that wraps cleanly inside narrow dock panels\n",
+            "pragma solidity 0.8.20;\n\n",
+            "import \"@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol\";\n",
+            "import \"@openzeppelin/contracts/utils/Address.sol\";\n",
+            "import \"../lib/Errors.sol\";\n\n",
+            "abstract contract SwapCall {\n",
+            "    using SafeERC20 for IERC20;\n",
+            "    address internal constant ZERO_ADDRESS = address(0x0000000000000000000000000000000000000000);\n",
+            "    mapping(address => bool) public approved;\n",
+            "    mapping(bytes4 => bool) public funcBlackList;\n",
+            "    event EditFuncBlackList(bytes4 _func, bool _flag, address indexed _operator);\n",
+            "    function _checkApprove(address _callTo, bytes memory _calldata) private view {\n",
+            "        if (_callTo != wTokenAddr && (!approved[_callTo])) revert Errors.NO_APPROVE();\n",
+            "        bytes4 sig = _getFirst4Bytes(_calldata);\n",
+            "        if (funcBlackList[sig]) revert Errors.CALL_FUNC_BLACK_LIST();\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(src_dir.join("ButterRouterV3.sol"), "pragma solidity 0.8.20;\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/AUDIT_REPORT.md"), "# Report\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/engine.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/DiffPanel.tsx"), "export {};\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/deploy.py"), "print('ok')\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/metadata.json"), "{}\n").unwrap();
+
     let viewport = size(px(1360.0), px(880.0));
     let report_md = concat!(
         "## 一、总体结论：🔴 严重 — 立即在所有链上撤销对该合约的 ERC-20 授权\n\n",
         "## 二、关键发现（附源码证据，全部经本会话独立验证）\n\n",
         "### C-01 严重 — 无上界 `offset` 的 `mstore` → EVM 内存损坏\n\n",
-        "`SwapCall.sol:148-153`（同型代码 `:265-270`、`:301-305`）：\n\n",
+        "`audit_0xEE030/src/SwapCall.sol:14-18`（目录 `audit_0xEE030/src/`、完整报告 `audit_0xEE030/AUDIT_REPORT.md`、配套脚本 `audit_0xEE030/engine.rs`、`audit_0xEE030/DiffPanel.tsx`、`audit_0xEE030/deploy.py`、`audit_0xEE030/metadata.json`）：\n\n",
         "```solidity\n",
-        "if (offset > 35) {\n",
-        "    // 32 length + 4 funcSig\n",
-        "    assembly {\n",
-        "        mstore(add(callPayload, offset), _amount)\n",
-        "    }\n",
+        "function _checkApprove(address _callTo, bytes memory _calldata) private view {\n",
+        "    if (_callTo != wTokenAddr && (!approved[_callTo])) revert Errors.NO_APPROVE();\n",
+        "    bytes4 sig = _getFirst4Bytes(_calldata);\n",
+        "    if (funcBlackList[sig]) revert Errors.CALL_FUNC_BLACK_LIST();\n",
         "}\n",
         "```\n\n",
-        "- `offset` 为 `uint256`、调用者完全可控，仅检查 `> 35`，无 `offset <= callPayload.length` 上界校验；`add()` 在 Yul 中按 2²⁵⁶ 回绕，可将 32 字节写到缓冲区之前/之后的任意活跃内存。\n",
-        "- `swapAndBridge` / `swapAndCall` 全部为 `internal` 调用，共享同一内存帧；外层 `SwapTemp` 在回调返回后仍被读取，均可被覆盖。\n",
-        "- 独立边界验证：`onReceived` 经外部帧调用，内存损坏不波及外层变量；故用户入口 `swapAndBridge` / `swapAndCall` 是受影响面。\n\n",
+        "- `offset` 为 `uint256`、调用者完全可控，仅检查 `> 35`，无 `offset <= callPayload.length` 上界校验。\n",
+        "- 主合约 `audit_0xEE030/src/ButterRouterV3.sol:62-69` 中 `setAuthorization` 仅要求 `isContract()`。\n\n",
         "### C-02 高危 — 授权额度未按单次调用隔离\n\n",
         "- 建议将合约内残留授权全部撤销，并改为 Permit2 一次性签名。\n",
         "  - 优先撤销高余额 ERC-20（USDC / USDT / WETH）。\n",
@@ -3911,11 +3942,22 @@ fn capture_markdown_outline_hierarchy_shots() {
         (ThemePreference::QioQioMidnight, "midnight"),
     ] {
         let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        let root_str = tmp_ws.path().to_string_lossy().into_owned();
         h.update_store(|s| {
             s.clear_toasts();
             s.runtime_consistency = None;
             s.set_language(LanguagePreference::ZhCn);
             s.config.summary_panel_mode = SummaryPanelMode::Hidden;
+            if let Some(tid) = s.active_thread_id.clone()
+                && let Some(pid) = s
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map(|t| t.project_id.clone())
+                && let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid)
+            {
+                proj.root_path = root_str.clone();
+            }
             let tid = s.active_thread_id.clone().unwrap();
             s.timelines.insert(
                 tid,
@@ -3941,6 +3983,7 @@ fn capture_markdown_outline_hierarchy_shots() {
                     cost_usd: 0.0,
                 }],
             );
+            s.open_file_tree_preview("audit_0xEE030/src/SwapCall.sol");
             s.pending_scroll_to_bottom = false;
             s.pending_restore_scroll_y = Some(0.0);
             s.timeline_scrolled_up = true;

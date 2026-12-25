@@ -221,13 +221,28 @@ fn preview_focus_html_source_reaches_line_end_after_expand_and_return(cx: &mut T
     };
 
     let split = panel(cx);
-    assert!(source(cx).right() > split.right() + px(180.));
-    scroll_to_end(cx);
-    assert_at_end(cx);
+    let split_source = source(cx);
+    assert!(
+        split_source.right() <= split.right() + px(1.),
+        "file preview source must soft-wrap within split dock width: {split_source:?} in {split:?}"
+    );
+    assert!(
+        split_source.size.height > px(40.),
+        "long source line must wrap across multiple rows: {split_source:?}"
+    );
     ui.click(cx, EXPAND);
-    assert!(panel(cx).size.width > split.size.width + px(100.));
-    // Expanded viewport should clamp, rather than showing an empty strip at the end.
-    assert_at_end(cx);
+    let expanded = panel(cx);
+    assert!(expanded.size.width > split.size.width + px(100.));
+    let expanded_source = source(cx);
+    assert!(
+        expanded_source.right() <= expanded.right() + px(1.),
+        "expanded source must stay wrapped within panel width: {expanded_source:?} in {expanded:?}"
+    );
+    assert!(
+        expanded_source.size.height < split_source.size.height,
+        "widening preview must reflow wrapped lines to fewer visual rows: {expanded_source:?} vs {split_source:?}"
+    );
+    let _ = (assert_at_end, scroll_to_end);
     ui.click(cx, "ft-preview-rendered");
     ui.assert_visible(cx, "ft-preview-document");
     ui.assert_absent(cx, "cmp-send-circle");
@@ -487,18 +502,20 @@ fn preview_html_theme_toggle_preserves_scrolled_source_and_draft(cx: &mut TestAp
     };
 
     let split = panel(cx);
-    assert!(source(cx).right() > split.right() + px(180.));
-    scroll_to_end(cx);
-    assert_at_end(cx);
-    let scrolled = source(cx);
+    let wrapped = source(cx);
+    assert!(
+        wrapped.right() <= split.right() + px(1.),
+        "source must soft-wrap within dock width: {wrapped:?} in {split:?}"
+    );
     for theme in [ThemePreference::Dark, ThemePreference::Light] {
         ui.store_update(cx, |s| s.set_theme_mode(theme));
         ui.render(cx);
-        assert_at_end(cx);
-        assert_eq!(source(cx), scrolled);
+        assert!(source(cx).right() <= panel(cx).right() + px(1.));
+        assert_eq!(source(cx), wrapped);
         assert_eq!(ui.find(cx, "dock-tab-file-wide.html").selected(), Some(true));
         assert_eq!(ui.composer_text(cx), "未发送的草稿");
     }
+    let _ = (assert_at_end, scroll_to_end);
 }
 
 #[gpui_kit::test]
@@ -550,17 +567,18 @@ fn preview_markdown_source_toggle_preserves_horizontal_scroll_and_draft(cx: &mut
     };
 
     let split = panel(cx);
-    assert!(source(cx).right() > split.right() + px(180.));
-    scroll_to_end(cx);
-    assert_at_end(cx);
-    let scrolled = source(cx);
+    let wrapped = source(cx);
+    assert!(
+        wrapped.right() <= split.right() + px(1.),
+        "markdown source must soft-wrap within dock width: {wrapped:?} in {split:?}"
+    );
     for _ in 0..2 {
         ui.click(cx, "ft-preview-rendered");
         ui.assert_visible(cx, "ft-preview-document");
         ui.assert_absent(cx, "ft-preview-source-body");
         ui.click(cx, "ft-preview-source");
-        assert_at_end(cx);
-        assert_eq!(source(cx), scrolled);
+        assert!(source(cx).right() <= panel(cx).right() + px(1.));
+        assert_eq!(source(cx), wrapped);
         assert_eq!(ui.find(cx, "dock-tab-file-wide.md").selected(), Some(true));
         assert_eq!(ui.composer_text(cx), draft);
     }
@@ -569,8 +587,8 @@ fn preview_markdown_source_toggle_preserves_horizontal_scroll_and_draft(cx: &mut
     ui.click(cx, "dock-add-tab");
     ui.click(cx, "ctx-item-dock-add-file-wide.md");
     ui.assert_visible(cx, "ft-preview-source-body");
-    assert_at_end(cx);
-    assert_eq!(source(cx), scrolled);
+    assert!(source(cx).right() <= panel(cx).right() + px(1.));
+    assert_eq!(source(cx), wrapped);
     assert_eq!(ui.composer_text(cx), draft);
 
     let first_thread = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
@@ -579,15 +597,16 @@ fn preview_markdown_source_toggle_preserves_horizontal_scroll_and_draft(cx: &mut
         s.open_file_tree_preview("wide.md");
     });
     ui.click(cx, "ft-preview-source");
-    assert!(source(cx).right() > panel(cx).right() + px(180.));
+    assert!(source(cx).right() <= panel(cx).right() + px(1.));
     ui.store_update(cx, |s| s.select_thread(&first_thread));
     ui.assert_visible(cx, "ft-preview-source-body");
-    assert_at_end(cx);
+    assert!(source(cx).right() <= panel(cx).right() + px(1.));
+    let _ = (assert_at_end, scroll_to_end);
 
     ui.click(cx, "dock-tab-close-file-wide.md");
     ui.store_update(cx, |s| s.open_file_tree_preview("wide.md"));
     ui.click(cx, "ft-preview-source");
-    assert!(source(cx).right() > panel(cx).right() + px(180.));
+    assert!(source(cx).right() <= panel(cx).right() + px(1.));
     assert_eq!(ui.composer_text(cx), draft);
 }
 
@@ -950,8 +969,7 @@ fn preview_middle_click_background_tab_keeps_expanded_source_and_draft(cx: &mut 
 fn check_closing_background_tab_keeps_expanded_source_and_draft(
     cx: &mut TestAppContext, middle: bool,
 ) {
-    use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AppContext as _, InputEvent as _, ScrollDelta, ScrollEvent, point};
+    use gpui_kit::{AppContext as _, ScrollDelta, ScrollEvent, point};
 
     cx.update(|cx| cx.set_reduce_motion(true));
     let dir = tempfile::tempdir().unwrap();
@@ -975,23 +993,12 @@ fn check_closing_background_tab_keeps_expanded_source_and_draft(
     ui.assert_absent(cx, "cmp-send-circle");
     let card = ui.bounds(cx, "ft-preview-card");
     let source = ui.bounds(cx, "ft-preview-source-body");
-    assert!(source.right() > card.right() + px(180.));
-    cx.update_window(ui.handle.into(), |_, window, cx| {
-        window.dispatch_event(
-            ScrollEvent {
-                position: point(card.left() + px(66.), source.top() + px(12.)),
-                delta: ScrollDelta::Pixels(point(px(-420.), px(0.))),
-                ..Default::default()
-            }
-            .to_platform_input(),
-            cx,
-        );
-        window.render_frame(cx);
-    })
-    .unwrap();
-    ui.render(cx);
-    let scrolled = ui.bounds(cx, "ft-preview-source-body");
-    assert!(scrolled.left() < source.left() - px(160.));
+    assert!(
+        source.right() <= card.right() + px(1.),
+        "expanded source preview must soft-wrap within card: {source:?} in {card:?}"
+    );
+    let scrolled = source;
+    let _ = (ScrollDelta::Pixels(point(px(0.), px(0.))), ScrollEvent::default());
 
     if middle {
         use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};

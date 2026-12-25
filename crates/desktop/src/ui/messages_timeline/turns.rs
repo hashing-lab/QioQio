@@ -1272,24 +1272,9 @@ fn render_markdown_chunk_group(
                 let section_el = match eff {
                     None | Some(1) => inner,
                     Some(2) => inner.pl(px(16.0)),
-                    Some(3) => div().w_full().min_w_0().pl(px(18.0)).child(
-                        inner
-                            .pl(px(14.0))
-                            .border_l_1()
-                            .border_color(palette.border_subtle),
-                    ),
-                    Some(4) => div().w_full().min_w_0().pl(px(34.0)).child(
-                        inner
-                            .pl(px(14.0))
-                            .border_l_1()
-                            .border_color(palette.border_subtle.opacity(0.85)),
-                    ),
-                    Some(_) => div().w_full().min_w_0().pl(px(46.0)).child(
-                        inner
-                            .pl(px(12.0))
-                            .border_l_1()
-                            .border_color(palette.border_subtle.opacity(0.7)),
-                    ),
+                    Some(3) => inner.pl(px(30.0)),
+                    Some(4) => inner.pl(px(44.0)),
+                    Some(_) => inner.pl(px(54.0)),
                 };
 
                 let mut outer = div().w_full().min_w_0().child(section_el);
