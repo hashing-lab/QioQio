@@ -93,7 +93,7 @@ export const TimelineItemView = memo(function TimelineItemView({
               {item.text}
             </div>
           )}
-          <div className="flex max-w-full min-w-0 items-center gap-1 px-1 text-[var(--qio-font-micro)] text-[var(--qio-muted)] opacity-100 pointer-fine:sm:opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 transition-opacity">
+          <div className="flex max-w-full min-w-0 items-center gap-1 px-1 text-[length:var(--qio-font-xs)] text-[var(--qio-muted)] opacity-100 pointer-fine:sm:opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 transition-opacity">
             {item.timestamp && <span className="min-w-0 truncate tabular-nums" title={item.timestamp}>{messageClock(item.timestamp)}</span>}
             <button
               type="button"
