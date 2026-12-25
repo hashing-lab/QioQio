@@ -1,0 +1,20 @@
+import {render,screen,fireEvent} from '@testing-library/react';
+import {expect,test,vi} from 'vitest';
+import {FloatingSelect} from '../components/ui/FloatingMenu';
+test('Escape restores the trigger without changing selection; outside dismissal retains outside focus',()=>{
+  const change=vi.fn();
+  render(<><FloatingSelect ariaLabel="Project" value="a" options={[{value:'a',label:'A'},{value:'b',label:'B'}]} onChange={change}/><button>Outside</button></>);
+  const trigger=screen.getByRole('button',{name:'Project'}),outside=screen.getByText('Outside');
+  fireEvent.click(trigger);
+  const option=screen.getByRole('menuitem',{name:'B'});
+  option.focus();fireEvent.keyDown(option,{key:'Escape'});
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  fireEvent.click(trigger);outside.focus();fireEvent.mouseDown(outside);
+  expect(document.activeElement).toBe(outside);
+  expect(screen.queryByRole('menu')).toBeNull();
+  expect(change).not.toHaveBeenCalled();
+  fireEvent.click(trigger);fireEvent.click(screen.getByRole('menuitem',{name:'B'}));
+  expect(change).toHaveBeenCalledExactlyOnceWith('b');
+  expect(screen.queryByRole('menu')).toBeNull();
+});

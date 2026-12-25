@@ -223,6 +223,7 @@ export function FloatingSelect({
   mono = false,
   onChange,
 }: FloatingSelectProps) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const activeOption = options.find((o) => o.value === value);
   const displayLabel = activeOption?.label ?? value;
 
@@ -230,9 +231,11 @@ export function FloatingSelect({
     <FloatingPopover
       placement={placement}
       align={align}
+      onEscapeInside={() => triggerRef.current?.focus()}
       trigger={({ open, toggle }) => (
         <button
           type="button"
+          ref={triggerRef}
           aria-label={ariaLabel}
           title={compactOnNarrow ? displayLabel : undefined}
           aria-expanded={open}
