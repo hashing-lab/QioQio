@@ -95,32 +95,50 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                     )
                 }),
         )
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px_3()
-                .py_2()
-                .rounded_lg()
-                .bg(palette.bg_terminal)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .font_family(palette.mono_font_family)
-                .text_size(palette.fonts.xs)
-                .text_color(palette.text_primary)
-                .child(target.to_string()),
+        .when(!target.trim().is_empty(), |card| {
+            card.child(
+                div()
+                    .id(ElementId::Name(format!("appr-target-{id}").into()))
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(palette.bg_terminal)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .font_family(palette.mono_font_family)
+                    .text_size(palette.fonts.xs)
+                    .text_color(palette.text_primary)
+                    .child(target.to_string())
+                    .test_support(),
+            )
+        })
+        .when(
+            !preview.trim().is_empty() && preview.trim() != target.trim(),
+            |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.text_secondary)
+                        .child(preview.to_string()),
+                )
+            },
         )
-        .child(
-            div()
-                .text_size(palette.fonts.xs)
-                .text_color(palette.text_secondary)
-                .child(preview.to_string()),
-        )
-        .child(
-            div()
-                .text_size(palette.fonts.micro)
-                .text_color(palette.text_muted)
-                .child(reason.to_string()),
+        .when(
+            !reason.trim().is_empty() && reason.trim() != target.trim(),
+            |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .child(reason.to_string()),
+                )
+            },
         )
         .when(resolution.is_none(), |this| {
             this.child(

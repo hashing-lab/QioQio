@@ -184,7 +184,7 @@ impl DesktopShell {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(motion::animate_drawer_right(
+                    .child(motion::animate_dock_pane(
                         match right_dock_tab {
                             RightDockTab::ChildConversation => {
                                 if let Some(inspector) =

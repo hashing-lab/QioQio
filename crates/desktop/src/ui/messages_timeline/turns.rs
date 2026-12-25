@@ -105,24 +105,20 @@ pub(super) fn render_user_message(
             )
         })
         .child(
-            // Row wrapper ensures Taffy resolves the bubble's clamped width on the main axis
-            // BEFORE measuring wrapped `TextView::markdown` height on the cross axis (prevents
-            // shrink-to-fit bubbles inside `v_flex().items_end()` from reserving too few lines).
-            h_flex()
-                .w_full()
-                .justify_end()
-                .child(
-                    v_flex()
-                        .id(ElementId::Name(format!("usr-bubble-{id}").into()))
-                        .max_w(px(600.0))
-                        .min_w_0()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .rounded_2xl()
-                        .bg(palette.bg_message_user)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+            // Keep the bubble directly inside `v_flex().items_end()` (avoid an `h_flex()` row
+            // wrapper): with `TextView::markdown`, `h_flex()` main-axis shrinking traps Taffy's
+            // retained layout at the narrowest historical width when widening back out.
+            v_flex()
+                .id(ElementId::Name(format!("usr-bubble-{id}").into()))
+                .max_w(px(600.0))
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .rounded_2xl()
+                .bg(palette.bg_message_user)
+                .border_1()
+                .border_color(palette.border_subtle)
                 .when(!chips.is_empty(), |this| {
                     this.child(h_flex().flex_wrap().items_center().gap_1p5().children(chips.iter().map(|chip| {
                         let resolved = crate::ui::composer::attachments::resolve_attachment_path(
@@ -338,7 +334,6 @@ pub(super) fn render_user_message(
                     open_context_menu(&st_copy, ev.position, menu, window, cx);
                 })
                 .test_support(),
-                ),
         )
         // Secondary metadata is available without competing with message content.
         .child(
@@ -443,68 +438,63 @@ pub(crate) fn render_simple_user_bubble(
             )
         })
         .child(
-            h_flex()
-                .w_full()
-                .justify_end()
+            v_flex()
+                .id(ElementId::Name(format!("insp-usr-bubble-{id}").into()))
+                .max_w(px(max_width))
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .rounded_2xl()
+                .bg(if is_warn {
+                    palette.warning_soft
+                } else {
+                    palette.bg_message_user
+                })
+                .border_1()
+                .border_color(if is_warn {
+                    palette.warning.opacity(0.5)
+                } else {
+                    palette.border_subtle
+                })
                 .child(
-                    v_flex()
-                        .id(ElementId::Name(format!("insp-usr-bubble-{id}").into()))
-                        .max_w(px(max_width))
-                        .min_w_0()
-                        .px_4()
-                        .py_3()
-                        .rounded_2xl()
-                        .bg(if is_warn {
-                            palette.warning_soft
-                        } else {
-                            palette.bg_message_user
-                        })
-                        .border_1()
-                        .border_color(if is_warn {
-                            palette.warning.opacity(0.5)
-                        } else {
-                            palette.border_subtle
-                        })
-                        .child(
-                            TextView::markdown(
-                                ElementId::Name(format!("insp-usr-sel-{id}").into()),
-                                text.to_owned(),
-                            )
-                            .selectable(true)
-                            .style(markdown_text_view_style(palette))
-                            .inline_code_style(markdown_inline_code_refinement(palette))
-                            .blockquote_style(markdown_blockquote_refinement(palette))
-                            .line_height(gpui_kit::relative(1.65))
-                            .text_size(palette.fonts.body)
-                            .text_color(palette.text_primary),
-                        )
-                        .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
-                            cx.stop_propagation();
-                            let msg = copy_user.clone();
-                            let st = st_copy.clone();
-                            let menu = ContextMenuBuilder::new(menu_id.clone())
-                                .item(
-                                    "insp-user-copy-msg",
-                                    tr(locale, "Copy", "复制"),
-                                    Some(LucideIcon::Copy),
-                                    move |_, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            msg.clone(),
-                                        ));
-                                        st.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(locale, "Copied message", "已复制消息"),
-                                                None,
-                                            );
-                                            cx.notify();
-                                        });
-                                    },
-                                );
-                            open_context_menu(&st_copy, ev.position, menu, window, cx);
-                        })
-                        .test_support(),
-                ),
+                    TextView::markdown(
+                        ElementId::Name(format!("insp-usr-sel-{id}").into()),
+                        text.to_owned(),
+                    )
+                    .selectable(true)
+                    .style(markdown_text_view_style(palette))
+                    .inline_code_style(markdown_inline_code_refinement(palette))
+                    .blockquote_style(markdown_blockquote_refinement(palette))
+                    .line_height(gpui_kit::relative(1.65))
+                    .text_size(palette.fonts.body)
+                    .text_color(palette.text_primary),
+                )
+                .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    let msg = copy_user.clone();
+                    let st = st_copy.clone();
+                    let menu = ContextMenuBuilder::new(menu_id.clone())
+                        .item(
+                            "insp-user-copy-msg",
+                            tr(locale, "Copy", "复制"),
+                            Some(LucideIcon::Copy),
+                            move |_, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    msg.clone(),
+                                ));
+                                st.update(cx, |s, cx| {
+                                    s.store.push_toast(
+                                        ToastLevel::Info,
+                                        tr(locale, "Copied message", "已复制消息"),
+                                        None,
+                                    );
+                                    cx.notify();
+                                });
+                            },
+                        );
+                    open_context_menu(&st_copy, ev.position, menu, window, cx);
+                })
+                .test_support(),
         )
         .child(
             h_flex()

@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -38,6 +39,7 @@ pub fn render_approvals_drawer(
     let st_history = app_state.clone();
 
     v_flex()
+        .id("approvals-drawer")
         .w(px(360.0))
         .h_full()
         .min_h_0()
@@ -46,6 +48,7 @@ pub fn render_approvals_drawer(
         .bg(palette.bg_sidebar)
         .border_l_1()
         .border_color(palette.border_subtle)
+        .test_support()
         // Header
         .child(
             h_flex()
@@ -212,9 +215,13 @@ pub fn render_approvals_drawer(
                                             }),
                                     ),
                             )
-                            // Exact command & target scope
-                            .child(
+                            // Exact command & target scope (omit empty lines/boxes)
+                            .child({
+                                let has_target = !target.trim().is_empty();
+                                let target_val = target.clone();
                                 v_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .px_2p5()
                                     .py_2()
                                     .gap_0p5()
@@ -229,25 +236,48 @@ pub fn render_approvals_drawer(
                                                 Locale::EnUs => format!("Tool: {tool_name}"),
                                             }),
                                     )
-                                    .child(
+                                    .when(has_target, |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("drw-h-target-{cid}").into(),
+                                                ))
+                                                .w_full()
+                                                .min_w_0()
+                                                .font_family(palette.mono_font_family)
+                                                .text_size(palette.fs(12.0))
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(target_val)
+                                                .test_support(),
+                                        )
+                                    })
+                            })
+                            .when(
+                                !cmd.trim().is_empty() && cmd.trim() != target.trim(),
+                                |card| {
+                                    card.child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .text_size(palette.fs(12.0))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(target),
-                                    ),
+                                            .text_color(palette.text_secondary)
+                                            .child(cmd),
+                                    )
+                                },
                             )
-                            .child(
-                                div()
-                                    .text_size(palette.fs(12.0))
-                                    .text_color(palette.text_secondary)
-                                    .child(cmd),
-                            )
-                            .child(
-                                div()
-                                    .text_size(palette.fs(11.5))
-                                    .text_color(palette.text_muted)
-                                    .child(reason),
+                            .when(
+                                !reason.trim().is_empty() && reason.trim() != target.trim(),
+                                |card| {
+                                    card.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(palette.fs(11.5))
+                                            .text_color(palette.text_muted)
+                                            .child(reason),
+                                    )
+                                },
                             )
                             // Action buttons: safe-default-first for High-Risk; standard primary Allow for Standard
                             .child(if is_high {
