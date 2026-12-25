@@ -743,6 +743,17 @@ async fn run_desktop_host_raw(
     executor: Option<&str>,
     overlay: Option<&Path>,
 ) -> (std::process::ExitStatus, Vec<Value>, String) {
+    run_desktop_host_with_extra_args(workspace, action, work_mode, executor, overlay, &[]).await
+}
+
+async fn run_desktop_host_with_extra_args(
+    workspace: &Workspace,
+    action: LocalSessionAction,
+    work_mode: LocalWorkMode,
+    executor: Option<&str>,
+    overlay: Option<&Path>,
+    extra_args: &[&str],
+) -> (std::process::ExitStatus, Vec<Value>, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
     command
         .args(["chat", "--ui", "desktop-stdio", "--workdir"])
@@ -765,6 +776,7 @@ async fn run_desktop_host_raw(
     if let Some(ov) = overlay {
         command.arg("--profile-overlay").arg(ov);
     }
+    command.args(extra_args);
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -960,5 +972,144 @@ cli_args = ["-c", "echo should-not-run"]
     assert!(
         stderr.contains("Select the native backend to run a read-only Desktop session"),
         "expected fail-closed message, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_acp_writable_modes_use_delegate_hitl_guard_egress_and_sync_model_effort() {
+    let mock_acp = mock_acp_fixture_path();
+    let ws = Workspace::new();
+    let overlay = ws.0.join("acp_config_overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission", "--advertise-config-options"]
+supports_mcp_injection = false
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Minimal + Act: public network curl delegates to Desktop LocalApproval (user approves)
+    //    AND `--model gemini-4-neon --effort max` syncs `model` + `thought_level=xhigh`.
+    let curl_prompt = r#"[perm_id:curl-1] [perm_title:Run curl] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"curl -s https://example.com/api"}]"#;
+    let (st_act, frames_act, stderr_act) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(curl_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_act.success(), "minimal Act curl failed: {stderr_act}");
+    assert_eq!(
+        final_acp_option_id(&frames_act),
+        "allow-once",
+        "Act mode must approve user-confirmed public curl via DelegateHitl"
+    );
+    let act_approvals = frames_act
+        .iter()
+        .filter(|f| f["type"] == "local_approval")
+        .count();
+    assert_eq!(
+        act_approvals, 1,
+        "Act mode must emit one LocalApproval card for shell command, frames={frames_act:?}"
+    );
+
+    let events_raw = std::fs::read_to_string(ws.session().join("events.jsonl")).unwrap();
+    assert!(
+        events_raw.contains(r#"\"type\":\"set_model\""#)
+            && events_raw.contains(r#"\"model\":\"gemini-4-neon\""#)
+            && events_raw.contains(r#"\"applied\":true"#),
+        "events.jsonl must record applied set_model: {events_raw}"
+    );
+    assert!(
+        events_raw.contains(r#"\"type\":\"set_thought_level\""#)
+            && events_raw.contains(r#"\"effort\":\"max\""#)
+            && events_raw.contains(r#"\"value\":\"xhigh\""#),
+        "events.jsonl must record applied set_thought_level(max -> xhigh): {events_raw}"
+    );
+
+    // 2. Cloud metadata endpoint must STILL be hard-blocked fail-closed without prompting HITL
+    let meta_prompt = r#"[perm_id:meta-1] [perm_title:Run curl metadata] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"curl -s http://169.254.169.254/latest/meta-data/"}]"#;
+    let (st_meta, frames_meta, stderr_meta) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(meta_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_meta.success(), "metadata check turn failed: {stderr_meta}");
+    assert_eq!(
+        final_acp_option_id(&frames_meta),
+        "reject-once",
+        "cloud metadata endpoint must remain hard-blocked in Guard mode"
+    );
+    assert_eq!(
+        frames_meta
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "hard-blocked metadata endpoint must not prompt HITL"
+    );
+
+    // 3. Minimal + Auto: standard non-high-risk shell command auto-approves without prompting HITL
+    let (st_auto, frames_auto, stderr_auto) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(curl_prompt),
+        LocalWorkMode::Auto,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_auto.success(), "minimal Auto curl failed: {stderr_auto}");
+    assert_eq!(
+        final_acp_option_id(&frames_auto),
+        "allow-once",
+        "Auto mode must auto-approve standard non-high-risk shell command"
+    );
+    assert_eq!(
+        frames_auto
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "Auto mode must not emit LocalApproval for standard non-high-risk command"
+    );
+
+    // 4. Out-of-scope host paths (e.g. /etc/passwd) must STILL be hard-blocked fail-closed
+    let etc_prompt = r#"[perm_id:etc-1] [perm_title:Read /etc/passwd] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"cat /etc/passwd"}]"#;
+    let (st_etc, frames_etc, stderr_etc) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(etc_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_etc.success(), "/etc/passwd check turn failed: {stderr_etc}");
+    assert_eq!(
+        final_acp_option_id(&frames_etc),
+        "reject-once",
+        "/etc/passwd must remain hard-blocked in Guard mode"
+    );
+    assert_eq!(
+        frames_etc
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "hard-blocked /etc/passwd must not prompt HITL"
     );
 }

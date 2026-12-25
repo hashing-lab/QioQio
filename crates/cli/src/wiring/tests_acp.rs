@@ -638,3 +638,107 @@ async fn execute_external_with_guards_retries_on_m07_stop_verification_failure()
     assert!(retry_prompt.contains("[Stop Verification Retry 1/2]"));
     assert!(retry_prompt.contains("test -f marker.ok"));
 }
+
+#[test]
+fn acp_command_path_scan_ignores_bare_slash_punctuation_and_dev_null_while_blocking_real_host_paths() {
+    let tmp = TestTempDir::new("cmd_slash_fp");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+    profile.sandbox.network_allowed = true;
+
+    let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+
+    let benign_cmd = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c1".to_owned(),
+        title: r#"python3 -c '# owner()/bridgeAddress() ; print(p.lstrip("/"), x // 2)' > /dev/null"#.to_owned(),
+        tool_name: Some("run_command".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({
+            "CommandLine": r#"python3 -c '# owner()/bridgeAddress() ; print(p.lstrip("/"), x // 2)' > /dev/null"#
+        })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&benign_cmd, true, false).is_ok(),
+        "bare '/', '/dev/null', and non-path code tokens like '/bridgeAddress' must not trigger out-of-scope block"
+    );
+
+    let host_etc = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c2".to_owned(),
+        title: "cat /etc/passwd".to_owned(),
+        tool_name: Some("run_command".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({ "CommandLine": "cat /etc/passwd" })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&host_etc, true, false).is_err(),
+        "real host path /etc/passwd must remain hard-blocked"
+    );
+
+    // Antigravity ACP prefixes MCP tools with single-underscore `mcp_qioqio-blackboard_<tool>`
+    let agy_bb_list = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c3".to_owned(),
+        title: "Run mcp_qioqio-blackboard_bb_list".to_owned(),
+        tool_name: Some("mcp_qioqio-blackboard_bb_list".to_owned()),
+        tool_kind: Some("other".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({})),
+        options: Vec::new(),
+    };
+    assert_eq!(AcpPolicyGuard::bb_tool_identity(&agy_bb_list), Some(true));
+    assert!(matches!(
+        guard.evaluate_safe_and_blackboard(&agy_bb_list),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    let agy_bb_write = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c4".to_owned(),
+        title: "Run mcp_qioqio-blackboard_bb_write".to_owned(),
+        tool_name: Some("mcp_qioqio-blackboard_bb_write".to_owned()),
+        tool_kind: Some("other".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"key": "audit/f1", "value": "finding"})),
+        options: Vec::new(),
+    };
+    assert_eq!(AcpPolicyGuard::bb_tool_identity(&agy_bb_write), Some(false));
+    assert!(matches!(
+        guard.evaluate_safe_and_blackboard(&agy_bb_write),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    // Explicit external writable root (e.g. Guard-mode scratch dir) must pass policy_path_within_writable
+    let ext_scratch = tmp.path().join("external_scratch");
+    std::fs::create_dir_all(&ext_scratch).unwrap();
+    let canon_scratch = std::fs::canonicalize(&ext_scratch).unwrap();
+    let target_sub = canon_scratch.join("nested/contract.sol");
+    assert!(
+        crate::policy::policy_path_within_writable(
+            &target_sub.display().to_string(),
+            &canon_ws,
+            &canon_ws,
+            &[canon_ws.clone(), canon_scratch],
+        ),
+        "explicit external writable_paths root must allow writes within it"
+    );
+    assert!(
+        !crate::policy::policy_path_within_writable(
+            "/etc/evil.txt",
+            &canon_ws,
+            &canon_ws,
+            std::slice::from_ref(&canon_ws),
+        ),
+        "paths outside both workspace and explicit writable_paths must remain denied"
+    );
+}

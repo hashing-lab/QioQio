@@ -257,6 +257,9 @@ pub(crate) fn constrain_hosted_profile(profile: &mut ProfileConfig, untrusted: b
 /// - Single-agent Desktop ACP sessions (`roles.worker = acp`, all other roles native) keep
 ///   `Single` topology + `default_role = "worker"` across scenario switches so `code-audit`,
 ///   `general-collab-proposal`, and `research-*` do not fall back to unconfigured Native roles.
+/// - Writable `Act` / `Auto` Desktop sessions default unconfigured ACP roles to `DelegateHitl`
+///   (so Desktop renders HITL confirmation cards in `Act` and auto-approves standard actions in
+///   `Auto`) and align Guard-mode default-offline network egress with Native `LocalSandboxConfig`.
 /// - Read-only, Plan-mode, or partial-`writable_paths` sessions clamp ACP roles to explicit
 ///   fail-closed read-only policies (`approve_safe_only` / `approve_safe_and_blackboard` /
 ///   `deny_all`) with `read_only_rootfs = true` and `writable_paths = []`.
@@ -264,6 +267,7 @@ pub(crate) fn constrain_hosted_acp_profile(
     profile: &mut ProfileConfig,
     workspace_root: &Path,
     interaction_mode: InteractionMode,
+    explicit_untrusted: bool,
 ) {
     let has_acp = profile
         .roles
@@ -291,6 +295,63 @@ pub(crate) fn constrain_hosted_acp_profile(
         || profile.sandbox.read_only_rootfs
         || !covers_ws;
     if !needs_read_only {
+        for role in profile.roles.values_mut() {
+            if role.executor != ExecutorKindTag::Acp {
+                continue;
+            }
+            let resolved_policy = role
+                .resolve_acp(&profile.acp_templates)
+                .ok()
+                .and_then(|resolved| resolved.acp_permission_policy);
+            if resolved_policy.is_none() {
+                role.acp_permission_policy = Some(AcpPermissionPolicyConfig::DelegateHitl);
+            }
+        }
+        let isolated = explicit_untrusted || is_untrusted_profile(profile);
+        let sandbox_mode = crate::wiring::plugin_configs::resolve_sandbox_mode(profile);
+        if !isolated
+            && matches!(
+                sandbox_mode,
+                qioqio_sandbox::SandboxMode::Guard | qioqio_sandbox::SandboxMode::Off
+            )
+        {
+            if profile.safety.network_mode == NetworkPolicy::Offline
+                && profile.safety.allowed_domains.is_empty()
+                && profile.safety.allowed_cidrs.is_empty()
+            {
+                profile.sandbox.network_allowed = true;
+            }
+            // Allow standard OS temp dir and each ACP runtime's dedicated scratch directory
+            // (never credential dirs) in writable Guard-mode Desktop sessions so agents can
+            // stage intermediate artifacts without hitting false out-of-scope blocks before HITL.
+            let mut extra_scratch_roots = vec![std::env::temp_dir()];
+            let has_antigravity_acp = profile.roles.values().any(|role| {
+                role.executor == ExecutorKindTag::Acp
+                    && (role.acp_template.as_deref() == Some("antigravity")
+                        || role
+                            .resolve_acp(&profile.acp_templates)
+                            .ok()
+                            .and_then(|r| r.adapter_name)
+                            .is_some_and(|n| n.eq_ignore_ascii_case("antigravity-acp")))
+            });
+            if has_antigravity_acp
+                && let Some(home) = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(PathBuf::from)
+            {
+                extra_scratch_roots.push(home.join(".gemini").join("antigravity-cli").join("brain"));
+                extra_scratch_roots.push(home.join(".gemini").join("antigravity").join("brain"));
+            }
+            for root in extra_scratch_roots {
+                let s = root.to_string_lossy().into_owned();
+                if !profile.safety.allowed_paths.iter().any(|p| p == &s) {
+                    profile.safety.allowed_paths.push(s.clone());
+                }
+                if !profile.sandbox.writable_paths.iter().any(|p| p == &s) {
+                    profile.sandbox.writable_paths.push(s);
+                }
+            }
+        }
         return;
     }
 

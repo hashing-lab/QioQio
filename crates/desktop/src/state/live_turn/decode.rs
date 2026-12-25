@@ -264,6 +264,38 @@ pub fn parse_stream_json_value(
                 .or_else(|| res.get("final_response"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let blocked_reason = res.get("termination").and_then(|term| {
+                let is_error_kind = term
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| matches!(k, "blocked" | "budget_exceeded"));
+                if is_error_kind {
+                    term.get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    term.get("Blocked")
+                        .or_else(|| term.get("BudgetExceeded"))
+                        .and_then(|v| v.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }
+            });
+            if final_text
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+                && let Some(reason) = blocked_reason
+            {
+                return Some(LiveTurnEvent::TurnError {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    message: reason,
+                });
+            }
             let tokens_in = res
                 .get("total_input_tokens")
                 .or_else(|| res.get("usage").and_then(|u| u.get("input_tokens")))

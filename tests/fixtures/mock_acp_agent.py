@@ -236,9 +236,15 @@ class McpStdioClient:
 
 
 class MockAcpAgent:
-    def __init__(self, default_mode: str, strict_batch: bool = True) -> None:
+    def __init__(
+        self,
+        default_mode: str,
+        strict_batch: bool = True,
+        advertise_config_options: bool = False,
+    ) -> None:
         self.default_mode = default_mode
         self.strict_batch = strict_batch
+        self.advertise_config_options = advertise_config_options
         self.write_lock = threading.Lock()
         self.state_lock = threading.Lock()
         self.initialized = False
@@ -428,10 +434,56 @@ class MockAcpAgent:
                 "cwd": cwd or os.getcwd(),
                 "stdio_servers": stdio_servers,
                 "raw_mcp_servers": raw_servers,
+                "config_values": {"model": "gemini-4-neon", "thought_level": "high"},
             }
             self.cancel_events[session_id] = threading.Event()
 
-        self.send_result(req_id, {"sessionId": session_id})
+        result: dict[str, Any] = {"sessionId": session_id}
+        if self.advertise_config_options:
+            result["configOptions"] = self._build_config_options(session_id)
+        self.send_result(req_id, result)
+
+    def _build_config_options(self, session_id: str) -> list[dict[str, Any]]:
+        cfg = self.sessions.get(session_id, {}).get("config_values", {})
+        return [
+            {
+                "type": "select",
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": cfg.get("model", "gemini-4-neon"),
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                    {"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+                ],
+            },
+            {
+                "type": "select",
+                "id": "thought_level",
+                "name": "Thinking",
+                "category": "thought_level",
+                "currentValue": cfg.get("thought_level", "high"),
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra High"},
+                ],
+            },
+        ]
+
+    def handle_set_config_option(self, req_id: Any, params: dict[str, Any]) -> None:
+        sid = params.get("sessionId")
+        config_id = params.get("configId")
+        value = params.get("value")
+        with self.state_lock:
+            session = self.sessions.get(sid) if isinstance(sid, str) else None
+            if session is None or not isinstance(config_id, str) or not isinstance(value, str):
+                self.send_error(req_id, -32602, "Invalid set_config_option params")
+                return
+            session.setdefault("config_values", {})[config_id] = value
+            opts = self._build_config_options(sid)
+        self.send_result(req_id, {"configOptions": opts})
 
     def _effective_mode(self, prompt_text: str) -> str:
         m = MODE_DIRECTIVE_RE.search(prompt_text)
@@ -1163,6 +1215,8 @@ class MockAcpAgent:
             self.handle_authenticate(req_id, params)
         elif method == "session/new":
             self.handle_session_new(req_id, params)
+        elif method == "session/set_config_option":
+            self.handle_set_config_option(req_id, params)
         elif method == "session/prompt":
             t = threading.Thread(
                 target=self.handle_session_prompt, args=(req_id, params), daemon=True
@@ -1202,8 +1256,16 @@ def main() -> int:
         or "echo",
         help="Default mock ACP behavior mode",
     )
+    parser.add_argument(
+        "--advertise-config-options",
+        action="store_true",
+        help="Advertise model and thought_level configOptions from session/new",
+    )
     args = parser.parse_args()
-    agent = MockAcpAgent(default_mode=args.mode)
+    agent = MockAcpAgent(
+        default_mode=args.mode,
+        advertise_config_options=args.advertise_config_options,
+    )
     return agent.run()
 
 

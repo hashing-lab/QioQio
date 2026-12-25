@@ -70,6 +70,25 @@ pub(crate) fn make_agent_task(
     let mut metadata = BTreeMap::new();
     metadata.insert("role".to_owned(), json!(role));
     metadata.insert("scenario_id".to_owned(), json!(profile.scenario.id));
+    let role_explicit_model = role_binding
+        .and_then(|r| r.model.as_deref())
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+    if role_explicit_model {
+        metadata.insert("explicit_model".to_owned(), json!(true));
+    }
+    if role_binding.is_some_and(|r| r.executor == ExecutorKindTag::Acp)
+        && let Some(eff) = role_binding.and_then(|r| r.reasoning_effort)
+    {
+        let eff_str = match eff {
+            qioqio_core::ReasoningEffort::Zero => "none",
+            qioqio_core::ReasoningEffort::Minimal | qioqio_core::ReasoningEffort::Low => "low",
+            qioqio_core::ReasoningEffort::Medium => "medium",
+            qioqio_core::ReasoningEffort::High => "high",
+            qioqio_core::ReasoningEffort::Max => "max",
+        };
+        metadata.insert("reasoning_effort".to_owned(), json!(eff_str));
+    }
     if crate::interactive::mode_switch::is_untrusted_env() || profile.sandbox.read_only_rootfs {
         metadata.insert("untrusted_repo".to_owned(), json!(true));
     }
@@ -197,6 +216,13 @@ pub(super) async fn exec_run_inner(
         args.untrusted_repo,
         args.no_sandbox,
     );
+    if let Some(m) = args.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for binding in profile.roles.values_mut() {
+            if binding.executor == ExecutorKindTag::Acp && binding.model.is_none() {
+                binding.model = Some(m.to_owned());
+            }
+        }
+    }
 
     let env_adaptive = std::env::var("QIOQIO_ADAPTIVE_PLUGINS")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))

@@ -29,7 +29,7 @@ pub(super) struct ExecPhaseState {
     pub(super) stream_tx: mpsc::UnboundedSender<StreamItem>,
     pub(super) drain_stop_tx: watch::Sender<bool>,
     pub(super) budget_rx: watch::Receiver<Option<String>>,
-    pub(super) drainer_handle: JoinHandle<(String, TokenUsage, usize)>,
+    pub(super) drainer_handle: JoinHandle<(String, TokenUsage, usize, Option<String>)>,
     pub(super) result_slot: Arc<Mutex<RunResultSlot>>,
     pub(super) executor_kind: ExecutorKind,
     pub(super) executor_id: String,
@@ -159,74 +159,91 @@ impl AcpAgentAdapter {
         let drain_kind = executor_kind.clone();
         let max_tokens = task.budget.max_tokens;
 
-        let drainer_handle: JoinHandle<(String, TokenUsage, usize)> = tokio::spawn(async move {
-            let mut accumulated = String::new();
-            let mut total_usage = TokenUsage::default();
-            let mut last_cumulative = TokenUsage::default();
-            let mut tool_steps: usize = 0;
+        let drainer_handle: JoinHandle<(String, TokenUsage, usize, Option<String>)> =
+            tokio::spawn(async move {
+                let mut accumulated = String::new();
+                let mut total_usage = TokenUsage::default();
+                let mut last_cumulative = TokenUsage::default();
+                let mut tool_steps: usize = 0;
+                let mut last_permission_denial: Option<String> = None;
 
-            let mut handle_item = async |item: StreamItem| match item {
-                StreamItem::Event(payload) => {
-                    if matches!(payload, EventPayload::ToolResult { .. }) {
-                        tool_steps = tool_steps.saturating_add(1);
-                    }
-                    if let Err(err) = drain_session
-                        .append_event(EventEnvelope::new(
-                            None,
-                            drain_agent_id.clone(),
-                            drain_kind.clone(),
-                            payload,
-                        ))
-                        .await
-                    {
-                        tracing::warn!(error = %err, "failed to append ACP event");
-                    }
-                }
-                StreamItem::TextChunk(text) => {
-                    accumulated.push_str(&text);
-                }
-                StreamItem::Usage { usage, cumulative } => {
-                    let delta = if cumulative {
-                        let d = usage_delta(&usage, &last_cumulative);
-                        merge_usage_max(&mut last_cumulative, &usage);
-                        d
-                    } else {
-                        usage
-                    };
-                    if delta != TokenUsage::default() {
-                        total_usage.accumulate(&delta);
-                        let _ = drain_session.record_usage(&delta).await;
-                    }
-                    let used = total_usage.total_tokens();
-                    if max_tokens > 0 && used >= max_tokens {
-                        let _ = budget_tx.send(Some(format!(
-                            "max_tokens ({max_tokens}) exceeded: {used} tokens used"
-                        )));
-                    }
-                }
-            };
-
-            loop {
-                tokio::select! {
-                    biased;
-                    maybe_item = stream_rx.recv() => {
-                        match maybe_item {
-                            Some(item) => handle_item(item).await,
-                            None => break,
+                let mut handle_item = async |item: StreamItem| match item {
+                    StreamItem::Event(payload) => {
+                        if matches!(payload, EventPayload::ToolResult { .. }) {
+                            tool_steps = tool_steps.saturating_add(1);
+                        }
+                        if let EventPayload::HookDecision {
+                            plugin_id,
+                            decision,
+                            reason,
+                            ..
+                        } = &payload
+                            && plugin_id == "acp_permission"
+                            && decision == "deny"
+                        {
+                            last_permission_denial = Some(
+                                reason
+                                    .clone()
+                                    .unwrap_or_else(|| "permission denied".to_owned()),
+                            );
+                        }
+                        if let Err(err) = drain_session
+                            .append_event(EventEnvelope::new(
+                                None,
+                                drain_agent_id.clone(),
+                                drain_kind.clone(),
+                                payload,
+                            ))
+                            .await
+                        {
+                            tracing::warn!(error = %err, "failed to append ACP event");
                         }
                     }
-                    changed = drain_stop_rx.changed() => {
-                        if changed.is_err() || *drain_stop_rx.borrow() {
-                            while let Ok(item) = stream_rx.try_recv() {
-                                handle_item(item).await;
+                    StreamItem::TextChunk(text) => {
+                        accumulated.push_str(&text);
+                    }
+                    StreamItem::Usage { usage, cumulative } => {
+                        let delta = if cumulative {
+                            let d = usage_delta(&usage, &last_cumulative);
+                            merge_usage_max(&mut last_cumulative, &usage);
+                            d
+                        } else {
+                            usage
+                        };
+                        if delta != TokenUsage::default() {
+                            total_usage.accumulate(&delta);
+                            let _ = drain_session.record_usage(&delta).await;
+                        }
+                        let used = total_usage.total_tokens();
+                        if max_tokens > 0 && used >= max_tokens {
+                            let _ = budget_tx.send(Some(format!(
+                                "max_tokens ({max_tokens}) exceeded: {used} tokens used"
+                            )));
+                        }
+                    }
+                };
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_item = stream_rx.recv() => {
+                            match maybe_item {
+                                Some(item) => handle_item(item).await,
+                                None => break,
                             }
-                            break;
+                        }
+                        changed = drain_stop_rx.changed() => {
+                            if changed.is_err() || *drain_stop_rx.borrow() {
+                                while let Ok(item) = stream_rx.try_recv() {
+                                    handle_item(item).await;
+                                }
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            (accumulated, total_usage, tool_steps)
-        });
+                (accumulated, total_usage, tool_steps, last_permission_denial)
+            });
 
         Ok((
             ExecPhaseState {
@@ -265,7 +282,7 @@ impl AcpAgentAdapter {
         let max_tokens = task.budget.max_tokens;
         let _ = st.drain_stop_tx.send(true);
         drop(st.stream_tx);
-        let (final_output, mut used_tokens, tool_steps) = st.drainer_handle
+        let (final_output, mut used_tokens, tool_steps, last_permission_denial) = st.drainer_handle
             .await
             .map_err(|err| CoreError::InvalidState(format!("ACP event drainer failed: {err}")))?;
 
@@ -416,7 +433,22 @@ impl AcpAgentAdapter {
         }
 
         let (verified, termination) = match stop_reason {
-            StopReason::EndTurn => (true, RunTermination::Completed),
+            StopReason::EndTurn => {
+                if final_output.trim().is_empty()
+                    && let Some(deny_reason) = last_permission_denial
+                {
+                    (
+                        false,
+                        RunTermination::Blocked {
+                            reason: format!(
+                                "ACP agent ended without output after permission denial: {deny_reason}"
+                            ),
+                        },
+                    )
+                } else {
+                    (true, RunTermination::Completed)
+                }
+            }
             StopReason::MaxTokens => (
                 false,
                 RunTermination::BudgetExceeded {

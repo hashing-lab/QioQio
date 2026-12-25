@@ -478,7 +478,8 @@ impl AppState {
                     //   ready Keychain/local Gateway provider when on the untouched default), and only
                     //   forward `--effort` when `supported_reasoning_efforts` confirms support.
                     // - ACP: only forward `--model` when it belongs to the active ACP adapter's live
-                    //   model list, and omit `--provider` / Native `--effort`.
+                    //   model list (or cross-agent gateway pool), omit `--provider`, and forward
+                    //   `--effort` whenever the adapter advertises a `thought_level` / reasoning option.
                     if active_backend == AgentBackend::Native
                         && !self.store.has_gateway_pool_model(&raw_model_id)
                         && let Some(owner_acp) =
@@ -534,7 +535,26 @@ impl AppState {
                             let route = self
                                 .store
                                 .resolve_acp_harness_route(active_backend, &raw_model_id);
-                            (active_backend, None, route.model_id, None, route.extra_env)
+                            let acp_opts = self
+                                .store
+                                .acp_config_options
+                                .get(&active_backend)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let eff = supported_reasoning_efforts(
+                                active_backend,
+                                route.model_id.as_deref().unwrap_or(&raw_model_id),
+                                acp_opts,
+                            )
+                            .map(|sup| {
+                                let chosen = if sup.levels.contains(&active_effort) {
+                                    active_effort
+                                } else {
+                                    sup.default
+                                };
+                                chosen.as_cli_arg().to_owned()
+                            });
+                            (active_backend, None, route.model_id, eff, route.extra_env)
                         };
                     extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
                     let session_dir = self.store.thread_session_dir(&thread_id);

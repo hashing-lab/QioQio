@@ -237,8 +237,24 @@ impl AcpPolicyGuard {
             allowed_cidrs.push(net);
         }
 
-        let enforce_network_scope =
-            profile.safety.fail_closed || profile.safety.network_mode != NetworkPolicy::Unrestricted;
+        // Align with Native `build_local_sandbox_config` / `build_web_tools_config`:
+        // writable Guard-mode hosted profiles whose `network_mode = "offline"` exists solely
+        // because `fail_closed = true` forbids `unrestricted` opt in via `sandbox.network_allowed`
+        // with empty allowlists, keeping cloud-metadata endpoints blocked while permitting
+        // HITL-gated outbound requests. Offline/read-only/untrusted/whitelisted profiles stay
+        // strictly scoped.
+        let guard_public_default = !profile.sandbox.read_only_rootfs
+            && profile.sandbox.network_allowed
+            && matches!(
+                crate::wiring::plugin_configs::resolve_sandbox_mode(profile),
+                qioqio_sandbox::SandboxMode::Guard | qioqio_sandbox::SandboxMode::Off
+            )
+            && profile.safety.network_mode == NetworkPolicy::Offline
+            && profile.safety.allowed_domains.is_empty()
+            && profile.safety.allowed_cidrs.is_empty();
+        let enforce_network_scope = !guard_public_default
+            && (profile.safety.fail_closed
+                || profile.safety.network_mode != NetworkPolicy::Unrestricted);
 
         Ok(Self {
             effective_root,

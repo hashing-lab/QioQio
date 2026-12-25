@@ -428,21 +428,22 @@ impl AcpPolicyGuard {
             }
         }
 
+        let mut vals_to_scan = Vec::new();
+        if let Some(raw) = &view.raw_input {
+            match raw {
+                Value::Object(_) => vals_to_scan.push(raw.clone()),
+                Value::String(s) => vals_to_scan.push(json!({ "command": s })),
+                Value::Array(_) => vals_to_scan.push(json!({ "args": raw })),
+                _ => {}
+            }
+        }
+        if is_cmd || Self::has_shell_metacharacters(&view.title) {
+            vals_to_scan.push(json!({ "command": view.title }));
+        } else {
+            vals_to_scan.push(json!({ "text": view.title }));
+        }
+
         if self.enforce_network_scope {
-            let mut vals_to_scan = Vec::new();
-            if let Some(raw) = &view.raw_input {
-                match raw {
-                    Value::Object(_) => vals_to_scan.push(raw.clone()),
-                    Value::String(s) => vals_to_scan.push(json!({ "command": s })),
-                    Value::Array(_) => vals_to_scan.push(json!({ "args": raw })),
-                    _ => {}
-                }
-            }
-            if is_cmd || Self::has_shell_metacharacters(&view.title) {
-                vals_to_scan.push(json!({ "command": view.title }));
-            } else {
-                vals_to_scan.push(json!({ "text": view.title }));
-            }
             for val in &vals_to_scan {
                 let targets = acp_extract_network_targets(val)
                     .map_err(|err| format!("fail-closed M10 network guard: {err}"))?;
@@ -463,6 +464,34 @@ impl AcpPolicyGuard {
                         return Err(format!(
                             "fail-closed M10 blocked disallowed network domain '{dom}'"
                         ));
+                    }
+                }
+            }
+        } else {
+            // Guard-mode public egress still hard-blocks cloud instance metadata endpoints.
+            for val in &vals_to_scan {
+                if let Ok(targets) = acp_extract_network_targets(val) {
+                    for cidr in targets.cidrs {
+                        let ip = cidr.addr().to_string();
+                        if matches!(
+                            ip.as_str(),
+                            "169.254.169.254" | "169.254.170.2" | "fd00:ec2::254"
+                        ) {
+                            return Err(format!(
+                                "fail-closed M10 blocked cloud metadata endpoint '{cidr}'"
+                            ));
+                        }
+                    }
+                    for dom in targets.domains {
+                        let lower = dom.trim().to_ascii_lowercase();
+                        if lower == "metadata.google.internal"
+                            || lower == "metadata.goog"
+                            || lower == "instance-data"
+                        {
+                            return Err(format!(
+                                "fail-closed M10 blocked cloud metadata host '{dom}'"
+                            ));
+                        }
                     }
                 }
             }

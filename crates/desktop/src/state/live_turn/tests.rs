@@ -423,4 +423,15 @@ fn parses_stream_json_scenario_update_and_final_result_scenario() {
         parse_stream_json_line(final_line, "th-1", "turn-1"),
         Some(LiveTurnEvent::TurnComplete { .. })
     ));
+
+    let blocked_empty = r#"{"type":"final_result","result":{"final_output":"","verified":false,"termination":{"kind":"blocked","reason":"ACP agent ended without output after permission denial: denied"}}}"#;
+    let Some(LiveTurnEvent::TurnError { message, .. }) =
+        parse_stream_json_line(blocked_empty, "th-1", "turn-1")
+    else {
+        panic!("expected TurnError for empty blocked final_result");
+    };
+    assert!(
+        message.contains("permission denial"),
+        "expected blocked reason in TurnError, got: {message}"
+    );
 }
