@@ -293,7 +293,7 @@ pub(super) fn render_user_message(
                         .style(markdown_text_view_style(palette))
                         .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
                         .blockquote_style(markdown_blockquote_refinement(palette))
-                        .line_height(gpui_kit::relative(1.65))
+                        .line_height(gpui_kit::relative(1.58))
                         .text_size(palette.fonts.body)
                         .text_color(palette.prose_body_fg()),
                     )
@@ -465,7 +465,7 @@ pub(crate) fn render_simple_user_bubble(
                     .style(markdown_text_view_style(palette))
                     .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
                     .blockquote_style(markdown_blockquote_refinement(palette))
-                    .line_height(gpui_kit::relative(1.65))
+                    .line_height(gpui_kit::relative(1.58))
                     .text_size(palette.fonts.body)
                     .text_color(palette.prose_body_fg()),
                 )
@@ -782,7 +782,7 @@ pub(super) fn render_session_handoff_card(
                                 .style(markdown_text_view_style(palette))
                                 .inline_code_style(markdown_inline_code_refinement(palette.fonts.xs, palette))
                                 .blockquote_style(markdown_blockquote_refinement(palette))
-                                .line_height(gpui_kit::relative(1.65))
+                                .line_height(gpui_kit::relative(1.58))
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary),
                             )
@@ -933,7 +933,7 @@ fn render_thinking_disclosure(
                             .style(markdown_text_view_style(palette))
                             .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
                             .blockquote_style(markdown_blockquote_refinement(palette))
-                            .line_height(gpui_kit::relative(1.65))
+                            .line_height(gpui_kit::relative(1.58))
                             .text_size(palette.fonts.body)
                             .text_color(palette.text_secondary),
                     )
@@ -972,7 +972,7 @@ fn render_markdown_chunk_group(
                     research_source_count,
                     palette.fonts.body,
                     palette.prose_body_fg(),
-                    gpui_kit::relative(1.7),
+                    gpui_kit::relative(1.58),
                     palette,
                     locale,
                 ))

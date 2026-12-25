@@ -177,7 +177,7 @@ impl RenderOnce for DocumentPreview {
                     .blockquote_style(
                         crate::ui::messages_timeline::code_block::markdown_blockquote_refinement(&palette),
                     )
-                    .line_height(gpui_kit::relative(1.7))
+                    .line_height(gpui_kit::relative(1.58))
             };
             let view = view
                 .selectable(true)

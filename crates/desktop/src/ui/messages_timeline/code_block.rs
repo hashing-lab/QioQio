@@ -48,7 +48,7 @@ fn table_cell_refinement(palette: &DesktopPalette) -> StyleRefinement {
 
 pub(crate) fn markdown_text_view_style(palette: &DesktopPalette) -> TextViewStyle {
     let mut style = TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.85))
+        .paragraph_gap(gpui_kit::rems(0.78))
         .heading_font_size(editorial_heading_size)
         .table(table_frame_refinement(palette))
         .table_head(table_head_refinement(palette))
@@ -76,17 +76,28 @@ fn base_markdown_text_view_style(
         .with_selection(palette.accent.opacity(if palette.is_dark { 0.34 } else { 0.22 }))
         .with_code_background(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.65 }))
         .with_border(palette.border_subtle)
-        .with_paragraph_gap(gpui_kit::rems(0.85))
+        .with_paragraph_gap(gpui_kit::rems(0.78))
         .with_heading(move |level| {
+            let heading_sz = editorial_heading_size(level, font_size);
             let weight = if level <= 2 {
                 gpui_kit::FontWeight::BOLD
             } else {
                 gpui_kit::FontWeight::SEMIBOLD
             };
-            StyleRefinement::default()
-                .text_size(editorial_heading_size(level, font_size))
+            let pb_factor = match level {
+                1 | 2 => 0.50,
+                3 | 4 => 0.45,
+                _ => 0.40,
+            };
+            let mut style = StyleRefinement::default()
+                .text_size(heading_sz)
                 .font_weight(weight)
                 .text_color(heading_fg)
+                .pb(heading_sz * pb_factor);
+            if level == 1 {
+                style = style.line_height(gpui_kit::relative(1.32));
+            }
+            style
         })
         .with_table(table_frame_refinement(palette))
         .with_table_head(table_head_refinement(palette))
@@ -109,8 +120,7 @@ pub(crate) fn markdown_inline_code_refinement(
         .text_size(palette.inline_code_font_size(enclosing_font_size))
         .bg(palette.inline_code_bg())
         .text_color(palette.inline_code_fg())
-        .border_1()
-        .border_color(palette.inline_code_border())
+        .border_0()
         .px(px(5.0))
         .rounded(px(5.0))
 }

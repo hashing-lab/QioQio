@@ -241,7 +241,7 @@ pub(super) fn render_report_tab(
                                             known_sources,
                                             palette.fonts.body,
                                             palette.prose_body_fg(),
-                                            gpui_kit::relative(1.7),
+                                            gpui_kit::relative(1.58),
                                             palette,
                                             locale,
                                         ))

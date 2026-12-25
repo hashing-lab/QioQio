@@ -480,14 +480,14 @@ impl DesktopPalette {
         px((scaled * 2.0).round() / 2.0)
     }
 
-    /// Subtle pill fill for inline Markdown code spans.
+    /// Subtle borderless pill fill for inline Markdown code spans.
     #[must_use]
     pub fn inline_code_bg(&self) -> Hsla {
         match self.theme {
-            ResolvedTheme::Light => rgb(0xF1F4F8).into(),
+            ResolvedTheme::Light => rgb(0xEEF2F7).into(),
             ResolvedTheme::QioQioCream => rgb(0xEFEAE2).into(),
             ResolvedTheme::QioQioMidnight => rgb(0x232B36).into(),
-            ResolvedTheme::Night => rgb(0x1B1F27).into(),
+            ResolvedTheme::Night => rgb(0x1D222C).into(),
         }
     }
 
@@ -499,17 +499,6 @@ impl DesktopPalette {
             ResolvedTheme::QioQioCream => rgb(0x2A4F70).into(),
             ResolvedTheme::QioQioMidnight => rgb(0xA9C8E8).into(),
             ResolvedTheme::Night => rgb(0xB3CCE6).into(),
-        }
-    }
-
-    /// Hairline pill border for inline Markdown code spans.
-    #[must_use]
-    pub fn inline_code_border(&self) -> Hsla {
-        match self.theme {
-            ResolvedTheme::Light => rgb(0xE2E7EE).into(),
-            ResolvedTheme::QioQioCream => rgb(0xE2D9CE).into(),
-            ResolvedTheme::QioQioMidnight => rgb(0x313C4B).into(),
-            ResolvedTheme::Night => rgb(0x2A303C).into(),
         }
     }
 
