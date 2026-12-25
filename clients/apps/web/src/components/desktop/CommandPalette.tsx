@@ -1,8 +1,14 @@
 import type { RemoteThreadSummary } from "@qioqio/protocol";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
-import { Command } from "cmdk";
+import { Command, defaultFilter } from "cmdk";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Archive, Columns2, MessageSquare, Plus, RefreshCw, Smartphone, Wrench } from "lucide-react";
+
+// Keep pasted and IME input intact; only normalize the lookup, like Desktop.
+const filterPalette: typeof defaultFilter = (value, query, keywords) => {
+  const normalized = query.trim();
+  return normalized ? defaultFilter(value, normalized, keywords) : 1;
+};
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -128,7 +134,7 @@ function OpenCommandPalette({
         className="min-h-0 max-h-full w-full max-w-lg flex flex-col rounded-[var(--qio-radius-lg)] border border-[var(--qio-line)] bg-[var(--qio-surface)] shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <Command label={t("QioQio Command Palette", "QioQio 命令面板")} className="flex min-h-0 w-full flex-col">
+        <Command filter={filterPalette} label={t("QioQio Command Palette", "QioQio 命令面板")} className="flex min-h-0 w-full flex-col">
           <div className="shrink-0 border-b border-[var(--qio-line)] px-3 py-2.5">
             <Command.Input
               ref={searchRef}

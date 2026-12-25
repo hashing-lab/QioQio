@@ -154,3 +154,27 @@ it("shows an empty result and restores matching threads when the query changes",
   expect(await screen.findByTitle("Product notes")).toBeVisible();
   expect(screen.queryByText("No matching results")).not.toBeInTheDocument();
 });
+
+it("ignores outer whitespace for matching, without changing the typed query or exposing archived recents", () => {
+  const { selectedThread, doNotRun } = fixture([
+    { id: "active", title: "Zebra notes", project_name: "Beta", archived: false, last_activity_ms: 3 },
+    { id: "old", title: "归档记录", project_name: "Alpha", archived: true, last_activity_ms: 9 },
+  ] as CommandPaletteProps["threads"]);
+  fireEvent.click(screen.getByRole("button", { name: "Open search" }));
+  const input = screen.getByRole("combobox");
+  const enter = (value: string) => {
+    fireEvent.change(input, { target: { value } });
+    expect(input).toHaveValue(value);
+  };
+  enter("　   ");
+  expect(screen.getByTitle("Zebra notes")).toBeVisible();
+  expect(screen.queryByTitle("归档记录")).toBeNull();
+  expect(screen.getByText("New Thread")).toBeVisible();
+  enter("　归档记录   ");
+  const hit = screen.getByTitle("归档记录").closest('[role="option"]')!;
+  expect(hit).toHaveTextContent("Archived");
+  expect(selectedThread).not.toHaveBeenCalled();
+  fireEvent.click(hit);
+  expect(selectedThread).toHaveBeenCalledExactlyOnceWith("old");
+  expect(doNotRun).not.toHaveBeenCalled();
+});
