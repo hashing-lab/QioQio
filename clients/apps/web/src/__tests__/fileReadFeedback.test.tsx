@@ -1,0 +1,23 @@
+import {act,fireEvent,render,screen} from "@testing-library/react";
+import {test,vi,expect} from "vitest";
+import {FilesDockTab} from "../components/dock/FilesDockTab";
+vi.mock("../hooks/useThemeAndLocale",()=>({useUiPrefs:()=>({t:(x:string)=>x})}));
+test("reports an unsent request without leaking an earlier result into another file or thread",async()=>{
+  let finish!: (sent:boolean)=>void;
+  const readFile=vi.fn().mockResolvedValueOnce(false).mockImplementationOnce(()=>new Promise<boolean>(r=>{finish=r})).mockResolvedValueOnce(true);
+  const dock:any={files:["a","b"].map(name=>({name,rel_path:name})),currentDir:"",openFile:null,readFile};
+  const view=render(<FilesDockTab key="one" dock={dock}/>);
+  const click=(name:string)=>fireEvent.click(screen.getByRole("button",{name}));
+  click("a");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not send the file request.");
+  click("a"); click("b");
+  await act(async()=>finish(false));
+  expect(screen.queryByRole("alert")).toBeNull();
+  readFile.mockImplementationOnce(()=>new Promise<boolean>(r=>{finish=r}));
+  click("a");view.rerender(<FilesDockTab key="two" dock={dock}/>);
+  await act(async()=>finish(false));
+  expect(screen.queryByRole("alert")).toBeNull();
+  readFile.mockRejectedValueOnce(new Error("offline"));click("b");
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(readFile).toHaveBeenCalledTimes(5);
+});

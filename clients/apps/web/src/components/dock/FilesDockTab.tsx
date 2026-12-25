@@ -227,7 +227,20 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
     onRememberTabs?.({ openTabs, selectedPath });
   }, [onRememberTabs, openTabs, selectedPath]);
 
+  const readAttempt = useRef(0);
+  const [readError, setReadError] = useState<"unsent" | "unknown" | null>(null);
+  useLayoutEffect(() => {
+    setReadError(null);
+    return () => { readAttempt.current++; };
+  }, [dock.currentDir]);
+
+  function clearReadError() {
+    readAttempt.current++;
+    setReadError(null);
+  }
+
   function chooseFile(path: string, keyboard = false) {
+    clearReadError();
     desiredPath.current = path;
     keyboardOpenPath.current = null;
     if (openTabs.some(({ file }) => file.rel_path === path)) {
@@ -235,11 +248,18 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
       setSelectedPath(path);
     } else {
       keyboardOpenPath.current = keyboard ? path : null;
-      void dock.readFile(path);
+      const attempt = readAttempt.current;
+      const report = (reason: "unsent" | "unknown") => {
+        if (attempt === readAttempt.current && desiredPath.current === path) setReadError(reason);
+      };
+      void dock.readFile(path).then(sent => {
+        if (sent === false) report("unsent");
+      }, () => report("unknown"));
     }
   }
 
   function browseFiles(keyboard = false) {
+    clearReadError();
     keyboardOpenPath.current = null;
     restoreKeyboardFocus.current = keyboard;
     desiredPath.current = null;
@@ -369,7 +389,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
               {parentDir !== null && (
                 <button
                   type="button"
-                  onClick={() => void dock.listFiles(parentDir || null)}
+                  onClick={() => { clearReadError(); void dock.listFiles(parentDir || null); }}
                   title={t("Parent directory", "上一级目录")}
                   aria-label={t("Parent directory", "上一级目录")}
                   className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
@@ -381,7 +401,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
             </div>
             <button
               type="button"
-              onClick={() => void dock.listFiles(dock.currentDir || null)}
+              onClick={() => { clearReadError(); void dock.listFiles(dock.currentDir || null); }}
               ref={refreshFiles}
               aria-label={t("Refresh files", "刷新文件列表")}
               className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer shrink-0"
@@ -390,6 +410,9 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
             </button>
           </div>
 
+          {readError && <p role="alert" className="px-1 text-[var(--qio-danger)] [overflow-wrap:anywhere]">
+            {readError === "unsent" ? t("Could not send the file request.", "未能发送文件读取请求。") : t("Could not confirm the file request.", "无法确认文件读取请求状态。")}
+          </p>}
           {dock.files.length === 0 ? (
             <div className="py-10 text-center text-[var(--qio-muted)]">
               {t("No files listed (or non-local workspace).", "暂无可浏览的工作区文件。")}
@@ -402,6 +425,7 @@ export function FilesDockTab({ dock, restoredTabs, onRememberTabs, fileExpanded,
                   type="button"
                   onClick={(event) => {
                     if (entry.is_dir) {
+                      clearReadError();
                       keyboardOpenPath.current = null;
                       desiredPath.current = null;
                       void dock.listFiles(entry.rel_path);
