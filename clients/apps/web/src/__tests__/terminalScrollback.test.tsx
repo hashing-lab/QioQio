@@ -61,3 +61,31 @@ it("keeps the reading position until the viewport returns to its tail", () => {
     else Reflect.deleteProperty(HTMLElement.prototype, "scrollTop");
   }
 });
+
+it("lets Shift+Tab leave terminal output without invoking the shell's work-mode shortcut", () => {
+  const sendInput = vi.fn(), cycleWorkMode = vi.fn();
+  // Reproduce DesktopShell's bubbling window shortcut; don't mount live services.
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.shiftKey && e.key === "Tab") { e.preventDefault(); cycleWorkMode(); }
+  };
+  window.addEventListener("keydown", onKeyDown);
+  try {
+    const draw = (status: "open" | "exited") => <WebTerminalDrawer open threadId="A" role="admin" onClose={() => {}}
+      terminal={{session: {status, output: "Example"}, sendInput} as unknown as ComponentProps<typeof WebTerminalDrawer>["terminal"]} />;
+    const r = render(draw("open"));
+    const output = r.container.querySelector<HTMLElement>("div[tabindex='0']")!;
+    output.focus();
+    expect(fireEvent.keyDown(output, {key: "Tab"})).toBe(false);
+    expect(sendInput).toHaveBeenCalledExactlyOnceWith("\t");
+    for (const status of ["open", "exited"] as const) {
+      r.rerender(draw(status));
+      const released = fireEvent.keyDown(output, {key: "Tab", shiftKey: true});
+      expect(cycleWorkMode).not.toHaveBeenCalled();
+      expect(released).toBe(true);
+    }
+    expect(sendInput).toHaveBeenCalledTimes(1);
+    expect(r.getByRole("group", {name: "Terminal output"})).toHaveAccessibleDescription(/Shift\+Tab/);
+    fireEvent.keyDown(r.getByRole("button", {name: "Hide Terminal"}), {key: "Tab", shiftKey: true});
+    expect(cycleWorkMode).toHaveBeenCalledTimes(1);
+  } finally { window.removeEventListener("keydown", onKeyDown); }
+});

@@ -80,6 +80,11 @@ export function WebTerminalDrawer({
   if (!open) return null;
 
   const handleKeyCapture = (e: KeyboardEvent<HTMLDivElement>) => {
+    // Keep native backward focus traversal without triggering DesktopShell's work-mode shortcut.
+    if (e.shiftKey && e.key === "Tab") {
+      e.stopPropagation();
+      return;
+    }
     if (!isAdmin || session.status !== "open") return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c" && window.getSelection()?.toString()) {
       return; // Let user copy selected text cleanly.
@@ -246,6 +251,9 @@ export function WebTerminalDrawer({
             onScroll={({ currentTarget: el }) => {
               lastViewport.current = { max: Math.max(0, el.scrollHeight - el.clientHeight), height: el.scrollHeight };
             }}
+            role="group"
+            aria-label={t("Terminal output", "终端输出")}
+            aria-description={t("Press Shift+Tab to return to terminal controls.", "按 Shift+Tab 返回终端控件。")}
             tabIndex={0}
             onKeyDown={handleKeyCapture}
             className="min-h-0 flex-1 overflow-y-auto bg-[#111419] text-[#E8ECF2] px-3 py-2 font-mono text-[12px] leading-[1.45] whitespace-pre-wrap break-all outline-none focus:ring-1 focus:ring-[#78B4E5]/40 select-text"
