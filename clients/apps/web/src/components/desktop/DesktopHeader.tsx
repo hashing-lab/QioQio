@@ -92,7 +92,7 @@ export function DesktopHeader({
           </>
         )}
 
-        <div className="flex items-center gap-1.5 min-w-0 text-[var(--qio-font-sm)]">
+        <div className="flex items-center gap-1.5 min-w-0 text-[length:var(--qio-font-sm)]">
           {summary?.project_name && (
             <>
               <span className="text-[var(--qio-muted)] truncate max-w-[160px]">
