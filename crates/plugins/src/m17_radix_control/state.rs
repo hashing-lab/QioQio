@@ -22,6 +22,7 @@ const MAX_OBSERVATIONS: usize = 512;
 const MAX_FRONTIER_ENTRIES: usize = 512;
 const MAX_VERIFIED_ASSETS: usize = 256;
 const MAX_OBSERVED_RECALL_CUES: usize = 24;
+const MAX_ACCESS_DENIED_PROGRESS_PER_IDENTITY: usize = 5;
 
 pub fn is_ephemeral_identity(id: &str, kind: &str) -> bool {
     let id_l = id.trim().to_ascii_lowercase();
@@ -357,7 +358,10 @@ impl RadixState {
             reopened_by_identity: None, last_outcome_class: None, last_evidence_ref: None, attempts: 0,
         });
         self.recompute_frontier_counts();
-        self.mark_progress(now_ms);
+        // Low-priority external/background discoveries must not reset strategic stagnation clocks.
+        if prio >= 70 {
+            self.mark_progress(now_ms);
+        }
         true
     }
 
@@ -411,11 +415,29 @@ impl RadixState {
         }
 
         let is_transient = obs.outcome_class == OutcomeClass::TransientError;
-        let novel = !is_transient
-            && !self.observations.iter().any(|e| {
-                e.surface == obs.surface && e.identity == obs.identity
-                    && e.condition == obs.condition && e.outcome_class == obs.outcome_class
-            });
+        let is_non_progress_outcome = matches!(
+            obs.outcome_class,
+            OutcomeClass::TransientError | OutcomeClass::NotFound | OutcomeClass::Unknown
+        );
+        let prior_same_tuple = self.observations.iter().find(|e| {
+            e.surface == obs.surface && e.identity == obs.identity && e.condition == obs.condition
+        });
+        let prior_same_outcome = prior_same_tuple.is_some_and(|e| e.outcome_class == obs.outcome_class);
+        let prior_denied_for_identity = if obs.outcome_class == OutcomeClass::AccessDenied {
+            self.observations
+                .iter()
+                .filter(|e| {
+                    e.identity == obs.identity && e.outcome_class == OutcomeClass::AccessDenied
+                })
+                .count()
+        } else {
+            0
+        };
+        let novel = !is_non_progress_outcome
+            && !prior_same_outcome
+            && (obs.outcome_class != OutcomeClass::AccessDenied
+                || prior_same_tuple.is_some()
+                || prior_denied_for_identity < MAX_ACCESS_DENIED_PROGRESS_PER_IDENTITY);
         if let Some(e) = self.observations.iter_mut().find(|e| {
             e.surface == obs.surface && e.identity == obs.identity && e.condition == obs.condition
         }) {
@@ -466,7 +488,10 @@ impl RadixState {
                 }
             }
         }
-        if !matched && self.frontier.len() < MAX_FRONTIER_ENTRIES {
+        if !matched
+            && obs.outcome_class != OutcomeClass::NotFound
+            && self.frontier.len() < MAX_FRONTIER_ENTRIES
+        {
             self.frontier.push(FrontierEntry {
                 surface: obs.surface.clone(), condition: obs.condition.clone(), priority: 75,
                 status: if is_transient { FrontierStatus::Unexplored } else { FrontierStatus::Explored },
@@ -510,7 +535,11 @@ impl RadixState {
             return false;
         }
         self.verified_assets.push(asset.to_owned());
-        self.mark_progress(now_ms);
+        // Ordinary workspace file edits (`artifact:*`) are tracked for visibility but do not
+        // reset strategic stagnation clocks; durable goals/credentials/replayers still do.
+        if !asset.starts_with("artifact:") {
+            self.mark_progress(now_ms);
+        }
         true
     }
 

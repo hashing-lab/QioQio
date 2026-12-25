@@ -144,6 +144,10 @@ pub fn extract_cyber_signals(
     known_identities: &[IdentityScope],
     _step: usize,
 ) -> ExtractedSignals {
+    if tool_name.starts_with("fact_") || matches!(tool_name, "web_search" | "web_fetch") {
+        return ExtractedSignals::default();
+    }
+
     let mut signals = ExtractedSignals::default();
     let args_text = serde_json::to_string(args).unwrap_or_default();
 
@@ -172,7 +176,28 @@ pub fn extract_cyber_signals(
     }
 
     let method_cond = infer_http_method(&args_text);
+    let active_identity = infer_active_identity(&args_text, known_identities);
+    let observed_target_url = url_regex()
+        .find(&args_text)
+        .map(|m| canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')'])))
+        .or_else(|| {
+            body_urls
+                .iter()
+                .find(|u| is_in_scope_body_url(u, &args_origins))
+                .cloned()
+        })
+        .filter(|u| !u.is_empty());
+    let observed_status = observed_target_url
+        .as_ref()
+        .and_then(|_| extract_final_http_status(output));
+
     for url in &discovered_urls {
+        // When the URL already has a concrete HTTP observation in this step, let
+        // `record_observation` decide whether it counts as progress (preventing 404/5xx
+        // probes from falsely advancing `progress_epoch` via `upsert_frontier`).
+        if observed_status.is_some() && observed_target_url.as_deref() == Some(url.as_str()) {
+            continue;
+        }
         let prio = if args_urls.contains(url) || is_in_scope_body_url(url, &args_origins) {
             80
         } else {
@@ -243,19 +268,7 @@ pub fn extract_cyber_signals(
         }
     }
 
-    let active_identity = infer_active_identity(&args_text, known_identities);
-    if let Some(target_url) = url_regex()
-        .find(&args_text)
-        .map(|m| canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')'])))
-        .or_else(|| {
-            body_urls
-                .iter()
-                .find(|u| is_in_scope_body_url(u, &args_origins))
-                .cloned()
-        })
-        && !target_url.is_empty()
-        && let Some(code) = extract_final_http_status(output)
-    {
+    if let (Some(target_url), Some(code)) = (observed_target_url, observed_status) {
         signals.observations.push(ObservedOutcome {
             surface: target_url,
             identity: active_identity,
@@ -469,7 +482,16 @@ fn extract_identities(output: &str, signals: &mut ExtractedSignals) {
             continue;
         }
         let id = if key == "role" {
-            format!("role:{}", val.to_ascii_lowercase())
+            let role_l = val.trim().to_ascii_lowercase();
+            // Ignore generic LLM/OpenFact/metadata provenance roles that are not target identities.
+            if matches!(
+                role_l.as_str(),
+                "human" | "assistant" | "system" | "user" | "tool" | "developer"
+                    | "model" | "curator" | "unknown" | "none" | "null" | "anonymous"
+            ) {
+                continue;
+            }
+            format!("role:{role_l}")
         } else {
             let short = &fnv1a_hex(val.as_bytes())[..8];
             format!("cred:{key}:{short}")

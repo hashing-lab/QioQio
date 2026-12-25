@@ -218,7 +218,9 @@ pub fn observe_tool_call(
     let mut signals = ExtractedSignals::default();
     extract_generic_tool_signals(call, output, &mut signals);
 
-    if extractor_mode == ExtractorMode::Cyber {
+    let is_research_tool = call.name.starts_with("fact_")
+        || matches!(call.name.as_str(), "web_search" | "web_fetch");
+    if extractor_mode == ExtractorMode::Cyber && !is_research_tool {
         let (known_identities, step) = shared.read_state(|s| (s.identities.clone(), s.telemetry.total_steps + 1));
         let cyber = cyber_extractor::extract_cyber_signals(
             &call.name, &call.arguments, snippet, output.is_error, &known_identities, step,
@@ -230,7 +232,7 @@ pub fn observe_tool_call(
         ingest_sink_incremental(&sink_path, sink_cursors, extractor_mode, &mut signals);
     }
 
-    if call.name.starts_with("fact_") {
+    if is_research_tool {
         signals.recall_cues.clear();
     } else if !signals.recall_cues.is_empty() {
         shared.record_recall_cues(&signals.recall_cues);
@@ -335,7 +337,12 @@ fn extract_generic_tool_signals(call: &ToolCallSpec, output: &ToolOutput, signal
     )
         && let Some(path) = str_field(&call.arguments, &["path", "file_path"])
     {
-        signals.verified_assets.push(format!("artifact:{path}"));
+        // Exclude agent-authored markdown prose notes from `verified_assets` so
+        // unstructured handoff/summary prose cannot bypass clean-session isolation.
+        let lower = path.to_ascii_lowercase();
+        if !lower.ends_with(".md") && !lower.ends_with(".markdown") {
+            signals.verified_assets.push(format!("artifact:{path}"));
+        }
     }
 }
 

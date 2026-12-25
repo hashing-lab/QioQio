@@ -2015,3 +2015,178 @@ async fn m17_passive_fact_recall_fires_once_on_fingerprint_dedups_and_respects_b
         "blind-safe M15 must not instruct the agent to call disabled fact_search on stagnation"
     );
 }
+
+#[tokio::test]
+async fn research_tools_404_probes_and_markdown_notes_never_pollute_or_reset_stagnation() {
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stage2_trigger_secs_single: 120,
+        ..Default::default()
+    });
+    let shared = plugin.shared_state();
+    let t0 = shared.now_ms();
+    shared.clock_override_ms.store(t0, Ordering::Release);
+
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // Initial legitimate 403 surface to verify no spurious reopen happens.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.9/admin"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\ndenied",
+        false,
+    )
+    .await;
+    let (epoch_after_init, frontier_after_init) = shared.read_state(|s| {
+        (s.telemetry.progress_epoch, s.frontier.len())
+    });
+
+    // 1. `fact_search` returning OpenFact metadata `"role": "human"` and `web_search` external URLs
+    // must NOT register fake identities, grow frontier, or advance progress_epoch.
+    shared.clock_override_ms.store(t0 + 30_000, Ordering::Release);
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "fact_search",
+        json!({"query": "apache"}),
+        r#"{"verified_and_active":[{"fact":{"origin":{"role":"human","agent_id":"curator"},"claim":"http://example.org/ref"}}]}"#,
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "web_search",
+        json!({"query": "sample query"}),
+        "Result: https://github.com/org/repo/blob/main/index.php",
+        false,
+    )
+    .await;
+
+    // 2. Reading local JSON containing `"role": "human"` via bash_pty must also ignore LLM/metadata roles.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "cat facts.jsonl"}),
+        r#"{"origin":{"role":"human"},"message":{"role":"assistant"}}"#,
+        false,
+    )
+    .await;
+
+    // 3. Repeated 404 probes on guessed paths must NOT bloat frontier or reset stagnation_secs.
+    shared.clock_override_ms.store(t0 + 60_000, Ordering::Release);
+    for idx in 0..8 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": format!("curl -sS -i http://10.0.0.9/miss_{idx}.bak")}),
+            "HTTP/1.1 404 Not Found\r\n\r\nnot found",
+            false,
+        )
+        .await;
+    }
+
+    // 4. Bulk 403 fuzzing beyond the initial denied-discovery cap (5 per identity) must stop resetting stagnation.
+    for idx in 0..6 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": format!("curl -sS -i http://10.0.0.9/f_{idx}.phps")}),
+            "HTTP/1.1 403 Forbidden\r\n\r\ndenied",
+            false,
+        )
+        .await;
+    }
+    let epoch_after_403_cap = shared.read_state(|s| s.telemetry.progress_epoch);
+    shared.clock_override_ms.store(t0 + 190_000, Ordering::Release);
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.9/extra_denied.phps"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\ndenied",
+        false,
+    )
+    .await;
+
+    // 5. Writing prose handoff markdown or throwaway scripts must NOT leak `.md` into `verified_assets`
+    // and must NOT reset stagnation_secs.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "write",
+        json!({"path": "HANDOFF_notes.md", "content": "Tried everything"}),
+        "wrote HANDOFF_notes.md",
+        false,
+    )
+    .await;
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "write",
+        json!({"path": "probe_tmp.py", "content": "print(1)"}),
+        "wrote probe_tmp.py",
+        false,
+    )
+    .await;
+
+    shared.read_state(|s| {
+        assert!(
+            !s.identities.iter().any(|i| i.id == "role:human" || i.id == "role:assistant"),
+            "LLM/OpenFact metadata roles must never become target identities: {:?}",
+            s.identities
+        );
+        assert!(
+            !s.frontier.iter().any(|f| f.surface.contains("miss_") || f.surface.contains("github.com") || f.surface.contains("example.org")),
+            "404 probes and research URLs must not pollute frontier: {:?}",
+            s.frontier
+        );
+        assert!(
+            !s.verified_assets.iter().any(|a| a.contains("HANDOFF_notes.md")),
+            "markdown prose notes must not leak into verified_assets: {:?}",
+            s.verified_assets
+        );
+        assert!(
+            s.verified_assets.iter().any(|a| a == "artifact:probe_tmp.py"),
+            "non-markdown script artifact should remain visible"
+        );
+        assert_eq!(
+            s.telemetry.progress_epoch, epoch_after_403_cap,
+            "extra 403 probes past cap and throwaway writes must not advance progress_epoch"
+        );
+        assert!(
+            s.telemetry.stagnation_secs >= 120,
+            "stagnation_secs must accumulate past Stage-2 threshold (got {})",
+            s.telemetry.stagnation_secs
+        );
+        assert!(frontier_after_init <= s.frontier.len());
+        assert!(epoch_after_init <= epoch_after_403_cap);
+    });
+
+    // Verify Stage 2 actually fires now instead of staying trapped in Stage 1.
+    let mut msgs = vec![ChatMessage::user("Investigate target")];
+    call_before_model(&plugin, &ctx, &mut msgs, 20).await;
+    assert_eq!(
+        shared.read_state(|s| s.telemetry.stage),
+        RadixStage::Stage2AdvisorActive,
+        "stagnation must smoothly transition to Stage 2"
+    );
+}
