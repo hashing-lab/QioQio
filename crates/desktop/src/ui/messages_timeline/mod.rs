@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::ButtonRounded;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::text::{TableData, TextView as BaseTextView};
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -9,7 +9,7 @@ use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex, window_paddings};
+use gpui_kit::component::{Icon, Sizable as _, Size, h_flex, v_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, Entity, HighlightStyle, Hsla,
@@ -30,7 +30,10 @@ use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
 pub use crate::ui::code_view::{render_selectable_code_body, render_treesitter_code_card};
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, floating_bubble_border, floating_bubble_shadow,
+    inline_label,
+};
 use crate::ui::motion;
 use crate::ui::summary_panel::{
     SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX, SummaryLayoutDecision,
@@ -61,12 +64,6 @@ pub(crate) use work_log::render_standalone_tool_step_row;
 /// Unified desktop chat & composer content max width (`800px`), giving generous editorial
 /// side margins on wide displays while remaining fluid on narrower or docked layouts.
 pub(crate) const CHAT_MAX_WIDTH: f32 = 800.0;
-
-// Reserve only the extra horizontal space beyond the existing compact gutter.
-// The 24px button sits left of the native scrollbar's hit area.
-const TIMELINE_JUMP_SIZE_PX: f32 = 24.0;
-const TIMELINE_JUMP_RIGHT_PX: f32 = 16.0;
-const TIMELINE_JUMP_GUTTER_PX: f32 = TIMELINE_JUMP_SIZE_PX + TIMELINE_JUMP_RIGHT_PX + 2.0;
 
 /// Shared horizontal gutter geometry consumed by both `render_messages_timeline` and
 /// `render_composer` so message content and the input card remain pixel-aligned vertically
@@ -178,16 +175,14 @@ pub(crate) fn compute_chat_column_gutters(
         SUMMARY_GUTTER_EXPANDED_PX
     } else {
         SUMMARY_GUTTER_COMPACT_PX
-    }
-    .max(TIMELINE_JUMP_GUTTER_PX);
+    };
     let prev_pr = if store.summary_anim_generation == 0 {
         target_pr
     } else if prev_summary_layout.reserve_right_gutter {
         SUMMARY_GUTTER_EXPANDED_PX
     } else {
         SUMMARY_GUTTER_COMPACT_PX
-    }
-    .max(TIMELINE_JUMP_GUTTER_PX);
+    };
     ChatColumnGutters {
         timeline_scroll_pl,
         composer_pl,
@@ -1060,24 +1055,45 @@ pub fn render_messages_timeline(
                         )),
                 )
                 .vertical_scrollbar(scroll_handle)
-                // The fixed gutter keeps the overlay clear of every message action,
-                // without changing the scroll layout when the control appears.
+                // Floating scroll-to-bottom button centered along the conversation & composer axis,
+                // elevated cleanly above the bottom fade scrim without shifting scroll layout.
                 .when(show_scroll_bottom, |wrap| {
                     let label = t(locale, UiText::ScrollToBottom);
+                    let btn_size = palette.controls.large_h;
+                    let border_idle = floating_bubble_border(palette);
                     wrap.child(
                         div()
                             .absolute()
+                            .left_0()
+                            .right_0()
                             .bottom_3()
-                            .right(px(TIMELINE_JUMP_RIGHT_PX))
+                            .pl(px(gutters.timeline_scroll_pl))
+                            .pr(px(target_pr))
+                            .flex()
+                            .justify_center()
                             .child(
-                                icon_button(
-                                    "tl-scroll-bottom",
-                                    LucideIcon::ArrowDown,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                    .size(px(TIMELINE_JUMP_SIZE_PX))
-                                    .rounded(ButtonRounded::Size(px(TIMELINE_JUMP_SIZE_PX / 2.0)))
+                                Button::new("tl-scroll-bottom")
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .foreground(palette.text_primary)
+                                            .hover(palette.bg_row_hover)
+                                            .active(palette.bg_row_active),
+                                    )
+                                    .with_size(Size::Small)
+                                    .cursor_pointer()
+                                    .p_0()
+                                    .min_w(px(0.0))
+                                    .size(btn_size)
+                                    .rounded(ButtonRounded::Size(btn_size / 2.0))
+                                    .bg(palette.bg_surface_elevated)
+                                    .border_1()
+                                    .border_color(border_idle)
+                                    .shadow(floating_bubble_shadow(palette))
+                                    .child(
+                                        Icon::new(LucideIcon::ArrowDown)
+                                            .size(palette.icon(17.0))
+                                            .text_color(palette.text_primary),
+                                    )
                                     .accessibility_label(label)
                                     .tooltip(label)
                                     .on_click(move |_, _, cx| {

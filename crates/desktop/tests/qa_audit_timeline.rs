@@ -838,11 +838,35 @@ fn qa_timeline_jump_keeps_checkpoint_actions_clear_in_narrow_chinese_view(
     ui.store_update(cx, |s| s.timeline_scrolled_up = true);
     let jump = ui.find(cx, "tl-scroll-bottom");
     assert_eq!(jump.label(), Some("回到底部"));
+    let jump_bounds = jump.bounds();
+    assert!(
+        jump_bounds.size.width >= px(34.0) && jump_bounds.size.height >= px(34.0),
+        "scroll-to-bottom button must be comfortably sized, got {jump_bounds:?}"
+    );
+    let composer_bounds = ui.bounds(cx, "cmp-unified-tray");
+    let jump_cx = f32::from(jump_bounds.left() + jump_bounds.size.width * 0.5);
+    let composer_cx = f32::from(composer_bounds.left() + composer_bounds.size.width * 0.5);
+    assert!(
+        (jump_cx - composer_cx).abs() <= 2.0,
+        "scroll-to-bottom button must stay horizontally centered above the composer (jump_cx={jump_cx}, composer_cx={composer_cx})"
+    );
+    assert!(
+        jump_bounds.bottom() <= composer_bounds.top()
+            && (composer_bounds.top() - jump_bounds.bottom()) <= px(24.0),
+        "scroll-to-bottom button must sit cleanly above the composer: jump={jump_bounds:?} composer={composer_bounds:?}"
+    );
     for (id, original) in [changes, restore].into_iter().zip(before) {
         ui.assert_visible(cx, id);
         let action = ui.bounds(cx, id);
         assert_eq!(action, original, "{id} moved when the button appeared");
-        assert!(action.right() <= jump.bounds().left(), "{id} overlaps jump: {action:?} vs {:?}", jump.bounds());
+        let overlaps = action.left() < jump_bounds.right()
+            && action.right() > jump_bounds.left()
+            && action.top() < jump_bounds.bottom()
+            && action.bottom() > jump_bounds.top();
+        assert!(
+            !overlaps,
+            "{id} overlaps jump: {action:?} vs {jump_bounds:?}"
+        );
     }
 
     ui.set_composer_text(cx, "未发送的草稿");
