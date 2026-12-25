@@ -52,8 +52,11 @@ pub(super) fn render_user_message(
     room_config: Option<&RoomConfig>,
     project_root: Option<&str>,
     timestamp: &str,
+    search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     palette: &DesktopPalette,
     locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let parsed_schedule = crate::domain::parse_scheduled_trigger_prompt(text);
     let display_body = parsed_schedule
@@ -284,19 +287,43 @@ pub(super) fn render_user_message(
                     )
                 })
                 .when(!display_body.trim().is_empty(), |this| {
-                    this.child(
+                    let body_el: AnyElement = if let Some(ctx) = search_ctx {
+                        let hl = ctx.for_target(
+                            id,
+                            crate::state::app_state::ThreadSearchTarget::UserBody,
+                        );
+                        render_searchable_plain_markdown(
+                            app_state,
+                            &format!("usr-sel-{id}"),
+                            display_body.to_string(),
+                            palette.fonts.body,
+                            palette.prose_body_fg(),
+                            gpui_kit::relative(1.58),
+                            hl,
+                            ctx.scroll_handle,
+                            palette,
+                            window,
+                            cx,
+                        )
+                        .into_any_element()
+                    } else {
                         TextView::markdown(
                             ElementId::Name(format!("usr-sel-{id}").into()),
                             display_body.to_string(),
                         )
                         .selectable(true)
                         .style(markdown_text_view_style(palette))
-                        .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
+                        .inline_code_style(markdown_inline_code_refinement(
+                            palette.fonts.body,
+                            palette,
+                        ))
                         .blockquote_style(markdown_blockquote_refinement(palette))
                         .line_height(gpui_kit::relative(1.58))
                         .text_size(palette.fonts.body)
-                        .text_color(palette.prose_body_fg()),
-                    )
+                        .text_color(palette.prose_body_fg())
+                        .into_any_element()
+                    };
+                    this.child(body_el)
                 })
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                     cx.stop_propagation();
@@ -832,6 +859,7 @@ fn render_thinking_disclosure(
     tb: &ThinkingBlock,
     clean_text: String,
     id_prefix: &str,
+    search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -917,6 +945,36 @@ fn render_thinking_disclosure(
                 ),
         )
         .when(tb.expanded, |box_el| {
+            let think_el: AnyElement = if let Some((ctx, window, cx)) = search_bundle {
+                let hl = ctx.for_target(
+                    turn_id,
+                    crate::state::app_state::ThreadSearchTarget::AssistantThinking { seg_idx },
+                );
+                render_searchable_plain_markdown(
+                    app_state,
+                    sel_id.as_ref(),
+                    clean_text,
+                    palette.fonts.body,
+                    palette.text_secondary,
+                    gpui_kit::relative(1.58),
+                    hl,
+                    ctx.scroll_handle,
+                    palette,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                TextView::markdown(ElementId::Name(sel_id), clean_text)
+                    .selectable(true)
+                    .style(markdown_text_view_style(palette))
+                    .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
+                    .blockquote_style(markdown_blockquote_refinement(palette))
+                    .line_height(gpui_kit::relative(1.58))
+                    .text_size(palette.fonts.body)
+                    .text_color(palette.text_secondary)
+                    .into_any_element()
+            };
             box_el.child(motion::animate_expand_reveal(
                 div()
                     .id(ElementId::Name(body_id))
@@ -927,16 +985,7 @@ fn render_thinking_disclosure(
                     .py_1()
                     .border_l_1()
                     .border_color(palette.border_subtle)
-                    .child(
-                        TextView::markdown(ElementId::Name(sel_id), clean_text)
-                            .selectable(true)
-                            .style(markdown_text_view_style(palette))
-                            .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
-                            .blockquote_style(markdown_blockquote_refinement(palette))
-                            .line_height(gpui_kit::relative(1.58))
-                            .text_size(palette.fonts.body)
-                            .text_color(palette.text_secondary),
-                    )
+                    .child(think_el)
                     .test_support(),
                 ElementId::Name(body_anim_id),
             ))
@@ -946,6 +995,8 @@ fn render_thinking_disclosure(
 #[allow(clippy::too_many_arguments)]
 fn render_markdown_chunk_group(
     app_state: &Entity<AppState>,
+    turn_id: &str,
+    seg_idx: Option<usize>,
     id_prefix: &str,
     markdown: &str,
     project_root: Option<&str>,
@@ -953,42 +1004,94 @@ fn render_markdown_chunk_group(
     research_source_count: usize,
     max_image_w: f32,
     max_image_h: f32,
+    mut search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
     let segments = split_markdown_preserving_tables(markdown);
     let st_tbl = app_state.clone();
-    v_flex()
-        .w_full()
-        .gap_3p5()
-        .children(segments.into_iter().enumerate().map(|(idx, seg)| match seg {
-            MarkdownSegment::Prose(chunk) => div()
-                .w_full()
-                .min_w_0()
-                .child(render_selectable_markdown_chunk_with_citations_and_paths(
-                    &st_tbl,
-                    &format!("asst-md-{id_prefix}-{idx}"),
-                    chunk,
-                    research_source_count,
-                    project_root,
-                    workspace_files,
-                    palette.fonts.body,
-                    palette.prose_body_fg(),
-                    gpui_kit::relative(1.58),
-                    palette,
-                    locale,
-                ))
-                .into_any_element(),
-            MarkdownSegment::CodeBlock { language, code } => render_treesitter_code_card(
-                app_state,
-                &format!("{id_prefix}-{idx}"),
-                &language,
-                &code,
-                highlighter,
-                palette,
-                locale,
-            ),
+    let mut children: Vec<AnyElement> = Vec::with_capacity(segments.len());
+    for (idx, seg) in segments.into_iter().enumerate() {
+        let el: AnyElement = match seg {
+            MarkdownSegment::Prose(chunk) => {
+                let md_el: AnyElement = if let Some((ctx, window, cx)) = search_bundle.as_mut() {
+                    let hl = ctx.for_target(
+                        turn_id,
+                        crate::state::app_state::ThreadSearchTarget::AssistantMarkdownChunk {
+                            seg_idx,
+                            chunk_idx: idx,
+                        },
+                    );
+                    render_searchable_markdown_chunk(
+                        &st_tbl,
+                        &format!("asst-md-{id_prefix}-{idx}"),
+                        chunk,
+                        research_source_count,
+                        project_root,
+                        workspace_files,
+                        palette.fonts.body,
+                        palette.prose_body_fg(),
+                        gpui_kit::relative(1.58),
+                        hl,
+                        ctx.scroll_handle,
+                        palette,
+                        locale,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    render_selectable_markdown_chunk_with_citations_and_paths(
+                        &st_tbl,
+                        &format!("asst-md-{id_prefix}-{idx}"),
+                        chunk,
+                        research_source_count,
+                        project_root,
+                        workspace_files,
+                        palette.fonts.body,
+                        palette.prose_body_fg(),
+                        gpui_kit::relative(1.58),
+                        palette,
+                        locale,
+                    )
+                    .into_any_element()
+                };
+                div().w_full().min_w_0().child(md_el).into_any_element()
+            }
+            MarkdownSegment::CodeBlock { language, code } => {
+                if let Some((ctx, window, cx)) = search_bundle.as_mut() {
+                    let hl = ctx.for_target(
+                        turn_id,
+                        crate::state::app_state::ThreadSearchTarget::AssistantCodeBlock {
+                            seg_idx,
+                            chunk_idx: idx,
+                        },
+                    );
+                    crate::ui::code_view::code_block::render_treesitter_code_card_searchable(
+                        app_state,
+                        &format!("{id_prefix}-{idx}"),
+                        &language,
+                        &code,
+                        hl,
+                        ctx.scroll_handle,
+                        palette,
+                        locale,
+                        window,
+                        cx,
+                    )
+                } else {
+                    render_treesitter_code_card(
+                        app_state,
+                        &format!("{id_prefix}-{idx}"),
+                        &language,
+                        &code,
+                        highlighter,
+                        palette,
+                        locale,
+                    )
+                }
+            }
             MarkdownSegment::Image { alt, src } => inline_image::render_inline_image_card(
                 app_state,
                 format!("asst-img-{id_prefix}-{idx}"),
@@ -1001,7 +1104,10 @@ fn render_markdown_chunk_group(
                 locale,
             ),
             MarkdownSegment::Table { .. } => div().into_any_element(),
-        }))
+        };
+        children.push(el);
+    }
+    v_flex().w_full().gap_3p5().children(children)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1050,9 +1156,12 @@ pub(super) fn render_assistant_turn(
     cost_usd: f64,
     research_source_count: usize,
     show_report_cta: bool,
+    search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     render_assistant_turn_inner(
         app_state,
@@ -1080,6 +1189,7 @@ pub(super) fn render_assistant_turn(
         cost_usd,
         research_source_count,
         show_report_cta,
+        search_ctx.map(|ctx| (ctx, window, cx)),
         highlighter,
         palette,
         locale,
@@ -1143,6 +1253,7 @@ pub(crate) fn render_assistant_turn_with_options(
         cost_usd,
         research_source_count,
         show_report_cta,
+        None,
         highlighter,
         palette,
         locale,
@@ -1177,6 +1288,7 @@ fn render_assistant_turn_inner(
     cost_usd: f64,
     research_source_count: usize,
     show_report_cta: bool,
+    mut search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1405,17 +1517,21 @@ fn render_assistant_turn_inner(
             let mut seen_primary_think = false;
             let mut seen_primary_wl = false;
             let mut prev_was_process = false;
-            this.children(segments.into_iter().enumerate().filter_map(|(seg_idx, seg)| {
+            let mut seg_els: Vec<AnyElement> = Vec::with_capacity(segments.len());
+            for (seg_idx, seg) in segments.into_iter().enumerate() {
                 match seg {
                     TurnSegment::Thinking(tb) => {
                         let clean_text = crate::state::sanitize_thinking_text(&tb.text).to_owned();
                         if clean_text.is_empty() {
-                            return None;
+                            continue;
                         }
                         let is_primary = !seen_primary_think;
                         seen_primary_think = true;
                         prev_was_process = true;
-                        Some(
+                        let sb = search_bundle
+                            .as_mut()
+                            .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                        seg_els.push(
                             render_thinking_disclosure(
                                 app_state,
                                 id,
@@ -1424,11 +1540,12 @@ fn render_assistant_turn_inner(
                                 &tb,
                                 clean_text,
                                 pfx,
+                                sb,
                                 palette,
                                 locale,
                             )
                             .into_any_element(),
-                        )
+                        );
                     }
                     TurnSegment::ToolGroup {
                         id: group_id,
@@ -1440,12 +1557,12 @@ fn render_assistant_turn_inner(
                             .filter_map(|eid| work_log.iter().find(|e| e.id == *eid))
                             .collect();
                         if group_entries.is_empty() {
-                            return None;
+                            continue;
                         }
                         let is_primary = !seen_primary_wl;
                         seen_primary_wl = true;
                         prev_was_process = true;
-                        Some(
+                        seg_els.push(
                             render_tool_group(
                                 app_state,
                                 id,
@@ -1463,21 +1580,26 @@ fn render_assistant_turn_inner(
                                 locale,
                             )
                             .into_any_element(),
-                        )
+                        );
                     }
                     TurnSegment::Markdown { id: seg_id, text } => {
                         if text.trim().is_empty() {
-                            return None;
+                            continue;
                         }
                         let needs_breathing = prev_was_process;
                         prev_was_process = false;
-                        Some(
+                        let sb = search_bundle
+                            .as_mut()
+                            .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                        seg_els.push(
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .when(needs_breathing, gpui_kit::Styled::pt_2)
                                 .child(render_markdown_chunk_group(
                                     app_state,
+                                    id,
+                                    Some(seg_idx),
                                     &format!("{pfx}{id}-{seg_id}"),
                                     &text,
                                     project_root,
@@ -1485,64 +1607,77 @@ fn render_assistant_turn_inner(
                                     research_source_count,
                                     opts.max_image_w,
                                     opts.max_image_h,
+                                    sb,
                                     highlighter,
                                     palette,
                                     locale,
                                 ))
                                 .into_any_element(),
-                        )
+                        );
                     }
                 }
-            }))
+            }
+            this.children(seg_els)
         })
         // Legacy flat turns (saved SQLite turns & presets without `segments`)
         .when(!use_segments, |this| {
             let has_process_prefix = cleaned_thinking.is_some() || has_work_log;
-            this.when_some(cleaned_thinking, |col, (tb, clean_text)| {
-                col.child(render_thinking_disclosure(
-                    app_state, id, None, true, &tb, clean_text, pfx, palette, locale,
-                ))
-            })
-            .when(has_work_log, |col| {
-                let entries: Vec<&WorkLogEntry> = work_log.iter().collect();
-                col.child(render_tool_group(
-                    app_state,
-                    id,
-                    None,
-                    true,
-                    entries,
-                    work_log_collapsed,
-                    is_streaming && awaiting_action,
-                    project_root,
-                    &md_image_paths,
-                    pfx,
-                    opts.max_image_w,
-                    opts.max_image_h,
-                    palette,
-                    locale,
-                ))
-            })
-            .when(has_markdown, |col| {
-                col.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .when(has_process_prefix, gpui_kit::Styled::pt_2)
-                        .child(render_markdown_chunk_group(
-                            app_state,
-                            &format!("{pfx}{id}"),
-                            markdown,
-                            project_root,
-                            workspace_files,
-                            research_source_count,
-                            opts.max_image_w,
-                            opts.max_image_h,
-                            highlighter,
-                            palette,
-                            locale,
-                        )),
+            let think_el = cleaned_thinking.map(|(tb, clean_text)| {
+                let sb = search_bundle
+                    .as_mut()
+                    .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                render_thinking_disclosure(
+                    app_state, id, None, true, &tb, clean_text, pfx, sb, palette, locale,
                 )
-            })
+                .into_any_element()
+            });
+            let md_el = has_markdown.then(|| {
+                let sb = search_bundle
+                    .as_mut()
+                    .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when(has_process_prefix, gpui_kit::Styled::pt_2)
+                    .child(render_markdown_chunk_group(
+                        app_state,
+                        id,
+                        None,
+                        &format!("{pfx}{id}"),
+                        markdown,
+                        project_root,
+                        workspace_files,
+                        research_source_count,
+                        opts.max_image_w,
+                        opts.max_image_h,
+                        sb,
+                        highlighter,
+                        palette,
+                        locale,
+                    ))
+                    .into_any_element()
+            });
+            this.when_some(think_el, gpui_kit::ParentElement::child)
+                .when(has_work_log, |col| {
+                    let entries: Vec<&WorkLogEntry> = work_log.iter().collect();
+                    col.child(render_tool_group(
+                        app_state,
+                        id,
+                        None,
+                        true,
+                        entries,
+                        work_log_collapsed,
+                        is_streaming && awaiting_action,
+                        project_root,
+                        &md_image_paths,
+                        pfx,
+                        opts.max_image_w,
+                        opts.max_image_h,
+                        palette,
+                        locale,
+                    ))
+                })
+                .when_some(md_el, gpui_kit::ParentElement::child)
         })
         .when(show_stream_cursor, |this| {
             this.child(motion::animate_pulse(

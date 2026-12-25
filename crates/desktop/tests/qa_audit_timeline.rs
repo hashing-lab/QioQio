@@ -1035,3 +1035,150 @@ fn qa_timeline_directory_link_opens_focused_file_tree_listing(cx: &mut gpui_kit:
     );
     ui.assert_visible(cx, "ft-preview-card");
 }
+
+#[gpui_kit::test]
+fn qa_timeline_in_conversation_search_ctrl_f_navigates_and_dismisses(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Focusable as _, px, size};
+    use qioqio_desktop::domain::TurnSegment;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1280.0), px(760.0)));
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    ui.store_update(cx, |s| {
+        let mut filler = String::from("Intro check for `nonReentrant` entry guard.\n\n");
+        for i in 0..36 {
+            filler.push_str(&format!("- Routine verification line #{i} with normal prose.\n"));
+        }
+        filler.push_str("\n```solidity\nfunction swap() external nonReentrant {}\n```\n");
+
+        s.timelines.insert(
+            tid.clone(),
+            vec![
+                TimelineItem::UserMessage {
+                    id: "srch-u1".into(),
+                    text: "Audit `nonReentrant` and fee accounting".into(),
+                    chips: vec![],
+                    timestamp: "10:00".into(),
+                    target_member_handles: vec![],
+                },
+                TimelineItem::AssistantTurn {
+                    id: "srch-a1".into(),
+                    model_id: "test-model".into(),
+                    agent_backend: None,
+                    participant: None,
+                    task_worktree_id: None,
+                    thinking: None,
+                    work_log: vec![],
+                    work_log_collapsed: true,
+                    markdown: String::new(),
+                    segments: vec![TurnSegment::Markdown {
+                        id: "seg-1".into(),
+                        text: filler,
+                    }],
+                    is_streaming: false,
+                    duration_ms: 900,
+                    tokens_in: 100,
+                    tokens_out: 200,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                },
+            ],
+        );
+        s.pending_scroll_to_bottom = true;
+    });
+    ui.render(cx);
+    cx.run_until_parked();
+    ui.render(cx);
+
+    // Seed an unsent composer draft and focus the composer to verify Ctrl/Cmd+F works from inside it.
+    ui.set_composer_text(cx, "keep my unsent draft");
+    ui.focus_composer(cx);
+    ui.assert_absent(cx, "thread-search-bar");
+
+    #[cfg(target_os = "macos")]
+    let find_key = "cmd-f";
+    #[cfg(not(target_os = "macos"))]
+    let find_key = "ctrl-f";
+
+    cx.simulate_keystrokes(ui.handle.into(), find_key);
+    ui.render(cx);
+    ui.assert_visible(cx, "thread-search-bar");
+
+    let shell = ui.shell.clone();
+    let search_focused = cx
+        .update_window(ui.handle.into(), |_, window, cx| {
+            let inp = shell.read(cx).thread_search_input();
+            inp.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .expect("check thread search focus");
+    assert!(search_focused, "Ctrl/Cmd+F must focus the conversation search input");
+
+    // Type query via real keyboard input (case-insensitive) -> finds 3 matches
+    // (user msg + assistant prose + fenced code block).
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.input("nonreentrant", cx);
+        window.render_frame(cx);
+    })
+    .expect("type thread search query");
+    cx.run_until_parked();
+    ui.render(cx);
+
+    ui.assert_visible(cx, "thread-search-counter");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_search_results().total()), 3);
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 0);
+
+    // Step Next via Enter and button clicks -> 1 -> 2 -> wraps to 0; Shift+Enter & Prev wrap back.
+    cx.simulate_keystrokes(ui.handle.into(), "enter");
+    ui.render(cx);
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 1);
+    ui.click(cx, "thread-search-next");
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 2);
+    ui.click(cx, "thread-search-next");
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 0);
+    ui.click(cx, "thread-search-prev");
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 2);
+
+    // Case-sensitive toggle (`Aa`): lowercase query misses camelCase `nonReentrant`.
+    ui.click(cx, "thread-search-case");
+    assert!(ui.store_read(cx, |s| s.thread_search.case_sensitive));
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_search_results().total()), 0);
+
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let inp = shell.read(cx).thread_search_input();
+        inp.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.focus(window, cx);
+        });
+        window.input("nonReentrant", cx);
+        window.render_frame(cx);
+    })
+    .expect("type case-sensitive query");
+    ui.render(cx);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_search_results().total()), 3);
+
+    // Escape closes the search bar, restores composer focus, and preserves unsent draft.
+    cx.simulate_keystrokes(ui.handle.into(), "escape");
+    ui.render(cx);
+    ui.assert_absent(cx, "thread-search-bar");
+    assert_eq!(ui.composer_text(cx), "keep my unsent draft");
+    let composer_refocused = cx
+        .update_window(ui.handle.into(), |_, window, cx| {
+            let ta = shell.read(cx).composer_input();
+            ta.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .expect("check composer refocus");
+    assert!(composer_refocused, "Escape from search must return focus to composer");
+
+    // Reopen with Ctrl/Cmd+F and dismiss via Close button -> clears query.
+    cx.simulate_keystrokes(ui.handle.into(), find_key);
+    ui.render(cx);
+    ui.assert_visible(cx, "thread-search-bar");
+    ui.click(cx, "thread-search-close");
+    ui.render(cx);
+    ui.assert_absent(cx, "thread-search-bar");
+    assert!(ui.store_read(cx, |s| s.thread_search.query.is_empty()));
+}

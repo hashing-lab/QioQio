@@ -3796,3 +3796,82 @@ fn capture_control_matrix(theme: ThemePreference, _theme_title: &'static str, ou
     img.save(out_path).expect("save control matrix PNG");
     println!("CAPTURED {} ({w}x{h})", out_path.display());
 }
+
+#[test]
+#[ignore = "Requires GPU offscreen renderer; run via capture-headless.sh"]
+fn capture_thread_search_bar_shots() {
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-search-shots".to_owned()),
+    );
+    let viewport = size(px(1360.0), px(820.0));
+    for (theme, suffix) in [
+        (ThemePreference::QioQioCream, "cream"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        let shell = h.shell.clone();
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            let tid = s.active_thread_id.clone().unwrap();
+            s.timelines.insert(
+                tid,
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "shot-u1".into(),
+                        text: "对 ButterRouterV3 合约中的 `nonReentrant` 和 `transferFrom` 做安全审计".into(),
+                        chips: vec![],
+                        timestamp: "19:28".into(),
+                        target_member_handles: vec![],
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "shot-a1".into(),
+                        model_id: "gemini-neon".into(),
+                        agent_backend: Some(AgentBackend::AcpAntigravity),
+                        participant: None,
+                        task_worktree_id: None,
+                        thinking: None,
+                        work_log: vec![],
+                        work_log_collapsed: true,
+                        markdown: String::new(),
+                        segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                            id: "seg-1".into(),
+                            text: concat!(
+                                "## 关键发现与正面确认\n\n",
+                                "- **M-05**：USDT 等非标代币与 `safeApprove` 组合存在残留额度风险；`transferFrom` 需检查授权。\n",
+                                "- **正面确认**：三个入口均有 `nonReentrant` 防重入保护，`remoteSwap` 强制 `SELF_ONLY`。\n\n",
+                                "```solidity\n",
+                                "function swapAndCall(address token, uint256 amount) external nonReentrant {\n",
+                                "    IERC20(token).transferFrom(msg.sender, address(this), amount);\n",
+                                "}\n",
+                                "```\n"
+                            ).into(),
+                        }],
+                        is_streaming: false,
+                        duration_ms: 1840,
+                        tokens_in: 1200,
+                        tokens_out: 480,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+            s.open_thread_search();
+            s.set_thread_search_query("nonReentrant".into());
+            s.step_thread_search(1); // Highlight the 2nd occurrence (in prose) as vivid active!
+        });
+        h.cx.update_window(h.handle, |_, window, cx| {
+            let inp = shell.read(cx).thread_search_input();
+            inp.update(cx, |i, cx| {
+                i.set_value("nonReentrant", window, cx);
+                i.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("sync thread search input for screenshot");
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("thread_search_{suffix}.png")));
+    }
+}

@@ -223,6 +223,13 @@ impl DesktopShell {
                 "搜索调用轨迹内容...",
             ))
         });
+        let thread_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search in conversation...",
+                "在当前会话中搜索…",
+            ))
+        });
         let fact_cloud_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -542,6 +549,28 @@ impl DesktopShell {
                 _ => {}
             },
         ));
+        let st_thread_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &thread_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    st_thread_search.update(cx, |s, cx| {
+                        s.store.set_thread_search_query(q);
+                        cx.notify();
+                    });
+                }
+                InputEvent::PressEnter { secondary, shift } => {
+                    let delta = if *shift || *secondary { -1 } else { 1 };
+                    st_thread_search.update(cx, |s, cx| {
+                        s.store.step_thread_search(delta);
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            },
+        ));
 
         let st_fc_search = app_state.clone();
         subs.push(cx.subscribe_in(
@@ -731,6 +760,7 @@ impl DesktopShell {
             diff_filter_input,
             diff_review_note_input,
             trace_search_input,
+            thread_search_input,
             fact_cloud_search_input,
             fact_cloud_version_input,
             assets_search_input,
@@ -748,6 +778,10 @@ impl DesktopShell {
             last_applied_locale: Some(initial_locale),
             last_command_palette_open: false,
             quick_search_composer_origin: None,
+            last_thread_search_open: false,
+            thread_search_composer_origin: None,
+            last_thread_search_scroll_seq: 0,
+            last_thread_search_input_sync_seq: 0,
             last_model_picker_open: false,
             last_project_switcher_open: false,
             last_branch_switcher_open: false,

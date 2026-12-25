@@ -299,3 +299,198 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
             )
         })
 }
+
+/// Timeline-aware Markdown renderer backed by a keyed `TextViewState` so `Ctrl+F` / `Cmd+F`
+/// in-conversation search can paint `RangeHighlight` spans (including across inline code and
+/// folded path links) and reveal exact lines via `on_reveal`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_searchable_markdown_chunk(
+    app_state: &Entity<AppState>,
+    id: &str,
+    chunk: String,
+    known_source_count: usize,
+    project_root: Option<&str>,
+    workspace_files: &[String],
+    font_size: gpui_kit::Pixels,
+    text_color: Hsla,
+    line_height: gpui_kit::DefiniteLength,
+    search: Option<thread_search::TextSearchHighlight<'_>>,
+    scroll_handle: &ScrollHandle,
+    palette: &DesktopPalette,
+    locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let with_citations = crate::state::rewrite_research_citations(&chunk, known_source_count);
+    let rendered =
+        path_links::rewrite_markdown_path_links(&with_citations, project_root, workspace_files);
+    let state = thread_search::sync_text_view_search_highlights(
+        id,
+        &rendered,
+        search,
+        palette,
+        window,
+        cx,
+    );
+    let st_tbl = app_state.clone();
+    let st_link = app_state.clone();
+    let pal = *palette;
+    let tip_root = project_root.map(str::to_owned);
+    let click_root = project_root.map(str::to_owned);
+    let reveal_handler =
+        thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
+    BaseTextView::new(&state)
+        .selectable(true)
+        .style(base_markdown_text_view_style(font_size, text_color, palette))
+        .inline_code_style(markdown_inline_code_refinement(font_size, palette))
+        .blockquote_style(markdown_blockquote_refinement(palette))
+        .line_height(line_height)
+        .text_size(font_size)
+        .text_color(text_color)
+        .on_reveal(reveal_handler)
+        .link_tooltip(move |url, window, cx| {
+            let label = if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
+                match locale {
+                    Locale::EnUs => format!("Source #{source_idx}"),
+                    Locale::ZhCn => format!("来源 #{source_idx}"),
+                }
+            } else if let Some(target) =
+                path_links::parse_workspace_link_url(url.as_ref(), tip_root.as_deref(), &[])
+            {
+                match target {
+                    path_links::WorkspacePathTarget::File {
+                        rel_path,
+                        line_label,
+                        ..
+                    } => {
+                        let full = match line_label {
+                            Some(ll) => format!("{rel_path}:{ll}"),
+                            None => rel_path,
+                        };
+                        match locale {
+                            Locale::EnUs => format!("{full} · Click to preview"),
+                            Locale::ZhCn => format!("{full} · 点击预览"),
+                        }
+                    }
+                    path_links::WorkspacePathTarget::Directory { rel_dir } => match locale {
+                        Locale::EnUs => format!("{rel_dir}/ · Click to list directory"),
+                        Locale::ZhCn => format!("{rel_dir}/ · 点击查看目录"),
+                    },
+                }
+            } else {
+                url.to_string()
+            };
+            Tooltip::new(label).build(window, cx)
+        })
+        .on_link_click(move |url, _, _, cx| {
+            if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
+                st_link.update(cx, |s, cx| {
+                    s.store.open_research_source(source_idx);
+                    cx.notify();
+                });
+                return;
+            }
+            let workspace_files_snap = st_link.read(cx).store.workspace_files.clone();
+            let active_root = st_link
+                .read(cx)
+                .store
+                .active_workdir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| click_root.clone());
+            if let Some(target) = path_links::parse_workspace_link_url(
+                url.as_ref(),
+                active_root.as_deref(),
+                &workspace_files_snap,
+            ) {
+                st_link.update(cx, |s, cx| {
+                    match target {
+                        path_links::WorkspacePathTarget::File { rel_path, line, .. } => {
+                            s.store.open_file_tree_preview_with_line(&rel_path, line);
+                        }
+                        path_links::WorkspacePathTarget::Directory { rel_dir } => {
+                            s.store.open_directory_in_file_tree(&rel_dir);
+                        }
+                    }
+                    cx.notify();
+                });
+            } else {
+                cx.open_url(url.as_ref());
+            }
+        })
+        .table_actions(move |table: &TableData, _, _| {
+            let md = table.markdown.clone();
+            let st_cp = st_tbl.clone();
+            h_flex().w_full().justify_end().child(
+                h_flex()
+                    .id("copy-table-btn")
+                    .cursor_pointer()
+                    .h(px(22.0))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .rounded_md()
+                    .hover(move |s| s.bg(pal.bg_row_hover))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
+                        st_cp.update(cx, |s, cx| {
+                            s.store.push_toast(
+                                ToastLevel::Info,
+                                tr(locale, "Copied table", "已复制表格"),
+                                None,
+                            );
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        Icon::new(LucideIcon::Copy)
+                            .size(pal.icon(11.0))
+                            .text_color(pal.text_muted),
+                    )
+                    .child(
+                        inline_label(
+                            tr(locale, "Copy table", "复制表格"),
+                            pal.fonts.micro,
+                            &pal,
+                        )
+                        .text_color(pal.text_muted),
+                    )
+                    .test_support(),
+            )
+        })
+}
+
+/// Renders plain Markdown (user messages, expanded thinking) with `Ctrl+F` range highlight support.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_searchable_plain_markdown(
+    app_state: &Entity<AppState>,
+    id: &str,
+    markdown: String,
+    font_size: gpui_kit::Pixels,
+    text_color: Hsla,
+    line_height: gpui_kit::DefiniteLength,
+    search: Option<thread_search::TextSearchHighlight<'_>>,
+    scroll_handle: &ScrollHandle,
+    palette: &DesktopPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let state = thread_search::sync_text_view_search_highlights(
+        id,
+        &markdown,
+        search,
+        palette,
+        window,
+        cx,
+    );
+    let reveal_handler =
+        thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
+    BaseTextView::new(&state)
+        .selectable(true)
+        .style(base_markdown_text_view_style(font_size, text_color, palette))
+        .inline_code_style(markdown_inline_code_refinement(font_size, palette))
+        .blockquote_style(markdown_blockquote_refinement(palette))
+        .line_height(line_height)
+        .text_size(font_size)
+        .text_color(text_color)
+        .on_reveal(reveal_handler)
+}

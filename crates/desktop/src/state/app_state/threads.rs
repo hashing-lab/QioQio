@@ -16,6 +16,7 @@ impl DesktopStore {
         let prev = std::mem::replace(&mut self.active_thread_id, next.clone());
         self.restore_thread_dock();
         self.file_tree_search.clear();
+        self.close_thread_search(true);
         let chips = std::mem::take(&mut self.composer_chips);
         if !chips.is_empty()
             && prev.as_ref().is_none_or(|id| self.threads.iter().any(|t| &t.id == id))

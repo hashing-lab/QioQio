@@ -658,6 +658,7 @@ pub struct DesktopStore {
     pub pending_smooth_scroll_target_y: Option<f32>,
     pub pending_smooth_terminal_scroll_to_bottom: bool,
     pub pending_restore_scroll_y: Option<f32>,
+    pub thread_search: ThreadSearchState,
     pub model_picker_focus_index: Option<usize>,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -940,6 +941,7 @@ mod remote_ssh_and_hub;
 mod research;
 mod room;
 mod summary_and_schedule;
+mod thread_search;
 mod threads;
 mod turn_projection;
 
@@ -950,6 +952,10 @@ pub use assets::{AssetGraphSubView, AssetSpaceState, AssetViewMode};
 pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
+pub use thread_search::{
+    ThreadSearchMatch, ThreadSearchResults, ThreadSearchState, ThreadSearchTarget,
+    compute_thread_search_results, find_match_byte_ranges, markdown_visible_text,
+};
 pub use fact_cloud::{
     FactCloudExplorerState, FactCloudTab, GraphDragState, fact_version_drift_warning,
     resolve_desktop_facts_dir,

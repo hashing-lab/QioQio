@@ -261,7 +261,13 @@ impl Element for WrappedCodeWithGutter {
     }
 }
 
-fn build_code_text_el(key: &str, language: &str, body: &str, palette: &DesktopPalette) -> AnyElement {
+fn build_code_text_el_inner(
+    key: &str,
+    language: &str,
+    body: &str,
+    palette: &DesktopPalette,
+    custom_view: Option<BaseTextView>,
+) -> AnyElement {
     let ct = palette.code_theme;
     let code_style = BaseTextViewStyle::default()
         .with_foreground(ct.fg)
@@ -280,22 +286,28 @@ fn build_code_text_el(key: &str, language: &str, body: &str, palette: &DesktopPa
                 .text_color(ct.fg),
         );
     let hl = cached_code_highlighter(ct, language);
+    let view = custom_view
+        .unwrap_or_else(|| {
+            BaseTextView::markdown(
+                ElementId::Name(format!("code-sel-{key}").into()),
+                wrap_in_markdown_fence(body),
+            )
+        })
+        .selectable(true)
+        .style(code_style)
+        .shared_code_block_highlighter(hl);
 
     div()
         .id(ElementId::Name(format!("code-sel-wrap-{key}").into()))
         .flex_1()
         .min_w_0()
-        .child(
-            BaseTextView::markdown(
-                ElementId::Name(format!("code-sel-{key}").into()),
-                wrap_in_markdown_fence(body),
-            )
-            .selectable(true)
-            .style(code_style)
-            .shared_code_block_highlighter(hl),
-        )
+        .child(view)
         .test_support()
         .into_any_element()
+}
+
+fn build_code_text_el(key: &str, language: &str, body: &str, palette: &DesktopPalette) -> AnyElement {
+    build_code_text_el_inner(key, language, body, palette, None)
 }
 
 /// Renders a selectable monospace code body using decoupled `tm-themes` syntax colors
@@ -543,4 +555,147 @@ pub fn render_treesitter_code_card(
     render_code_card_with_header(
         app_state, key, None, language, code, None, false, true, None, palette, locale,
     )
+}
+
+/// Fenced code block card for Chat Markdown with `Ctrl+F` / `Cmd+F` search range highlights
+/// and line-level reveal scrolling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_treesitter_code_card_searchable(
+    app_state: &Entity<AppState>,
+    key: &str,
+    language: &str,
+    code: &str,
+    search: Option<crate::ui::messages_timeline::thread_search::TextSearchHighlight<'_>>,
+    scroll_handle: &gpui_kit::ScrollHandle,
+    palette: &DesktopPalette,
+    locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let ct = palette.code_theme;
+    let body = code.strip_suffix('\n').unwrap_or(code);
+    let fenced = wrap_in_markdown_fence(body);
+    let state = crate::ui::messages_timeline::thread_search::sync_text_view_search_highlights(
+        &format!("code-sel-{key}"),
+        &fenced,
+        search,
+        palette,
+        window,
+        cx,
+    );
+    let reveal_handler =
+        crate::ui::messages_timeline::thread_search::make_reveal_scroll_handler(
+            app_state.clone(),
+            scroll_handle.clone(),
+        );
+    let code_el = build_code_text_el_inner(
+        key,
+        language,
+        body,
+        palette,
+        Some(BaseTextView::new(&state).on_reveal(reveal_handler)),
+    );
+    let line_count = body.split('\n').count().max(1);
+    let gutter_w = if line_count >= 1000 {
+        36.0
+    } else if line_count >= 100 {
+        30.0
+    } else {
+        26.0
+    };
+    let wrapped_body = WrappedCodeWithGutter {
+        gutter_w: px(gutter_w),
+        gap: px(12.0),
+        code_text: SharedString::from(body.to_owned()),
+        mono_font_family: SharedString::from(palette.mono_font_family),
+        font_size: palette.code_font_size,
+        line_number_color: ct.line_number,
+        code_el,
+    }
+    .into_any_element();
+
+    let copy_code = code.to_owned();
+    let st_cp = app_state.clone();
+    let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
+    let lang_badge = if language.trim().is_empty() {
+        "Text"
+    } else {
+        LanguageRegistry::display_name(language)
+    };
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded_lg()
+        .bg(ct.bg)
+        .border_1()
+        .border_color(ct.border)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .min_h(px(32.0))
+                .px_3p5()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .bg(ct.header_bg)
+                .border_b_1()
+                .border_color(ct.border)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(header_muted)
+                                .child(lang_badge),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id(ElementId::Name(format!("copy-code-{key}").into()))
+                        .cursor_pointer()
+                        .size(px(24.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .hover(|s| s.bg(ct.fg.opacity(0.08)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(t(locale, UiText::ActionCopy)).build(window, cx)
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
+                            st_cp.update(cx, |s, cx| {
+                                s.store.push_toast(
+                                    ToastLevel::Info,
+                                    tr(locale, "Copied code", "已复制代码"),
+                                    None,
+                                );
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(LucideIcon::Copy)
+                                .size(palette.icon(11.5))
+                                .text_color(header_muted),
+                        )
+                        .test_support(),
+                ),
+        )
+        .child(
+            v_flex()
+                .id(ElementId::Name(format!("code-scroll-{key}").into()))
+                .w_full()
+                .min_w_0()
+                .px_3p5()
+                .py_3()
+                .child(wrapped_body)
+                .test_support(),
+        )
+        .into_any_element()
 }

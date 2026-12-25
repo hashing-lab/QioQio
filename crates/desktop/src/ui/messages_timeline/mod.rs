@@ -42,6 +42,8 @@ mod file_changes_card;
 pub(crate) mod inline_image;
 mod message_time;
 pub(crate) mod path_links;
+pub(crate) mod thread_search;
+pub use thread_search::render_thread_search_bar;
 mod turns;
 mod work_log;
 use cards::*;
@@ -447,50 +449,121 @@ pub fn render_messages_timeline(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     summary_quick_add_input: &Entity<InputState>,
+    thread_search_input: &Entity<InputState>,
     scroll_handle: &ScrollHandle,
     scrolling_to_bottom: bool,
     timeline_alpha: f32,
     palette: &DesktopPalette,
     window: &mut Window,
-    cx: &App,
+    cx: &mut App,
 ) -> impl IntoElement {
-    let store = &app_state.read(cx).store;
-    let locale = store.active_locale();
-    let active_thread_id = store.active_thread_id.clone();
-    let expanded_resolved_approvals = store.expanded_resolved_approvals.clone();
-    let session_changes_collapsed = active_thread_id
-        .as_deref()
-        .is_some_and(|tid| store.session_changes_collapsed.contains(tid));
-    let active_diffs = store.active_diffs().to_vec();
-    let workspace_files = store.workspace_files.clone();
-    let active_room_config = store
-        .active_thread()
-        .and_then(|t| t.room_config.clone());
-    let project_root = store
-        .active_workdir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .or_else(|| store.active_project().map(|p| p.root_path.clone()));
-    let all_items = store.active_timeline();
-    let awaiting_action = timeline_has_turn_action(all_items);
-    let items: Vec<TimelineItem> = all_items
-        .iter()
-        .filter(|item| is_timeline_visible_item(item))
-        .cloned()
-        .collect();
-    let highlighter = store.highlighter.clone();
-    let focused_id = store.focused_timeline_item_id.clone();
+    let (
+        locale,
+        active_thread_id,
+        expanded_resolved_approvals,
+        session_changes_collapsed,
+        active_diffs,
+        workspace_files,
+        active_room_config,
+        project_root,
+        awaiting_action,
+        items,
+        highlighter,
+        focused_id,
+        gutters,
+        research_tier,
+        research_challenges,
+        research_source_count,
+        has_deep_research_report,
+        timeline_scrolled_up,
+        search_open,
+        search_query,
+        search_case_sensitive,
+        search_scroll_seq,
+        search_results,
+    ) = {
+        let store = &app_state.read(cx).store;
+        let locale = store.active_locale();
+        let active_thread_id = store.active_thread_id.clone();
+        let expanded_resolved_approvals = store.expanded_resolved_approvals.clone();
+        let session_changes_collapsed = active_thread_id
+            .as_deref()
+            .is_some_and(|tid| store.session_changes_collapsed.contains(tid));
+        let active_diffs = store.active_diffs().to_vec();
+        let workspace_files = store.workspace_files.clone();
+        let active_room_config = store
+            .active_thread()
+            .and_then(|t| t.room_config.clone());
+        let project_root = store
+            .active_workdir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| store.active_project().map(|p| p.root_path.clone()));
+        let all_items = store.active_timeline();
+        let awaiting_action = timeline_has_turn_action(all_items);
+        let items: Vec<TimelineItem> = all_items
+            .iter()
+            .filter(|item| is_timeline_visible_item(item))
+            .cloned()
+            .collect();
+        let highlighter = store.highlighter.clone();
+        let focused_id = store.focused_timeline_item_id.clone();
+        let gutters = compute_chat_column_gutters(store, window);
+        let research_tier = store.active_research_tier();
+        let research_challenges = store.active_research_challenges();
+        let (research_source_count, has_deep_research_report) = if research_tier.is_active() {
+            let snap = store.active_research_snapshot();
+            (
+                snap.sources.len(),
+                research_tier == ResearchTier::Deep && snap.has_report(),
+            )
+        } else {
+            (0, false)
+        };
+        let timeline_scrolled_up = store.timeline_scrolled_up;
+        let search_open = store.thread_search.open;
+        let search_query = store.thread_search.query.clone();
+        let search_case_sensitive = store.thread_search.case_sensitive;
+        let search_scroll_seq = store.thread_search.scroll_request_seq;
+        let search_results = store.active_thread_search_results();
+        (
+            locale,
+            active_thread_id,
+            expanded_resolved_approvals,
+            session_changes_collapsed,
+            active_diffs,
+            workspace_files,
+            active_room_config,
+            project_root,
+            awaiting_action,
+            items,
+            highlighter,
+            focused_id,
+            gutters,
+            research_tier,
+            research_challenges,
+            research_source_count,
+            has_deep_research_report,
+            timeline_scrolled_up,
+            search_open,
+            search_query,
+            search_case_sensitive,
+            search_scroll_seq,
+            search_results,
+        )
+    };
+    let _ = research_tier;
 
     // Shared horizontal gutter geometry (keeps timeline & composer strictly vertically aligned)
-    let gutters = compute_chat_column_gutters(store, window);
     let summary_layout = gutters.summary_layout;
     let target_pr = gutters.target_pr;
     let prev_pr = gutters.prev_pr;
     let summary_anim_gen = gutters.summary_anim_gen;
-    let top_inset_px = if summary_layout.effective_mode == SummaryPanelMode::Pill
+    let top_inset_px = if search_open
+        || summary_layout.effective_mode == SummaryPanelMode::Pill
         || (summary_layout.effective_mode == SummaryPanelMode::Expanded
             && !summary_layout.reserve_right_gutter)
     {
-        52.0
+        56.0
     } else {
         24.0
     };
@@ -504,6 +577,36 @@ pub fn render_messages_timeline(
         window,
         cx,
     );
+    let has_summary_overlay = summary_overlay.is_some();
+    let search_bar_el = search_open.then(|| {
+        thread_search::render_thread_search_bar(
+            app_state,
+            thread_search_input,
+            &search_results,
+            palette,
+            cx,
+        )
+        .into_any_element()
+    });
+    let viewport_w = f32::from(window.viewport_size().width);
+    let (search_bar_top, search_bar_right) =
+        if has_summary_overlay && !summary_layout.reserve_right_gutter {
+            if viewport_w < 760.0 {
+                (px(52.0), px(20.0))
+            } else {
+                (px(12.0), px(176.0))
+            }
+        } else {
+            (px(12.0), px(target_pr.max(20.0)))
+        };
+    let search_ctx = thread_search::ThreadSearchViewContext {
+        open: search_open,
+        query: &search_query,
+        case_sensitive: search_case_sensitive,
+        scroll_request_seq: search_scroll_seq,
+        results: &search_results,
+        scroll_handle,
+    };
 
     let mut prompt_num = 0usize;
     let dots: Vec<TimelineDot> = items
@@ -601,15 +704,6 @@ pub fn render_messages_timeline(
     let rail_handle = scroll_handle.clone();
     let scroll_check = scroll_handle.clone();
     let st_rail_wheel = app_state.clone();
-    let locale = app_state.read(cx).store.active_locale();
-    let research_tier = store.active_research_tier();
-    let research_challenges = store.active_research_challenges();
-    let (research_source_count, has_deep_research_report) = if research_tier.is_active() {
-        let snap = store.active_research_snapshot();
-        (snap.sources.len(), research_tier == ResearchTier::Deep && snap.has_report())
-    } else {
-        (0, false)
-    };
     let has_active_stream = items.iter().any(|item| {
         matches!(
             item,
@@ -638,7 +732,7 @@ pub fn render_messages_timeline(
     let cur_y = f32::from(scroll_handle.offset().y);
     let distance_from_bottom = (max_y + cur_y).max(0.0);
     let show_scroll_bottom = !scrolling_to_bottom
-        && ((max_y > 40.0 && distance_from_bottom > 48.0) || store.timeline_scrolled_up);
+        && ((max_y > 40.0 && distance_from_bottom > 48.0) || timeline_scrolled_up);
 
     h_flex()
         .flex_1()
@@ -822,6 +916,69 @@ pub fn render_messages_timeline(
                 .child({
                     let mut timestamps = message_time::MessageTimelineClock::default();
                     let now = chrono::Local::now();
+                    let mut rendered_rows: Vec<AnyElement> = Vec::with_capacity(items.len());
+                    for item in items {
+                        let divider = match &item {
+                            TimelineItem::UserMessage { id, timestamp, .. } => timestamps
+                                .observe(timestamp)
+                                .map(|when| {
+                                    (id.clone(), message_time::divider_label(when, now, locale))
+                                }),
+                            _ => None,
+                        };
+                        let active_card_match = search_ctx.is_active_card_match(item.id());
+                        let rendered_item = render_timeline_item(
+                            app_state,
+                            composer_input,
+                            item,
+                            awaiting_action,
+                            active_thread_id.as_deref(),
+                            active_room_config.as_ref(),
+                            project_root.as_deref(),
+                            &workspace_files,
+                            &active_diffs,
+                            session_changes_collapsed,
+                            research_source_count,
+                            report_cta_turn_id.as_deref(),
+                            final_completed_assistant_id.as_deref(),
+                            &expanded_resolved_approvals,
+                            Some(&search_ctx),
+                            &highlighter,
+                            palette,
+                            locale,
+                            window,
+                            cx,
+                        );
+                        rendered_rows.push(
+                            v_flex()
+                                .when_some(divider, |row, (id, label)| {
+                                    row.child(
+                                        h_flex()
+                                            .id(ElementId::Name(
+                                                format!("message-date-{id}").into(),
+                                            ))
+                                            .w_full()
+                                            .justify_center()
+                                            .pb_4()
+                                            .text_size(palette.fonts.xs)
+                                            .text_color(palette.text_muted)
+                                            .child(label)
+                                            .test_support(),
+                                    )
+                                })
+                                .flex_shrink_0()
+                                .w_full()
+                                .max_w(px(CHAT_MAX_WIDTH))
+                                .mx_auto()
+                                .when(active_card_match, |row| {
+                                    row.border_l_2()
+                                        .border_color(palette.warning)
+                                        .pl_2()
+                                })
+                                .child(rendered_item)
+                                .into_any_element(),
+                        );
+                    }
                     let scroll_col = v_flex()
                         .id("messages-timeline-scroll")
                         .flex_1()
@@ -857,49 +1014,7 @@ pub fn render_messages_timeline(
                         .pt(timeline_top_pad)
                         .pb_12()
                         .gap_5()
-                        .children(items.into_iter().map(|item| {
-                            let divider = match &item {
-                                TimelineItem::UserMessage { id, timestamp, .. } => timestamps
-                                    .observe(timestamp)
-                                    .map(|when| (id.clone(), message_time::divider_label(when, now, locale))),
-                                _ => None,
-                            };
-                            v_flex()
-                                .when_some(divider, |row, (id, label)| row.child(
-                                    h_flex()
-                                        .id(ElementId::Name(format!("message-date-{id}").into()))
-                                        .w_full()
-                                        .justify_center()
-                                        .pb_4()
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_muted)
-                                        .child(label)
-                                        .test_support(),
-                                ))
-                                .flex_shrink_0()
-                                .w_full()
-                                .max_w(px(CHAT_MAX_WIDTH))
-                                .mx_auto()
-                                .child(render_timeline_item(
-                                    app_state,
-                                    composer_input,
-                                    item,
-                                    awaiting_action,
-                                    active_thread_id.as_deref(),
-                                    active_room_config.as_ref(),
-                                    project_root.as_deref(),
-                                    &workspace_files,
-                                    &active_diffs,
-                                    session_changes_collapsed,
-                                    research_source_count,
-                                    report_cta_turn_id.as_deref(),
-                                    final_completed_assistant_id.as_deref(),
-                                    &expanded_resolved_approvals,
-                                    &highlighter,
-                                    palette,
-                                    locale,
-                                ))
-                        }));
+                        .children(rendered_rows);
                     if (target_pr - prev_pr).abs() > 0.5 {
                         motion::animate_summary_gutter(
                             scroll_col,
@@ -917,6 +1032,16 @@ pub fn render_messages_timeline(
                 // Codex-inspired top-right floating Summary Card / Compact Pill
                 .when_some(summary_overlay, |wrap, overlay| {
                     wrap.child(div().absolute().top_3().right_5().child(overlay))
+                })
+                // Floating in-conversation search bar (`Ctrl+F` / `Cmd+F`), positioned clear of the Summary overlay
+                .when_some(search_bar_el, |wrap, bar| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .top(search_bar_top)
+                            .right(search_bar_right)
+                            .child(bar),
+                    )
                 })
                 // Soft bottom fade scrim dissolving scrolled content cleanly into the composer area
                 .child(
@@ -1271,9 +1396,12 @@ fn render_timeline_item(
     report_cta_turn_id: Option<&str>,
     session_changes_turn_id: Option<&str>,
     expanded_resolved_approvals: &std::collections::HashSet<String>,
+    search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let item_id = match &item {
         TimelineItem::UserMessage { id, .. }
@@ -1304,8 +1432,11 @@ fn render_timeline_item(
             room_config,
             project_root,
             &timestamp,
+            search_ctx,
             palette,
             locale,
+            window,
+            cx,
         )
         .into_any_element(),
         TimelineItem::SessionHandoff {
@@ -1402,9 +1533,12 @@ fn render_timeline_item(
                 cost_usd,
                 research_source_count,
                 report_cta_turn_id == Some(id.as_str()),
+                search_ctx,
                 highlighter,
                 palette,
                 locale,
+                window,
+                cx,
             )
             .into_any_element()
         }
