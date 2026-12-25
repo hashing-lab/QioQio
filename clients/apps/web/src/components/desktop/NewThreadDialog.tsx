@@ -103,7 +103,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-[var(--qio-line-subtle)]">
-          <h2 className="text-[var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
+          <h2 className="text-[length:var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
             {t("New Thread", "新建对话")}
           </h2>
           <button
@@ -118,7 +118,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
 
         <form
           onSubmit={handleSubmit}
-          className="overflow-y-auto qio-scrollbar p-5 space-y-3.5 text-[var(--qio-font-xs)]"
+          className="overflow-y-auto qio-scrollbar p-5 space-y-3.5 text-[length:var(--qio-font-xs)]"
         >
           {projectOptions.length > 0 && (
             <div className="space-y-1">
@@ -174,7 +174,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder={t("Thread title", "对话标题")}
-                className="mt-1 w-full rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-3 py-1.5 text-[var(--qio-font-xs)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
+                className="mt-1 w-full rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-3 py-1.5 text-[length:var(--qio-font-xs)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)]"
               />
             </label>
             <div className="space-y-1">
@@ -251,7 +251,7 @@ export function NewThreadDialog({ open, workspace, onClose }: NewThreadDialogPro
               value={initialPrompt}
               onChange={(e) => setInitialPrompt(e.target.value)}
               placeholder={t("Start immediately with a prompt…", "输入后创建即发送…")}
-              className="mt-1 w-full rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-3 py-2 text-[var(--qio-font-xs)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)] resize-none"
+              className="mt-1 w-full rounded-[var(--qio-radius-md)] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-3 py-2 text-[length:var(--qio-font-xs)] text-[var(--qio-text)] focus:outline-none focus:border-[var(--qio-focus)] resize-none"
             />
           </label>
 
