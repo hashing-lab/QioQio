@@ -101,6 +101,7 @@ export function TimelineList({
 
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
   const [ordinal, setOrdinal] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -108,14 +109,14 @@ export function TimelineList({
   const restore = useRef(false);
   const searchable = history.some(item => item.kind === "user_message" || (item.kind === "assistant_turn" && item.markdown));
   const matches = useMemo(() => {
-    const needle = query.trim().toLowerCase();
+    const needle = caseSensitive ? query.trim() : query.trim().toLowerCase();
     if (!finding || !needle) return [];
     return history.flatMap((item, index) => {
       const text = item.kind === "user_message" ? item.text
         : item.kind === "assistant_turn" && item.markdown ? markdownBodyText(item.markdown) : "";
-      return text.toLowerCase().includes(needle) ? [index] : [];
+      return (caseSensitive ? text : text.toLowerCase()).includes(needle) ? [index] : [];
     });
-  }, [finding, history, query]);
+  }, [finding, history, query, caseSensitive]);
   const listMounted = items.length !== 0;
   const current = Math.min(ordinal, matches.length - 1);
   const index = matches[current];
@@ -143,7 +144,7 @@ export function TimelineList({
       for (const el of root!.querySelectorAll("[data-search-body], .qio-search-prose > :is(p,h1,h2,h3,h4,h5,h6,blockquote,ul,ol), .qio-search-prose [role=region] tr > td:last-child")) {
         const row = el.closest("[data-index]");
         if (!row || !matchingRows.has(Number(row.getAttribute("data-index")))) continue;
-        for (const r of messageHighlightRanges(el, query)) { owned.push(r); layer.add(r); }
+        for (const r of messageHighlightRanges(el, query, caseSensitive)) { owned.push(r); layer.add(r); }
       }
       registry.set(name, layer);
     }
@@ -155,7 +156,7 @@ export function TimelineList({
       for (const r of owned) layer.delete(r);
       if (!layer.size && registry.get(name) === layer) registry.delete(name);
     };
-  }, [finding, query, matches, listMounted]);
+  }, [finding, query, matches, listMounted, caseSensitive]);
 
   function step(delta: number) {
     if (matches.length) setOrdinal((current + delta + matches.length) % matches.length);
@@ -211,6 +212,9 @@ export function TimelineList({
       }}>
         <input ref={input} autoFocus type="search" className="min-w-0 flex-1 rounded px-1 focus-visible:outline-[var(--qio-focus)]" value={query} placeholder={t("Find in loaded messages","查找已加载的消息")} aria-label={t("Find in loaded messages","查找已加载的消息")} onChange={e=>{setQuery(e.target.value);setOrdinal(0);}}/>
         <span role="status" className="shrink-0 tabular-nums text-[length:var(--qio-font-micro)] text-[var(--qio-secondary)]">{current+1}/{matches.length} {t("messages","条消息")}</span>
+        <button type="button" aria-pressed={caseSensitive} title={t("Match case", "区分大小写")} aria-label={t("Match case", "区分大小写")}
+          className="h-8 w-8 shrink-0 rounded-md text-[length:var(--qio-font-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] aria-pressed:bg-[var(--qio-action-hover)] aria-pressed:text-[var(--qio-accent)] focus-visible:outline-[var(--qio-focus)]"
+          onClick={() => { setCaseSensitive(value => !value); setOrdinal(0); }}>Aa</button>
         <button className="h-8 w-8 shrink-0 rounded-md hover:bg-[var(--qio-action-hover)] focus-visible:outline-[var(--qio-focus)] disabled:opacity-50" type="button" disabled={!matches.length} aria-label={t("Previous message","上一条消息")} onClick={()=>step(-1)}>↑</button>
         <button className="h-8 w-8 shrink-0 rounded-md hover:bg-[var(--qio-action-hover)] focus-visible:outline-[var(--qio-focus)] disabled:opacity-50" type="button" disabled={!matches.length} aria-label={t("Next message","下一条消息")} onClick={()=>step(1)}>↓</button>
         <button className="h-8 w-8 shrink-0 rounded-md hover:bg-[var(--qio-action-hover)] focus-visible:outline-[var(--qio-focus)] disabled:opacity-50" type="button" aria-label={t("Close search","关闭搜索")} onClick={closeFind}>×</button>

@@ -1,6 +1,6 @@
 // Keep React-owned text intact; never bridge controls, line breaks or block boundaries.
-export function messageHighlightRanges(body: Element, query: string): Range[] {
-  const needle = query.trim().toLowerCase();
+export function messageHighlightRanges(body: Element, query: string, caseSensitive = false): Range[] {
+  const needle = caseSensitive ? query.trim() : query.trim().toLowerCase();
   if (!needle) return [];
   const ranges: Range[] = [];
   let nodes: Text[] = [];
@@ -8,7 +8,7 @@ export function messageHighlightRanges(body: Element, query: string): Range[] {
     const group = nodes;
     nodes = [];
     const raw = group.map(n => n.data).join("");
-    const folded = raw.toLowerCase();
+    const folded = caseSensitive ? raw : raw.toLowerCase();
     let at = folded.indexOf(needle);
     if (at < 0) return;
     // Map expanded lowercase code points (e.g. İ) back to original UTF-16 offsets.

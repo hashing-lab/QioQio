@@ -28,3 +28,10 @@ it("separates block and hidden boundaries, preserving original Unicode offsets",
     expect(hits("ab")).toEqual([]);
   }
 });
+
+it("respects case across inline formatting", () => {
+  const p = document.createElement("p");
+  p.innerHTML = "Nee<strong>dle</strong> needle";
+  expect(messageHighlightRanges(p, "Needle", true).map(r => r.toString())).toEqual(["Needle"]);
+  expect(messageHighlightRanges(p, "Needle")).toHaveLength(2);
+});
