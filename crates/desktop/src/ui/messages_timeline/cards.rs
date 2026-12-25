@@ -18,6 +18,7 @@ pub(super) fn render_approval_card_item(
     reason: &str,
     resolution: Option<ApprovalDecision>,
     participant: Option<&ParticipantTag>,
+    expanded: bool,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
@@ -32,6 +33,7 @@ pub(super) fn render_approval_card_item(
         resolution,
         participant,
         false,
+        expanded,
         palette,
         locale,
     )
@@ -49,11 +51,23 @@ pub(super) fn render_approval_card_item_ex(
     resolution: Option<ApprovalDecision>,
     participant: Option<&ParticipantTag>,
     docked: bool,
+    expanded: bool,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
     let card = approval::render_approval_card(
-        app_state, id, tier, tool_name, target, preview, reason, resolution, docked, palette, locale,
+        app_state,
+        id,
+        tier,
+        tool_name,
+        target,
+        preview,
+        reason,
+        resolution,
+        docked,
+        expanded,
+        palette,
+        locale,
     );
     let Some(tag) = participant else {
         return card.into_any_element();

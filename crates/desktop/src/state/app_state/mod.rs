@@ -695,6 +695,7 @@ pub struct DesktopStore {
     pub file_tree_search: String,
     pub file_tree_search_mode: FileTreeSearchMode,
     pub file_tree_expanded_dirs: std::collections::HashSet<String>,
+    pub expanded_resolved_approvals: std::collections::HashSet<String>,
     pub file_tree_preview_path: Option<String>,
     pub file_tree_preview_content: Option<String>,
     pub diff_filter: String,

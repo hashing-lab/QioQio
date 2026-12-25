@@ -438,6 +438,7 @@ impl DesktopStore {
             file_tree_search: String::new(),
             file_tree_search_mode: FileTreeSearchMode::Name,
             file_tree_expanded_dirs: std::collections::HashSet::new(),
+            expanded_resolved_approvals: std::collections::HashSet::new(),
             file_tree_preview_path: None,
             file_tree_preview_content: None,
             diff_filter: String::new(),

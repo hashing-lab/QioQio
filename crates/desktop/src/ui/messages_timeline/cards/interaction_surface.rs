@@ -210,6 +210,7 @@ pub(crate) fn render_pending_dock(
                                     *resolution,
                                     participant.as_ref(),
                                     true,
+                                    true,
                                     palette,
                                     locale,
                                 )),

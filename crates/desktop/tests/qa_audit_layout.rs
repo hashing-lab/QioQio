@@ -366,6 +366,48 @@ fn qa_layout_approvals_drawer_and_user_bubble_width(cx: &mut gpui_kit::TestAppCo
     assert!(ui.exists(cx, "appr-target-local-hitl-with-target"));
     assert!(ui.exists(cx, "drw-h-target-local-hitl-with-target"));
 
+    // Resolved approval card defaults to a compact single-line row (<= 48px) and expands on click.
+    let b_resolved = ui.bounds(cx, "appr-resolved-local-hitl-empty-target");
+    assert!(
+        f32::from(b_resolved.size.height) <= 48.0,
+        "resolved approval should render as a compact single-line row, got h={:.1}",
+        f32::from(b_resolved.size.height),
+    );
+    ui.store_update(cx, |s| {
+        if let Some(tid) = s.active_thread_id.clone()
+            && let Some(items) = s.timelines.get_mut(&tid)
+        {
+            for item in items {
+                if let qioqio_desktop::domain::TimelineItem::ApprovalCard {
+                    id,
+                    resolution,
+                    ..
+                } = item
+                    && id == "local-hitl-with-target"
+                {
+                    *resolution = Some(qioqio_desktop::domain::ApprovalDecision::AllowOnce);
+                }
+            }
+        }
+    });
+    ui.render(cx);
+    ui.assert_absent(cx, "appr-target-local-hitl-with-target");
+    let b_resolved_with_target = ui.bounds(cx, "appr-resolved-local-hitl-with-target");
+    assert!(
+        f32::from(b_resolved_with_target.size.height) <= 48.0,
+        "resolved populated approval should collapse to a compact row, got h={:.1}",
+        f32::from(b_resolved_with_target.size.height),
+    );
+    ui.click(cx, "appr-resolved-toggle-local-hitl-with-target");
+    ui.render(cx);
+    assert!(
+        ui.exists(cx, "appr-target-local-hitl-with-target"),
+        "clicking compact resolved approval row must expand details"
+    );
+    ui.click(cx, "appr-resolved-toggle-local-hitl-with-target");
+    ui.render(cx);
+    ui.assert_absent(cx, "appr-target-local-hitl-with-target");
+
     // Closing the Approvals Drawer must keep the user bubble wide and well-proportioned.
     ui.store_update(cx, |s| {
         s.approvals_drawer_open = false;

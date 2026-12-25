@@ -455,6 +455,7 @@ pub fn render_messages_timeline(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let active_thread_id = store.active_thread_id.clone();
+    let expanded_resolved_approvals = store.expanded_resolved_approvals.clone();
     let active_room_config = store
         .active_thread()
         .and_then(|t| t.room_config.clone());
@@ -867,6 +868,7 @@ pub fn render_messages_timeline(
                                     project_root.as_deref(),
                                     research_source_count,
                                     last_completed_assistant_id.as_deref(),
+                                    &expanded_resolved_approvals,
                                     &highlighter,
                                     palette,
                                     locale,
@@ -1238,6 +1240,7 @@ fn render_timeline_item(
     project_root: Option<&str>,
     research_source_count: usize,
     report_cta_turn_id: Option<&str>,
+    expanded_resolved_approvals: &std::collections::HashSet<String>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1389,6 +1392,7 @@ fn render_timeline_item(
             &reason,
             resolution,
             participant.as_ref(),
+            expanded_resolved_approvals.contains(&id),
             palette,
             locale,
         )
