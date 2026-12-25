@@ -90,7 +90,7 @@ export function TasksDockTab({ dock, role }: TasksDockTabProps) {
   };
 
   return (
-    <div className="space-y-4 text-[var(--qio-font-xs)]">
+    <div className="space-y-4 text-[length:var(--qio-font-xs)]">
       {/* Tasks Section */}
       <section className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
