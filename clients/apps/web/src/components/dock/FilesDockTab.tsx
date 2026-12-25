@@ -130,7 +130,7 @@ function FilePreview({
             )}
           </div>
         ) : (
-          <span title={file.rel_path} className="min-w-0 truncate font-mono text-[var(--qio-font-micro)] text-[var(--qio-secondary)]">
+          <span title={file.rel_path} className="min-w-0 truncate font-mono text-[length:var(--qio-font-micro)] text-[var(--qio-secondary)]">
             {sourceLanguage}
           </span>
         )}
