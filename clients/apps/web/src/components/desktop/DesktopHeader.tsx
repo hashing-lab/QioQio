@@ -220,7 +220,7 @@ export function DesktopHeader({
         >
           <ShellIcon icon={Bell} />
           {pendingApprovalCount > 0 && (
-            <span className="font-mono text-[var(--qio-font-micro)] font-semibold">
+            <span className="font-mono text-[length:var(--qio-font-micro)] font-semibold">
               {pendingApprovalCount}
             </span>
           )}
@@ -257,7 +257,7 @@ export function DesktopHeader({
         >
           <ShellIcon icon={PanelRight} />
           {diffCount > 0 && (
-            <span className="font-mono text-[var(--qio-font-micro)] text-[var(--qio-accent)]">
+            <span className="font-mono text-[length:var(--qio-font-micro)] text-[var(--qio-accent)]">
               {diffCount}
             </span>
           )}
