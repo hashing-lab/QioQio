@@ -146,6 +146,11 @@ fn synthesize_response_from_chunks(
             LlmStreamChunk::TextDelta(t) => text.push_str(&t),
             LlmStreamChunk::ReasoningDelta(r) => reasoning.push_str(&r),
             LlmStreamChunk::ToolCallDelta { .. } => {}
+            LlmStreamChunk::Reset { .. } => {
+                text.clear();
+                reasoning.clear();
+                done_resp = None;
+            }
             LlmStreamChunk::Done(resp) => done_resp = Some(resp),
         }
     }

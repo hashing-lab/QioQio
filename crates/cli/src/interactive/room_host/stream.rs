@@ -46,7 +46,7 @@ pub(super) fn encode_model_update(
             }),
             false,
         )),
-        LlmStreamChunk::Done(_) => None,
+        LlmStreamChunk::Reset { .. } | LlmStreamChunk::Done(_) => None,
     }
 }
 

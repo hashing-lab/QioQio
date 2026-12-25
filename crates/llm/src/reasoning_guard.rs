@@ -1059,6 +1059,25 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                             return;
                         }
                     }
+                    Ok(LlmStreamChunk::Reset { reason }) => {
+                        if let Some(handle) = pending_supervisor_handle.take() {
+                            handle.abort();
+                        }
+                        pending_supervisor = None;
+                        phase = StreamOutputPhase::PureReasoning;
+                        acc = HeadTailAccumulator::new(acc_head_limit, acc_tail_limit);
+                        counter = ReasoningDeltaCounter::default();
+                        rep_detector = ReasoningRepetitionDetector::new(repetition_cfg);
+                        spin_detector = ReasoningSpinDetector::new(eff_cfg.spin, &request.messages);
+                        reasoning_started_at = None;
+                        frozen_obs = None;
+                        next_supervisor_check_chars = supervisor_cfg.first_check_chars(tier);
+                        supervisor_checks_done = 0;
+                        early_spin_checked = false;
+                        if tx.send(Ok(LlmStreamChunk::Reset { reason })).await.is_err() {
+                            return;
+                        }
+                    }
                     Ok(LlmStreamChunk::Done(resp)) => {
                         if let Some(handle) = pending_supervisor_handle.take() {
                             handle.abort();

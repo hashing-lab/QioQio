@@ -185,6 +185,10 @@ impl StreamPreviews {
                 }));
                 out
             }
+            LlmStreamChunk::Reset { reason } => {
+                self.requests.remove(request_id);
+                vec![ModelStreamUpdate::Reset { reason }]
+            }
             // The model stream for this request has completed: flush any trailing
             // buffered reasoning/text (especially non-whitespace CJK suffixes before
             // tool calls) after running full-context redaction on each remaining buffer.

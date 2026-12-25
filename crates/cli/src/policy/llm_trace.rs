@@ -347,6 +347,9 @@ impl LlmProvider for TracingLlmProvider {
                                 Some(start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
                         }
                     }
+                    Ok(LlmStreamChunk::Reset { .. }) => {
+                        sink.liveness().record_llm_delta();
+                    }
                     Ok(LlmStreamChunk::Done(resp)) => {
                         final_response = Some(LlmTraceResponse::from_response(resp));
                     }

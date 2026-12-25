@@ -197,7 +197,7 @@ pub(crate) fn write_model_update(
             "type": "tool_call_delta", "request_id": request, "attempt": attempt,
             "index": index, "call_id": call_id, "name": name,
         }),
-        LlmStreamChunk::Done(_) => return Ok(()),
+        LlmStreamChunk::Reset { .. } | LlmStreamChunk::Done(_) => return Ok(()),
     };
     write_line(&line)
 }

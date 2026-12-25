@@ -100,6 +100,17 @@ impl BridgeState {
                     self.emit(UiEvent::StreamingDelta(delta));
                 }
             }
+            ModelStreamUpdate::Reset { reason } => {
+                self.model_preview.tools.clear();
+                // Keep `suppress_until_idle = false` so the replacement retry/fallback
+                // attempt streams live into the cleared preview area.
+                if std::mem::take(&mut self.model_preview.emitted) {
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
+                if !reason.trim().is_empty() {
+                    self.emit_notice(crate::ui_core::protocol::NoticeLevel::Info, reason);
+                }
+            }
             ModelStreamUpdate::Discard => {
                 self.model_preview.tools.clear();
                 // A provider retry can reuse this request ID. After a visible

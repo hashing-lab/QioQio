@@ -19,7 +19,8 @@ pub use inference_override::{
 };
 pub use model_roles::{
     AcpTemplate, DriverKind, FailoverConfig, ModelDefaultsConfig, ReasoningSandwichConfig,
-    RoleBinding, ScenarioMetaConfig,
+    RefusalDetectorModeConfig, RefusalExhaustedActionConfig, RefusalFailoverConfig, RoleBinding,
+    ScenarioMetaConfig,
 };
 pub use plugins::{
     FinalSynthesisMode, M01ExactSearchConfig, M02ProgressiveSkillsConfig, M03DeferredToolsConfig,

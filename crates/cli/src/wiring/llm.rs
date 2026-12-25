@@ -6,9 +6,12 @@ use qioqio_core::LlmProvider;
 use qioqio_llm::{
     AnthropicEffortRelayMode, ContentPolicyFilterProvider, EndpointOverride, FailoverConfig,
     FailoverProviderPool, FailoverTarget, GenaiLlmProvider, GenaiProviderConfig, OutputCeiling,
-    OutputCeilingPolicy, PrefixStabilityGuard, RateLimitTracker,
+    OutputCeilingPolicy, PrefixStabilityGuard, RateLimitTracker, RefusalDetectorMode,
+    RefusalExhaustedAction, RefusalPolicyConfig,
 };
-use qioqio_profiles::{ProfileConfig, QioqioHome};
+use qioqio_profiles::{
+    ProfileConfig, QioqioHome, RefusalDetectorModeConfig, RefusalExhaustedActionConfig,
+};
 
 use crate::auth::{ResolvedAuth, canonical_provider_name, is_known_genai_adapter};
 use crate::auth::scanner::ScannerEnv;
@@ -255,42 +258,188 @@ fn output_ceiling_with_context(context_window: Option<u64>, persist: bool) -> Ou
 
 pub(crate) type RoleLlmWithGuard = (Arc<dyn LlmProvider>, Option<Arc<PrefixStabilityGuard>>);
 
+pub(crate) fn resolve_refusal_policy_with(
+    profile: &ProfileConfig,
+    get_env: &impl Fn(&str) -> Option<String>,
+    inherit_profile_classifier_model: bool,
+) -> RefusalPolicyConfig {
+    let cfg = &profile.model.failover.refusal;
+    let mut policy = RefusalPolicyConfig {
+        enabled: cfg.enabled,
+        detector_mode: match cfg.detector_mode {
+            RefusalDetectorModeConfig::Off => RefusalDetectorMode::Off,
+            RefusalDetectorModeConfig::HardOnly => RefusalDetectorMode::HardOnly,
+            RefusalDetectorModeConfig::HeuristicOnly => RefusalDetectorMode::HeuristicOnly,
+            RefusalDetectorModeConfig::JudgeOnly => RefusalDetectorMode::JudgeOnly,
+            RefusalDetectorModeConfig::Hybrid => RefusalDetectorMode::Hybrid,
+        },
+        same_model_retries: cfg.same_model_retries,
+        retry_hard_refusal: cfg.retry_hard_refusal,
+        retry_temperature_bump: cfg.retry_temperature_bump,
+        max_candidate_chars: cfg.max_candidate_chars,
+        min_judge_confidence: cfg.min_judge_confidence,
+        judge_timeout_secs: cfg.judge_timeout_secs,
+        judge_max_tokens: cfg.judge_max_tokens,
+        judge_model: cfg
+            .judge_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                inherit_profile_classifier_model
+                    .then(|| {
+                        profile
+                            .model
+                            .classifier_model
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .flatten()
+            }),
+        detect_empty_stop: cfg.detect_empty_stop,
+        on_exhausted: match cfg.on_exhausted {
+            RefusalExhaustedActionConfig::ReturnLast => RefusalExhaustedAction::ReturnLast,
+            RefusalExhaustedActionConfig::Error => RefusalExhaustedAction::Error,
+        },
+        extra_signal_cues: cfg.extra_signal_cues.clone(),
+    };
+
+    if let Some(raw) = get_env("QIOQIO_LLM_REFUSAL_FALLBACK") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => policy.enabled = false,
+            "1" | "true" | "yes" | "on" => policy.enabled = true,
+            _ => {}
+        }
+    }
+    if let Some(raw) = get_env("QIOQIO_LLM_REFUSAL_DETECTOR_MODE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => policy.detector_mode = RefusalDetectorMode::Off,
+            "hard_only" | "hard" => policy.detector_mode = RefusalDetectorMode::HardOnly,
+            "heuristic_only" | "heuristic" => {
+                policy.detector_mode = RefusalDetectorMode::HeuristicOnly;
+            }
+            "judge_only" | "judge" => policy.detector_mode = RefusalDetectorMode::JudgeOnly,
+            "hybrid" => policy.detector_mode = RefusalDetectorMode::Hybrid,
+            _ => {}
+        }
+    }
+    if let Some(v) = get_env("QIOQIO_LLM_REFUSAL_SAME_MODEL_RETRIES")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+    {
+        policy.same_model_retries = v;
+    }
+    if let Some(raw) = get_env("QIOQIO_LLM_REFUSAL_RETRY_HARD") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => policy.retry_hard_refusal = false,
+            "1" | "true" | "yes" | "on" => policy.retry_hard_refusal = true,
+            _ => {}
+        }
+    }
+    if let Some(raw) = get_env("QIOQIO_LLM_REFUSAL_ON_EXHAUSTED") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "return_last" | "return_original" | "passthrough" => {
+                policy.on_exhausted = RefusalExhaustedAction::ReturnLast;
+            }
+            "error" | "fail" => policy.on_exhausted = RefusalExhaustedAction::Error,
+            _ => {}
+        }
+    }
+    if let Some(v) = get_env("QIOQIO_LLM_REFUSAL_MAX_CHARS")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+    {
+        policy.max_candidate_chars = v;
+    }
+    if let Some(v) = get_env("QIOQIO_LLM_REFUSAL_MIN_CONFIDENCE")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        policy.min_judge_confidence = v;
+    }
+    if let Some(raw) = get_env("QIOQIO_LLM_REFUSAL_JUDGE_MODEL") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            policy.judge_model = Some(trimmed.to_owned());
+        }
+    }
+    policy
+}
+
+struct RefusalWiring {
+    policy: RefusalPolicyConfig,
+    judge: Option<Arc<dyn LlmProvider>>,
+    fallback_targets: Vec<FailoverTarget>,
+}
+
 fn wrap_with_failover(
     profile: &ProfileConfig,
     pool_name: String,
     primary: Arc<dyn LlmProvider>,
     fallbacks: Vec<FailoverTarget>,
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    refusal: Option<RefusalWiring>,
 ) -> Result<RoleLlmWithGuard> {
-    let provider = if fallbacks.is_empty() && rate_limit_tracker.is_none() {
+    let refusal_active = refusal
+        .as_ref()
+        .is_some_and(|r| r.policy.is_active());
+    let has_refusal_extras = refusal
+        .as_ref()
+        .is_some_and(|r| !r.fallback_targets.is_empty());
+    let has_multi_target_or_tracker = !fallbacks.is_empty() || rate_limit_tracker.is_some();
+    let provider = if !has_multi_target_or_tracker && !has_refusal_extras && !refusal_active {
         primary
     } else {
         let targets = std::iter::once(FailoverTarget::new(primary))
             .chain(fallbacks)
             .collect();
-        let rl_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(3);
-        let rl_initial_ms: u64 = std::env::var("QIOQIO_LLM_429_BACKOFF_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(if cfg!(test) { 10 } else { 1_500 });
+        let cooldown = if has_multi_target_or_tracker {
+            std::time::Duration::from_secs(profile.model.failover.cooldown_secs)
+        } else {
+            // Single-provider pool created solely for refusal retry has no alternate node
+            // to fail over to on transport errors, so it must never lock itself out.
+            std::time::Duration::ZERO
+        };
         let mut pool = FailoverProviderPool::new(
             pool_name,
             targets,
             FailoverConfig {
-                cooldown: std::time::Duration::from_secs(profile.model.failover.cooldown_secs),
+                cooldown,
                 fail_over_on_all_model_errors: false,
             },
-        )?
-        .with_rate_limit_backoff(
-            rl_retries,
-            std::time::Duration::from_millis(rl_initial_ms),
-            std::time::Duration::from_secs(if cfg!(test) { 1 } else { 12 }),
-        );
+        )?;
+        // Preserve existing 429-backoff activation scope so single-provider interactive
+        // sessions without fallbacks still surface 429s directly to session self-heal.
+        if has_multi_target_or_tracker {
+            let rl_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(3);
+            let rl_initial_ms: u64 = std::env::var("QIOQIO_LLM_429_BACKOFF_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(if cfg!(test) { 10 } else { 1_500 });
+            pool = pool.with_rate_limit_backoff(
+                rl_retries,
+                std::time::Duration::from_millis(rl_initial_ms),
+                std::time::Duration::from_secs(if cfg!(test) { 1 } else { 12 }),
+            );
+        }
         if let Some(tracker) = rate_limit_tracker {
             pool = pool.with_rate_limit_tracker(tracker);
+        }
+        if let Some(refusal) = refusal
+            && refusal.policy.is_active()
+        {
+            pool = pool.with_refusal_policy(refusal.policy);
+            if let Some(judge) = refusal.judge {
+                pool = pool.with_refusal_judge(judge);
+            }
+            if !refusal.fallback_targets.is_empty() {
+                pool = pool.with_refusal_fallback_targets(refusal.fallback_targets);
+            }
         }
         Arc::new(pool)
     };
@@ -399,13 +548,74 @@ fn build_live_pool(
                 .with_context(|| format!("invalid fallback model '{selector}'"))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut refusal_policy = resolve_refusal_policy_with(profile, &get_env, true);
+    let refusal_fallbacks = profile
+        .model
+        .failover
+        .refusal
+        .fallback_models
+        .iter()
+        .map(|selector| {
+            live_failover_target(profile, &primary, selector, &get_env, home, scanner_env)
+                .with_context(|| format!("invalid refusal fallback model '{selector}'"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let refusal_judge = if refusal_policy.is_active() {
+        resolve_live_refusal_judge(
+            profile,
+            &primary,
+            &mut refusal_policy,
+            &get_env,
+            home,
+            scanner_env,
+            rate_limit_tracker.clone(),
+        )
+    } else {
+        None
+    };
     wrap_with_failover(
         profile,
         format!("{}-pool", profile.model.provider),
         primary,
         fallbacks,
         rate_limit_tracker,
+        Some(RefusalWiring {
+            policy: refusal_policy,
+            judge: refusal_judge,
+            fallback_targets: refusal_fallbacks,
+        }),
     )
+}
+
+fn resolve_live_refusal_judge(
+    profile: &ProfileConfig,
+    primary: &Arc<dyn LlmProvider>,
+    policy: &mut RefusalPolicyConfig,
+    get_env: &impl Fn(&str) -> Option<String>,
+    home: Option<&Path>,
+    scanner_env: Option<&ScannerEnv>,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+) -> Option<Arc<dyn LlmProvider>> {
+    if let Some(judge_chain) = super::llm_chain::resolve_refusal_judge_env_llm_chain_with(get_env)
+        .or_else(|| super::llm_chain::resolve_supervisor_env_llm_chain_with(get_env))
+        && let Ok(pool) = super::llm_chain::build_unguarded_env_pool_without_refusal(
+            profile,
+            &judge_chain,
+            rate_limit_tracker,
+        )
+    {
+        return Some(pool);
+    }
+    let selector = policy.judge_model.clone()?;
+    if let Ok(target) =
+        live_failover_target(profile, primary, &selector, get_env, home, scanner_env)
+    {
+        if let Some(model_override) = target.model_override {
+            policy.judge_model = Some(model_override);
+        }
+        return Some(target.provider);
+    }
+    Some(Arc::clone(primary))
 }
 
 fn build_live_llm_provider_with_guard(
@@ -438,12 +648,29 @@ pub(crate) fn build_llm_for_role_with_guard_and_tracker(
             .iter()
             .map(|model| FailoverTarget::new(primary.clone()).with_model_override(model.clone()))
             .collect();
+        let refusal_fallbacks = profile
+            .model
+            .failover
+            .refusal
+            .fallback_models
+            .iter()
+            .map(|model| FailoverTarget::new(primary.clone()).with_model_override(model.clone()))
+            .collect();
+        // In mock-script runs we never attach an implicit judge (which would steal scripted
+        // responses); Hybrid falls back to the conservative two-factor refusal heuristic.
+        let refusal_policy =
+            resolve_refusal_policy_with(profile, &|var| std::env::var(var).ok(), false);
         return wrap_with_failover(
             profile,
             format!("mock-{role}-pool"),
             primary,
             fallbacks,
             rate_limit_tracker,
+            Some(RefusalWiring {
+                policy: refusal_policy,
+                judge: None,
+                fallback_targets: refusal_fallbacks,
+            }),
         );
     }
     build_live_llm_provider_with_guard(profile, rate_limit_tracker)
@@ -811,5 +1038,35 @@ mod tests {
             bodies[3]["output_config"]["effort"], "low",
             "urgent salvage Minimal effort must bypass min_reasoning_effort floor and emit low"
         );
+    }
+
+    #[test]
+    fn refusal_policy_resolves_profile_defaults_and_env_overrides() {
+        let profile = ProfileConfig::default();
+        let policy = resolve_refusal_policy_with(&profile, &|_| None, true);
+        assert!(policy.enabled);
+        assert_eq!(policy.detector_mode, RefusalDetectorMode::Hybrid);
+        assert_eq!(policy.same_model_retries, 1);
+        assert_eq!(policy.on_exhausted, RefusalExhaustedAction::ReturnLast);
+        assert_eq!(
+            policy.judge_model.as_deref(),
+            profile.model.classifier_model.as_deref()
+        );
+
+        let env_policy = resolve_refusal_policy_with(
+            &profile,
+            &|k| match k {
+                "QIOQIO_LLM_REFUSAL_DETECTOR_MODE" => Some("judge_only".to_owned()),
+                "QIOQIO_LLM_REFUSAL_SAME_MODEL_RETRIES" => Some("2".to_owned()),
+                "QIOQIO_LLM_REFUSAL_ON_EXHAUSTED" => Some("error".to_owned()),
+                "QIOQIO_LLM_REFUSAL_JUDGE_MODEL" => Some("openai/gpt-4.1-mini".to_owned()),
+                _ => None,
+            },
+            false,
+        );
+        assert_eq!(env_policy.detector_mode, RefusalDetectorMode::JudgeOnly);
+        assert_eq!(env_policy.same_model_retries, 2);
+        assert_eq!(env_policy.on_exhausted, RefusalExhaustedAction::Error);
+        assert_eq!(env_policy.judge_model.as_deref(), Some("openai/gpt-4.1-mini"));
     }
 }

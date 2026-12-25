@@ -307,6 +307,9 @@ pub struct FailoverTarget {
     pub provider: Arc<dyn LlmProvider>,
     pub model_override: Option<String>,
     pub cooldown_key: Option<String>,
+    /// Logical `(endpoint, model)` identity excluding API key, used by refusal degradation to
+    /// skip sibling API keys of the same refusing model and jump straight to the next model.
+    pub model_group_key: Option<String>,
 }
 
 impl FailoverTarget {
@@ -315,6 +318,7 @@ impl FailoverTarget {
             provider,
             model_override: None,
             cooldown_key: None,
+            model_group_key: None,
         }
     }
 
@@ -328,6 +332,32 @@ impl FailoverTarget {
     pub fn with_cooldown_key(mut self, key: impl Into<String>) -> Self {
         self.cooldown_key = Some(key.into());
         self
+    }
+
+    /// Attaches a logical model-group identifier (excluding API key) so refusal degradation
+    /// skips sibling keys pointing at the exact same model.
+    pub fn with_model_group_key(mut self, key: impl Into<String>) -> Self {
+        self.model_group_key = Some(key.into());
+        self
+    }
+
+    pub(crate) fn resolved_model_group_key(&self, request_model: &str) -> String {
+        if let Some(key) = self.model_group_key.as_deref()
+            && !key.trim().is_empty()
+        {
+            return key.to_owned();
+        }
+        format!(
+            "{}::{}",
+            self.provider.provider_id(),
+            self.model_override.as_deref().unwrap_or(request_model)
+        )
+    }
+
+    pub(crate) fn display_model(&self, request_model: &str) -> String {
+        self.model_override
+            .clone()
+            .unwrap_or_else(|| request_model.to_owned())
     }
 }
 
@@ -347,6 +377,12 @@ impl Default for FailoverConfig {
     }
 }
 
+fn has_policy_error_tag(msg: &str) -> bool {
+    msg.contains(crate::error::POLICY_ERROR_TAG)
+        || msg.contains(crate::error::SOFT_REFUSAL_ERROR_TAG)
+        || msg.contains(crate::error::REFUSAL_EXHAUSTED_TAG)
+}
+
 /// Classifies whether an error represents a transient provider/transport failure eligible
 /// for failover and cooldown.
 pub fn is_transient_error(err: &CoreError) -> bool {
@@ -360,7 +396,7 @@ pub fn is_transient_error(err: &CoreError) -> bool {
         CoreError::Model(msg) => {
             if msg.contains("[permanent:")
                 || msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX)
-                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || has_policy_error_tag(msg)
                 || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
             {
                 return false;
@@ -418,7 +454,7 @@ pub fn is_tier_rejection_error(err: &CoreError) -> bool {
         CoreError::Model(msg) => {
             if msg.contains("[permanent:")
                 || msg.contains("[transient:")
-                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || has_policy_error_tag(msg)
                 || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
             {
                 return false;
@@ -440,7 +476,7 @@ pub fn is_hard_auth_or_quota_tier_error(err: &CoreError) -> bool {
         CoreError::Model(msg) => {
             if msg.contains("[permanent:")
                 || msg.contains("[transient:")
-                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || has_policy_error_tag(msg)
                 || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
             {
                 return false;
@@ -462,12 +498,21 @@ pub fn is_hard_auth_or_quota_tier_error(err: &CoreError) -> bool {
 const MIN_HARD_TIER_REJECTION_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_HARD_TIER_REJECTION_COOLDOWN: Duration = Duration::from_secs(900);
 
-/// Classifies whether an error is a content-policy / sensitive-word / moderation rejection.
-/// Like output-ceiling rejections, it is a prompt-payload problem, not a node failure: the
-/// pool must not cool the provider down or fail over because of it.
+/// Classifies whether an error is a content-policy / sensitive-word / refusal rejection.
+/// Like output-ceiling rejections, it is a prompt-payload/policy problem, not a node outage:
+/// the pool must never cool the provider down globally because of it.
 pub fn is_content_policy_error(err: &CoreError) -> bool {
     match err {
-        CoreError::Model(msg) => msg.contains(crate::error::POLICY_ERROR_TAG),
+        CoreError::Model(msg) => has_policy_error_tag(msg),
+        _ => false,
+    }
+}
+
+/// Classifies whether an error indicates that refusal retry and cross-model degradation
+/// exhausted all eligible candidates.
+pub fn is_refusal_exhausted_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Model(msg) => msg.contains(crate::error::REFUSAL_EXHAUSTED_TAG),
         _ => false,
     }
 }
@@ -478,7 +523,7 @@ pub fn is_rate_limit_error(err: &CoreError) -> bool {
         CoreError::Model(msg) => {
             if msg.contains("[permanent:")
                 || msg.contains(crate::error::TIER_REJECTION_TAG_PREFIX)
-                || msg.contains(crate::error::POLICY_ERROR_TAG)
+                || has_policy_error_tag(msg)
                 || msg.contains(crate::output_ceiling::OUTPUT_CEILING_ERROR_TAG)
             {
                 return false;
@@ -636,28 +681,33 @@ impl RateLimitTracker {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct TierHealthState {
-    cooldown_until: Option<Instant>,
-    last_failure_at: Option<Instant>,
-    consecutive_failures: u32,
+pub(crate) struct TierHealthState {
+    pub(crate) cooldown_until: Option<Instant>,
+    pub(crate) last_failure_at: Option<Instant>,
+    pub(crate) consecutive_failures: u32,
 }
 
 /// Priority-ordered multi-provider failover pool with per-provider cooldown tracking,
-/// configurable consecutive-failure breaker threshold, automatic half-open recovery, and
-/// opt-in cross-process fail-open key cooldown persistence.
+/// configurable consecutive-failure breaker threshold, automatic half-open recovery,
+/// opt-in cross-process fail-open key cooldown persistence, and opt-in refusal retry &
+/// cross-model degradation.
 pub struct FailoverProviderPool {
-    pool_id: String,
-    targets: Vec<FailoverTarget>,
-    config: FailoverConfig,
-    breaker_threshold: u32,
-    fail_over_on_tier_rejection: bool,
-    fail_open_on_all_cooldown: bool,
-    rate_limit_max_retries: u32,
-    rate_limit_initial_backoff: Duration,
-    rate_limit_max_backoff: Duration,
-    tier_states: Mutex<Vec<TierHealthState>>,
-    rate_limit_tracker: Arc<RateLimitTracker>,
-    cooldown_store: Option<Arc<KeyCooldownStore>>,
+    pub(crate) pool_id: String,
+    pub(crate) targets: Arc<Vec<FailoverTarget>>,
+    pub(crate) config: FailoverConfig,
+    pub(crate) breaker_threshold: u32,
+    pub(crate) fail_over_on_tier_rejection: bool,
+    pub(crate) fail_open_on_all_cooldown: bool,
+    pub(crate) rate_limit_max_retries: u32,
+    pub(crate) rate_limit_initial_backoff: Duration,
+    pub(crate) rate_limit_max_backoff: Duration,
+    pub(crate) tier_states: Arc<Mutex<Vec<TierHealthState>>>,
+    pub(crate) rate_limit_tracker: Arc<RateLimitTracker>,
+    pub(crate) cooldown_store: Option<Arc<KeyCooldownStore>>,
+    pub(crate) refusal_policy: Option<crate::refusal::RefusalPolicyConfig>,
+    pub(crate) refusal_judge: Option<Arc<dyn LlmProvider>>,
+    pub(crate) refusal_fallback_targets: Arc<Vec<FailoverTarget>>,
+    pub(crate) refusal_metrics: Arc<crate::refusal::RefusalFallbackMetrics>,
 }
 
 impl FailoverProviderPool {
@@ -674,7 +724,7 @@ impl FailoverProviderPool {
         let len = targets.len();
         Ok(Self {
             pool_id: pool_id.into(),
-            targets,
+            targets: Arc::new(targets),
             config,
             breaker_threshold: 1,
             fail_over_on_tier_rejection: false,
@@ -682,9 +732,13 @@ impl FailoverProviderPool {
             rate_limit_max_retries: 0,
             rate_limit_initial_backoff: Duration::from_millis(1_500),
             rate_limit_max_backoff: Duration::from_secs(12),
-            tier_states: Mutex::new(vec![TierHealthState::default(); len]),
+            tier_states: Arc::new(Mutex::new(vec![TierHealthState::default(); len])),
             rate_limit_tracker: Arc::new(RateLimitTracker::new()),
             cooldown_store: None,
+            refusal_policy: None,
+            refusal_judge: None,
+            refusal_fallback_targets: Arc::new(Vec::new()),
+            refusal_metrics: Arc::new(crate::refusal::RefusalFallbackMetrics::new()),
         })
     }
 
@@ -746,7 +800,7 @@ impl FailoverProviderPool {
         self
     }
 
-    fn rate_limit_backoff_for(&self, retry_attempt: u32) -> Duration {
+    pub(crate) fn rate_limit_backoff_for(&self, retry_attempt: u32) -> Duration {
         if self.rate_limit_initial_backoff.is_zero() {
             return Duration::ZERO;
         }
@@ -768,6 +822,39 @@ impl FailoverProviderPool {
         Arc::clone(&self.rate_limit_tracker)
     }
 
+    /// Enables refusal detection, same-model retry, and cross-model degradation on this pool.
+    ///
+    /// Refusal recovery is stateless across requests and never cools down healthy nodes.
+    pub fn with_refusal_policy(mut self, policy: crate::refusal::RefusalPolicyConfig) -> Self {
+        self.refusal_policy = Some(policy);
+        self
+    }
+
+    /// Attaches a dedicated non-recursive AI Judge provider used for soft-refusal verification.
+    pub fn with_refusal_judge(mut self, judge: Arc<dyn LlmProvider>) -> Self {
+        self.refusal_judge = Some(judge);
+        self
+    }
+
+    /// Configures dedicated refusal-only fallback targets tried first when a model refuses
+    /// (before falling back to remaining distinct-model targets in the main failover pool).
+    pub fn with_refusal_fallback_targets(mut self, targets: Vec<FailoverTarget>) -> Self {
+        self.refusal_fallback_targets = Arc::new(targets);
+        self
+    }
+
+    /// Returns a handle to the atomic refusal-recovery telemetry counters for this pool.
+    pub fn refusal_metrics(&self) -> Arc<crate::refusal::RefusalFallbackMetrics> {
+        Arc::clone(&self.refusal_metrics)
+    }
+
+    pub(crate) fn active_refusal_policy(&self) -> Option<&crate::refusal::RefusalPolicyConfig> {
+        if crate::refusal::is_refusal_check_suppressed() {
+            return None;
+        }
+        self.refusal_policy.as_ref().filter(|p| p.is_active())
+    }
+
     pub fn config(&self) -> FailoverConfig {
         self.config
     }
@@ -780,7 +867,7 @@ impl FailoverProviderPool {
         &self.targets
     }
 
-    fn cooldown_key_for(&self, index: usize) -> Option<String> {
+    pub(crate) fn cooldown_key_for(&self, index: usize) -> Option<String> {
         let target = self.targets.get(index)?;
         Some(target.cooldown_key.clone().unwrap_or_else(|| {
             key_cooldown_fingerprint(
@@ -828,7 +915,7 @@ impl FailoverProviderPool {
             .unwrap_or(0)
     }
 
-    fn candidate_indices(&self) -> CoreResult<Vec<usize>> {
+    pub(crate) fn candidate_indices(&self) -> CoreResult<Vec<usize>> {
         let persisted = self
             .cooldown_store
             .as_ref()
@@ -899,7 +986,7 @@ impl FailoverProviderPool {
         Ok(candidates)
     }
 
-    fn record_success(&self, idx: usize) {
+    pub(crate) fn record_success(&self, idx: usize) {
         if let Ok(mut guard) = self.tier_states.lock()
             && let Some(slot) = guard.get_mut(idx)
         {
@@ -913,7 +1000,7 @@ impl FailoverProviderPool {
         }
     }
 
-    fn effective_failure_cooldown(&self, hard_tier_rejection: bool) -> Duration {
+    pub(crate) fn effective_failure_cooldown(&self, hard_tier_rejection: bool) -> Duration {
         if self.config.cooldown.is_zero() {
             return Duration::ZERO;
         }
@@ -928,7 +1015,7 @@ impl FailoverProviderPool {
         }
     }
 
-    fn record_failure(&self, idx: usize, hard_tier_rejection: bool) {
+    pub(crate) fn record_failure(&self, idx: usize, hard_tier_rejection: bool) {
         let mut tripped_cooldown: Option<Duration> = None;
         if let Ok(mut guard) = self.tier_states.lock()
             && let Some(slot) = guard.get_mut(idx)
@@ -955,7 +1042,7 @@ impl FailoverProviderPool {
         }
     }
 
-    fn should_failover(&self, err: &CoreError) -> bool {
+    pub(crate) fn should_failover(&self, err: &CoreError) -> bool {
         if is_control_or_non_model_error(err)
             || is_output_ceiling_error(err)
             || is_content_policy_error(err)
@@ -971,7 +1058,7 @@ impl FailoverProviderPool {
         self.config.fail_over_on_all_model_errors && matches!(err, CoreError::Model(_))
     }
 
-    fn prepare_request(request: &LlmRequest, target: &FailoverTarget) -> LlmRequest {
+    pub(crate) fn prepare_request(request: &LlmRequest, target: &FailoverTarget) -> LlmRequest {
         let mut req = request.clone();
         if let Some(model_override) = &target.model_override {
             req.model = model_override.clone();
@@ -987,6 +1074,9 @@ impl LlmProvider for FailoverProviderPool {
     }
 
     async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+        if let Some(policy) = self.active_refusal_policy().cloned() {
+            return self.complete_with_refusal_recovery(request, policy).await;
+        }
         let mut last_failures = Vec::new();
         for retry_attempt in 0..=self.rate_limit_max_retries {
             let candidates = self.candidate_indices()?;
@@ -1071,6 +1161,9 @@ impl LlmProvider for FailoverProviderPool {
     }
 
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
+        if let Some(policy) = self.active_refusal_policy().cloned() {
+            return self.stream_with_refusal_recovery(request, policy).await;
+        }
         let mut last_failures = Vec::new();
         for retry_attempt in 0..=self.rate_limit_max_retries {
             let candidates = self.candidate_indices()?;

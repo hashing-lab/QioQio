@@ -599,6 +599,39 @@ pub fn resolve_deep_replan_env_llm_chain() -> Option<EnvLlmChainSpec> {
 /// `URL`/`KEY`/`PROTOCOL` from `QIOQIO_LLM_*`) as well as full cross-provider overrides,
 /// cascading cleanly into the primary failover chain.
 /// Returns `None` when no `QIOQIO_SUPERVISOR_LLM_*` tier is configured.
+/// Resolves a dedicated refusal-judge LLM chain from `QIOQIO_REFUSAL_JUDGE_LLM_*`
+/// environment variables (inheriting unspecified fields from `QIOQIO_LLM_*`).
+pub fn resolve_refusal_judge_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let base = resolve_env_llm_chain_with(&get_env);
+    resolve_override_env_llm_chain_with(
+        &get_env,
+        "QIOQIO_REFUSAL_JUDGE_LLM",
+        "refusal-judge-primary",
+        "refusal-judge-fallback",
+        "refusal-judge-last-resort",
+        base.as_ref(),
+        true,
+    )
+}
+
+/// Resolves optional dedicated refusal-fallback endpoints from `QIOQIO_LLM_REFUSAL_FALLBACK_*`.
+pub fn resolve_refusal_fallback_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let base = resolve_env_llm_chain_with(&get_env);
+    resolve_override_env_llm_chain_with(
+        &get_env,
+        "QIOQIO_LLM_REFUSAL_FALLBACK",
+        "refusal-fallback-primary",
+        "refusal-fallback-secondary",
+        "refusal-fallback-last-resort",
+        base.as_ref(),
+        false,
+    )
+}
+
 pub fn resolve_supervisor_env_llm_chain_with(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Option<EnvLlmChainSpec> {
@@ -1033,6 +1066,8 @@ pub fn collect_env_llm_chain_secrets_with(
         "QIOQIO_RADIX_ADVISOR",
         "QIOQIO_RADIX_MAPPER_LLM",
         "QIOQIO_RADIX_MAPPER",
+        "QIOQIO_REFUSAL_JUDGE_LLM",
+        "QIOQIO_LLM_REFUSAL_FALLBACK",
         "TSEC_ELITE_LLM",
         "TSEC_FAST_LLM",
     ] {
@@ -1060,12 +1095,11 @@ fn shared_pool_cache() -> &'static CachedEnvPool {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn build_fresh_env_pool(
+fn build_env_targets(
     profile: &ProfileConfig,
     spec: &EnvLlmChainSpec,
-    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
-) -> Result<Arc<FailoverProviderPool>> {
-    let persist = !cfg!(test);
+    persist: bool,
+) -> Result<Vec<FailoverTarget>> {
     let cache_hint = (profile.model.cache_mode != qioqio_core::CacheMode::Off).then_some(
         qioqio_core::CacheHint {
             mode: profile.model.cache_mode,
@@ -1079,6 +1113,7 @@ fn build_fresh_env_pool(
         let normalized_url = normalize_v1_base_url(&tier.url);
         let cooldown_fp =
             key_cooldown_fingerprint(&normalized_url, &tier.model, tier.api_key.as_deref());
+        let model_group = format!("{normalized_url}::{adapter}::{}", tier.model);
         let mut ep = EndpointOverride::new()
             .with_base_url(normalized_url)
             .with_adapter_kind(adapter)
@@ -1107,9 +1142,38 @@ fn build_fresh_env_pool(
         targets.push(
             FailoverTarget::new(provider)
                 .with_model_override(qualified)
-                .with_cooldown_key(cooldown_fp),
+                .with_cooldown_key(cooldown_fp)
+                .with_model_group_key(model_group),
         );
     }
+    Ok(targets)
+}
+
+pub(crate) fn build_unguarded_env_pool_without_refusal(
+    profile: &ProfileConfig,
+    spec: &EnvLlmChainSpec,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+) -> Result<Arc<dyn LlmProvider>> {
+    let pool = build_fresh_env_pool_inner(profile, spec, rate_limit_tracker, false)?;
+    Ok(pool)
+}
+
+fn build_fresh_env_pool(
+    profile: &ProfileConfig,
+    spec: &EnvLlmChainSpec,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+) -> Result<Arc<FailoverProviderPool>> {
+    build_fresh_env_pool_inner(profile, spec, rate_limit_tracker, true)
+}
+
+fn build_fresh_env_pool_inner(
+    profile: &ProfileConfig,
+    spec: &EnvLlmChainSpec,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    attach_refusal: bool,
+) -> Result<Arc<FailoverProviderPool>> {
+    let persist = !cfg!(test);
+    let targets = build_env_targets(profile, spec, persist)?;
 
     let rl_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
         .ok()
@@ -1134,11 +1198,41 @@ fn build_fresh_env_pool(
         Duration::from_millis(rl_initial_ms),
         Duration::from_secs(if cfg!(test) { 1 } else { 12 }),
     );
-    if let Some(tracker) = rate_limit_tracker {
+    if let Some(tracker) = rate_limit_tracker.clone() {
         pool = pool.with_rate_limit_tracker(tracker);
     }
     if let Some(cooldown_file) = &spec.key_cooldown_file {
         pool = pool.with_key_cooldown_store(Arc::new(KeyCooldownStore::new(cooldown_file)));
+    }
+    if attach_refusal {
+        let get_env = |var: &str| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(var).ok()
+            }
+        };
+        let refusal_policy =
+            super::llm::resolve_refusal_policy_with(profile, &get_env, false);
+        if refusal_policy.is_active() {
+            pool = pool.with_refusal_policy(refusal_policy);
+            if let Some(judge_chain) = resolve_refusal_judge_env_llm_chain_with(get_env)
+                .or_else(|| resolve_supervisor_env_llm_chain_with(get_env))
+                && let Ok(judge_pool) = build_unguarded_env_pool_without_refusal(
+                    profile,
+                    &judge_chain,
+                    rate_limit_tracker.clone(),
+                )
+            {
+                pool = pool.with_refusal_judge(judge_pool);
+            }
+            if let Some(extra_chain) = resolve_refusal_fallback_env_llm_chain_with(get_env)
+                && let Ok(extra_targets) = build_env_targets(profile, &extra_chain, persist)
+                && !extra_targets.is_empty()
+            {
+                pool = pool.with_refusal_fallback_targets(extra_targets);
+            }
+        }
     }
     Ok(Arc::new(pool))
 }

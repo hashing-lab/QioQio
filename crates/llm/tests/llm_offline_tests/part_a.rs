@@ -381,6 +381,12 @@ async fn genai_provider_openai_complete_and_stream_offline_http() {
             LlmStreamChunk::ToolCallDelta {
                 arguments_delta, ..
             } => args_accum.push_str(&arguments_delta),
+            LlmStreamChunk::Reset { .. } => {
+                text.clear();
+                reasoning.clear();
+                args_accum.clear();
+                done_resp = None;
+            }
             LlmStreamChunk::Done(resp) => done_resp = Some(resp),
         }
     }

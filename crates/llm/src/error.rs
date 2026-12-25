@@ -27,6 +27,13 @@ fn extract_http_status_code(err: &genai::Error) -> Option<u16> {
 /// healthy, so the failover pool must not cool it down.
 pub const POLICY_ERROR_TAG: &str = "[policy:content_filter]";
 
+/// Marker prefix for natural-language soft refusals classified on an HTTP-200 completion.
+pub const SOFT_REFUSAL_ERROR_TAG: &str = "[policy:soft_refusal]";
+
+/// Marker prefix emitted when refusal retry and cross-model degradation exhaust every
+/// eligible candidate without obtaining a non-refusal completion.
+pub const REFUSAL_EXHAUSTED_TAG: &str = "[policy:refusal_exhausted]";
+
 /// Marker prefix for single-tier auth, balance/quota, or model-capability rejections
 /// (e.g. HTTP 401/402/403 or provider-specific thinking parameter 400). These failures are
 /// tied to a specific tier's credentials/model rather than the user prompt, so multi-tier

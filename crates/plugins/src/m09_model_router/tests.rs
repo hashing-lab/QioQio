@@ -433,3 +433,74 @@ async fn m09_execute_effort_honored_without_manual_routes_mutation() {
     assert_eq!(reqs[0].reasoning_effort, Some(ReasoningEffort::High));
     assert_eq!(reqs[1].reasoning_effort, Some(ReasoningEffort::Low));
 }
+
+#[tokio::test]
+async fn m09_does_not_retry_or_cooldown_on_policy_refusal_errors() {
+    let cfg = ModelRouterConfig {
+        global_fallbacks: vec!["backup-model".to_owned()],
+        ..Default::default()
+    };
+    let plugin = Arc::new(ModelRouterPlugin::new(cfg));
+    let mut reg = ToolRegistry::new();
+    let pm = Arc::new(PluginManager::new(2));
+    pm.mount(plugin.clone(), &mut reg).unwrap();
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let ctx = PluginContext {
+        session_id: session.session_id().clone(),
+        agent_id: AgentId::from_string("a1"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: std::path::PathBuf::from("."),
+        work_dir: std::path::PathBuf::from("."),
+        session,
+        event_log: log,
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let req = LlmRequest {
+        model: "primary-model".to_owned(),
+        static_system_prefix: String::new(),
+        messages: vec![qioqio_core::ChatMessage::user("hi")],
+        tools: Vec::new(),
+        visible_tool_mask: None,
+        reasoning_effort: None,
+        cache_hint: None,
+        temperature: None,
+        max_tokens: None,
+        timeout_ms: None,
+    };
+
+    for err_msg in [
+        "[policy:content_filter] blocked",
+        "[policy:refusal_exhausted] all candidates refused",
+    ] {
+        let calls = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let calls_ref = calls.clone();
+        let err = pm
+            .dispatch_model_call(&ctx, req.clone(), move |r| {
+                calls_ref.lock().unwrap().push(r.model);
+                let msg = err_msg.to_owned();
+                Box::pin(async move { Err(CoreError::Model(msg)) })
+            })
+            .await
+            .expect_err("policy refusal must propagate without M09 retry");
+        assert!(err.to_string().contains("[policy:"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["primary-model".to_owned()],
+            "M09 must not double-retry policy refusal errors"
+        );
+        assert!(
+            plugin.cooldown_snapshot().await.is_empty(),
+            "M09 must never cool down healthy models on policy refusals"
+        );
+    }
+}

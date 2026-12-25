@@ -137,7 +137,7 @@ impl BridgeState {
         self.controller.locale()
     }
 
-    fn emit_notice(&self, level: NoticeLevel, message: impl Into<String>) {
+    pub(super) fn emit_notice(&self, level: NoticeLevel, message: impl Into<String>) {
         self.emit(UiEvent::CommitBlock(SemanticBlock::SystemNoticeBlock {
             level,
             message: message.into(),

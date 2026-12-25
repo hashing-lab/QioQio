@@ -616,6 +616,13 @@ impl HarnessEngine {
                 loop {
                     match stream.recv().await {
                         Some(Ok(LlmStreamChunk::Done(response))) => return Ok(response),
+                        Some(Ok(LlmStreamChunk::Reset { reason })) => {
+                            preview_open.store(false, Ordering::Relaxed);
+                            ctx.observe_model_stream(
+                                request_id,
+                                ModelStreamUpdate::Reset { reason },
+                            );
+                        }
                         Some(Ok(delta)) => {
                             preview_open.store(true, Ordering::Relaxed);
                             ctx.observe_model_stream(request_id, ModelStreamUpdate::Delta(delta));
