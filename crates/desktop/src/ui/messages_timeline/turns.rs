@@ -291,11 +291,11 @@ pub(super) fn render_user_message(
                         )
                         .selectable(true)
                         .style(markdown_text_view_style(palette))
-                        .inline_code_style(markdown_inline_code_refinement(palette))
+                        .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
                         .blockquote_style(markdown_blockquote_refinement(palette))
                         .line_height(gpui_kit::relative(1.65))
                         .text_size(palette.fonts.body)
-                        .text_color(palette.text_primary),
+                        .text_color(palette.prose_body_fg()),
                     )
                 })
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
@@ -463,11 +463,11 @@ pub(crate) fn render_simple_user_bubble(
                     )
                     .selectable(true)
                     .style(markdown_text_view_style(palette))
-                    .inline_code_style(markdown_inline_code_refinement(palette))
+                    .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
                     .blockquote_style(markdown_blockquote_refinement(palette))
                     .line_height(gpui_kit::relative(1.65))
                     .text_size(palette.fonts.body)
-                    .text_color(palette.text_primary),
+                    .text_color(palette.prose_body_fg()),
                 )
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                     cx.stop_propagation();
@@ -780,9 +780,9 @@ pub(super) fn render_session_handoff_card(
                                 )
                                 .selectable(true)
                                 .style(markdown_text_view_style(palette))
-                                .inline_code_style(markdown_inline_code_refinement(palette))
+                                .inline_code_style(markdown_inline_code_refinement(palette.fonts.xs, palette))
                                 .blockquote_style(markdown_blockquote_refinement(palette))
-                                .line_height(gpui_kit::relative(1.6))
+                                .line_height(gpui_kit::relative(1.65))
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary),
                             )
@@ -931,9 +931,9 @@ fn render_thinking_disclosure(
                         TextView::markdown(ElementId::Name(sel_id), clean_text)
                             .selectable(true)
                             .style(markdown_text_view_style(palette))
-                            .inline_code_style(markdown_inline_code_refinement(palette))
+                            .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
                             .blockquote_style(markdown_blockquote_refinement(palette))
-                            .line_height(gpui_kit::relative(1.6))
+                            .line_height(gpui_kit::relative(1.65))
                             .text_size(palette.fonts.body)
                             .text_color(palette.text_secondary),
                     )
@@ -971,8 +971,8 @@ fn render_markdown_chunk_group(
                     chunk,
                     research_source_count,
                     palette.fonts.body,
-                    palette.text_primary,
-                    gpui_kit::relative(1.65),
+                    palette.prose_body_fg(),
+                    gpui_kit::relative(1.7),
                     palette,
                     locale,
                 ))

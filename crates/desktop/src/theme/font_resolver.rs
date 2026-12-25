@@ -9,7 +9,7 @@ use gpui_kit::App;
 use super::typography::{
     FontInventory, HostFontPlatform, KNOWN_CJK_FAMILIES, ResolvedUiTypography, SystemFontProbe,
     UiTypographySettings, find_installed_ci, is_likely_cjk_family, pick_first_installed,
-    resolve_ui_typography, sorted_cjk_families,
+    platform_latin_chain, resolve_ui_typography, sorted_cjk_families,
 };
 
 static FONT_INVENTORY: OnceLock<RwLock<Option<FontInventory>>> = OnceLock::new();
@@ -87,12 +87,35 @@ fn build_font_inventory(cx: &App) -> FontInventory {
         }
     }
 
+    let mut single_weight_families = HashSet::new();
+    if cfg!(target_os = "linux") {
+        let text_system = cx.text_system();
+        for &cand in platform_latin_chain(HostFontPlatform::Linux) {
+            if let Some(exact) = find_installed_ci(&installed_families, cand) {
+                let regular = text_system.resolve_font(&gpui_kit::Font {
+                    family: exact.clone().into(),
+                    weight: gpui_kit::FontWeight::NORMAL,
+                    ..Default::default()
+                });
+                let bold = text_system.resolve_font(&gpui_kit::Font {
+                    family: exact.clone().into(),
+                    weight: gpui_kit::FontWeight::BOLD,
+                    ..Default::default()
+                });
+                if regular == bold {
+                    single_weight_families.insert(exact);
+                }
+            }
+        }
+    }
+
     let system_probe = probe_system_fonts(&installed_families, &cjk_capable_families, cx);
     let generation = FONT_INVENTORY_GEN.fetch_add(1, Ordering::Relaxed);
     FontInventory {
         generation,
         installed_families,
         cjk_capable_families,
+        single_weight_families,
         system_probe,
     }
 }

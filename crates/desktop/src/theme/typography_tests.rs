@@ -13,6 +13,7 @@ fn make_inventory(families: &[&str], probe: SystemFontProbe) -> FontInventory {
         generation: 1,
         installed_families,
         cjk_capable_families,
+        single_weight_families: HashSet::new(),
         system_probe: probe,
     }
 }
@@ -257,4 +258,29 @@ fn parses_gnome_and_kde_font_configs() {
 
     let kde = "[Colors:Window]\nBackgroundNormal=255,255,255\n[General]\nfont=IBM Plex Sans,10,-1,5,400,0,0,0,0,0\n";
     assert_eq!(parse_kdeglobals_font(kde), Some("IBM Plex Sans".to_owned()));
+}
+
+#[test]
+fn linux_auto_skips_single_weight_variable_fonts_for_multi_weight_latin() {
+    let mut inv = make_inventory(
+        &[
+            "Inter",
+            "Adwaita Sans",
+            "Source Sans 3",
+            "Noto Sans",
+            "Noto Sans CJK SC",
+        ],
+        SystemFontProbe::default(),
+    );
+    inv.single_weight_families.insert("Inter".to_owned());
+    inv.single_weight_families.insert("Adwaita Sans".to_owned());
+
+    let resolved = resolve_ui_typography(
+        &UiTypographySettings::default(),
+        HostFontPlatform::Linux,
+        &inv,
+    );
+    assert_eq!(resolved.primary_family, "Source Sans 3");
+    assert!(resolved.latin_is_fallback);
+    assert_eq!(resolved.cjk_family.as_deref(), Some("Noto Sans CJK SC"));
 }

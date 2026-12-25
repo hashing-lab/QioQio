@@ -167,6 +167,17 @@ impl RenderOnce for DocumentPreview {
                 TextView::html((document.clone(), "html"), content)
             } else {
                 TextView::markdown((document.clone(), "markdown"), content)
+                    .style(crate::ui::messages_timeline::code_block::markdown_text_view_style(&palette))
+                    .inline_code_style(
+                        crate::ui::messages_timeline::code_block::markdown_inline_code_refinement(
+                            palette.fonts.body,
+                            &palette,
+                        ),
+                    )
+                    .blockquote_style(
+                        crate::ui::messages_timeline::code_block::markdown_blockquote_refinement(&palette),
+                    )
+                    .line_height(gpui_kit::relative(1.7))
             };
             let view = view
                 .selectable(true)
@@ -179,8 +190,12 @@ impl RenderOnce for DocumentPreview {
                 .w_full()
                 .min_w_0()
                 .when(rendered_scroll.is_some(), gpui_kit::Styled::flex_shrink_0)
-                .text_color(palette.text_primary)
-                .text_size(palette.fonts.sm)
+                .text_color(if html {
+                    palette.text_primary
+                } else {
+                    palette.prose_body_fg()
+                })
+                .text_size(if html { palette.fonts.sm } else { palette.fonts.body })
                 .child(view)
                 .test_support();
             let area = v_flex()

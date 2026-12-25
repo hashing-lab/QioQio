@@ -240,8 +240,8 @@ pub(super) fn render_report_tab(
                                             chunk,
                                             known_sources,
                                             palette.fonts.body,
-                                            palette.text_primary,
-                                            gpui_kit::relative(1.68),
+                                            palette.prose_body_fg(),
+                                            gpui_kit::relative(1.7),
                                             palette,
                                             locale,
                                         ))
