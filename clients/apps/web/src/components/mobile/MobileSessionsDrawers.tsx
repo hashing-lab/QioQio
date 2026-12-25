@@ -32,10 +32,16 @@ export function MobileSessionsDrawer({
   useEffect(() => { setPending(null); }, [activeThreadId, open, canInteract]);
   const target = pending && workspace.threads.find(th => th.id === pending.id);
 
-  const activeThreads = workspace.threads.filter((th) => !th.archived);
+  const [query, setQuery] = useState("");
+  useEffect(() => { if (!open) setQuery(""); }, [open]);
+  const needle = query.trim().toLowerCase();
+  const matches = needle ? workspace.threads.filter(th =>
+    [th.title, th.project_name].some(value => value?.toLowerCase().includes(needle))
+  ) : workspace.threads;
+  const activeThreads = matches.filter((th) => !th.archived);
   const pinned = activeThreads.filter((th) => Boolean(th.pinned));
   const normal = activeThreads.filter((th) => !th.pinned);
-  const archived = workspace.threads.filter((th) => Boolean(th.archived));
+  const archived = matches.filter((th) => Boolean(th.archived));
 
   useEffect(() => {
     if (pending && !target) setPending(null);
@@ -115,7 +121,7 @@ export function MobileSessionsDrawer({
           <div className="mx-auto w-10 h-1 rounded-full bg-[var(--qio-line)] my-2.5 shrink-0" />
           <div className="flex items-center justify-between px-4 pb-2 border-b border-[var(--qio-line)]">
             <Drawer.Title className="text-sm font-semibold text-[var(--qio-text)]">
-              {t(`Threads (${activeThreads.length})`, `会话列表 (${activeThreads.length})`)}
+              {needle ? t(`Matches (${matches.length})`, `匹配会话 (${matches.length})`) : t(`Threads (${activeThreads.length})`, `会话列表 (${activeThreads.length})`)}
             </Drawer.Title>
             {canInteract && (
               <button
@@ -131,7 +137,14 @@ export function MobileSessionsDrawer({
               </button>
             )}
           </div>
+          {workspace.threads.length > 0 && (
+            <input type="search" aria-label={t("Filter by title or project", "按标题或项目筛选")}
+              placeholder={t("Filter by title or project", "按标题或项目筛选")}
+              value={query} onChange={e => setQuery(e.target.value)}
+              className="mx-3 mt-2 shrink-0 min-w-0 rounded-lg border border-[var(--qio-line)] bg-[var(--qio-surface)] px-3 py-2 text-sm text-[var(--qio-text)]" />
+          )}
           <div className="flex-1 overflow-y-auto qio-scrollbar p-3 space-y-2">
+            {needle && matches.length === 0 && <div role="status" className="text-sm text-[var(--qio-muted)]">{t("No matching sessions", "没有匹配的会话")}</div>}
             {pinned.length > 0 && (
               <div className="space-y-1.5">
                 <div className="text-[11px] font-medium text-[var(--qio-muted)] px-1">
