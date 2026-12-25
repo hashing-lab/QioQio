@@ -244,7 +244,7 @@ export function SettingsView({
             {tab === "preferences" && (
               <div className="w-full max-w-[640px] space-y-4 text-[var(--qio-font-xs)]">
                 <section className="@container space-y-2">
-                  <div id={themeLabelId} className="font-semibold text-[var(--qio-text)]">
+                  <div id={themeLabelId} className="text-[length:var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
                     {t("Brand Theme", "主题配色")}
                   </div>
                   <div role="group" aria-labelledby={themeLabelId} className={compact ? "grid grid-cols-2 gap-2 sm:grid-cols-3" : "grid grid-cols-1 gap-2 @[18.5rem]:grid-cols-2 @[28rem]:grid-cols-3"}>

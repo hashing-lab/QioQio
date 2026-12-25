@@ -23,6 +23,7 @@ it("maps the three theme families and brand variants without changing saved mode
   const pick = (button: HTMLElement) => { button.focus(); fireEvent.click(button); expect(button).toHaveFocus(); };
   try {
     let view = renderView();
+    expect(screen.getByText("主题配色")).toHaveClass("text-[length:var(--qio-font-sm)]");
     expect(families().getAllByRole("button")).toHaveLength(3);
     expect(families().getByRole("button", { pressed: true })).toHaveAccessibleName("QioQio");
     expect(variants().getByRole("button", { pressed: true })).toHaveAccessibleName("跟随系统");
