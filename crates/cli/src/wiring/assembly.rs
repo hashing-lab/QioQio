@@ -188,6 +188,7 @@ pub(crate) struct AssembledPlugins {
     pub static_skill_cmd_guard: Option<Arc<dyn HarnessPlugin>>,
     pub telemetry: Arc<HarnessTelemetryCollector>,
     pub scenario_switch: Arc<ScenarioSwitchController>,
+    pub mux_manager: Arc<MuxSessionManager>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1372,6 +1373,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         static_skill_cmd_guard: baked.cmd_guard,
         telemetry,
         scenario_switch,
+        mux_manager,
     })
 }
 

@@ -55,7 +55,7 @@ fn default_true() -> bool {
     true
 }
 
-/// 摘要面板五大模块的显隐配置（持久化至 `desktop.toml`）。
+/// 摘要面板各模块的显隐配置（持久化至 `desktop.toml`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SummarySectionVisibility {
@@ -63,6 +63,12 @@ pub struct SummarySectionVisibility {
     pub diff: bool,
     #[serde(default = "default_true")]
     pub current_task: bool,
+    #[serde(default = "default_true")]
+    pub subagents: bool,
+    #[serde(default = "default_true")]
+    pub background_tasks: bool,
+    #[serde(default = "default_true")]
+    pub artifacts: bool,
     #[serde(default = "default_true")]
     pub schedule: bool,
     #[serde(default = "default_true")]
@@ -76,6 +82,9 @@ impl Default for SummarySectionVisibility {
         Self {
             diff: true,
             current_task: true,
+            subagents: true,
+            background_tasks: true,
+            artifacts: true,
             schedule: true,
             next_steps: true,
             milestones: true,

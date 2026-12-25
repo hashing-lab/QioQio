@@ -124,6 +124,14 @@ pub enum LocalSessionInput {
         request_id: String,
         message: String,
     },
+    InspectBackgroundJob {
+        job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_lines: Option<usize>,
+    },
+    KillBackgroundJob {
+        job_id: String,
+    },
     #[serde(rename = "steer")]
     Steer {
         prompt: String,
@@ -198,6 +206,22 @@ pub struct LocalBlackboardEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalBackgroundJob {
+    pub id: String,
+    pub command: String,
+    pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_line: String,
+    #[serde(default)]
+    pub is_auto_background: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalSessionStatus {
     pub scenario: String,
     pub scenario_locked_by_user: bool,
@@ -248,6 +272,16 @@ pub enum LocalSessionOutput {
     },
     LocalNotice {
         message: String,
+    },
+    LocalBackgroundJobs {
+        jobs: Vec<LocalBackgroundJob>,
+    },
+    LocalBackgroundJobOutput {
+        job_id: String,
+        output: String,
+        alive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     RoomReady {
         members: Vec<RoomMemberSpec>,
@@ -370,5 +404,60 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&send).expect("encode send"))
                 .expect("decode send");
         assert_eq!(decoded_send, send);
+    }
+
+    #[test]
+    fn background_job_wire_frames_roundtrip() {
+        let inspect = LocalSessionInput::InspectBackgroundJob {
+            job_id: "bg_4".into(),
+            tail_lines: Some(150),
+        };
+        let kill = LocalSessionInput::KillBackgroundJob {
+            job_id: "bg_4".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<LocalSessionInput>(&serde_json::to_string(&inspect).unwrap())
+                .unwrap(),
+            inspect
+        );
+        assert_eq!(
+            serde_json::from_str::<LocalSessionInput>(&serde_json::to_string(&kill).unwrap())
+                .unwrap(),
+            kill
+        );
+
+        let jobs_out = LocalSessionOutput::LocalBackgroundJobs {
+            jobs: vec![LocalBackgroundJob {
+                id: "bg_4".into(),
+                command: "cargo test --workspace".into(),
+                alive: true,
+                exit_code: None,
+                created_at_ms: 1_700_000_000_000,
+                finished_at_ms: None,
+                last_line: "running 12 tests".into(),
+                is_auto_background: true,
+            }],
+        };
+        let encoded = serde_json::to_string(&jobs_out).unwrap();
+        assert!(encoded.contains(r#""type":"local_background_jobs""#));
+        let decoded: LocalSessionOutput = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            LocalSessionOutput::LocalBackgroundJobs { ref jobs } if jobs.len() == 1 && jobs[0].id == "bg_4"
+        ));
+
+        let output_frame = LocalSessionOutput::LocalBackgroundJobOutput {
+            job_id: "bg_4".into(),
+            output: "test result: ok".into(),
+            alive: false,
+            error: None,
+        };
+        let encoded_out = serde_json::to_string(&output_frame).unwrap();
+        assert!(encoded_out.contains(r#""type":"local_background_job_output""#));
+        let decoded_out: LocalSessionOutput = serde_json::from_str(&encoded_out).unwrap();
+        assert!(matches!(
+            decoded_out,
+            LocalSessionOutput::LocalBackgroundJobOutput { ref job_id, alive: false, .. } if job_id == "bg_4"
+        ));
     }
 }

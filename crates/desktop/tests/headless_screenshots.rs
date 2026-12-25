@@ -3992,3 +3992,284 @@ fn capture_markdown_outline_hierarchy_shots() {
         h.capture_png(&out_dir.join(format!("outline_hierarchy_{suffix}.png")));
     }
 }
+
+/// Captures Light + Midnight screenshots of the upgraded Overview Summary Panel (Review +diff,
+/// Files, highlighted active Terminal, Plugins >, Subagents with status dots + See all, Background
+/// Tasks with live mux job, and Artifacts with Markdown H1 titles + file-type SVG icons).
+#[test]
+#[ignore]
+fn capture_overview_panel_parity() {
+    use qioqio_daemon::local_session::LocalBackgroundJob;
+    use qioqio_desktop::domain::{
+        DiffFile, DiffHunk, DiffLine, DiffLineKind, FileChangeStatus, MilestoneSource,
+        MilestoneStatus, PlanStatus, PlanStep, ThreadMilestone, TimelineItem, ToolKind, ToolStatus,
+        WorkLogEntry,
+    };
+    use qioqio_desktop::infra::service::{AgentBackend, LocalSkillInfo};
+
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-overview-shots".into()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let tmp_ws = tempfile::tempdir().expect("temp ws");
+    std::fs::write(
+        tmp_ws.path().join("AUDIT_REPORT.md"),
+        "# Track2 0day Autonomy Plan\n\nSummary of findings.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_ws.path().join("TEAMWORK_PROMPT.md"),
+        "# Teamwork Prompt F4e5a186 Dee4\n\nSwarm coordination.\n",
+    )
+    .unwrap();
+
+    let viewport = gpui_kit::size(px(1440.0), px(900.0));
+    for (theme, suffix) in [
+        (ThemePreference::Light, "light"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.sidebar_open = true;
+            s.right_dock_open = false;
+            s.terminal_open = theme == ThemePreference::QioQioMidnight;
+            s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Expanded;
+            let tid = s.active_thread_id.clone().unwrap();
+            let pid = s.active_thread().unwrap().project_id.clone();
+            if let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid) {
+                proj.root_path = tmp_ws.path().to_string_lossy().into_owned();
+            }
+            s.set_thread_agent_backend(&tid, AgentBackend::AcpAntigravity);
+            s.local_skills = vec![
+                LocalSkillInfo {
+                    name: "smart-contract-audit".into(),
+                    description: "Audit EVM contracts".into(),
+                    source_label: "workspace".into(),
+                    path: tmp_ws.path().join("SKILL.md"),
+                },
+                LocalSkillInfo {
+                    name: "reverse-engineer-anything".into(),
+                    description: "Binary/protocol RE".into(),
+                    source_label: "global".into(),
+                    path: tmp_ws.path().join("SKILL2.md"),
+                },
+            ];
+            s.diffs.insert(
+                tid.clone(),
+                vec![DiffFile {
+                    id: "df-1".into(),
+                    path: "contracts/SwapCall.sol".into(),
+                    status: FileChangeStatus::Modified,
+                    staged: false,
+                    language: "solidity".into(),
+                    added: 386,
+                    removed: 25,
+                    hunks: vec![DiffHunk {
+                        id: "h-1".into(),
+                        header: "@@ -1,3 +1,3 @@".into(),
+                        staged: false,
+                        lines: vec![DiffLine {
+                            kind: DiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(1),
+                            content: "require(offset <= callPayload.length);".into(),
+                        }],
+                    }],
+                    checkpoint_turn: None,
+                }],
+            );
+            s.local_background_jobs.insert(
+                tid.clone(),
+                vec![
+                    LocalBackgroundJob {
+                        id: "bg_1".into(),
+                        command: "forge test --fork-url $ETH_RPC -vvv".into(),
+                        alive: true,
+                        exit_code: None,
+                        created_at_ms: 1_700_000_000_000,
+                        finished_at_ms: None,
+                        last_line: "Running 24 tests".into(),
+                        is_auto_background: true,
+                    },
+                    LocalBackgroundJob {
+                        id: "bg_2".into(),
+                        command: "slither contracts/ --json out.json".into(),
+                        alive: false,
+                        exit_code: Some(0),
+                        created_at_ms: 1_700_000_000_000,
+                        finished_at_ms: Some(1_700_000_012_000),
+                        last_line: "Analyzed 14 contracts".into(),
+                        is_auto_background: true,
+                    },
+                ],
+            );
+            s.timelines.insert(
+                tid.clone(),
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "ov-u1".into(),
+                        text: "对 ButterRouterV3 全面做多波次安全审计并生成修复方案".into(),
+                        chips: vec![],
+                        timestamp: "01:40".into(),
+                        target_member_handles: vec![],
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "ov-a1".into(),
+                        model_id: "gemini-neon".into(),
+                        agent_backend: Some(AgentBackend::AcpAntigravity),
+                        participant: None,
+                        task_worktree_id: None,
+                        thinking: None,
+                        work_log: vec![
+                            WorkLogEntry {
+                                id: "s1".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "HTTP 429 Retry Harness Fixer".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 8200,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s2".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Wave-1 Liquidity & Intent Auditor".into(),
+                                status: ToolStatus::Running,
+                                duration_ms: 14500,
+                                summary: "Scanning swap paths".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s3".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Wave-1 Messaging Auditor".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 9100,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s4".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Wave-1 L2 Rollup Auditor".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 7300,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s5".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Taiko High-Candidate Verifier".into(),
+                                status: ToolStatus::Failed,
+                                duration_ms: 3400,
+                                summary: "RPC timeout".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s6".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "EVM Bridge Registry Builder".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 6100,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "w1".into(),
+                                kind: ToolKind::Edit,
+                                title: "write_file".into(),
+                                target: "AUDIT_REPORT.md".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 100,
+                                summary: "Wrote audit report".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: Some((120, 0)),
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "w2".into(),
+                                kind: ToolKind::Edit,
+                                title: "write_file".into(),
+                                target: "TEAMWORK_PROMPT.md".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 80,
+                                summary: "Wrote prompt".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: Some((45, 0)),
+                                delegated_agent: None,
+                            },
+                        ],
+                        work_log_collapsed: true,
+                        markdown: String::new(),
+                        segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                            id: "seg-1".into(),
+                            text: "## 审计概览\n\n已完成多波次子代理并发审计，详细结论见 `AUDIT_REPORT.md` 与右侧 Overview 面板。".into(),
+                        }],
+                        is_streaming: false,
+                        duration_ms: 14500,
+                        tokens_in: 2400,
+                        tokens_out: 850,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                    TimelineItem::ProposedPlanCard {
+                        id: "plan-1".into(),
+                        title: "Remediation Rollout Plan".into(),
+                        markdown: "# Remediation Rollout Plan\n".into(),
+                        steps: vec![PlanStep {
+                            id: "p1".into(),
+                            title: "Patch mstore bounds check".into(),
+                            completed: false,
+                        }],
+                        status: PlanStatus::Pending,
+                    },
+                ],
+            );
+            s.thread_milestones.insert(
+                tid.clone(),
+                vec![ThreadMilestone {
+                    id: "ms-1".into(),
+                    thread_id: tid,
+                    title: "完成 PoC 验证与修复回归".into(),
+                    status: MilestoneStatus::Planned,
+                    source: MilestoneSource::Agent,
+                    reached_at_ms: None,
+                    checkpoint_git_ref: None,
+                }],
+            );
+        });
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("overview_parity_{suffix}.png")));
+    }
+}

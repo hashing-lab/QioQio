@@ -383,7 +383,14 @@ pub fn animate_summary_card_enter(
     anim_id: impl Into<ElementId>,
 ) -> impl IntoElement {
     let inner: AnyElement = el.into_any_element();
-    div().relative().child(inner).with_animation(
+    div()
+        .relative()
+        .max_h_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(inner)
+        .with_animation(
         anim_id,
         Animation::new(Duration::from_millis(DURATION_NORMAL_MS)).with_easing(ease_out_quint()),
         |this, delta| {

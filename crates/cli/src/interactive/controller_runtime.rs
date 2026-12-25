@@ -540,6 +540,9 @@ impl ActorState {
             if let Ok(mut g) = self.shared_telemetry.write() {
                 *g = assembled.telemetry;
             }
+            if let Ok(mut g) = self.shared_mux.write() {
+                *g = assembled.mux_manager;
+            }
             let was_locked = self.scenario_switch.is_user_locked();
             assembled
                 .scenario_switch

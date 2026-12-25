@@ -10,8 +10,8 @@ use qioqio_core::{
     EventEnvelope, EventPayload, ExecutorKind, ExecutorKindTag, SessionId, SteeringMessage,
 };
 use qioqio_daemon::local_session::{
-    LocalApproval, LocalBlackboardEntry, LocalSessionAction, LocalSessionInput, LocalSessionOutput,
-    LocalSessionStart, LocalSessionStatus, LocalWorkMode,
+    LocalApproval, LocalBackgroundJob, LocalBlackboardEntry, LocalSessionAction, LocalSessionInput,
+    LocalSessionOutput, LocalSessionStart, LocalSessionStatus, LocalWorkMode,
 };
 use qioqio_plugins::m14_frontier_ledger::is_entry_stale;
 use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
@@ -201,8 +201,14 @@ impl LocalHost {
         let children = &self.switch.hosted_state().context("Missing Desktop session")?.children;
         let mut attempts = HashMap::new();
         let mut cancelled = false;
+        let mut last_bg_jobs: Vec<LocalBackgroundJob> = Vec::new();
+        let mut bg_poll = tokio::time::interval(std::time::Duration::from_secs(2));
+        bg_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = bg_poll.tick(), if !cancelled => {
+                    self.write_background_jobs_if_changed(&mut last_bg_jobs).await?;
+                }
                 event = self.events.recv() => match event.context("Desktop session controller stopped")? {
                     ControllerEvent::ModelStream { request_id, update } => {
                         write_model_update(&mut attempts, request_id, update)?;
@@ -225,10 +231,18 @@ impl LocalHost {
                                 _ => {}
                             }
                         }
+                        let should_refresh_bg = matches!(
+                            &event.payload,
+                            EventPayload::ToolResult { .. } | EventPayload::ToolCall { .. }
+                        );
                         write_persisted_event(event.payload, &self.redactor, false)?;
+                        if should_refresh_bg {
+                            self.write_background_jobs_if_changed(&mut last_bg_jobs).await?;
+                        }
                     }
                     ControllerEvent::ScenarioSwitched { .. } => self.write_status().await?,
                     ControllerEvent::HostedTurnFinished(result) => {
+                        self.write_background_jobs_if_changed(&mut last_bg_jobs).await?;
                         self.write_blackboard().await?;
                         self.write_status().await?;
                         if cancelled {
@@ -255,6 +269,10 @@ impl LocalHost {
                     if let Some(LocalSessionInput::MessageChild { session_id, request_id, message }) = control {
                         let delivery = children.send(&session_id, &request_id, &self.redactor.redact_str(&message)).await;
                         write_line(&LocalSessionOutput::LocalChildReceipt { session_id, request_id, delivery })?;
+                    } else if let Some(LocalSessionInput::InspectBackgroundJob { job_id, tail_lines }) = control {
+                        self.inspect_background_job(&job_id, tail_lines, &mut last_bg_jobs).await?;
+                    } else if let Some(LocalSessionInput::KillBackgroundJob { job_id }) = control {
+                        self.kill_background_job(&job_id, &mut last_bg_jobs).await?;
                     } else if let Some(LocalSessionInput::Steer { prompt }) = control {
                         let trimmed = prompt.trim();
                         if !trimmed.is_empty() {
@@ -271,6 +289,93 @@ impl LocalHost {
                 }
             }
         }
+    }
+
+    async fn collect_background_jobs(&self) -> Vec<LocalBackgroundJob> {
+        let mux = self.controller.mux_manager();
+        let sid = self.controller.session_id().as_str().to_owned();
+        mux.list_background_jobs_for_session(Some(&sid))
+            .await
+            .into_iter()
+            .map(|job| LocalBackgroundJob {
+                id: job.id,
+                command: self.redactor.redact_str(&job.command),
+                alive: job.alive,
+                exit_code: job.exit_code,
+                created_at_ms: job.created_at_ms,
+                finished_at_ms: job.finished_at_ms,
+                last_line: self.redactor.redact_str(&job.last_line),
+                is_auto_background: job.is_auto_background,
+            })
+            .collect()
+    }
+
+    async fn write_background_jobs_if_changed(
+        &self,
+        last_sent: &mut Vec<LocalBackgroundJob>,
+    ) -> Result<()> {
+        let jobs = self.collect_background_jobs().await;
+        if jobs != *last_sent {
+            *last_sent = jobs.clone();
+            write_line(&LocalSessionOutput::LocalBackgroundJobs { jobs })?;
+        }
+        Ok(())
+    }
+
+    async fn inspect_background_job(
+        &self,
+        job_id: &str,
+        tail_lines: Option<usize>,
+        last_sent: &mut Vec<LocalBackgroundJob>,
+    ) -> Result<()> {
+        let mux = self.controller.mux_manager();
+        let sid = self.controller.session_id().as_str().to_owned();
+        let jobs = self.collect_background_jobs().await;
+        let alive = jobs.iter().any(|j| j.id == job_id && j.alive);
+        if jobs != *last_sent {
+            *last_sent = jobs.clone();
+            write_line(&LocalSessionOutput::LocalBackgroundJobs { jobs })?;
+        }
+        match mux
+            .capture_pane_for_session(job_id, tail_lines.or(Some(200)), Some(&sid))
+            .await
+        {
+            Ok(raw) => write_line(&LocalSessionOutput::LocalBackgroundJobOutput {
+                job_id: job_id.to_owned(),
+                output: self.redactor.redact_str(&raw),
+                alive,
+                error: None,
+            }),
+            Err(err) => write_line(&LocalSessionOutput::LocalBackgroundJobOutput {
+                job_id: job_id.to_owned(),
+                output: String::new(),
+                alive,
+                error: Some(self.redactor.redact_str(&err.to_string())),
+            }),
+        }
+    }
+
+    async fn kill_background_job(
+        &self,
+        job_id: &str,
+        last_sent: &mut Vec<LocalBackgroundJob>,
+    ) -> Result<()> {
+        let mux = self.controller.mux_manager();
+        let sid = self.controller.session_id().as_str().to_owned();
+        let error = mux
+            .kill_session_for_session(job_id, Some(&sid))
+            .await
+            .err()
+            .map(|e| self.redactor.redact_str(&e.to_string()));
+        let jobs = self.collect_background_jobs().await;
+        *last_sent = jobs.clone();
+        write_line(&LocalSessionOutput::LocalBackgroundJobs { jobs })?;
+        write_line(&LocalSessionOutput::LocalBackgroundJobOutput {
+            job_id: job_id.to_owned(),
+            output: String::new(),
+            alive: false,
+            error,
+        })
     }
 
     async fn write_status(&self) -> Result<()> {
@@ -524,6 +629,8 @@ fn resolve_control(
         }
         Some(
             LocalSessionInput::MessageChild { .. }
+            | LocalSessionInput::InspectBackgroundJob { .. }
+            | LocalSessionInput::KillBackgroundJob { .. }
             | LocalSessionInput::Steer { .. }
             | LocalSessionInput::RoomSend { .. }
             | LocalSessionInput::RoomSteer { .. }

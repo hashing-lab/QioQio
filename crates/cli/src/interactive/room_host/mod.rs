@@ -562,7 +562,10 @@ pub(super) async fn serve_room(
                 resolve_pending_approval(&shared.pending_approvals, &request_id, choice);
             }
             LocalSessionInput::RoomClose | LocalSessionInput::Cancel => break,
-            LocalSessionInput::MessageChild { .. } | LocalSessionInput::Steer { .. } => {}
+            LocalSessionInput::MessageChild { .. }
+            | LocalSessionInput::InspectBackgroundJob { .. }
+            | LocalSessionInput::KillBackgroundJob { .. }
+            | LocalSessionInput::Steer { .. } => {}
         }
     }
 

@@ -495,6 +495,8 @@ impl DesktopStore {
             local_approvals: HashMap::new(),
             local_session_status: HashMap::new(),
             local_blackboard: HashMap::new(),
+            local_background_jobs: HashMap::new(),
+            background_job_outputs: HashMap::new(),
             room_member_runtime: HashMap::new(),
             private_room_turns: HashMap::new(),
             selected_room_inspector: None,

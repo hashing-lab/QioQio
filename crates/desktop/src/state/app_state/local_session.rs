@@ -1,5 +1,5 @@
 use qioqio_daemon::local_session::{
-    LocalApproval, LocalSessionAction, LocalSessionOutput, LocalSessionStatus,
+    LocalApproval, LocalBackgroundJob, LocalSessionAction, LocalSessionOutput, LocalSessionStatus,
 };
 
 use super::*;
@@ -14,6 +14,62 @@ impl DesktopStore {
         self.active_thread_id
             .as_ref()
             .and_then(|id| self.local_session_status.get(id))
+    }
+
+    pub fn active_background_jobs(&self) -> &[LocalBackgroundJob] {
+        self.active_thread_id
+            .as_ref()
+            .and_then(|id| self.local_background_jobs.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn background_job_output(
+        &self,
+        thread_id: &str,
+        job_id: &str,
+    ) -> Option<&BackgroundJobOutputCache> {
+        self.background_job_outputs
+            .get(&(thread_id.to_owned(), job_id.to_owned()))
+    }
+
+    pub fn can_control_background_job(&self, thread_id: &str) -> bool {
+        self.local_sessions
+            .get(thread_id)
+            .is_some_and(|handle| handle.is_turn)
+    }
+
+    pub fn request_inspect_background_job(
+        &mut self,
+        thread_id: &str,
+        job_id: &str,
+        tail_lines: Option<usize>,
+    ) -> bool {
+        let Some(handle) = self.local_sessions.get(thread_id) else {
+            return false;
+        };
+        if !handle.inspect_background_job(job_id.to_owned(), tail_lines) {
+            return false;
+        }
+        let key = (thread_id.to_owned(), job_id.to_owned());
+        let entry = self.background_job_outputs.entry(key).or_default();
+        entry.loading = true;
+        entry.error = None;
+        true
+    }
+
+    pub fn request_kill_background_job(&mut self, thread_id: &str, job_id: &str) -> bool {
+        let Some(handle) = self.local_sessions.get(thread_id) else {
+            return false;
+        };
+        if !handle.kill_background_job(job_id.to_owned()) {
+            return false;
+        }
+        let key = (thread_id.to_owned(), job_id.to_owned());
+        let entry = self.background_job_outputs.entry(key).or_default();
+        entry.loading = true;
+        entry.error = None;
+        true
     }
 
     pub(super) fn apply_local_session_output(
@@ -54,6 +110,35 @@ impl DesktopStore {
             }
             LocalSessionOutput::LocalNotice { message } => {
                 self.push_toast(ToastLevel::Info, message, None);
+            }
+            LocalSessionOutput::LocalBackgroundJobs { jobs } => {
+                for job in &jobs {
+                    let key = (thread_id.to_owned(), job.id.clone());
+                    if let Some(cached) = self.background_job_outputs.get_mut(&key) {
+                        cached.alive = job.alive;
+                    }
+                }
+                self.local_background_jobs.insert(thread_id.to_owned(), jobs);
+            }
+            LocalSessionOutput::LocalBackgroundJobOutput {
+                job_id,
+                output,
+                alive,
+                error,
+            } => {
+                let key = (thread_id.to_owned(), job_id.clone());
+                let entry = self.background_job_outputs.entry(key).or_default();
+                if !output.is_empty() || error.is_none() {
+                    entry.output = output;
+                }
+                entry.alive = alive;
+                entry.error = error;
+                entry.loading = false;
+                if let Some(jobs) = self.local_background_jobs.get_mut(thread_id)
+                    && let Some(job) = jobs.iter_mut().find(|j| j.id == job_id)
+                {
+                    job.alive = alive;
+                }
             }
             LocalSessionOutput::LocalBlackboardMutation { key, .. } => {
                 self.record_blackboard_mutation(thread_id, Some(key));
@@ -374,6 +459,17 @@ impl DesktopStore {
             return;
         };
         self.disconnect_children(thread_id, operation_id);
+        if let Some(jobs) = self.local_background_jobs.get_mut(thread_id) {
+            for job in jobs.iter_mut() {
+                job.alive = false;
+            }
+        }
+        for ((owner, _), cache) in &mut self.background_job_outputs {
+            if owner == thread_id {
+                cache.alive = false;
+                cache.loading = false;
+            }
+        }
         self.local_sessions.remove(thread_id);
         let pending: Vec<_> = self
             .local_approvals

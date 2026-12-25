@@ -56,7 +56,11 @@ impl SummaryPanelExpandState {
                     }
                 }
             }
-            SummarySectionKind::Diff | SummarySectionKind::CurrentTask => {}
+            SummarySectionKind::Diff
+            | SummarySectionKind::CurrentTask
+            | SummarySectionKind::Subagents
+            | SummarySectionKind::BackgroundTasks
+            | SummarySectionKind::Artifacts => {}
         }
     }
 
@@ -90,16 +94,23 @@ impl SummaryPanelExpandState {
                     self.next_steps_expanded = false;
                 }
             }
-            SummarySectionKind::Diff | SummarySectionKind::CurrentTask => {}
+            SummarySectionKind::Diff
+            | SummarySectionKind::CurrentTask
+            | SummarySectionKind::Subagents
+            | SummarySectionKind::BackgroundTasks
+            | SummarySectionKind::Artifacts => {}
         }
     }
 }
 
-/// 摘要面板可开关的 5 大模块标识。
+/// 摘要面板可开关的模块标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SummarySectionKind {
     Diff,
     CurrentTask,
+    Subagents,
+    BackgroundTasks,
+    Artifacts,
     Schedule,
     NextSteps,
     Milestones,
@@ -301,6 +312,9 @@ impl DesktopStore {
         match section {
             SummarySectionKind::Diff => s.diff = !s.diff,
             SummarySectionKind::CurrentTask => s.current_task = !s.current_task,
+            SummarySectionKind::Subagents => s.subagents = !s.subagents,
+            SummarySectionKind::BackgroundTasks => s.background_tasks = !s.background_tasks,
+            SummarySectionKind::Artifacts => s.artifacts = !s.artifacts,
             SummarySectionKind::Schedule => s.schedule = !s.schedule,
             SummarySectionKind::NextSteps => s.next_steps = !s.next_steps,
             SummarySectionKind::Milestones => s.milestones = !s.milestones,

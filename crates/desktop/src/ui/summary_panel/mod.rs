@@ -11,6 +11,7 @@ use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,7 +21,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    PlanStatus, RightDockTab, SummaryPanelMode, SummarySectionVisibility, ThreadSummarySnapshot, TimelineItem,
+    PlanStatus, SummaryPanelMode, SummarySectionVisibility, ThreadSummarySnapshot, TimelineItem,
     format_countdown_label,
 };
 use crate::i18n::{Locale, tr};
@@ -31,6 +32,8 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divide
 use crate::ui::motion::{self, SessionDotKind};
 
 mod overview;
+mod overview_modals;
+mod overview_rows;
 mod scenario_row;
 mod sections;
 mod todo_section;
@@ -155,6 +158,9 @@ pub fn build_summary_context_menu(
     let st_hide = app_state.clone();
     let st_diff = app_state.clone();
     let st_task = app_state.clone();
+    let st_sub = app_state.clone();
+    let st_bg = app_state.clone();
+    let st_art = app_state.clone();
     let st_sched = app_state.clone();
     let st_next = app_state.clone();
     let st_ms = app_state.clone();
@@ -282,6 +288,54 @@ pub fn build_summary_context_menu(
                 st_task.update(cx, |s, cx| {
                     s.store
                         .toggle_summary_section(SummarySectionKind::CurrentTask);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-subagents",
+            tr(locale, "Subagents", "子代理"),
+            Some(LucideIcon::Workflow),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.subagents,
+            move |_, cx| {
+                st_sub.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::Subagents);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-background",
+            tr(locale, "Background Tasks", "后台任务"),
+            Some(LucideIcon::Terminal),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.background_tasks,
+            move |_, cx| {
+                st_bg.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::BackgroundTasks);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-artifacts",
+            tr(locale, "Artifacts", "产物"),
+            Some(LucideIcon::FileText),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.artifacts,
+            move |_, cx| {
+                st_art.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::Artifacts);
                     cx.notify();
                 });
             },
@@ -748,17 +802,22 @@ fn render_summary_card(
 
     // 仅渲染真正有数据（或正在内联新增）的分区，绝不显示无数据的空占位行
     let show_diff = sections.diff && overview::has_review(snap);
-    let overview = overview::SummaryOverview::collect(store);
+    let mut overview = overview::SummaryOverview::collect(store);
     let show_task = sections.current_task && snap.current_task.is_some() && action.is_none();
     let mut schedule_snapshot = None;
-    let background = if sections.schedule && !snap.schedules.is_empty() {
+    let running_schedules = if sections.background_tasks && !snap.schedules.is_empty() {
         let copy = schedule_snapshot.insert(snap.clone());
         overview::take_background_runs(copy)
     } else {
         Vec::new()
     };
+    let mut background_records = std::mem::take(&mut overview.background_jobs);
+    background_records.extend(running_schedules);
     let schedule_snap = schedule_snapshot.as_ref().unwrap_or(snap);
     let show_schedule = sections.schedule && !schedule_snap.schedules.is_empty();
+    let show_subagents = sections.subagents && !overview.subagents.is_empty();
+    let show_background = sections.background_tasks && !background_records.is_empty();
+    let show_artifacts = sections.artifacts && !overview.artifacts.is_empty();
     let hidden_active_task = !sections.current_task
         && snap
             .current_task
@@ -774,22 +833,26 @@ fn render_summary_card(
     let active_list_sections = usize::from(show_schedule)
         + usize::from(show_next)
         + usize::from(show_milestones)
-        + usize::from(!overview.subagents.is_empty())
-        + usize::from(!overview.artifacts.is_empty())
-        + usize::from(!background.is_empty());
+        + usize::from(show_subagents)
+        + usize::from(show_artifacts)
+        + usize::from(show_background);
     let budget = compute_row_budget(viewport_h, active_list_sections);
+    let body_max_h = (viewport_h - 140.0).max(200.0);
 
     let st_fold = app_state.clone();
     let st_more = app_state.clone();
-    let st_diff = app_state.clone();
     let fold_tip = tr(locale, "Collapse to pill", "折叠为胶囊");
     let more_tip = tr(locale, "Summary panel options", "摘要面板选项");
 
-    // 严禁内部滚动：自然随有效数据伸缩，超出条目通过手风琴折叠/展开控制高度
+    // 统一单卡：自然随有效数据伸缩，超出时间线可视区时在圆角卡片内部平滑滚动，绝不裁切底边
     let mut body = v_flex()
         .id("thread-summary-body")
         .w_full()
         .min_w_0()
+        .flex_1()
+        .min_h_0()
+        .max_h(px(body_max_h))
+        .overflow_y_scrollbar()
         .px_2p5()
         .pb_2p5()
         .gap_1p5();
@@ -934,86 +997,9 @@ fn render_summary_card(
         palette,
     ));
 
-    if show_diff {
-        let files_label = if snap.diff_files > 0 {
-            Some(match locale {
-                Locale::EnUs => format!("{} files", snap.diff_files),
-                Locale::ZhCn => format!("{} 文件", snap.diff_files),
-            })
-        } else {
-            None
-        };
-        body = body.child(
-            h_flex()
-                .id("summary-diff-row")
-                .cursor_pointer()
-                .w_full()
-                .min_w_0()
-                .px_2()
-                .py_1p5()
-                .rounded_md()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .hover(|s| s.bg(palette.bg_row_hover))
-                .on_click(move |_, _, cx| {
-                    st_diff.update(cx, |s, cx| {
-                        s.store.right_dock_open = true;
-                        s.store.right_dock_tab = RightDockTab::Diff;
-                        s.refresh_live_git_diff(cx);
-                        cx.notify();
-                    });
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w_0()
-                        .child(
-                            Icon::new(LucideIcon::Diff)
-                                .size(palette.icon(14.0))
-                                .text_color(palette.text_primary),
-                        )
-                        .child(
-                            crate::ui::controls::inline_label(
-                                tr(locale, "Review changes", "审阅变更"),
-                                palette.fonts.xs,
-                                palette,
-                            )
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.text_primary),
-                        )
-                        .when_some(files_label, |row, fl| {
-                            row.child(
-                                crate::ui::controls::inline_label(fl, palette.fonts.micro, palette)
-                                    .text_color(palette.text_muted),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_shrink_0()
-                        .font_family(palette.mono_font_family)
-                        .text_size(palette.fonts.xs)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(
-                            div()
-                                .text_color(palette.diff_add_fg)
-                                .child(format!("+{}", snap.diff_added)),
-                        )
-                        .child(
-                            div()
-                                .text_color(palette.diff_del_fg)
-                                .child(format!("-{}", snap.diff_removed)),
-                        ),
-                )
-                .test_support(),
-        );
-    }
-
-    if let Some(entries) = overview::render_entries(app_state, &overview, locale, palette) {
+    if let Some(entries) =
+        overview::render_top_nav_rows(app_state, snap, &overview, show_diff, locale, palette)
+    {
         body = body.child(entries);
     }
 
@@ -1025,15 +1011,33 @@ fn render_summary_card(
         let id = action.id.to_owned();
         let index = action.index;
         body = body.child(
-            action_button(
-                "summary-current-action",
-                label,
-                ControlTone::Ghost,
-                ControlSize::Compact,
-                palette,
-            )
-            .icon(Icon::new(icon))
-            .on_click(move |_, _, cx| jump_to_turn_action(&state, &scroll, index, &id, cx)),
+            h_flex()
+                .id("summary-current-action")
+                .cursor_pointer()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .items_center()
+                .gap_2()
+                .bg(palette.accent_soft)
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .on_click(move |_, _, cx| jump_to_turn_action(&state, &scroll, index, &id, cx))
+                .child(
+                    Icon::new(icon)
+                        .size(palette.icon(13.5))
+                        .text_color(palette.accent),
+                )
+                .child(
+                    crate::ui::controls::inline_label(label, palette.fonts.xs, palette)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary),
+                )
+                .test_support(),
         );
     }
 
@@ -1044,11 +1048,45 @@ fn render_summary_card(
         ));
     }
 
-    if !overview.subagents.is_empty() {
+    if show_subagents {
         body = body.child(bubble_divider(palette));
         body = body.child(overview::render_records(
-            app_state, store.active_thread_id.as_deref().unwrap_or_default(), scroll, overview.subagents, overview::RecordKind::Subagent,
-            budget.preview_limit, locale, palette,
+            app_state,
+            store.active_thread_id.as_deref().unwrap_or_default(),
+            scroll,
+            overview.subagents,
+            overview::RecordKind::Subagent,
+            overview::SUBAGENT_PREVIEW_LIMIT,
+            locale,
+            palette,
+        ));
+    }
+
+    if show_background {
+        body = body.child(bubble_divider(palette));
+        body = body.child(overview::render_records(
+            app_state,
+            store.active_thread_id.as_deref().unwrap_or_default(),
+            scroll,
+            background_records,
+            overview::RecordKind::Background,
+            overview::BACKGROUND_PREVIEW_LIMIT,
+            locale,
+            palette,
+        ));
+    }
+
+    if show_artifacts {
+        body = body.child(bubble_divider(palette));
+        body = body.child(overview::render_records(
+            app_state,
+            store.active_thread_id.as_deref().unwrap_or_default(),
+            scroll,
+            overview.artifacts,
+            overview::RecordKind::Artifact,
+            overview::ARTIFACT_PREVIEW_LIMIT,
+            locale,
+            palette,
         ));
     }
 
@@ -1056,22 +1094,6 @@ fn render_summary_card(
         body = body.child(bubble_divider(palette));
         body = body.child(render_schedule_section(
             app_state, schedule_snap, budget, locale, palette, cx,
-        ));
-    }
-
-    if !background.is_empty() {
-        body = body.child(bubble_divider(palette));
-        body = body.child(overview::render_records(
-            app_state, store.active_thread_id.as_deref().unwrap_or_default(), scroll, background,
-            overview::RecordKind::Background, budget.preview_limit, locale, palette,
-        ));
-    }
-
-    if !overview.artifacts.is_empty() {
-        body = body.child(bubble_divider(palette));
-        body = body.child(overview::render_records(
-            app_state, store.active_thread_id.as_deref().unwrap_or_default(), scroll, overview.artifacts, overview::RecordKind::Artifact,
-            budget.preview_limit, locale, palette,
         ));
     }
 
@@ -1107,6 +1129,7 @@ fn render_summary_card(
             .id("thread-summary-card")
             .w(px(SUMMARY_CARD_WIDTH_PX))
             .min_w_0()
+            .max_h_full()
             .overflow_hidden(),
         palette,
     )

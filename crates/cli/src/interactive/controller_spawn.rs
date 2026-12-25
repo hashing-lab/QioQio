@@ -406,6 +406,7 @@ async fn spawn_controller_with_role_llms(
     let blackboard_plugin = assembled.blackboard_plugin;
     let telemetry = assembled.telemetry;
     let scenario_switch = assembled.scenario_switch;
+    let mux_manager = assembled.mux_manager;
     telemetry.set_plan_mode(plan_plugin.is_active());
     telemetry.set_work_mode(interaction_mode.to_work_mode().as_str());
     telemetry.set_sandbox_mode(match persistent_sandbox.sandbox_status().mode {
@@ -414,6 +415,7 @@ async fn spawn_controller_with_role_llms(
         qioqio_sandbox::SandboxMode::Off => "off",
     });
     let shared_telemetry = Arc::new(StdRwLock::new(Arc::clone(&telemetry)));
+    let shared_mux = Arc::new(StdRwLock::new(Arc::clone(&mux_manager)));
     let shared_compaction_supported = Arc::new(AtomicBool::new(false));
     let shared_context_window = Arc::new(StdRwLock::new(profile.model.context_window));
     let (scenario_tx, scenario_rx) = mpsc::unbounded_channel();
@@ -649,6 +651,7 @@ async fn spawn_controller_with_role_llms(
         output_compressor,
         telemetry,
         shared_telemetry: Arc::clone(&shared_telemetry),
+        shared_mux: Arc::clone(&shared_mux),
         scenario_switch,
         scenario_tx,
         harness_mcp_bridge,
@@ -741,6 +744,7 @@ async fn spawn_controller_with_role_llms(
         shared_mode,
         shared_guards,
         shared_telemetry,
+        shared_mux,
         backend_hook,
         shared_untrusted,
         shared_explicit_untrusted,

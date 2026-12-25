@@ -1005,3 +1005,72 @@ async fn wait_for_fast_fails_when_builtin_session_exits_early() {
 
     mgr.cleanup_all().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn list_background_jobs_snapshot_inspect_and_kill_lifecycle() {
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let bash = BashPtyTool::new()
+        .with_unsandboxed_fallback(true)
+        .with_mux_detach(
+            Arc::clone(&mgr),
+            AutoDetachConfig {
+                sync_detach_ms: 200,
+                max_background_jobs: 4,
+                background_job_max_wall_secs: 30,
+            },
+        );
+    let ctx = test_ctx(ws.path());
+
+    let res = bash
+        .execute(
+            json!({
+                "command": "echo BG_BOOT_OK; sleep 15",
+                "background": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let job_id = res.metadata["mux_session_id"]
+        .as_str()
+        .expect("mux_session_id")
+        .to_owned();
+
+    let jobs = mgr
+        .list_background_jobs_for_session(Some(ctx.session_id.as_str()))
+        .await;
+    let job = jobs.iter().find(|j| j.id == job_id).expect("listed job");
+    assert!(job.alive);
+    assert!(job.is_auto_background);
+    assert!(job.command.contains("BG_BOOT_OK"));
+
+    let pane = mgr
+        .capture_pane_for_session(&job_id, Some(100), Some(ctx.session_id.as_str()))
+        .await
+        .expect("capture pane");
+    assert!(pane.contains("BG_BOOT_OK"), "pane={pane}");
+
+    mgr.kill_session_for_session(&job_id, Some(ctx.session_id.as_str()))
+        .await
+        .expect("kill session");
+    let after = mgr
+        .list_background_jobs_for_session(Some(ctx.session_id.as_str()))
+        .await;
+    assert!(
+        after.iter().all(|j| j.id != job_id || !j.alive),
+        "killed background job must no longer report alive"
+    );
+
+    mgr.cleanup_all().await.unwrap();
+}

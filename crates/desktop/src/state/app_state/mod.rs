@@ -549,6 +549,15 @@ pub struct NewProjectModalState {
     pub error: Option<String>,
 }
 
+/// Latest captured pane output and live status for a managed background job (`bg_*` / `mux_session`).
+#[derive(Clone, Debug, Default)]
+pub struct BackgroundJobOutputCache {
+    pub output: String,
+    pub alive: bool,
+    pub error: Option<String>,
+    pub loading: bool,
+}
+
 /// Pure, headless-testable desktop application store containing all workspace data,
 /// UI layout toggles, mock simulator controls, and infrastructure handles.
 pub struct DesktopStore {
@@ -778,6 +787,8 @@ pub struct DesktopStore {
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
     pub(crate) local_session_status: HashMap<ThreadId, qioqio_daemon::local_session::LocalSessionStatus>,
     pub(crate) local_blackboard: HashMap<ThreadId, Vec<BlackboardEntrySummary>>,
+    pub local_background_jobs: HashMap<ThreadId, Vec<qioqio_daemon::local_session::LocalBackgroundJob>>,
+    pub background_job_outputs: HashMap<(ThreadId, String), BackgroundJobOutputCache>,
     /// Pure in-memory runtime projection per `(thread_id, member_id)` for multi-agent Rooms.
     pub room_member_runtime: HashMap<(ThreadId, String), MemberRuntimeView>,
     /// Maps active private DM `turn_id` -> `(thread_id, member_id)` so streaming deltas route into
@@ -787,7 +798,7 @@ pub struct DesktopStore {
     pub selected_room_inspector: Option<(ThreadId, String)>,
     /// User toggle requesting a task-scoped isolated worktree on the next Room message send.
     pub room_next_isolation: RoomTaskIsolation,
-    /// Interactive state for the Add/Edit Room Member modal.
+        /// Interactive state for the Add/Edit Room Member modal.
     pub room_member_modal: Option<RoomMemberModalState>,
     pub remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool,
     pub remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState,

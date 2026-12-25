@@ -1026,20 +1026,6 @@ pub fn render_messages_timeline(
                         scroll_col.into_any_element()
                     }
                 })
-                // Codex-inspired top-right floating Summary Card / Compact Pill
-                .when_some(summary_overlay, |wrap, overlay| {
-                    wrap.child(div().absolute().top_3().right_5().child(overlay))
-                })
-                // Floating in-conversation search bar (`Ctrl+F` / `Cmd+F`), positioned clear of the Summary overlay
-                .when_some(search_bar_el, |wrap, bar| {
-                    wrap.child(
-                        div()
-                            .absolute()
-                            .top(search_bar_top)
-                            .right(search_bar_right)
-                            .child(bar),
-                    )
-                })
                 // Soft bottom fade scrim dissolving scrolled content cleanly into the composer area
                 .child(
                     div()
@@ -1055,6 +1041,30 @@ pub fn render_messages_timeline(
                         )),
                 )
                 .vertical_scrollbar(scroll_handle)
+                // Codex-inspired top-right floating Summary Card / Compact Pill (painted above scrim)
+                .when_some(summary_overlay, |wrap, overlay| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .top_3()
+                            .bottom_3()
+                            .right_5()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .child(overlay),
+                    )
+                })
+                // Floating in-conversation search bar (`Ctrl+F` / `Cmd+F`), positioned clear of the Summary overlay
+                .when_some(search_bar_el, |wrap, bar| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .top(search_bar_top)
+                            .right(search_bar_right)
+                            .child(bar),
+                    )
+                })
                 // Floating scroll-to-bottom button centered along the conversation & composer axis,
                 // elevated cleanly above the bottom fade scrim without shifting scroll layout.
                 .when(show_scroll_bottom, |wrap| {

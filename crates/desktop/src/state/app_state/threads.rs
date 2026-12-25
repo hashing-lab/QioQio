@@ -753,6 +753,9 @@ impl DesktopStore {
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
         self.local_blackboard.remove(thread_id);
+        self.local_background_jobs.remove(thread_id);
+        self.background_job_outputs
+            .retain(|(owner, _), _| owner != thread_id);
         self.local_approvals.retain(|_, (owner, _)| owner != thread_id);
         let was_no_project = self
             .threads
