@@ -152,7 +152,7 @@ export function MobileShell({ client, onCycleLayout }: MobileShellProps) {
             <List className="w-5 h-5" />
           </button>
           <div className="min-w-0">
-            <div className="text-[var(--qio-font-sm)] font-semibold truncate text-[var(--qio-text)]">
+            <div className="text-[length:var(--qio-font-sm)] font-semibold truncate text-[var(--qio-text)]">
               {summary?.title ?? connection.hostName}
             </div>
             <div className="flex items-center gap-1.5 text-[11px] text-[var(--qio-muted)]">
