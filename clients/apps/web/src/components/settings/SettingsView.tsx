@@ -103,7 +103,7 @@ export function SettingsView({
             <button
               type="button"
               onClick={onBack}
-              className={`min-h-[34px] min-w-[84px] px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-sm)] font-medium text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] cursor-pointer transition-colors ${shellIconFocus}`}
+              className={`min-h-[34px] min-w-[84px] px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[length:var(--qio-font-sm)] font-medium text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] cursor-pointer transition-colors ${shellIconFocus}`}
             >
               <ArrowLeft className="w-4 h-4" />
               <span>{t("Back", "返回对话")}</span>
@@ -225,7 +225,7 @@ export function SettingsView({
       <main className="flex-1 min-w-0 min-h-0 flex flex-col">
         {!compact && (
           <header className="h-12 shrink-0 px-6 border-b border-[var(--qio-line-subtle)] flex items-center justify-between">
-            <h1 className="text-[var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
+            <h1 className="text-[length:var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
               {navItems.find((n) => n.id === tab)?.label}
             </h1>
             <button
