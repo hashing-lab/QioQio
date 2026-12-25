@@ -921,3 +921,117 @@ fn qa_timeline_long_gap_shows_date_without_guessing_legacy_history(cx: &mut gpui
     assert!(ui.exists(cx, eid(format!("message-date-{next_id}"))));
     assert!(ui.exists(cx, eid(format!("turn-meta-{next_turn}"))));
 }
+
+#[gpui_kit::test]
+fn qa_timeline_session_file_changes_card_expand_collapse_and_review(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use qioqio_desktop::domain::{DiffFile, FileChangeStatus, RightDockTab};
+
+    let ui = launch_en_empty(cx);
+    let (_, turn_id) = ui.seed_completed_turn(cx, "Audit contracts", "Completed audit summary.");
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().unwrap();
+        s.diffs.insert(
+            tid,
+            vec![
+                DiffFile {
+                    id: "df-1".into(),
+                    path: "crates/cli/src/wiring/llm.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    staged: false,
+                    language: "rust".into(),
+                    added: 120,
+                    removed: 14,
+                    hunks: vec![],
+                    checkpoint_turn: None,
+                },
+                DiffFile {
+                    id: "df-2".into(),
+                    path: "crates/core/src/engine.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    staged: false,
+                    language: "rust".into(),
+                    added: 7,
+                    removed: 0,
+                    hunks: vec![],
+                    checkpoint_turn: None,
+                },
+            ],
+        );
+    });
+    ui.render(cx);
+
+    let card_id = eid(format!("session-changes-card-{turn_id}"));
+    let toggle_id = eid(format!("session-changes-toggle-{turn_id}"));
+    let review_id = eid(format!("session-changes-review-{turn_id}"));
+    let row0_id = eid(format!("session-changes-row-{turn_id}-0"));
+    let row1_id = eid(format!("session-changes-row-{turn_id}-1"));
+
+    ui.assert_visible(cx, card_id);
+    ui.assert_visible(cx, review_id);
+    ui.assert_visible(cx, row0_id.clone());
+    ui.assert_visible(cx, row1_id.clone());
+
+    // Collapse & expand
+    ui.click(cx, toggle_id.clone());
+    ui.assert_absent(cx, row0_id.clone());
+    ui.click(cx, toggle_id);
+    ui.assert_visible(cx, row1_id.clone());
+
+    // Clicking a changed file row opens the Diff dock focused on that file
+    ui.click(cx, row1_id);
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(
+        ui.store_read(cx, |s| s.right_dock_tab),
+        RightDockTab::Diff
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.selected_diff_file_id.as_deref().map(str::to_owned)),
+        Some("df-2".to_owned())
+    );
+}
+
+#[gpui_kit::test]
+fn qa_timeline_directory_link_opens_focused_file_tree_listing(cx: &mut gpui_kit::TestAppContext) {
+    use qioqio_desktop::domain::RightDockTab;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("audit_0xEE030/src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("SwapCall.sol"), "pragma solidity ^0.8.20;\n").unwrap();
+
+    let ui = launch_en_empty(cx);
+    let root_str = tmp.path().to_string_lossy().into_owned();
+    ui.store_update(cx, |s| {
+        if let Some(tid) = s.active_thread_id.clone()
+            && let Some(pid) = s
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.project_id.clone())
+            && let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid)
+        {
+            proj.root_path = root_str.clone();
+        }
+        s.open_directory_in_file_tree("audit_0xEE030/src");
+    });
+    ui.render(cx);
+
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(
+        ui.store_read(cx, |s| s.right_dock_tab),
+        RightDockTab::Files
+    );
+    ui.assert_visible(cx, "ft-focus-dir-bar");
+    ui.assert_visible(cx, "ft-focus-dir-back");
+    ui.assert_visible(cx, "ft-file-0");
+
+    // Clicking the listed file previews its content immediately
+    ui.click(cx, "ft-file-0");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()),
+        Some("audit_0xEE030/src/SwapCall.sol".to_owned())
+    );
+    ui.assert_visible(cx, "ft-preview-card");
+}

@@ -438,10 +438,10 @@ fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut Te
     ui.click(cx, "summary-sec-next-toggle");
     ui.assert_visible(cx, "sum-next-t-live-2");
 
-    // Click milestone to advance Active -> Reached and verify persisted to SQLite
+    // Milestones are agent-managed: clicking a row must NOT mutate its status.
     ui.click(cx, "sum-ms-m-live-1");
     let persisted_ms = ui.store_read(cx, |s| s.db.load_all_thread_milestones().unwrap());
-    assert_eq!(persisted_ms[&tid][0].status, MilestoneStatus::Reached);
+    assert_eq!(persisted_ms[&tid][0].status, MilestoneStatus::Active);
 
     // Inline quick-add a user task
     ui.click(cx, "summary-task-add");

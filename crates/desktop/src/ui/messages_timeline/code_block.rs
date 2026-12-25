@@ -144,11 +144,13 @@ pub(crate) fn render_selectable_markdown_chunk(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    render_selectable_markdown_chunk_with_citations(
+    render_selectable_markdown_chunk_with_citations_and_paths(
         app_state,
         id,
         chunk,
         0,
+        None,
+        &[],
         font_size,
         text_color,
         line_height,
@@ -158,21 +160,27 @@ pub(crate) fn render_selectable_markdown_chunk(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_selectable_markdown_chunk_with_citations(
+pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
     app_state: &Entity<AppState>,
     id: &str,
     chunk: String,
     known_source_count: usize,
+    project_root: Option<&str>,
+    workspace_files: &[String],
     font_size: gpui_kit::Pixels,
     text_color: Hsla,
     line_height: gpui_kit::DefiniteLength,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let rendered = crate::state::rewrite_research_citations(&chunk, known_source_count);
+    let with_citations = crate::state::rewrite_research_citations(&chunk, known_source_count);
+    let rendered =
+        path_links::rewrite_markdown_path_links(&with_citations, project_root, workspace_files);
     let st_tbl = app_state.clone();
     let st_link = app_state.clone();
     let pal = *palette;
+    let tip_root = project_root.map(str::to_owned);
+    let click_root = project_root.map(str::to_owned);
     BaseTextView::markdown(ElementId::Name(id.to_owned().into()), rendered)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
@@ -181,10 +189,69 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations(
         .line_height(line_height)
         .text_size(font_size)
         .text_color(text_color)
+        .link_tooltip(move |url, window, cx| {
+            let label = if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
+                match locale {
+                    Locale::EnUs => format!("Source #{source_idx}"),
+                    Locale::ZhCn => format!("来源 #{source_idx}"),
+                }
+            } else if let Some(target) =
+                path_links::parse_workspace_link_url(url.as_ref(), tip_root.as_deref(), &[])
+            {
+                match target {
+                    path_links::WorkspacePathTarget::File {
+                        rel_path,
+                        line_label,
+                        ..
+                    } => {
+                        let full = match line_label {
+                            Some(ll) => format!("{rel_path}:{ll}"),
+                            None => rel_path,
+                        };
+                        match locale {
+                            Locale::EnUs => format!("{full} · Click to preview"),
+                            Locale::ZhCn => format!("{full} · 点击预览"),
+                        }
+                    }
+                    path_links::WorkspacePathTarget::Directory { rel_dir } => match locale {
+                        Locale::EnUs => format!("{rel_dir}/ · Click to list directory"),
+                        Locale::ZhCn => format!("{rel_dir}/ · 点击查看目录"),
+                    },
+                }
+            } else {
+                url.to_string()
+            };
+            Tooltip::new(label).build(window, cx)
+        })
         .on_link_click(move |url, _, _, cx| {
             if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
                 st_link.update(cx, |s, cx| {
                     s.store.open_research_source(source_idx);
+                    cx.notify();
+                });
+                return;
+            }
+            let workspace_files_snap = st_link.read(cx).store.workspace_files.clone();
+            let active_root = st_link
+                .read(cx)
+                .store
+                .active_workdir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| click_root.clone());
+            if let Some(target) = path_links::parse_workspace_link_url(
+                url.as_ref(),
+                active_root.as_deref(),
+                &workspace_files_snap,
+            ) {
+                st_link.update(cx, |s, cx| {
+                    match target {
+                        path_links::WorkspacePathTarget::File { rel_path, line, .. } => {
+                            s.store.open_file_tree_preview_with_line(&rel_path, line);
+                        }
+                        path_links::WorkspacePathTarget::Directory { rel_dir } => {
+                            s.store.open_directory_in_file_tree(&rel_dir);
+                        }
+                    }
                     cx.notify();
                 });
             } else {

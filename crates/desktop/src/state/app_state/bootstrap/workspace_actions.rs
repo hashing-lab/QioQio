@@ -377,6 +377,41 @@ impl DesktopStore {
         self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::File(rel_path.to_owned()));
     }
 
+    /// Opens a workspace file in preview, preferring source view when an explicit line number is targeted.
+    pub fn open_file_tree_preview_with_line(&mut self, rel_path: &str, line: Option<usize>) {
+        self.open_file_tree_preview(rel_path);
+        if line.is_some() {
+            self.set_dock_file_prefers_source(rel_path, true);
+        }
+    }
+
+    /// Opens the right-dock Files panel directly focused on directory `rel_dir` (listing its
+    /// immediate subdirectories and files cleanly with breadcrumb navigation).
+    pub fn open_directory_in_file_tree(&mut self, rel_dir: &str) {
+        use std::path::{Component, Path};
+        let norm = rel_dir.trim().trim_start_matches("./").trim_end_matches('/');
+        if norm.is_empty()
+            || !Path::new(norm)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return;
+        }
+        let mut prefix = String::new();
+        for seg in norm.split('/').filter(|s| !s.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            self.file_tree_expanded_dirs.insert(prefix.clone());
+        }
+        self.file_tree_search.clear();
+        self.file_tree_focus_dir = Some(norm.to_owned());
+        self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::Tool(
+            RightDockTab::Files,
+        ));
+    }
+
     pub(crate) fn load_file_tree_preview(&mut self, rel_path: &str) {
         use crate::ui::composer::attachments::{AttachmentPreviewData, load_local_preview};
         use std::path::{Component, Path};

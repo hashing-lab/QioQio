@@ -483,21 +483,28 @@ pub fn derive_thread_summary(
         Vec::new()
     };
 
-    // 5. 里程碑（持久化里程碑 + 时间线检查点去重融合）
-    let mut ms_items: Vec<SummaryMilestoneItem> = milestones
+    // 5. 里程碑（持久化里程碑 + 时间线检查点去重融合；由 Agent 托管状态，未达成项优先前置展示）
+    let mut ms_items: Vec<(usize, SummaryMilestoneItem)> = milestones
         .iter()
-        .map(|m| SummaryMilestoneItem {
-            id: m.id.clone(),
-            title: m.title.clone(),
-            status: m.status,
-            editable_milestone_id: Some(m.id.clone()),
-            checkpoint_turn: None,
+        .enumerate()
+        .map(|(idx, m)| {
+            (
+                idx,
+                SummaryMilestoneItem {
+                    id: m.id.clone(),
+                    title: m.title.clone(),
+                    status: m.status,
+                    editable_milestone_id: None,
+                    checkpoint_turn: None,
+                },
+            )
         })
         .collect();
     let known_refs: std::collections::HashSet<&str> = milestones
         .iter()
         .filter_map(|m| m.checkpoint_git_ref.as_deref())
         .collect();
+    let mut next_order = ms_items.len();
     for item in timeline {
         if item.is_empty_checkpoint() {
             continue;
@@ -523,15 +530,28 @@ pub fn derive_thread_summary(
                     Locale::ZhCn => format!("检查点 #{turn_index}（{files_changed} 个文件）"),
                 }
             };
-            ms_items.push(SummaryMilestoneItem {
-                id: format!("cp-ms-{id}"),
-                title,
-                status: MilestoneStatus::Reached,
-                editable_milestone_id: None,
-                checkpoint_turn: Some(*turn_index),
-            });
+            ms_items.push((
+                next_order,
+                SummaryMilestoneItem {
+                    id: format!("cp-ms-{id}"),
+                    title,
+                    status: MilestoneStatus::Reached,
+                    editable_milestone_id: None,
+                    checkpoint_turn: Some(*turn_index),
+                },
+            ));
+            next_order += 1;
         }
     }
+    // Unreached milestones surface first (`Active` -> `Planned`), followed by `Reached`
+    // (most recently reached first) so compact previews never hide upcoming milestones behind
+    // older completed ones.
+    ms_items.sort_by_key(|(idx, m)| match m.status {
+        MilestoneStatus::Active => (0u8, *idx),
+        MilestoneStatus::Planned => (1u8, *idx),
+        MilestoneStatus::Reached => (2u8, usize::MAX - *idx),
+    });
+    let ms_items: Vec<SummaryMilestoneItem> = ms_items.into_iter().map(|(_, m)| m).collect();
     let milestones_reached = ms_items
         .iter()
         .filter(|m| m.status == MilestoneStatus::Reached)
@@ -897,5 +917,65 @@ mod tests {
             wt_snap.worktree_path.as_deref(),
             Some("/tmp/qioqio-worktrees/qioqio-harness/feat-summary-wt")
         );
+    }
+
+    #[test]
+    fn milestones_prioritize_unreached_ahead_of_reached_and_stay_agent_managed() {
+        let mut thread = sample_thread();
+        thread.id = "thr-ms".into();
+        let milestones = vec![
+            ThreadMilestone {
+                id: "m1".into(),
+                thread_id: "thr-ms".into(),
+                title: "Step 1 done".into(),
+                status: MilestoneStatus::Reached,
+                source: MilestoneSource::Agent,
+                checkpoint_git_ref: None,
+                reached_at_ms: Some(1),
+            },
+            ThreadMilestone {
+                id: "m2".into(),
+                thread_id: "thr-ms".into(),
+                title: "Step 2 done".into(),
+                status: MilestoneStatus::Reached,
+                source: MilestoneSource::Agent,
+                checkpoint_git_ref: None,
+                reached_at_ms: Some(2),
+            },
+            ThreadMilestone {
+                id: "m3".into(),
+                thread_id: "thr-ms".into(),
+                title: "Step 3 upcoming".into(),
+                status: MilestoneStatus::Planned,
+                source: MilestoneSource::Agent,
+                checkpoint_git_ref: None,
+                reached_at_ms: None,
+            },
+            ThreadMilestone {
+                id: "m4".into(),
+                thread_id: "thr-ms".into(),
+                title: "Step 4 in progress".into(),
+                status: MilestoneStatus::Active,
+                source: MilestoneSource::Agent,
+                checkpoint_git_ref: None,
+                reached_at_ms: None,
+            },
+        ];
+        let snap = derive_thread_summary(
+            &thread,
+            Some("proj"),
+            None,
+            Some("code-audit"),
+            &[],
+            &[],
+            &[],
+            &[],
+            &milestones,
+            &[],
+            Locale::ZhCn,
+        );
+        let ordered_ids: Vec<&str> = snap.milestones.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ordered_ids, vec!["m4", "m3", "m2", "m1"]);
+        assert!(snap.milestones.iter().all(|m| m.editable_milestone_id.is_none()));
     }
 }

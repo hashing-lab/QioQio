@@ -38,13 +38,15 @@ use crate::ui::summary_panel::{
 mod cards;
 pub(crate) use cards::render_pending_dock;
 pub(crate) mod code_block;
+mod file_changes_card;
 pub(crate) mod inline_image;
 mod message_time;
+pub(crate) mod path_links;
 mod turns;
 mod work_log;
 use cards::*;
 use code_block::*;
-pub(crate) use code_block::render_selectable_markdown_chunk_with_citations;
+pub(crate) use code_block::render_selectable_markdown_chunk_with_citations_and_paths;
 use turns::*;
 pub(crate) use turns::{
     AssistantTurnRenderOptions, render_assistant_turn_with_options, render_simple_user_bubble,
@@ -456,10 +458,18 @@ pub fn render_messages_timeline(
     let locale = store.active_locale();
     let active_thread_id = store.active_thread_id.clone();
     let expanded_resolved_approvals = store.expanded_resolved_approvals.clone();
+    let session_changes_collapsed = active_thread_id
+        .as_deref()
+        .is_some_and(|tid| store.session_changes_collapsed.contains(tid));
+    let active_diffs = store.active_diffs().to_vec();
+    let workspace_files = store.workspace_files.clone();
     let active_room_config = store
         .active_thread()
         .and_then(|t| t.room_config.clone());
-    let project_root = store.active_project().map(|p| p.root_path.clone());
+    let project_root = store
+        .active_workdir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| store.active_project().map(|p| p.root_path.clone()));
     let all_items = store.active_timeline();
     let awaiting_action = timeline_has_turn_action(all_items);
     let items: Vec<TimelineItem> = all_items
@@ -600,7 +610,16 @@ pub fn render_messages_timeline(
     } else {
         (0, false)
     };
-    let last_completed_assistant_id = has_deep_research_report
+    let has_active_stream = items.iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::AssistantTurn {
+                is_streaming: true,
+                ..
+            }
+        )
+    });
+    let final_completed_assistant_id = (!has_active_stream)
         .then(|| {
             items.iter().rev().find_map(|item| match item {
                 TimelineItem::AssistantTurn {
@@ -611,6 +630,9 @@ pub fn render_messages_timeline(
                 _ => None,
             })
         })
+        .flatten();
+    let report_cta_turn_id = has_deep_research_report
+        .then(|| final_completed_assistant_id.clone())
         .flatten();
     let max_y = f32::from(scroll_handle.max_offset().y);
     let cur_y = f32::from(scroll_handle.offset().y);
@@ -866,8 +888,12 @@ pub fn render_messages_timeline(
                                     active_thread_id.as_deref(),
                                     active_room_config.as_ref(),
                                     project_root.as_deref(),
+                                    &workspace_files,
+                                    &active_diffs,
+                                    session_changes_collapsed,
                                     research_source_count,
-                                    last_completed_assistant_id.as_deref(),
+                                    report_cta_turn_id.as_deref(),
+                                    final_completed_assistant_id.as_deref(),
                                     &expanded_resolved_approvals,
                                     &highlighter,
                                     palette,
@@ -1238,8 +1264,12 @@ fn render_timeline_item(
     active_thread_id: Option<&str>,
     room_config: Option<&RoomConfig>,
     project_root: Option<&str>,
+    workspace_files: &[String],
+    active_diffs: &[DiffFile],
+    session_changes_collapsed: bool,
     research_source_count: usize,
     report_cta_turn_id: Option<&str>,
+    session_changes_turn_id: Option<&str>,
     expanded_resolved_approvals: &std::collections::HashSet<String>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
@@ -1323,35 +1353,61 @@ fn render_timeline_item(
             tokens_out,
             cached_tokens,
             cost_usd,
-        } => render_assistant_turn(
-            app_state,
-            &id,
-            &model_id,
-            agent_backend,
-            participant.as_ref(),
-            task_worktree_id.as_deref(),
-            active_thread_id,
-            room_config,
-            thinking,
-            work_log,
-            work_log_collapsed,
-            &markdown,
-            segments,
-            project_root,
-            is_streaming,
-            awaiting_action,
-            duration_ms,
-            tokens_in,
-            tokens_out,
-            cached_tokens,
-            cost_usd,
-            research_source_count,
-            report_cta_turn_id == Some(id.as_str()),
-            highlighter,
-            palette,
-            locale,
-        )
-        .into_any_element(),
+        } => {
+            let session_changes_card = if !is_streaming
+                && session_changes_turn_id == Some(id.as_str())
+            {
+                let entries = file_changes_card::collect_session_changed_files(
+                    active_diffs,
+                    &work_log,
+                    project_root,
+                );
+                (!entries.is_empty()).then(|| {
+                    file_changes_card::render_session_file_changes_card(
+                        app_state,
+                        &id,
+                        active_thread_id,
+                        entries,
+                        session_changes_collapsed,
+                        palette,
+                        locale,
+                    )
+                })
+            } else {
+                None
+            };
+            render_assistant_turn(
+                app_state,
+                &id,
+                &model_id,
+                agent_backend,
+                participant.as_ref(),
+                task_worktree_id.as_deref(),
+                active_thread_id,
+                room_config,
+                thinking,
+                work_log,
+                work_log_collapsed,
+                &markdown,
+                segments,
+                project_root,
+                workspace_files,
+                session_changes_card,
+                is_streaming,
+                awaiting_action,
+                duration_ms,
+                tokens_in,
+                tokens_out,
+                cached_tokens,
+                cost_usd,
+                research_source_count,
+                report_cta_turn_id == Some(id.as_str()),
+                highlighter,
+                palette,
+                locale,
+            )
+            .into_any_element()
+        }
         TimelineItem::CheckpointMarker {
             id,
             turn_index,

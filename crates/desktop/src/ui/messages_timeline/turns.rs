@@ -949,6 +949,7 @@ fn render_markdown_chunk_group(
     id_prefix: &str,
     markdown: &str,
     project_root: Option<&str>,
+    workspace_files: &[String],
     research_source_count: usize,
     max_image_w: f32,
     max_image_h: f32,
@@ -965,11 +966,13 @@ fn render_markdown_chunk_group(
             MarkdownSegment::Prose(chunk) => div()
                 .w_full()
                 .min_w_0()
-                .child(render_selectable_markdown_chunk_with_citations(
+                .child(render_selectable_markdown_chunk_with_citations_and_paths(
                     &st_tbl,
                     &format!("asst-md-{id_prefix}-{idx}"),
                     chunk,
                     research_source_count,
+                    project_root,
+                    workspace_files,
                     palette.fonts.body,
                     palette.prose_body_fg(),
                     gpui_kit::relative(1.58),
@@ -1036,6 +1039,8 @@ pub(super) fn render_assistant_turn(
     markdown: &str,
     segments: Vec<TurnSegment>,
     project_root: Option<&str>,
+    workspace_files: &[String],
+    session_changes_card: Option<AnyElement>,
     is_streaming: bool,
     awaiting_action: bool,
     duration_ms: u64,
@@ -1049,7 +1054,7 @@ pub(super) fn render_assistant_turn(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    render_assistant_turn_with_options(
+    render_assistant_turn_inner(
         app_state,
         id,
         model_id,
@@ -1064,6 +1069,8 @@ pub(super) fn render_assistant_turn(
         markdown,
         segments,
         project_root,
+        workspace_files,
+        session_changes_card,
         is_streaming,
         awaiting_action,
         duration_ms,
@@ -1096,6 +1103,71 @@ pub(crate) fn render_assistant_turn_with_options(
     markdown: &str,
     segments: Vec<TurnSegment>,
     project_root: Option<&str>,
+    is_streaming: bool,
+    awaiting_action: bool,
+    duration_ms: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    cached_tokens: u64,
+    cost_usd: f64,
+    research_source_count: usize,
+    show_report_cta: bool,
+    highlighter: &SyntaxHighlighter,
+    palette: &DesktopPalette,
+    locale: Locale,
+    opts: AssistantTurnRenderOptions<'_>,
+) -> impl IntoElement {
+    render_assistant_turn_inner(
+        app_state,
+        id,
+        model_id,
+        agent_backend,
+        participant,
+        task_worktree_id,
+        active_thread_id,
+        room_config,
+        thinking,
+        work_log,
+        work_log_collapsed,
+        markdown,
+        segments,
+        project_root,
+        &[],
+        None,
+        is_streaming,
+        awaiting_action,
+        duration_ms,
+        tokens_in,
+        tokens_out,
+        cached_tokens,
+        cost_usd,
+        research_source_count,
+        show_report_cta,
+        highlighter,
+        palette,
+        locale,
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_turn_inner(
+    app_state: &Entity<AppState>,
+    id: &str,
+    model_id: &str,
+    agent_backend: Option<AgentBackend>,
+    participant: Option<&ParticipantTag>,
+    task_worktree_id: Option<&str>,
+    active_thread_id: Option<&str>,
+    room_config: Option<&RoomConfig>,
+    thinking: Option<ThinkingBlock>,
+    work_log: Vec<WorkLogEntry>,
+    work_log_collapsed: bool,
+    markdown: &str,
+    segments: Vec<TurnSegment>,
+    project_root: Option<&str>,
+    workspace_files: &[String],
+    session_changes_card: Option<AnyElement>,
     is_streaming: bool,
     awaiting_action: bool,
     duration_ms: u64,
@@ -1409,6 +1481,7 @@ pub(crate) fn render_assistant_turn_with_options(
                                     &format!("{pfx}{id}-{seg_id}"),
                                     &text,
                                     project_root,
+                                    workspace_files,
                                     research_source_count,
                                     opts.max_image_w,
                                     opts.max_image_h,
@@ -1460,6 +1533,7 @@ pub(crate) fn render_assistant_turn_with_options(
                             &format!("{pfx}{id}"),
                             markdown,
                             project_root,
+                            workspace_files,
                             research_source_count,
                             opts.max_image_w,
                             opts.max_image_h,
@@ -1529,6 +1603,9 @@ pub(crate) fn render_assistant_turn_with_options(
                     })
                     .test_support(),
             )
+        })
+        .when(!is_streaming, |this| {
+            this.when_some(session_changes_card, gpui_kit::ParentElement::child)
         })
         // Minimalist Completed Assistant Footer (hidden during streaming)
         .when(!is_streaming, |this| {
