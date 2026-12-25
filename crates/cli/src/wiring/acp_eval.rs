@@ -188,7 +188,44 @@ impl AcpPolicyGuard {
         }
     }
 
-    pub(super) fn extract_candidate_paths(&self, view: &AcpPermissionRequest, is_bb: bool) -> Vec<String> {
+    /// Returns true when a non-command `view.title` path token (e.g. Antigravity's display label
+    /// `File ../../data/git/repo/AUDIT_REPORT.md` computed relative to `$HOME`) is merely a
+    /// parent-relative display alias for a path already present in `locations` or `raw_input`.
+    fn is_redundant_relative_title_alias(
+        &self,
+        cand: &str,
+        structured_canons: &[std::path::PathBuf],
+    ) -> bool {
+        let mut rest = cand.trim();
+        let mut stripped_parent = false;
+        while let Some(after) = rest.strip_prefix("../").or_else(|| rest.strip_prefix("..\\")) {
+            stripped_parent = true;
+            rest = after;
+        }
+        if !stripped_parent || rest.is_empty() || rest.contains("..") {
+            return false;
+        }
+        let abs_candidate = format!("/{rest}");
+        if self
+            .resolve_candidate_path(&abs_candidate)
+            .is_ok_and(|canon| structured_canons.iter().any(|known| known == &canon))
+        {
+            return true;
+        }
+        // Also match sibling-relative display paths (e.g. `../repo/sub/file.md`) when `rest`
+        // has at least two path components and matches the exact trailing components of a
+        // canonicalized structured path already present in `locations` / `raw_input`.
+        let suffix = Path::new(rest);
+        suffix.components().count() >= 2
+            && structured_canons.iter().any(|known| known.ends_with(suffix))
+    }
+
+    pub(super) fn extract_candidate_paths(
+        &self,
+        view: &AcpPermissionRequest,
+        is_cmd: bool,
+        is_bb: bool,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         for loc in &view.locations {
             let s = loc.to_string_lossy().trim().to_owned();
@@ -228,10 +265,27 @@ impl AcpPolicyGuard {
             }
         }
 
+        let structured_canons: Vec<std::path::PathBuf> = if !is_cmd && !out.is_empty() {
+            out.iter()
+                .filter_map(|raw| self.resolve_candidate_path(raw).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut title_paths = Vec::new();
         Self::push_filtered_paths(
             acp_collect_structured_paths(&json!({ "command": view.title })),
-            &mut out,
+            &mut title_paths,
         );
+        for cand in title_paths {
+            if !is_cmd
+                && !structured_canons.is_empty()
+                && self.is_redundant_relative_title_alias(&cand, &structured_canons)
+            {
+                continue;
+            }
+            out.push(cand);
+        }
         out.extend(Self::extract_embedded_file_uris(&view.title));
         out
     }

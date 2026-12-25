@@ -759,17 +759,7 @@ pub(super) fn render_error_banner(
                         .on_click(move |_, _, cx| {
                             let bid = id_retry_dismiss.clone();
                             st_retry.update(cx, |s, cx| {
-                                if let Some(last_prompt) = s.store.last_user_prompt() {
-                                    s.store.dismiss_error_banner(&bid);
-                                    s.submit_prompt_and_stream(last_prompt, cx);
-                                } else {
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(locale, "No previous prompt to retry", "没有可重试的上一条提示词"),
-                                        None,
-                                    );
-                                    cx.notify();
-                                }
+                                s.retry_failed_turn_and_stream(&bid, cx);
                             });
                         }),
                     )

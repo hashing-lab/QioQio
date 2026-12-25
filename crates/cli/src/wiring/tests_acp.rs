@@ -718,6 +718,43 @@ fn acp_command_path_scan_ignores_bare_slash_punctuation_and_dev_null_while_block
         AcpPermissionDecision::Approve { .. }
     ));
 
+    // Antigravity ACP displays workspace files in `title` relative to `$HOME` (e.g.
+    // `File ../../<abs_path_without_leading_slash>`), while passing the canonical absolute
+    // workspace path in `locations` and `raw_input.Path`. Must NOT trigger false out-of-scope block.
+    let report_path = ws.join("audit_0xEE03/AUDIT_REPORT.md");
+    let report_abs = report_path.to_string_lossy().to_string();
+    let report_rel_title = format!("File ../../{}", report_abs.trim_start_matches('/'));
+    let agy_write = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c5".to_owned(),
+        title: report_rel_title,
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![report_path.clone()],
+        raw_input: Some(json!({ "Path": report_abs })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&agy_write, false, false).is_ok(),
+        "display-relative title alias matching workspace location must not trigger out-of-scope block"
+    );
+
+    // Spoofed `../../etc/passwd` in title that does NOT match `locations` must remain hard-blocked.
+    let spoofed_title = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c6".to_owned(),
+        title: "File ../../etc/passwd".to_owned(),
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![report_path],
+        raw_input: Some(json!({ "Path": report_abs })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&spoofed_title, false, false).is_err(),
+        "spoofed out-of-scope title path not matching locations must stay blocked"
+    );
+
     // Explicit external writable root (e.g. Guard-mode scratch dir) must pass policy_path_within_writable
     let ext_scratch = tmp.path().join("external_scratch");
     std::fs::create_dir_all(&ext_scratch).unwrap();

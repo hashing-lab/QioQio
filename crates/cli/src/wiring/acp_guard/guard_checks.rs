@@ -320,7 +320,7 @@ impl AcpPolicyGuard {
     }
 
 
-    pub(super) fn resolve_candidate_path(&self, raw: &str) -> std::io::Result<PathBuf> {
+    pub(in crate::wiring) fn resolve_candidate_path(&self, raw: &str) -> std::io::Result<PathBuf> {
         let parsed = parse_policy_uri_or_path(raw)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         if parsed.contains("://") {
@@ -411,7 +411,7 @@ impl AcpPolicyGuard {
             ));
         }
 
-        let paths = self.extract_candidate_paths(view, is_bb);
+        let paths = self.extract_candidate_paths(view, is_cmd, is_bb);
         for raw in &paths {
             let canon = self.resolve_candidate_path(raw).map_err(|err| {
                 format!("fail-closed M10 could not resolve path '{raw}': {err}")

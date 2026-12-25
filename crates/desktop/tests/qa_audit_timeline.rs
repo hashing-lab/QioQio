@@ -302,6 +302,67 @@ fn qa_timeline_error_card_actions(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn qa_timeline_error_retry_continues_without_duplicate_user_bubble(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let qa = QaCase::start("qa_timeline_error_retry_continues_without_duplicate_user_bubble");
+    let ui = UiDriver::launch_with_preset(cx, PresetId::ErrorRateLimitRecovery);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    let id = active_error_id(&ui, cx);
+
+    let users_before = ui.store_read(cx, |s| {
+        s.active_timeline()
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
+            .count()
+    });
+    let turns_before = ui.store_read(cx, |s| {
+        s.active_timeline()
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::AssistantTurn { .. }))
+            .count()
+    });
+
+    ensure_visible(
+        &ui,
+        cx,
+        eid(format!("err-retry-{id}")),
+        &format!("err-retry-{id}"),
+        "error retry button",
+    );
+    ui.click(cx, eid(format!("err-retry-{id}")));
+
+    let (users_after, turns_after, banner_dismissed) = ui.store_read(cx, |s| {
+        let items = s.active_timeline();
+        let u = items
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
+            .count();
+        let t = items
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::AssistantTurn { .. }))
+            .count();
+        let d = items.iter().find_map(|i| match i {
+            TimelineItem::ErrorBanner { id: bid, dismissed, .. } if bid == &id => Some(*dismissed),
+            _ => None,
+        });
+        (u, t, d)
+    });
+    assert_eq!(
+        users_after, users_before,
+        "clicking Retry must NOT duplicate the user message bubble"
+    );
+    assert_eq!(
+        turns_after,
+        turns_before + 1,
+        "clicking Retry must append a continuation AssistantTurn"
+    );
+    assert_eq!(banner_dismissed, Some(true));
+    ui.assert_absent(cx, eid(format!("err-retry-{id}")));
+    qa.pass();
+}
+
+#[gpui_kit::test]
 fn qa_timeline_approval_banner_allow_once_deny(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_timeline_approval_banner_allow_once_deny");
     let ui = UiDriver::launch_with_preset(cx, PresetId::PendingStandardApproval);

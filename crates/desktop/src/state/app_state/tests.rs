@@ -2178,3 +2178,102 @@ fn corrupt_workspace_storage_keeps_original_and_blocks_submit() {
     assert!(store.submit_composer_text("Local fixture").is_none());
     assert_eq!(std::fs::read(path).unwrap(), marker);
 }
+
+#[test]
+fn retry_failed_turn_continues_without_duplicating_user_message() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Retry Continue".into()));
+    let (_, turn_id, _) = store
+        .submit_composer_text("Audit contract 0xEE030ec6")
+        .expect("initial turn submitted");
+
+    // Simulate partial tool progress followed by a recoverable turn error.
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "tool-1".into(),
+            kind: ToolKind::Read,
+            title: "read_file".into(),
+            target: "Router.sol".into(),
+            summary: "Read Router.sol".into(),
+            detail_output: "contract ButterRouterV3 {}".into(),
+            status: ToolStatus::Success,
+            duration_ms: 12,
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    store.apply_live_turn_event(LiveTurnEvent::TurnError {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        message: "max_wall_secs (600) exceeded".into(),
+    });
+    let banner_id = store.timelines[&tid]
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::ErrorBanner { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("error banner created");
+
+    // Create a persisted events.jsonl so retry knows prior work is in session history.
+    let session_dir = store.thread_session_dir(&tid);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(session_dir.join("events.jsonl"), "{}\n").unwrap();
+
+    let (retry_tid, retry_turn_id, retry_prompt) = store
+        .prepare_retry_failed_turn(&banner_id)
+        .expect("retry should prepare continuation turn");
+    assert_eq!(retry_tid, tid);
+    assert_ne!(retry_turn_id, turn_id);
+    assert!(
+        retry_prompt.contains("Continue directly from where the previous turn stopped"),
+        "expected continuation instruction when prior progress exists, got: {retry_prompt}"
+    );
+    assert!(retry_prompt.contains("Audit contract 0xEE030ec6"));
+
+    let items = &store.timelines[&tid];
+    let user_count = items
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
+        .count();
+    assert_eq!(user_count, 1, "retry must NOT append a duplicate UserMessage");
+    let dismissed = items.iter().find_map(|i| match i {
+        TimelineItem::ErrorBanner { id, dismissed, .. } if id == &banner_id => Some(*dismissed),
+        _ => None,
+    });
+    assert_eq!(dismissed, Some(true), "retry must dismiss the error banner");
+    assert!(matches!(
+        items.last(),
+        Some(TimelineItem::AssistantTurn { id, is_streaming: true, .. }) if id == &retry_turn_id
+    ));
+}
+
+#[test]
+fn effective_turn_model_id_preserves_persisted_acp_model_before_probe() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("ACP Persisted Model".into()));
+    store.active_agent_backend = AgentBackend::AcpAntigravity;
+    store.acp_config_options.remove(&AgentBackend::AcpAntigravity);
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.agent_backend = AgentBackend::AcpAntigravity;
+        t.model_id = "gemini-4-neon".to_owned();
+    }
+    assert_eq!(
+        store.effective_turn_model_id(&tid, AgentBackend::AcpAntigravity),
+        "gemini-4-neon",
+        "persisted ACP thread model must not be wiped to empty before probe completes"
+    );
+
+    // Native default model must STILL never leak onto an unprobed ACP thread.
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.model_id = store.config.default_model_id.clone();
+    }
+    assert_eq!(
+        store.effective_turn_model_id(&tid, AgentBackend::AcpAntigravity),
+        "",
+        "Native default model must never leak onto unprobed ACP turns"
+    );
+}

@@ -289,6 +289,178 @@ impl DesktopStore {
         Some((thread_id, turn_id, prompt_for_agent))
     }
 
+    /// Retries or continues from a recoverable `ErrorBanner` WITHOUT appending a duplicate
+    /// `TimelineItem::UserMessage` bubble. When the failed turn already executed partial work
+    /// in a persisted session (`events.jsonl`), dispatches a direct continuation instruction so
+    /// the agent picks up where it stopped instead of restarting from scratch.
+    pub fn prepare_retry_failed_turn(
+        &mut self,
+        banner_id: &str,
+    ) -> Result<(String, String, String), &'static str> {
+        if let Some(detail) = self.workspace_storage_error.clone() {
+            self.push_toast(
+                ToastLevel::Error,
+                tr(
+                    self.active_locale(),
+                    "Workspace storage unavailable; message not sent",
+                    "工作区存储不可用，消息未发送",
+                ),
+                Some(detail),
+            );
+            return Err("storage");
+        }
+        let Some(thread_id) = self.active_thread_id.clone() else {
+            return Err("no_prompt");
+        };
+        if self.is_room_thread(&thread_id) {
+            return Err("room");
+        }
+        let compacting_this_thread =
+            self.compaction_in_flight.as_deref() == Some(thread_id.as_str());
+        if self.active_thread().is_some_and(|t| t.status.is_active_work())
+            || self.is_local_session_busy(&thread_id)
+            || compacting_this_thread
+        {
+            self.push_toast(
+                ToastLevel::Info,
+                tr(
+                    self.active_locale(),
+                    "A turn is already in progress",
+                    "当前轮次正在执行中，请稍候再重试",
+                ),
+                None,
+            );
+            return Err("busy");
+        }
+
+        let (last_prompt, last_chips, had_partial_progress, banner_idx) = {
+            let items = self
+                .timelines
+                .get(&thread_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let b_idx = items.iter().rposition(|item| {
+                matches!(item, TimelineItem::ErrorBanner { id, .. } if id == banner_id)
+            });
+            let search_end = b_idx.unwrap_or(items.len());
+            let mut found_user: Option<(usize, String, Vec<ContextChip>)> = None;
+            for (idx, item) in items[..search_end].iter().enumerate().rev() {
+                if let TimelineItem::UserMessage { text, chips, .. } = item
+                    && !text.trim().is_empty()
+                {
+                    found_user = Some((idx, text.clone(), chips.clone()));
+                    break;
+                }
+            }
+            let Some((user_idx, prompt, chips)) = found_user else {
+                return Err("no_prompt");
+            };
+            let partial = items[user_idx + 1..search_end].iter().any(|item| match item {
+                TimelineItem::AssistantTurn {
+                    thinking,
+                    work_log,
+                    markdown,
+                    ..
+                } => {
+                    !work_log.is_empty()
+                        || !markdown.trim().is_empty()
+                        || thinking
+                            .as_ref()
+                            .is_some_and(|tb| !tb.text.trim().is_empty())
+                }
+                _ => false,
+            });
+            (prompt, chips, partial, b_idx)
+        };
+
+        let context_header = format_context_chip_header(&last_chips);
+        let has_runtime_session = self
+            .thread_session_dir(&thread_id)
+            .join("events.jsonl")
+            .is_file();
+        let prompt_for_agent = if had_partial_progress && has_runtime_session {
+            format!(
+                "Continue directly from where the previous turn stopped without repeating already-completed work.\nOriginal request: {context_header}{last_prompt}"
+            )
+        } else {
+            format!("{context_header}{last_prompt}")
+        };
+
+        let backend = self.active_agent_backend;
+        let model_id = self.effective_turn_model_id(&thread_id, backend);
+        let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+        let timeline = self.timelines.entry(thread_id.clone()).or_default();
+        let previous_len = timeline.len();
+        let prev_dismissed = banner_idx.and_then(|idx| {
+            if let Some(TimelineItem::ErrorBanner { dismissed, .. }) = timeline.get_mut(idx) {
+                let old = *dismissed;
+                *dismissed = true;
+                Some((idx, old))
+            } else {
+                None
+            }
+        });
+        timeline.push(TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id,
+            agent_backend: Some(backend),
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            segments: Vec::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        self.active_turn_timings
+            .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            let previous_thread = t.clone();
+            t.status = SessionStatus::Streaming;
+            t.agent_backend = backend;
+            t.updated_at = "now".to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+                *t = previous_thread;
+                timeline.truncate(previous_len);
+                if let Some((idx, old)) = prev_dismissed
+                    && let Some(TimelineItem::ErrorBanner { dismissed, .. }) =
+                        timeline.get_mut(idx)
+                {
+                    *dismissed = old;
+                }
+                self.active_turn_timings.remove(&turn_id);
+                self.push_toast(
+                    ToastLevel::Error,
+                    "Retry failed: could not save the turn",
+                    Some(err.to_string()),
+                );
+                return Err("storage");
+            }
+        } else {
+            timeline.truncate(previous_len);
+            if let Some((idx, old)) = prev_dismissed
+                && let Some(TimelineItem::ErrorBanner { dismissed, .. }) = timeline.get_mut(idx)
+            {
+                *dismissed = old;
+            }
+            self.active_turn_timings.remove(&turn_id);
+            return Err("no_prompt");
+        }
+
+        self.thread_backends.insert(thread_id.clone(), backend);
+        self.pending_scroll_to_bottom = true;
+        self.timeline_scrolled_up = false;
+        self.sim_generation += 1;
+        Ok((thread_id, turn_id, prompt_for_agent))
+    }
+
     /// Prepares a scheduled prompt turn inside `thread_id` WITHOUT changing `active_thread_id`
     /// or mutating the thread's persisted `work_mode` (prevents focus hijacking on background triggers).
     pub fn prepare_scheduled_turn_for_thread(

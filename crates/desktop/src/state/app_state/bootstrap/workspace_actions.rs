@@ -451,13 +451,8 @@ impl DesktopStore {
     /// never leaks Native's default `claude-sonnet-4-5` onto a Codex/Antigravity/ZCode ACP turn.
     #[must_use]
     pub fn effective_turn_model_id(&self, thread_id: &str, backend: AgentBackend) -> String {
-        let raw = self
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .map(|t| t.model_id.as_str())
-            .unwrap_or("")
-            .trim();
+        let thread = self.threads.iter().find(|t| t.id == thread_id);
+        let raw = thread.map(|t| t.model_id.as_str()).unwrap_or("").trim();
         if backend == AgentBackend::Native {
             if raw.is_empty() {
                 return self.config.default_model_id.clone();
@@ -479,6 +474,16 @@ impl DesktopStore {
             })
         });
         let Some(model_opt) = live_opts else {
+            // Preserve a previously verified ACP model persisted on this thread while the
+            // background ACP capability probe is still warming up (e.g. right after Desktop
+            // restart), while still preventing leaked Native default models.
+            if !raw.is_empty()
+                && thread.is_some_and(|t| t.agent_backend == backend)
+                && raw != self.config.default_model_id
+                && !self.has_gateway_pool_model(raw)
+            {
+                return raw.to_owned();
+            }
             return String::new();
         };
         if !raw.is_empty() && model_opt.choices.iter().any(|c| c.value == raw) {
