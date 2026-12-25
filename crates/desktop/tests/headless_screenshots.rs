@@ -3875,3 +3875,77 @@ fn capture_thread_search_bar_shots() {
         h.capture_png(&out_dir.join(format!("thread_search_{suffix}.png")));
     }
 }
+
+#[test]
+#[ignore = "Requires GPU offscreen renderer; run via capture-headless.sh"]
+fn capture_markdown_outline_hierarchy_shots() {
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-outline-shots".to_owned()),
+    );
+    let viewport = size(px(1360.0), px(880.0));
+    let report_md = concat!(
+        "## 一、总体结论：🔴 严重 — 立即在所有链上撤销对该合约的 ERC-20 授权\n\n",
+        "## 二、关键发现（附源码证据，全部经本会话独立验证）\n\n",
+        "### C-01 严重 — 无上界 `offset` 的 `mstore` → EVM 内存损坏\n\n",
+        "`SwapCall.sol:148-153`（同型代码 `:265-270`、`:301-305`）：\n\n",
+        "```solidity\n",
+        "if (offset > 35) {\n",
+        "    // 32 length + 4 funcSig\n",
+        "    assembly {\n",
+        "        mstore(add(callPayload, offset), _amount)\n",
+        "    }\n",
+        "}\n",
+        "```\n\n",
+        "- `offset` 为 `uint256`、调用者完全可控，仅检查 `> 35`，无 `offset <= callPayload.length` 上界校验；`add()` 在 Yul 中按 2²⁵⁶ 回绕，可将 32 字节写到缓冲区之前/之后的任意活跃内存。\n",
+        "- `swapAndBridge` / `swapAndCall` 全部为 `internal` 调用，共享同一内存帧；外层 `SwapTemp` 在回调返回后仍被读取，均可被覆盖。\n",
+        "- 独立边界验证：`onReceived` 经外部帧调用，内存损坏不波及外层变量；故用户入口 `swapAndBridge` / `swapAndCall` 是受影响面。\n\n",
+        "### C-02 高危 — 授权额度未按单次调用隔离\n\n",
+        "- 建议将合约内残留授权全部撤销，并改为 Permit2 一次性签名。\n",
+        "  - 优先撤销高余额 ERC-20（USDC / USDT / WETH）。\n",
+        "  - 核查历史回调交易是否存在异常滑点。\n"
+    );
+
+    for (theme, suffix) in [
+        (ThemePreference::Light, "light"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.config.summary_panel_mode = SummaryPanelMode::Hidden;
+            let tid = s.active_thread_id.clone().unwrap();
+            s.timelines.insert(
+                tid,
+                vec![TimelineItem::AssistantTurn {
+                    id: "outline-a1".into(),
+                    model_id: "gemini-neon".into(),
+                    agent_backend: Some(AgentBackend::AcpAntigravity),
+                    participant: None,
+                    task_worktree_id: None,
+                    thinking: None,
+                    work_log: vec![],
+                    work_log_collapsed: true,
+                    markdown: String::new(),
+                    segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-1".into(),
+                        text: report_md.into(),
+                    }],
+                    is_streaming: false,
+                    duration_ms: 2100,
+                    tokens_in: 1400,
+                    tokens_out: 620,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                }],
+            );
+            s.pending_scroll_to_bottom = false;
+            s.pending_restore_scroll_y = Some(0.0);
+            s.timeline_scrolled_up = true;
+        });
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("outline_hierarchy_{suffix}.png")));
+    }
+}

@@ -70,6 +70,22 @@ pub enum MarkdownSegment {
     },
 }
 
+/// Structural outline node produced by [`split_markdown_outline`] so chat timelines can render
+/// distinct multi-level heading/body indentation and Law-of-Proximity vertical rhythm while
+/// preserving fenced code blocks, GFM tables, and 1:1 `Ctrl+F` chunk indexing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkdownOutlineNode {
+    Heading {
+        level: u8,
+        markdown: String,
+    },
+    HorizontalRule,
+    SectionBody {
+        heading_level: Option<u8>,
+        segments: Vec<MarkdownSegment>,
+    },
+}
+
 fn parse_pipe_row(line: &str) -> Vec<String> {
     let trimmed = line.trim();
     let inner = trimmed
@@ -266,6 +282,124 @@ pub fn split_markdown_segments(input: &str) -> Vec<MarkdownSegment> {
 /// `MarkdownSegment::Prose` so `TextView::markdown` renders prose and tables as one selectable surface.
 pub fn split_markdown_preserving_tables(input: &str) -> Vec<MarkdownSegment> {
     split_markdown_inner(input, false)
+}
+
+fn parse_atx_heading_level(line: &str) -> Option<u8> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after = &rest[hashes..];
+    if !after.starts_with(' ') && !after.starts_with('\t') {
+        return None;
+    }
+    let title = after.trim().trim_end_matches('#').trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some(hashes as u8)
+}
+
+fn is_thematic_break_line(line: &str) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let trimmed = line[leading_spaces..].trim();
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            match marker {
+                None => marker = Some(ch),
+                Some(m) if m != ch => return false,
+                Some(_) => {}
+            }
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+/// Splits raw Markdown into outline nodes (`Heading`, `HorizontalRule`, `SectionBody`), keeping
+/// fenced code blocks intact and grouping all prose/code/images under their active heading level.
+pub fn split_markdown_outline(input: &str) -> Vec<MarkdownOutlineNode> {
+    let lines: Vec<&str> = input.split('\n').collect();
+    let mut nodes = Vec::new();
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut current_heading: Option<u8> = None;
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut prev_line_blank = true;
+
+    let flush_body = |buf: &mut Vec<&str>,
+                      heading_level: Option<u8>,
+                      out: &mut Vec<MarkdownOutlineNode>| {
+        if buf.is_empty() {
+            return;
+        }
+        let joined = buf.join("\n");
+        buf.clear();
+        let segments = split_markdown_preserving_tables(&joined);
+        if !segments.is_empty() {
+            out.push(MarkdownOutlineNode::SectionBody {
+                heading_level,
+                segments,
+            });
+        }
+    };
+
+    for line in lines {
+        if let Some((f_ch, f_len)) = open_fence {
+            body_lines.push(line);
+            if is_fence_close(line, f_ch, f_len) {
+                open_fence = None;
+                prev_line_blank = false;
+            }
+            continue;
+        }
+
+        if let Some((f_ch, f_len, _)) = parse_fence_open(line) {
+            body_lines.push(line);
+            open_fence = Some((f_ch, f_len));
+            prev_line_blank = false;
+            continue;
+        }
+
+        if let Some(level) = parse_atx_heading_level(line) {
+            flush_body(&mut body_lines, current_heading, &mut nodes);
+            nodes.push(MarkdownOutlineNode::Heading {
+                level,
+                markdown: line.trim_end().to_owned(),
+            });
+            current_heading = Some(level);
+            prev_line_blank = true;
+            continue;
+        }
+
+        if prev_line_blank && is_thematic_break_line(line) {
+            flush_body(&mut body_lines, current_heading, &mut nodes);
+            nodes.push(MarkdownOutlineNode::HorizontalRule);
+            current_heading = None;
+            prev_line_blank = true;
+            continue;
+        }
+
+        prev_line_blank = line.trim().is_empty();
+        body_lines.push(line);
+    }
+
+    flush_body(&mut body_lines, current_heading, &mut nodes);
+    nodes
 }
 
 fn split_markdown_inner(input: &str, split_tables: bool) -> Vec<MarkdownSegment> {
@@ -677,5 +811,47 @@ fn main() { println!("hi"); }
             }
         );
         assert!(matches!(&segs[6], MarkdownSegment::Prose(p) if p.contains("https://img.shields.io")));
+    }
+
+    #[test]
+    fn split_markdown_outline_groups_headings_bodies_and_ignores_hashes_in_code_fences() {
+        let md = concat!(
+            "## 一、总体结论\n\n",
+            "## 二、关键发现\n\n",
+            "### C-01 严重\n\n",
+            "位置说明：\n\n",
+            "```python\n",
+            "# comment inside fence is not a heading\n",
+            "def f(): pass\n",
+            "```\n\n",
+            "- 要点 1\n",
+            "- 要点 2\n\n",
+            "---\n\n",
+            "结语段落。\n"
+        );
+        let nodes = split_markdown_outline(md);
+        assert_eq!(nodes.len(), 6);
+        assert!(matches!(&nodes[0], MarkdownOutlineNode::Heading { level: 2, .. }));
+        assert!(matches!(&nodes[1], MarkdownOutlineNode::Heading { level: 2, .. }));
+        assert!(matches!(&nodes[2], MarkdownOutlineNode::Heading { level: 3, .. }));
+        match &nodes[3] {
+            MarkdownOutlineNode::SectionBody {
+                heading_level,
+                segments,
+            } => {
+                assert_eq!(*heading_level, Some(3));
+                assert_eq!(segments.len(), 3);
+                assert!(matches!(segments[1], MarkdownSegment::CodeBlock { .. }));
+            }
+            other => panic!("expected SectionBody, got {other:?}"),
+        }
+        assert!(matches!(&nodes[4], MarkdownOutlineNode::HorizontalRule));
+        assert!(matches!(
+            &nodes[5],
+            MarkdownOutlineNode::SectionBody {
+                heading_level: None,
+                ..
+            }
+        ));
     }
 }

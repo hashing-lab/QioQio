@@ -5,7 +5,9 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Options, Parser, TagEnd};
 
 use crate::domain::{TimelineItem, TurnSegment, parse_scheduled_trigger_prompt};
-use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
+use crate::infra::markdown::{
+    MarkdownOutlineNode, MarkdownSegment, split_markdown_outline,
+};
 use crate::state::{rewrite_research_citations, sanitize_thinking_text};
 use crate::ui::messages_timeline::is_timeline_visible_item;
 use crate::ui::messages_timeline::path_links::rewrite_markdown_path_links;
@@ -240,13 +242,11 @@ fn scan_assistant_markdown(
     query: &str,
     case_sensitive: bool,
 ) {
-    for (chunk_idx, seg) in split_markdown_preserving_tables(markdown)
-        .into_iter()
-        .enumerate()
-    {
-        match seg {
-            MarkdownSegment::Prose(chunk) => {
-                let with_citations = rewrite_research_citations(&chunk, known_source_count);
+    let mut chunk_idx = 0usize;
+    for node in split_markdown_outline(markdown) {
+        match node {
+            MarkdownOutlineNode::Heading { markdown: heading_md, .. } => {
+                let with_citations = rewrite_research_citations(&heading_md, known_source_count);
                 let rendered =
                     rewrite_markdown_path_links(&with_citations, project_root, workspace_files);
                 let plain = markdown_visible_text(&rendered);
@@ -259,20 +259,48 @@ fn scan_assistant_markdown(
                     query,
                     case_sensitive,
                 );
+                chunk_idx += 1;
             }
-            MarkdownSegment::CodeBlock { code, .. } => {
-                let body = code.strip_suffix('\n').unwrap_or(&code);
-                push_matches(
-                    out,
-                    item_id,
-                    visible_scroll_idx,
-                    ThreadSearchTarget::AssistantCodeBlock { seg_idx, chunk_idx },
-                    body,
-                    query,
-                    case_sensitive,
-                );
+            MarkdownOutlineNode::HorizontalRule => {}
+            MarkdownOutlineNode::SectionBody { segments, .. } => {
+                for seg in segments {
+                    match seg {
+                        MarkdownSegment::Prose(chunk) => {
+                            let with_citations =
+                                rewrite_research_citations(&chunk, known_source_count);
+                            let rendered = rewrite_markdown_path_links(
+                                &with_citations,
+                                project_root,
+                                workspace_files,
+                            );
+                            let plain = markdown_visible_text(&rendered);
+                            push_matches(
+                                out,
+                                item_id,
+                                visible_scroll_idx,
+                                ThreadSearchTarget::AssistantMarkdownChunk { seg_idx, chunk_idx },
+                                &plain,
+                                query,
+                                case_sensitive,
+                            );
+                        }
+                        MarkdownSegment::CodeBlock { code, .. } => {
+                            let body = code.strip_suffix('\n').unwrap_or(&code);
+                            push_matches(
+                                out,
+                                item_id,
+                                visible_scroll_idx,
+                                ThreadSearchTarget::AssistantCodeBlock { seg_idx, chunk_idx },
+                                body,
+                                query,
+                                case_sensitive,
+                            );
+                        }
+                        MarkdownSegment::Image { .. } | MarkdownSegment::Table { .. } => {}
+                    }
+                    chunk_idx += 1;
+                }
             }
-            MarkdownSegment::Image { .. } | MarkdownSegment::Table { .. } => {}
         }
     }
 }

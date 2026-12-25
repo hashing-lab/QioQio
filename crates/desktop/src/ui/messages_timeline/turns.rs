@@ -992,6 +992,57 @@ fn render_thinking_disclosure(
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrevOutlineKind {
+    Heading(u8),
+    Body,
+    Rule,
+}
+
+fn normalize_outline_level(level: u8, min_heading_level: Option<u8>) -> u8 {
+    match min_heading_level {
+        Some(min) if min >= 3 => level.saturating_sub(min - 2).clamp(2, 6),
+        _ => level.clamp(1, 6),
+    }
+}
+
+fn heading_left_indent_px(eff_level: u8) -> f32 {
+    match eff_level {
+        1 | 2 => 0.0,
+        3 => 16.0,
+        4 => 32.0,
+        _ => 44.0,
+    }
+}
+
+fn heading_top_gap_px(eff_level: u8, prev: Option<PrevOutlineKind>) -> f32 {
+    let Some(prev) = prev else {
+        return 0.0;
+    };
+    match eff_level {
+        1 => 22.0,
+        2 => match prev {
+            PrevOutlineKind::Heading(1) => 14.0,
+            PrevOutlineKind::Heading(2) => 18.0,
+            PrevOutlineKind::Heading(_) | PrevOutlineKind::Body | PrevOutlineKind::Rule => 24.0,
+        },
+        3 => match prev {
+            PrevOutlineKind::Heading(2) => 12.0,
+            PrevOutlineKind::Heading(_) => 14.0,
+            PrevOutlineKind::Body => 20.0,
+            PrevOutlineKind::Rule => 16.0,
+        },
+        4 => match prev {
+            PrevOutlineKind::Heading(_) => 8.0,
+            PrevOutlineKind::Body | PrevOutlineKind::Rule => 14.0,
+        },
+        _ => match prev {
+            PrevOutlineKind::Heading(_) => 6.0,
+            PrevOutlineKind::Body | PrevOutlineKind::Rule => 10.0,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_markdown_chunk_group(
     app_state: &Entity<AppState>,
@@ -1009,12 +1060,31 @@ fn render_markdown_chunk_group(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let segments = split_markdown_preserving_tables(markdown);
+    let nodes = split_markdown_outline(markdown);
+    let min_heading_level = nodes
+        .iter()
+        .filter_map(|n| match n {
+            MarkdownOutlineNode::Heading { level, .. } => Some(*level),
+            _ => None,
+        })
+        .min();
     let st_tbl = app_state.clone();
-    let mut children: Vec<AnyElement> = Vec::with_capacity(segments.len());
-    for (idx, seg) in segments.into_iter().enumerate() {
-        let el: AnyElement = match seg {
-            MarkdownSegment::Prose(chunk) => {
+    let mut children: Vec<AnyElement> = Vec::with_capacity(nodes.len());
+    let mut chunk_idx = 0usize;
+    let mut prev_kind: Option<PrevOutlineKind> = None;
+
+    for node in nodes {
+        match node {
+            MarkdownOutlineNode::Heading {
+                level,
+                markdown: heading_md,
+            } => {
+                let eff = normalize_outline_level(level, min_heading_level);
+                let top_gap = heading_top_gap_px(eff, prev_kind);
+                let left_indent = heading_left_indent_px(eff);
+                let idx = chunk_idx;
+                chunk_idx += 1;
+
                 let md_el: AnyElement = if let Some((ctx, window, cx)) = search_bundle.as_mut() {
                     let hl = ctx.for_target(
                         turn_id,
@@ -1026,7 +1096,7 @@ fn render_markdown_chunk_group(
                     render_searchable_markdown_chunk(
                         &st_tbl,
                         &format!("asst-md-{id_prefix}-{idx}"),
-                        chunk,
+                        heading_md,
                         research_source_count,
                         project_root,
                         workspace_files,
@@ -1045,7 +1115,7 @@ fn render_markdown_chunk_group(
                     render_selectable_markdown_chunk_with_citations_and_paths(
                         &st_tbl,
                         &format!("asst-md-{id_prefix}-{idx}"),
-                        chunk,
+                        heading_md,
                         research_source_count,
                         project_root,
                         workspace_files,
@@ -1057,57 +1127,182 @@ fn render_markdown_chunk_group(
                     )
                     .into_any_element()
                 };
-                div().w_full().min_w_0().child(md_el).into_any_element()
-            }
-            MarkdownSegment::CodeBlock { language, code } => {
-                if let Some((ctx, window, cx)) = search_bundle.as_mut() {
-                    let hl = ctx.for_target(
-                        turn_id,
-                        crate::state::app_state::ThreadSearchTarget::AssistantCodeBlock {
-                            seg_idx,
-                            chunk_idx: idx,
-                        },
-                    );
-                    crate::ui::code_view::code_block::render_treesitter_code_card_searchable(
-                        app_state,
-                        &format!("{id_prefix}-{idx}"),
-                        &language,
-                        &code,
-                        hl,
-                        ctx.scroll_handle,
-                        palette,
-                        locale,
-                        window,
-                        cx,
-                    )
-                } else {
-                    render_treesitter_code_card(
-                        app_state,
-                        &format!("{id_prefix}-{idx}"),
-                        &language,
-                        &code,
-                        highlighter,
-                        palette,
-                        locale,
-                    )
+
+                let mut wrapper = div().w_full().min_w_0();
+                if top_gap > 0.0 {
+                    wrapper = wrapper.pt(px(top_gap));
                 }
+                if left_indent > 0.0 {
+                    wrapper = wrapper.pl(px(left_indent));
+                }
+                if eff == 2 {
+                    wrapper = wrapper.pb_1p5().border_b_1().border_color(
+                        palette
+                            .border_subtle
+                            .opacity(if palette.is_dark { 0.65 } else { 0.85 }),
+                    );
+                }
+                children.push(wrapper.child(md_el).into_any_element());
+                prev_kind = Some(PrevOutlineKind::Heading(eff));
             }
-            MarkdownSegment::Image { alt, src } => inline_image::render_inline_image_card(
-                app_state,
-                format!("asst-img-{id_prefix}-{idx}"),
-                &alt,
-                &src,
-                project_root,
-                max_image_w,
-                max_image_h,
-                palette,
-                locale,
-            ),
-            MarkdownSegment::Table { .. } => div().into_any_element(),
-        };
-        children.push(el);
+            MarkdownOutlineNode::HorizontalRule => {
+                let mut rule = div()
+                    .w_full()
+                    .py_1()
+                    .child(div().w_full().h(px(1.0)).bg(palette.border_subtle));
+                if prev_kind.is_some() {
+                    rule = rule.mt(px(14.0));
+                }
+                children.push(rule.into_any_element());
+                prev_kind = Some(PrevOutlineKind::Rule);
+            }
+            MarkdownOutlineNode::SectionBody {
+                heading_level,
+                segments,
+            } => {
+                let eff = heading_level.map(|lvl| normalize_outline_level(lvl, min_heading_level));
+                let top_gap = match prev_kind {
+                    None => 0.0,
+                    Some(PrevOutlineKind::Heading(2)) => 8.0,
+                    Some(PrevOutlineKind::Heading(_)) => 6.0,
+                    Some(PrevOutlineKind::Rule | PrevOutlineKind::Body) => 10.0,
+                };
+
+                let mut seg_els: Vec<AnyElement> = Vec::with_capacity(segments.len());
+                for seg in segments {
+                    let idx = chunk_idx;
+                    chunk_idx += 1;
+                    let el: AnyElement = match seg {
+                        MarkdownSegment::Prose(chunk) => {
+                            let md_el: AnyElement =
+                                if let Some((ctx, window, cx)) = search_bundle.as_mut() {
+                                    let hl = ctx.for_target(
+                                        turn_id,
+                                        crate::state::app_state::ThreadSearchTarget::AssistantMarkdownChunk {
+                                            seg_idx,
+                                            chunk_idx: idx,
+                                        },
+                                    );
+                                    render_searchable_markdown_chunk(
+                                        &st_tbl,
+                                        &format!("asst-md-{id_prefix}-{idx}"),
+                                        chunk,
+                                        research_source_count,
+                                        project_root,
+                                        workspace_files,
+                                        palette.fonts.body,
+                                        palette.prose_body_fg(),
+                                        gpui_kit::relative(1.58),
+                                        hl,
+                                        ctx.scroll_handle,
+                                        palette,
+                                        locale,
+                                        window,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    render_selectable_markdown_chunk_with_citations_and_paths(
+                                        &st_tbl,
+                                        &format!("asst-md-{id_prefix}-{idx}"),
+                                        chunk,
+                                        research_source_count,
+                                        project_root,
+                                        workspace_files,
+                                        palette.fonts.body,
+                                        palette.prose_body_fg(),
+                                        gpui_kit::relative(1.58),
+                                        palette,
+                                        locale,
+                                    )
+                                    .into_any_element()
+                                };
+                            div().w_full().min_w_0().child(md_el).into_any_element()
+                        }
+                        MarkdownSegment::CodeBlock { language, code } => {
+                            if let Some((ctx, window, cx)) = search_bundle.as_mut() {
+                                let hl = ctx.for_target(
+                                    turn_id,
+                                    crate::state::app_state::ThreadSearchTarget::AssistantCodeBlock {
+                                        seg_idx,
+                                        chunk_idx: idx,
+                                    },
+                                );
+                                crate::ui::code_view::code_block::render_treesitter_code_card_searchable(
+                                    app_state,
+                                    &format!("{id_prefix}-{idx}"),
+                                    &language,
+                                    &code,
+                                    hl,
+                                    ctx.scroll_handle,
+                                    palette,
+                                    locale,
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                render_treesitter_code_card(
+                                    app_state,
+                                    &format!("{id_prefix}-{idx}"),
+                                    &language,
+                                    &code,
+                                    highlighter,
+                                    palette,
+                                    locale,
+                                )
+                            }
+                        }
+                        MarkdownSegment::Image { alt, src } => inline_image::render_inline_image_card(
+                            app_state,
+                            format!("asst-img-{id_prefix}-{idx}"),
+                            &alt,
+                            &src,
+                            project_root,
+                            max_image_w,
+                            max_image_h,
+                            palette,
+                            locale,
+                        ),
+                        MarkdownSegment::Table { .. } => div().into_any_element(),
+                    };
+                    seg_els.push(el);
+                }
+
+                let inner = v_flex().w_full().min_w_0().gap_2p5().children(seg_els);
+                let section_el = match eff {
+                    None | Some(1) => inner,
+                    Some(2) => inner.pl(px(16.0)),
+                    Some(3) => div().w_full().min_w_0().pl(px(18.0)).child(
+                        inner
+                            .pl(px(14.0))
+                            .border_l_1()
+                            .border_color(palette.border_subtle),
+                    ),
+                    Some(4) => div().w_full().min_w_0().pl(px(34.0)).child(
+                        inner
+                            .pl(px(14.0))
+                            .border_l_1()
+                            .border_color(palette.border_subtle.opacity(0.85)),
+                    ),
+                    Some(_) => div().w_full().min_w_0().pl(px(46.0)).child(
+                        inner
+                            .pl(px(12.0))
+                            .border_l_1()
+                            .border_color(palette.border_subtle.opacity(0.7)),
+                    ),
+                };
+
+                let mut outer = div().w_full().min_w_0().child(section_el);
+                if top_gap > 0.0 {
+                    outer = outer.pt(px(top_gap));
+                }
+                children.push(outer.into_any_element());
+                prev_kind = Some(PrevOutlineKind::Body);
+            }
+        }
     }
-    v_flex().w_full().gap_3p5().children(children)
+
+    v_flex().w_full().min_w_0().children(children)
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -21,7 +21,9 @@ use gpui_kit::{
 use crate::domain::*;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::config::DesktopConfig;
-use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
+use crate::infra::markdown::{
+    MarkdownOutlineNode, MarkdownSegment, split_markdown_outline, split_markdown_preserving_tables,
+};
 use crate::infra::service::AgentBackend;
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};

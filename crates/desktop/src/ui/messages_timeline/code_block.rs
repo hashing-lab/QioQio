@@ -84,21 +84,20 @@ fn base_markdown_text_view_style(
             } else {
                 gpui_kit::FontWeight::SEMIBOLD
             };
-            let pb_factor = match level {
-                1 | 2 => 0.50,
-                3 | 4 => 0.45,
-                _ => 0.40,
-            };
             let mut style = StyleRefinement::default()
                 .text_size(heading_sz)
                 .font_weight(weight)
-                .text_color(heading_fg)
-                .pb(heading_sz * pb_factor);
+                .text_color(heading_fg);
             if level == 1 {
                 style = style.line_height(gpui_kit::relative(1.32));
             }
             style
         })
+        .with_list_style(
+            StyleRefinement::default()
+                .min_w(px(22.0))
+                .pr(px(7.0)),
+        )
         .with_table(table_frame_refinement(palette))
         .with_table_head(table_head_refinement(palette))
         .with_table_cell(table_cell_refinement(palette))
