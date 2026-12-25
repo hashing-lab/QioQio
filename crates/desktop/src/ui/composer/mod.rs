@@ -288,7 +288,11 @@ pub fn render_composer(
         crate::ui::room::resolve_room_busy_steer_target(store, tid, cfg, &draft)
     });
     let can_send = !draft.trim().is_empty() || !chips.is_empty();
-    let ghost_suggestion = if draft.is_empty() && chips.is_empty() && !is_working && popup.is_none() {
+    let ghost_suggestion = if draft.is_empty()
+        && store.composer_chips.is_empty()
+        && !is_working
+        && popup.is_none()
+    {
         store.active_composer_next_suggestion().map(ToOwned::to_owned)
     } else {
         None

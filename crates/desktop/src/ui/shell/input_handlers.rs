@@ -1,7 +1,10 @@
 //! Composer and picker subscriptions kept in the order the shell registers them.
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::{Context, Entity, EntityInputHandler as _, ScrollHandle, Subscription, Window};
+use gpui_kit::{
+    Context, Entity, EntityInputHandler as _, FocusHandle, Focusable as _, ScrollHandle,
+    Subscription, Window,
+};
 
 use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
 use crate::theme::{UiFontRole, build_font_picker_sections, cached_font_inventory};
@@ -11,11 +14,14 @@ use crate::ui::composer::popup_items::{
     select_research_slash, select_typed_skill_slash,
 };
 
-use super::DesktopShell;
+use super::consistency_banner::is_runtime_consistency_modal_open;
+use super::modals::set_textarea_and_focus_end;
+use super::{DesktopShell, expanded_workspace_dock};
 
 pub(super) fn subscribe_composer(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
+    shell_focus: &FocusHandle,
     subs: &mut Vec<Subscription>,
     window: &mut Window,
     cx: &mut Context<DesktopShell>,
@@ -24,6 +30,7 @@ pub(super) fn subscribe_composer(
     let my_win_handle = window.window_handle();
     let st_popup_key = app_state.clone();
     let inp_popup_key = composer_input.clone();
+    let shell_focus_key = shell_focus.clone();
     let scroll_popup_key = composer_popup_scroll.clone();
     subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
         if window.window_handle() != my_win_handle {
@@ -77,6 +84,100 @@ pub(super) fn subscribe_composer(
             )
         {
             cx.stop_propagation();
+            return;
+        }
+        // Codex-style Next-Turn Ghost Suggestion: intercept Tab / Esc before GPUI Kit's
+        // Root `tab -> focus_next` and DesktopShell `escape -> CloseOverlays` bindings run.
+        let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+        let key = ev.keystroke.key.as_str();
+        if unmodified && matches!(key, "tab" | "escape") {
+            let composer_focused = inp_popup_key
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let focus_eligible = if key == "tab" {
+                composer_focused
+                    || shell_focus_key.is_focused(window)
+                    || window.focused(cx).is_none()
+            } else {
+                composer_focused
+            };
+            let ime_composing = composer_focused
+                && inp_popup_key
+                    .update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
+            if focus_eligible && !ime_composing {
+                let ghost_eligible = {
+                    let store = &st_popup_key.read(cx).store;
+                    let dock_review_expanded =
+                        expanded_workspace_dock(store, store.file_preview_expansion()).is_some();
+                    let blocking_overlay = store.active_context_menu.is_some()
+                        || store.command_palette_open
+                        || store.pending_undo_confirm.is_some()
+                        || store.settings_open
+                        || (!composer_focused && store.approvals_drawer_open)
+                        || store.git_modal_open
+                        || store.remote_ssh_modal.open
+                        || store.remote_access_modal_open
+                        || store.new_project_modal.open
+                        || store.feedback_modal.open
+                        || store.summary_expand.narrow_overlay_expanded
+                        || store.summary_expand.quick_add_target.is_some()
+                        || store.onboarding_open
+                        || store.model_picker_open
+                        || store.branch_switcher_open
+                        || store.project_switcher_open
+                        || store.env_switcher_open
+                        || store.ui_font_picker_target.is_some()
+                        || store.context_popover_open
+                        || store.add_provider_open
+                        || store.editing_provider_id.is_some()
+                        || store.credential_scan_modal_open
+                        || store.delete_confirm_modal.is_some()
+                        || store.assets.pending_large_import.is_some()
+                        || store.attachment_preview.is_some()
+                        || store.modules_popup_target.is_some()
+                        || store.modules_active_popover.is_some()
+                        || store.room_member_modal.is_some()
+                        || store.pending_agent_switch.is_some()
+                        || (!store.runtime_consistency_repairing
+                            && is_runtime_consistency_modal_open(store));
+                    !dock_review_expanded
+                        && !blocking_overlay
+                        && store.primary_mode == PrimaryMode::Workspace
+                        && store.composer_popup.is_none()
+                        && store.composer_chips.is_empty()
+                        && inp_popup_key.read(cx).value().is_empty()
+                        && store.active_composer_next_suggestion().is_some()
+                };
+                if ghost_eligible {
+                    if key == "tab" {
+                        let accepted = st_popup_key.update(cx, |s, cx| {
+                            let text = s.store.accept_active_composer_suggestion();
+                            if text.is_some() {
+                                cx.notify();
+                            }
+                            text
+                        });
+                        if let Some(text) = accepted {
+                            inp_popup_key.update(cx, |inp, cx| {
+                                set_textarea_and_focus_end(inp, text, window, cx);
+                            });
+                            cx.stop_propagation();
+                        }
+                    } else if key == "escape" {
+                        let dismissed = st_popup_key.update(cx, |s, cx| {
+                            let ok = s.store.dismiss_active_composer_suggestion();
+                            if ok {
+                                cx.notify();
+                            }
+                            ok
+                        });
+                        if dismissed {
+                            cx.stop_propagation();
+                        }
+                    }
+                }
+            }
         }
     }));
     // Observe state, not InputEvent::Change: programmatic edits (history, restore, submit)

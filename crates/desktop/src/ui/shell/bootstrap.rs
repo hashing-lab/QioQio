@@ -435,8 +435,14 @@ impl DesktopShell {
             },
         ));
 
-        let composer_popup_scroll =
-            subscribe_composer(&app_state, &composer_input, &mut subs, window, cx);
+        let composer_popup_scroll = subscribe_composer(
+            &app_state,
+            &composer_input,
+            &focus_handle,
+            &mut subs,
+            window,
+            cx,
+        );
 
         let st_pal = app_state.clone();
         let palette_scroll = ScrollHandle::new();

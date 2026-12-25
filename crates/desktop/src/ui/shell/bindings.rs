@@ -631,81 +631,10 @@ pub(super) fn with_shell_actions(
                 }
                 return;
             }
-            // Codex-style Next-Turn Ghost Suggestion: Tab accepts into empty Composer, Esc dismisses.
-            let mods = event.keystroke.modifiers;
-            let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
-            if !dock_review_expanded && unmodified && matches!(event.keystroke.key.as_str(), "tab" | "escape") {
-                let composer_focused = this
-                    .composer_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window);
-                let shell_or_none_focused = composer_focused
-                    || this.focus_handle.is_focused(window)
-                    || window.focused(cx).is_none();
-                let ghost_eligible = {
-                    let store = &this.app_state.read(cx).store;
-                    let any_modal = store.settings_open
-                        || store.approvals_drawer_open
-                        || store.git_modal_open
-                        || store.remote_ssh_modal.open
-                        || store.remote_access_modal_open
-                        || store.new_project_modal.open
-                        || store.feedback_modal.open
-                            || store.onboarding_open
-                        || store.model_picker_open
-                        || store.branch_switcher_open
-                        || store.project_switcher_open
-                        || store.env_switcher_open
-                        || store.ui_font_picker_target.is_some()
-                        || store.context_popover_open
-                        || store.add_provider_open
-                        || store.editing_provider_id.is_some()
-                        || store.credential_scan_modal_open
-                        || store.delete_confirm_modal.is_some()
-                        || store.attachment_preview.is_some()
-                        || store.modules_popup_target.is_some()
-                        || store.modules_active_popover.is_some()
-                        || store.room_member_modal.is_some()
-                        || store.pending_agent_switch.is_some();
-                    store.primary_mode == PrimaryMode::Workspace
-                        && !any_modal
-                        && store.composer_popup.is_none()
-                        && store.composer_chips.is_empty()
-                        && this.composer_input.read(cx).value().is_empty()
-                        && store.active_composer_next_suggestion().is_some()
-                };
-                if ghost_eligible {
-                    if event.keystroke.key == "tab" && shell_or_none_focused {
-                        let accepted = this.app_state.update(cx, |s, cx| {
-                            let text = s.store.accept_active_composer_suggestion();
-                            if text.is_some() {
-                                cx.notify();
-                            }
-                            text
-                        });
-                        if let Some(text) = accepted {
-                            this.composer_input.update(cx, |inp, cx| {
-                                set_textarea_and_focus_end(inp, text, window, cx);
-                            });
-                            cx.stop_propagation();
-                        }
-                    } else if event.keystroke.key == "escape" && composer_focused {
-                        let dismissed = this.app_state.update(cx, |s, cx| {
-                            let ok = s.store.dismiss_active_composer_suggestion();
-                            if ok {
-                                cx.notify();
-                            }
-                            ok
-                        });
-                        if dismissed {
-                            cx.stop_propagation();
-                        }
-                    }
-                }
-            }
             // Assets Space multi-select keyboard shortcuts: Ctrl/Cmd+A selects all visible items,
             // Delete/Backspace opens batch delete confirmation when 2+ items are selected.
+            let mods = event.keystroke.modifiers;
+            let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
             let assets_kb_eligible = {
                 let store = &this.app_state.read(cx).store;
                 store.primary_mode == PrimaryMode::Assets

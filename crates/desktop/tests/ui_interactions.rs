@@ -7728,6 +7728,126 @@ fn ui_composer_autocomplete_popups_height_cap_fuzzy_and_keyboard_navigation(
 }
 
 #[gpui_kit::test]
+fn ui_composer_ghost_suggestion_tab_accepts_without_stealing_focus(cx: &mut TestAppContext) {
+    use gpui_kit::{AppContext as _, Focusable as _, test::TestWindowExt as _};
+    use qioqio_desktop::state::ComposerNextSuggestion;
+
+    let suggestion = "排查并修复刚才失败的步骤，然后重新运行验证确保通过。";
+    let ui = UiDriver::launch_empty_thread(cx);
+    let seed_suggestion = |ui: &UiDriver, cx: &mut TestAppContext| {
+        ui.store_update(cx, |s| {
+            let tid = s.active_thread_id.clone().expect("active thread");
+            s.timelines.insert(
+                tid.clone(),
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "u1".into(),
+                        text: "运行目录检查".into(),
+                        chips: Vec::new(),
+                        timestamp: "16:30".into(),
+                        target_member_handles: Vec::new(),
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "a1".into(),
+                        model_id: "claude-sonnet-4-5".into(),
+                        agent_backend: Some(AgentBackend::Native),
+                        participant: None,
+                        task_worktree_id: None,
+                        thinking: None,
+                        work_log: Vec::new(),
+                        work_log_collapsed: true,
+                        markdown: "刚才的命令执行失败了。".into(),
+                        segments: Vec::new(),
+                        is_streaming: false,
+                        duration_ms: 800,
+                        tokens_in: 50,
+                        tokens_out: 20,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+            s.composer_next_suggestions.insert(
+                tid,
+                ComposerNextSuggestion {
+                    anchor_item_id: "a1".into(),
+                    text: suggestion.into(),
+                    dismissed: false,
+                },
+            );
+        });
+    };
+    let composer_is_focused = |ui: &UiDriver, cx: &mut TestAppContext| {
+        cx.update_window(ui.handle.into(), |_, window, cx| {
+            ui.shell
+                .read(cx)
+                .composer_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        })
+        .expect("check composer focus")
+    };
+
+    // 1. Focused composer with visible ghost suggestion: Tab accepts text & preserves composer focus.
+    seed_suggestion(&ui, cx);
+    ui.focus_composer(cx);
+    ui.assert_visible(cx, "cmp-ghost-suggestion");
+    ui.assert_visible(cx, "cmp-suggestion-accept");
+    assert!(composer_is_focused(&ui, cx));
+
+    ui.press(cx, "tab");
+    assert_eq!(ui.composer_text(cx), suggestion);
+    ui.assert_absent(cx, "cmp-ghost-suggestion");
+    assert!(
+        composer_is_focused(&ui, cx),
+        "Tab must accept the ghost suggestion instead of moving focus to another UI control"
+    );
+    ui.input(cx, " OK");
+    assert_eq!(ui.composer_text(cx), format!("{suggestion} OK"));
+
+    // 2. Focused composer with visible ghost suggestion: Esc dismisses it while keeping composer focus.
+    ui.set_composer_text(cx, "");
+    seed_suggestion(&ui, cx);
+    ui.focus_composer(cx);
+    ui.assert_visible(cx, "cmp-ghost-suggestion");
+
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-ghost-suggestion");
+    assert!(ui.composer_text(cx).is_empty());
+    assert!(
+        composer_is_focused(&ui, cx),
+        "Esc must dismiss the ghost suggestion while keeping composer focus"
+    );
+
+    // 3. Shell-level focus with visible ghost suggestion: Tab accepts & focuses the composer.
+    seed_suggestion(&ui, cx);
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let fh = ui.shell.read(cx).focus_handle(cx);
+        fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("focus shell");
+    ui.assert_visible(cx, "cmp-ghost-suggestion");
+
+    ui.press(cx, "tab");
+    assert_eq!(ui.composer_text(cx), suggestion);
+    ui.assert_absent(cx, "cmp-ghost-suggestion");
+    assert!(
+        composer_is_focused(&ui, cx),
+        "Tab from shell focus must accept the ghost suggestion and focus the composer"
+    );
+
+    // 4. Blocking modal open: Tab stays inside the modal and does not accept the hidden ghost suggestion.
+    ui.set_composer_text(cx, "");
+    seed_suggestion(&ui, cx);
+    ui.click(cx, "sb-search-toggle");
+    ui.assert_visible(cx, "cmd-palette-card");
+    ui.press(cx, "tab");
+    assert!(ui.composer_text(cx).is_empty());
+}
+
+#[gpui_kit::test]
 fn ui_delegations_are_not_created_from_the_composer(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_empty_thread(cx);
     ui.focus_composer(cx);
