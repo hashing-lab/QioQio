@@ -166,10 +166,17 @@ impl ScenarioSwitchController {
         self.hosted.as_deref()
     }
 
-    pub(crate) fn guidelines(&self, target: &str) -> &'static str {
+    pub(crate) fn guidelines_for_profile(
+        &self,
+        target: &str,
+        profile: &ProfileConfig,
+    ) -> &'static str {
         if self.hosted.is_some() {
             return match target {
                 "minimal" => "Answer everyday questions concisely. Switch scenarios for software development, code review, or design.",
+                "code-audit" if !profile.sandbox.read_only_rootfs => {
+                    "Code and security audit mode active: inspect local or external sources, trace concrete exploit paths with exact file:line evidence, and write audit reports in the workspace (mutating and network actions require user confirmation in Act mode)."
+                }
                 "cyber" | "code-audit" => "Review local code and configuration. Record evidence, risks, and remediations using read-only workspace tools.",
                 _ => scenario_guidelines(target),
             };
@@ -333,7 +340,7 @@ impl ScenarioSwitchController {
                     "guard"
                 }
                 .to_owned(),
-                guidelines: self.guidelines(target),
+                guidelines: self.guidelines_for_profile(target, &profile),
             });
         }
 
@@ -394,6 +401,7 @@ impl ScenarioSwitchController {
                 *slot = new_mask_opt.clone();
             }
         }
+        let guidelines = self.guidelines_for_profile(target, &profile);
         self.telemetry.sync_profile(profile.clone());
         self.telemetry.set_sandbox_mode(sandbox_mode);
         self.telemetry.set_active_role(profile.scenario.default_role);
@@ -419,7 +427,7 @@ impl ScenarioSwitchController {
             visible_tools,
             work_mode: self.telemetry.work_mode(),
             sandbox_mode: sandbox_mode.to_owned(),
-            guidelines: self.guidelines(target),
+            guidelines,
         })
     }
 

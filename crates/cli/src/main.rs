@@ -299,6 +299,9 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::BbMcp(args)) => {
             wiring::exec_bb_mcp(args).await?;
         }
+        Some(Commands::HarnessMcp(args)) => {
+            wiring::exec_harness_mcp(args).await?;
+        }
         Some(Commands::Fact(args)) => {
             let val = wiring::exec_fact(*args).await?;
             println!("{}", serde_json::to_string_pretty(&val)?);

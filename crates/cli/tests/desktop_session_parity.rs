@@ -843,7 +843,7 @@ async fn desktop_acp_scenario_switches_and_plan_mode_enforce_read_only_without_f
     let bb_write_prompt = r#"[perm_id:ro-bb] [perm_title:bb_write audit/finding] [perm_name:bb_write] [perm_kind:other] [perm_input_json:{"key":"audit/finding","value":{"ok":true}}]"#;
 
     let cases = [
-        ("code-audit", LocalWorkMode::Act, "allow-once"),
+        ("code-audit", LocalWorkMode::Plan, "reject-once"),
         ("cyber", LocalWorkMode::Act, "allow-once"),
         ("general-collab-proposal", LocalWorkMode::Act, "reject-once"),
         ("research-fast", LocalWorkMode::Act, "allow-once"),
@@ -1111,5 +1111,233 @@ supports_mcp_injection = false
             .count(),
         0,
         "hard-blocked /etc/passwd must not prompt HITL"
+    );
+}
+
+#[tokio::test]
+async fn desktop_acp_code_audit_act_unlocks_hitl_writes_and_curl_while_blocking_m10_secrets() {
+    let mock_acp = mock_acp_fixture_path();
+    let ws = Workspace::new();
+    std::fs::write(ws.work().join(".env"), "API_SECRET=supersecret\n").unwrap();
+    let overlay = ws.0.join("acp_code_audit_overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission"]
+supports_mcp_injection = false
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+
+    let (st_sw, frames_sw, stderr_sw) = run_desktop_host_raw(
+        &ws,
+        LocalSessionAction::SwitchScenario {
+            scenario: "code-audit".to_owned(),
+        },
+        LocalWorkMode::Act,
+        None,
+        None,
+    )
+    .await;
+    assert!(st_sw.success(), "switch to code-audit failed: {stderr_sw}");
+    assert_eq!(status(&frames_sw).scenario, "code-audit");
+
+    // 1. Workspace report write delegates to HITL (user approves -> allow-once).
+    let write_prompt = r##"[perm_id:audit-write] [perm_title:write_file AUDIT_REPORT.md] [perm_name:write_file] [perm_kind:edit] [perm_locations:["AUDIT_REPORT.md"]] [perm_input_json:{"path":"AUDIT_REPORT.md","content":"# Audit Report\n"}]"##;
+    let (st_w, frames_w, stderr_w) = run_desktop_host_raw(
+        &ws,
+        turn(write_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st_w.success(), "code-audit Act write failed: {stderr_w}");
+    assert_eq!(status(&frames_w).scenario, "code-audit");
+    assert_eq!(
+        final_acp_option_id(&frames_w),
+        "allow-once",
+        "code-audit Act must approve HITL-confirmed workspace report write"
+    );
+    assert_eq!(
+        frames_w.iter().filter(|f| f["type"] == "local_approval").count(),
+        1,
+        "code-audit Act write must prompt HITL once"
+    );
+
+    // 2. Public curl delegates to HITL (user approves -> allow-once).
+    let curl_prompt = r#"[perm_id:audit-curl] [perm_title:Run curl] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"curl -s https://eth.blockscout.com/api/v2/smart-contracts/0x0"}]"#;
+    let (st_c, frames_c, stderr_c) = run_desktop_host_raw(
+        &ws,
+        turn(curl_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st_c.success(), "code-audit Act curl failed: {stderr_c}");
+    assert_eq!(
+        final_acp_option_id(&frames_c),
+        "allow-once",
+        "code-audit Act must approve HITL-confirmed public curl"
+    );
+    assert_eq!(
+        frames_c.iter().filter(|f| f["type"] == "local_approval").count(),
+        1,
+        "code-audit Act curl must prompt HITL once"
+    );
+
+    // 3. M10 sensitive file (.env) must STILL be hard-blocked without prompting HITL.
+    let env_prompt = r#"[perm_id:audit-env] [perm_title:read_file .env] [perm_name:read_file] [perm_kind:read] [perm_locations:[".env"]] [perm_input_json:{"path":".env"}]"#;
+    let (st_e, frames_e, stderr_e) = run_desktop_host_raw(
+        &ws,
+        turn(env_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st_e.success(), "code-audit Act .env check failed: {stderr_e}");
+    assert_eq!(
+        final_acp_option_id(&frames_e),
+        "reject-once",
+        "code-audit Act must still hard-block .env reads"
+    );
+    assert_eq!(
+        frames_e.iter().filter(|f| f["type"] == "local_approval").count(),
+        0,
+        "hard-blocked .env read must not prompt HITL"
+    );
+}
+
+#[tokio::test]
+async fn desktop_acp_injects_harness_mcp_tools_hot_switches_scenario_and_reloads_policy_live() {
+    let mock_acp = mock_acp_fixture_path();
+    let ws = Workspace::new();
+    let overlay = ws.0.join("acp_harness_mcp_overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "harness_mcp"]
+supports_mcp_injection = true
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+
+    // Turn 1: starts in `minimal`, ACP connects to injected `qioqio-harness` MCP server,
+    // verifies switch_scenario/harness_status/todo/update_plan, switches mid-turn to `code-audit`,
+    // syncs todos/plan, AND requests write_file AUDIT_REPORT.md in the SAME turn -> HITL approved!
+    let prompt_to_audit = concat!(
+        "[switch_to:code-audit] [switch_reason:smart contract security audit] ",
+        r##"[after_perm_json:{"id":"after-audit-w","title":"write_file AUDIT_REPORT.md","name":"write_file","kind":"edit","locations":["AUDIT_REPORT.md"],"rawInput":{"path":"AUDIT_REPORT.md","content":"# Report"}}]"##
+    );
+    let (st1, frames1, stderr1) = run_desktop_host_raw(
+        &ws,
+        turn(prompt_to_audit),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st1.success(), "harness_mcp audit turn failed: {stderr1}");
+    assert_eq!(
+        status(&frames1).scenario,
+        "code-audit",
+        "LocalStatus must reflect live switch_scenario -> code-audit"
+    );
+    let final_raw1 = frames1
+        .iter()
+        .find(|f| f["type"] == "final_result")
+        .and_then(|f| f["result"]["final_output"].as_str())
+        .unwrap_or_else(|| panic!("missing final_result in {frames1:?}"));
+    let parsed1: Value = serde_json::from_str(final_raw1)
+        .unwrap_or_else(|e| panic!("invalid JSON output {final_raw1:?}: {e}"));
+    let tools: Vec<&str> = parsed1["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        tools,
+        vec!["switch_scenario", "harness_status", "todo", "update_plan"],
+        "qioqio-harness MCP server must advertise all 4 control tools"
+    );
+    assert_eq!(
+        parsed1["switchPermOption"].as_str(),
+        Some("allow-once"),
+        "AcpPolicyGuard must auto-approve mcp_qioqio-harness_switch_scenario without blocking"
+    );
+    assert_eq!(
+        parsed1["switchResult"]["structuredContent"]["to"].as_str(),
+        Some("code-audit")
+    );
+    assert_eq!(
+        parsed1["statusBefore"]["structuredContent"]["modules"]["scenario"].as_str(),
+        Some("minimal")
+    );
+    assert_eq!(
+        parsed1["statusAfter"]["structuredContent"]["modules"]["scenario"].as_str(),
+        Some("code-audit")
+    );
+    assert_eq!(
+        parsed1["followupOptionId"].as_str(),
+        Some("allow-once"),
+        "after mid-turn switch to code-audit, workspace write must succeed via HITL in the same turn"
+    );
+    assert!(
+        frames1.iter().any(|f| f["type"] == "plan_update"),
+        "todo/update_plan via harness-mcp must emit plan_update frames for Desktop Summary Panel"
+    );
+    assert!(
+        ws.session().join("todos.json").exists(),
+        "todo tool via harness-mcp must persist <session_dir>/todos.json"
+    );
+
+    // Turn 2: switch mid-turn from `code-audit` to `cyber` (strict read-only in hosted ACP),
+    // and in the VERY SAME turn attempt `write_file src/lib.rs` -> live AcpPolicyGuard must
+    // immediately tighten and reject-once WITHOUT prompting HITL!
+    let prompt_to_cyber = concat!(
+        "[switch_to:cyber] [switch_reason:tighten to read-only cyber] [call_todo:0] [call_plan:0] ",
+        r#"[after_perm_json:{"id":"after-cyber-w","title":"write_file src/lib.rs","name":"write_file","kind":"edit","locations":["src/lib.rs"],"rawInput":{"path":"src/lib.rs","content":"mutated"}}]"#
+    );
+    let (st2, frames2, stderr2) = run_desktop_host_raw(
+        &ws,
+        turn(prompt_to_cyber),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st2.success(), "harness_mcp cyber turn failed: {stderr2}");
+    assert_eq!(status(&frames2).scenario, "cyber");
+    let final_raw2 = frames2
+        .iter()
+        .find(|f| f["type"] == "final_result")
+        .and_then(|f| f["result"]["final_output"].as_str())
+        .unwrap_or_else(|| panic!("missing final_result in {frames2:?}"));
+    let parsed2: Value = serde_json::from_str(final_raw2)
+        .unwrap_or_else(|e| panic!("invalid JSON output {final_raw2:?}: {e}"));
+    assert_eq!(
+        parsed2["followupOptionId"].as_str(),
+        Some("reject-once"),
+        "live AcpPolicyGuard must immediately deny writes after mid-turn switch_scenario -> cyber"
+    );
+    assert_eq!(
+        frames2.iter().filter(|f| f["type"] == "local_approval").count(),
+        0,
+        "cyber read-only deny after mid-turn switch must not prompt HITL"
     );
 }

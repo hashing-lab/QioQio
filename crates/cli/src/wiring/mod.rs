@@ -29,6 +29,7 @@ pub mod fact_cmd;
 pub mod fact_sync;
 pub mod fact_ui;
 pub mod frontier_sweep;
+pub mod harness_mcp;
 pub mod llm;
 pub mod llm_chain;
 pub(crate) mod mcp_loader;
@@ -71,11 +72,14 @@ mod tests_replay;
 
 pub(crate) const DEFAULT_STATIC_PREFIX: &str = "You are qioqio-harness, an autonomous software engineering, security audit, and multi-agent reasoning harness.";
 
-pub(crate) use acp_exec::{build_acp_executor, build_generic_cli_executor};
+pub(crate) use acp_exec::{
+    AcpLiveRuntime, build_acp_executor, build_acp_executor_with_runtime, build_generic_cli_executor,
+};
 #[allow(unused_imports)]
 pub(crate) use assembly::{assemble_plugins_and_tools, assemble_plugins_and_tools_with_handles};
 pub use asset_cmd::exec_asset;
 pub use blackboard::{exec_bb, exec_bb_mcp};
+pub use harness_mcp::exec_harness_mcp;
 pub use fact_cmd::{exec_fact, exec_fact_mcp};
 pub(crate) use blackboard::{open_blackboard_store, resolve_blackboard_path};
 pub(crate) use commands::compute_replay_stats;

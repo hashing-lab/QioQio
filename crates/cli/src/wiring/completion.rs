@@ -18,6 +18,7 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("agents", "List active executors, sandbox config, and plugins"),
     ("bb", "Interact with the shared blackboard"),
     ("bb-mcp", "Serve the shared blackboard over MCP stdio"),
+    ("harness-mcp", "Serve live harness control tools over MCP stdio"),
     ("eval", "Run an offline evaluation suite and Deletion Test ablation"),
     ("compact", "Compact a persisted session context log cleanly"),
     ("daemon", "Start a persistent background session daemon"),

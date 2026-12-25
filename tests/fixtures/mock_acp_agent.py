@@ -1029,6 +1029,155 @@ class MockAcpAgent:
         )
         return {"stopReason": "end_turn"}
 
+    def _run_harness_mcp_mode(
+        self,
+        session_id: str,
+        session: dict[str, Any],
+        cancel_ev: threading.Event,
+        directives: dict[str, str],
+    ) -> dict[str, Any]:
+        servers = session.get("stdio_servers", [])
+        target_srv = None
+        for srv in servers:
+            if isinstance(srv, dict) and srv.get("name") == "qioqio-harness":
+                target_srv = srv
+                break
+        if target_srv is None:
+            raise RuntimeError(
+                f"qioqio-harness MCP server not injected; saw {[s.get('name') for s in servers if isinstance(s, dict)]}"
+            )
+
+        target_scenario = directives.get("switch_to", "code-audit")
+        reason = directives.get("switch_reason", "live ACP MCP scenario switch")
+        call_todo = directives.get("call_todo", "1") != "0"
+        call_plan = directives.get("call_plan", "1") != "0"
+
+        # 1. Ask ACP host permission for the MCP switch_scenario tool call first (verifies guard allowlist).
+        perm_status, perm_resp = self.send_client_request(
+            "session/request_permission",
+            {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "harness-mcp-perm-1",
+                    "title": "Run mcp_qioqio-harness_switch_scenario",
+                    "name": "mcp_qioqio-harness_switch_scenario",
+                    "kind": "other",
+                    "rawInput": {"scenario": target_scenario, "reason": reason},
+                },
+                "options": [
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                ],
+            },
+            cancel_ev,
+        )
+        if perm_status != "ok" or perm_resp is None:
+            raise RuntimeError(f"switch_scenario permission failed: status={perm_status}")
+        switch_perm_option = (
+            (perm_resp.get("result") or {}).get("outcome", {}).get("optionId")
+        )
+
+        # 2. Connect to qioqio-harness MCP server over stdio and exercise all control tools.
+        with McpStdioClient(
+            target_srv["command"],
+            target_srv["args"],
+            target_srv["env"],
+            session.get("cwd"),
+        ) as client:
+            with self.state_lock:
+                self.active_children.append(client)
+            try:
+                tool_names = client.handshake_and_list_tools()
+                status_before = client.call_tool("harness_status", {"section": "modules"})
+                switch_res = client.call_tool(
+                    "switch_scenario",
+                    {"scenario": target_scenario, "reason": reason},
+                )
+                status_after = client.call_tool("harness_status", {"section": "modules"})
+                todo_res = None
+                if call_todo and "todo" in tool_names:
+                    todo_res = client.call_tool(
+                        "todo",
+                        {
+                            "action": "write",
+                            "todos": [
+                                {
+                                    "id": "t1",
+                                    "content": "Inspect target contract",
+                                    "status": "completed",
+                                },
+                                {
+                                    "id": "t2",
+                                    "content": "Write audit report",
+                                    "status": "in_progress",
+                                },
+                            ],
+                        },
+                    )
+                plan_res = None
+                if call_plan and "update_plan" in tool_names:
+                    plan_res = client.call_tool(
+                        "update_plan",
+                        {
+                            "current_task": "Write audit report",
+                            "steps": [
+                                {"id": "s1", "title": "Fetch source", "status": "completed"},
+                                {"id": "s2", "title": "Draft report", "status": "in_progress"},
+                            ],
+                            "milestones": [
+                                {"id": "m1", "title": "Audit complete", "status": "active"}
+                            ],
+                        },
+                    )
+            finally:
+                with self.state_lock:
+                    if client in self.active_children:
+                        self.active_children.remove(client)
+
+        # 3. Optional follow-up permission probe in the SAME turn to verify dynamic AcpPolicyGuard reload.
+        followup_option = None
+        if "after_perm_json" in directives:
+            case = json.loads(directives["after_perm_json"])
+            tc = self._build_perm_tool_call(case, "after-switch-perm-1")
+            f_status, f_resp = self.send_client_request(
+                "session/request_permission",
+                {
+                    "sessionId": session_id,
+                    "toolCall": tc,
+                    "options": [
+                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                    ],
+                },
+                cancel_ev,
+            )
+            if f_status != "ok" or f_resp is None:
+                raise RuntimeError(f"follow-up permission failed: status={f_status}")
+            followup_option = (
+                (f_resp.get("result") or {}).get("outcome", {}).get("optionId")
+            )
+
+        self.emit_message(
+            session_id,
+            json.dumps(
+                {
+                    "mode": "harness_mcp",
+                    "serverNames": [
+                        s.get("name") for s in servers if isinstance(s, dict)
+                    ],
+                    "tools": tool_names,
+                    "switchPermOption": switch_perm_option,
+                    "statusBefore": status_before,
+                    "switchResult": switch_res,
+                    "statusAfter": status_after,
+                    "todoResult": todo_res,
+                    "planResult": plan_res,
+                    "followupOptionId": followup_option,
+                }
+            ),
+        )
+        return {"stopReason": "end_turn"}
+
     def _run_cancel_slow_mode(
         self, session_id: str, cancel_ev: threading.Event, directives: dict[str, str]
     ) -> dict[str, Any]:
@@ -1110,6 +1259,8 @@ class MockAcpAgent:
                 result = {"stopReason": "end_turn"}
             elif mode == "bb_mcp":
                 result = self._run_bb_mcp_mode(session_id, session, directives)
+            elif mode == "harness_mcp":
+                result = self._run_harness_mcp_mode(session_id, session, cancel_ev, directives)
             elif mode == "cli_bb_fallback":
                 result = self._run_cli_bb_fallback(session_id, session, directives)
             elif mode == "bb_conflict":

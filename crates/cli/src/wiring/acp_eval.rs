@@ -291,6 +291,14 @@ impl AcpPolicyGuard {
     }
 
     pub(super) fn evaluate_safe_only(&self, view: &AcpPermissionRequest) -> AcpPermissionDecision {
+        if Self::harness_control_tool_identity(view).is_some() {
+            return match self.validate_harness_control_request(view) {
+                Ok(()) => AcpPermissionDecision::Approve {
+                    prefer_always: false,
+                },
+                Err(reason) => AcpPermissionDecision::Deny { reason },
+            };
+        }
         if let Some(is_ro) = Self::bb_tool_identity(view) {
             if !is_ro {
                 return AcpPermissionDecision::Deny {
@@ -358,6 +366,14 @@ impl AcpPolicyGuard {
     }
 
     pub(super) fn evaluate_safe_and_blackboard(&self, view: &AcpPermissionRequest) -> AcpPermissionDecision {
+        if Self::harness_control_tool_identity(view).is_some() {
+            return match self.validate_harness_control_request(view) {
+                Ok(()) => AcpPermissionDecision::Approve {
+                    prefer_always: false,
+                },
+                Err(reason) => AcpPermissionDecision::Deny { reason },
+            };
+        }
         if Self::bb_tool_identity(view).is_some() {
             return match self.validate_bb_request(view) {
                 Ok(()) => AcpPermissionDecision::Approve {
@@ -373,6 +389,14 @@ impl AcpPolicyGuard {
         &self,
         view: &AcpPermissionRequest,
     ) -> AcpPermissionDecision {
+        if Self::harness_control_tool_identity(view).is_some() {
+            return match self.validate_harness_control_request(view) {
+                Ok(()) => AcpPermissionDecision::Approve {
+                    prefer_always: false,
+                },
+                Err(reason) => AcpPermissionDecision::Deny { reason },
+            };
+        }
         if Self::bb_tool_identity(view).is_some() {
             return match self.validate_bb_request(view) {
                 Ok(()) => AcpPermissionDecision::Approve {
@@ -476,6 +500,14 @@ impl AcpPolicyGuard {
         session_id: &SessionId,
         hitl: &Arc<dyn HitlApprover>,
     ) -> AcpPermissionDecision {
+        if Self::harness_control_tool_identity(&view).is_some() {
+            return match self.validate_harness_control_request(&view) {
+                Ok(()) => AcpPermissionDecision::Approve {
+                    prefer_always: false,
+                },
+                Err(reason) => AcpPermissionDecision::Deny { reason },
+            };
+        }
         if let Some(is_ro) = Self::bb_tool_identity(&view) {
             if let Err(reason) = self.validate_bb_request(&view) {
                 return AcpPermissionDecision::Deny { reason };

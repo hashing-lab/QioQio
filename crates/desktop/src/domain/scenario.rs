@@ -177,17 +177,50 @@ pub fn scenario_description(id: &str, locale: Locale) -> &'static str {
     }
 }
 
-/// Parses a `switch_scenario` tool output payload (`{"to": "..."}` or `{"scenario": "..."}`).
+/// Returns true when a tool-call title represents `switch_scenario` (native or MCP-prefixed).
+#[must_use]
+pub fn is_switch_scenario_tool_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    let token = lower.split_whitespace().last().unwrap_or(lower.as_str());
+    token == "switch_scenario"
+        || token.ends_with("_switch_scenario")
+        || token.ends_with("/switch_scenario")
+        || token.ends_with(".switch_scenario")
+}
+
+/// Parses a `switch_scenario` tool output payload (`{"to": "..."}` or `{"scenario": "..."}`),
+/// including MCP `CallToolResult` wrappers (`structuredContent` or `content[0].text`).
 #[must_use]
 pub fn extract_switch_scenario_from_output(output: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
-    let raw = val
-        .get("to")
-        .or_else(|| val.get("scenario"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(normalize_desktop_scenario_id(raw))
+    let extract_direct = |obj: &serde_json::Value| -> Option<String> {
+        let raw = obj
+            .get("to")
+            .or_else(|| obj.get("scenario"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(normalize_desktop_scenario_id(raw))
+    };
+    if let Some(sc) = extract_direct(&val) {
+        return Some(sc);
+    }
+    if let Some(structured) = val.get("structuredContent")
+        && let Some(sc) = extract_direct(structured)
+    {
+        return Some(sc);
+    }
+    if let Some(items) = val.get("content").and_then(serde_json::Value::as_array) {
+        for item in items {
+            if let Some(text) = item.get("text").and_then(serde_json::Value::as_str)
+                && let Ok(inner) = serde_json::from_str::<serde_json::Value>(text.trim())
+                && let Some(sc) = extract_direct(&inner)
+            {
+                return Some(sc);
+            }
+        }
+    }
+    None
 }
 
 /// Extracts the most recent successful `switch_scenario` result from a thread's timeline.
@@ -198,7 +231,7 @@ pub fn extract_timeline_scenario_id(timeline: &[TimelineItem]) -> Option<String>
             continue;
         };
         for entry in work_log.iter().rev() {
-            if entry.title == "switch_scenario"
+            if is_switch_scenario_tool_title(&entry.title)
                 && entry.status == ToolStatus::Success
                 && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)
             {
@@ -369,5 +402,27 @@ mod tests {
         assert_eq!(ResearchTier::from_scenario_id(Some("deep-research")), ResearchTier::Deep);
         assert_eq!(ResearchTier::from_scenario_id(Some("minimal")), ResearchTier::Off);
         assert_eq!(ResearchTier::from_scenario_id(None), ResearchTier::Off);
+    }
+
+    #[test]
+    fn recognizes_mcp_prefixed_switch_scenario_titles_and_wrapped_outputs() {
+        assert!(is_switch_scenario_tool_title("switch_scenario"));
+        assert!(is_switch_scenario_tool_title("mcp_qioqio-harness_switch_scenario"));
+        assert!(is_switch_scenario_tool_title("Run mcp_qioqio-harness_switch_scenario"));
+        assert!(is_switch_scenario_tool_title("mcp__qioqio-harness__switch_scenario"));
+        assert!(!is_switch_scenario_tool_title("run_command"));
+
+        assert_eq!(
+            extract_switch_scenario_from_output(
+                r#"{"structuredContent":{"switched":true,"from":"minimal","to":"code-audit"}}"#
+            ),
+            Some("code-audit".to_owned())
+        );
+        assert_eq!(
+            extract_switch_scenario_from_output(
+                r#"{"content":[{"type":"text","text":"{\"to\":\"software-dev\"}"}]}"#
+            ),
+            Some("software-dev".to_owned())
+        );
     }
 }

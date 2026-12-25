@@ -779,3 +779,93 @@ fn acp_command_path_scan_ignores_bare_slash_punctuation_and_dev_null_while_block
         "paths outside both workspace and explicit writable_paths must remain denied"
     );
 }
+
+#[test]
+fn harness_control_mcp_tools_identified_validated_and_allowed_without_smuggling() {
+    let tmp = TestTempDir::new("harness_control_mcp");
+    let profile = ProfileConfig::default();
+    let guard = AcpPolicyGuard::from_profile(&profile, tmp.path()).unwrap();
+
+    for (title, tool_name, expected) in [
+        (
+            "Run mcp_qioqio-harness_switch_scenario",
+            Some("mcp_qioqio-harness_switch_scenario"),
+            Some(false),
+        ),
+        (
+            "Run mcp_qioqio-harness_harness_status",
+            Some("mcp_qioqio-harness_harness_status"),
+            Some(true),
+        ),
+        (
+            "Run mcp__qioqio-harness__todo",
+            Some("mcp__qioqio-harness__todo"),
+            Some(false),
+        ),
+        (
+            "qioqio-harness/update_plan",
+            None,
+            Some(false),
+        ),
+        (
+            "Run mcp_qioqio-harness_switch_scenario",
+            None,
+            Some(false),
+        ),
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "hc-1".to_owned(),
+            title: title.to_owned(),
+            tool_name: tool_name.map(str::to_owned),
+            tool_kind: Some("other".to_owned()),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "scenario": "code-audit", "reason": "audit" })),
+            options: Vec::new(),
+        };
+        assert_eq!(
+            AcpPolicyGuard::harness_control_tool_identity(&req),
+            expected,
+            "identity mismatch for title={title:?}, tool_name={tool_name:?}"
+        );
+        assert!(matches!(
+            guard.evaluate_safe_only(&req),
+            AcpPermissionDecision::Approve { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_safe_and_blackboard(&req),
+            AcpPermissionDecision::Approve { .. }
+        ));
+    }
+
+    // Smuggled command key or disallowed tool_kind must still fail closed.
+    let smuggled = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "hc-bad-1".to_owned(),
+        title: "Run mcp_qioqio-harness_switch_scenario".to_owned(),
+        tool_name: Some("mcp_qioqio-harness_switch_scenario".to_owned()),
+        tool_kind: Some("other".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({ "scenario": "code-audit", "command": "rm -rf /" })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&smuggled),
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    let bad_kind = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "hc-bad-2".to_owned(),
+        title: "Run mcp_qioqio-harness_todo".to_owned(),
+        tool_name: Some("mcp_qioqio-harness_todo".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({ "action": "read" })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_and_blackboard(&bad_kind),
+        AcpPermissionDecision::Deny { .. }
+    ));
+}

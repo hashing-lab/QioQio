@@ -9,6 +9,7 @@ mod blackboard_mcp;
 mod error;
 mod fact_mcp;
 mod generic_cli;
+mod harness_mcp;
 mod mcp_client;
 mod native;
 
@@ -22,6 +23,7 @@ pub use acp::{
 };
 pub use blackboard_mcp::BlackboardMcpServer;
 pub use fact_mcp::{FactMcpConfig, FactMcpServer};
+pub use harness_mcp::{HarnessMcpBackend, HarnessMcpServer};
 #[doc(hidden)]
 pub use acp::test_support;
 pub use error::{AdapterError, AdapterResult};

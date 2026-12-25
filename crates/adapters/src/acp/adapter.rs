@@ -236,7 +236,7 @@ impl AcpAgentAdapter {
                 .with_env("QIOQIO_BLACKBOARD_PATH", bb_str)
                 .with_env("QIOQIO_SESSION_ID", ctx.session_id.as_str())
                 .with_env("QIOQIO_AGENT_ID", ctx.agent_id.as_str());
-            specs.push(spec);
+            specs.insert(0, spec);
         }
 
         specs

@@ -25,7 +25,9 @@ use crate::policy::{
 };
 use crate::progress::ProgressReporter;
 use super::DEFAULT_STATIC_PREFIX;
-use super::acp_exec::{build_acp_executor, build_generic_cli_executor};
+use super::acp_exec::{
+    AcpLiveRuntime, build_acp_executor_with_runtime, build_generic_cli_executor,
+};
 use super::assembly::assemble_plugins_and_tools_with_handles;
 use super::blackboard::{open_blackboard_store, resolve_blackboard_path};
 use super::driver_frontier::{FrontierDriver, FrontierDriverConfig};
@@ -608,6 +610,28 @@ pub(super) async fn exec_run_inner(
             )
         });
 
+    let has_acp_role = active_roles.iter().any(|role_name| {
+        profile
+            .roles
+            .get(role_name)
+            .is_some_and(|b| b.executor == ExecutorKindTag::Acp)
+    });
+    let harness_mcp_bridge = if has_acp_role {
+        super::harness_mcp::HarnessMcpBridge::try_start(
+            Arc::clone(&tool_registry),
+            Arc::clone(&session),
+            workspace_root.clone(),
+            Some(session_dir.clone()),
+            session_id.clone(),
+        )?
+    } else {
+        None
+    };
+    let acp_runtime = AcpLiveRuntime {
+        runtime_policy: assembled.runtime_policy.clone(),
+        harness_mcp: harness_mcp_bridge,
+    };
+
     let mut role_executors: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
     for role_name in active_roles {
         let binding = profile
@@ -678,7 +702,7 @@ pub(super) async fn exec_run_inner(
                 }
             }
             ExecutorKindTag::Acp => {
-                build_acp_executor(
+                build_acp_executor_with_runtime(
                     &role_name,
                     &binding,
                     &profile,
@@ -688,6 +712,7 @@ pub(super) async fn exec_run_inner(
                     exe_path.as_deref(),
                     bb_backend,
                     &bb_path,
+                    acp_runtime.clone(),
                 )?
             }
             ExecutorKindTag::GenericCli => {

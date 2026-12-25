@@ -168,7 +168,7 @@ impl DesktopStore {
                 {
                     self.refresh_assets_snapshot();
                 }
-                if entry.title == "switch_scenario"
+                if is_switch_scenario_tool_title(&entry.title)
                     && entry.status == ToolStatus::Success
                     && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)
                 {

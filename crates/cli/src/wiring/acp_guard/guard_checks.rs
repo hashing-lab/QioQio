@@ -20,6 +20,133 @@ impl AcpPolicyGuard {
         }
     }
 
+    /// Identifies QioQio harness control-plane MCP tools (`qioqio-harness`):
+    /// returns `Some(true)` for read-only introspection (`harness_status`) and
+    /// `Some(false)` for parent-guarded control tools (`switch_scenario`, `todo`, `update_plan`).
+    pub(crate) fn harness_control_tool_identity(view: &AcpPermissionRequest) -> Option<bool> {
+        let cand_lower = if let Some(name) = &view.tool_name {
+            name.to_ascii_lowercase()
+        } else {
+            let mut parts = view.title.split_whitespace();
+            let first = parts.next()?.to_ascii_lowercase();
+            if matches!(first.as_str(), "run" | "call" | "invoke")
+                && let Some(second) = parts.next()
+                && !Self::has_shell_metacharacters(second)
+            {
+                second.to_ascii_lowercase()
+            } else {
+                first
+            }
+        };
+        match Self::normalize_harness_tool_name(&cand_lower) {
+            "harness_status" => Some(true),
+            "switch_scenario" | "todo" | "update_plan" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn validate_harness_control_request(
+        &self,
+        view: &AcpPermissionRequest,
+    ) -> std::result::Result<(), String> {
+        if matches!(
+            view.tool_kind.as_deref(),
+            Some("edit" | "delete" | "move" | "execute" | "fetch")
+        ) {
+            return Err(format!(
+                "fail-closed denied harness control request with disallowed tool_kind '{:?}'",
+                view.tool_kind
+            ));
+        }
+        if !view.locations.is_empty() {
+            return Err(
+                "fail-closed denied harness control request with non-empty locations".to_owned(),
+            );
+        }
+        if Self::contains_docker_sock(view) {
+            return Err(format!(
+                "fail-closed M10 blocked docker.sock access in '{}'",
+                view.title
+            ));
+        }
+        if Self::has_shell_metacharacters(&view.title)
+            || view
+                .tool_name
+                .as_deref()
+                .is_some_and(Self::has_shell_metacharacters)
+        {
+            return Err(format!(
+                "fail-closed denied shell metacharacters in harness control request '{}'",
+                view.title
+            ));
+        }
+        let header_matches_regex = |regexes: &[Regex]| {
+            regexes.iter().any(|re| {
+                re.is_match(&view.title)
+                    || view
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(|name| re.is_match(name))
+            })
+        };
+        if header_matches_regex(&self.high_risk_regexes) {
+            return Err(format!(
+                "fail-closed denied high-risk pattern in harness control request '{}'",
+                view.title
+            ));
+        }
+        if header_matches_regex(&self.denied_command_regexes) {
+            return Err(format!(
+                "fail-closed M10 blocked denied command pattern in '{}'",
+                view.title
+            ));
+        }
+        if let Some(raw) = &view.raw_input {
+            let Value::Object(map) = raw else {
+                if matches!(raw, Value::Null) {
+                    return Ok(());
+                }
+                return Err(
+                    "fail-closed denied non-object rawInput in harness control request".to_owned(),
+                );
+            };
+            for k in map.keys() {
+                let norm = Self::normalize_json_key(k);
+                if matches!(
+                    norm.as_str(),
+                    "path"
+                        | "file"
+                        | "filepath"
+                        | "cwd"
+                        | "workdir"
+                        | "url"
+                        | "uri"
+                        | "patch"
+                        | "diff"
+                        | "command"
+                        | "cmd"
+                        | "shell"
+                        | "exec"
+                        | "script"
+                        | "edits"
+                        | "argv"
+                        | "stdin"
+                        | "args"
+                        | "arguments"
+                        | "cli"
+                ) {
+                    return Err(format!(
+                        "fail-closed denied smuggled top-level key '{k}' in harness control request"
+                    ));
+                }
+            }
+            if let Some(reason) = Self::has_deep_forbidden_bb_key(raw, 0) {
+                return Err(format!("fail-closed {reason}"));
+            }
+        }
+        Ok(())
+    }
+
     fn has_deep_forbidden_bb_key(val: &Value, depth: usize) -> Option<String> {
         if depth > 32 {
             return Some("rawInput nesting depth exceeded".to_owned());

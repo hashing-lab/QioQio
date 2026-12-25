@@ -241,6 +241,24 @@ impl AcpPolicyGuard {
             .unwrap_or(stripped)
     }
 
+    pub(super) fn normalize_harness_tool_name(raw: &str) -> &str {
+        let lower = raw.trim();
+        let stripped = if let Some(rest) = lower.strip_prefix("mcp__") {
+            rest.split_once("__").map_or(rest, |(_, tail)| tail)
+        } else if let Some((_, tail)) = lower.rsplit_once('/') {
+            tail
+        } else if let Some((_, tail)) = lower.rsplit_once('.') {
+            tail
+        } else {
+            lower
+        };
+        let stripped = stripped.strip_prefix("mcp_").unwrap_or(stripped);
+        stripped
+            .strip_prefix("qioqio-harness_")
+            .or_else(|| stripped.strip_prefix("qioqio_harness_"))
+            .unwrap_or(stripped)
+    }
+
     pub(super) fn has_shell_metacharacters(s: &str) -> bool {
         s.contains("&&")
             || s.contains("||")

@@ -30,6 +30,13 @@ pub(crate) struct HostedSessionOptions {
     pub shared_blackboard: Option<(PathBuf, BlackboardBackend, Arc<dyn BlackboardStore>)>,
 }
 
+#[derive(Clone)]
+struct HostedAcpContext {
+    workspace_root: PathBuf,
+    work_mode: LocalWorkMode,
+    baseline_acp_policies: BTreeMap<String, Option<AcpPermissionPolicyConfig>>,
+}
+
 /// Written by the current events.jsonl owner. Frontends cannot apply a scenario by changing
 /// a badge or launching a new process with a different startup profile.
 pub(crate) struct HostedSessionState {
@@ -38,6 +45,7 @@ pub(crate) struct HostedSessionState {
     settings: Mutex<SessionSettings>,
     profiles: BTreeMap<String, ProfileConfig>,
     untrusted: bool,
+    acp_context: Mutex<Option<HostedAcpContext>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -91,7 +99,31 @@ impl HostedSessionState {
             children: Default::default(),
             profiles,
             untrusted,
+            acp_context: Mutex::new(None),
         })
+    }
+
+    /// Binds workspace & baseline ACP role policies so subsequent runtime `switch_scenario`
+    /// transitions re-apply hosted ACP constraints consistently with startup.
+    pub(crate) fn bind_acp_context(
+        &self,
+        workspace_root: PathBuf,
+        work_mode: LocalWorkMode,
+        profile: &ProfileConfig,
+    ) {
+        let baseline_acp_policies = profile
+            .roles
+            .iter()
+            .filter(|(_, role)| role.executor == ExecutorKindTag::Acp)
+            .map(|(name, role)| (name.clone(), role.acp_permission_policy))
+            .collect();
+        if let Ok(mut guard) = self.acp_context.lock() {
+            *guard = Some(HostedAcpContext {
+                workspace_root,
+                work_mode,
+                baseline_acp_policies,
+            });
+        }
     }
 
     pub fn explicit_untrusted(&self) -> bool {
@@ -113,6 +145,25 @@ impl HostedSessionState {
         }
         apply_scenario_profile_preserving_prefix(profile, preset);
         profile.plugins.config.m04_state_blackboard.backend = backend;
+        if profile.scenario.id == "cyber" {
+            profile.sandbox.kind = qioqio_core::SandboxKind::Local;
+        }
+        if let Some(acp_ctx) = self.acp_context.lock().ok().and_then(|g| g.clone()) {
+            for (role_name, role) in profile.roles.iter_mut() {
+                if role.executor == ExecutorKindTag::Acp
+                    && let Some(base_policy) = acp_ctx.baseline_acp_policies.get(role_name)
+                {
+                    role.acp_permission_policy = *base_policy;
+                }
+            }
+            let hosted_mode = hosted_interaction_mode(acp_ctx.work_mode, profile);
+            constrain_hosted_acp_profile(
+                profile,
+                &acp_ctx.workspace_root,
+                hosted_mode,
+                self.untrusted,
+            );
+        }
         Ok(())
     }
 
@@ -290,6 +341,20 @@ pub(crate) fn constrain_hosted_acp_profile(
         profile.scenario.default_role = "worker".to_owned();
     }
 
+    // In Desktop hosted Act/Auto sessions (unless explicitly `--untrusted-repo` or Plan mode),
+    // `code-audit` unlocks writable workspace reports and Guard-mode HITL-gated outbound requests
+    // (such as fetching external sources/contracts and writing audit reports) while keeping M10
+    // sensitive-file/metadata/high-risk/out-of-scope hard blocks active.
+    let relax_code_audit_for_acp = profile.scenario.id == "code-audit"
+        && interaction_mode != InteractionMode::PlanMode
+        && !explicit_untrusted;
+    if relax_code_audit_for_acp {
+        profile.sandbox.read_only_rootfs = false;
+        if !profile.sandbox.writable_paths.iter().any(|p| p == ".") {
+            profile.sandbox.writable_paths.push(".".to_owned());
+        }
+    }
+
     let covers_ws = crate::wiring::external_writable_paths_cover_workspace(profile, workspace_root);
     let needs_read_only = interaction_mode == InteractionMode::PlanMode
         || profile.sandbox.read_only_rootfs
@@ -307,7 +372,8 @@ pub(crate) fn constrain_hosted_acp_profile(
                 role.acp_permission_policy = Some(AcpPermissionPolicyConfig::DelegateHitl);
             }
         }
-        let isolated = explicit_untrusted || is_untrusted_profile(profile);
+        let isolated = explicit_untrusted
+            || (!relax_code_audit_for_acp && is_untrusted_profile(profile));
         let sandbox_mode = crate::wiring::plugin_configs::resolve_sandbox_mode(profile);
         if !isolated
             && matches!(

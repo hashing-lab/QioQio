@@ -162,6 +162,7 @@ async fn spawn_controller_with_role_llms(
             std::mem::take(&mut host_options.profiles),
             explicit_untrusted,
         )?);
+        hosted.bind_acp_context(workspace_root.clone(), host_options.work_mode, &profile);
         let saved = hosted.snapshot()?;
         if saved.scenario != profile.scenario.id {
             let scenario = canonical_scenario_alias(&saved.scenario)
@@ -169,12 +170,12 @@ async fn spawn_controller_with_role_llms(
             hosted.apply_scenario(&mut profile, scenario)?;
         } else {
             hosted.constrain_profile(&mut profile)?;
+            if profile.scenario.id == "cyber" {
+                profile.sandbox.kind = qioqio_core::SandboxKind::Local;
+            }
+            let hosted_mode = hosted_interaction_mode(host_options.work_mode, &profile);
+            constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode, explicit_untrusted);
         }
-        if profile.scenario.id == "cyber" {
-            profile.sandbox.kind = qioqio_core::SandboxKind::Local;
-        }
-        let hosted_mode = hosted_interaction_mode(host_options.work_mode, &profile);
-        constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode, explicit_untrusted);
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, saved.read_grants);
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, [session_dir.join(".spills")]);
         hosted.save_scenario(&profile.scenario.id, saved.locked)?;
@@ -448,6 +449,17 @@ async fn spawn_controller_with_role_llms(
         Arc::new(ToolScheduler::new()),
         Arc::clone(&session),
     ));
+    let harness_mcp_bridge = crate::wiring::harness_mcp::HarnessMcpBridge::try_start(
+        Arc::clone(&tool_registry),
+        Arc::clone(&session),
+        workspace_root.clone(),
+        Some(session_dir.clone()),
+        session_id.clone(),
+    )?;
+    let acp_runtime = crate::wiring::AcpLiveRuntime {
+        runtime_policy: runtime_policy.clone(),
+        harness_mcp: harness_mcp_bridge.clone(),
+    };
     let role_executors = build_role_executors_with_guards(
         &profile,
         &default_role,
@@ -463,6 +475,7 @@ async fn spawn_controller_with_role_llms(
         &dispatcher,
         &executor_registry,
         &hitl,
+        &acp_runtime,
         mock_script.as_ref(),
         &mut role_llms,
         Some(&llm_trace),
@@ -638,6 +651,7 @@ async fn spawn_controller_with_role_llms(
         shared_telemetry: Arc::clone(&shared_telemetry),
         scenario_switch,
         scenario_tx,
+        harness_mcp_bridge,
         proxy_source,
         proxy_reg_tx,
         active_proxy: None,

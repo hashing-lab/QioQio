@@ -449,6 +449,7 @@ pub(super) struct ActorState {
     pub(super) shared_telemetry: Arc<StdRwLock<Arc<HarnessTelemetryCollector>>>,
     pub(super) scenario_switch: Arc<ScenarioSwitchController>,
     pub(super) scenario_tx: mpsc::UnboundedSender<crate::policy::ScenarioSwitchEvent>,
+    pub(super) harness_mcp_bridge: Option<Arc<crate::wiring::harness_mcp::HarnessMcpBridge>>,
     pub(super) proxy_source: SandboxProxySource,
     pub(super) proxy_reg_tx: ProxyObserverTx,
     pub(super) active_proxy: Option<Arc<ScopedNetProxy>>,
