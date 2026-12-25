@@ -7,7 +7,7 @@ export interface FloatingPopoverProps {
   placement?: "top" | "bottom";
   align?: "start" | "end";
   widthClass?: string;
-  fitViewport?: boolean;
+  fitViewport?: boolean | "clip";
   fitVertical?: boolean;
   onEscapeInside?: () => void;
 }
@@ -68,16 +68,31 @@ export function FloatingPopover({
     function fit() {
       if (!menu) return;
       menu.style.translate = "none";
+      let left = 8;
+      let right = document.documentElement.clientWidth - 8;
+      if (fitViewport === "clip") {
+        for (let el = menu.parentElement; el; el = el.parentElement) {
+          if (!/^(auto|scroll|hidden|clip)$/.test(getComputedStyle(el).overflowX)) continue;
+          const edge = el.getBoundingClientRect().left + el.clientLeft;
+          left = Math.max(left, edge);
+          right = Math.min(right, edge + el.clientWidth);
+        }
+        const width = Math.max(0, Math.floor(right - left));
+        menu.style.maxWidth = width + "px";
+        menu.style.minWidth = Math.min(216, width) + "px";
+      }
       const bounds = menu.getBoundingClientRect();
-      const left = 8;
-      const right = document.documentElement.clientWidth - 8;
       const delta = bounds.left < left ? left - bounds.left
         : bounds.right > right ? right - bounds.right : 0;
       menu.style.translate = delta ? `${delta}px 0` : "none";
     }
     fit();
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    if (fitViewport === "clip") document.addEventListener("scroll", fit, true);
+    return () => {
+      window.removeEventListener("resize", fit);
+      document.removeEventListener("scroll", fit, true);
+    };
   }, [fitViewport, open]);
 
   useEffect(() => {
@@ -231,6 +246,8 @@ export function FloatingSelect({
     <FloatingPopover
       placement={placement}
       align={align}
+      fitViewport="clip"
+      widthClass="w-max"
       onEscapeInside={() => triggerRef.current?.focus()}
       trigger={({ open, toggle }) => (
         <button
