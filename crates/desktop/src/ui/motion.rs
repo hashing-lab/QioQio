@@ -163,6 +163,10 @@ pub fn animate_context_menu(
 }
 
 /// Right-edge engineering drawer slide-in (navigation timing).
+///
+/// Preserves the drawer's intrinsic width inside horizontal split rows so sibling primary
+/// surfaces never collapse to `0px`, and slides via relative offset so sibling layout stays
+/// invariant during the entrance animation.
 pub fn animate_drawer_right(
     el: impl IntoElement,
     anim_id: impl Into<ElementId>,
@@ -170,16 +174,46 @@ pub fn animate_drawer_right(
 ) -> impl IntoElement {
     let inner: AnyElement = el.into_any_element();
     div()
+        .h_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .relative()
+        .child(inner)
+        .with_animation(
+            anim_id,
+            navigation_fade(reduced),
+            |this, delta| {
+                this.opacity(incoming_opacity(delta))
+                    .left(px(16.0 * (1.0 - delta)))
+            },
+        )
+}
+
+/// Right-dock tab pane transition inside a full-width resizable panel body.
+pub fn animate_dock_pane(
+    el: impl IntoElement,
+    anim_id: impl Into<ElementId>,
+    reduced: bool,
+) -> impl IntoElement {
+    let inner: AnyElement = el.into_any_element();
+    div()
+        .flex_1()
         .size_full()
         .min_w_0()
         .min_h_0()
         .flex()
         .flex_col()
+        .relative()
         .child(inner)
         .with_animation(
             anim_id,
             navigation_fade(reduced),
-            |this, delta| this.opacity(incoming_opacity(delta)).ml(px(16.0 * (1.0 - delta))),
+            |this, delta| {
+                this.opacity(incoming_opacity(delta))
+                    .left(px(16.0 * (1.0 - delta)))
+            },
         )
 }
 
@@ -349,7 +383,14 @@ pub fn animate_summary_card_enter(
     anim_id: impl Into<ElementId>,
 ) -> impl IntoElement {
     let inner: AnyElement = el.into_any_element();
-    div().relative().child(inner).with_animation(
+    div()
+        .relative()
+        .max_h_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(inner)
+        .with_animation(
         anim_id,
         Animation::new(Duration::from_millis(DURATION_NORMAL_MS)).with_easing(ease_out_quint()),
         |this, delta| {

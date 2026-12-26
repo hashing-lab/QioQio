@@ -162,6 +162,8 @@ async fn spawn_controller_with_role_llms(
             std::mem::take(&mut host_options.profiles),
             explicit_untrusted,
         )?);
+        hosted.bind_session_id(session_id.clone());
+        hosted.bind_acp_context(workspace_root.clone(), host_options.work_mode, &profile);
         let saved = hosted.snapshot()?;
         if saved.scenario != profile.scenario.id {
             let scenario = canonical_scenario_alias(&saved.scenario)
@@ -169,13 +171,24 @@ async fn spawn_controller_with_role_llms(
             hosted.apply_scenario(&mut profile, scenario)?;
         } else {
             hosted.constrain_profile(&mut profile)?;
+            if profile.scenario.id == "cyber" {
+                profile.sandbox.kind = qioqio_core::SandboxKind::Local;
+            }
+            let hosted_mode = hosted_interaction_mode(host_options.work_mode, &profile);
+            constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode, explicit_untrusted);
         }
-        if profile.scenario.id == "cyber" {
-            profile.sandbox.kind = qioqio_core::SandboxKind::Local;
-        }
-        let hosted_mode = hosted_interaction_mode(host_options.work_mode, &profile);
-        constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode);
+        qioqio_tools::explicit_read_grants::set_session_scenario_external_reads(
+            &session_id,
+            profile.sandbox.allow_external_reads,
+        );
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, saved.read_grants);
+        qioqio_tools::explicit_read_grants::grant_session_external_read_paths(
+            &session_id,
+            saved.external_read_grants,
+        );
+        if saved.allow_all_external_reads {
+            qioqio_tools::explicit_read_grants::grant_session_external_reads_all(&session_id);
+        }
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, [session_dir.join(".spills")]);
         hosted.save_scenario(&profile.scenario.id, saved.locked)?;
         Some(hosted)
@@ -194,6 +207,13 @@ async fn spawn_controller_with_role_llms(
             &session_id,
             saved.read_grants.iter().cloned(),
         );
+        qioqio_tools::explicit_read_grants::grant_session_external_read_paths(
+            &session_id,
+            saved.external_read_grants.iter().cloned(),
+        );
+        if saved.allow_all_external_reads {
+            qioqio_tools::explicit_read_grants::grant_session_external_reads_all(&session_id);
+        }
     }
     crate::wiring::assembly::grant_profile_path_scopes(&session_id, &profile);
     let shared_blackboard = hosted_options
@@ -216,6 +236,30 @@ async fn spawn_controller_with_role_llms(
     let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
     if is_resumed {
         validate_event_log_integrity(event_log.as_ref(), &log_path).await?;
+    }
+    let explicit_lang = std::env::var("QIOQIO_LANG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| user_aux.language.clone().filter(|s| !s.trim().is_empty()));
+    if let Some(raw_lang) = explicit_lang
+        && let Some(locale) = crate::i18n::Locale::parse(&raw_lang)
+    {
+        let directive = match locale {
+            crate::i18n::Locale::ZhCn => {
+                "Language preference: respond to the user and phrase any `ask_user` questions and options in Simplified Chinese (简体中文), matching the user's language unless they explicitly request another language."
+            }
+            crate::i18n::Locale::EnUs => {
+                "Language preference: respond to the user and phrase any `ask_user` questions and options in English, matching the user's language unless they explicitly request another language."
+            }
+        };
+        if !profile
+            .safety
+            .pinned_constraints
+            .iter()
+            .any(|c| c.starts_with("Language preference:"))
+        {
+            profile.safety.pinned_constraints.push(directive.to_owned());
+        }
     }
     let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         session_id.clone(),
@@ -412,6 +456,34 @@ async fn spawn_controller_with_role_llms(
         m10.redactor()
             .register_explicit_secrets(explicit_cred_secrets)
             .await;
+        if let Ok(Some(head)) = event_log.head().await
+            && let Ok(lineage) = event_log.lineage(&head).await
+        {
+            let created_paths: Vec<std::path::PathBuf> = lineage
+                .into_iter()
+                .filter_map(|ev| match ev.payload {
+                    qioqio_core::EventPayload::ToolResult { output, .. }
+                        if !output.is_error
+                            && output
+                                .metadata
+                                .get("created")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true) =>
+                    {
+                        output
+                            .metadata
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(std::path::PathBuf::from)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !created_paths.is_empty() {
+                m10.register_session_created_files(&session_id, created_paths)
+                    .await;
+            }
+        }
     }
     let orchestrator = assembled.orchestrator;
     let output_compressor = assembled.output_compressor;
@@ -419,6 +491,7 @@ async fn spawn_controller_with_role_llms(
     let telemetry = assembled.telemetry;
     let scenario_switch = assembled.scenario_switch;
     let rate_limit_tracker = assembled.rate_limit_tracker;
+    let mux_manager = assembled.mux_manager;
     telemetry.set_plan_mode(plan_plugin.is_active());
     telemetry.set_work_mode(interaction_mode.to_work_mode().as_str());
     telemetry.set_sandbox_mode(match persistent_sandbox.sandbox_status().mode {
@@ -427,6 +500,7 @@ async fn spawn_controller_with_role_llms(
         qioqio_sandbox::SandboxMode::Off => "off",
     });
     let shared_telemetry = Arc::new(StdRwLock::new(Arc::clone(&telemetry)));
+    let shared_mux = Arc::new(StdRwLock::new(Arc::clone(&mux_manager)));
     let shared_compaction_supported = Arc::new(AtomicBool::new(false));
     let shared_context_window = Arc::new(StdRwLock::new(profile.model.context_window));
     let (scenario_tx, scenario_rx) = mpsc::unbounded_channel();
@@ -469,6 +543,17 @@ async fn spawn_controller_with_role_llms(
         Arc::new(ToolScheduler::new()),
         Arc::clone(&session),
     ));
+    let harness_mcp_bridge = crate::wiring::harness_mcp::HarnessMcpBridge::try_start(
+        Arc::clone(&tool_registry),
+        Arc::clone(&session),
+        workspace_root.clone(),
+        Some(session_dir.clone()),
+        session_id.clone(),
+    )?;
+    let acp_runtime = crate::wiring::AcpLiveRuntime {
+        runtime_policy: runtime_policy.clone(),
+        harness_mcp: harness_mcp_bridge.clone(),
+    };
     let role_executors = build_role_executors_with_guards(
         &profile,
         &default_role,
@@ -484,6 +569,7 @@ async fn spawn_controller_with_role_llms(
         &dispatcher,
         &executor_registry,
         &hitl,
+        &acp_runtime,
         mock_script.as_ref(),
         &mut role_llms,
         Some(&llm_trace),
@@ -658,8 +744,10 @@ async fn spawn_controller_with_role_llms(
         output_compressor,
         telemetry,
         shared_telemetry: Arc::clone(&shared_telemetry),
+        shared_mux: Arc::clone(&shared_mux),
         scenario_switch,
         scenario_tx,
+        harness_mcp_bridge,
         proxy_source,
         proxy_reg_tx,
         active_proxy: None,
@@ -751,6 +839,7 @@ async fn spawn_controller_with_role_llms(
         shared_mode,
         shared_guards,
         shared_telemetry,
+        shared_mux,
         backend_hook,
         shared_untrusted,
         shared_explicit_untrusted,

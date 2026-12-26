@@ -1,27 +1,25 @@
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::dialog::DialogEntrance;
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, WindowExt as _, h_flex, v_flex};
-use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    ScrollHandle, Styled as _, px,
-};
 
 use crate::domain::modules::ModuleScope;
 use crate::domain::{
-    RightDockTab, ScheduleRunStatus, ScheduledTask, ThreadSummarySnapshot, TimelineItem, ToolKind,
-    ToolStatus,
+    PlanStatus, RightDockTab, ScheduleRunStatus, ScheduledTask, ThreadSummarySnapshot,
+    TimelineItem, ToolKind, ToolStatus, WorkLogEntry,
 };
 use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
-use crate::state::{AppState, DesktopStore};
-use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
+use crate::state::DesktopStore;
+
+use super::overview_modals::BackgroundInspectInfo;
+pub(super) use super::overview_rows::{render_record_row, render_records, render_top_nav_rows};
+
+/// Default preview row counts inside the scrollable Overview card before showing `See all`.
+pub(super) const SUBAGENT_PREVIEW_LIMIT: usize = 5;
+pub(super) const BACKGROUND_PREVIEW_LIMIT: usize = 4;
+pub(super) const ARTIFACT_PREVIEW_LIMIT: usize = 4;
 
 pub(super) fn has_review(summary: &ThreadSummarySnapshot) -> bool {
     summary.diff_files > 0 || summary.diff_added > 0 || summary.diff_removed > 0
@@ -29,28 +27,43 @@ pub(super) fn has_review(summary: &ThreadSummarySnapshot) -> bool {
 
 #[derive(Clone)]
 pub(super) struct OverviewRecord {
-    id: String,
-    title: String,
-    destination: Destination,
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) subtitle: Option<String>,
+    pub(super) destination: Destination,
 }
 
 #[derive(Clone)]
-enum Destination {
-    Turn {
+pub(super) enum Destination {
+    Subagent {
         call: String,
-        id: String,
+        turn_id: String,
         index: usize,
         status: ToolStatus,
+        is_native_child: bool,
+        tool_title: String,
+        target: String,
+        summary: String,
+        detail: String,
+        duration_ms: u64,
     },
     Schedule {
         id: String,
         run_id: Option<String>,
         running: bool,
     },
+    BackgroundJob {
+        info: BackgroundInspectInfo,
+    },
     File {
         path: String,
         workspace: PathBuf,
     },
+    PlanCard {
+        id: String,
+        index: usize,
+    },
+    ResearchReport,
 }
 
 #[derive(Clone, Copy)]
@@ -61,7 +74,7 @@ pub(super) enum RecordKind {
 }
 
 impl RecordKind {
-    fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             Self::Subagent => "subagents",
             Self::Artifact => "artifacts",
@@ -69,40 +82,75 @@ impl RecordKind {
         }
     }
 
-    fn label(self, locale: Locale) -> &'static str {
+    pub(super) fn icon(self) -> IconName {
+        match self {
+            Self::Subagent => IconName::Workflow,
+            Self::Artifact => IconName::FileText,
+            Self::Background => IconName::Terminal,
+        }
+    }
+
+    pub(super) fn label(self, locale: Locale) -> &'static str {
         match self {
             Self::Subagent => tr(locale, "Subagents", "子代理"),
             Self::Artifact => tr(locale, "Artifacts", "产物"),
-            Self::Background => tr(locale, "Scheduled runs", "计划执行"),
+            Self::Background => tr(locale, "Background Tasks", "后台任务"),
         }
     }
 }
 
-#[derive(Default)]
 pub(super) struct SummaryOverview {
-    owner: Option<String>,
-    files: bool,
-    terminal: bool,
-    modules: usize,
-    research_report: bool,
-    research_sources: usize,
+    pub(super) owner: Option<String>,
+    pub(super) files: bool,
+    pub(super) terminal: bool,
+    pub(super) diff_active: bool,
+    pub(super) files_active: bool,
+    pub(super) terminal_active: bool,
+    pub(super) backend: AgentBackend,
+    pub(super) show_plugins: bool,
+    pub(super) plugins_count: usize,
+    pub(super) research_report: bool,
+    pub(super) research_sources: usize,
     pub(super) subagents: Vec<OverviewRecord>,
+    pub(super) background_jobs: Vec<OverviewRecord>,
     pub(super) artifacts: Vec<OverviewRecord>,
 }
 
-/// Only workspaces actually indexed for this conversation are used for files and
-/// outputs. Terminal tabs are workspace-global, so a live tab must match that root.
+impl Default for SummaryOverview {
+    fn default() -> Self {
+        Self {
+            owner: None,
+            files: false,
+            terminal: false,
+            diff_active: false,
+            files_active: false,
+            terminal_active: false,
+            backend: AgentBackend::Native,
+            show_plugins: false,
+            plugins_count: 0,
+            research_report: false,
+            research_sources: 0,
+            subagents: Vec::new(),
+            background_jobs: Vec::new(),
+            artifacts: Vec::new(),
+        }
+    }
+}
+
 impl SummaryOverview {
     pub(super) fn collect(store: &DesktopStore) -> Self {
         let Some(thread) = store.active_thread() else {
             return Self::default();
         };
-        let workspace = store
+        let scoped_indexed_root = store
             .workspace_files_source
             .as_ref()
             .filter(|(id, _)| *id == thread.id)
-            .map(|(_, path)| path);
-        let indexed: HashSet<&str> = workspace
+            .map(|(_, path)| path.clone());
+        let live_workdir = store.active_workdir().filter(|p| p.is_dir());
+        let workspace_root = scoped_indexed_root.clone().or_else(|| live_workdir.clone());
+        let indexed: HashSet<&str> = scoped_indexed_root
+            .as_ref()
             .map(|_| {
                 store
                     .workspace_files
@@ -112,103 +160,363 @@ impl SummaryOverview {
                     .collect()
             })
             .unwrap_or_default();
+
+        let has_diffs = store
+            .active_diffs()
+            .iter()
+            .any(|file| !file.path.trim().is_empty());
+        let has_workspace = workspace_root.is_some();
+
+        let backend = store.thread_agent_backend(&thread.id);
+        let (show_plugins, plugins_count) = if backend == AgentBackend::Native {
+            let count = store
+                .resolve_modules_for_context(
+                    ModuleScope::Session,
+                    Some(&thread.project_id),
+                    Some(&thread.id),
+                )
+                .iter()
+                .filter(|module| module.effective)
+                .count();
+            (count > 0, count)
+        } else {
+            let skills_n = store.local_skills.len();
+            let mcp_n = store
+                .live_capabilities
+                .as_ref()
+                .map_or(0, |c| c.mcp_servers.iter().filter(|m| m.config_enabled).count());
+            (true, skills_n + mcp_n)
+        };
+
         let research_snap = if store.active_research_tier().is_active() {
             Some(store.active_research_snapshot())
         } else {
             None
         };
+        let research_report = research_snap
+            .as_ref()
+            .is_some_and(crate::state::research::ResearchPanelSnapshot::has_report);
+        let research_sources = research_snap.as_ref().map_or(0, |s| s.sources.len());
+
         let mut overview = Self {
             owner: Some(thread.id.clone()),
-            files: !indexed.is_empty()
-                || store
-                    .active_diffs()
-                    .iter()
-                    .any(|file| !file.path.trim().is_empty()),
-            terminal: workspace.is_some_and(|root| {
-                store
-                    .terminals
-                    .get(store.active_terminal_idx)
-                    .is_some_and(|term| term.has_live_pty() && Path::new(&term.cwd) == root)
-            }),
-            modules: if store.thread_agent_backend(&thread.id) == AgentBackend::Native {
-                store
-                    .resolve_modules_for_context(
-                        ModuleScope::Session,
-                        Some(&thread.project_id),
-                        Some(&thread.id),
-                    )
-                    .iter()
-                    .filter(|module| module.effective)
-                    .count()
-            } else {
-                0
-            },
-            research_report: research_snap
-                .as_ref()
-                .is_some_and(crate::state::research::ResearchPanelSnapshot::has_report),
-            research_sources: research_snap.as_ref().map_or(0, |s| s.sources.len()),
+            files: has_workspace || !indexed.is_empty() || has_diffs,
+            terminal: has_workspace,
+            diff_active: store.right_dock_open && store.right_dock_tab == RightDockTab::Diff,
+            files_active: store.right_dock_open && store.right_dock_tab == RightDockTab::Files,
+            terminal_active: store.terminal_open,
+            backend,
+            show_plugins,
+            plugins_count,
+            research_report,
+            research_sources,
             ..Self::default()
         };
 
-        let mut delegations = HashSet::new();
-        let mut files = HashSet::new();
+        // 1. Live managed background jobs (`bash_pty` auto-detach / `background: true` / `mux_session`)
+        let mut seen_bg_ids: HashSet<String> = HashSet::new();
+        for job in store.active_background_jobs() {
+            if seen_bg_ids.insert(job.id.clone()) {
+                let title = compact_command_label(&job.command, &job.id);
+                overview.background_jobs.push(OverviewRecord {
+                    id: job.id.clone(),
+                    title,
+                    subtitle: (!job.last_line.trim().is_empty()).then(|| job.last_line.clone()),
+                    destination: Destination::BackgroundJob {
+                        info: BackgroundInspectInfo {
+                            job_id: job.id.clone(),
+                            command: job.command.clone(),
+                            alive: job.alive,
+                            exit_code: job.exit_code,
+                            created_at_ms: job.created_at_ms,
+                            finished_at_ms: job.finished_at_ms,
+                            fallback_output: job.last_line.clone(),
+                            is_live_mux: true,
+                            turn_id: None,
+                            raw_index: None,
+                        },
+                    },
+                });
+            }
+        }
+
+        // 2. Scan timeline for Subagents (Native + ACP), fallback Background Jobs, and Artifacts
+        let mut seen_subagents: HashSet<(&str, &str)> = HashSet::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_plans: HashSet<String> = HashSet::new();
+        let mut has_research_md_artifact = false;
+
         for (index, item) in store.active_timeline().iter().enumerate().rev() {
-            let TimelineItem::AssistantTurn { id, work_log, .. } = item else {
-                continue;
-            };
-            for entry in work_log.iter().rev() {
-                if crate::state::app_state::child_threads::is_delegation(entry)
-                    && delegations.insert((id.as_str(), entry.id.as_str()))
-                {
-                    let title = [entry.target.trim(), entry.title.trim()]
-                        .into_iter()
-                        .find(|v| !v.is_empty());
-                    if let Some(title) = title {
-                        overview.subagents.push(OverviewRecord {
-                            id: format!("{id}-{}", entry.id),
-                            title: title.to_owned(),
-                            destination: Destination::Turn {
-                                call: entry.id.clone(),
+            match item {
+                TimelineItem::ProposedPlanCard {
+                    id,
+                    title,
+                    markdown,
+                    status,
+                    ..
+                } if !matches!(status, PlanStatus::Rejected) => {
+                    if seen_plans.insert(id.clone()) {
+                        let friendly = clean_plan_title(title, markdown)
+                            .unwrap_or_else(|| "Implementation Plan".to_owned());
+                        overview.artifacts.push(OverviewRecord {
+                            id: format!("plan-{id}"),
+                            title: friendly,
+                            subtitle: None,
+                            destination: Destination::PlanCard {
                                 id: id.clone(),
                                 index,
-                                status: entry.status,
                             },
                         });
                     }
                 }
-                if entry.kind == ToolKind::Write
-                    && entry.status == ToolStatus::Success
-                    && let Some(root) = workspace
-                    && let Some(rel) = artifact_path(&entry.target, root, &indexed)
-                    && files.insert(rel.clone())
-                {
-                    let title = Path::new(&rel)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(&rel);
-                    overview.artifacts.push(OverviewRecord {
-                        id: rel.clone(),
-                        title: title.to_owned(),
-                        destination: Destination::File {
-                            path: rel,
-                            workspace: root.clone(),
-                        },
-                    });
+                TimelineItem::AssistantTurn { id, work_log, .. } => {
+                    for entry in work_log.iter().rev() {
+                        // Subagents: collect ALL ToolKind::SubAgent (both Native spawn_subagent and ACP delegations)
+                        if entry.kind == ToolKind::SubAgent
+                            && !entry.id.trim().is_empty()
+                            && seen_subagents.insert((id.as_str(), entry.id.as_str()))
+                        {
+                            let is_native_child =
+                                crate::state::app_state::child_threads::is_delegation(entry);
+                            let display_title = subagent_display_title(entry);
+                            if !display_title.is_empty() {
+                                overview.subagents.push(OverviewRecord {
+                                    id: format!("{id}-{}", entry.id),
+                                    title: display_title,
+                                    subtitle: None,
+                                    destination: Destination::Subagent {
+                                        call: entry.id.clone(),
+                                        turn_id: id.clone(),
+                                        index,
+                                        status: entry.status,
+                                        is_native_child,
+                                        tool_title: entry.title.clone(),
+                                        target: entry.target.clone(),
+                                        summary: entry.summary.clone(),
+                                        detail: entry.detail_output.clone(),
+                                        duration_ms: entry.duration_ms,
+                                    },
+                                });
+                            }
+                        }
+
+                        // Fallback background jobs from work_log (auto-detached bash, mux_session, ACP background tasks)
+                        if let Some((bg_id, cmd, alive_guess, fallback_out)) =
+                            extract_worklog_background_job(entry)
+                            && seen_bg_ids.insert(bg_id.clone())
+                        {
+                            let title = compact_command_label(&cmd, &bg_id);
+                            overview.background_jobs.push(OverviewRecord {
+                                id: bg_id.clone(),
+                                title,
+                                subtitle: None,
+                                destination: Destination::BackgroundJob {
+                                    info: BackgroundInspectInfo {
+                                        job_id: bg_id,
+                                        command: cmd,
+                                        alive: alive_guess,
+                                        exit_code: None,
+                                        created_at_ms: 0,
+                                        finished_at_ms: None,
+                                        fallback_output: fallback_out,
+                                        is_live_mux: false,
+                                        turn_id: Some(id.clone()),
+                                        raw_index: Some(index),
+                                    },
+                                },
+                            });
+                        }
+
+                        // Artifacts: both Native Write and ACP Edit/Write on document & rich-media files
+                        if matches!(entry.kind, ToolKind::Write | ToolKind::Edit)
+                            && entry.status == ToolStatus::Success
+                            && let Some(root) = workspace_root.as_deref()
+                            && let Some(rel) = resolve_artifact_path(&entry.target, root, &indexed)
+                            && seen_files.insert(rel.clone())
+                        {
+                            let lower = rel.to_ascii_lowercase();
+                            if lower.ends_with(".md")
+                                && (lower.contains(".qioqio/research/")
+                                    || lower.ends_with("report.md"))
+                            {
+                                has_research_md_artifact = true;
+                            }
+                            let title = extract_friendly_file_title(root, &rel);
+                            overview.artifacts.push(OverviewRecord {
+                                id: rel.clone(),
+                                title,
+                                subtitle: Some(rel.clone()),
+                                destination: Destination::File {
+                                    path: rel,
+                                    workspace: root.to_path_buf(),
+                                },
+                            });
+                        }
+                    }
                 }
+                _ => {}
             }
         }
+
+        if research_report && !has_research_md_artifact {
+            overview.artifacts.insert(
+                0,
+                OverviewRecord {
+                    id: "research-report".to_owned(),
+                    title: "Research Report".to_owned(),
+                    subtitle: None,
+                    destination: Destination::ResearchReport,
+                },
+            );
+        }
+
+        // Surface running subagents at the top while keeping recency order within each bucket
+        overview.subagents.sort_by_key(|rec| {
+            let running = matches!(
+                rec.destination,
+                Destination::Subagent {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            );
+            u8::from(!running)
+        });
+
         overview
     }
 }
 
-/// An artifact here is an observed successful write of an indexed workspace
-/// document, not a file name guessed from Markdown or command stdout.
-fn artifact_path(raw: &str, root: &Path, indexed: &HashSet<&str>) -> Option<String> {
-    let raw = Path::new(raw.trim());
-    let relative = if raw.is_absolute() {
-        raw.strip_prefix(root).ok()?
+fn subagent_display_title(entry: &WorkLogEntry) -> String {
+    let target = entry.target.trim();
+    if !target.is_empty() {
+        return target.to_owned();
+    }
+    let title = entry.title.trim();
+    if !title.is_empty() {
+        return title.to_owned();
+    }
+    String::new()
+}
+
+fn compact_command_label(command: &str, fallback_id: &str) -> String {
+    let first_line = command
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return fallback_id.to_owned();
+    }
+    const MAX_CHARS: usize = 44;
+    if first_line.chars().count() <= MAX_CHARS {
+        first_line.to_owned()
     } else {
-        raw
+        let mut out: String = first_line.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn extract_mux_session_id_from_text(text: &str) -> Option<String> {
+    let marker = "mux_session=\"";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    let sid = rest[..end].trim();
+    (!sid.is_empty()).then(|| sid.to_owned())
+}
+
+fn extract_worklog_background_job(
+    entry: &WorkLogEntry,
+) -> Option<(String, String, bool, String)> {
+    let combined = if !entry.detail_output.is_empty() {
+        entry.detail_output.as_str()
+    } else {
+        entry.summary.as_str()
+    };
+    if let Some(sid) = extract_mux_session_id_from_text(combined)
+        .or_else(|| extract_mux_session_id_from_text(&entry.summary))
+    {
+        let cmd = if !entry.target.trim().is_empty() {
+            entry.target.trim().to_owned()
+        } else {
+            entry.title.trim().to_owned()
+        };
+        let alive = entry.status == ToolStatus::Running;
+        return Some((sid, cmd, alive, combined.to_owned()));
+    }
+    let lower_title = entry.title.to_ascii_lowercase();
+    if lower_title == "mux_session" {
+        let target = entry.target.trim();
+        let lower_sum = entry.summary.to_ascii_lowercase();
+        let is_read_only_op = lower_sum.contains("list_sessions")
+            || lower_sum.contains("capture_pane")
+            || lower_sum.contains("kill_session");
+        if !is_read_only_op && !target.is_empty() {
+            let sid = target
+                .split_whitespace()
+                .next()
+                .unwrap_or(&entry.id)
+                .to_owned();
+            return Some((
+                sid,
+                target.to_owned(),
+                entry.status == ToolStatus::Running,
+                combined.to_owned(),
+            ));
+        }
+    }
+    if entry.kind == ToolKind::Bash
+        && (lower_title.contains("background") || lower_title.contains("daemon"))
+    {
+        let cmd = if !entry.target.trim().is_empty() {
+            entry.target.trim().to_owned()
+        } else {
+            entry.title.trim().to_owned()
+        };
+        return Some((
+            format!("bg-{}", entry.id),
+            cmd,
+            entry.status == ToolStatus::Running,
+            combined.to_owned(),
+        ));
+    }
+    None
+}
+
+fn is_artifact_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "md" | "markdown"
+            | "txt"
+            | "rst"
+            | "adoc"
+            | "csv"
+            | "tsv"
+            | "html"
+            | "htm"
+            | "pdf"
+            | "svg"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+    )
+}
+
+/// Resolves an observed successful document/rich-media file write or edit under the workspace root.
+/// Verifies directly on disk when the workspace exists (so newly created files are never dropped by
+/// a stale `workspace_files` index), while still honoring `indexed` for synthetic in-memory workspaces.
+fn resolve_artifact_path(raw: &str, root: &Path, indexed: &HashSet<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    let relative = if raw_path.is_absolute() {
+        raw_path.strip_prefix(root).ok()?
+    } else {
+        raw_path
     };
     let mut clean = PathBuf::new();
     for part in relative.components() {
@@ -219,14 +527,79 @@ fn artifact_path(raw: &str, root: &Path, indexed: &HashSet<&str>) -> Option<Stri
         }
     }
     let ext = clean.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(
-        ext.as_str(),
-        "md" | "markdown" | "txt" | "rst" | "adoc" | "csv" | "tsv"
-    ) {
+    if !is_artifact_extension(ext.as_str()) {
         return None;
     }
-    let path = clean.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
-    indexed.contains(path.as_str()).then_some(path)
+    let rel_str = clean.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+    if indexed.contains(rel_str.as_str()) {
+        return Some(rel_str);
+    }
+    if root.is_dir()
+        && let (Ok(canon_root), Ok(canon_target)) =
+            (root.canonicalize(), root.join(&clean).canonicalize())
+        && canon_target.starts_with(&canon_root)
+        && canon_target.is_file()
+    {
+        return Some(rel_str);
+    }
+    None
+}
+
+fn extract_friendly_file_title(root: &Path, rel: &str) -> String {
+    let fallback = Path::new(rel)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel)
+        .to_owned();
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("md" | "markdown")) || !root.is_dir() {
+        return fallback;
+    }
+    let full = root.join(rel);
+    let Ok(mut file) = std::fs::File::open(full) else {
+        return fallback;
+    };
+    let mut buf = [0u8; 2048];
+    let Ok(n) = file.read(&mut buf) else {
+        return fallback;
+    };
+    let text = String::from_utf8_lossy(&buf[..n]);
+    extract_first_markdown_heading(&text).unwrap_or(fallback)
+}
+
+fn extract_first_markdown_heading(text: &str) -> Option<String> {
+    let mut in_frontmatter = false;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if idx == 0 && trimmed == "---" {
+            in_frontmatter = true;
+            continue;
+        }
+        if in_frontmatter {
+            if trimmed == "---" || trimmed == "..." {
+                in_frontmatter = false;
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let heading = rest.trim().trim_end_matches('#').trim();
+            if !heading.is_empty() {
+                return Some(heading.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn clean_plan_title(title: &str, markdown: &str) -> Option<String> {
+    let trimmed = title.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_owned());
+    }
+    extract_first_markdown_heading(markdown)
 }
 
 fn is_background_run(task: &ScheduledTask) -> bool {
@@ -250,6 +623,7 @@ pub(super) fn take_background_runs(snapshot: &mut ThreadSummarySnapshot) -> Vec<
         records.push(OverviewRecord {
             id: task.id.clone(),
             title: title.to_owned(),
+            subtitle: None,
             destination: Destination::Schedule {
                 id: task.id.clone(),
                 run_id: task.active_run_id.clone(),
@@ -266,357 +640,39 @@ pub(super) fn take_background_runs(snapshot: &mut ThreadSummarySnapshot) -> Vec<
     records
 }
 
-pub(super) fn render_entries(
-    app: &Entity<AppState>,
-    overview: &SummaryOverview,
-    locale: Locale,
-    palette: &DesktopPalette,
-) -> Option<AnyElement> {
-    let owner = overview.owner.as_ref()?;
-    let mut column = v_flex()
-        .id("summary-overview-entries")
-        .w_full()
-        .items_start();
-    if overview.files {
-        let app = app.clone();
-        let owner = owner.clone();
-        column = column.child(
-            action_button(
-                "summary-overview-files",
-                tr(locale, "Files", "文件"),
-                ControlTone::Ghost,
-                ControlSize::Compact,
-                palette,
-            )
-            .icon(Icon::new(IconName::File))
-            .on_click(move |_, _, cx| {
-                app.update(cx, |state, cx| {
-                    if state.store.active_thread_id.as_deref() == Some(owner.as_str()) {
-                        show_files(state);
-                        state.refresh_live_git_diff(cx);
-                        cx.notify();
-                    }
-                });
-            }),
-        );
-    }
-    if overview.terminal {
-        let app = app.clone();
-        let owner = owner.clone();
-        column = column.child(
-            action_button(
-                "summary-overview-terminal",
-                tr(locale, "Terminal", "终端"),
-                ControlTone::Ghost,
-                ControlSize::Compact,
-                palette,
-            )
-            .icon(Icon::new(IconName::Terminal))
-            .on_click(move |_, _, cx| {
-                app.update(cx, |state, cx| {
-                    if state.store.active_thread_id.as_deref() == Some(owner.as_str()) {
-                        state.store.summary_expand.narrow_overlay_expanded = false;
-                        if !state.store.terminal_open {
-                            state.store.toggle_terminal_drawer();
-                        }
-                        cx.notify();
-                    }
-                });
-            }),
-        );
-    }
-    if overview.modules > 0 {
-        let app = app.clone();
-        let owner = owner.clone();
-        let n = overview.modules;
-        let label = match locale {
-            Locale::ZhCn => format!("插件 · {n}"),
-            Locale::EnUs => format!("Plugins · {n}"),
-        };
-        column = column.child(
-            action_button(
-                "summary-overview-plugins",
-                label,
-                ControlTone::Ghost,
-                ControlSize::Compact,
-                palette,
-            )
-            .icon(Icon::new(IconName::Puzzle))
-            .on_click(move |_, _, cx| {
-                app.update(cx, |state, cx| {
-                    if state.store.active_thread_id.as_deref() == Some(owner.as_str()) {
-                        state.store.summary_expand.narrow_overlay_expanded = false;
-                        state.store.open_modules_popup_for_session(owner.clone());
-                        cx.notify();
-                    }
-                });
-            }),
-        );
-    }
-    if overview.research_report || overview.research_sources > 0 {
-        let app = app.clone();
-        let owner = owner.clone();
-        let open_report = overview.research_report;
-        let label = if open_report {
-            tr(locale, "Research Report", "研究报告").to_owned()
-        } else {
-            match locale {
-                Locale::ZhCn => format!("研究来源 · {}", overview.research_sources),
-                Locale::EnUs => format!("Research · {}", overview.research_sources),
-            }
-        };
-        column = column.child(
-            action_button(
-                "summary-overview-research",
-                label,
-                ControlTone::Ghost,
-                ControlSize::Compact,
-                palette,
-            )
-            .icon(Icon::new(IconName::BookOpen))
-            .on_click(move |_, _, cx| {
-                app.update(cx, |state, cx| {
-                    if state.store.active_thread_id.as_deref() == Some(owner.as_str()) {
-                        state.store.summary_expand.narrow_overlay_expanded = false;
-                        let target_sub = if open_report {
-                            crate::state::ResearchSubTab::Report
-                        } else {
-                            crate::state::ResearchSubTab::Sources
-                        };
-                        state.store.open_research_panel(Some(target_sub));
-                        cx.notify();
-                    }
-                });
-            }),
-        );
-    }
-    (overview.files
-        || overview.terminal
-        || overview.modules > 0
-        || overview.research_report
-        || overview.research_sources > 0)
-        .then(|| column.test_support().into_any_element())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn show_files(state: &mut AppState) {
-    state.store.summary_expand.narrow_overlay_expanded = false;
-    state.store.right_dock_open = true;
-    state.store.right_dock_tab = RightDockTab::Files;
-    state.store.diff_review_expanded = false;
-    state.store.blackboard_expanded = false;
-    state.store.research_expanded = false;
-}
-
-fn activate_record(
-    app: &Entity<AppState>,
-    owner: &str,
-    dest: &Destination,
-    scroll: &ScrollHandle,
-    cx: &mut App,
-) {
-    if app.read(cx).store.active_thread_id.as_deref() != Some(owner) {
-        return;
-    }
-    match dest {
-        Destination::Turn { id, call, index, .. } => {
-            if app.update(cx, |s, cx| {
-                let opened = s.store.open_child(id, call);
-                if opened { cx.notify(); }
-                opened
-            }) { return; }
-            let timeline = app.read(cx).store.active_timeline();
-            let raw_index = timeline
-                .get(*index)
-                .filter(|item| matches!(item, TimelineItem::AssistantTurn { id: actual, .. } if actual == id))
-                .map(|_| *index)
-                .or_else(|| {
-                    timeline.iter().position(
-                        |item| matches!(item, TimelineItem::AssistantTurn { id: actual, .. } if actual == id),
-                    )
-                });
-            if let Some(raw_idx) = raw_index {
-                let visible_idx =
-                    crate::ui::messages_timeline::visible_timeline_index(timeline, raw_idx);
-                super::jump_to_turn_action(app, scroll, visible_idx, id, cx);
-            }
-        }
-        Destination::Schedule { id, run_id, .. } => {
-            app.update(cx, |state, cx| {
-                if state.store.open_observed_schedule_run(id, run_id.as_deref()) {
-                    state.store.summary_expand.narrow_overlay_expanded = false;
-                    state.refresh_schedules_from_daemon(cx);
-                    cx.notify();
-                }
-            });
-        }
-        Destination::File { path, workspace } => {
-            app.update(cx, |state, cx| {
-                if state.store.active_workdir().as_deref() != Some(workspace.as_path()) {
-                    return;
-                }
-                let lower = path.to_ascii_lowercase();
-                if lower.ends_with(".md")
-                    && (lower.contains(".qioqio/research/") || lower.ends_with("report.md"))
-                    && state.store.active_research_snapshot().has_report()
-                {
-                    state.store.summary_expand.narrow_overlay_expanded = false;
-                    state
-                        .store
-                        .open_research_panel(Some(crate::state::ResearchSubTab::Report));
-                    cx.notify();
-                    return;
-                }
-                let scoped = workspace
-                    .canonicalize()
-                    .ok()
-                    .zip(workspace.join(path).canonicalize().ok())
-                    .is_some_and(|(root, target)| target.starts_with(&root) && target.is_file());
-                if scoped {
-                    show_files(state);
-                    state.store.open_file_tree_preview(path);
-                    cx.notify();
-                }
-            });
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_row(
-    app: &Entity<AppState>,
-    owner: &str,
-    record: &OverviewRecord,
-    kind: RecordKind,
-    scroll: &ScrollHandle,
-    in_dialog: bool,
-    locale: Locale,
-    palette: &DesktopPalette,
-) -> AnyElement {
-    let id = ElementId::Name(format!("summary-{}-{}", kind.id(), record.id).into());
-    let label = match &record.destination {
-        Destination::Turn { status, .. } => {
-            format!("{} · {}", record.title, status.label_for(locale))
-        }
-        Destination::Schedule { running, .. } => {
-            let status = if *running {
-                tr(locale, "Running", "运行中")
-            } else {
-                tr(locale, "Queued", "排队中")
-            };
-            format!("{} · {status}", record.title)
-        }
-        Destination::File { path, .. } if in_dialog => path.clone(),
-        Destination::File { .. } => record.title.clone(),
-    };
-    let dest = record.destination.clone();
-    let state = app.clone();
-    let owner = owner.to_owned();
-    let scroll = scroll.clone();
-    let icon = match kind {
-        RecordKind::Subagent => IconName::Workflow,
-        RecordKind::Artifact => IconName::FileText,
-        RecordKind::Background => IconName::Timer,
-    };
-    action_button(id, label, ControlTone::Ghost, ControlSize::Compact, palette)
-        .icon(Icon::new(icon))
-        .on_click(move |_, window, cx| {
-            if in_dialog {
-                window.close_dialog(cx);
-            }
-            activate_record(&state, &owner, &dest, &scroll, cx);
-        })
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_records(
-    app: &Entity<AppState>,
-    owner: &str,
-    scroll: &ScrollHandle,
-    records: Vec<OverviewRecord>,
-    kind: RecordKind,
-    preview_limit: usize,
-    locale: Locale,
-    palette: &DesktopPalette,
-) -> AnyElement {
-    let count = records.len();
-    let preview_len = preview_limit.max(1).min(count);
-    let title = kind.label(locale);
-    let id = kind.id();
-    let mut group =
-        v_flex()
-            .id(ElementId::Name(format!("summary-sec-{id}").into()))
-            .w_full()
-            .min_w_0()
-            .items_start()
-            .child(
-                h_flex()
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        inline_label(title, palette.fonts.micro, palette)
-                            .text_color(palette.text_secondary),
-                    )
-                    .child(
-                        inline_label(count.to_string(), palette.fonts.micro, palette)
-                            .text_color(palette.text_muted),
-                    ),
-            )
-            .children(records.iter().take(preview_len).map(|record| {
-                record_row(app, owner, record, kind, scroll, false, locale, palette)
-            }));
-    if count > preview_len {
-        let app = app.clone();
-        let owner = owner.to_owned();
-        let records = Rc::new(records);
-        let palette = *palette;
-        let scroll = scroll.clone();
-        group = group.child(
-            action_button(
-                ElementId::Name(format!("summary-{id}-all").into()),
-                tr(locale, "See all", "查看全部"),
-                ControlTone::Ghost,
-                ControlSize::Compact,
-                &palette,
-            )
-            .on_click(move |_, window, cx| {
-                if app.read(cx).store.active_thread_id.as_deref() != Some(owner.as_str()) {
-                    return;
-                }
-                let app = app.clone();
-                let owner = owner.clone();
-                let records = Rc::clone(&records);
-                let scroll = scroll.clone();
-                window.open_dialog(cx, move |dialog, window, _| {
-                    dialog
-                        .title(format!("{title} · {count}"))
-                        .centered()
-                        .entrance(DialogEntrance::None)
-                        .child(
-                            v_flex()
-                                .id(ElementId::Name(format!("summary-{id}-list").into()))
-                                .test_support()
-                                .child(
-                                    v_flex()
-                                        .id(ElementId::Name(format!("summary-{id}-scroll").into()))
-                                        .max_h(
-                                            (window.viewport_size().height - px(180.0))
-                                                .max(px(120.0)),
-                                        )
-                                        .gap_1()
-                                        .overflow_y_scrollbar()
-                                        .children(records.iter().map(|record| {
-                                            record_row(
-                                                &app, &owner, record, kind, &scroll, true, locale,
-                                                &palette,
-                                            )
-                                        })),
-                                ),
-                        )
-                });
-            }),
+    #[test]
+    fn markdown_heading_skips_frontmatter_and_extracts_h1() {
+        let md = "---\ntitle: ignored\n---\n\n# Track2 0day Autonomy Plan\n\nBody text.";
+        assert_eq!(
+            extract_first_markdown_heading(md).as_deref(),
+            Some("Track2 0day Autonomy Plan")
         );
     }
-    group.test_support().into_any_element()
+
+    #[test]
+    fn extract_mux_session_id_parses_auto_detach_banner() {
+        let banner = "[auto-detached -> mux_session=\"bg_7\" (running, 30000ms, session-scoped).]";
+        assert_eq!(
+            extract_mux_session_id_from_text(banner).as_deref(),
+            Some("bg_7")
+        );
+    }
+
+    #[test]
+    fn resolve_artifact_path_verifies_real_disk_without_stale_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("AUDIT_REPORT.md");
+        std::fs::write(&report, "# Security Audit Report\n\nFindings...").unwrap();
+        let empty_index = HashSet::new();
+        let rel = resolve_artifact_path("AUDIT_REPORT.md", dir.path(), &empty_index);
+        assert_eq!(rel.as_deref(), Some("AUDIT_REPORT.md"));
+        assert_eq!(
+            extract_friendly_file_title(dir.path(), "AUDIT_REPORT.md"),
+            "Security Audit Report"
+        );
+    }
 }

@@ -13,6 +13,7 @@ pub(crate) mod modules_row;
 mod remote_hub_panel;
 pub use remote_hub_panel::render_remote_access_modal;
 mod remote_hub_sections;
+mod scenario_capabilities;
 mod typography_panel;
 mod workspace_and_storage;
 

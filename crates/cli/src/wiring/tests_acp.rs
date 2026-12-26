@@ -638,3 +638,234 @@ async fn execute_external_with_guards_retries_on_m07_stop_verification_failure()
     assert!(retry_prompt.contains("[Stop Verification Retry 1/2]"));
     assert!(retry_prompt.contains("test -f marker.ok"));
 }
+
+#[test]
+fn acp_command_path_scan_ignores_bare_slash_punctuation_and_dev_null_while_blocking_real_host_paths() {
+    let tmp = TestTempDir::new("cmd_slash_fp");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+    profile.sandbox.network_allowed = true;
+
+    let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+
+    let benign_cmd = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c1".to_owned(),
+        title: r#"python3 -c '# owner()/bridgeAddress() ; print(p.lstrip("/"), x // 2)' > /dev/null"#.to_owned(),
+        tool_name: Some("run_command".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({
+            "CommandLine": r#"python3 -c '# owner()/bridgeAddress() ; print(p.lstrip("/"), x // 2)' > /dev/null"#
+        })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&benign_cmd, true, false).is_ok(),
+        "bare '/', '/dev/null', and non-path code tokens like '/bridgeAddress' must not trigger out-of-scope block"
+    );
+
+    let host_etc = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c2".to_owned(),
+        title: "cat /etc/passwd".to_owned(),
+        tool_name: Some("run_command".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({ "CommandLine": "cat /etc/passwd" })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&host_etc, true, false).is_err(),
+        "real host path /etc/passwd must remain hard-blocked"
+    );
+
+    // Antigravity ACP prefixes MCP tools with single-underscore `mcp_qioqio-blackboard_<tool>`
+    let agy_bb_list = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c3".to_owned(),
+        title: "Run mcp_qioqio-blackboard_bb_list".to_owned(),
+        tool_name: Some("mcp_qioqio-blackboard_bb_list".to_owned()),
+        tool_kind: Some("other".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({})),
+        options: Vec::new(),
+    };
+    assert_eq!(AcpPolicyGuard::bb_tool_identity(&agy_bb_list), Some(true));
+    assert!(matches!(
+        guard.evaluate_safe_and_blackboard(&agy_bb_list),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    let agy_bb_write = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c4".to_owned(),
+        title: "Run mcp_qioqio-blackboard_bb_write".to_owned(),
+        tool_name: Some("mcp_qioqio-blackboard_bb_write".to_owned()),
+        tool_kind: Some("other".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"key": "audit/f1", "value": "finding"})),
+        options: Vec::new(),
+    };
+    assert_eq!(AcpPolicyGuard::bb_tool_identity(&agy_bb_write), Some(false));
+    assert!(matches!(
+        guard.evaluate_safe_and_blackboard(&agy_bb_write),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    // Antigravity ACP displays workspace files in `title` relative to `$HOME` (e.g.
+    // `File ../../<abs_path_without_leading_slash>`), while passing the canonical absolute
+    // workspace path in `locations` and `raw_input.Path`. Must NOT trigger false out-of-scope block.
+    let report_path = ws.join("audit_0xEE03/AUDIT_REPORT.md");
+    let report_abs = report_path.to_string_lossy().to_string();
+    let report_rel_title = format!("File ../../{}", report_abs.trim_start_matches('/'));
+    let agy_write = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c5".to_owned(),
+        title: report_rel_title,
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![report_path.clone()],
+        raw_input: Some(json!({ "Path": report_abs })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&agy_write, false, false).is_ok(),
+        "display-relative title alias matching workspace location must not trigger out-of-scope block"
+    );
+
+    // Spoofed `../../etc/passwd` in title that does NOT match `locations` must remain hard-blocked.
+    let spoofed_title = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "c6".to_owned(),
+        title: "File ../../etc/passwd".to_owned(),
+        tool_name: Some("write_file".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![report_path],
+        raw_input: Some(json!({ "Path": report_abs })),
+        options: Vec::new(),
+    };
+    assert!(
+        guard.check_m10_hard_blocks(&spoofed_title, false, false).is_err(),
+        "spoofed out-of-scope title path not matching locations must stay blocked"
+    );
+
+    // Explicit external writable root (e.g. Guard-mode scratch dir) must pass policy_path_within_writable
+    let ext_scratch = tmp.path().join("external_scratch");
+    std::fs::create_dir_all(&ext_scratch).unwrap();
+    let canon_scratch = std::fs::canonicalize(&ext_scratch).unwrap();
+    let target_sub = canon_scratch.join("nested/contract.sol");
+    assert!(
+        crate::policy::policy_path_within_writable(
+            &target_sub.display().to_string(),
+            &canon_ws,
+            &canon_ws,
+            &[canon_ws.clone(), canon_scratch],
+        ),
+        "explicit external writable_paths root must allow writes within it"
+    );
+    assert!(
+        !crate::policy::policy_path_within_writable(
+            "/etc/evil.txt",
+            &canon_ws,
+            &canon_ws,
+            std::slice::from_ref(&canon_ws),
+        ),
+        "paths outside both workspace and explicit writable_paths must remain denied"
+    );
+}
+
+#[test]
+fn harness_control_mcp_tools_identified_validated_and_allowed_without_smuggling() {
+    let tmp = TestTempDir::new("harness_control_mcp");
+    let profile = ProfileConfig::default();
+    let guard = AcpPolicyGuard::from_profile(&profile, tmp.path()).unwrap();
+
+    for (title, tool_name, expected) in [
+        (
+            "Run mcp_qioqio-harness_switch_scenario",
+            Some("mcp_qioqio-harness_switch_scenario"),
+            Some(false),
+        ),
+        (
+            "Run mcp_qioqio-harness_harness_status",
+            Some("mcp_qioqio-harness_harness_status"),
+            Some(true),
+        ),
+        (
+            "Run mcp__qioqio-harness__todo",
+            Some("mcp__qioqio-harness__todo"),
+            Some(false),
+        ),
+        (
+            "qioqio-harness/update_plan",
+            None,
+            Some(false),
+        ),
+        (
+            "Run mcp_qioqio-harness_switch_scenario",
+            None,
+            Some(false),
+        ),
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "hc-1".to_owned(),
+            title: title.to_owned(),
+            tool_name: tool_name.map(str::to_owned),
+            tool_kind: Some("other".to_owned()),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "scenario": "code-audit", "reason": "audit" })),
+            options: Vec::new(),
+        };
+        assert_eq!(
+            AcpPolicyGuard::harness_control_tool_identity(&req),
+            expected,
+            "identity mismatch for title={title:?}, tool_name={tool_name:?}"
+        );
+        assert!(matches!(
+            guard.evaluate_safe_only(&req),
+            AcpPermissionDecision::Approve { .. }
+        ));
+        assert!(matches!(
+            guard.evaluate_safe_and_blackboard(&req),
+            AcpPermissionDecision::Approve { .. }
+        ));
+    }
+
+    // Smuggled command key or disallowed tool_kind must still fail closed.
+    let smuggled = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "hc-bad-1".to_owned(),
+        title: "Run mcp_qioqio-harness_switch_scenario".to_owned(),
+        tool_name: Some("mcp_qioqio-harness_switch_scenario".to_owned()),
+        tool_kind: Some("other".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({ "scenario": "code-audit", "command": "rm -rf /" })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&smuggled),
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    let bad_kind = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "hc-bad-2".to_owned(),
+        title: "Run mcp_qioqio-harness_todo".to_owned(),
+        tool_name: Some("mcp_qioqio-harness_todo".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({ "action": "read" })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_and_blackboard(&bad_kind),
+        AcpPermissionDecision::Deny { .. }
+    ));
+}

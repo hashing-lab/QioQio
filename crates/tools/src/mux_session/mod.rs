@@ -23,7 +23,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::error::{ToolError, ToolsResult};
 
 pub use background_jobs::{
-    AutoDetachConfig, BashRunOrDetach, pin_persistent_background_pid,
+    AutoDetachConfig, BackgroundJobSnapshot, BashRunOrDetach, pin_persistent_background_pid,
     unpin_persistent_background_pid, validate_tool_env_overrides,
 };
 use builtin::{BuiltinSession, BuiltinWriter, spawn_builtin_session, write_builtin_keys};

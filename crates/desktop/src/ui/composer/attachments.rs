@@ -284,6 +284,32 @@ pub(crate) fn load_attachment_preview_data(
 /// Shared bounded reader for both document surfaces. An extension or chip label
 /// alone is not enough to classify arbitrary bytes as a displayable image.
 pub(crate) fn load_local_preview(path: PathBuf) -> AttachmentPreviewData {
+    load_local_preview_for_line(path, None)
+}
+
+/// Loads a bounded local preview; when an explicit target line exceeds the default 400-line
+/// preview cap, expands the read window (up to 4,000 lines / 512 KiB) so deep line-range jumps
+/// render and highlight cleanly instead of truncating before the target.
+pub(crate) fn load_local_preview_for_line(
+    path: PathBuf,
+    target_end_line: Option<usize>,
+) -> AttachmentPreviewData {
+    const MAX_TARGETED_PREVIEW_LINES: usize = 4_000;
+    const MAX_TARGETED_PREVIEW_BYTES: usize = 512 * 1024;
+    let expand_for_line = target_end_line.is_some_and(|end| end > MAX_TEXT_PREVIEW_LINES);
+    let max_lines = if expand_for_line {
+        target_end_line
+            .unwrap_or(MAX_TEXT_PREVIEW_LINES)
+            .saturating_add(80)
+            .clamp(MAX_TEXT_PREVIEW_LINES, MAX_TARGETED_PREVIEW_LINES)
+    } else {
+        MAX_TEXT_PREVIEW_LINES
+    };
+    let max_bytes = if expand_for_line {
+        MAX_TARGETED_PREVIEW_BYTES
+    } else {
+        MAX_TEXT_PREVIEW_BYTES
+    };
     if path.is_dir() {
         let mut entries = Vec::new();
         if let Ok(read_dir) = fs::read_dir(&path) {
@@ -314,12 +340,12 @@ pub(crate) fn load_local_preview(path: PathBuf) -> AttachmentPreviewData {
         .to_ascii_lowercase();
 
     let Ok(file) = File::open(&path) else { return missing(); };
-    let mut raw = Vec::with_capacity((MAX_TEXT_PREVIEW_BYTES + 1).min(size_bytes as usize));
-    if file.take((MAX_TEXT_PREVIEW_BYTES + 1) as u64).read_to_end(&mut raw).is_err() {
+    let mut raw = Vec::with_capacity((max_bytes + 1).min(size_bytes as usize));
+    if file.take((max_bytes + 1) as u64).read_to_end(&mut raw).is_err() {
         return missing();
     }
-    let truncated_by_bytes = raw.len() > MAX_TEXT_PREVIEW_BYTES;
-    raw.truncate(MAX_TEXT_PREVIEW_BYTES);
+    let truncated_by_bytes = raw.len() > max_bytes;
+    raw.truncate(max_bytes);
     if let Some((w, h)) = sniff_image_dimensions_from_bytes(&raw) {
         if size_bytes <= 32 * 1024 * 1024 && u64::from(w) * u64::from(h) <= 40_000_000 {
             return AttachmentPreviewData::Image {
@@ -352,9 +378,9 @@ pub(crate) fn load_local_preview(path: PathBuf) -> AttachmentPreviewData {
     };
 
     let all_lines: Vec<&str> = valid_slice.lines().collect();
-    let truncated_by_lines = all_lines.len() > MAX_TEXT_PREVIEW_LINES;
+    let truncated_by_lines = all_lines.len() > max_lines;
     let preview_lines = if truncated_by_lines {
-        all_lines[..MAX_TEXT_PREVIEW_LINES].join("\n")
+        all_lines[..max_lines].join("\n")
     } else {
         valid_slice.to_string()
     };

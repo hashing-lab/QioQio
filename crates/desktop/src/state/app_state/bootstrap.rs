@@ -178,6 +178,22 @@ impl DesktopStore {
                                         .is_some_and(|tb| !tb.text.trim().is_empty());
                                 return has_visible;
                             }
+                            if let TimelineItem::ApprovalCard { id, resolution, .. } = item
+                                && resolution.is_none()
+                                && (id.starts_with("local-hitl-") || id.starts_with("room-hitl-"))
+                            {
+                                *resolution = Some(ApprovalDecision::Deny);
+                                changed = true;
+                                return true;
+                            }
+                            if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                                && !*submitted
+                                && (id.starts_with("local-hitl-") || id.starts_with("room-hitl-"))
+                            {
+                                *submitted = true;
+                                changed = true;
+                                return true;
+                            }
                             true
                         });
                         if changed {
@@ -392,6 +408,7 @@ impl DesktopStore {
             pending_smooth_scroll_target_y: None,
             pending_smooth_terminal_scroll_to_bottom: false,
             pending_restore_scroll_y: None,
+            thread_search: ThreadSearchState::default(),
             model_picker_focus_index: None,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -438,6 +455,10 @@ impl DesktopStore {
             file_tree_search: String::new(),
             file_tree_search_mode: FileTreeSearchMode::Name,
             file_tree_expanded_dirs: std::collections::HashSet::new(),
+            file_tree_focus_dir: None,
+            expanded_resolved_approvals: std::collections::HashSet::new(),
+            expanded_submitted_ask_users: std::collections::HashSet::new(),
+            session_changes_collapsed: std::collections::HashSet::new(),
             file_tree_preview_path: None,
             file_tree_preview_content: None,
             diff_filter: String::new(),
@@ -496,6 +517,8 @@ impl DesktopStore {
             local_approvals: HashMap::new(),
             local_session_status: HashMap::new(),
             local_blackboard: HashMap::new(),
+            local_background_jobs: HashMap::new(),
+            background_job_outputs: HashMap::new(),
             room_member_runtime: HashMap::new(),
             private_room_turns: HashMap::new(),
             selected_room_inspector: None,
@@ -507,6 +530,7 @@ impl DesktopStore {
             remote_access_modal_open: false,
             remote_hub_advanced_open: false,
             active_turn_timings: HashMap::new(),
+            user_toggled_thinking: HashSet::new(),
             compaction_in_flight: None,
             unpersisted_compaction_projections: HashMap::new(),
             pending_initial_daemon_sync: HashMap::new(),

@@ -203,7 +203,7 @@ pub(crate) fn write_model_update(
             "type": "tool_call_delta", "request_id": request, "attempt": attempt,
             "index": index, "call_id": call_id, "name": name,
         }),
-        LlmStreamChunk::Done(_) => return Ok(()),
+        LlmStreamChunk::Reset { .. } | LlmStreamChunk::Done(_) => return Ok(()),
     };
     write_line(&line)
 }
@@ -274,6 +274,17 @@ pub(crate) fn write_persisted_event(
             }
             _ => {}
         },
+        EventPayload::ModelResponse { tool_calls, .. } => {
+            for tc in tool_calls {
+                let redacted_args = redactor.redact_value(tc.arguments);
+                write_line(&json!({
+                    "type": "tool_call_planned",
+                    "call_id": tc.call_id.as_str(),
+                    "name": tc.name,
+                    "arguments": redacted_args,
+                }))?;
+            }
+        }
         EventPayload::ToolCall {
             call_id,
             tool_name,

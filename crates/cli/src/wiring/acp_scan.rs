@@ -27,6 +27,25 @@ pub(super) fn acp_is_env_dump(raw: &str) -> bool {
         })
 }
 
+fn is_command_abs_fs_path_token(c: &str) -> bool {
+    let Some(rest) = c.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') || c == "/dev/null" {
+        return false;
+    }
+    let first = rest.as_bytes()[0];
+    if !(first.is_ascii_alphanumeric() || matches!(first, b'.' | b'_' | b'~')) {
+        return false;
+    }
+    // Real absolute host paths in shell commands either traverse a directory
+    // (`/etc/passwd`, `/tmp/out`), target a root dotfile (`/.env`), or reference
+    // an actual top-level entry (`/etc`, `/home`, `/root`). Single-segment tokens
+    // like `/bridgeAddress` (from `owner()/bridgeAddress()` in inline scripts) or
+    // `/g` (sed flags) are not filesystem paths.
+    rest.contains('/') || rest.starts_with('.') || Path::new(c).symlink_metadata().is_ok()
+}
+
 pub(super) fn acp_collect_structured_paths(val: &Value) -> Vec<String> {
     fn walk(v: &Value, key_hint: &str, depth: usize, out: &mut Vec<String>) {
         if depth > 32 {
@@ -71,7 +90,7 @@ pub(super) fn acp_collect_structured_paths(val: &Value) -> Vec<String> {
                         if c.is_empty() {
                             continue;
                         }
-                        if c.starts_with('/')
+                        if is_command_abs_fs_path_token(c)
                             || c.starts_with("~/")
                             || c.contains("../")
                             || c == ".env"
@@ -215,7 +234,29 @@ impl AcpPolicyGuard {
         } else {
             lower
         };
-        stripped.strip_prefix("mcp_").unwrap_or(stripped)
+        let stripped = stripped.strip_prefix("mcp_").unwrap_or(stripped);
+        stripped
+            .strip_prefix("qioqio-blackboard_")
+            .or_else(|| stripped.strip_prefix("qioqio_blackboard_"))
+            .unwrap_or(stripped)
+    }
+
+    pub(super) fn normalize_harness_tool_name(raw: &str) -> &str {
+        let lower = raw.trim();
+        let stripped = if let Some(rest) = lower.strip_prefix("mcp__") {
+            rest.split_once("__").map_or(rest, |(_, tail)| tail)
+        } else if let Some((_, tail)) = lower.rsplit_once('/') {
+            tail
+        } else if let Some((_, tail)) = lower.rsplit_once('.') {
+            tail
+        } else {
+            lower
+        };
+        let stripped = stripped.strip_prefix("mcp_").unwrap_or(stripped);
+        stripped
+            .strip_prefix("qioqio-harness_")
+            .or_else(|| stripped.strip_prefix("qioqio_harness_"))
+            .unwrap_or(stripped)
     }
 
     pub(super) fn has_shell_metacharacters(s: &str) -> bool {

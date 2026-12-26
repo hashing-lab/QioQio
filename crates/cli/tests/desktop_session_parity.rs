@@ -401,14 +401,15 @@ async fn defensive_cyber_quarantines_workspace_skills_and_approves_downgrades_ma
     assert_eq!(status(&frames).scenario, "cyber");
     let trace = std::fs::read_to_string(ws.session().join("llm_trace.jsonl")).unwrap();
     let last: Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
-    for masked in ["bash_pty", "spawn_subagent", "pump_frontier_wave"] {
-        assert!(
-            !last["request"]["visible_tools"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(masked))
-        );
-    }
+    let visible = last["request"]["visible_tools"].as_array().unwrap();
+    assert!(
+        visible.contains(&json!("bash_pty")),
+        "Desktop cyber scenario must expose bash_pty by default: {visible:?}"
+    );
+    assert!(
+        !visible.contains(&json!("pump_frontier_wave")),
+        "hosted desktop session must still hide frontier pump"
+    );
     assert!(
         !last["request"]["messages"]
             .to_string()
@@ -743,6 +744,17 @@ async fn run_desktop_host_raw(
     executor: Option<&str>,
     overlay: Option<&Path>,
 ) -> (std::process::ExitStatus, Vec<Value>, String) {
+    run_desktop_host_with_extra_args(workspace, action, work_mode, executor, overlay, &[]).await
+}
+
+async fn run_desktop_host_with_extra_args(
+    workspace: &Workspace,
+    action: LocalSessionAction,
+    work_mode: LocalWorkMode,
+    executor: Option<&str>,
+    overlay: Option<&Path>,
+    extra_args: &[&str],
+) -> (std::process::ExitStatus, Vec<Value>, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
     command
         .args(["chat", "--ui", "desktop-stdio", "--workdir"])
@@ -765,6 +777,7 @@ async fn run_desktop_host_raw(
     if let Some(ov) = overlay {
         command.arg("--profile-overlay").arg(ov);
     }
+    command.args(extra_args);
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -831,7 +844,7 @@ async fn desktop_acp_scenario_switches_and_plan_mode_enforce_read_only_without_f
     let bb_write_prompt = r#"[perm_id:ro-bb] [perm_title:bb_write audit/finding] [perm_name:bb_write] [perm_kind:other] [perm_input_json:{"key":"audit/finding","value":{"ok":true}}]"#;
 
     let cases = [
-        ("code-audit", LocalWorkMode::Act, "allow-once"),
+        ("code-audit", LocalWorkMode::Plan, "reject-once"),
         ("cyber", LocalWorkMode::Act, "allow-once"),
         ("general-collab-proposal", LocalWorkMode::Act, "reject-once"),
         ("research-fast", LocalWorkMode::Act, "allow-once"),
@@ -960,5 +973,955 @@ cli_args = ["-c", "echo should-not-run"]
     assert!(
         stderr.contains("Select the native backend to run a read-only Desktop session"),
         "expected fail-closed message, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_acp_writable_modes_use_delegate_hitl_guard_egress_and_sync_model_effort() {
+    let mock_acp = mock_acp_fixture_path();
+    let ws = Workspace::new();
+    let overlay = ws.0.join("acp_config_overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission", "--advertise-config-options"]
+supports_mcp_injection = false
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Minimal + Act: public network curl delegates to Desktop LocalApproval (user approves)
+    //    AND `--model gemini-4-neon --effort max` syncs `model` + `thought_level=xhigh`.
+    let curl_prompt = r#"[perm_id:curl-1] [perm_title:Run curl] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"curl -s https://example.com/api"}]"#;
+    let (st_act, frames_act, stderr_act) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(curl_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_act.success(), "minimal Act curl failed: {stderr_act}");
+    assert_eq!(
+        final_acp_option_id(&frames_act),
+        "allow-once",
+        "Act mode must approve user-confirmed public curl via DelegateHitl"
+    );
+    let act_approvals = frames_act
+        .iter()
+        .filter(|f| f["type"] == "local_approval")
+        .count();
+    assert_eq!(
+        act_approvals, 1,
+        "Act mode must emit one LocalApproval card for shell command, frames={frames_act:?}"
+    );
+
+    let events_raw = std::fs::read_to_string(ws.session().join("events.jsonl")).unwrap();
+    assert!(
+        events_raw.contains(r#"\"type\":\"set_model\""#)
+            && events_raw.contains(r#"\"model\":\"gemini-4-neon\""#)
+            && events_raw.contains(r#"\"applied\":true"#),
+        "events.jsonl must record applied set_model: {events_raw}"
+    );
+    assert!(
+        events_raw.contains(r#"\"type\":\"set_thought_level\""#)
+            && events_raw.contains(r#"\"effort\":\"max\""#)
+            && events_raw.contains(r#"\"value\":\"xhigh\""#),
+        "events.jsonl must record applied set_thought_level(max -> xhigh): {events_raw}"
+    );
+
+    // 2. Cloud metadata endpoint must STILL be hard-blocked fail-closed without prompting HITL
+    let meta_prompt = r#"[perm_id:meta-1] [perm_title:Run curl metadata] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"curl -s http://169.254.169.254/latest/meta-data/"}]"#;
+    let (st_meta, frames_meta, stderr_meta) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(meta_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_meta.success(), "metadata check turn failed: {stderr_meta}");
+    assert_eq!(
+        final_acp_option_id(&frames_meta),
+        "reject-once",
+        "cloud metadata endpoint must remain hard-blocked in Guard mode"
+    );
+    assert_eq!(
+        frames_meta
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "hard-blocked metadata endpoint must not prompt HITL"
+    );
+
+    // 3. Minimal + Auto: standard non-high-risk shell command auto-approves without prompting HITL
+    let (st_auto, frames_auto, stderr_auto) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(curl_prompt),
+        LocalWorkMode::Auto,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_auto.success(), "minimal Auto curl failed: {stderr_auto}");
+    assert_eq!(
+        final_acp_option_id(&frames_auto),
+        "allow-once",
+        "Auto mode must auto-approve standard non-high-risk shell command"
+    );
+    assert_eq!(
+        frames_auto
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "Auto mode must not emit LocalApproval for standard non-high-risk command"
+    );
+
+    // 4. Out-of-scope host paths (e.g. /etc/passwd) must STILL be hard-blocked fail-closed
+    let etc_prompt = r#"[perm_id:etc-1] [perm_title:Read /etc/passwd] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"cat /etc/passwd"}]"#;
+    let (st_etc, frames_etc, stderr_etc) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(etc_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &["--model", "gemini-4-neon", "--effort", "max"],
+    )
+    .await;
+    assert!(st_etc.success(), "/etc/passwd check turn failed: {stderr_etc}");
+    assert_eq!(
+        final_acp_option_id(&frames_etc),
+        "reject-once",
+        "/etc/passwd must remain hard-blocked in Guard mode"
+    );
+    assert_eq!(
+        frames_etc
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "hard-blocked /etc/passwd must not prompt HITL"
+    );
+}
+
+#[tokio::test]
+async fn desktop_acp_code_audit_act_unlocks_hitl_writes_and_curl_while_blocking_m10_secrets() {
+    let mock_acp = mock_acp_fixture_path();
+    let ws = Workspace::new();
+    std::fs::write(ws.work().join(".env"), "API_SECRET=supersecret\n").unwrap();
+    let overlay = ws.0.join("acp_code_audit_overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission"]
+supports_mcp_injection = false
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+
+    let (st_sw, frames_sw, stderr_sw) = run_desktop_host_raw(
+        &ws,
+        LocalSessionAction::SwitchScenario {
+            scenario: "code-audit".to_owned(),
+        },
+        LocalWorkMode::Act,
+        None,
+        None,
+    )
+    .await;
+    assert!(st_sw.success(), "switch to code-audit failed: {stderr_sw}");
+    assert_eq!(status(&frames_sw).scenario, "code-audit");
+
+    // 1. Workspace report write delegates to HITL (user approves -> allow-once).
+    let write_prompt = r##"[perm_id:audit-write] [perm_title:write_file AUDIT_REPORT.md] [perm_name:write_file] [perm_kind:edit] [perm_locations:["AUDIT_REPORT.md"]] [perm_input_json:{"path":"AUDIT_REPORT.md","content":"# Audit Report\n"}]"##;
+    let (st_w, frames_w, stderr_w) = run_desktop_host_raw(
+        &ws,
+        turn(write_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st_w.success(), "code-audit Act write failed: {stderr_w}");
+    assert_eq!(status(&frames_w).scenario, "code-audit");
+    assert_eq!(
+        final_acp_option_id(&frames_w),
+        "allow-once",
+        "code-audit Act must approve HITL-confirmed workspace report write"
+    );
+    assert_eq!(
+        frames_w.iter().filter(|f| f["type"] == "local_approval").count(),
+        1,
+        "code-audit Act write must prompt HITL once"
+    );
+
+    // 2. Public curl delegates to HITL (user approves -> allow-once).
+    let curl_prompt = r#"[perm_id:audit-curl] [perm_title:Run curl] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"curl -s https://eth.blockscout.com/api/v2/smart-contracts/0x0"}]"#;
+    let (st_c, frames_c, stderr_c) = run_desktop_host_raw(
+        &ws,
+        turn(curl_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st_c.success(), "code-audit Act curl failed: {stderr_c}");
+    assert_eq!(
+        final_acp_option_id(&frames_c),
+        "allow-once",
+        "code-audit Act must approve HITL-confirmed public curl"
+    );
+    assert_eq!(
+        frames_c.iter().filter(|f| f["type"] == "local_approval").count(),
+        1,
+        "code-audit Act curl must prompt HITL once"
+    );
+
+    // 3. M10 sensitive file (.env) must STILL be hard-blocked without prompting HITL.
+    let env_prompt = r#"[perm_id:audit-env] [perm_title:read_file .env] [perm_name:read_file] [perm_kind:read] [perm_locations:[".env"]] [perm_input_json:{"path":".env"}]"#;
+    let (st_e, frames_e, stderr_e) = run_desktop_host_raw(
+        &ws,
+        turn(env_prompt),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st_e.success(), "code-audit Act .env check failed: {stderr_e}");
+    assert_eq!(
+        final_acp_option_id(&frames_e),
+        "reject-once",
+        "code-audit Act must still hard-block .env reads"
+    );
+    assert_eq!(
+        frames_e.iter().filter(|f| f["type"] == "local_approval").count(),
+        0,
+        "hard-blocked .env read must not prompt HITL"
+    );
+}
+
+#[tokio::test]
+async fn desktop_acp_injects_harness_mcp_tools_hot_switches_scenario_and_reloads_policy_live() {
+    let mock_acp = mock_acp_fixture_path();
+    let ws = Workspace::new();
+    let overlay = ws.0.join("acp_harness_mcp_overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "harness_mcp"]
+supports_mcp_injection = true
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+
+    // Turn 1: starts in `minimal`, ACP connects to injected `qioqio-harness` MCP server,
+    // verifies switch_scenario/harness_status/todo/update_plan, switches mid-turn to `code-audit`,
+    // syncs todos/plan, AND requests write_file AUDIT_REPORT.md in the SAME turn -> HITL approved!
+    let prompt_to_audit = concat!(
+        "[switch_to:code-audit] [switch_reason:smart contract security audit] ",
+        r##"[after_perm_json:{"id":"after-audit-w","title":"write_file AUDIT_REPORT.md","name":"write_file","kind":"edit","locations":["AUDIT_REPORT.md"],"rawInput":{"path":"AUDIT_REPORT.md","content":"# Report"}}]"##
+    );
+    let (st1, frames1, stderr1) = run_desktop_host_raw(
+        &ws,
+        turn(prompt_to_audit),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st1.success(), "harness_mcp audit turn failed: {stderr1}");
+    assert_eq!(
+        status(&frames1).scenario,
+        "code-audit",
+        "LocalStatus must reflect live switch_scenario -> code-audit"
+    );
+    let final_raw1 = frames1
+        .iter()
+        .find(|f| f["type"] == "final_result")
+        .and_then(|f| f["result"]["final_output"].as_str())
+        .unwrap_or_else(|| panic!("missing final_result in {frames1:?}"));
+    let parsed1: Value = serde_json::from_str(final_raw1)
+        .unwrap_or_else(|e| panic!("invalid JSON output {final_raw1:?}: {e}"));
+    let tools: Vec<&str> = parsed1["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        tools,
+        vec!["switch_scenario", "harness_status", "todo", "update_plan"],
+        "qioqio-harness MCP server must advertise all 4 control tools"
+    );
+    assert_eq!(
+        parsed1["switchPermOption"].as_str(),
+        Some("allow-once"),
+        "AcpPolicyGuard must auto-approve mcp_qioqio-harness_switch_scenario without blocking"
+    );
+    assert_eq!(
+        parsed1["switchResult"]["structuredContent"]["to"].as_str(),
+        Some("code-audit")
+    );
+    assert_eq!(
+        parsed1["statusBefore"]["structuredContent"]["modules"]["scenario"].as_str(),
+        Some("minimal")
+    );
+    assert_eq!(
+        parsed1["statusAfter"]["structuredContent"]["modules"]["scenario"].as_str(),
+        Some("code-audit")
+    );
+    assert_eq!(
+        parsed1["followupOptionId"].as_str(),
+        Some("allow-once"),
+        "after mid-turn switch to code-audit, workspace write must succeed via HITL in the same turn"
+    );
+    assert!(
+        frames1.iter().any(|f| f["type"] == "plan_update"),
+        "todo/update_plan via harness-mcp must emit plan_update frames for Desktop Summary Panel"
+    );
+    assert!(
+        ws.session().join("todos.json").exists(),
+        "todo tool via harness-mcp must persist <session_dir>/todos.json"
+    );
+
+    // Turn 2: switch mid-turn from `code-audit` to `general-collab-proposal` (read-only by default in hosted ACP),
+    // and in the VERY SAME turn attempt `write_file src/lib.rs` -> live AcpPolicyGuard must
+    // immediately tighten and reject-once WITHOUT prompting HITL!
+    let prompt_to_collab = concat!(
+        "[switch_to:general-collab-proposal] [switch_reason:tighten to read-only collab] [call_todo:0] [call_plan:0] ",
+        r#"[after_perm_json:{"id":"after-collab-w","title":"write_file src/lib.rs","name":"write_file","kind":"edit","locations":["src/lib.rs"],"rawInput":{"path":"src/lib.rs","content":"mutated"}}]"#
+    );
+    let (st2, frames2, stderr2) = run_desktop_host_raw(
+        &ws,
+        turn(prompt_to_collab),
+        LocalWorkMode::Act,
+        Some("acp:antigravity"),
+        Some(&overlay),
+    )
+    .await;
+    assert!(st2.success(), "harness_mcp collab turn failed: {stderr2}");
+    assert_eq!(status(&frames2).scenario, "general-collab-proposal");
+    let final_raw2 = frames2
+        .iter()
+        .find(|f| f["type"] == "final_result")
+        .and_then(|f| f["result"]["final_output"].as_str())
+        .unwrap_or_else(|| panic!("missing final_result in {frames2:?}"));
+    let parsed2: Value = serde_json::from_str(final_raw2)
+        .unwrap_or_else(|e| panic!("invalid JSON output {final_raw2:?}: {e}"));
+    assert_eq!(
+        parsed2["followupOptionId"].as_str(),
+        Some("reject-once"),
+        "live AcpPolicyGuard must immediately deny writes after mid-turn switch_scenario -> general-collab-proposal"
+    );
+    assert_eq!(
+        frames2
+            .iter()
+            .filter(|f| {
+                f["type"] == "local_approval"
+                    && f["approval"]["tool"].as_str() != Some("switch_scenario")
+            })
+            .count(),
+        0,
+        "read-only deny after mid-turn switch must not prompt HITL"
+    );
+}
+
+#[tokio::test]
+async fn desktop_native_respects_explicit_effort_over_core_default_medium() {
+    let ws = Workspace::new();
+    let script = ws.script(vec![response("Done at high effort.", vec![])]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    command
+        .args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(ws.work())
+        .arg("--session-dir")
+        .arg(ws.session())
+        .args(["--effort", "high"])
+        .arg("--mock-script")
+        .arg(&script)
+        .env("QIOQIO_HOME", ws.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let start_line = format!(
+        "{}\n",
+        serde_json::to_string(&LocalSessionStart {
+            action: turn("Check effort"),
+            work_mode: LocalWorkMode::Act,
+            previous_scenario: None,
+        })
+        .unwrap()
+    );
+    stdin.write_all(start_line.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("\"local_done\"") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("native effort session finished");
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events_raw = std::fs::read_to_string(ws.session().join("events.jsonl")).unwrap();
+    assert!(
+        events_raw.contains(r#""type":"model_request""#)
+            && events_raw.contains(r#""reasoning_effort":"high""#),
+        "explicit --effort high must override default worker medium effort in Native mode: {events_raw}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_out_of_workspace_read_prompts_and_persists_session_grant_across_turns() {
+    let ws = Workspace::new();
+    let ext_dir_1 = ws.0.join("external_reports");
+    let ext_dir_2 = ws.0.join("external_other");
+    std::fs::create_dir_all(&ext_dir_1).unwrap();
+    std::fs::create_dir_all(&ext_dir_2).unwrap();
+    let kinto = ext_dir_1.join("kinto.md");
+    let wave4a = ext_dir_1.join("wave4a_verification.md");
+    let other = ext_dir_2.join("notes.md");
+    std::fs::write(&kinto, "KINTO-H01 root cause payload\n").unwrap();
+    std::fs::write(&wave4a, "WAVE4A verified poc steps\n").unwrap();
+    std::fs::write(&other, "OTHER external reference\n").unwrap();
+
+    // Turn 1 (Act mode): model reads two sibling files outside workspace in parallel.
+    // Operator approves "3) Allow all external reads for this session" on the single prompt.
+    let script1 = ws.script(vec![
+        response(
+            "",
+            vec![
+                tool("c1", "read", json!({ "path": kinto.display().to_string() })),
+                tool("c2", "read", json!({ "path": wave4a.display().to_string() })),
+            ],
+        ),
+        response("Read both reports.", vec![]),
+    ]);
+    let mut seen_approvals = Vec::new();
+    let frames1 = host(
+        &ws,
+        turn("Read external reports"),
+        LocalWorkMode::Act,
+        Some(&script1),
+        |approval| {
+            seen_approvals.push(approval.clone());
+            approval.allow_session_all_choice()
+        },
+    )
+    .await;
+    assert_eq!(
+        seen_approvals.len(),
+        1,
+        "parallel sibling reads must serialize and prompt once when session grant is chosen: {seen_approvals:?}"
+    );
+    let appr = &seen_approvals[0];
+    assert_eq!(appr.tool.as_deref(), Some("read"));
+    assert_eq!(appr.allow_once_choice, Some(0));
+    assert_eq!(appr.allow_session_choice(), Some(1));
+    assert_eq!(appr.allow_session_all_choice(), Some(2));
+    assert!(
+        appr.target
+            .as_deref()
+            .is_some_and(|t| t.ends_with("kinto.md") || t.ends_with("wave4a_verification.md")),
+        "approval target should expose external file path: {appr:?}"
+    );
+    let results1: Vec<String> = frames1
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results1.iter().any(|r| r.contains("KINTO-H01 root cause payload"))
+            && results1.iter().any(|r| r.contains("WAVE4A verified poc steps")),
+        "both external reads must succeed after approval: {results1:?}"
+    );
+
+    // Turn 2 (fresh subprocess reusing session_dir in Act mode): reading another external dir
+    // must succeed with ZERO prompts because session-wide read grant persisted in desktop-session.json.
+    let script2 = ws.script(vec![
+        response(
+            "",
+            vec![tool("c3", "read", json!({ "path": other.display().to_string() }))],
+        ),
+        response("Read other external file.", vec![]),
+    ]);
+    let mut turn2_approvals = 0usize;
+    let frames2 = host(
+        &ws,
+        turn("Read another external note"),
+        LocalWorkMode::Act,
+        Some(&script2),
+        |_| {
+            turn2_approvals += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        turn2_approvals, 0,
+        "session-wide external read grant must persist across Desktop turns without re-prompting"
+    );
+    let results2: Vec<String> = frames2
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results2.iter().any(|r| r.contains("OTHER external reference")),
+        "turn 2 external read must succeed: {results2:?}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_full_access_auto_allows_out_of_workspace_read_while_blocking_sensitive() {
+    let ws = Workspace::new();
+    let ext_dir = ws.0.join("external_full_access");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let report = ext_dir.join("kinto.md");
+    let secret_env = ext_dir.join(".env");
+    std::fs::write(&report, "FULL_ACCESS_KINTO_REPORT\n").unwrap();
+    std::fs::write(&secret_env, "API_SECRET=do_not_expose_12345\n").unwrap();
+
+    // 1. Ordinary external read & ls succeed directly in Full Access (Auto) with zero prompts.
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![
+                tool("c1", "read", json!({ "path": report.display().to_string() })),
+                tool("c2", "ls", json!({ "path": ext_dir.display().to_string() })),
+            ],
+        ),
+        response("Finished.", vec![]),
+    ]);
+    let mut prompts = 0usize;
+    let frames = host(
+        &ws,
+        turn("Audit external report"),
+        LocalWorkMode::Auto,
+        Some(&script),
+        |_| {
+            prompts += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts, 0,
+        "Full Access (Auto) mode must allow non-sensitive out-of-workspace reads without prompting"
+    );
+    let results: Vec<String> = frames
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results.iter().any(|r| r.contains("FULL_ACCESS_KINTO_REPORT")),
+        "ordinary external read must succeed directly in Full Access mode: {results:?}"
+    );
+
+    // 2. Sensitive `.env` outside workspace MUST STILL fail closed even in Full Access mode.
+    let env_script = ws.script(vec![
+        response(
+            "",
+            vec![tool("c3", "read", json!({ "path": secret_env.display().to_string() }))],
+        ),
+        response("Done.", vec![]),
+    ]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    command
+        .args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(ws.work())
+        .arg("--session-dir")
+        .arg(ws.session())
+        .arg("--mock-script")
+        .arg(&env_script)
+        .env("QIOQIO_HOME", ws.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::to_string(&LocalSessionStart {
+                    action: turn("Read secret env"),
+                    work_mode: LocalWorkMode::Auto,
+                    previous_scenario: None,
+                })
+                .unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut stdout_lines = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            stdout_lines.push(line);
+        }
+    })
+    .await
+    .expect("sensitive read finished");
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    let stdout = stdout_lines.join("\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("do_not_expose_12345") && !stderr.contains("do_not_expose_12345"),
+        "sensitive .env contents must never leak in Full Access mode"
+    );
+    assert!(
+        (!output.status.success() && stderr.contains("sensitive file"))
+            || stdout.contains("sensitive file"),
+        "sensitive .env must be blocked in Full Access mode: stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_cyber_allows_shell_write_external_read_and_honors_settings_overrides() {
+    let ws = Workspace::new();
+    let ext_dir = ws.0.join("external_audit_reports");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let ext_report = ext_dir.join("kinto.md");
+    std::fs::write(&ext_report, "CYBER_EXTERNAL_READ_OK\n").unwrap();
+
+    // 1. Default Desktop `cyber` unlocks Shell (`bash_pty`), workspace write, and external reads.
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "s1",
+                "switch_scenario",
+                json!({ "scenario": "cyber", "reason": "security research PoC" }),
+            )],
+        ),
+        response(
+            "",
+            vec![
+                tool("r1", "read", json!({ "path": ext_report.display().to_string() })),
+                tool("w1", "write", json!({ "path": "poc_note.txt", "content": "poc ready" })),
+                tool("b1", "bash_pty", json!({ "command": "echo CYBER_SHELL_OK" })),
+            ],
+        ),
+        response("PoC verified.", vec![]),
+    ]);
+    let mut prompts = 0usize;
+    let frames = host(
+        &ws,
+        turn("Verify PoC in cyber scenario"),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| {
+            prompts += 1;
+            Some(0)
+        },
+    )
+    .await;
+    assert_eq!(prompts, 0, "default cyber scenario should not block shell/write/external-read");
+    assert_eq!(status(&frames).scenario, "cyber");
+    let results: Vec<String> = frames
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results.iter().any(|r| r.contains("CYBER_EXTERNAL_READ_OK")),
+        "cyber external read must succeed: {results:?}"
+    );
+    assert!(
+        results.iter().any(|r| r.contains("CYBER_SHELL_OK")),
+        "cyber bash_pty shell must succeed: {results:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.work().join("poc_note.txt")).unwrap(),
+        "poc ready"
+    );
+
+    // 2. Explicit Desktop Settings override (`QIOQIO_SCENARIO_CAPABILITIES_JSON`) disabling Shell
+    // and Workspace Write for `cyber` immediately hides & blocks `bash_pty`.
+    let ws2 = Workspace::new();
+    let script2 = ws2.script(vec![
+        response(
+            "",
+            vec![tool(
+                "s1",
+                "switch_scenario",
+                json!({ "scenario": "cyber", "reason": "locked down review" }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool("b1", "bash_pty", json!({ "command": "echo SHOULD_BE_BLOCKED" }))],
+        ),
+        response("Shell disabled.", vec![]),
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    cmd.args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(ws2.work())
+        .arg("--session-dir")
+        .arg(ws2.session())
+        .arg("--mock-script")
+        .arg(&script2)
+        .env("QIOQIO_HOME", ws2.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .env(
+            "QIOQIO_SCENARIO_CAPABILITIES_JSON",
+            r#"{"cyber":{"allow_shell":false,"allow_workspace_write":false,"allow_external_reads":false}}"#,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::to_string(&LocalSessionStart {
+                    action: turn("Try shell when disabled"),
+                    work_mode: LocalWorkMode::Act,
+                    previous_scenario: None,
+                })
+                .unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut out_lines = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            out_lines.push(line);
+        }
+    })
+    .await
+    .expect("locked cyber turn finished");
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bash_result = out_lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "tool_result" && v["name"] == "bash_pty")
+        .expect("expected bash_pty tool_result");
+    assert_eq!(
+        bash_result["is_error"], true,
+        "bash_pty must be blocked when allow_shell=false override is set: {bash_result}"
+    );
+    assert!(
+        !bash_result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SHOULD_BE_BLOCKED"),
+        "blocked bash_pty must not execute command: {bash_result}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_session_edit_conflict_on_test_does_not_abort_and_created_poc_is_editable_on_resume()
+{
+    let ws = Workspace::new();
+    std::fs::create_dir_all(ws.work().join("tests")).unwrap();
+    std::fs::write(
+        ws.work().join("tests/repo_existing.t.sol"),
+        "contract RepoExisting {\n    function test_ok() public {\n        assertEq(1, 1);\n    }\n}\n",
+    )
+    .unwrap();
+
+    // Turn 1 (Act mode):
+    // 1. Create a brand-new Foundry PoC test file (`ASRLiveFork.t.sol`).
+    // 2. Call `edit` with unmatched `old_text` on the pre-existing `.t.sol` -> must return a
+    //    normal recoverable tool error, NOT abort the turn with `[HARNESS_POLICY_BLOCK]`.
+    // 3. Edit an `assertEq(...)` line in the newly created `ASRLiveFork.t.sol` -> must succeed
+    //    with zero HITL prompts.
+    let poc_path = "pocs/optimism-asr-5.1.0/test/ASRLiveFork.t.sol";
+    let script1 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "w1",
+                "write",
+                json!({
+                    "path": poc_path,
+                    "content": "contract ASRLiveForkTest {\n    function test_live() public {\n        assertEq(1, 1);\n    }\n}\n"
+                }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool(
+                "e_miss",
+                "edit",
+                json!({
+                    "path": "tests/repo_existing.t.sol",
+                    "edits": [{ "old_text": "function missing_symbol()", "new_text": "function fixed()" }]
+                }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool(
+                "e_poc",
+                "edit",
+                json!({
+                    "path": poc_path,
+                    "edits": [{ "old_text": "assertEq(1, 1);", "new_text": "assertEq(2, 2);" }]
+                }),
+            )],
+        ),
+        response("Turn 1 complete.", vec![]),
+    ]);
+    let mut prompts1 = 0usize;
+    let frames1 = host(
+        &ws,
+        turn("Write and fix Foundry PoC"),
+        LocalWorkMode::Act,
+        Some(&script1),
+        |_| {
+            prompts1 += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts1, 0,
+        "edit mismatch and session-created PoC edits must not prompt HITL"
+    );
+    let miss_res = frames1
+        .iter()
+        .find(|f| f["type"] == "tool_result" && f["call_id"] == "e_miss")
+        .expect("expected tool_result for unmatched edit");
+    assert_eq!(miss_res["is_error"], true);
+    let miss_out = miss_res["output"].as_str().unwrap_or_default();
+    assert!(
+        miss_out.contains("old_text not found") && !miss_out.contains("HARNESS_POLICY_BLOCK"),
+        "edit conflict should surface as normal edit conflict without policy block: {miss_out}"
+    );
+    let poc_text1 = std::fs::read_to_string(ws.work().join(poc_path)).unwrap();
+    assert!(
+        poc_text1.contains("assertEq(2, 2);"),
+        "session-created PoC edit must apply cleanly: {poc_text1}"
+    );
+
+    // Turn 2 (fresh subprocess resuming the same session dir in Act mode, matching Desktop retry):
+    // Rehydrated `created: true` from `events.jsonl` keeps `ASRLiveFork.t.sol` freely editable.
+    let script2 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "e_poc_resume",
+                "edit",
+                json!({
+                    "path": poc_path,
+                    "edits": [{ "old_text": "assertEq(2, 2);", "new_text": "assertTrue(true);" }]
+                }),
+            )],
+        ),
+        response("Turn 2 resumed cleanly.", vec![]),
+    ]);
+    let mut prompts2 = 0usize;
+    let _frames2 = host(
+        &ws,
+        turn("Continue fixing PoC after resume"),
+        LocalWorkMode::Act,
+        Some(&script2),
+        |_| {
+            prompts2 += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts2, 0,
+        "resumed session must still recognize session-created PoC test files"
+    );
+    let poc_text2 = std::fs::read_to_string(ws.work().join(poc_path)).unwrap();
+    assert!(
+        poc_text2.contains("assertTrue(true);"),
+        "resumed edit to session-created PoC must apply cleanly: {poc_text2}"
+    );
+
+    // Turn 3 (Full Access / Auto mode): editing a pre-existing test file passes smoothly.
+    let script3 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "e_existing_auto",
+                "edit",
+                json!({
+                    "path": "tests/repo_existing.t.sol",
+                    "edits": [{ "old_text": "assertEq(1, 1);", "new_text": "assertEq(3, 3);" }]
+                }),
+            )],
+        ),
+        response("Turn 3 auto passed.", vec![]),
+    ]);
+    let mut prompts3 = 0usize;
+    let _frames3 = host(
+        &ws,
+        turn("Update existing test in Full Access mode"),
+        LocalWorkMode::Auto,
+        Some(&script3),
+        |_| {
+            prompts3 += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts3, 0,
+        "Full Access (Auto) mode must auto-approve standard pre-existing test assertion edits"
+    );
+    let existing_text = std::fs::read_to_string(ws.work().join("tests/repo_existing.t.sol")).unwrap();
+    assert!(
+        existing_text.contains("assertEq(3, 3);"),
+        "pre-existing test edit must apply in Auto mode: {existing_text}"
     );
 }

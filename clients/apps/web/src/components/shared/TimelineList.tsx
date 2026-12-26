@@ -1,11 +1,13 @@
+import { messageHighlightRanges } from "./messageHighlightRanges";
+import { markdownBodyText } from "../../dom-widgets/MarkdownRenderer";
 import type {
   DeviceRole,
   RemoteApprovalDecision,
   RemoteTimelineItem,
 } from "@qioqio/protocol";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, Search } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
 import { PendingQuestionCard, type PendingQuestion } from "./PendingQuestionCard";
 import { TimelineItemView } from "./TimelineItemView";
@@ -97,6 +99,74 @@ export function TimelineList({
     }
   }, [history, virtualizer]);
 
+  const [finding, setFinding] = useState(false);
+  const [query, setQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [ordinal, setOrdinal] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const origin = useRef<HTMLElement | null>(null);
+  const restore = useRef(false);
+  const searchable = history.some(item => item.kind === "user_message" || (item.kind === "assistant_turn" && item.markdown));
+  const matches = useMemo(() => {
+    const needle = caseSensitive ? query.trim() : query.trim().toLowerCase();
+    if (!finding || !needle) return [];
+    return history.flatMap((item, index) => {
+      const text = item.kind === "user_message" ? item.text
+        : item.kind === "assistant_turn" && item.markdown ? markdownBodyText(item.markdown) : "";
+      return (caseSensitive ? text : text.toLowerCase()).includes(needle) ? [index] : [];
+    });
+  }, [finding, history, query, caseSensitive]);
+  const listMounted = items.length !== 0;
+  const current = Math.min(ordinal, matches.length - 1);
+  const index = matches[current];
+  useEffect(() => {
+    if (finding && index !== undefined) virtualizer.scrollToIndex(index, { align: "center" });
+  }, [finding, index, virtualizer]);
+  useLayoutEffect(() => {
+    if (!finding && restore.current) {
+      restore.current = false;
+      (origin.current?.isConnected ? origin.current : trigger.current ?? scrollRef.current)?.focus({ preventScroll: true });
+    }
+  }, [finding]);
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!finding || !query.trim() || !root || !globalThis.CSS?.highlights || typeof Highlight === "undefined") return;
+    const registry = CSS.highlights;
+    const name = "qio-thread-search";
+    let layer = registry.get(name) ?? new Highlight();
+    const matchingRows = new Set(matches);
+    const owned: Range[] = [];
+    function refresh() {
+      for (const r of owned) layer.delete(r);
+      owned.length = 0;
+      layer = registry.get(name) ?? layer;
+      for (const el of root!.querySelectorAll("[data-search-body], .qio-search-prose > :is(p,h1,h2,h3,h4,h5,h6,blockquote,ul,ol), .qio-search-prose [role=region] tr > td:last-child")) {
+        const row = el.closest("[data-index]");
+        if (!row || !matchingRows.has(Number(row.getAttribute("data-index")))) continue;
+        for (const r of messageHighlightRanges(el, query, caseSensitive)) { owned.push(r); layer.add(r); }
+      }
+      registry.set(name, layer);
+    }
+    refresh();
+    const observer = new MutationObserver(refresh);
+    observer.observe(root, {subtree:true, childList:true, characterData:true});
+    return () => {
+      observer.disconnect();
+      for (const r of owned) layer.delete(r);
+      if (!layer.size && registry.get(name) === layer) registry.delete(name);
+    };
+  }, [finding, query, matches, listMounted, caseSensitive]);
+
+  function step(delta: number) {
+    if (matches.length) setOrdinal((current + delta + matches.length) % matches.length);
+  }
+  function closeFind() {
+    restore.current = true;
+    setFinding(false);
+    setQuery("");
+    setOrdinal(0);
+  }
   const hasItems = history.length > 0;
   useEffect(() => {
     const timeline = scrollRef.current;
@@ -127,7 +197,28 @@ export function TimelineList({
   const virtualItems = virtualizer.getVirtualItems();
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" onKeyDown={e=>{
+        if (!searchable || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==="f"){
+          e.preventDefault();if(!finding)origin.current=document.activeElement as HTMLElement;
+          setFinding(true);input.current?.focus();input.current?.select();
+        }
+      }}>
+      {searchable && !finding && <button type="button" ref={trigger} aria-label={t("Find messages","查找消息")} title={t("Find messages","查找消息")} className="absolute right-1 top-1 z-10 inline-flex h-8 w-8 items-center justify-center rounded-md bg-[var(--qio-raised)] text-[length:var(--qio-font-xs)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)]" onClick={()=>{origin.current=null;setFinding(true);}}><Search aria-hidden="true" size={16} /></button>}
+      {finding && <div role="search" className="relative z-10 ml-auto flex h-[38px] w-[376px] max-w-full shrink-0 items-center gap-1 rounded-xl border border-[var(--qio-line)] bg-[var(--qio-raised)] px-2 text-[length:var(--qio-font-sm)] text-[var(--qio-text)] shadow-sm" onKeyDown={e=>{
+        if(e.nativeEvent.isComposing||e.nativeEvent.keyCode===229)return;
+        if(e.key==="Escape"){e.preventDefault();e.stopPropagation();closeFind();}
+        if(e.target===input.current&&e.key==="Enter"){e.preventDefault();step(e.shiftKey?-1:1);}
+      }}>
+        <input ref={input} autoFocus type="search" className="min-w-0 flex-1 rounded px-1 focus-visible:outline-[var(--qio-focus)]" value={query} placeholder={t("Find in loaded messages","查找已加载的消息")} aria-label={t("Find in loaded messages","查找已加载的消息")} onChange={e=>{setQuery(e.target.value);setOrdinal(0);}}/>
+        <span role="status" className="shrink-0 tabular-nums text-[length:var(--qio-font-micro)] text-[var(--qio-secondary)]">{current+1}/{matches.length} {t("messages","条消息")}</span>
+        <button type="button" aria-pressed={caseSensitive} title={t("Match case", "区分大小写")} aria-label={t("Match case", "区分大小写")}
+          className="h-8 w-8 shrink-0 rounded-md text-[length:var(--qio-font-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] aria-pressed:bg-[var(--qio-action-hover)] aria-pressed:text-[var(--qio-accent)] focus-visible:outline-[var(--qio-focus)]"
+          onClick={() => { setCaseSensitive(value => !value); setOrdinal(0); }}>Aa</button>
+        <button className="h-8 w-8 shrink-0 rounded-md hover:bg-[var(--qio-action-hover)] focus-visible:outline-[var(--qio-focus)] disabled:opacity-50" type="button" disabled={!matches.length} aria-label={t("Previous message","上一条消息")} onClick={()=>step(-1)}>↑</button>
+        <button className="h-8 w-8 shrink-0 rounded-md hover:bg-[var(--qio-action-hover)] focus-visible:outline-[var(--qio-focus)] disabled:opacity-50" type="button" disabled={!matches.length} aria-label={t("Next message","下一条消息")} onClick={()=>step(1)}>↓</button>
+        <button className="h-8 w-8 shrink-0 rounded-md hover:bg-[var(--qio-action-hover)] focus-visible:outline-[var(--qio-focus)] disabled:opacity-50" type="button" aria-label={t("Close search","关闭搜索")} onClick={closeFind}>×</button>
+      </div>}
       <div className="relative flex min-h-0 min-w-0 flex-1">
         <div
           ref={scrollRef}
@@ -154,7 +245,7 @@ export function TimelineList({
                   key={vRow.key}
                   data-index={vRow.index}
                   ref={virtualizer.measureElement}
-                  className="absolute top-0 left-0 w-full pb-5"
+                  className={`absolute top-0 left-0 w-full pb-5 ${finding && vRow.index===index ? "outline outline-[var(--qio-focus)]" : ""}`}
                   style={{ transform: `translateY(${vRow.start}px)` }}
                 >
                   {boundary && (

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::button::ButtonRounded;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::text::{TableData, TextView as BaseTextView};
 use gpui_kit::component::input::{InputState, TextareaState};
@@ -9,7 +9,7 @@ use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex, v_flex, window_paddings};
+use gpui_kit::component::{Icon, Sizable as _, Size, h_flex, v_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, Entity, HighlightStyle, Hsla,
@@ -21,30 +21,42 @@ use gpui_kit::{
 use crate::domain::*;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::config::DesktopConfig;
-use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
+use crate::infra::markdown::{
+    MarkdownOutlineNode, MarkdownSegment, split_markdown_outline, split_markdown_preserving_tables,
+};
 use crate::infra::service::AgentBackend;
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
-pub use crate::ui::code_view::{render_selectable_code_body, render_treesitter_code_card};
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
+pub use crate::ui::code_view::{
+    CodeLineHighlight, render_selectable_code_body, render_selectable_code_body_with_highlight,
+    render_treesitter_code_card,
+};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, floating_bubble_border, floating_bubble_shadow,
+    inline_label,
+};
 use crate::ui::motion;
 use crate::ui::summary_panel::{
     SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX, SummaryLayoutDecision,
     compute_summary_layout, render_thread_summary_overlay, timeline_has_turn_action,
 };
 
-mod cards;
+pub(crate) mod cards;
 pub(crate) use cards::render_pending_dock;
 pub(crate) mod code_block;
+mod file_changes_card;
 pub(crate) mod inline_image;
 mod message_time;
+pub(crate) mod path_links;
+pub(crate) mod thread_search;
+pub use thread_search::render_thread_search_bar;
 mod turns;
 mod work_log;
 use cards::*;
 use code_block::*;
-pub(crate) use code_block::render_selectable_markdown_chunk_with_citations;
+pub(crate) use code_block::render_selectable_markdown_chunk_with_citations_and_paths;
 use turns::*;
 pub(crate) use turns::{
     AssistantTurnRenderOptions, render_assistant_turn_with_options, render_simple_user_bubble,
@@ -55,12 +67,6 @@ pub(crate) use work_log::render_standalone_tool_step_row;
 /// Unified desktop chat & composer content max width (`800px`), giving generous editorial
 /// side margins on wide displays while remaining fluid on narrower or docked layouts.
 pub(crate) const CHAT_MAX_WIDTH: f32 = 800.0;
-
-// Reserve only the extra horizontal space beyond the existing compact gutter.
-// The 24px button sits left of the native scrollbar's hit area.
-const TIMELINE_JUMP_SIZE_PX: f32 = 24.0;
-const TIMELINE_JUMP_RIGHT_PX: f32 = 16.0;
-const TIMELINE_JUMP_GUTTER_PX: f32 = TIMELINE_JUMP_SIZE_PX + TIMELINE_JUMP_RIGHT_PX + 2.0;
 
 /// Shared horizontal gutter geometry consumed by both `render_messages_timeline` and
 /// `render_composer` so message content and the input card remain pixel-aligned vertically
@@ -75,23 +81,59 @@ pub(crate) struct ChatColumnGutters {
     pub summary_layout: SummaryLayoutDecision,
 }
 
-/// Returns `true` when `item` renders as a visible child inside `timeline-scroll`
+/// Collects `ApprovalCard` / `AskUserCard` item IDs anchored chronologically inside any
+/// `AssistantTurn`'s `segments` via `TurnSegment::Interaction`.
+pub(crate) fn collect_anchored_interaction_ids(
+    timeline: &[TimelineItem],
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for item in timeline {
+        if let TimelineItem::AssistantTurn { segments, .. } = item {
+            for seg in segments {
+                if let TurnSegment::Interaction { item_id } = seg {
+                    ids.insert(item_id.clone());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Returns `true` when `item` renders as a visible top-level child inside `timeline-scroll`
 /// (excluding pending composer-docked approval/plan cards and zero-change checkpoints).
 pub(crate) fn is_timeline_visible_item(item: &TimelineItem) -> bool {
     !cards::is_pending_dock_item(item) && !item.is_empty_checkpoint()
 }
 
 /// Maps a raw `active_timeline` index to its visible child index inside `timeline-scroll`.
+/// Anchored resolved interactions map to the visible index of their owning `AssistantTurn`.
 /// Returns `None` when the item is hidden or docked above the composer.
 pub(crate) fn visible_timeline_index(timeline: &[TimelineItem], raw_index: usize) -> Option<usize> {
     let item = timeline.get(raw_index)?;
     if !is_timeline_visible_item(item) {
         return None;
     }
+    let anchored = collect_anchored_interaction_ids(timeline);
+    let is_top_visible = |it: &TimelineItem| {
+        is_timeline_visible_item(it)
+            && !(matches!(
+                it,
+                TimelineItem::ApprovalCard { .. } | TimelineItem::AskUserCard { .. }
+            ) && anchored.contains(it.id()))
+    };
+    let target_index = if !is_top_visible(item) {
+        timeline.iter().position(|it| {
+            matches!(it, TimelineItem::AssistantTurn { segments, .. } if segments.iter().any(|s| {
+                matches!(s, TurnSegment::Interaction { item_id } if item_id == item.id())
+            }))
+        })?
+    } else {
+        raw_index
+    };
     Some(
-        timeline[..raw_index]
+        timeline[..target_index]
             .iter()
-            .filter(|it| is_timeline_visible_item(it))
+            .filter(|it| is_top_visible(it))
             .count(),
     )
 }
@@ -172,16 +214,14 @@ pub(crate) fn compute_chat_column_gutters(
         SUMMARY_GUTTER_EXPANDED_PX
     } else {
         SUMMARY_GUTTER_COMPACT_PX
-    }
-    .max(TIMELINE_JUMP_GUTTER_PX);
+    };
     let prev_pr = if store.summary_anim_generation == 0 {
         target_pr
     } else if prev_summary_layout.reserve_right_gutter {
         SUMMARY_GUTTER_EXPANDED_PX
     } else {
         SUMMARY_GUTTER_COMPACT_PX
-    }
-    .max(TIMELINE_JUMP_GUTTER_PX);
+    };
     ChatColumnGutters {
         timeline_scroll_pl,
         composer_pl,
@@ -445,41 +485,145 @@ pub fn render_messages_timeline(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     summary_quick_add_input: &Entity<InputState>,
+    thread_search_input: &Entity<InputState>,
     scroll_handle: &ScrollHandle,
     scrolling_to_bottom: bool,
     timeline_alpha: f32,
     palette: &DesktopPalette,
     window: &mut Window,
-    cx: &App,
+    cx: &mut App,
 ) -> impl IntoElement {
-    let store = &app_state.read(cx).store;
-    let locale = store.active_locale();
-    let active_thread_id = store.active_thread_id.clone();
-    let active_room_config = store
-        .active_thread()
-        .and_then(|t| t.room_config.clone());
-    let project_root = store.active_project().map(|p| p.root_path.clone());
-    let all_items = store.active_timeline();
-    let awaiting_action = timeline_has_turn_action(all_items);
-    let items: Vec<TimelineItem> = all_items
-        .iter()
-        .filter(|item| is_timeline_visible_item(item))
-        .cloned()
-        .collect();
-    let highlighter = store.highlighter.clone();
-    let focused_id = store.focused_timeline_item_id.clone();
+    let (
+        locale,
+        active_thread_id,
+        expanded_resolved_approvals,
+        expanded_submitted_ask_users,
+        anchored_interactions,
+        session_changes_collapsed,
+        active_diffs,
+        workspace_files,
+        active_room_config,
+        project_root,
+        awaiting_action,
+        items,
+        highlighter,
+        focused_id,
+        gutters,
+        research_tier,
+        research_challenges,
+        research_source_count,
+        has_deep_research_report,
+        timeline_scrolled_up,
+        search_open,
+        search_query,
+        search_case_sensitive,
+        search_scroll_seq,
+        search_results,
+    ) = {
+        let store = &app_state.read(cx).store;
+        let locale = store.active_locale();
+        let active_thread_id = store.active_thread_id.clone();
+        let expanded_resolved_approvals = store.expanded_resolved_approvals.clone();
+        let expanded_submitted_ask_users = store.expanded_submitted_ask_users.clone();
+        let session_changes_collapsed = active_thread_id
+            .as_deref()
+            .is_some_and(|tid| store.session_changes_collapsed.contains(tid));
+        let active_diffs = store.active_diffs().to_vec();
+        let workspace_files = store.workspace_files.clone();
+        let active_room_config = store
+            .active_thread()
+            .and_then(|t| t.room_config.clone());
+        let project_root = store
+            .active_workdir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| store.active_project().map(|p| p.root_path.clone()));
+        let all_items = store.active_timeline();
+        let awaiting_action = timeline_has_turn_action(all_items);
+        let anchored_ids = collect_anchored_interaction_ids(all_items);
+        let anchored_interactions: std::collections::HashMap<String, TimelineItem> = all_items
+            .iter()
+            .filter(|item| {
+                !cards::is_pending_dock_item(item)
+                    && matches!(
+                        item,
+                        TimelineItem::ApprovalCard { .. } | TimelineItem::AskUserCard { .. }
+                    )
+                    && anchored_ids.contains(item.id())
+            })
+            .map(|item| (item.id().to_owned(), item.clone()))
+            .collect();
+        let items: Vec<TimelineItem> = all_items
+            .iter()
+            .filter(|item| {
+                is_timeline_visible_item(item)
+                    && !(matches!(
+                        item,
+                        TimelineItem::ApprovalCard { .. } | TimelineItem::AskUserCard { .. }
+                    ) && anchored_ids.contains(item.id()))
+            })
+            .cloned()
+            .collect();
+        let highlighter = store.highlighter.clone();
+        let focused_id = store.focused_timeline_item_id.clone();
+        let gutters = compute_chat_column_gutters(store, window);
+        let research_tier = store.active_research_tier();
+        let research_challenges = store.active_research_challenges();
+        let (research_source_count, has_deep_research_report) = if research_tier.is_active() {
+            let snap = store.active_research_snapshot();
+            (
+                snap.sources.len(),
+                research_tier == ResearchTier::Deep && snap.has_report(),
+            )
+        } else {
+            (0, false)
+        };
+        let timeline_scrolled_up = store.timeline_scrolled_up;
+        let search_open = store.thread_search.open;
+        let search_query = store.thread_search.query.clone();
+        let search_case_sensitive = store.thread_search.case_sensitive;
+        let search_scroll_seq = store.thread_search.scroll_request_seq;
+        let search_results = store.active_thread_search_results();
+        (
+            locale,
+            active_thread_id,
+            expanded_resolved_approvals,
+            expanded_submitted_ask_users,
+            anchored_interactions,
+            session_changes_collapsed,
+            active_diffs,
+            workspace_files,
+            active_room_config,
+            project_root,
+            awaiting_action,
+            items,
+            highlighter,
+            focused_id,
+            gutters,
+            research_tier,
+            research_challenges,
+            research_source_count,
+            has_deep_research_report,
+            timeline_scrolled_up,
+            search_open,
+            search_query,
+            search_case_sensitive,
+            search_scroll_seq,
+            search_results,
+        )
+    };
+    let _ = research_tier;
 
     // Shared horizontal gutter geometry (keeps timeline & composer strictly vertically aligned)
-    let gutters = compute_chat_column_gutters(store, window);
     let summary_layout = gutters.summary_layout;
     let target_pr = gutters.target_pr;
     let prev_pr = gutters.prev_pr;
     let summary_anim_gen = gutters.summary_anim_gen;
-    let top_inset_px = if summary_layout.effective_mode == SummaryPanelMode::Pill
+    let top_inset_px = if search_open
+        || summary_layout.effective_mode == SummaryPanelMode::Pill
         || (summary_layout.effective_mode == SummaryPanelMode::Expanded
             && !summary_layout.reserve_right_gutter)
     {
-        52.0
+        56.0
     } else {
         24.0
     };
@@ -493,6 +637,36 @@ pub fn render_messages_timeline(
         window,
         cx,
     );
+    let has_summary_overlay = summary_overlay.is_some();
+    let search_bar_el = search_open.then(|| {
+        thread_search::render_thread_search_bar(
+            app_state,
+            thread_search_input,
+            &search_results,
+            palette,
+            cx,
+        )
+        .into_any_element()
+    });
+    let viewport_w = f32::from(window.viewport_size().width);
+    let (search_bar_top, search_bar_right) =
+        if has_summary_overlay && !summary_layout.reserve_right_gutter {
+            if viewport_w < 760.0 {
+                (px(52.0), px(20.0))
+            } else {
+                (px(12.0), px(176.0))
+            }
+        } else {
+            (px(12.0), px(target_pr.max(20.0)))
+        };
+    let search_ctx = thread_search::ThreadSearchViewContext {
+        open: search_open,
+        query: &search_query,
+        case_sensitive: search_case_sensitive,
+        scroll_request_seq: search_scroll_seq,
+        results: &search_results,
+        scroll_handle,
+    };
 
     let mut prompt_num = 0usize;
     let dots: Vec<TimelineDot> = items
@@ -590,16 +764,16 @@ pub fn render_messages_timeline(
     let rail_handle = scroll_handle.clone();
     let scroll_check = scroll_handle.clone();
     let st_rail_wheel = app_state.clone();
-    let locale = app_state.read(cx).store.active_locale();
-    let research_tier = store.active_research_tier();
-    let research_challenges = store.active_research_challenges();
-    let (research_source_count, has_deep_research_report) = if research_tier.is_active() {
-        let snap = store.active_research_snapshot();
-        (snap.sources.len(), research_tier == ResearchTier::Deep && snap.has_report())
-    } else {
-        (0, false)
-    };
-    let last_completed_assistant_id = has_deep_research_report
+    let has_active_stream = items.iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::AssistantTurn {
+                is_streaming: true,
+                ..
+            }
+        )
+    });
+    let final_completed_assistant_id = (!has_active_stream)
         .then(|| {
             items.iter().rev().find_map(|item| match item {
                 TimelineItem::AssistantTurn {
@@ -611,11 +785,14 @@ pub fn render_messages_timeline(
             })
         })
         .flatten();
+    let report_cta_turn_id = has_deep_research_report
+        .then(|| final_completed_assistant_id.clone())
+        .flatten();
     let max_y = f32::from(scroll_handle.max_offset().y);
     let cur_y = f32::from(scroll_handle.offset().y);
     let distance_from_bottom = (max_y + cur_y).max(0.0);
     let show_scroll_bottom = !scrolling_to_bottom
-        && ((max_y > 40.0 && distance_from_bottom > 48.0) || store.timeline_scrolled_up);
+        && ((max_y > 40.0 && distance_from_bottom > 48.0) || timeline_scrolled_up);
 
     h_flex()
         .flex_1()
@@ -799,6 +976,71 @@ pub fn render_messages_timeline(
                 .child({
                     let mut timestamps = message_time::MessageTimelineClock::default();
                     let now = chrono::Local::now();
+                    let mut rendered_rows: Vec<AnyElement> = Vec::with_capacity(items.len());
+                    for item in items {
+                        let divider = match &item {
+                            TimelineItem::UserMessage { id, timestamp, .. } => timestamps
+                                .observe(timestamp)
+                                .map(|when| {
+                                    (id.clone(), message_time::divider_label(when, now, locale))
+                                }),
+                            _ => None,
+                        };
+                        let active_card_match = search_ctx.is_active_card_match(item.id());
+                        let rendered_item = render_timeline_item(
+                            app_state,
+                            composer_input,
+                            item,
+                            awaiting_action,
+                            active_thread_id.as_deref(),
+                            active_room_config.as_ref(),
+                            project_root.as_deref(),
+                            &workspace_files,
+                            &active_diffs,
+                            session_changes_collapsed,
+                            research_source_count,
+                            report_cta_turn_id.as_deref(),
+                            final_completed_assistant_id.as_deref(),
+                            &expanded_resolved_approvals,
+                            &expanded_submitted_ask_users,
+                            &anchored_interactions,
+                            Some(&search_ctx),
+                            &highlighter,
+                            palette,
+                            locale,
+                            window,
+                            cx,
+                        );
+                        rendered_rows.push(
+                            v_flex()
+                                .when_some(divider, |row, (id, label)| {
+                                    row.child(
+                                        h_flex()
+                                            .id(ElementId::Name(
+                                                format!("message-date-{id}").into(),
+                                            ))
+                                            .w_full()
+                                            .justify_center()
+                                            .pb_4()
+                                            .text_size(palette.fonts.xs)
+                                            .text_color(palette.text_muted)
+                                            .child(label)
+                                            .test_support(),
+                                    )
+                                })
+                                .flex_shrink_0()
+                                .w_full()
+                                .max_w(px(CHAT_MAX_WIDTH))
+                                .mx_auto()
+                                .when(active_card_match, |row| {
+                                    row.border_l_2()
+                                        .border_color(palette.warning)
+                                        .pl_2()
+                                })
+                                .child(rendered_item)
+                                .into_any_element(),
+                        );
+                    }
                     let scroll_col = v_flex()
                         .id("messages-timeline-scroll")
                         .flex_1()
@@ -834,44 +1076,7 @@ pub fn render_messages_timeline(
                         .pt(timeline_top_pad)
                         .pb_12()
                         .gap_5()
-                        .children(items.into_iter().map(|item| {
-                            let divider = match &item {
-                                TimelineItem::UserMessage { id, timestamp, .. } => timestamps
-                                    .observe(timestamp)
-                                    .map(|when| (id.clone(), message_time::divider_label(when, now, locale))),
-                                _ => None,
-                            };
-                            v_flex()
-                                .when_some(divider, |row, (id, label)| row.child(
-                                    h_flex()
-                                        .id(ElementId::Name(format!("message-date-{id}").into()))
-                                        .w_full()
-                                        .justify_center()
-                                        .pb_4()
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_muted)
-                                        .child(label)
-                                        .test_support(),
-                                ))
-                                .flex_shrink_0()
-                                .w_full()
-                                .max_w(px(CHAT_MAX_WIDTH))
-                                .mx_auto()
-                                .child(render_timeline_item(
-                                    app_state,
-                                    composer_input,
-                                    item,
-                                    awaiting_action,
-                                    active_thread_id.as_deref(),
-                                    active_room_config.as_ref(),
-                                    project_root.as_deref(),
-                                    research_source_count,
-                                    last_completed_assistant_id.as_deref(),
-                                    &highlighter,
-                                    palette,
-                                    locale,
-                                ))
-                        }));
+                        .children(rendered_rows);
                     if (target_pr - prev_pr).abs() > 0.5 {
                         motion::animate_summary_gutter(
                             scroll_col,
@@ -885,10 +1090,6 @@ pub fn render_messages_timeline(
                     } else {
                         scroll_col.into_any_element()
                     }
-                })
-                // Codex-inspired top-right floating Summary Card / Compact Pill
-                .when_some(summary_overlay, |wrap, overlay| {
-                    wrap.child(div().absolute().top_3().right_5().child(overlay))
                 })
                 // Soft bottom fade scrim dissolving scrolled content cleanly into the composer area
                 .child(
@@ -905,24 +1106,69 @@ pub fn render_messages_timeline(
                         )),
                 )
                 .vertical_scrollbar(scroll_handle)
-                // The fixed gutter keeps the overlay clear of every message action,
-                // without changing the scroll layout when the control appears.
-                .when(show_scroll_bottom, |wrap| {
-                    let label = t(locale, UiText::ScrollToBottom);
+                // Codex-inspired top-right floating Summary Card / Compact Pill (painted above scrim)
+                .when_some(summary_overlay, |wrap, overlay| {
                     wrap.child(
                         div()
                             .absolute()
+                            .top_3()
                             .bottom_3()
-                            .right(px(TIMELINE_JUMP_RIGHT_PX))
+                            .right_5()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .child(overlay),
+                    )
+                })
+                // Floating in-conversation search bar (`Ctrl+F` / `Cmd+F`), positioned clear of the Summary overlay
+                .when_some(search_bar_el, |wrap, bar| {
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .top(search_bar_top)
+                            .right(search_bar_right)
+                            .child(bar),
+                    )
+                })
+                // Floating scroll-to-bottom button centered along the conversation & composer axis,
+                // elevated cleanly above the bottom fade scrim without shifting scroll layout.
+                .when(show_scroll_bottom, |wrap| {
+                    let label = t(locale, UiText::ScrollToBottom);
+                    let btn_size = palette.controls.large_h;
+                    let border_idle = floating_bubble_border(palette);
+                    wrap.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_3()
+                            .pl(px(gutters.timeline_scroll_pl))
+                            .pr(px(target_pr))
+                            .flex()
+                            .justify_center()
                             .child(
-                                icon_button(
-                                    "tl-scroll-bottom",
-                                    LucideIcon::ArrowDown,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                    .size(px(TIMELINE_JUMP_SIZE_PX))
-                                    .rounded(ButtonRounded::Size(px(TIMELINE_JUMP_SIZE_PX / 2.0)))
+                                Button::new("tl-scroll-bottom")
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .foreground(palette.text_primary)
+                                            .hover(palette.bg_row_hover)
+                                            .active(palette.bg_row_active),
+                                    )
+                                    .with_size(Size::Small)
+                                    .cursor_pointer()
+                                    .p_0()
+                                    .min_w(px(0.0))
+                                    .size(btn_size)
+                                    .rounded(ButtonRounded::Size(btn_size / 2.0))
+                                    .bg(palette.bg_surface_elevated)
+                                    .border_1()
+                                    .border_color(border_idle)
+                                    .shadow(floating_bubble_shadow(palette))
+                                    .child(
+                                        Icon::new(LucideIcon::ArrowDown)
+                                            .size(palette.icon(17.0))
+                                            .text_color(palette.text_primary),
+                                    )
                                     .accessibility_label(label)
                                     .tooltip(label)
                                     .on_click(move |_, _, cx| {
@@ -1236,11 +1482,21 @@ fn render_timeline_item(
     active_thread_id: Option<&str>,
     room_config: Option<&RoomConfig>,
     project_root: Option<&str>,
+    workspace_files: &[String],
+    active_diffs: &[DiffFile],
+    session_changes_collapsed: bool,
     research_source_count: usize,
     report_cta_turn_id: Option<&str>,
+    session_changes_turn_id: Option<&str>,
+    expanded_resolved_approvals: &std::collections::HashSet<String>,
+    expanded_submitted_ask_users: &std::collections::HashSet<String>,
+    anchored_interactions: &std::collections::HashMap<String, TimelineItem>,
+    search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let item_id = match &item {
         TimelineItem::UserMessage { id, .. }
@@ -1271,8 +1527,11 @@ fn render_timeline_item(
             room_config,
             project_root,
             &timestamp,
+            search_ctx,
             palette,
             locale,
+            window,
+            cx,
         )
         .into_any_element(),
         TimelineItem::SessionHandoff {
@@ -1320,35 +1579,70 @@ fn render_timeline_item(
             tokens_out,
             cached_tokens,
             cost_usd,
-        } => render_assistant_turn(
-            app_state,
-            &id,
-            &model_id,
-            agent_backend,
-            participant.as_ref(),
-            task_worktree_id.as_deref(),
-            active_thread_id,
-            room_config,
-            thinking,
-            work_log,
-            work_log_collapsed,
-            &markdown,
-            segments,
-            project_root,
-            is_streaming,
-            awaiting_action,
-            duration_ms,
-            tokens_in,
-            tokens_out,
-            cached_tokens,
-            cost_usd,
-            research_source_count,
-            report_cta_turn_id == Some(id.as_str()),
-            highlighter,
-            palette,
-            locale,
-        )
-        .into_any_element(),
+        } => {
+            let session_changes_card = if !is_streaming
+                && session_changes_turn_id == Some(id.as_str())
+            {
+                let entries = file_changes_card::collect_session_changed_files(
+                    active_diffs,
+                    &work_log,
+                    project_root,
+                );
+                (!entries.is_empty()).then(|| {
+                    file_changes_card::render_session_file_changes_card(
+                        app_state,
+                        &id,
+                        active_thread_id,
+                        entries,
+                        session_changes_collapsed,
+                        palette,
+                        locale,
+                    )
+                })
+            } else {
+                None
+            };
+            let anchored_view = turns::AnchoredInteractionsView {
+                items: anchored_interactions,
+                expanded_resolved_approvals,
+                expanded_submitted_ask_users,
+            };
+            render_assistant_turn(
+                app_state,
+                &id,
+                &model_id,
+                agent_backend,
+                participant.as_ref(),
+                task_worktree_id.as_deref(),
+                active_thread_id,
+                room_config,
+                thinking,
+                work_log,
+                work_log_collapsed,
+                &markdown,
+                segments,
+                project_root,
+                workspace_files,
+                session_changes_card,
+                &anchored_view,
+                is_streaming,
+                awaiting_action,
+                duration_ms,
+                tokens_in,
+                tokens_out,
+                cached_tokens,
+                cost_usd,
+                research_source_count,
+                report_cta_turn_id == Some(id.as_str()),
+                search_ctx,
+                highlighter,
+                palette,
+                locale,
+                window,
+                cx,
+            )
+            .into_any_element()
+        }
         TimelineItem::CheckpointMarker {
             id,
             turn_index,
@@ -1379,25 +1673,32 @@ fn render_timeline_item(
             reason,
             resolution,
             participant,
-        } => render_approval_card_item(
-            app_state,
-            &id,
-            tier,
-            &tool_name,
-            &target,
-            &preview,
-            &reason,
-            resolution,
-            participant.as_ref(),
-            palette,
-            locale,
-        )
-        .into_any_element(),
+        } => {
+            let store = &app_state.read(cx).store;
+            render_approval_card_item(
+                app_state,
+                &id,
+                tier,
+                &tool_name,
+                &target,
+                &preview,
+                &reason,
+                resolution,
+                participant.as_ref(),
+                store.supports_session_approval(&id),
+                store.supports_session_all_approval(&id),
+                expanded_resolved_approvals.contains(&id),
+                palette,
+                locale,
+            )
+            .into_any_element()
+        }
         TimelineItem::AskUserCard {
             id,
             question,
             options,
             selected_ids,
+            multi_select,
             submitted,
             participant,
             ..
@@ -1407,12 +1708,13 @@ fn render_timeline_item(
             &question,
             &options,
             &selected_ids,
+            multi_select,
             submitted,
             participant.as_ref(),
+            expanded_submitted_ask_users.contains(&id),
             palette,
             locale,
-        )
-        .into_any_element(),
+        ),
         TimelineItem::ProposedPlanCard {
             id,
             title,

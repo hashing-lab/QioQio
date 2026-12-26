@@ -1,5 +1,5 @@
 use qioqio_daemon::local_session::{
-    LocalApproval, LocalSessionAction, LocalSessionOutput, LocalSessionStatus,
+    LocalApproval, LocalBackgroundJob, LocalSessionAction, LocalSessionOutput, LocalSessionStatus,
 };
 
 use super::*;
@@ -14,6 +14,62 @@ impl DesktopStore {
         self.active_thread_id
             .as_ref()
             .and_then(|id| self.local_session_status.get(id))
+    }
+
+    pub fn active_background_jobs(&self) -> &[LocalBackgroundJob] {
+        self.active_thread_id
+            .as_ref()
+            .and_then(|id| self.local_background_jobs.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn background_job_output(
+        &self,
+        thread_id: &str,
+        job_id: &str,
+    ) -> Option<&BackgroundJobOutputCache> {
+        self.background_job_outputs
+            .get(&(thread_id.to_owned(), job_id.to_owned()))
+    }
+
+    pub fn can_control_background_job(&self, thread_id: &str) -> bool {
+        self.local_sessions
+            .get(thread_id)
+            .is_some_and(|handle| handle.is_turn)
+    }
+
+    pub fn request_inspect_background_job(
+        &mut self,
+        thread_id: &str,
+        job_id: &str,
+        tail_lines: Option<usize>,
+    ) -> bool {
+        let Some(handle) = self.local_sessions.get(thread_id) else {
+            return false;
+        };
+        if !handle.inspect_background_job(job_id.to_owned(), tail_lines) {
+            return false;
+        }
+        let key = (thread_id.to_owned(), job_id.to_owned());
+        let entry = self.background_job_outputs.entry(key).or_default();
+        entry.loading = true;
+        entry.error = None;
+        true
+    }
+
+    pub fn request_kill_background_job(&mut self, thread_id: &str, job_id: &str) -> bool {
+        let Some(handle) = self.local_sessions.get(thread_id) else {
+            return false;
+        };
+        if !handle.kill_background_job(job_id.to_owned()) {
+            return false;
+        }
+        let key = (thread_id.to_owned(), job_id.to_owned());
+        let entry = self.background_job_outputs.entry(key).or_default();
+        entry.loading = true;
+        entry.error = None;
+        true
     }
 
     pub(super) fn apply_local_session_output(
@@ -54,6 +110,35 @@ impl DesktopStore {
             }
             LocalSessionOutput::LocalNotice { message } => {
                 self.push_toast(ToastLevel::Info, message, None);
+            }
+            LocalSessionOutput::LocalBackgroundJobs { jobs } => {
+                for job in &jobs {
+                    let key = (thread_id.to_owned(), job.id.clone());
+                    if let Some(cached) = self.background_job_outputs.get_mut(&key) {
+                        cached.alive = job.alive;
+                    }
+                }
+                self.local_background_jobs.insert(thread_id.to_owned(), jobs);
+            }
+            LocalSessionOutput::LocalBackgroundJobOutput {
+                job_id,
+                output,
+                alive,
+                error,
+            } => {
+                let key = (thread_id.to_owned(), job_id.clone());
+                let entry = self.background_job_outputs.entry(key).or_default();
+                if !output.is_empty() || error.is_none() {
+                    entry.output = output;
+                }
+                entry.alive = alive;
+                entry.error = error;
+                entry.loading = false;
+                if let Some(jobs) = self.local_background_jobs.get_mut(thread_id)
+                    && let Some(job) = jobs.iter_mut().find(|j| j.id == job_id)
+                {
+                    job.alive = alive;
+                }
             }
             LocalSessionOutput::LocalBlackboardMutation { key, .. } => {
                 self.record_blackboard_mutation(thread_id, Some(key));
@@ -215,8 +300,9 @@ impl DesktopStore {
             }
         };
         self.local_approvals
-            .insert(id, (thread_id.to_owned(), approval));
-        if let Some(mid) = member_id {
+            .insert(id.clone(), (thread_id.to_owned(), approval));
+        let member_id_ref = member_id.as_deref();
+        if let Some(mid) = member_id.clone() {
             let view = self
                 .room_member_runtime
                 .entry((thread_id.to_owned(), mid))
@@ -227,10 +313,15 @@ impl DesktopStore {
                 RoomMemberState::WaitingUserInput
             };
         }
-        self.timelines
-            .entry(thread_id.to_owned())
-            .or_default()
-            .push(item);
+        let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
+        super::turn_projection::anchor_interaction_in_active_turn(timeline, member_id_ref, &id);
+        timeline.push(item);
+        super::turn_projection::auto_collapse_aged_thinking(
+            timeline,
+            &self.user_toggled_thinking,
+            super::turn_projection::THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+        );
+        let _ = self.db.replace_thread_timeline(thread_id, timeline);
         self.refresh_local_approval_status(thread_id);
         if requires_approval {
             self.approvals_drawer_open = true;
@@ -238,56 +329,106 @@ impl DesktopStore {
     }
 
     pub(super) fn resolve_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
-        let Some((thread_id, approval)) = self.local_approvals.get(card_id) else {
-            return;
-        };
-        let Some(handle) = self.local_sessions.get(thread_id) else {
-            return;
-        };
-        let choice = match decision {
-            ApprovalDecision::AllowOnce => approval.allow_once_choice,
-            ApprovalDecision::Deny => None,
-            ApprovalDecision::AllowSession => {
-                let Some(choice) = approval.allow_session_choice() else {
-                    return;
-                };
-                Some(choice)
+        if let Some((thread_id, approval)) = self.local_approvals.get(card_id).cloned() {
+            let choice = match decision {
+                ApprovalDecision::AllowOnce => approval.allow_once_choice,
+                ApprovalDecision::Deny => None,
+                ApprovalDecision::AllowSession => {
+                    let Some(choice) = approval.allow_session_choice() else {
+                        return;
+                    };
+                    Some(choice)
+                }
+                ApprovalDecision::AllowSessionAll => {
+                    let Some(choice) = approval.allow_session_all_choice() else {
+                        return;
+                    };
+                    Some(choice)
+                }
+            };
+            if let Some(handle) = self.local_sessions.get(&thread_id) {
+                let _ = handle.resolve(card_id, choice);
             }
-        };
-        if handle.resolve(card_id, choice) {
             self.close_local_approval(card_id, decision);
+            return;
+        }
+        // Fallback for orphaned local/room approval cards restored after a restart or closed turn:
+        // settle the card in-place and persist so it never remains stuck above the composer.
+        let mut resolved_thread: Option<ThreadId> = None;
+        for (tid, items) in &mut self.timelines {
+            let mut changed = false;
+            for item in items.iter_mut().filter(|item| item.id() == card_id) {
+                if let TimelineItem::ApprovalCard { resolution, .. } = item
+                    && resolution.is_none()
+                {
+                    *resolution = Some(decision);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.db.replace_thread_timeline(tid, items);
+                resolved_thread = Some(tid.clone());
+                break;
+            }
+        }
+        if let Some(tid) = resolved_thread {
+            self.refresh_local_approval_status(&tid);
         }
     }
 
     pub fn supports_session_approval(&self, card_id: &str) -> bool {
         self.local_approvals.get(card_id).map_or(
-            !card_id.starts_with("local-hitl-"),
+            !card_id.starts_with("local-hitl-") && !card_id.starts_with("room-hitl-"),
             |(_, approval)| approval.allow_session_choice().is_some(),
         )
     }
 
+    pub fn supports_session_all_approval(&self, card_id: &str) -> bool {
+        self.local_approvals
+            .get(card_id)
+            .is_some_and(|(_, approval)| approval.allow_session_all_choice().is_some())
+    }
+
     pub(super) fn submit_local_answer(&mut self, card_id: &str) {
-        let Some((thread_id, _)) = self.local_approvals.get(card_id) else {
-            return;
-        };
-        let choice = self.timelines.get(thread_id).and_then(|items| {
-            items.iter().find_map(|item| {
-                if let TimelineItem::AskUserCard {
-                    id, selected_ids, ..
-                } = item
-                    && id == card_id
-                {
-                    return selected_ids.first().and_then(|id| id.parse().ok());
-                }
-                None
-            })
-        });
-        if self
-            .local_sessions
-            .get(thread_id)
-            .is_some_and(|handle| handle.resolve(card_id, choice))
-        {
+        if let Some((thread_id, _)) = self.local_approvals.get(card_id).cloned() {
+            let choice = self.timelines.get(&thread_id).and_then(|items| {
+                items.iter().find_map(|item| {
+                    if let TimelineItem::AskUserCard {
+                        id, selected_ids, ..
+                    } = item
+                        && id == card_id
+                    {
+                        return selected_ids.first().and_then(|id| id.parse().ok());
+                    }
+                    None
+                })
+            });
+            if let Some(handle) = self.local_sessions.get(&thread_id) {
+                let _ = handle.resolve(card_id, choice);
+            }
             self.close_local_approval(card_id, ApprovalDecision::AllowOnce);
+            return;
+        }
+        // Fallback for orphaned AskUser cards restored after restart or closed turn.
+        let mut resolved_thread: Option<ThreadId> = None;
+        for (tid, items) in &mut self.timelines {
+            let mut changed = false;
+            for item in items.iter_mut().filter(|item| item.id() == card_id) {
+                if let TimelineItem::AskUserCard { submitted, .. } = item
+                    && !*submitted
+                {
+                    *submitted = true;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self.db.replace_thread_timeline(tid, items);
+                resolved_thread = Some(tid.clone());
+                break;
+            }
+        }
+        if let Some(tid) = resolved_thread {
+            self.refresh_local_approval_status(&tid);
         }
     }
 
@@ -303,6 +444,7 @@ impl DesktopStore {
                     _ => (),
                 }
             }
+            let _ = self.db.replace_thread_timeline(&thread_id, items);
         }
         if let Some(mid) = approval.member_id {
             let mut remaining_state: Option<RoomMemberState> = None;
@@ -374,6 +516,17 @@ impl DesktopStore {
             return;
         };
         self.disconnect_children(thread_id, operation_id);
+        if let Some(jobs) = self.local_background_jobs.get_mut(thread_id) {
+            for job in jobs.iter_mut() {
+                job.alive = false;
+            }
+        }
+        for ((owner, _), cache) in &mut self.background_job_outputs {
+            if owner == thread_id {
+                cache.alive = false;
+                cache.loading = false;
+            }
+        }
         self.local_sessions.remove(thread_id);
         let pending: Vec<_> = self
             .local_approvals
@@ -495,6 +648,20 @@ impl AppState {
             .materialize_thread_module_overlay(&thread_id)
             .into_iter()
             .collect();
+        let mut extra_env = self.store.live_turn_env_overrides.clone();
+        if !extra_env.iter().any(|(k, _)| k == "QIOQIO_LANG") {
+            extra_env.push((
+                "QIOQIO_LANG".to_owned(),
+                self.store.active_locale().tag().to_owned(),
+            ));
+        }
+        if !extra_env
+            .iter()
+            .any(|(k, _)| k == "QIOQIO_SCENARIO_CAPABILITIES_JSON")
+            && let Some(json) = self.store.config.scenario_capabilities_env_json()
+        {
+            extra_env.push(("QIOQIO_SCENARIO_CAPABILITIES_JSON".to_owned(), json));
+        }
         let req = LiveTurnRequest {
             harness_bin,
             workdir,
@@ -510,7 +677,7 @@ impl AppState {
             profile_overlays,
             mock_script: None,
             adaptive_plugins: false,
-            extra_env: self.store.live_turn_env_overrides.clone(),
+            extra_env,
         };
         let (handle, mut events) =
             spawn_local_harness_action(&self.store.runtime, req, mode, action);

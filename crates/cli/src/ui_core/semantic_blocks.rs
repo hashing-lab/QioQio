@@ -210,11 +210,80 @@ pub fn concise_tool_title(tool_name: &str, args: &serde_json::Value) -> String {
     }
 }
 
+/// Extracts a non-empty command, path, URL, or title from generic/ACP approval arguments
+/// (`{"title", "tool_kind", "locations", "raw_input": { ... }}`).
+fn extract_nested_tool_target(args: &serde_json::Value) -> String {
+    let first_non_empty = |obj: &serde_json::Value, keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            obj.get(*key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    };
+
+    const DIRECT_KEYS: &[&str] = &[
+        "command",
+        "cmd",
+        "CommandLine",
+        "path",
+        "Path",
+        "file_path",
+        "AbsolutePath",
+        "TargetFile",
+        "url",
+        "Url",
+        "query",
+        "Query",
+        "pattern",
+    ];
+    if let Some(found) = first_non_empty(args, DIRECT_KEYS) {
+        return found;
+    }
+    if let Some(raw_input) = args.get("raw_input") {
+        if let Some(found) = first_non_empty(raw_input, DIRECT_KEYS) {
+            return found;
+        }
+        if let Some(s) = raw_input.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_owned();
+        }
+    }
+    if let Some(locations) = args.get("locations").and_then(serde_json::Value::as_array) {
+        for loc in locations {
+            if let Some(s) = loc.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return s.to_owned();
+            }
+            if let Some(s) = loc
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return s.to_owned();
+            }
+        }
+    }
+    args.get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default()
+}
+
 /// One-line summary of what a tool call targets, used in approval prompts.
 pub fn summarize_tool_target(tool_name: &str, args: &serde_json::Value) -> String {
     let arg_str = |key: &str| args.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
     match tool_name {
-        "bash_pty" | "sandbox_bypass" => arg_str("command").to_owned(),
+        "bash_pty" | "sandbox_bypass" => {
+            let cmd = arg_str("command");
+            if !cmd.is_empty() {
+                cmd.to_owned()
+            } else {
+                extract_nested_tool_target(args)
+            }
+        }
         "switch_scenario" => {
             let from = arg_str("from");
             let to = arg_str("scenario");
@@ -249,7 +318,7 @@ pub fn summarize_tool_target(tool_name: &str, args: &serde_json::Value) -> Strin
         "apply_patch" => first_patch_file(arg_str("patch"))
             .map(|f| format!("patch {f}"))
             .unwrap_or_default(),
-        _ => arg_str("path").to_owned(),
+        _ => extract_nested_tool_target(args),
     }
 }
 
@@ -270,8 +339,20 @@ pub fn session_scope_label(tool_name: &str) -> String {
 /// second-confirm); everything else is `Standard`.
 pub fn classify_approval_tier(tool_name: &str, args: &serde_json::Value) -> ApprovalTier {
     let arg_str = |key: &str| args.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
-    if matches!(tool_name, "bash_pty" | "sandbox_bypass") {
-        let cmd = arg_str("command");
+    let is_exec_tool = matches!(tool_name, "bash_pty" | "sandbox_bypass" | "run_command")
+        || args
+            .get("tool_kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("execute"));
+    if is_exec_tool {
+        let cmd = {
+            let direct = arg_str("command");
+            if !direct.is_empty() {
+                direct.to_owned()
+            } else {
+                extract_nested_tool_target(args)
+            }
+        };
         const HIGH_RISK_PATTERNS: &[&str] = &[
             "rm -rf", "rm -fr", "sudo ", "mkfs", "dd if=", "shutdown", "reboot",
             "git push --force", "git push -f", "chmod -R 777", "curl | sh", "drop table",
@@ -299,7 +380,6 @@ pub(crate) fn classify_hitl_approval(
 ) -> ApprovalTier {
     if request.arguments.get("downgrade").and_then(serde_json::Value::as_bool) == Some(true)
         || request.reason.starts_with("High-risk action")
-        || request.reason.starts_with("protect_existing_tests:")
         || request.tool_name == "sandbox_bypass"
     {
         ApprovalTier::HighRisk
@@ -887,6 +967,47 @@ mod tests {
         assert_eq!(
             concise_tool_title("web_fetch", &json!({"url": "https://example.com/docs"})),
             "Fetch https://example.com/docs"
+        );
+    }
+
+    #[test]
+    fn summarize_and_classify_acp_run_command_approvals() {
+        let acp_curl = json!({
+            "title": "curl -sS https://example.com/api",
+            "tool_kind": "execute",
+            "locations": [],
+            "raw_input": {
+                "CommandLine": "curl -sS https://example.com/api | head -c 100"
+            }
+        });
+        assert_eq!(
+            summarize_tool_target("run_command", &acp_curl),
+            "curl -sS https://example.com/api | head -c 100"
+        );
+        assert_eq!(
+            classify_approval_tier("run_command", &acp_curl),
+            ApprovalTier::Standard
+        );
+
+        let acp_title_fallback = json!({
+            "title": "git status -sb",
+            "tool_kind": "execute",
+            "locations": [],
+            "raw_input": null
+        });
+        assert_eq!(
+            summarize_tool_target("run_command", &acp_title_fallback),
+            "git status -sb"
+        );
+
+        let acp_destructive = json!({
+            "title": "rm -rf /tmp/demo",
+            "tool_kind": "execute",
+            "raw_input": { "CommandLine": "rm -rf /tmp/demo" }
+        });
+        assert_eq!(
+            classify_approval_tier("run_command", &acp_destructive),
+            ApprovalTier::HighRisk
         );
     }
 }

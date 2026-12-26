@@ -315,12 +315,21 @@ impl RoomShared {
                         .options
                         .first()
                         .is_some_and(|option| option == "1) Allow once");
+                let read_scope = qioqio_plugins::m10_safety_guard::parse_read_scope_approval_question(
+                    &request.question,
+                )
+                .filter(|_| {
+                    request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "1) Allow once")
+                });
                 let high_risk_confirmation = request.high_risk
                     && request
                         .options
                         .first()
                         .is_some_and(|option| option == "y) Confirm Allow");
-                if auto && sandbox && !request.high_risk {
+                if auto && !request.high_risk && (sandbox || read_scope.is_some()) {
                     let _ = reply.send(AskUserResponse {
                         answered: true,
                         answer: request.options[0].clone(),
@@ -330,14 +339,24 @@ impl RoomShared {
                 let default_choice = request.default_option.as_ref().and_then(|default| {
                     request.options.iter().position(|option| option == default)
                 });
-                let is_approval = sandbox || high_risk_confirmation;
+                let is_approval = sandbox || read_scope.is_some() || high_risk_confirmation;
+                let (tool, target, active_tool) = if let Some((read_tool, read_target)) = read_scope {
+                    (
+                        Some(read_tool.clone()),
+                        Some(self.redactor.redact_str(&read_target)),
+                        Some(read_tool),
+                    )
+                } else {
+                    let t = is_approval.then(|| "sandbox".to_owned());
+                    (t.clone(), None, t)
+                };
                 (
                     LocalApproval {
                         id,
                         high_risk: request.high_risk,
-                        tool: is_approval.then(|| "sandbox".to_owned()),
+                        tool,
                         question: self.redactor.redact_str(&request.question),
-                        target: None,
+                        target,
                         options: request
                             .options
                             .iter()
@@ -357,7 +376,7 @@ impl RoomShared {
                     } else {
                         RoomMemberState::WaitingUserInput
                     },
-                    is_approval.then(|| "sandbox".to_owned()),
+                    active_tool,
                 )
             }
         };
@@ -562,7 +581,10 @@ pub(super) async fn serve_room(
                 resolve_pending_approval(&shared.pending_approvals, &request_id, choice);
             }
             LocalSessionInput::RoomClose | LocalSessionInput::Cancel => break,
-            LocalSessionInput::MessageChild { .. } | LocalSessionInput::Steer { .. } => {}
+            LocalSessionInput::MessageChild { .. }
+            | LocalSessionInput::InspectBackgroundJob { .. }
+            | LocalSessionInput::KillBackgroundJob { .. }
+            | LocalSessionInput::Steer { .. } => {}
         }
     }
 

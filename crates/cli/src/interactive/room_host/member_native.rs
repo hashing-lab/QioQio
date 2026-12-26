@@ -53,6 +53,19 @@ impl NativeMemberRuntime {
         self.hitl.close();
         while self.hitl.try_recv().is_ok() {}
         let sid = self.controller.session_id().clone();
+        if let Some(hosted) = self
+            .controller
+            .hosted_scenario_switch
+            .as_ref()
+            .and_then(|sw| sw.hosted_state())
+        {
+            let paths = qioqio_tools::explicit_read_grants::list_session_external_read_paths(&sid);
+            let allow_all =
+                qioqio_tools::explicit_read_grants::is_session_external_reads_all_granted(&sid);
+            if !paths.is_empty() || allow_all {
+                let _ = hosted.save_external_read_grants(paths, allow_all);
+            }
+        }
         let _ = self.controller.shutdown().await;
         qioqio_tools::explicit_read_grants::clear_session_read_grants(&sid);
     }

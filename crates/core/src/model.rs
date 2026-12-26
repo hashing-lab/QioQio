@@ -441,6 +441,11 @@ pub enum LlmStreamChunk {
         name: Option<String>,
         arguments_delta: String,
     },
+    /// Signals that the active streaming attempt was rolled back (e.g. refusal retry
+    /// or cross-model degradation) and a replacement attempt is about to stream cleanly.
+    Reset {
+        reason: String,
+    },
     Done(LlmResponse),
 }
 
@@ -451,6 +456,10 @@ pub type LlmStream = tokio::sync::mpsc::Receiver<CoreResult<LlmStreamChunk>>;
 #[allow(clippy::large_enum_variant)]
 pub enum ModelStreamUpdate {
     Delta(LlmStreamChunk),
+    /// Clears the live preview before a replacement attempt streams under the same request.
+    Reset {
+        reason: String,
+    },
     Discard,
 }
 

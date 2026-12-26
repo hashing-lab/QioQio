@@ -39,6 +39,7 @@ pub(super) struct ActiveToolState {
     pub(super) name: String,
     pub(super) started: std::time::Instant,
     pub(super) streamed_output: String,
+    pub(super) last_emitted_call: Option<(String, serde_json::Value)>,
 }
 
 impl ActiveToolState {
@@ -47,6 +48,7 @@ impl ActiveToolState {
             name,
             started: std::time::Instant::now(),
             streamed_output: String::new(),
+            last_emitted_call: None,
         }
     }
 
@@ -248,49 +250,209 @@ pub(super) fn extract_explicit_model(task: &AgentTask) -> Option<String> {
     }
 }
 
-pub(super) fn resolve_model_config_id(
+pub(super) fn extract_explicit_effort(task: &AgentTask) -> Option<String> {
+    task.metadata
+        .get("reasoning_effort")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .map(str::to_owned)
+}
+
+fn extract_config_option_values(opt: &SessionConfigOption) -> Vec<String> {
+    let raw = serde_json::to_value(opt).unwrap_or_else(|_| json!({}));
+    let mut values = Vec::new();
+    if let Some(options) = raw.get("options").and_then(serde_json::Value::as_array) {
+        for item in options {
+            if let Some(group_items) = item.get("options").and_then(serde_json::Value::as_array) {
+                for choice in group_items {
+                    if let Some(val) = choice.get("value").and_then(serde_json::Value::as_str) {
+                        values.push(val.to_owned());
+                    }
+                }
+            } else if let Some(val) = item.get("value").and_then(serde_json::Value::as_str) {
+                values.push(val.to_owned());
+            }
+        }
+    }
+    values
+}
+
+fn find_model_config(
     config_options: Option<&[SessionConfigOption]>,
-) -> SessionConfigId {
+) -> (SessionConfigId, Vec<String>) {
     if let Some(opts) = config_options {
         if let Some(opt) = opts
             .iter()
             .find(|o| matches!(o.category, Some(SessionConfigOptionCategory::Model)))
         {
-            return opt.id.clone();
+            return (opt.id.clone(), extract_config_option_values(opt));
         }
         if let Some(opt) = opts
             .iter()
             .find(|o| o.id.0.as_ref().eq_ignore_ascii_case("model"))
         {
-            return opt.id.clone();
+            return (opt.id.clone(), extract_config_option_values(opt));
         }
     }
-    SessionConfigId::new("model")
+    (SessionConfigId::new("model"), Vec::new())
 }
 
-/// Applies `session/set_config_option` for the model option, returning `true`
-/// when the agent accepted the value. Failures stay non-fatal: agents without
-/// model negotiation simply keep their default model.
-pub(super) async fn apply_session_model_best_effort(
+fn find_thought_level_config(
+    config_options: Option<&[SessionConfigOption]>,
+) -> Option<(SessionConfigId, Vec<String>)> {
+    let opts = config_options?;
+    if let Some(opt) = opts
+        .iter()
+        .find(|o| matches!(o.category, Some(SessionConfigOptionCategory::ThoughtLevel)))
+    {
+        return Some((opt.id.clone(), extract_config_option_values(opt)));
+    }
+    opts.iter()
+        .find(|o| {
+            let id = o.id.0.as_ref().to_ascii_lowercase();
+            id == "thought_level"
+                || id.contains("effort")
+                || id.contains("reasoning")
+                || id.contains("thinking")
+        })
+        .map(|opt| (opt.id.clone(), extract_config_option_values(opt)))
+}
+
+pub(super) fn resolve_thought_level_value(
+    requested: &str,
+    advertised_values: &[String],
+) -> Option<String> {
+    let norm = requested.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    if advertised_values.is_empty() {
+        return Some(norm);
+    }
+    if let Some(exact) = advertised_values
+        .iter()
+        .find(|v| v.trim().eq_ignore_ascii_case(&norm))
+    {
+        return Some(exact.clone());
+    }
+    let candidates: &[&str] = match norm.as_str() {
+        "max" | "xhigh" | "extra_high" | "extra-high" | "highest" => {
+            &["xhigh", "max", "extra_high", "extra-high", "highest"]
+        }
+        "high" => &["high"],
+        "medium" | "med" => &["medium", "med"],
+        "low" | "minimal" => &["low", "minimal"],
+        "none" | "off" => &["none", "off", "minimal", "low"],
+        _ => &[],
+    };
+    for cand in candidates {
+        if let Some(found) = advertised_values
+            .iter()
+            .find(|v| v.trim().eq_ignore_ascii_case(cand))
+        {
+            return Some(found.clone());
+        }
+    }
+    for cand in candidates {
+        if let Some(found) = advertised_values.iter().find(|v| {
+            let vl = v.trim().to_ascii_lowercase();
+            if *cand == "high" && (vl.contains("xhigh") || vl.contains("extra")) {
+                return false;
+            }
+            vl.contains(cand)
+        }) {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedAcpConfigUpdates {
+    pub(super) model: Option<(SessionConfigId, String)>,
+    pub(super) thought_level: Option<(SessionConfigId, String, String)>,
+}
+
+/// Resolves requested `(model, reasoning_effort)` against the agent's advertised ACP
+/// `configOptions`, handling both direct option IDs (`gemini-4-neon` + `max` -> `xhigh`)
+/// and combined model IDs (`gemini-4-neon-xhigh` -> `gemini-4-neon` + `xhigh`).
+pub(super) fn resolve_session_config_updates(
+    config_options: Option<&[SessionConfigOption]>,
+    explicit_model: Option<&str>,
+    explicit_effort: Option<&str>,
+) -> ResolvedAcpConfigUpdates {
+    let (model_id, model_values) = find_model_config(config_options);
+    let thought_cfg = find_thought_level_config(config_options);
+
+    let mut inferred_effort: Option<String> = None;
+    let resolved_model = explicit_model.map(|raw| {
+        let trimmed = raw.trim();
+        let exact_known = model_values.is_empty()
+            || model_values
+                .iter()
+                .any(|v| v.trim().eq_ignore_ascii_case(trimmed));
+        if !exact_known
+            && let Some((base, suffix)) = trimmed.rsplit_once('-')
+            && let Some(canonical_base) = model_values
+                .iter()
+                .find(|v| v.trim().eq_ignore_ascii_case(base))
+            && let Some((_, ref thought_vals)) = thought_cfg
+            && resolve_thought_level_value(suffix, thought_vals).is_some()
+        {
+            inferred_effort = Some(suffix.to_owned());
+            return (model_id.clone(), canonical_base.clone());
+        }
+        let canonical = model_values
+            .iter()
+            .find(|v| v.trim().eq_ignore_ascii_case(trimmed))
+            .cloned()
+            .unwrap_or_else(|| trimmed.to_owned());
+        (model_id.clone(), canonical)
+    });
+
+    let requested_effort = explicit_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(inferred_effort);
+    let resolved_thought = requested_effort.and_then(|req_eff| {
+        let (cfg_id, thought_vals) = thought_cfg.as_ref()?;
+        let val = resolve_thought_level_value(&req_eff, thought_vals)?;
+        Some((cfg_id.clone(), req_eff, val))
+    });
+
+    ResolvedAcpConfigUpdates {
+        model: resolved_model,
+        thought_level: resolved_thought,
+    }
+}
+
+/// Applies `session/set_config_option` for one ACP config option, returning `true`
+/// when the agent accepted the value. Failures stay non-fatal so agents without
+/// dynamic config negotiation simply keep their defaults.
+pub(super) async fn apply_session_config_option_best_effort(
     cx: &ConnectionTo<Agent>,
     acp_session_id: &AcpSessionId,
     config_id: SessionConfigId,
-    model: &str,
+    value: &str,
 ) -> bool {
+    let config_label = config_id.0.to_string();
     let req = SetSessionConfigOptionRequest::new(
         acp_session_id.clone(),
         config_id,
         SessionConfigOptionValue::ValueId {
-            value: SessionConfigValueId::new(model.to_owned()),
+            value: SessionConfigValueId::new(value.to_owned()),
         },
     );
     match cx.send_request(req).block_task().await {
         Ok(_) => true,
         Err(err) => {
             tracing::debug!(
-                model = %model,
+                config_id = %config_label,
+                value = %value,
                 error = %err,
-                "ACP agent ignored or rejected session/set_config_option(model)"
+                "ACP agent ignored or rejected session/set_config_option"
             );
             false
         }
@@ -446,15 +608,17 @@ pub(super) fn dispatch_session_notification(
                 .filter(|n| !n.trim().is_empty())
                 .or_else(|| (!tc.title.trim().is_empty()).then(|| tc.title.clone()))
                 .unwrap_or_else(|| "acp_tool".to_owned());
-            if let Ok(mut active) = notif_active_tools.lock() {
-                active.insert(call_id_str.clone(), ActiveToolState::new(tool_name.clone()));
-            }
             let args = build_acp_tool_arguments(
                 tc.raw_input.as_ref(),
                 (!tc.title.trim().is_empty()).then_some(tc.title.as_str()),
                 Some(tc.kind),
                 (!tc.locations.is_empty()).then_some(tc.locations.as_slice()),
             );
+            if let Ok(mut active) = notif_active_tools.lock() {
+                let mut state = ActiveToolState::new(tool_name.clone());
+                state.last_emitted_call = Some((tool_name.clone(), args.clone()));
+                active.insert(call_id_str.clone(), state);
+            }
             let _ = notif_tx.send(StreamItem::Event(EventPayload::ToolCall {
                 call_id: ToolCallId::from_string(call_id_str),
                 tool_name,
@@ -488,10 +652,19 @@ pub(super) fn dispatch_session_notification(
                 || tcu.fields.kind.is_some()
                 || tcu.fields.locations.as_ref().is_some_and(|l| !l.is_empty());
             if has_call_meta {
-                let tracked_name = notif_active_tools
+                let (tracked_name, already_emitted_same, already_emitted_any) = notif_active_tools
                     .lock()
                     .ok()
-                    .and_then(|active| active.get(&call_id_str).map(|s| s.name.clone()));
+                    .and_then(|active| {
+                        active.get(&call_id_str).map(|s| {
+                            (
+                                Some(s.name.clone()),
+                                s.last_emitted_call.clone(),
+                                s.last_emitted_call.is_some(),
+                            )
+                        })
+                    })
+                    .unwrap_or((None, None, false));
                 let tool_name = tcu
                     .fields
                     .name
@@ -506,11 +679,26 @@ pub(super) fn dispatch_session_notification(
                     tcu.fields.kind,
                     tcu.fields.locations.as_deref(),
                 );
-                let _ = notif_tx.send(StreamItem::Event(EventPayload::ToolCall {
-                    call_id: ToolCallId::from_string(call_id_str.clone()),
-                    tool_name,
-                    arguments: args,
-                }));
+                let unchanged = already_emitted_same
+                    .as_ref()
+                    .is_some_and(|(prev_name, prev_args)| {
+                        prev_name == &tool_name && prev_args == &args
+                    });
+                let should_emit = !already_emitted_any || (!is_terminal && !unchanged);
+                if should_emit {
+                    if let Ok(mut active) = notif_active_tools.lock() {
+                        let entry = active
+                            .entry(call_id_str.clone())
+                            .or_insert_with(|| ActiveToolState::new(tool_name.clone()));
+                        entry.name = tool_name.clone();
+                        entry.last_emitted_call = Some((tool_name.clone(), args.clone()));
+                    }
+                    let _ = notif_tx.send(StreamItem::Event(EventPayload::ToolCall {
+                        call_id: ToolCallId::from_string(call_id_str.clone()),
+                        tool_name,
+                        arguments: args,
+                    }));
+                }
             }
             if is_terminal || tcu.fields.raw_output.is_some() {
                 let tracked = notif_active_tools
@@ -755,6 +943,7 @@ impl AcpAgentAdapter {
             format!("{}\n\n{}", task.static_system_prefix, task.prompt)
         };
         let explicit_model = extract_explicit_model(task);
+        let explicit_effort = extract_explicit_effort(task);
 
         let inner_slot = Arc::clone(&result_slot);
         let inner_token = task_token.clone();
@@ -894,15 +1083,44 @@ impl AcpAgentAdapter {
                     &cap_exec_id,
                     capability_snapshot(&init_resp, new_sess.config_options.as_deref()),
                 );
-                if let Some(ref model) = explicit_model {
-                    let config_id = resolve_model_config_id(new_sess.config_options.as_deref());
-                    let applied =
-                        apply_session_model_best_effort(&cx, &acp_session_id, config_id, model)
-                            .await;
+                let resolved_cfg = resolve_session_config_updates(
+                    new_sess.config_options.as_deref(),
+                    explicit_model.as_deref(),
+                    explicit_effort.as_deref(),
+                );
+                if let Some((config_id, model)) = resolved_cfg.model {
+                    let applied = apply_session_config_option_best_effort(
+                        &cx,
+                        &acp_session_id,
+                        config_id,
+                        &model,
+                    )
+                    .await;
                     emit_capability_event(
                         &cap_tx,
                         &cap_exec_id,
                         json!({ "type": "set_model", "model": model, "applied": applied }),
+                    );
+                }
+                if let Some((config_id, requested_effort, value)) = resolved_cfg.thought_level {
+                    let config_label = config_id.0.to_string();
+                    let applied = apply_session_config_option_best_effort(
+                        &cx,
+                        &acp_session_id,
+                        config_id,
+                        &value,
+                    )
+                    .await;
+                    emit_capability_event(
+                        &cap_tx,
+                        &cap_exec_id,
+                        json!({
+                            "type": "set_thought_level",
+                            "config_id": config_label,
+                            "effort": requested_effort,
+                            "value": value,
+                            "applied": applied,
+                        }),
                     );
                 }
                 run_prompt_turn(
@@ -1316,5 +1534,167 @@ mod auth_error_tests {
             extract_acp_meta_tool_output(claude_meta.as_object()).as_deref(),
             Some("755 .agents/\n755 .git/")
         );
+    }
+
+    #[test]
+    fn resolve_session_config_updates_maps_model_and_thought_level_and_combined_id() {
+        use agent_client_protocol::v1::schema::SessionConfigOption;
+
+        let options: Vec<SessionConfigOption> = serde_json::from_value(json!([
+            {
+                "type": "select",
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                    { "value": "gemini-4-carbon", "name": "Gemini Carbon" }
+                ]
+            },
+            {
+                "type": "select",
+                "id": "thought_level",
+                "name": "Thinking",
+                "category": "thought_level",
+                "currentValue": "high",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" },
+                    { "value": "xhigh", "name": "Extra High" }
+                ]
+            }
+        ]))
+        .expect("parse config options");
+
+        // Direct model + `max` -> `xhigh`
+        let res = super::resolve_session_config_updates(
+            Some(&options),
+            Some("gemini-4-neon"),
+            Some("max"),
+        );
+        assert_eq!(
+            res.model.as_ref().map(|(id, v)| (id.0.as_ref(), v.as_str())),
+            Some(("model", "gemini-4-neon"))
+        );
+        assert_eq!(
+            res.thought_level
+                .as_ref()
+                .map(|(id, req, val)| (id.0.as_ref(), req.as_str(), val.as_str())),
+            Some(("thought_level", "max", "xhigh"))
+        );
+
+        // `high` must match `high`, never `xhigh`
+        let res_high = super::resolve_session_config_updates(Some(&options), None, Some("high"));
+        assert_eq!(
+            res_high
+                .thought_level
+                .as_ref()
+                .map(|(_, _, val)| val.as_str()),
+            Some("high")
+        );
+
+        // Combined model ID `gemini-4-neon-xhigh` splits cleanly into base model + xhigh
+        let res_combined = super::resolve_session_config_updates(
+            Some(&options),
+            Some("gemini-4-neon-xhigh"),
+            None,
+        );
+        assert_eq!(
+            res_combined.model.as_ref().map(|(_, v)| v.as_str()),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            res_combined
+                .thought_level
+                .as_ref()
+                .map(|(_, _, val)| val.as_str()),
+            Some("xhigh")
+        );
+
+        // Agent without thought_level option skips thought_level negotiation
+        let model_only = &options[..1];
+        let res_no_thought = super::resolve_session_config_updates(
+            Some(model_only),
+            Some("gemini-4-carbon"),
+            Some("max"),
+        );
+        assert_eq!(
+            res_no_thought.model.as_ref().map(|(_, v)| v.as_str()),
+            Some("gemini-4-carbon")
+        );
+        assert!(res_no_thought.thought_level.is_none());
+    }
+
+    #[test]
+    fn dispatch_session_notification_deduplicates_redundant_tool_call_updates() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use agent_client_protocol::v1::schema::SessionNotification;
+        use qioqio_core::EventPayload;
+        use tokio::sync::mpsc;
+
+        use super::super::adapter::StreamItem;
+        use super::{ActiveToolMap, dispatch_session_notification};
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let active: ActiveToolMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let initial: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "title": "Run ls",
+                "kind": "execute",
+                "rawInput": { "command": "ls" }
+            }
+        }))
+        .unwrap();
+        let in_progress_same: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "title": "Run ls",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": { "command": "ls" }
+            }
+        }))
+        .unwrap();
+        let completed_same: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "title": "Run ls",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": { "command": "ls" },
+                "rawOutput": { "stdout": "README.md\n" }
+            }
+        }))
+        .unwrap();
+
+        dispatch_session_notification(initial, &tx, "acp-worker", &active);
+        dispatch_session_notification(in_progress_same, &tx, "acp-worker", &active);
+        dispatch_session_notification(completed_same, &tx, "acp-worker", &active);
+
+        let mut tool_calls = 0usize;
+        let mut tool_results = 0usize;
+        while let Ok(item) = rx.try_recv() {
+            if let StreamItem::Event(payload) = item {
+                match payload {
+                    EventPayload::ToolCall { .. } => tool_calls += 1,
+                    EventPayload::ToolResult { .. } => tool_results += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(tool_calls, 1, "redundant ToolCallUpdate must not duplicate ToolCall");
+        assert_eq!(tool_results, 1, "completed ToolCallUpdate must emit one ToolResult");
     }
 }

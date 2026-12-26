@@ -21,6 +21,31 @@ pub const STRUCTURED_FILE_TOOLS: &[&str] = &[
 ];
 pub const WRITE_FILE_TOOLS: &[&str] = &["write", "edit", "apply_patch"];
 
+/// Question prefix used by M10 when escalating an out-of-workspace read-only
+/// path access to the operator via HITL `ask_user`.
+pub const READ_SCOPE_APPROVAL_PREFIX: &str = "Read access outside workspace: ";
+
+/// Parses an M10 out-of-workspace read approval question formatted by
+/// `SafetyGuardPlugin`, returning `(tool_name, target_path)`.
+pub fn parse_read_scope_approval_question(question: &str) -> Option<(String, String)> {
+    let rest = question.strip_prefix(READ_SCOPE_APPROVAL_PREFIX)?;
+    let rest = rest.strip_prefix('\'')?;
+    let (tool, after_tool) = rest.split_once("' requests read-only access to ")?;
+    let target = after_tool.strip_suffix(". Allow?")?;
+    if tool.is_empty() || target.is_empty() {
+        return None;
+    }
+    Some((tool.to_owned(), target.to_owned()))
+}
+
+/// An ordinary (non-sensitive, non-`docker.sock`) read target that falls outside
+/// the workspace's `allowed_roots` and is not yet covered by a session read grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutOfScopeReadTarget {
+    pub raw: String,
+    pub canonical: PathBuf,
+}
+
 fn clean_patch_header(raw: &str, strip_prefix: usize) -> Option<String> {
     let p = raw.split('\t').next().unwrap_or(raw).trim().trim_matches('"');
     if p.is_empty() || p == "/dev/null" {
@@ -189,9 +214,49 @@ pub fn check_structured_tool_paths_with_options(
     sensitive_globset: &GlobSet,
     enforce_ai_ignore_files: bool,
 ) -> CoreResult<()> {
+    let out_of_scope_reads = inspect_structured_tool_paths_with_options(
+        ctx,
+        tool_ctx,
+        tool_name,
+        args,
+        allowed_paths,
+        writable_paths,
+        allow_work_dir,
+        sensitive_globset,
+        enforce_ai_ignore_files,
+    )?;
+    if let Some(first) = out_of_scope_reads.first() {
+        return Err(CoreError::SafetyViolation(format_harness_policy_block(
+            &format!(
+                "path '{}' (resolved '{}') escapes allowed scope",
+                first.raw,
+                first.canonical.display()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Validates structured file-tool path arguments. Hard security rules (`docker.sock`,
+/// sensitive files, AI-ignore rules, and write-scope boundaries) fail immediately.
+/// Ordinary out-of-workspace read targets that lack an active session grant are
+/// returned in `Ok(vec)` so `SafetyGuardPlugin` can escalate them via HITL instead
+/// of hard-blocking interactive operators.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_structured_tool_paths_with_options(
+    ctx: &PluginContext,
+    tool_ctx: &ToolContext,
+    tool_name: &str,
+    args: &Value,
+    allowed_paths: &[PathBuf],
+    writable_paths: Option<&[PathBuf]>,
+    allow_work_dir: bool,
+    sensitive_globset: &GlobSet,
+    enforce_ai_ignore_files: bool,
+) -> CoreResult<Vec<OutOfScopeReadTarget>> {
     let candidates = extract_structured_tool_paths(tool_name, args);
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let canon_work_dir = canonicalize_with_nonexistent_tail(&tool_ctx.work_dir).ok();
     let canon_ws_root = canonicalize_with_nonexistent_tail(&ctx.workspace_root).ok();
@@ -215,6 +280,7 @@ pub fn check_structured_tool_paths_with_options(
         AiIgnoreRules::default()
     };
 
+    let mut out_of_scope_reads = Vec::new();
     for raw in &candidates {
         if raw.to_ascii_lowercase().contains("docker.sock") {
             return Err(CoreError::SafetyViolation(format_harness_policy_block(
@@ -264,20 +330,6 @@ pub fn check_structured_tool_paths_with_options(
                 &format!("access to sensitive file '{raw}' is forbidden"),
             )));
         }
-        let approved_write = is_write
-            && (qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon)
-                || qioqio_tools::approved_write_scope::is_session_writable_root_granted(
-                    &ctx.session_id,
-                    &canon,
-                ));
-        if !approved_write && !allowed_roots.iter().any(|r| canon.starts_with(r)) {
-            return Err(CoreError::SafetyViolation(format_harness_policy_block(
-                &format!(
-                    "path '{raw}' (resolved '{}') escapes allowed scope",
-                    canon.display()
-                ),
-            )));
-        }
         if is_path_ai_ignored(
             &ai_ignore,
             &canon,
@@ -289,14 +341,45 @@ pub fn check_structured_tool_paths_with_options(
                 &format!("access to AI-ignored path '{raw}' is forbidden"),
             )));
         }
-        if is_write && !approved_write
-            && let Some(ref w_roots) = writable_roots
-            && !w_roots.iter().any(|r| canon.starts_with(r))
+        let approved_write = is_write
+            && (qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon)
+                || qioqio_tools::approved_write_scope::is_session_writable_root_granted(
+                    &ctx.session_id,
+                    &canon,
+                ));
+        let in_allowed_roots = allowed_roots.iter().any(|r| canon.starts_with(r));
+        if is_write {
+            if !approved_write && !in_allowed_roots {
+                return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                    &format!(
+                        "path '{raw}' (resolved '{}') escapes allowed scope",
+                        canon.display()
+                    ),
+                )));
+            }
+            if !approved_write
+                && let Some(ref w_roots) = writable_roots
+                && !w_roots.iter().any(|r| canon.starts_with(r))
+            {
+                return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                    &format!("write target '{raw}' outside writable_paths"),
+                )));
+            }
+        } else if !in_allowed_roots
+            && !qioqio_tools::explicit_read_grants::is_external_read_scope_allowed(
+                &ctx.session_id,
+                &canon,
+            )
+            && !qioqio_tools::explicit_read_grants::is_external_read_scope_allowed(
+                &ctx.session_id,
+                &norm,
+            )
         {
-            return Err(CoreError::SafetyViolation(format_harness_policy_block(
-                &format!("write target '{raw}' outside writable_paths"),
-            )));
+            out_of_scope_reads.push(OutOfScopeReadTarget {
+                raw: raw.clone(),
+                canonical: canon,
+            });
         }
     }
-    Ok(())
+    Ok(out_of_scope_reads)
 }

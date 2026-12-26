@@ -133,6 +133,22 @@ impl LiveTurnHandle {
         }).is_ok()
     }
 
+    pub(crate) fn inspect_background_job(&self, job_id: String, tail_lines: Option<usize>) -> bool {
+        self.is_turn
+            && self
+                .input
+                .send(LocalSessionInput::InspectBackgroundJob { job_id, tail_lines })
+                .is_ok()
+    }
+
+    pub(crate) fn kill_background_job(&self, job_id: String) -> bool {
+        self.is_turn
+            && self
+                .input
+                .send(LocalSessionInput::KillBackgroundJob { job_id })
+                .is_ok()
+    }
+
     pub fn cancel(&self) {
         let cmd = if self.is_room {
             LocalSessionInput::RoomClose

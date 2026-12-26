@@ -302,6 +302,67 @@ fn qa_timeline_error_card_actions(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn qa_timeline_error_retry_continues_without_duplicate_user_bubble(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let qa = QaCase::start("qa_timeline_error_retry_continues_without_duplicate_user_bubble");
+    let ui = UiDriver::launch_with_preset(cx, PresetId::ErrorRateLimitRecovery);
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    let id = active_error_id(&ui, cx);
+
+    let users_before = ui.store_read(cx, |s| {
+        s.active_timeline()
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
+            .count()
+    });
+    let turns_before = ui.store_read(cx, |s| {
+        s.active_timeline()
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::AssistantTurn { .. }))
+            .count()
+    });
+
+    ensure_visible(
+        &ui,
+        cx,
+        eid(format!("err-retry-{id}")),
+        &format!("err-retry-{id}"),
+        "error retry button",
+    );
+    ui.click(cx, eid(format!("err-retry-{id}")));
+
+    let (users_after, turns_after, banner_dismissed) = ui.store_read(cx, |s| {
+        let items = s.active_timeline();
+        let u = items
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
+            .count();
+        let t = items
+            .iter()
+            .filter(|i| matches!(i, TimelineItem::AssistantTurn { .. }))
+            .count();
+        let d = items.iter().find_map(|i| match i {
+            TimelineItem::ErrorBanner { id: bid, dismissed, .. } if bid == &id => Some(*dismissed),
+            _ => None,
+        });
+        (u, t, d)
+    });
+    assert_eq!(
+        users_after, users_before,
+        "clicking Retry must NOT duplicate the user message bubble"
+    );
+    assert_eq!(
+        turns_after,
+        turns_before + 1,
+        "clicking Retry must append a continuation AssistantTurn"
+    );
+    assert_eq!(banner_dismissed, Some(true));
+    ui.assert_absent(cx, eid(format!("err-retry-{id}")));
+    qa.pass();
+}
+
+#[gpui_kit::test]
 fn qa_timeline_approval_banner_allow_once_deny(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_timeline_approval_banner_allow_once_deny");
     let ui = UiDriver::launch_with_preset(cx, PresetId::PendingStandardApproval);
@@ -432,6 +493,162 @@ fn qa_timeline_askuser_options_and_submit(cx: &mut gpui_kit::TestAppContext) {
     });
     assert_eq!(submitted, Some(true), "submit must mark the card answered");
     ui.assert_absent(cx, eid(format!("ask-submit-{id}")));
+    // Submitted AskUserCard must collapse into a compact 1-line expandable row (<= 48px).
+    let b_collapsed = ui.bounds(cx, eid(format!("ask-submitted-{id}")));
+    assert!(
+        f32::from(b_collapsed.size.height) <= 48.0,
+        "submitted AskUserCard should collapse to a compact row, got h={:.1}",
+        f32::from(b_collapsed.size.height),
+    );
+    ui.assert_absent(cx, eid(format!("ask-question-{id}")));
+    ui.click(cx, eid(format!("ask-submitted-toggle-{id}")));
+    ui.render(cx);
+    assert!(
+        ui.exists(cx, eid(format!("ask-question-{id}"))),
+        "clicking collapsed answered row must expand full question and options"
+    );
+    ui.click(cx, eid(format!("ask-submitted-toggle-{id}")));
+    ui.render(cx);
+    ui.assert_absent(cx, eid(format!("ask-question-{id}")));
+
+    // Long-question AskUserCard in pending-dock: must wrap within dock width (no right overflow),
+    // render compact option rows (no blank description line), and keep Submit fully unclipped.
+    let long_id = "ask-long-overflow-check".to_owned();
+    ui.store_update(cx, |s| {
+        if let Some(tid) = s.active_thread_id.clone() {
+            s.timelines.entry(tid).or_default().push(TimelineItem::AskUserCard {
+                id: long_id.clone(),
+                question: "Both reads of /data/evm-bridge-audit/reports/kinto.md and /data/evm-bridge-audit/reports/wave4a_verification.md were blocked by the harness sandbox guardrail (path escapes allowed workspace scope). How would you like to proceed?".to_owned(),
+                options: vec![
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "0".into(),
+                        label: "Copy the two report files into the workspace, then I'll read them in-scope".into(),
+                        description: String::new(),
+                    },
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "1".into(),
+                        label: "Operator grants read scope for /data/evm-bridge-audit/reports/".into(),
+                        description: String::new(),
+                    },
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "2".into(),
+                        label: "I'll paste the KINTO-H01 section directly in chat".into(),
+                        description: String::new(),
+                    },
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "3".into(),
+                        label: "Proceed using only the in-scope audit_0xEE030... (ButterRouterV3) material instead".into(),
+                        description: String::new(),
+                    },
+                ],
+                multi_select: false,
+                selected_ids: vec!["0".into()],
+                custom_note: String::new(),
+                submitted: false,
+                participant: None,
+            });
+        }
+    });
+    ui.render(cx);
+    let b_dock = ui.bounds(cx, "pending-dock");
+    let b_q = ui.bounds(cx, eid(format!("ask-question-{long_id}")));
+    let b_opt0 = ui.bounds(cx, eid(format!("ask-{long_id}-0")));
+    let b_opt2 = ui.bounds(cx, eid(format!("ask-{long_id}-2")));
+    let b_sub = ui.bounds(cx, eid(format!("ask-submit-{long_id}")));
+    assert!(
+        f32::from(b_q.right()) <= f32::from(b_dock.right()) - 4.0,
+        "AskUser question overflowed pending-dock right edge: q_right={:.1} dock_right={:.1}",
+        f32::from(b_q.right()),
+        f32::from(b_dock.right()),
+    );
+    assert!(
+        f32::from(b_opt0.right()) <= f32::from(b_dock.right()) - 4.0,
+        "AskUser option row overflowed pending-dock right edge: opt_right={:.1} dock_right={:.1}",
+        f32::from(b_opt0.right()),
+        f32::from(b_dock.right()),
+    );
+    assert!(
+        f32::from(b_opt2.size.height) <= 44.0,
+        "Single-line option with empty description must stay compact (no dead gap): h={:.1}",
+        f32::from(b_opt2.size.height),
+    );
+    assert!(
+        f32::from(b_sub.bottom()) <= f32::from(b_dock.bottom()) - 4.0,
+        "Submit button clipped at pending-dock bottom: sub_bottom={:.1} dock_bottom={:.1}",
+        f32::from(b_sub.bottom()),
+        f32::from(b_dock.bottom()),
+    );
+
+    // Submit the long AskUserCard so pending-dock clears, then verify chronological in-place
+    // anchoring: a mid-turn ApprovalCard renders between Step 1 and Step 2 once decided, NEVER
+    // remaining docked above the composer or trailing after Step 2.
+    ui.click(cx, eid(format!("ask-submit-{long_id}")));
+    ui.render(cx);
+    ui.assert_absent(cx, "pending-dock");
+
+    let mid_turn_id = "turn-anchor-geom".to_owned();
+    let mid_appr_id = "local-hitl-anchor-geom".to_owned();
+    ui.store_update(cx, |s| {
+        if let Some(tid) = s.active_thread_id.clone() {
+            let tl = s.timelines.entry(tid).or_default();
+            tl.push(TimelineItem::AssistantTurn {
+                id: mid_turn_id.clone(),
+                model_id: "glm-5.4".to_owned(),
+                agent_backend: None,
+                participant: None,
+                task_worktree_id: None,
+                thinking: None,
+                work_log: Vec::new(),
+                work_log_collapsed: false,
+                markdown: "Before approval paragraph.\n\nAfter approval continuation paragraph.".to_owned(),
+                segments: vec![
+                    qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-before".to_owned(),
+                        text: "Before approval paragraph.".to_owned(),
+                    },
+                    qioqio_desktop::domain::TurnSegment::Interaction {
+                        item_id: mid_appr_id.clone(),
+                    },
+                    qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-after".to_owned(),
+                        text: "After approval continuation paragraph.".to_owned(),
+                    },
+                ],
+                is_streaming: false,
+                duration_ms: 420,
+                tokens_in: 100,
+                tokens_out: 40,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            });
+            tl.push(TimelineItem::ApprovalCard {
+                id: mid_appr_id.clone(),
+                tier: qioqio_desktop::domain::ApprovalTier::Standard,
+                tool_name: "read".to_owned(),
+                target: "/data/evm-bridge-audit/reports/kinto.md".to_owned(),
+                preview: String::new(),
+                reason: "Read access outside workspace: 'read' requests read-only access to /data/evm-bridge-audit/reports/kinto.md. Allow?".to_owned(),
+                resolution: None,
+                participant: None,
+            });
+        }
+    });
+    ui.render(cx);
+    assert!(ui.exists(cx, "pending-dock"), "unresolved approval should dock while pending");
+    ui.click(cx, eid(format!("appr-once-{mid_appr_id}")));
+    ui.render(cx);
+    ui.assert_absent(cx, "pending-dock");
+    let b_resolved_mid = ui.bounds(cx, eid(format!("appr-resolved-{mid_appr_id}")));
+    let b_turn_mid = ui.bounds(cx, eid(format!("asst-{mid_turn_id}")));
+    assert!(
+        f32::from(b_resolved_mid.top()) >= f32::from(b_turn_mid.top())
+            && f32::from(b_resolved_mid.bottom()) < f32::from(b_turn_mid.bottom()) - 12.0,
+        "resolved mid-turn approval must sit inside the AssistantTurn above trailing continuation text: appr=({:.1}..{:.1}) turn=({:.1}..{:.1})",
+        f32::from(b_resolved_mid.top()),
+        f32::from(b_resolved_mid.bottom()),
+        f32::from(b_turn_mid.top()),
+        f32::from(b_turn_mid.bottom()),
+    );
     qa.pass();
 }
 
@@ -777,11 +994,35 @@ fn qa_timeline_jump_keeps_checkpoint_actions_clear_in_narrow_chinese_view(
     ui.store_update(cx, |s| s.timeline_scrolled_up = true);
     let jump = ui.find(cx, "tl-scroll-bottom");
     assert_eq!(jump.label(), Some("回到底部"));
+    let jump_bounds = jump.bounds();
+    assert!(
+        jump_bounds.size.width >= px(34.0) && jump_bounds.size.height >= px(34.0),
+        "scroll-to-bottom button must be comfortably sized, got {jump_bounds:?}"
+    );
+    let composer_bounds = ui.bounds(cx, "cmp-unified-tray");
+    let jump_cx = f32::from(jump_bounds.left() + jump_bounds.size.width * 0.5);
+    let composer_cx = f32::from(composer_bounds.left() + composer_bounds.size.width * 0.5);
+    assert!(
+        (jump_cx - composer_cx).abs() <= 2.0,
+        "scroll-to-bottom button must stay horizontally centered above the composer (jump_cx={jump_cx}, composer_cx={composer_cx})"
+    );
+    assert!(
+        jump_bounds.bottom() <= composer_bounds.top()
+            && (composer_bounds.top() - jump_bounds.bottom()) <= px(24.0),
+        "scroll-to-bottom button must sit cleanly above the composer: jump={jump_bounds:?} composer={composer_bounds:?}"
+    );
     for (id, original) in [changes, restore].into_iter().zip(before) {
         ui.assert_visible(cx, id);
         let action = ui.bounds(cx, id);
         assert_eq!(action, original, "{id} moved when the button appeared");
-        assert!(action.right() <= jump.bounds().left(), "{id} overlaps jump: {action:?} vs {:?}", jump.bounds());
+        let overlaps = action.left() < jump_bounds.right()
+            && action.right() > jump_bounds.left()
+            && action.top() < jump_bounds.bottom()
+            && action.bottom() > jump_bounds.top();
+        assert!(
+            !overlaps,
+            "{id} overlaps jump: {action:?} vs {jump_bounds:?}"
+        );
     }
 
     ui.set_composer_text(cx, "未发送的草稿");
@@ -859,4 +1100,265 @@ fn qa_timeline_long_gap_shows_date_without_guessing_legacy_history(cx: &mut gpui
     ui.assert_absent(cx, eid(format!("message-date-{recent_id}")));
     assert!(ui.exists(cx, eid(format!("message-date-{next_id}"))));
     assert!(ui.exists(cx, eid(format!("turn-meta-{next_turn}"))));
+}
+
+#[gpui_kit::test]
+fn qa_timeline_session_file_changes_card_expand_collapse_and_review(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use qioqio_desktop::domain::{DiffFile, FileChangeStatus, RightDockTab};
+
+    let ui = launch_en_empty(cx);
+    let (_, turn_id) = ui.seed_completed_turn(cx, "Audit contracts", "Completed audit summary.");
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().unwrap();
+        s.diffs.insert(
+            tid,
+            vec![
+                DiffFile {
+                    id: "df-1".into(),
+                    path: "crates/cli/src/wiring/llm.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    staged: false,
+                    language: "rust".into(),
+                    added: 120,
+                    removed: 14,
+                    hunks: vec![],
+                    checkpoint_turn: None,
+                },
+                DiffFile {
+                    id: "df-2".into(),
+                    path: "crates/core/src/engine.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    staged: false,
+                    language: "rust".into(),
+                    added: 7,
+                    removed: 0,
+                    hunks: vec![],
+                    checkpoint_turn: None,
+                },
+            ],
+        );
+    });
+    ui.render(cx);
+
+    let card_id = eid(format!("session-changes-card-{turn_id}"));
+    let toggle_id = eid(format!("session-changes-toggle-{turn_id}"));
+    let review_id = eid(format!("session-changes-review-{turn_id}"));
+    let row0_id = eid(format!("session-changes-row-{turn_id}-0"));
+    let row1_id = eid(format!("session-changes-row-{turn_id}-1"));
+
+    ui.assert_visible(cx, card_id);
+    ui.assert_visible(cx, review_id);
+    ui.assert_visible(cx, row0_id.clone());
+    ui.assert_visible(cx, row1_id.clone());
+
+    // Collapse & expand
+    ui.click(cx, toggle_id.clone());
+    ui.assert_absent(cx, row0_id.clone());
+    ui.click(cx, toggle_id);
+    ui.assert_visible(cx, row1_id.clone());
+
+    // Clicking a changed file row opens the Diff dock focused on that file
+    ui.click(cx, row1_id);
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(
+        ui.store_read(cx, |s| s.right_dock_tab),
+        RightDockTab::Diff
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.selected_diff_file_id.as_deref().map(str::to_owned)),
+        Some("df-2".to_owned())
+    );
+}
+
+#[gpui_kit::test]
+fn qa_timeline_directory_link_opens_focused_file_tree_listing(cx: &mut gpui_kit::TestAppContext) {
+    use qioqio_desktop::domain::RightDockTab;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("audit_0xEE030/src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("SwapCall.sol"), "pragma solidity ^0.8.20;\n").unwrap();
+
+    let ui = launch_en_empty(cx);
+    let root_str = tmp.path().to_string_lossy().into_owned();
+    ui.store_update(cx, |s| {
+        if let Some(tid) = s.active_thread_id.clone()
+            && let Some(pid) = s
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.project_id.clone())
+            && let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid)
+        {
+            proj.root_path = root_str.clone();
+        }
+        s.open_directory_in_file_tree("audit_0xEE030/src");
+    });
+    ui.render(cx);
+
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(
+        ui.store_read(cx, |s| s.right_dock_tab),
+        RightDockTab::Files
+    );
+    ui.assert_visible(cx, "ft-focus-dir-bar");
+    ui.assert_visible(cx, "ft-focus-dir-back");
+    ui.assert_visible(cx, "ft-file-0");
+
+    // Clicking the listed file previews its content immediately
+    ui.click(cx, "ft-file-0");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()),
+        Some("audit_0xEE030/src/SwapCall.sol".to_owned())
+    );
+    ui.assert_visible(cx, "ft-preview-card");
+}
+
+#[gpui_kit::test]
+fn qa_timeline_in_conversation_search_ctrl_f_navigates_and_dismisses(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, Focusable as _, px, size};
+    use qioqio_desktop::domain::TurnSegment;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1280.0), px(760.0)));
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    ui.store_update(cx, |s| {
+        let mut filler = String::from("Intro check for `nonReentrant` entry guard.\n\n");
+        for i in 0..36 {
+            filler.push_str(&format!("- Routine verification line #{i} with normal prose.\n"));
+        }
+        filler.push_str("\n```solidity\nfunction swap() external nonReentrant {}\n```\n");
+
+        s.timelines.insert(
+            tid.clone(),
+            vec![
+                TimelineItem::UserMessage {
+                    id: "srch-u1".into(),
+                    text: "Audit `nonReentrant` and fee accounting".into(),
+                    chips: vec![],
+                    timestamp: "10:00".into(),
+                    target_member_handles: vec![],
+                },
+                TimelineItem::AssistantTurn {
+                    id: "srch-a1".into(),
+                    model_id: "test-model".into(),
+                    agent_backend: None,
+                    participant: None,
+                    task_worktree_id: None,
+                    thinking: None,
+                    work_log: vec![],
+                    work_log_collapsed: true,
+                    markdown: String::new(),
+                    segments: vec![TurnSegment::Markdown {
+                        id: "seg-1".into(),
+                        text: filler,
+                    }],
+                    is_streaming: false,
+                    duration_ms: 900,
+                    tokens_in: 100,
+                    tokens_out: 200,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                },
+            ],
+        );
+        s.pending_scroll_to_bottom = true;
+    });
+    ui.render(cx);
+    cx.run_until_parked();
+    ui.render(cx);
+
+    // Seed an unsent composer draft and focus the composer to verify Ctrl/Cmd+F works from inside it.
+    ui.set_composer_text(cx, "keep my unsent draft");
+    ui.focus_composer(cx);
+    ui.assert_absent(cx, "thread-search-bar");
+
+    #[cfg(target_os = "macos")]
+    let find_key = "cmd-f";
+    #[cfg(not(target_os = "macos"))]
+    let find_key = "ctrl-f";
+
+    cx.simulate_keystrokes(ui.handle.into(), find_key);
+    ui.render(cx);
+    ui.assert_visible(cx, "thread-search-bar");
+
+    let shell = ui.shell.clone();
+    let search_focused = cx
+        .update_window(ui.handle.into(), |_, window, cx| {
+            let inp = shell.read(cx).thread_search_input();
+            inp.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .expect("check thread search focus");
+    assert!(search_focused, "Ctrl/Cmd+F must focus the conversation search input");
+
+    // Type query via real keyboard input (case-insensitive) -> finds 3 matches
+    // (user msg + assistant prose + fenced code block).
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        window.input("nonreentrant", cx);
+        window.render_frame(cx);
+    })
+    .expect("type thread search query");
+    cx.run_until_parked();
+    ui.render(cx);
+
+    ui.assert_visible(cx, "thread-search-counter");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_search_results().total()), 3);
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 0);
+
+    // Step Next via Enter and button clicks -> 1 -> 2 -> wraps to 0; Shift+Enter & Prev wrap back.
+    cx.simulate_keystrokes(ui.handle.into(), "enter");
+    ui.render(cx);
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 1);
+    ui.click(cx, "thread-search-next");
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 2);
+    ui.click(cx, "thread-search-next");
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 0);
+    ui.click(cx, "thread-search-prev");
+    assert_eq!(ui.store_read(cx, |s| s.thread_search.active_match_index), 2);
+
+    // Case-sensitive toggle (`Aa`): lowercase query misses camelCase `nonReentrant`.
+    ui.click(cx, "thread-search-case");
+    assert!(ui.store_read(cx, |s| s.thread_search.case_sensitive));
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_search_results().total()), 0);
+
+    cx.update_window(ui.handle.into(), |_, window, cx| {
+        let inp = shell.read(cx).thread_search_input();
+        inp.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.focus(window, cx);
+        });
+        window.input("nonReentrant", cx);
+        window.render_frame(cx);
+    })
+    .expect("type case-sensitive query");
+    ui.render(cx);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_search_results().total()), 3);
+
+    // Escape closes the search bar, restores composer focus, and preserves unsent draft.
+    cx.simulate_keystrokes(ui.handle.into(), "escape");
+    ui.render(cx);
+    ui.assert_absent(cx, "thread-search-bar");
+    assert_eq!(ui.composer_text(cx), "keep my unsent draft");
+    let composer_refocused = cx
+        .update_window(ui.handle.into(), |_, window, cx| {
+            let ta = shell.read(cx).composer_input();
+            ta.read(cx).focus_handle(cx).is_focused(window)
+        })
+        .expect("check composer refocus");
+    assert!(composer_refocused, "Escape from search must return focus to composer");
+
+    // Reopen with Ctrl/Cmd+F and dismiss via Close button -> clears query.
+    cx.simulate_keystrokes(ui.handle.into(), find_key);
+    ui.render(cx);
+    ui.assert_visible(cx, "thread-search-bar");
+    ui.click(cx, "thread-search-close");
+    ui.render(cx);
+    ui.assert_absent(cx, "thread-search-bar");
+    assert!(ui.store_read(cx, |s| s.thread_search.query.is_empty()));
 }

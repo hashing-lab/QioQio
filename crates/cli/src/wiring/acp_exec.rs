@@ -6,11 +6,11 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use qioqio_adapters::{
     AcpAgentAdapter, AcpAgentAdapterConfig, AcpMcpInjectionMode as AdapterMcpInjectionMode,
-    AcpPermissionPolicy, GenericCliAdapter, GenericCliConfig,
+    AcpPermissionDecision, AcpPermissionPolicy, GenericCliAdapter, GenericCliConfig,
 };
 use qioqio_core::{
     AgentCapabilities, AgentExecutor, AgentRunOutcome, AgentTask, CoreError, CoreResult,
-    ExecutionContext, ExecutorKind, SessionId, TaskId,
+    ExecutionContext, ExecutorKind, SandboxHandle, SessionId, TaskId,
 };
 use qioqio_plugins::m10_safety_guard::HitlApprover;
 use qioqio_profiles::{
@@ -18,7 +18,17 @@ use qioqio_profiles::{
 };
 
 use super::acp_guard::AcpPolicyGuard;
+use super::harness_mcp::HarnessMcpBridge;
 use super::profile::expand_env_template;
+use crate::policy::RuntimePolicyPlugin;
+
+/// Live runtime bindings passed into ACP executors so mid-turn `switch_scenario`
+/// updates permission policies immediately and exposes `qioqio-harness` control MCP tools.
+#[derive(Clone, Default)]
+pub(crate) struct AcpLiveRuntime {
+    pub runtime_policy: Option<Arc<RuntimePolicyPlugin>>,
+    pub harness_mcp: Option<Arc<HarnessMcpBridge>>,
+}
 
 type ScopedPersistentAdapters =
     Arc<std::sync::Mutex<HashMap<(SessionId, PathBuf), Arc<AcpAgentAdapter>>>>;
@@ -27,6 +37,7 @@ struct ScopingAcpExecutor {
     role_name: String,
     resolved_binding: RoleBinding,
     profile: ProfileConfig,
+    workspace_root: PathBuf,
     session_id: SessionId,
     hitl: Arc<dyn HitlApprover>,
     exe_path: Option<PathBuf>,
@@ -34,45 +45,118 @@ struct ScopingAcpExecutor {
     bb_path: PathBuf,
     command: String,
     adapter_name: String,
+    live_runtime: AcpLiveRuntime,
     base_adapter: Arc<AcpAgentAdapter>,
     active: Arc<std::sync::Mutex<HashMap<TaskId, Arc<AcpAgentAdapter>>>>,
     scoped_persistent: ScopedPersistentAdapters,
 }
 
 impl ScopingAcpExecutor {
-    fn build_adapter_with_guard(&self, guard: Arc<AcpPolicyGuard>) -> AcpAgentAdapter {
-        let perm_policy = match self.resolved_binding.effective_acp_permission_policy() {
-            AcpPermissionPolicyConfig::DenyAll => AcpPermissionPolicy::DenyAll,
-            AcpPermissionPolicyConfig::ApproveSafeOnly => {
-                let g = Arc::clone(&guard);
-                AcpPermissionPolicy::Custom(Arc::new(move |view| g.evaluate_safe_only(view)))
-            }
-            AcpPermissionPolicyConfig::ApproveSafeAndBlackboard => {
-                let g = Arc::clone(&guard);
-                AcpPermissionPolicy::Custom(Arc::new(move |view| {
-                    g.evaluate_safe_and_blackboard(view)
-                }))
-            }
-            AcpPermissionPolicyConfig::ApproveBlackboardAndWorkspace => {
-                let g = Arc::clone(&guard);
-                AcpPermissionPolicy::Custom(Arc::new(move |view| {
-                    g.evaluate_blackboard_and_workspace(view)
-                }))
-            }
-            AcpPermissionPolicyConfig::DelegateHitl => {
-                let g = Arc::clone(&guard);
-                let role = self.role_name.clone();
-                let sid = self.session_id.clone();
-                let approver = Arc::clone(&self.hitl);
-                AcpPermissionPolicy::AsyncCustom(Arc::new(move |view| {
-                    let g = Arc::clone(&g);
-                    let role = role.clone();
-                    let sid = sid.clone();
-                    let approver = Arc::clone(&approver);
-                    Box::pin(async move {
-                        g.evaluate_delegate_hitl(view, &role, &sid, &approver).await
-                    })
-                }))
+    fn build_adapter_with_guard(
+        &self,
+        work_dir: PathBuf,
+        sandbox_handle: Option<SandboxHandle>,
+        guard: Arc<AcpPolicyGuard>,
+    ) -> AcpAgentAdapter {
+        let fallback_policy = self.resolved_binding.effective_acp_permission_policy();
+        let perm_policy = if let Some(rp) = &self.live_runtime.runtime_policy {
+            let rp = Arc::clone(rp);
+            let role = self.role_name.clone();
+            let sid = self.session_id.clone();
+            let approver = Arc::clone(&self.hitl);
+            let ws_root = self.workspace_root.clone();
+            AcpPermissionPolicy::AsyncCustom(Arc::new(move |view| {
+                let rp = Arc::clone(&rp);
+                let role = role.clone();
+                let sid = sid.clone();
+                let approver = Arc::clone(&approver);
+                let ws_root = ws_root.clone();
+                let work_dir = work_dir.clone();
+                let sandbox_handle = sandbox_handle.clone();
+                Box::pin(async move {
+                    let live_profile = rp.profile_snapshot();
+                    let live_policy = live_profile
+                        .roles
+                        .get(&role)
+                        .and_then(|binding| binding.resolve_acp(&live_profile.acp_templates).ok())
+                        .map(|resolved| resolved.effective_acp_permission_policy())
+                        .unwrap_or(fallback_policy);
+                    if live_policy == AcpPermissionPolicyConfig::DenyAll {
+                        return AcpPermissionDecision::Deny {
+                            reason: format!("policy DenyAll denied '{}'", view.title),
+                        };
+                    }
+                    let live_guard = match AcpPolicyGuard::for_execution(
+                        &live_profile,
+                        &ws_root,
+                        &work_dir,
+                        sandbox_handle.as_ref(),
+                    ) {
+                        Ok(g) => g,
+                        Err(err) => {
+                            return AcpPermissionDecision::Deny {
+                                reason: format!(
+                                    "fail-closed live ACP policy guard error for '{}': {err}",
+                                    view.title
+                                ),
+                            };
+                        }
+                    };
+                    match live_policy {
+                        AcpPermissionPolicyConfig::DenyAll => AcpPermissionDecision::Deny {
+                            reason: format!("policy DenyAll denied '{}'", view.title),
+                        },
+                        AcpPermissionPolicyConfig::ApproveSafeOnly => {
+                            live_guard.evaluate_safe_only(&view)
+                        }
+                        AcpPermissionPolicyConfig::ApproveSafeAndBlackboard => {
+                            live_guard.evaluate_safe_and_blackboard(&view)
+                        }
+                        AcpPermissionPolicyConfig::ApproveBlackboardAndWorkspace => {
+                            live_guard.evaluate_blackboard_and_workspace(&view)
+                        }
+                        AcpPermissionPolicyConfig::DelegateHitl => {
+                            live_guard
+                                .evaluate_delegate_hitl(view, &role, &sid, &approver)
+                                .await
+                        }
+                    }
+                })
+            }))
+        } else {
+            match fallback_policy {
+                AcpPermissionPolicyConfig::DenyAll => AcpPermissionPolicy::DenyAll,
+                AcpPermissionPolicyConfig::ApproveSafeOnly => {
+                    let g = Arc::clone(&guard);
+                    AcpPermissionPolicy::Custom(Arc::new(move |view| g.evaluate_safe_only(view)))
+                }
+                AcpPermissionPolicyConfig::ApproveSafeAndBlackboard => {
+                    let g = Arc::clone(&guard);
+                    AcpPermissionPolicy::Custom(Arc::new(move |view| {
+                        g.evaluate_safe_and_blackboard(view)
+                    }))
+                }
+                AcpPermissionPolicyConfig::ApproveBlackboardAndWorkspace => {
+                    let g = Arc::clone(&guard);
+                    AcpPermissionPolicy::Custom(Arc::new(move |view| {
+                        g.evaluate_blackboard_and_workspace(view)
+                    }))
+                }
+                AcpPermissionPolicyConfig::DelegateHitl => {
+                    let g = Arc::clone(&guard);
+                    let role = self.role_name.clone();
+                    let sid = self.session_id.clone();
+                    let approver = Arc::clone(&self.hitl);
+                    AcpPermissionPolicy::AsyncCustom(Arc::new(move |view| {
+                        let g = Arc::clone(&g);
+                        let role = role.clone();
+                        let sid = sid.clone();
+                        let approver = Arc::clone(&approver);
+                        Box::pin(async move {
+                            g.evaluate_delegate_hitl(view, &role, &sid, &approver).await
+                        })
+                    }))
+                }
             }
         };
 
@@ -129,9 +213,68 @@ impl ScopingAcpExecutor {
                         .default_lease_secs
                         .to_string(),
                 ]);
+            if supports_mcp_injection
+                && let Some(bridge) = &self.live_runtime.harness_mcp
+            {
+                cfg = cfg.with_mcp_server(bridge.acp_mcp_spec(exe, &self.role_name));
+            }
         }
 
         AcpAgentAdapter::new(cfg)
+    }
+    fn supports_mcp_injection(&self) -> bool {
+        self.resolved_binding
+            .acp_template
+            .as_deref()
+            .and_then(|name| self.profile.acp_templates.get(name))
+            .is_none_or(|tpl| tpl.supports_mcp_injection)
+    }
+
+    fn enrich_task_with_harness_mcp_context(&self, task: &mut AgentTask, ctx: &ExecutionContext) {
+        if self.live_runtime.harness_mcp.is_none() || self.exe_path.is_none() || !self.supports_mcp_injection() {
+            return;
+        }
+        let disabled = task
+            .metadata
+            .get("disable_mcp_injection")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || [
+                ctx.env.get(qioqio_adapters::ENV_DISABLE_MCP_INJECTION).map(String::as_str),
+                self.resolved_binding
+                    .env
+                    .get(qioqio_adapters::ENV_DISABLE_MCP_INJECTION)
+                    .map(String::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            || std::env::var(qioqio_adapters::ENV_DISABLE_MCP_INJECTION).is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+        if disabled {
+            return;
+        }
+        let scenario_id = self
+            .live_runtime
+            .runtime_policy
+            .as_ref()
+            .map(|rp| rp.profile_snapshot().scenario.id)
+            .unwrap_or_else(|| self.profile.scenario.id.clone());
+        let triage_hint = if scenario_id == "minimal" {
+            " Currently in `minimal` triage mode: call `switch_scenario` proactively when the task enters software development (`software-dev`), code or contract security auditing (`code-audit`), authorized cyber/pentest (`cyber`), collaborative design (`general-collab-proposal`), or web research (`research-fast`/`deep-research`)."
+        } else {
+            ""
+        };
+        let header = format!(
+            "[QioQio Harness Context]\nActive scenario = {scenario_id}.{triage_hint}\nQioQio MCP control server `qioqio-harness` exposes `switch_scenario` (hot-switch scenario & policies), `harness_status` (inspect live scenario/modules/context), and `todo` / `update_plan` (sync task progress to the user's Summary Panel for multi-step work)."
+        );
+        if task.static_system_prefix.is_empty() {
+            task.static_system_prefix = header;
+        } else {
+            task.static_system_prefix.push_str("\n\n");
+            task.static_system_prefix.push_str(&header);
+        }
     }
 }
 
@@ -162,7 +305,8 @@ impl AgentExecutor for ScopingAcpExecutor {
         self.base_adapter.capabilities()
     }
 
-    async fn execute(&self, task: AgentTask, ctx: &ExecutionContext) -> CoreResult<AgentRunOutcome> {
+    async fn execute(&self, mut task: AgentTask, ctx: &ExecutionContext) -> CoreResult<AgentRunOutcome> {
+        self.enrich_task_with_harness_mcp_context(&mut task, ctx);
         if ctx.work_dir == ctx.workspace_root && ctx.sandbox_handle.is_none() {
             return self.base_adapter.execute(task, ctx).await;
         }
@@ -183,9 +327,15 @@ impl AgentExecutor for ScopingAcpExecutor {
         {
             Arc::clone(existing)
         } else {
+            let effective_profile = self
+                .live_runtime
+                .runtime_policy
+                .as_ref()
+                .map(|rp| rp.profile_snapshot())
+                .unwrap_or_else(|| self.profile.clone());
             let guard = Arc::new(
                 AcpPolicyGuard::for_execution(
-                    &self.profile,
+                    &effective_profile,
                     &ctx.workspace_root,
                     &ctx.work_dir,
                     ctx.sandbox_handle.as_ref(),
@@ -194,7 +344,11 @@ impl AgentExecutor for ScopingAcpExecutor {
                     CoreError::InvalidState(format!("failed to scope ACP policy guard: {err}"))
                 })?,
             );
-            let built = Arc::new(self.build_adapter_with_guard(guard));
+            let built = Arc::new(self.build_adapter_with_guard(
+                ctx.work_dir.clone(),
+                ctx.sandbox_handle.clone(),
+                guard,
+            ));
             if persistent_requested
                 && let Ok(mut map) = self.scoped_persistent.lock()
             {
@@ -239,6 +393,33 @@ pub(crate) fn build_acp_executor(
     bb_backend: BlackboardBackend,
     bb_path: &Path,
 ) -> Result<Arc<dyn AgentExecutor>> {
+    build_acp_executor_with_runtime(
+        role_name,
+        binding,
+        profile,
+        workspace_root,
+        session_id,
+        hitl,
+        exe_path,
+        bb_backend,
+        bb_path,
+        AcpLiveRuntime::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_acp_executor_with_runtime(
+    role_name: &str,
+    binding: &RoleBinding,
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session_id: SessionId,
+    hitl: Arc<dyn HitlApprover>,
+    exe_path: Option<&Path>,
+    bb_backend: BlackboardBackend,
+    bb_path: &Path,
+    live_runtime: AcpLiveRuntime,
+) -> Result<Arc<dyn AgentExecutor>> {
     let resolved = binding.resolve_acp(&profile.acp_templates)?;
     let command = resolved
         .acp_command
@@ -266,6 +447,7 @@ pub(crate) fn build_acp_executor(
         role_name: role_name.to_owned(),
         resolved_binding: resolved,
         profile: profile.clone(),
+        workspace_root: workspace_root.to_path_buf(),
         session_id,
         hitl,
         exe_path: exe_path.map(Path::to_path_buf),
@@ -273,11 +455,16 @@ pub(crate) fn build_acp_executor(
         bb_path: bb_path.to_path_buf(),
         command,
         adapter_name,
+        live_runtime,
         base_adapter: placeholder_adapter,
         active,
         scoped_persistent: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
-    scoping.base_adapter = Arc::new(scoping.build_adapter_with_guard(base_guard));
+    scoping.base_adapter = Arc::new(scoping.build_adapter_with_guard(
+        workspace_root.to_path_buf(),
+        None,
+        base_guard,
+    ));
     Ok(Arc::new(scoping))
 }
 

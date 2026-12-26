@@ -98,11 +98,81 @@ impl Default for ReasoningSandwichConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Operating mode for natural-language and structured refusal detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalDetectorModeConfig {
+    Off,
+    HardOnly,
+    HeuristicOnly,
+    JudgeOnly,
+    #[default]
+    Hybrid,
+}
+
+/// Behavior when every eligible retry and fallback model still refuses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalExhaustedActionConfig {
+    #[default]
+    ReturnLast,
+    Error,
+}
+
+/// Declarative configuration for refusal detection, same-model retry, and cross-model degradation.
+///
+/// Degradation is strictly stateless across requests: subsequent new requests always try the
+/// primary model first again unless it fails again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RefusalFailoverConfig {
+    pub enabled: bool,
+    pub detector_mode: RefusalDetectorModeConfig,
+    pub same_model_retries: u32,
+    pub retry_hard_refusal: bool,
+    pub retry_temperature_bump: f32,
+    pub max_candidate_chars: usize,
+    pub min_judge_confidence: f32,
+    pub judge_timeout_secs: u64,
+    pub judge_max_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_model: Option<String>,
+    pub detect_empty_stop: bool,
+    pub on_exhausted: RefusalExhaustedActionConfig,
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+    #[serde(default)]
+    pub extra_signal_cues: Vec<String>,
+}
+
+impl Default for RefusalFailoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            detector_mode: RefusalDetectorModeConfig::Hybrid,
+            same_model_retries: 1,
+            retry_hard_refusal: false,
+            retry_temperature_bump: 0.1,
+            max_candidate_chars: 2_400,
+            min_judge_confidence: 0.80,
+            judge_timeout_secs: 6,
+            judge_max_tokens: 1_200,
+            judge_model: None,
+            detect_empty_stop: false,
+            on_exhausted: RefusalExhaustedActionConfig::ReturnLast,
+            fallback_models: Vec::new(),
+            extra_signal_cues: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FailoverConfig {
     pub cooldown_secs: u64,
     pub max_retries: usize,
+    #[serde(default)]
+    pub refusal: RefusalFailoverConfig,
 }
 
 impl Default for FailoverConfig {
@@ -110,6 +180,7 @@ impl Default for FailoverConfig {
         Self {
             cooldown_secs: 60,
             max_retries: 3,
+            refusal: RefusalFailoverConfig::default(),
         }
     }
 }

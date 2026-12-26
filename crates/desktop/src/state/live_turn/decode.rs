@@ -99,7 +99,7 @@ pub fn parse_stream_json_value(
                 },
             })
         }
-        "tool_call" => {
+        "tool_call" | "tool_call_planned" => {
             let name = val
                 .get("name")
                 .and_then(Value::as_str)
@@ -264,6 +264,38 @@ pub fn parse_stream_json_value(
                 .or_else(|| res.get("final_response"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let blocked_reason = res.get("termination").and_then(|term| {
+                let is_error_kind = term
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| matches!(k, "blocked" | "budget_exceeded"));
+                if is_error_kind {
+                    term.get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    term.get("Blocked")
+                        .or_else(|| term.get("BudgetExceeded"))
+                        .and_then(|v| v.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }
+            });
+            if final_text
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+                && let Some(reason) = blocked_reason
+            {
+                return Some(LiveTurnEvent::TurnError {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    message: reason,
+                });
+            }
             let tokens_in = res
                 .get("total_input_tokens")
                 .or_else(|| res.get("usage").and_then(|u| u.get("input_tokens")))
@@ -325,11 +357,15 @@ pub(super) fn tool_kind_from_name(name: &str) -> ToolKind {
         || lower.contains("spawn")
         || lower.contains("delegate")
         || lower.contains("orchestrate")
+        || lower.contains("swarm")
+        || lower == "agent"
+        || lower == "task"
     {
         ToolKind::SubAgent
     } else if lower.contains("mcp") {
         ToolKind::Mcp
-    } else if lower.contains("bash")
+    } else if lower == "mux_session"
+        || lower.contains("bash")
         || lower.contains("shell")
         || lower.contains("exec")
         || lower.contains("command")
@@ -346,6 +382,15 @@ fn tool_kind_from_call(name: &str, args: &Value) -> ToolKind {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("bb_") || lower.contains("blackboard") {
         return ToolKind::Blackboard;
+    }
+    if args
+        .get("subagent_type")
+        .or_else(|| args.get("roster_role"))
+        .or_else(|| args.get("Role"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return ToolKind::SubAgent;
     }
     if let Some(acp_kind) = args.get("_acp_kind").and_then(Value::as_str) {
         match acp_kind {
@@ -406,14 +451,17 @@ fn first_patch_target(patch: &str) -> Option<String> {
 
 fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String {
     match kind {
-        ToolKind::Bash => arg_str(args, &["command", "cmd", "CommandLine", "script"])
-            .map(str::to_owned)
-            .or_else(|| {
-                arg_str(args, &["_acp_title"])
-                    .filter(|t| !t.eq_ignore_ascii_case(name))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default(),
+        ToolKind::Bash => arg_str(
+            args,
+            &["command", "cmd", "CommandLine", "script", "input", "stdin", "session_id"],
+        )
+        .map(str::to_owned)
+        .or_else(|| {
+            arg_str(args, &["_acp_title"])
+                .filter(|t| !t.eq_ignore_ascii_case(name))
+                .map(str::to_owned)
+        })
+        .unwrap_or_default(),
         ToolKind::Read | ToolKind::Write | ToolKind::Edit => {
             if let Some(path) = arg_str(
                 args,
@@ -435,13 +483,22 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
             .or_else(|| first_acp_location(args).map(str::to_owned))
             .unwrap_or_default(),
         ToolKind::SubAgent => {
-            let role = arg_str(args, &["roster_role", "role", "Role", "agent"]);
-            let task = arg_str(args, &["task", "Prompt", "goal"]);
+            let role = arg_str(
+                args,
+                &["roster_role", "role", "Role", "subagent_type", "agent", "name"],
+            );
+            let task = arg_str(
+                args,
+                &["task", "description", "Prompt", "prompt", "goal", "brief"],
+            );
             match (role, task) {
                 (Some(r), Some(t)) => format!("{r}: {t}").chars().take(80).collect(),
                 (Some(r), None) => r.chars().take(80).collect(),
                 (None, Some(t)) => t.chars().take(80).collect(),
-                (None, None) => String::new(),
+                (None, None) => arg_str(args, &["_acp_title"])
+                    .filter(|t| !t.eq_ignore_ascii_case(name))
+                    .map(|s| s.chars().take(80).collect())
+                    .unwrap_or_default(),
             }
         }
         ToolKind::Blackboard => arg_str(args, &["key", "prefix", "id", "name", "target"])

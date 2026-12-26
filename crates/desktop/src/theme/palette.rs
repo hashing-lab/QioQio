@@ -460,6 +460,60 @@ impl DesktopPalette {
         px((base_px * gentle).round())
     }
 
+    /// Relaxed editorial body ink (~10% softer than `text_primary`, >10:1 WCAG AAA contrast)
+    /// so Markdown headings and bold emphasis stand out crisply without glare or halation.
+    #[must_use]
+    pub fn prose_body_fg(&self) -> Hsla {
+        match self.theme {
+            ResolvedTheme::Light => rgb(0x2D3138).into(),
+            ResolvedTheme::QioQioCream => rgb(0x2F333C).into(),
+            ResolvedTheme::QioQioMidnight => rgb(0xDCD6CC).into(),
+            ResolvedTheme::Night => rgb(0xD5D9E0).into(),
+        }
+    }
+
+    /// Unmistakable, calm clickable link color across all theme families (including
+    /// monochrome Classic Light / Night where `accent` is graphite or silver).
+    #[must_use]
+    pub fn markdown_link_fg(&self) -> Hsla {
+        match self.theme {
+            ResolvedTheme::Light => rgb(0x1D5FA7).into(),
+            ResolvedTheme::QioQioCream => self.accent,
+            ResolvedTheme::Night => rgb(0x6CB4EE).into(),
+            ResolvedTheme::QioQioMidnight => self.accent,
+        }
+    }
+
+    /// Proportional monospace size for inline code pills (`~0.80x` of the enclosing prose size,
+    /// rounded to `0.5px`) so wide monospace glyphs do not visually overpower CJK/Latin prose.
+    #[must_use]
+    pub fn inline_code_font_size(&self, enclosing: Pixels) -> Pixels {
+        let scaled = (f32::from(enclosing) * 0.80).max(10.5);
+        px((scaled * 2.0).round() / 2.0)
+    }
+
+    /// Subtle borderless pill fill for inline Markdown code spans.
+    #[must_use]
+    pub fn inline_code_bg(&self) -> Hsla {
+        match self.theme {
+            ResolvedTheme::Light => rgb(0xEEF2F7).into(),
+            ResolvedTheme::QioQioCream => rgb(0xEFEAE2).into(),
+            ResolvedTheme::QioQioMidnight => rgb(0x232B36).into(),
+            ResolvedTheme::Night => rgb(0x1D222C).into(),
+        }
+    }
+
+    /// Refined low-saturation code ink for inline Markdown code spans.
+    #[must_use]
+    pub fn inline_code_fg(&self) -> Hsla {
+        match self.theme {
+            ResolvedTheme::Light => rgb(0x2E4A6B).into(),
+            ResolvedTheme::QioQioCream => rgb(0x2A4F70).into(),
+            ResolvedTheme::QioQioMidnight => rgb(0xA9C8E8).into(),
+            ResolvedTheme::Night => rgb(0xB3CCE6).into(),
+        }
+    }
+
     /// QioQio Midnight (Signature Dark): warm graphite `#15181D` canvas, `#191C21` sidebar,
     /// `#20242B` card surface, `#292E36` elevated, `#F3ECE3` ivory text, `#78B4E5` Qio Blue accent.
     pub fn qioqio_midnight() -> Self {
@@ -1099,6 +1153,37 @@ mod tests {
         }
         assert_eq!(f32::from(t16.body), 16.0);
         assert_eq!(f32::from(rem_size_for_ui_font(16.0)), 16.0);
+    }
+
+    #[test]
+    fn editorial_prose_and_inline_code_tokens_stay_balanced_across_themes() {
+        for theme in [
+            ResolvedTheme::Light,
+            ResolvedTheme::Night,
+            ResolvedTheme::QioQioCream,
+            ResolvedTheme::QioQioMidnight,
+        ] {
+            let p = DesktopPalette::for_resolved(theme);
+            assert!(
+                f32::from(p.inline_code_font_size(px(18.0))) < 15.0,
+                "inline code at 18px prose should step down optically"
+            );
+            assert!(
+                f32::from(p.inline_code_font_size(px(16.0)))
+                    < f32::from(p.inline_code_font_size(px(18.0)))
+            );
+            assert_ne!(p.inline_code_fg(), p.text_primary);
+            assert_ne!(p.prose_body_fg(), p.text_primary);
+            if p.is_dark {
+                assert!(p.prose_body_fg().l > 0.78);
+                assert!(p.inline_code_fg().l > 0.70);
+                assert!(p.inline_code_bg().l < 0.25);
+            } else {
+                assert!(p.prose_body_fg().l < 0.25);
+                assert!(p.inline_code_fg().l < 0.35);
+                assert!(p.inline_code_bg().l > 0.90);
+            }
+        }
     }
 
     #[test]

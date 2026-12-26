@@ -18,7 +18,7 @@ use crate::state::{AppState, ResearchPanelSnapshot};
 use crate::theme::DesktopPalette;
 use crate::ui::code_view::render_treesitter_code_card;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
-use crate::ui::messages_timeline::render_selectable_markdown_chunk_with_citations;
+use crate::ui::messages_timeline::render_selectable_markdown_chunk_with_citations_and_paths;
 
 pub(super) fn render_report_tab(
     app_state: &Entity<AppState>,
@@ -41,6 +41,7 @@ pub(super) fn render_report_tab(
     let copy_body = report_md.clone().unwrap_or_default();
     let export_body = report_md.clone().unwrap_or_default();
     let export_dir = workdir
+        .clone()
         .or_else(|| snapshot.research_dir.clone())
         .unwrap_or_else(std::env::temp_dir);
 
@@ -228,20 +229,24 @@ pub(super) fn render_report_tab(
                         })
                         .when_some(report_md, |col, md| {
                             let segments = split_markdown_preserving_tables(&md);
+                            let report_root = workdir.as_deref().map(|p| p.to_string_lossy().into_owned());
+                            let ws_files = store.workspace_files.clone();
                             col.children(segments.into_iter().enumerate().map(|(idx, seg)| {
                                 match seg {
                                     MarkdownSegment::Prose(chunk) => div()
                                         .id(("research-report-prose", idx))
                                         .w_full()
                                         .min_w_0()
-                                        .child(render_selectable_markdown_chunk_with_citations(
+                                        .child(render_selectable_markdown_chunk_with_citations_and_paths(
                                             app_state,
                                             &format!("research-report-md-{idx}"),
                                             chunk,
                                             known_sources,
+                                            report_root.as_deref(),
+                                            &ws_files,
                                             palette.fonts.body,
-                                            palette.text_primary,
-                                            gpui_kit::relative(1.68),
+                                            palette.prose_body_fg(),
+                                            gpui_kit::relative(1.58),
                                             palette,
                                             locale,
                                         ))

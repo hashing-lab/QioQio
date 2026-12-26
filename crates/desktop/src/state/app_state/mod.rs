@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -495,7 +495,17 @@ pub fn supported_reasoning_efforts(
             default: ReasoningEffort::Medium,
         });
     }
-    if s.contains("glm-5") || s.contains("glm-4.5") || s.contains("thinking") {
+    if s.contains("glm-5") {
+        return Some(ReasoningEffortSupport {
+            levels: vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Max,
+            ],
+            default: ReasoningEffort::High,
+        });
+    }
+    if s.contains("glm-4.5") || s.contains("thinking") {
         return Some(ReasoningEffortSupport {
             levels: vec![ReasoningEffort::Low, ReasoningEffort::High],
             default: ReasoningEffort::High,
@@ -537,6 +547,15 @@ pub struct NewProjectModalState {
     pub source_folder: Option<String>,
     pub remote_host: Option<String>,
     pub error: Option<String>,
+}
+
+/// Latest captured pane output and live status for a managed background job (`bg_*` / `mux_session`).
+#[derive(Clone, Debug, Default)]
+pub struct BackgroundJobOutputCache {
+    pub output: String,
+    pub alive: bool,
+    pub error: Option<String>,
+    pub loading: bool,
 }
 
 /// Pure, headless-testable desktop application store containing all workspace data,
@@ -648,6 +667,7 @@ pub struct DesktopStore {
     pub pending_smooth_scroll_target_y: Option<f32>,
     pub pending_smooth_terminal_scroll_to_bottom: bool,
     pub pending_restore_scroll_y: Option<f32>,
+    pub thread_search: ThreadSearchState,
     pub model_picker_focus_index: Option<usize>,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -695,6 +715,10 @@ pub struct DesktopStore {
     pub file_tree_search: String,
     pub file_tree_search_mode: FileTreeSearchMode,
     pub file_tree_expanded_dirs: std::collections::HashSet<String>,
+    pub file_tree_focus_dir: Option<String>,
+    pub expanded_resolved_approvals: std::collections::HashSet<String>,
+    pub expanded_submitted_ask_users: std::collections::HashSet<String>,
+    pub session_changes_collapsed: std::collections::HashSet<ThreadId>,
     pub file_tree_preview_path: Option<String>,
     pub file_tree_preview_content: Option<String>,
     pub diff_filter: String,
@@ -772,6 +796,8 @@ pub struct DesktopStore {
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
     pub(crate) local_session_status: HashMap<ThreadId, qioqio_daemon::local_session::LocalSessionStatus>,
     pub(crate) local_blackboard: HashMap<ThreadId, Vec<BlackboardEntrySummary>>,
+    pub local_background_jobs: HashMap<ThreadId, Vec<qioqio_daemon::local_session::LocalBackgroundJob>>,
+    pub background_job_outputs: HashMap<(ThreadId, String), BackgroundJobOutputCache>,
     /// Pure in-memory runtime projection per `(thread_id, member_id)` for multi-agent Rooms.
     pub room_member_runtime: HashMap<(ThreadId, String), MemberRuntimeView>,
     /// Maps active private DM `turn_id` -> `(thread_id, member_id)` so streaming deltas route into
@@ -781,7 +807,7 @@ pub struct DesktopStore {
     pub selected_room_inspector: Option<(ThreadId, String)>,
     /// User toggle requesting a task-scoped isolated worktree on the next Room message send.
     pub room_next_isolation: RoomTaskIsolation,
-    /// Interactive state for the Add/Edit Room Member modal.
+        /// Interactive state for the Add/Edit Room Member modal.
     pub room_member_modal: Option<RoomMemberModalState>,
     pub remote_workspace: crate::state::remote_workspace::RemoteWorkspacePool,
     pub remote_ssh_modal: crate::state::remote_workspace::RemoteSshModalState,
@@ -792,6 +818,9 @@ pub struct DesktopStore {
     pub remote_hub_advanced_open: bool,
     /// In-memory wall-clock timers + raw thinking buffers keyed by active `turn_id`.
     pub(crate) active_turn_timings: HashMap<String, ActiveTurnTiming>,
+    /// Thinking blocks explicitly toggled by the user `(turn_id, seg_idx)` so delayed
+    /// auto-collapse never overrides manual expand/collapse choices.
+    pub(crate) user_toggled_thinking: HashSet<(String, Option<usize>)>,
     pub compaction_in_flight: Option<ThreadId>,
     /// Compaction timeline cards that succeeded in runtime/daemon but failed SQLite persistence.
     /// Held so subsequent standalone `StatusUpdate` / `Welcome` frames cannot persist usage
@@ -936,6 +965,7 @@ mod remote_ssh_and_hub;
 mod research;
 mod room;
 mod summary_and_schedule;
+mod thread_search;
 mod threads;
 mod turn_projection;
 
@@ -946,6 +976,10 @@ pub use assets::{AssetGraphSubView, AssetSpaceState, AssetViewMode};
 pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
+pub use thread_search::{
+    ThreadSearchMatch, ThreadSearchResults, ThreadSearchState, ThreadSearchTarget,
+    compute_thread_search_results, find_match_byte_ranges, markdown_visible_text,
+};
 pub use fact_cloud::{
     FactCloudExplorerState, FactCloudTab, GraphDragState, fact_version_drift_warning,
     resolve_desktop_facts_dir,

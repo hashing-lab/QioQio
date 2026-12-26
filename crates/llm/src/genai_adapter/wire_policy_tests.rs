@@ -169,16 +169,68 @@ fn clamp_min_effort_and_options_respect_tool_turns_scope_and_minimal_bypass() {
         }]);
     let mut masked_wrapup = make_request("custom-v1", ReasoningEffort::Low, true);
     masked_wrapup.visible_tool_mask = Some(BTreeSet::new());
-    let built = to_genai_options(&masked_wrapup, &cfg, false, None, true, false);
+    let built = to_genai_options(&masked_wrapup, &cfg, false, None, true, false, true);
     assert_eq!(built.wire_effort_label.as_deref(), Some("low"));
     assert!(!built.sent_budget_tokens);
     assert!(!built.sent_tool_choice_none);
 
     // Even when `preserve_wrapup_tools = true` keeps `tools` on the wire for KV-cache preservation,
     // `has_tools` for `MinEffortFloorScope::ToolTurns` still sees empty effective tools -> stays low.
-    let built_preserved = to_genai_options(&masked_wrapup, &cfg, false, None, true, true);
+    let built_preserved = to_genai_options(&masked_wrapup, &cfg, false, None, true, true, true);
     assert_eq!(built_preserved.wire_effort_label.as_deref(), Some("low"));
     assert!(built_preserved.sent_tool_choice_none);
+}
+
+#[tokio::test]
+async fn wire_medium_effort_400_latches_off_and_retries_with_high() {
+    let reject_body = r#"{"type":"error","error":{"type":"invalid_request_error","code":"1210","message":"[1210][该模型始终思考，不支持关闭思考；请使用 low、high 或 max。][req-1]"},"request_id":"req-1"}"#;
+    let (base_url, server) = spawn_recording_http_server(vec![
+        ("400 Bad Request", "application/json", reject_body),
+        ("200 OK", "application/json", anthropic_json_reply("ok-1")),
+        ("200 OK", "application/json", anthropic_json_reply("ok-2")),
+    ])
+    .await;
+
+    let provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("custom-anthropic")
+            .with_endpoint(
+                EndpointOverride::new()
+                    .with_adapter_kind("anthropic")
+                    .with_base_url(base_url)
+                    .with_api_key("test-key"),
+            )
+            .with_anthropic_effort_relay(AnthropicEffortRelayMode::OutputConfigEffort),
+    )
+    .unwrap();
+
+    // First call sends `medium` -> gets 400 -> transparently retries with `high` and succeeds!
+    let r1 = provider
+        .complete(make_request("custom-reasoning-v5", ReasoningEffort::Medium, true))
+        .await
+        .expect("medium-effort 400 must self-heal to high");
+    assert_eq!(r1.content, "ok-1");
+
+    // Second call remembers `medium_effort_supported = false` and sends `high` immediately!
+    let r2 = provider
+        .complete(make_request("custom-reasoning-v5", ReasoningEffort::Medium, true))
+        .await
+        .expect("subsequent call must use latched high effort immediately");
+    assert_eq!(r2.content, "ok-2");
+
+    let recorded = server.await.unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[0].pointer("/output_config/effort"),
+        Some(&serde_json::json!("medium"))
+    );
+    assert_eq!(
+        recorded[1].pointer("/output_config/effort"),
+        Some(&serde_json::json!("high"))
+    );
+    assert_eq!(
+        recorded[2].pointer("/output_config/effort"),
+        Some(&serde_json::json!("high"))
+    );
 }
 
 #[tokio::test]

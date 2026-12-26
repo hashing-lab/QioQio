@@ -937,6 +937,12 @@ pub enum TurnSegment {
         id: String,
         text: String,
     },
+    /// Chronological anchor pointing to a mid-turn `TimelineItem::ApprovalCard` or
+    /// `TimelineItem::AskUserCard` so that once decided, the compact resolved card renders
+    /// right where the interaction occurred instead of trailing at the bottom above the composer.
+    Interaction {
+        item_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -951,6 +957,7 @@ pub enum ApprovalTier {
 pub enum ApprovalDecision {
     AllowOnce,
     AllowSession,
+    AllowSessionAll,
     Deny,
 }
 
@@ -963,6 +970,11 @@ impl ApprovalDecision {
         match self {
             Self::AllowOnce => tr(locale, "Allowed Once", "已允许本次"),
             Self::AllowSession => tr(locale, "Allowed for Session", "本会话已允许"),
+            Self::AllowSessionAll => tr(
+                locale,
+                "Always Allowed Reads (Session)",
+                "当前会话已永远允许读取",
+            ),
             Self::Deny => tr(locale, "Denied", "已拒绝"),
         }
     }

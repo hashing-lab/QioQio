@@ -2,10 +2,10 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { SchedulesView, type SchedulesViewProps } from "../components/schedules/SchedulesView";
 
-vi.mock("../hooks/useThemeAndLocale", () => ({ useUiPrefs: () => ({ t: (en: string) => en }) }));
-function setup(role: SchedulesViewProps["role"], schedules: unknown[] = []) {
+vi.mock("../hooks/useThemeAndLocale", () => ({ useUiPrefs: () => ({ locale: "zh-CN", t: (en: string) => en }) }));
+function setup(role: SchedulesViewProps["role"], schedules: unknown[] = [], recentRuns: unknown[] = []) {
   const upsertSchedule = vi.fn();
-  const state = { recentRuns: [], schedules, refreshSchedules: vi.fn(), upsertSchedule } as unknown as SchedulesViewProps["state"];
+  const state = { recentRuns, schedules, refreshSchedules: vi.fn(), upsertSchedule } as unknown as SchedulesViewProps["state"];
   render(<SchedulesView role={role} state={state} workspace={{ projects: [] } as unknown as SchedulesViewProps["workspace"]} activeThreadId={null} />);
   return upsertSchedule;
 }
@@ -45,4 +45,30 @@ it("exposes paused status and non-default settings when editing without expandin
   expect(screen.getByText("Plan only · 3 runs max")).toBeTruthy();
   expect(screen.getByText("More options").closest("details")?.open).toBe(false);
   expect(save).not.toHaveBeenCalled();
+});
+
+it("labels known history states and preserves unknown status for viewers", () => {
+  const statuses = ["running", "succeeded", "failed", "missed", "queued", "idle", "future-state"];
+  const save = setup("viewer", [], statuses.map(status => ({ run_id: status, schedule_id: "demo", status })));
+  expect(screen.getByText("Failed", { exact: true }).getAttribute("data-run-status")).toBe("failed");
+  for (const label of ["Running", "Succeeded", "Failed", "Missed", "Queued", "Ready", "future-state"]) {
+    expect(screen.getByText(label, {exact: true})).toBeTruthy();
+  }
+  expect(save).not.toHaveBeenCalled();
+});
+it("does not advertise a cached next time for a paused plan", () => {
+  const plan = {id:"p",title:"Example",prompt:"Review",trigger_kind:"interval",trigger_expr:"30m",work_mode:"plan"};
+  const save = setup("viewer", [{...plan,enabled:false,next_run_at_ms:123456789}, {...plan,id:"e",enabled:true,next_run_at_ms:null}]);
+  expect(screen.getByText("Next: Paused")).toBeTruthy();
+  expect(screen.getByText("Next: No upcoming run")).toBeTruthy();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("formats the next run timestamp in the selected UI locale", () => {
+  const at = 123456789;
+  setup("viewer", [{ id: "p", title: "Example", prompt: "Review", trigger_kind: "interval",
+    trigger_expr: "30m", work_mode: "plan", enabled: true, next_run_at_ms: at }], [{run_id:"r",schedule_id:"p",status:"succeeded",started_at_ms:222222222}]);
+  const local = new Date(at).toLocaleString("zh-CN", {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+  expect(screen.getByText("Next: " + local)).toBeTruthy();
+  expect(screen.getByText(new Date(222222222).toLocaleString("zh-CN", {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}))).toBeTruthy();
 });

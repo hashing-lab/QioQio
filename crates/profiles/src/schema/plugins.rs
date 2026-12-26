@@ -507,6 +507,8 @@ pub struct M10SafetyGuardConfig {
     pub redact_secrets_in_output: bool,
     #[serde(default = "default_true")]
     pub use_default_sensitive_globs: bool,
+    #[serde(default = "default_true")]
+    pub protect_existing_tests: bool,
 }
 
 impl Default for M10SafetyGuardConfig {
@@ -517,6 +519,7 @@ impl Default for M10SafetyGuardConfig {
             enable_ask_user: true,
             redact_secrets_in_output: true,
             use_default_sensitive_globs: true,
+            protect_existing_tests: true,
         }
     }
 }

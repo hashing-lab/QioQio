@@ -483,7 +483,9 @@ async fn case4c_stream_handshake_rejection_is_probed_before_the_stream_is_handed
         match item.expect("chunk") {
             LlmStreamChunk::TextDelta(delta) => text.push_str(&delta),
             LlmStreamChunk::Done(_) => done = true,
-            LlmStreamChunk::ReasoningDelta(_) | LlmStreamChunk::ToolCallDelta { .. } => {}
+            LlmStreamChunk::ReasoningDelta(_)
+            | LlmStreamChunk::ToolCallDelta { .. }
+            | LlmStreamChunk::Reset { .. } => {}
         }
     }
     assert_eq!(text, "streamed");

@@ -329,7 +329,7 @@ export function DesktopSidebar({
           }}
           className="min-w-0 flex-1 text-left flex items-center gap-2 rounded-[var(--qio-radius-sm)] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--qio-focus)]"
         >
-          <span className="text-[var(--qio-font-sm)] truncate">
+          <span className="text-[length:var(--qio-font-sm)] truncate">
             {thread.title || t("Untitled thread", "未命名对话")}
           </span>
         </button>
@@ -348,7 +348,7 @@ export function DesktopSidebar({
               {thread.pending_approval_count}
             </span>
           ) : (
-            <span className="w-[5ch] truncate text-right tabular-nums text-[var(--qio-font-micro)] text-[var(--qio-muted)] group-hover/row:invisible group-focus-within/row:invisible"
+            <span className="w-[5ch] truncate text-right tabular-nums text-[length:var(--qio-font-micro)] text-[var(--qio-muted)] group-hover/row:invisible group-focus-within/row:invisible"
               title={thread.updated_at}
             >
               {threadAge(thread.last_activity_ms, thread.updated_at, t("now", "刚刚"), t("1d", "昨天"))}

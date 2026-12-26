@@ -50,6 +50,8 @@ export function MobileComposerDock({
   const nextSuggestion = activeThread.snapshot?.next_suggestion ?? null;
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    // A detached paste pill cannot preserve a selection inside existing text.
+    if (e.currentTarget.value.length > 0) return;
     const pasted = e.clipboardData.getData("text/plain");
     if (!pasted) return;
     const outcome = composer.handlePaste(
@@ -63,7 +65,7 @@ export function MobileComposerDock({
   };
 
   const chipClass =
-    "shrink-0 min-h-[34px] px-2.5 rounded-full border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] text-[var(--qio-font-xs)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer transition-colors";
+    "shrink-0 min-h-[34px] px-2.5 rounded-full border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] text-[length:var(--qio-font-xs)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer transition-colors";
 
   return (
     <div className="shrink-0 bg-[var(--qio-canvas)] px-3 pt-1.5 pb-[calc(10px+env(safe-area-inset-bottom))] space-y-2">
@@ -161,7 +163,10 @@ export function MobileComposerDock({
 
       {(composer.pills.length > 0 || composer.chips.length > 0) && (
         <div data-composer-references className="flex max-h-[min(8rem,28dvh)] min-w-0 flex-col gap-1.5 overflow-y-auto overscroll-y-contain qio-scrollbar [&>*]:shrink-0">
-          <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
+          <PastePillsRow pills={composer.pills} onRemovePill={(id, restoreFocus) => {
+                composer.removePill(id);
+                if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
+              }} />
           <ContextChipsRow
             chips={composer.chips}
             insideScrollRegion

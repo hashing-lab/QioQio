@@ -52,8 +52,11 @@ pub(super) fn render_user_message(
     room_config: Option<&RoomConfig>,
     project_root: Option<&str>,
     timestamp: &str,
+    search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     palette: &DesktopPalette,
     locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     let parsed_schedule = crate::domain::parse_scheduled_trigger_prompt(text);
     let display_body = parsed_schedule
@@ -105,24 +108,20 @@ pub(super) fn render_user_message(
             )
         })
         .child(
-            // Row wrapper ensures Taffy resolves the bubble's clamped width on the main axis
-            // BEFORE measuring wrapped `TextView::markdown` height on the cross axis (prevents
-            // shrink-to-fit bubbles inside `v_flex().items_end()` from reserving too few lines).
-            h_flex()
-                .w_full()
-                .justify_end()
-                .child(
-                    v_flex()
-                        .id(ElementId::Name(format!("usr-bubble-{id}").into()))
-                        .max_w(px(600.0))
-                        .min_w_0()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .rounded_2xl()
-                        .bg(palette.bg_message_user)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+            // Keep the bubble directly inside `v_flex().items_end()` (avoid an `h_flex()` row
+            // wrapper): with `TextView::markdown`, `h_flex()` main-axis shrinking traps Taffy's
+            // retained layout at the narrowest historical width when widening back out.
+            v_flex()
+                .id(ElementId::Name(format!("usr-bubble-{id}").into()))
+                .max_w(px(600.0))
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .rounded_2xl()
+                .bg(palette.bg_message_user)
+                .border_1()
+                .border_color(palette.border_subtle)
                 .when(!chips.is_empty(), |this| {
                     this.child(h_flex().flex_wrap().items_center().gap_1p5().children(chips.iter().map(|chip| {
                         let resolved = crate::ui::composer::attachments::resolve_attachment_path(
@@ -288,19 +287,43 @@ pub(super) fn render_user_message(
                     )
                 })
                 .when(!display_body.trim().is_empty(), |this| {
-                    this.child(
+                    let body_el: AnyElement = if let Some(ctx) = search_ctx {
+                        let hl = ctx.for_target(
+                            id,
+                            crate::state::app_state::ThreadSearchTarget::UserBody,
+                        );
+                        render_searchable_plain_markdown(
+                            app_state,
+                            &format!("usr-sel-{id}"),
+                            display_body.to_string(),
+                            palette.fonts.body,
+                            palette.prose_body_fg(),
+                            gpui_kit::relative(1.58),
+                            hl,
+                            ctx.scroll_handle,
+                            palette,
+                            window,
+                            cx,
+                        )
+                        .into_any_element()
+                    } else {
                         TextView::markdown(
                             ElementId::Name(format!("usr-sel-{id}").into()),
                             display_body.to_string(),
                         )
                         .selectable(true)
                         .style(markdown_text_view_style(palette))
-                        .inline_code_style(markdown_inline_code_refinement(palette))
+                        .inline_code_style(markdown_inline_code_refinement(
+                            palette.fonts.body,
+                            palette,
+                        ))
                         .blockquote_style(markdown_blockquote_refinement(palette))
-                        .line_height(gpui_kit::relative(1.65))
+                        .line_height(gpui_kit::relative(1.58))
                         .text_size(palette.fonts.body)
-                        .text_color(palette.text_primary),
-                    )
+                        .text_color(palette.prose_body_fg())
+                        .into_any_element()
+                    };
+                    this.child(body_el)
                 })
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                     cx.stop_propagation();
@@ -338,7 +361,6 @@ pub(super) fn render_user_message(
                     open_context_menu(&st_copy, ev.position, menu, window, cx);
                 })
                 .test_support(),
-                ),
         )
         // Secondary metadata is available without competing with message content.
         .child(
@@ -443,68 +465,63 @@ pub(crate) fn render_simple_user_bubble(
             )
         })
         .child(
-            h_flex()
-                .w_full()
-                .justify_end()
+            v_flex()
+                .id(ElementId::Name(format!("insp-usr-bubble-{id}").into()))
+                .max_w(px(max_width))
+                .min_w_0()
+                .px_4()
+                .py_3()
+                .rounded_2xl()
+                .bg(if is_warn {
+                    palette.warning_soft
+                } else {
+                    palette.bg_message_user
+                })
+                .border_1()
+                .border_color(if is_warn {
+                    palette.warning.opacity(0.5)
+                } else {
+                    palette.border_subtle
+                })
                 .child(
-                    v_flex()
-                        .id(ElementId::Name(format!("insp-usr-bubble-{id}").into()))
-                        .max_w(px(max_width))
-                        .min_w_0()
-                        .px_4()
-                        .py_3()
-                        .rounded_2xl()
-                        .bg(if is_warn {
-                            palette.warning_soft
-                        } else {
-                            palette.bg_message_user
-                        })
-                        .border_1()
-                        .border_color(if is_warn {
-                            palette.warning.opacity(0.5)
-                        } else {
-                            palette.border_subtle
-                        })
-                        .child(
-                            TextView::markdown(
-                                ElementId::Name(format!("insp-usr-sel-{id}").into()),
-                                text.to_owned(),
-                            )
-                            .selectable(true)
-                            .style(markdown_text_view_style(palette))
-                            .inline_code_style(markdown_inline_code_refinement(palette))
-                            .blockquote_style(markdown_blockquote_refinement(palette))
-                            .line_height(gpui_kit::relative(1.65))
-                            .text_size(palette.fonts.body)
-                            .text_color(palette.text_primary),
-                        )
-                        .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
-                            cx.stop_propagation();
-                            let msg = copy_user.clone();
-                            let st = st_copy.clone();
-                            let menu = ContextMenuBuilder::new(menu_id.clone())
-                                .item(
-                                    "insp-user-copy-msg",
-                                    tr(locale, "Copy", "复制"),
-                                    Some(LucideIcon::Copy),
-                                    move |_, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            msg.clone(),
-                                        ));
-                                        st.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(locale, "Copied message", "已复制消息"),
-                                                None,
-                                            );
-                                            cx.notify();
-                                        });
-                                    },
-                                );
-                            open_context_menu(&st_copy, ev.position, menu, window, cx);
-                        })
-                        .test_support(),
-                ),
+                    TextView::markdown(
+                        ElementId::Name(format!("insp-usr-sel-{id}").into()),
+                        text.to_owned(),
+                    )
+                    .selectable(true)
+                    .style(markdown_text_view_style(palette))
+                    .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
+                    .blockquote_style(markdown_blockquote_refinement(palette))
+                    .line_height(gpui_kit::relative(1.58))
+                    .text_size(palette.fonts.body)
+                    .text_color(palette.prose_body_fg()),
+                )
+                .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    let msg = copy_user.clone();
+                    let st = st_copy.clone();
+                    let menu = ContextMenuBuilder::new(menu_id.clone())
+                        .item(
+                            "insp-user-copy-msg",
+                            tr(locale, "Copy", "复制"),
+                            Some(LucideIcon::Copy),
+                            move |_, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    msg.clone(),
+                                ));
+                                st.update(cx, |s, cx| {
+                                    s.store.push_toast(
+                                        ToastLevel::Info,
+                                        tr(locale, "Copied message", "已复制消息"),
+                                        None,
+                                    );
+                                    cx.notify();
+                                });
+                            },
+                        );
+                    open_context_menu(&st_copy, ev.position, menu, window, cx);
+                })
+                .test_support(),
         )
         .child(
             h_flex()
@@ -790,9 +807,9 @@ pub(super) fn render_session_handoff_card(
                                 )
                                 .selectable(true)
                                 .style(markdown_text_view_style(palette))
-                                .inline_code_style(markdown_inline_code_refinement(palette))
+                                .inline_code_style(markdown_inline_code_refinement(palette.fonts.xs, palette))
                                 .blockquote_style(markdown_blockquote_refinement(palette))
-                                .line_height(gpui_kit::relative(1.6))
+                                .line_height(gpui_kit::relative(1.58))
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary),
                             )
@@ -842,6 +859,7 @@ fn render_thinking_disclosure(
     tb: &ThinkingBlock,
     clean_text: String,
     id_prefix: &str,
+    search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -927,6 +945,36 @@ fn render_thinking_disclosure(
                 ),
         )
         .when(tb.expanded, |box_el| {
+            let think_el: AnyElement = if let Some((ctx, window, cx)) = search_bundle {
+                let hl = ctx.for_target(
+                    turn_id,
+                    crate::state::app_state::ThreadSearchTarget::AssistantThinking { seg_idx },
+                );
+                render_searchable_plain_markdown(
+                    app_state,
+                    sel_id.as_ref(),
+                    clean_text,
+                    palette.fonts.body,
+                    palette.text_secondary,
+                    gpui_kit::relative(1.58),
+                    hl,
+                    ctx.scroll_handle,
+                    palette,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                TextView::markdown(ElementId::Name(sel_id), clean_text)
+                    .selectable(true)
+                    .style(markdown_text_view_style(palette))
+                    .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
+                    .blockquote_style(markdown_blockquote_refinement(palette))
+                    .line_height(gpui_kit::relative(1.58))
+                    .text_size(palette.fonts.body)
+                    .text_color(palette.text_secondary)
+                    .into_any_element()
+            };
             box_el.child(motion::animate_expand_reveal(
                 div()
                     .id(ElementId::Name(body_id))
@@ -937,78 +985,309 @@ fn render_thinking_disclosure(
                     .py_1()
                     .border_l_1()
                     .border_color(palette.border_subtle)
-                    .child(
-                        TextView::markdown(ElementId::Name(sel_id), clean_text)
-                            .selectable(true)
-                            .style(markdown_text_view_style(palette))
-                            .inline_code_style(markdown_inline_code_refinement(palette))
-                            .blockquote_style(markdown_blockquote_refinement(palette))
-                            .line_height(gpui_kit::relative(1.6))
-                            .text_size(palette.fonts.body)
-                            .text_color(palette.text_secondary),
-                    )
+                    .child(think_el)
                     .test_support(),
                 ElementId::Name(body_anim_id),
             ))
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrevOutlineKind {
+    Heading(u8),
+    Body,
+    Rule,
+}
+
+fn normalize_outline_level(level: u8, min_heading_level: Option<u8>) -> u8 {
+    match min_heading_level {
+        Some(min) if min >= 3 => level.saturating_sub(min - 2).clamp(2, 6),
+        _ => level.clamp(1, 6),
+    }
+}
+
+fn heading_left_indent_px(eff_level: u8) -> f32 {
+    match eff_level {
+        1 | 2 => 0.0,
+        3 => 16.0,
+        4 => 32.0,
+        _ => 44.0,
+    }
+}
+
+fn heading_top_gap_px(eff_level: u8, prev: Option<PrevOutlineKind>) -> f32 {
+    let Some(prev) = prev else {
+        return 0.0;
+    };
+    match eff_level {
+        1 => 22.0,
+        2 => match prev {
+            PrevOutlineKind::Heading(1) => 14.0,
+            PrevOutlineKind::Heading(2) => 18.0,
+            PrevOutlineKind::Heading(_) | PrevOutlineKind::Body | PrevOutlineKind::Rule => 24.0,
+        },
+        3 => match prev {
+            PrevOutlineKind::Heading(2) => 12.0,
+            PrevOutlineKind::Heading(_) => 14.0,
+            PrevOutlineKind::Body => 20.0,
+            PrevOutlineKind::Rule => 16.0,
+        },
+        4 => match prev {
+            PrevOutlineKind::Heading(_) => 8.0,
+            PrevOutlineKind::Body | PrevOutlineKind::Rule => 14.0,
+        },
+        _ => match prev {
+            PrevOutlineKind::Heading(_) => 6.0,
+            PrevOutlineKind::Body | PrevOutlineKind::Rule => 10.0,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_markdown_chunk_group(
     app_state: &Entity<AppState>,
+    turn_id: &str,
+    seg_idx: Option<usize>,
     id_prefix: &str,
     markdown: &str,
     project_root: Option<&str>,
+    workspace_files: &[String],
     research_source_count: usize,
     max_image_w: f32,
     max_image_h: f32,
+    mut search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let segments = split_markdown_preserving_tables(markdown);
+    let nodes = split_markdown_outline(markdown);
+    let min_heading_level = nodes
+        .iter()
+        .filter_map(|n| match n {
+            MarkdownOutlineNode::Heading { level, .. } => Some(*level),
+            _ => None,
+        })
+        .min();
     let st_tbl = app_state.clone();
-    v_flex()
-        .w_full()
-        .gap_3p5()
-        .children(segments.into_iter().enumerate().map(|(idx, seg)| match seg {
-            MarkdownSegment::Prose(chunk) => div()
-                .w_full()
-                .min_w_0()
-                .child(render_selectable_markdown_chunk_with_citations(
-                    &st_tbl,
-                    &format!("asst-md-{id_prefix}-{idx}"),
-                    chunk,
-                    research_source_count,
-                    palette.fonts.body,
-                    palette.text_primary,
-                    gpui_kit::relative(1.65),
-                    palette,
-                    locale,
-                ))
-                .into_any_element(),
-            MarkdownSegment::CodeBlock { language, code } => render_treesitter_code_card(
-                app_state,
-                &format!("{id_prefix}-{idx}"),
-                &language,
-                &code,
-                highlighter,
-                palette,
-                locale,
-            ),
-            MarkdownSegment::Image { alt, src } => inline_image::render_inline_image_card(
-                app_state,
-                format!("asst-img-{id_prefix}-{idx}"),
-                &alt,
-                &src,
-                project_root,
-                max_image_w,
-                max_image_h,
-                palette,
-                locale,
-            ),
-            MarkdownSegment::Table { .. } => div().into_any_element(),
-        }))
+    let mut children: Vec<AnyElement> = Vec::with_capacity(nodes.len());
+    let mut chunk_idx = 0usize;
+    let mut prev_kind: Option<PrevOutlineKind> = None;
+
+    for node in nodes {
+        match node {
+            MarkdownOutlineNode::Heading {
+                level,
+                markdown: heading_md,
+            } => {
+                let eff = normalize_outline_level(level, min_heading_level);
+                let top_gap = heading_top_gap_px(eff, prev_kind);
+                let left_indent = heading_left_indent_px(eff);
+                let idx = chunk_idx;
+                chunk_idx += 1;
+
+                let md_el: AnyElement = if let Some((ctx, window, cx)) = search_bundle.as_mut() {
+                    let hl = ctx.for_target(
+                        turn_id,
+                        crate::state::app_state::ThreadSearchTarget::AssistantMarkdownChunk {
+                            seg_idx,
+                            chunk_idx: idx,
+                        },
+                    );
+                    render_searchable_markdown_chunk(
+                        &st_tbl,
+                        &format!("asst-md-{id_prefix}-{idx}"),
+                        heading_md,
+                        research_source_count,
+                        project_root,
+                        workspace_files,
+                        palette.fonts.body,
+                        palette.prose_body_fg(),
+                        gpui_kit::relative(1.58),
+                        hl,
+                        ctx.scroll_handle,
+                        palette,
+                        locale,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    render_selectable_markdown_chunk_with_citations_and_paths(
+                        &st_tbl,
+                        &format!("asst-md-{id_prefix}-{idx}"),
+                        heading_md,
+                        research_source_count,
+                        project_root,
+                        workspace_files,
+                        palette.fonts.body,
+                        palette.prose_body_fg(),
+                        gpui_kit::relative(1.58),
+                        palette,
+                        locale,
+                    )
+                    .into_any_element()
+                };
+
+                let mut wrapper = div().w_full().min_w_0();
+                if top_gap > 0.0 {
+                    wrapper = wrapper.pt(px(top_gap));
+                }
+                if left_indent > 0.0 {
+                    wrapper = wrapper.pl(px(left_indent));
+                }
+                if eff == 2 {
+                    wrapper = wrapper.pb_1p5().border_b_1().border_color(
+                        palette
+                            .border_subtle
+                            .opacity(if palette.is_dark { 0.65 } else { 0.85 }),
+                    );
+                }
+                children.push(wrapper.child(md_el).into_any_element());
+                prev_kind = Some(PrevOutlineKind::Heading(eff));
+            }
+            MarkdownOutlineNode::HorizontalRule => {
+                let mut rule = div()
+                    .w_full()
+                    .py_1()
+                    .child(div().w_full().h(px(1.0)).bg(palette.border_subtle));
+                if prev_kind.is_some() {
+                    rule = rule.mt(px(14.0));
+                }
+                children.push(rule.into_any_element());
+                prev_kind = Some(PrevOutlineKind::Rule);
+            }
+            MarkdownOutlineNode::SectionBody {
+                heading_level,
+                segments,
+            } => {
+                let eff = heading_level.map(|lvl| normalize_outline_level(lvl, min_heading_level));
+                let top_gap = match prev_kind {
+                    None => 0.0,
+                    Some(PrevOutlineKind::Heading(2)) => 8.0,
+                    Some(PrevOutlineKind::Heading(_)) => 6.0,
+                    Some(PrevOutlineKind::Rule | PrevOutlineKind::Body) => 10.0,
+                };
+
+                let mut seg_els: Vec<AnyElement> = Vec::with_capacity(segments.len());
+                for seg in segments {
+                    let idx = chunk_idx;
+                    chunk_idx += 1;
+                    let el: AnyElement = match seg {
+                        MarkdownSegment::Prose(chunk) => {
+                            let md_el: AnyElement =
+                                if let Some((ctx, window, cx)) = search_bundle.as_mut() {
+                                    let hl = ctx.for_target(
+                                        turn_id,
+                                        crate::state::app_state::ThreadSearchTarget::AssistantMarkdownChunk {
+                                            seg_idx,
+                                            chunk_idx: idx,
+                                        },
+                                    );
+                                    render_searchable_markdown_chunk(
+                                        &st_tbl,
+                                        &format!("asst-md-{id_prefix}-{idx}"),
+                                        chunk,
+                                        research_source_count,
+                                        project_root,
+                                        workspace_files,
+                                        palette.fonts.body,
+                                        palette.prose_body_fg(),
+                                        gpui_kit::relative(1.58),
+                                        hl,
+                                        ctx.scroll_handle,
+                                        palette,
+                                        locale,
+                                        window,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    render_selectable_markdown_chunk_with_citations_and_paths(
+                                        &st_tbl,
+                                        &format!("asst-md-{id_prefix}-{idx}"),
+                                        chunk,
+                                        research_source_count,
+                                        project_root,
+                                        workspace_files,
+                                        palette.fonts.body,
+                                        palette.prose_body_fg(),
+                                        gpui_kit::relative(1.58),
+                                        palette,
+                                        locale,
+                                    )
+                                    .into_any_element()
+                                };
+                            div().w_full().min_w_0().child(md_el).into_any_element()
+                        }
+                        MarkdownSegment::CodeBlock { language, code } => {
+                            if let Some((ctx, window, cx)) = search_bundle.as_mut() {
+                                let hl = ctx.for_target(
+                                    turn_id,
+                                    crate::state::app_state::ThreadSearchTarget::AssistantCodeBlock {
+                                        seg_idx,
+                                        chunk_idx: idx,
+                                    },
+                                );
+                                crate::ui::code_view::code_block::render_treesitter_code_card_searchable(
+                                    app_state,
+                                    &format!("{id_prefix}-{idx}"),
+                                    &language,
+                                    &code,
+                                    hl,
+                                    ctx.scroll_handle,
+                                    palette,
+                                    locale,
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                render_treesitter_code_card(
+                                    app_state,
+                                    &format!("{id_prefix}-{idx}"),
+                                    &language,
+                                    &code,
+                                    highlighter,
+                                    palette,
+                                    locale,
+                                )
+                            }
+                        }
+                        MarkdownSegment::Image { alt, src } => inline_image::render_inline_image_card(
+                            app_state,
+                            format!("asst-img-{id_prefix}-{idx}"),
+                            &alt,
+                            &src,
+                            project_root,
+                            max_image_w,
+                            max_image_h,
+                            palette,
+                            locale,
+                        ),
+                        MarkdownSegment::Table { .. } => div().into_any_element(),
+                    };
+                    seg_els.push(el);
+                }
+
+                let inner = v_flex().w_full().min_w_0().gap_2p5().children(seg_els);
+                let section_el = match eff {
+                    None | Some(1) => inner,
+                    Some(2) => inner.pl(px(16.0)),
+                    Some(3) => inner.pl(px(30.0)),
+                    Some(4) => inner.pl(px(44.0)),
+                    Some(_) => inner.pl(px(54.0)),
+                };
+
+                let mut outer = div().w_full().min_w_0().child(section_el);
+                if top_gap > 0.0 {
+                    outer = outer.pt(px(top_gap));
+                }
+                children.push(outer.into_any_element());
+                prev_kind = Some(PrevOutlineKind::Body);
+            }
+        }
+    }
+
+    v_flex().w_full().min_w_0().children(children)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1030,6 +1309,12 @@ impl Default for AssistantTurnRenderOptions<'static> {
     }
 }
 
+pub(super) struct AnchoredInteractionsView<'a> {
+    pub items: &'a std::collections::HashMap<String, TimelineItem>,
+    pub expanded_resolved_approvals: &'a std::collections::HashSet<String>,
+    pub expanded_submitted_ask_users: &'a std::collections::HashSet<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_assistant_turn(
     app_state: &Entity<AppState>,
@@ -1046,6 +1331,9 @@ pub(super) fn render_assistant_turn(
     markdown: &str,
     segments: Vec<TurnSegment>,
     project_root: Option<&str>,
+    workspace_files: &[String],
+    session_changes_card: Option<AnyElement>,
+    anchored_interactions: &AnchoredInteractionsView<'_>,
     is_streaming: bool,
     awaiting_action: bool,
     duration_ms: u64,
@@ -1055,11 +1343,14 @@ pub(super) fn render_assistant_turn(
     cost_usd: f64,
     research_source_count: usize,
     show_report_cta: bool,
+    search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
-    render_assistant_turn_with_options(
+    render_assistant_turn_inner(
         app_state,
         id,
         model_id,
@@ -1074,6 +1365,9 @@ pub(super) fn render_assistant_turn(
         markdown,
         segments,
         project_root,
+        workspace_files,
+        session_changes_card,
+        Some(anchored_interactions),
         is_streaming,
         awaiting_action,
         duration_ms,
@@ -1083,6 +1377,7 @@ pub(super) fn render_assistant_turn(
         cost_usd,
         research_source_count,
         show_report_cta,
+        search_ctx.map(|ctx| (ctx, window, cx)),
         highlighter,
         palette,
         locale,
@@ -1115,6 +1410,75 @@ pub(crate) fn render_assistant_turn_with_options(
     cost_usd: f64,
     research_source_count: usize,
     show_report_cta: bool,
+    highlighter: &SyntaxHighlighter,
+    palette: &DesktopPalette,
+    locale: Locale,
+    opts: AssistantTurnRenderOptions<'_>,
+) -> impl IntoElement {
+    render_assistant_turn_inner(
+        app_state,
+        id,
+        model_id,
+        agent_backend,
+        participant,
+        task_worktree_id,
+        active_thread_id,
+        room_config,
+        thinking,
+        work_log,
+        work_log_collapsed,
+        markdown,
+        segments,
+        project_root,
+        &[],
+        None,
+        None,
+        is_streaming,
+        awaiting_action,
+        duration_ms,
+        tokens_in,
+        tokens_out,
+        cached_tokens,
+        cost_usd,
+        research_source_count,
+        show_report_cta,
+        None,
+        highlighter,
+        palette,
+        locale,
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assistant_turn_inner(
+    app_state: &Entity<AppState>,
+    id: &str,
+    model_id: &str,
+    agent_backend: Option<AgentBackend>,
+    participant: Option<&ParticipantTag>,
+    task_worktree_id: Option<&str>,
+    active_thread_id: Option<&str>,
+    room_config: Option<&RoomConfig>,
+    thinking: Option<ThinkingBlock>,
+    work_log: Vec<WorkLogEntry>,
+    work_log_collapsed: bool,
+    markdown: &str,
+    segments: Vec<TurnSegment>,
+    project_root: Option<&str>,
+    workspace_files: &[String],
+    session_changes_card: Option<AnyElement>,
+    anchored_interactions: Option<&AnchoredInteractionsView<'_>>,
+    is_streaming: bool,
+    awaiting_action: bool,
+    duration_ms: u64,
+    tokens_in: u64,
+    tokens_out: u64,
+    cached_tokens: u64,
+    cost_usd: f64,
+    research_source_count: usize,
+    show_report_cta: bool,
+    mut search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1169,6 +1533,8 @@ pub(crate) fn render_assistant_turn_with_options(
                 .iter()
                 .any(|eid| work_log.iter().any(|e| e.id == *eid)),
             TurnSegment::Markdown { text, .. } => !text.trim().is_empty(),
+            TurnSegment::Interaction { item_id } => anchored_interactions
+                .is_some_and(|view| view.items.contains_key(item_id)),
         })
     } else {
         has_markdown || has_work_log || cleaned_thinking.is_some()
@@ -1343,17 +1709,21 @@ pub(crate) fn render_assistant_turn_with_options(
             let mut seen_primary_think = false;
             let mut seen_primary_wl = false;
             let mut prev_was_process = false;
-            this.children(segments.into_iter().enumerate().filter_map(|(seg_idx, seg)| {
+            let mut seg_els: Vec<AnyElement> = Vec::with_capacity(segments.len());
+            for (seg_idx, seg) in segments.into_iter().enumerate() {
                 match seg {
                     TurnSegment::Thinking(tb) => {
                         let clean_text = crate::state::sanitize_thinking_text(&tb.text).to_owned();
                         if clean_text.is_empty() {
-                            return None;
+                            continue;
                         }
                         let is_primary = !seen_primary_think;
                         seen_primary_think = true;
                         prev_was_process = true;
-                        Some(
+                        let sb = search_bundle
+                            .as_mut()
+                            .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                        seg_els.push(
                             render_thinking_disclosure(
                                 app_state,
                                 id,
@@ -1362,11 +1732,12 @@ pub(crate) fn render_assistant_turn_with_options(
                                 &tb,
                                 clean_text,
                                 pfx,
+                                sb,
                                 palette,
                                 locale,
                             )
                             .into_any_element(),
-                        )
+                        );
                     }
                     TurnSegment::ToolGroup {
                         id: group_id,
@@ -1378,12 +1749,12 @@ pub(crate) fn render_assistant_turn_with_options(
                             .filter_map(|eid| work_log.iter().find(|e| e.id == *eid))
                             .collect();
                         if group_entries.is_empty() {
-                            return None;
+                            continue;
                         }
                         let is_primary = !seen_primary_wl;
                         seen_primary_wl = true;
                         prev_was_process = true;
-                        Some(
+                        seg_els.push(
                             render_tool_group(
                                 app_state,
                                 id,
@@ -1401,84 +1772,182 @@ pub(crate) fn render_assistant_turn_with_options(
                                 locale,
                             )
                             .into_any_element(),
-                        )
+                        );
                     }
                     TurnSegment::Markdown { id: seg_id, text } => {
                         if text.trim().is_empty() {
-                            return None;
+                            continue;
                         }
                         let needs_breathing = prev_was_process;
                         prev_was_process = false;
-                        Some(
+                        let sb = search_bundle
+                            .as_mut()
+                            .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                        seg_els.push(
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .when(needs_breathing, gpui_kit::Styled::pt_2)
                                 .child(render_markdown_chunk_group(
                                     app_state,
+                                    id,
+                                    Some(seg_idx),
                                     &format!("{pfx}{id}-{seg_id}"),
                                     &text,
                                     project_root,
+                                    workspace_files,
                                     research_source_count,
                                     opts.max_image_w,
                                     opts.max_image_h,
+                                    sb,
                                     highlighter,
                                     palette,
                                     locale,
                                 ))
                                 .into_any_element(),
-                        )
+                        );
+                    }
+                    TurnSegment::Interaction { item_id } => {
+                        if let Some(view) = anchored_interactions
+                            && let Some(item) = view.items.get(&item_id)
+                        {
+                            match item {
+                                TimelineItem::ApprovalCard {
+                                    id: card_id,
+                                    tier,
+                                    tool_name,
+                                    target,
+                                    preview,
+                                    reason,
+                                    resolution: Some(dec),
+                                    participant,
+                                } => {
+                                    prev_was_process = true;
+                                    seg_els.push(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .py_0p5()
+                                            .child(render_approval_card_item(
+                                                app_state,
+                                                card_id,
+                                                *tier,
+                                                tool_name,
+                                                target,
+                                                preview,
+                                                reason,
+                                                Some(*dec),
+                                                participant.as_ref(),
+                                                false,
+                                                false,
+                                                view.expanded_resolved_approvals
+                                                    .contains(card_id),
+                                                palette,
+                                                locale,
+                                            ))
+                                            .into_any_element(),
+                                    );
+                                }
+                                TimelineItem::AskUserCard {
+                                    id: card_id,
+                                    question,
+                                    options,
+                                    selected_ids,
+                                    multi_select,
+                                    submitted: true,
+                                    participant,
+                                    ..
+                                } => {
+                                    prev_was_process = true;
+                                    seg_els.push(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .py_0p5()
+                                            .child(render_ask_user_card(
+                                                app_state,
+                                                card_id,
+                                                question,
+                                                options,
+                                                selected_ids,
+                                                *multi_select,
+                                                true,
+                                                participant.as_ref(),
+                                                view.expanded_submitted_ask_users
+                                                    .contains(card_id),
+                                                palette,
+                                                locale,
+                                            ))
+                                            .into_any_element(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
-            }))
+            }
+            this.children(seg_els)
         })
         // Legacy flat turns (saved SQLite turns & presets without `segments`)
         .when(!use_segments, |this| {
             let has_process_prefix = cleaned_thinking.is_some() || has_work_log;
-            this.when_some(cleaned_thinking, |col, (tb, clean_text)| {
-                col.child(render_thinking_disclosure(
-                    app_state, id, None, true, &tb, clean_text, pfx, palette, locale,
-                ))
-            })
-            .when(has_work_log, |col| {
-                let entries: Vec<&WorkLogEntry> = work_log.iter().collect();
-                col.child(render_tool_group(
-                    app_state,
-                    id,
-                    None,
-                    true,
-                    entries,
-                    work_log_collapsed,
-                    is_streaming && awaiting_action,
-                    project_root,
-                    &md_image_paths,
-                    pfx,
-                    opts.max_image_w,
-                    opts.max_image_h,
-                    palette,
-                    locale,
-                ))
-            })
-            .when(has_markdown, |col| {
-                col.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .when(has_process_prefix, gpui_kit::Styled::pt_2)
-                        .child(render_markdown_chunk_group(
-                            app_state,
-                            &format!("{pfx}{id}"),
-                            markdown,
-                            project_root,
-                            research_source_count,
-                            opts.max_image_w,
-                            opts.max_image_h,
-                            highlighter,
-                            palette,
-                            locale,
-                        )),
+            let think_el = cleaned_thinking.map(|(tb, clean_text)| {
+                let sb = search_bundle
+                    .as_mut()
+                    .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                render_thinking_disclosure(
+                    app_state, id, None, true, &tb, clean_text, pfx, sb, palette, locale,
                 )
-            })
+                .into_any_element()
+            });
+            let md_el = has_markdown.then(|| {
+                let sb = search_bundle
+                    .as_mut()
+                    .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .when(has_process_prefix, gpui_kit::Styled::pt_2)
+                    .child(render_markdown_chunk_group(
+                        app_state,
+                        id,
+                        None,
+                        &format!("{pfx}{id}"),
+                        markdown,
+                        project_root,
+                        workspace_files,
+                        research_source_count,
+                        opts.max_image_w,
+                        opts.max_image_h,
+                        sb,
+                        highlighter,
+                        palette,
+                        locale,
+                    ))
+                    .into_any_element()
+            });
+            this.when_some(think_el, gpui_kit::ParentElement::child)
+                .when(has_work_log, |col| {
+                    let entries: Vec<&WorkLogEntry> = work_log.iter().collect();
+                    col.child(render_tool_group(
+                        app_state,
+                        id,
+                        None,
+                        true,
+                        entries,
+                        work_log_collapsed,
+                        is_streaming && awaiting_action,
+                        project_root,
+                        &md_image_paths,
+                        pfx,
+                        opts.max_image_w,
+                        opts.max_image_h,
+                        palette,
+                        locale,
+                    ))
+                })
+                .when_some(md_el, gpui_kit::ParentElement::child)
         })
         .when(show_stream_cursor, |this| {
             this.child(motion::animate_pulse(
@@ -1539,6 +2008,9 @@ pub(crate) fn render_assistant_turn_with_options(
                     })
                     .test_support(),
             )
+        })
+        .when(!is_streaming, |this| {
+            this.when_some(session_changes_card, gpui_kit::ParentElement::child)
         })
         // Minimalist Completed Assistant Footer (hidden during streaming)
         .when(!is_streaming, |this| {
@@ -1655,6 +2127,7 @@ pub(crate) fn render_assistant_turn_with_options(
                     ),
             )
         })
+        .test_support()
 }
 
 fn format_compact_tokens(total: u64) -> String {

@@ -38,6 +38,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             MockStreamDelta::ToolUpdate {
@@ -72,6 +77,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             MockStreamDelta::MarkdownChunk {
@@ -107,6 +117,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             MockStreamDelta::TerminalBytes { generation, bytes } => {
@@ -145,6 +160,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                     for item in items.iter_mut() {
                         if let TimelineItem::SessionHandoff { status, .. } = item
                             && *status == HandoffStatus::Pending

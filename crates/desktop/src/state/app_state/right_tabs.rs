@@ -34,6 +34,8 @@ struct FileTabView {
     source: bool,
     source_scroll: gpui_kit::ScrollHandle,
     rendered_scroll: gpui_kit::ScrollHandle,
+    highlighted_lines: Vec<std::ops::RangeInclusive<usize>>,
+    pending_scroll_line: Option<(usize, u64)>,
 }
 
 #[derive(Default)]
@@ -42,6 +44,7 @@ struct TabDeck {
     active: Option<DockItem>,
     file_expanded: bool,
     file_views: HashMap<String, FileTabView>,
+    scroll_gen_seq: u64,
 }
 
 impl TabDeck {
@@ -144,6 +147,65 @@ impl DesktopStore {
     pub(crate) fn dock_file_rendered_scroll(&self, path: &str) -> Option<gpui_kit::ScrollHandle> {
         let deck = self.right_tabs.0.get(&self.active_thread_id)?;
         Some(deck.file_views.get(path)?.rendered_scroll.clone())
+    }
+
+    pub(crate) fn dock_file_highlight_lines(
+        &self,
+        path: &str,
+    ) -> Vec<std::ops::RangeInclusive<usize>> {
+        self.right_tabs
+            .0
+            .get(&self.active_thread_id)
+            .and_then(|deck| deck.file_views.get(path))
+            .map(|view| view.highlighted_lines.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn dock_file_scroll_target(&self, path: &str) -> Option<(usize, u64)> {
+        self.right_tabs
+            .0
+            .get(&self.active_thread_id)?
+            .file_views
+            .get(path)?
+            .pending_scroll_line
+    }
+
+    pub(crate) fn set_dock_file_highlight_lines(
+        &mut self,
+        path: &str,
+        ranges: Vec<std::ops::RangeInclusive<usize>>,
+    ) {
+        let Some(deck) = self.right_tabs.0.get_mut(&self.active_thread_id) else {
+            return;
+        };
+        let next_gen = if ranges.is_empty() {
+            None
+        } else {
+            deck.scroll_gen_seq = deck.scroll_gen_seq.wrapping_add(1).max(1);
+            ranges.first().map(|r| (*r.start(), deck.scroll_gen_seq))
+        };
+        if let Some(view) = deck.file_views.get_mut(path) {
+            view.highlighted_lines = ranges;
+            view.pending_scroll_line = next_gen;
+        }
+    }
+
+    pub(crate) fn trigger_dock_file_scroll_to_highlight(&mut self, path: &str) {
+        let Some(deck) = self.right_tabs.0.get_mut(&self.active_thread_id) else {
+            return;
+        };
+        let Some(first_line) = deck
+            .file_views
+            .get(path)
+            .and_then(|view| view.highlighted_lines.first().map(|r| *r.start()))
+        else {
+            return;
+        };
+        deck.scroll_gen_seq = deck.scroll_gen_seq.wrapping_add(1).max(1);
+        let scroll_gen = deck.scroll_gen_seq;
+        if let Some(view) = deck.file_views.get_mut(path) {
+            view.pending_scroll_line = Some((first_line, scroll_gen));
+        }
     }
 
     fn current_dock_item(&self) -> Option<DockItem> {

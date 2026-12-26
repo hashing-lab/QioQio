@@ -241,7 +241,7 @@ impl DesktopStore {
             let _ = bridge.cancel_current_turn(None);
         }
         if let Some(items) = self.timelines.get_mut(thread_id) {
-            for item in items {
+            for item in items.iter_mut() {
                 if let TimelineItem::AssistantTurn {
                     id,
                     is_streaming,
@@ -267,6 +267,11 @@ impl DesktopStore {
                     finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Cancelled);
                 }
             }
+            auto_collapse_aged_thinking(
+                items,
+                &self.user_toggled_thinking,
+                THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+            );
         }
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             t.status = SessionStatus::Idle;

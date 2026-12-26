@@ -181,65 +181,106 @@ pub(crate) fn render_pending_dock(
                     ),
             )
             .when(!is_collapsed, |dock| {
+                let docked_footer = match current {
+                    TimelineItem::ApprovalCard {
+                        id,
+                        tier,
+                        resolution: None,
+                        ..
+                    } => Some(approval::render_approval_card_footer(
+                        app_state,
+                        id,
+                        *tier,
+                        store.supports_session_approval(id),
+                        store.supports_session_all_approval(id),
+                        palette,
+                        locale,
+                    )),
+                    TimelineItem::AskUserCard {
+                        id,
+                        submitted: false,
+                        ..
+                    } => Some(render_ask_user_footer(app_state, id, palette, locale)),
+                    _ => None,
+                };
                 dock.child(
-                    div()
+                    v_flex()
                         .id("pending-dock-scroll")
+                        .w_full()
+                        .min_w_0()
                         .max_h(px(
-                            (f32::from(window.viewport_size().height) * 0.36).clamp(112.0, 320.0)
+                            (f32::from(window.viewport_size().height) * 0.38).clamp(120.0, 320.0),
                         ))
-                        .overflow_y_scroll()
-                        .child(
-                            v_flex().min_w_0().children(match current {
-                                TimelineItem::ApprovalCard {
-                                    id,
-                                    tier,
-                                    tool_name,
-                                    target,
-                                    preview,
-                                    reason,
-                                    resolution,
-                                    participant,
-                                } => Some(render_approval_card_item_ex(
-                                    app_state,
-                                    id,
-                                    *tier,
-                                    tool_name,
-                                    target,
-                                    preview,
-                                    reason,
-                                    *resolution,
-                                    participant.as_ref(),
-                                    true,
-                                    palette,
-                                    locale,
-                                )),
-                                TimelineItem::AskUserCard {
-                                    id,
-                                    question,
-                                    options,
-                                    selected_ids,
-                                    submitted,
-                                    participant,
-                                    ..
-                                } => Some(
-                                    render_ask_user_card_ex(
-                                        app_state,
-                                        id,
-                                        question,
-                                        options,
-                                        selected_ids,
-                                        *submitted,
-                                        participant.as_ref(),
-                                        true,
-                                        palette,
-                                        locale,
-                                    )
-                                    .into_any_element(),
-                                ),
-                                _ => None,
-                            }),
-                        ),
+                        .overflow_y_scrollbar()
+                        .children(match current {
+                            TimelineItem::ApprovalCard {
+                                id,
+                                tier,
+                                tool_name,
+                                target,
+                                preview,
+                                reason,
+                                resolution,
+                                participant,
+                            } => Some(render_approval_card_item_ex(
+                                app_state,
+                                id,
+                                *tier,
+                                tool_name,
+                                target,
+                                preview,
+                                reason,
+                                *resolution,
+                                participant.as_ref(),
+                                store.supports_session_approval(id),
+                                store.supports_session_all_approval(id),
+                                true,
+                                true,
+                                palette,
+                                locale,
+                            )),
+                            TimelineItem::AskUserCard {
+                                id,
+                                question,
+                                options,
+                                selected_ids,
+                                multi_select,
+                                submitted,
+                                participant,
+                                ..
+                            } => Some(render_ask_user_card_ex(
+                                app_state,
+                                id,
+                                question,
+                                options,
+                                selected_ids,
+                                *multi_select,
+                                *submitted,
+                                participant.as_ref(),
+                                true,
+                                true,
+                                palette,
+                                locale,
+                            )),
+                            _ => None,
+                        }),
                 )
+                .when_some(docked_footer, |dock, footer| {
+                    dock.child(
+                        div()
+                            .id("pending-dock-footer")
+                            .w_full()
+                            .min_w_0()
+                            .px_4()
+                            .pt_1p5()
+                            .pb_2p5()
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .bg(palette.bg_surface)
+                            .child(footer)
+                            .test_support(),
+                    )
+                })
             })
             .test_support()
             .into_any_element(),

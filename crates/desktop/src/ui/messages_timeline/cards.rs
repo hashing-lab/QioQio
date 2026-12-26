@@ -3,6 +3,7 @@ use super::*;
 mod approval;
 mod interaction_surface;
 mod schedule_proposal;
+pub(crate) use approval::localize_approval_reason;
 pub(crate) use interaction_surface::{is_pending_dock_item, render_pending_dock};
 use interaction_surface::{interaction_body, interaction_footer, interaction_surface};
 pub(super) use schedule_proposal::render_schedule_proposal_card;
@@ -18,6 +19,9 @@ pub(super) fn render_approval_card_item(
     reason: &str,
     resolution: Option<ApprovalDecision>,
     participant: Option<&ParticipantTag>,
+    allow_session: bool,
+    allow_session_all: bool,
+    expanded: bool,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
@@ -31,7 +35,10 @@ pub(super) fn render_approval_card_item(
         reason,
         resolution,
         participant,
+        allow_session,
+        allow_session_all,
         false,
+        expanded,
         palette,
         locale,
     )
@@ -48,12 +55,28 @@ pub(super) fn render_approval_card_item_ex(
     reason: &str,
     resolution: Option<ApprovalDecision>,
     participant: Option<&ParticipantTag>,
+    allow_session: bool,
+    allow_session_all: bool,
     docked: bool,
+    expanded: bool,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
     let card = approval::render_approval_card(
-        app_state, id, tier, tool_name, target, preview, reason, resolution, docked, palette, locale,
+        app_state,
+        id,
+        tier,
+        tool_name,
+        target,
+        preview,
+        reason,
+        resolution,
+        allow_session,
+        allow_session_all,
+        docked,
+        expanded,
+        palette,
+        locale,
     );
     let Some(tag) = participant else {
         return card.into_any_element();
@@ -248,6 +271,341 @@ pub(super) fn render_checkpoint_marker(
         )
 }
 
+fn compact_one_line_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(in crate::ui::messages_timeline) fn render_ask_user_footer(
+    app_state: &Entity<AppState>,
+    id: &str,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> gpui_kit::Div {
+    let cid_sub = id.to_string();
+    let st_sub = app_state.clone();
+    interaction_footer().child(
+        action_button(
+            ElementId::Name(format!("ask-submit-{id}").into()),
+            tr(locale, "Submit Answer", "提交回答"),
+            ControlTone::Primary,
+            ControlSize::Compact,
+            palette,
+        )
+        .on_click(move |_, _, cx| {
+            let c = cid_sub.clone();
+            st_sub.update(cx, |s, cx| {
+                s.store.submit_ask_user(&c);
+                cx.notify();
+            });
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ask_user_options_list(
+    app_state: &Entity<AppState>,
+    id: &str,
+    options: &[QuestionOption],
+    selected_ids: &[String],
+    multi_select: bool,
+    submitted: bool,
+    palette: &DesktopPalette,
+) -> gpui_kit::Div {
+    let hover_bg = palette.bg_surface_elevated;
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .children(options.iter().map(|opt| {
+            let selected = selected_ids.iter().any(|s| s == &opt.id);
+            let has_desc = !opt.description.trim().is_empty();
+            let cid = id.to_string();
+            let oid = opt.id.clone();
+            let st = app_state.clone();
+
+            let indicator = if multi_select {
+                div()
+                    .flex_shrink_0()
+                    .mt(px(3.0))
+                    .size(px(14.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if selected {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    })
+                    .bg(if selected {
+                        palette.accent
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |d| {
+                        d.child(
+                            Icon::new(LucideIcon::Check)
+                                .size(palette.icon(10.0))
+                                .text_color(palette.bg_surface),
+                        )
+                    })
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .mt(px(3.0))
+                    .size(px(14.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if selected {
+                        palette.accent
+                    } else {
+                        palette.text_muted
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |d| {
+                        d.child(div().size(px(6.0)).rounded_full().bg(palette.accent))
+                    })
+            };
+
+            h_flex()
+                .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .py_1p5()
+                .gap_2p5()
+                .items_start()
+                .rounded(palette.controls.radius_sm)
+                .border_1()
+                .border_color(if selected {
+                    palette.accent.opacity(0.28)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(selected, |row| row.bg(palette.bg_row_active))
+                .when(!submitted, |row| {
+                    row.cursor_pointer()
+                        .when(!selected, |r| r.hover(move |s| s.bg(hover_bg)))
+                        .on_click(move |_, _, cx| {
+                            let c = cid.clone();
+                            let o = oid.clone();
+                            st.update(cx, |s, cx| {
+                                s.store.toggle_ask_user_option(&c, &o);
+                                cx.notify();
+                            });
+                        })
+                })
+                .child(indicator)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(palette.fonts.sm)
+                                .line_height(gpui_kit::relative(1.4))
+                                .font_weight(if selected {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(palette.text_primary)
+                                .child(opt.label.clone()),
+                        )
+                        .when(has_desc, |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(palette.fonts.xs)
+                                    .line_height(gpui_kit::relative(1.35))
+                                    .text_color(palette.text_muted)
+                                    .child(opt.description.clone()),
+                            )
+                        }),
+                )
+                .test_support()
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_submitted_ask_user_row(
+    app_state: &Entity<AppState>,
+    id: &str,
+    question: &str,
+    options: &[QuestionOption],
+    selected_ids: &[String],
+    multi_select: bool,
+    participant: Option<&ParticipantTag>,
+    expanded: bool,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
+    let selected_labels: Vec<&str> = options
+        .iter()
+        .filter(|opt| selected_ids.iter().any(|sel| sel == &opt.id))
+        .map(|opt| opt.label.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let answer_summary = if !selected_labels.is_empty() {
+        compact_one_line_text(&selected_labels.join(" · "))
+    } else {
+        compact_one_line_text(question)
+    };
+    let tooltip_full = if !selected_labels.is_empty() && !question.trim().is_empty() {
+        format!(
+            "{}\n→ {}",
+            compact_one_line_text(question),
+            answer_summary
+        )
+    } else {
+        answer_summary.clone()
+    };
+
+    let id_toggle = id.to_string();
+    let st_toggle = app_state.clone();
+
+    v_flex()
+        .id(ElementId::Name(format!("ask-submitted-{id}").into()))
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_1p5()
+        .rounded_xl()
+        .border_1()
+        .border_color(palette.border_subtle)
+        .bg(palette.bg_surface)
+        .child(
+            h_flex()
+                .id(ElementId::Name(format!("ask-submitted-toggle-{id}").into()))
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .rounded_md()
+                .hover(|s| s.opacity(0.85))
+                .on_click(move |_, _, cx| {
+                    let cid = id_toggle.clone();
+                    st_toggle.update(cx, |s, cx| {
+                        if !s.store.expanded_submitted_ask_users.remove(&cid) {
+                            s.store.expanded_submitted_ask_users.insert(cid);
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(LucideIcon::Check)
+                                .size(palette.icon(13.0))
+                                .text_color(palette.success),
+                        )
+                        .child(
+                            inline_label(
+                                tr(locale, "Answered", "已回答"),
+                                palette.fonts.xs,
+                                palette,
+                            )
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary),
+                        )
+                        .when_some(participant, |row, tag| {
+                            row.child(crate::ui::room::render_participant_badge(
+                                tag,
+                                ElementId::Name(format!("ask-participant-{id}").into()),
+                                true,
+                                palette,
+                            ))
+                        })
+                        .when(!expanded && !answer_summary.is_empty(), |row| {
+                            let tip = SharedString::from(tooltip_full.clone());
+                            row.child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .id(ElementId::Name(
+                                        format!("ask-submitted-summary-{id}").into(),
+                                    ))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .child(
+                                        inline_label(
+                                            answer_summary.clone(),
+                                            palette.fonts.xs,
+                                            palette,
+                                        )
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(palette.text_muted),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    Icon::new(if expanded {
+                        LucideIcon::ChevronDown
+                    } else {
+                        LucideIcon::ChevronRight
+                    })
+                    .size(palette.controls.chevron_sz)
+                    .text_color(palette.text_muted),
+                )
+                .test_support(),
+        )
+        .when(expanded, |card| {
+            card.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .mt_1p5()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("ask-question-{id}").into()))
+                            .w_full()
+                            .min_w_0()
+                            .text_size(palette.fonts.sm)
+                            .line_height(gpui_kit::relative(1.45))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child(question.to_owned())
+                            .test_support(),
+                    )
+                    .child(render_ask_user_options_list(
+                        app_state,
+                        id,
+                        options,
+                        selected_ids,
+                        multi_select,
+                        true,
+                        palette,
+                    )),
+            )
+        })
+        .test_support()
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_ask_user_card(
     app_state: &Entity<AppState>,
@@ -255,20 +613,24 @@ pub(super) fn render_ask_user_card(
     question: &str,
     options: &[QuestionOption],
     selected_ids: &[String],
+    multi_select: bool,
     submitted: bool,
     participant: Option<&ParticipantTag>,
+    expanded: bool,
     palette: &DesktopPalette,
     locale: Locale,
-) -> impl IntoElement {
+) -> AnyElement {
     render_ask_user_card_ex(
         app_state,
         id,
         question,
         options,
         selected_ids,
+        multi_select,
         submitted,
         participant,
         false,
+        expanded,
         palette,
         locale,
     )
@@ -281,14 +643,28 @@ pub(super) fn render_ask_user_card_ex(
     question: &str,
     options: &[QuestionOption],
     selected_ids: &[String],
+    multi_select: bool,
     submitted: bool,
     participant: Option<&ParticipantTag>,
     docked: bool,
+    expanded: bool,
     palette: &DesktopPalette,
     locale: Locale,
-) -> impl IntoElement {
-    let cid_sub = id.to_string();
-    let st_sub = app_state.clone();
+) -> AnyElement {
+    if submitted && !docked {
+        return render_submitted_ask_user_row(
+            app_state,
+            id,
+            question,
+            options,
+            selected_ids,
+            multi_select,
+            participant,
+            expanded,
+            palette,
+            locale,
+        );
+    }
 
     let surface = if docked {
         interaction_body()
@@ -298,124 +674,68 @@ pub(super) fn render_ask_user_card_ex(
 
     surface
         .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .flex_wrap()
-                        .when_some(participant, |row, tag| {
-                            row.child(crate::ui::room::render_participant_badge(
-                                tag,
-                                ElementId::Name(format!("ask-participant-{id}").into()),
-                                true,
-                                palette,
-                            ))
-                        })
-                        .child(
-                            div()
-                                .text_size(palette.fonts.sm)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(question.to_owned()),
-                        ),
-                )
-                .when(submitted, |this| {
-                    this.child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(palette.success_soft)
-                            .text_size(palette.fonts.xs)
-                            .text_color(palette.success)
-                            .child(tr(locale, "Answered", "已提交")),
-                    )
-                }),
-        )
-        .child(v_flex().gap_0p5().children(options.iter().map(|opt| {
-            let selected = selected_ids.iter().any(|s| s == &opt.id);
-            let cid = id.to_string();
-            let oid = opt.id.clone();
-            let st = app_state.clone();
-
-            h_flex()
-                .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
+            v_flex()
                 .w_full()
                 .min_w_0()
-                .px_2()
-                .py_1()
-                .gap_2()
-                .items_start()
-                .rounded(palette.controls.radius_sm)
-                .when(selected, |row| row.bg(palette.bg_row_active))
-                .when(!submitted, |row| row.cursor_pointer().on_click(move |_, _, cx| {
-                    let c = cid.clone();
-                    let o = oid.clone();
-                    st.update(cx, |s, cx| {
-                        s.store.toggle_ask_user_option(&c, &o);
-                        cx.notify();
-                    });
-                }))
+                .gap_1p5()
+                .when(participant.is_some() || submitted, |hdr| {
+                    hdr.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .when_some(participant, |row, tag| {
+                                row.child(crate::ui::room::render_participant_badge(
+                                    tag,
+                                    ElementId::Name(format!("ask-participant-{id}").into()),
+                                    true,
+                                    palette,
+                                ))
+                            })
+                            .when(submitted, |this| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(palette.success_soft)
+                                        .text_size(palette.fonts.xs)
+                                        .text_color(palette.success)
+                                        .child(tr(locale, "Answered", "已回答")),
+                                )
+                            }),
+                    )
+                })
                 .child(
                     div()
-                        .mt_0p5()
-                        .size(px(14.0))
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(if selected {
-                            palette.accent
-                        } else {
-                            palette.text_muted
-                        })
-                        .bg(if selected {
-                            palette.accent
-                        } else {
-                            gpui_kit::transparent_black()
-                        }),
-                )
-                .child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(opt.label.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .text_color(palette.text_muted)
-                                .child(opt.description.clone()),
-                        ),
-                )
-        })))
-        .when(!submitted, |this| {
-            this.child(
-                interaction_footer().child(
-                    action_button(
-                        ElementId::Name(format!("ask-submit-{id}").into()),
-                        tr(locale, "Submit Answer", "提交回答"),
-                        ControlTone::Primary,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .on_click(move |_, _, cx| {
-                        let c = cid_sub.clone();
-                        st_sub.update(cx, |s, cx| {
-                            s.store.submit_ask_user(&c);
-                            cx.notify();
-                        });
-                    }),
+                        .id(ElementId::Name(format!("ask-question-{id}").into()))
+                        .w_full()
+                        .min_w_0()
+                        .text_size(palette.fonts.sm)
+                        .line_height(gpui_kit::relative(1.45))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(question.to_owned())
+                        .test_support(),
                 ),
-            )
+        )
+        .child(render_ask_user_options_list(
+            app_state,
+            id,
+            options,
+            selected_ids,
+            multi_select,
+            submitted,
+            palette,
+        ))
+        .when(!submitted && !docked, |this| {
+            this.child(render_ask_user_footer(app_state, id, palette, locale))
         })
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -759,17 +1079,7 @@ pub(super) fn render_error_banner(
                         .on_click(move |_, _, cx| {
                             let bid = id_retry_dismiss.clone();
                             st_retry.update(cx, |s, cx| {
-                                if let Some(last_prompt) = s.store.last_user_prompt() {
-                                    s.store.dismiss_error_banner(&bid);
-                                    s.submit_prompt_and_stream(last_prompt, cx);
-                                } else {
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(locale, "No previous prompt to retry", "没有可重试的上一条提示词"),
-                                        None,
-                                    );
-                                    cx.notify();
-                                }
+                                s.retry_failed_turn_and_stream(&bid, cx);
                             });
                         }),
                     )

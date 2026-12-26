@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,6 +9,7 @@ use qioqio_core::{
     EventPayload, HookStage, PluginContext, Tool, ToolCallSpec, ToolContext, ToolOutput, ToolSpec,
 };
 use qioqio_sandbox::net_proxy_guard::format_harness_policy_block;
+use qioqio_tools::ToolError;
 use qioqio_tools::test_guard::{
     TestTamperFinding, detect_tool_test_tampering_with, is_test_file_path,
 };
@@ -123,9 +124,50 @@ impl SafetyGuardPlugin {
             None
         };
 
+        let created_in_session: BTreeSet<PathBuf> = self
+            .session_created_files
+            .lock()
+            .await
+            .get(&ctx.session_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let is_created_in_session = |raw: &str| -> bool {
+            if created_in_session.is_empty() {
+                return false;
+            }
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                if created_in_session.contains(p) {
+                    return true;
+                }
+                if let Ok(canon) = canonicalize_with_nonexistent_tail(p)
+                    && created_in_session.contains(&canon)
+                {
+                    return true;
+                }
+            }
+            [&tool_ctx.work_dir, &ctx.workspace_root]
+                .into_iter()
+                .any(|base| {
+                    let candidate = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        base.join(p)
+                    };
+                    canonicalize_with_nonexistent_tail(&candidate)
+                        .ok()
+                        .is_some_and(|canon| created_in_session.contains(&canon))
+                })
+        };
+
         // Classify on the *resolved* location as well as the spelling: `alias -> tests` must not
-        // hide a test file from the guard.
+        // hide a test file from the guard. Files created by this session itself (such as freshly
+        // authored PoC or unit tests) are not pre-existing tests and remain freely editable.
         let is_test_path = |raw: &str| -> bool {
+            if is_created_in_session(raw) {
+                return false;
+            }
             if is_test_file_path(raw) {
                 return true;
             }
@@ -147,15 +189,25 @@ impl SafetyGuardPlugin {
             })
         };
 
-        let mut findings: Vec<TestTamperFinding> =
-            detect_tool_test_tampering_with(&call.name, &call.arguments, read_existing, &is_test_path)
-                .map_err(
-                |e| {
-                    CoreError::SafetyViolation(format_harness_policy_block(&format!(
-                        "test tamper check failed: {e}"
-                    )))
-                },
-            )?;
+        let mut findings: Vec<TestTamperFinding> = match detect_tool_test_tampering_with(
+            &call.name,
+            &call.arguments,
+            read_existing,
+            &is_test_path,
+        ) {
+            Ok(findings) => findings,
+            Err(e @ (ToolError::Conflict { .. } | ToolError::InvalidInput { .. })) => {
+                // An unapplicable or malformed `edit` cannot mutate or tamper with the file:
+                // propagate as a normal recoverable tool error instead of a fatal
+                // SafetyViolation so the turn continues and the model can fix its edit.
+                return Err(e.into());
+            }
+            Err(e) => {
+                return Err(CoreError::SafetyViolation(format_harness_policy_block(
+                    &format!("test tamper check failed: {e}"),
+                )));
+            }
+        };
 
         if call.name == "apply_patch" {
             findings.retain(|f| {
@@ -256,6 +308,93 @@ impl SafetyGuardPlugin {
     }
 }
 
+/// Collects canonical paths of files that do not yet exist on disk and are about to be created
+/// by a `write` or `apply_patch` call. Recorded once the tool call succeeds so subsequent
+/// edits to newly authored test/PoC files in the same session are not misclassified as
+/// tampering with pre-existing tests.
+pub(super) fn collect_pending_created_paths(
+    tool_ctx: &ToolContext,
+    call: &ToolCallSpec,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut maybe_push = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            tool_ctx.work_dir.join(p)
+        };
+        let norm = canonicalize_with_nonexistent_tail(&candidate).unwrap_or(candidate);
+        if !norm.exists() {
+            out.push(norm);
+        }
+    };
+
+    match call.name.as_str() {
+        "write" => {
+            if let Some(path) = call
+                .arguments
+                .get("path")
+                .or_else(|| call.arguments.get("file_path"))
+                .and_then(Value::as_str)
+            {
+                maybe_push(path);
+            }
+        }
+        "apply_patch" => {
+            let Some(patch) = call.arguments.get("patch").and_then(Value::as_str) else {
+                return out;
+            };
+            let strip_prefix = call
+                .arguments
+                .get("strip_prefix")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(1);
+            let lines: Vec<&str> = patch.lines().collect();
+            let mut i = 0usize;
+            while i < lines.len() {
+                let line = lines[i];
+                if let Some(add_path) = line.strip_prefix("*** Add File:") {
+                    maybe_push(add_path);
+                    i += 1;
+                    continue;
+                }
+                if let Some(old_raw) = line.strip_prefix("--- ")
+                    && i + 1 < lines.len()
+                    && let Some(new_raw) = lines[i + 1].strip_prefix("+++ ")
+                {
+                    let old_clean = old_raw.split('\t').next().unwrap_or(old_raw).trim();
+                    let new_clean = new_raw.split('\t').next().unwrap_or(new_raw).trim();
+                    if old_clean == "/dev/null" && new_clean != "/dev/null" {
+                        let unquoted = new_clean
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(new_clean);
+                        let mut parts: Vec<&str> =
+                            unquoted.split('/').filter(|s| !s.is_empty()).collect();
+                        if strip_prefix > 0 && parts.len() > strip_prefix {
+                            parts.drain(0..strip_prefix);
+                        }
+                        if !parts.is_empty() {
+                            maybe_push(&parts.join("/"));
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 pub struct AskUserTool {
     pub(super) hitl: Arc<dyn HitlApprover>,
 }
@@ -276,7 +415,7 @@ impl Tool for AskUserTool {
         s.insert("required".to_owned(), json!(["question"]));
         ToolSpec::new(
             "ask_user",
-            "Requests interactive clarification or confirmation from the human operator via HitlApprover.",
+            "Requests interactive clarification or confirmation from the human operator via HitlApprover. Write 'question' and every entry in 'options' in the user's preferred language (matching the user's messages and UI locale).",
             s,
         )
         .with_read_only(true)

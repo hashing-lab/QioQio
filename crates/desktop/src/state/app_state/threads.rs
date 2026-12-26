@@ -16,6 +16,7 @@ impl DesktopStore {
         let prev = std::mem::replace(&mut self.active_thread_id, next.clone());
         self.restore_thread_dock();
         self.file_tree_search.clear();
+        self.close_thread_search(true);
         let chips = std::mem::take(&mut self.composer_chips);
         if !chips.is_empty()
             && prev.as_ref().is_none_or(|id| self.threads.iter().any(|t| &t.id == id))
@@ -56,6 +57,7 @@ impl DesktopStore {
                 let _ = DesktopConfig::ensure_session_scratch_dir(thread_id);
             }
             self.active_agent_backend = self.thread_agent_backend(thread_id);
+            self.file_tree_focus_dir = None;
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
             self.active_timeline_dot_idx = None;
@@ -751,6 +753,9 @@ impl DesktopStore {
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
         self.local_blackboard.remove(thread_id);
+        self.local_background_jobs.remove(thread_id);
+        self.background_job_outputs
+            .retain(|(owner, _), _| owner != thread_id);
         self.local_approvals.retain(|_, (owner, _)| owner != thread_id);
         let was_no_project = self
             .threads

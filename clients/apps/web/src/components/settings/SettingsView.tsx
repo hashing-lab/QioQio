@@ -103,7 +103,7 @@ export function SettingsView({
             <button
               type="button"
               onClick={onBack}
-              className={`min-h-[34px] min-w-[84px] px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[var(--qio-font-sm)] font-medium text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] cursor-pointer transition-colors ${shellIconFocus}`}
+              className={`min-h-[34px] min-w-[84px] px-2.5 rounded-[var(--qio-radius-md)] inline-flex items-center gap-1.5 text-[length:var(--qio-font-sm)] font-medium text-[var(--qio-secondary)] hover:bg-[var(--qio-hover)] hover:text-[var(--qio-text)] cursor-pointer transition-colors ${shellIconFocus}`}
             >
               <ArrowLeft className="w-4 h-4" />
               <span>{t("Back", "返回对话")}</span>
@@ -207,6 +207,17 @@ export function SettingsView({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
+                onFocus={(event) => {
+                  const button = event.currentTarget;
+                  const strip = button.parentElement;
+                  if (!strip || !button.matches(":focus-visible")) return;
+                  const bounds = strip.getBoundingClientRect();
+                  const itemBounds = button.getBoundingClientRect();
+                  const delta = itemBounds.left < bounds.left
+                    ? itemBounds.left - bounds.left
+                    : Math.max(0, itemBounds.right - bounds.right);
+                  if (Math.abs(delta) > 0.5) strip.scrollLeft += delta;
+                }}
                 aria-current={tab === item.id ? "page" : undefined}
                 className={`shrink-0 h-8 px-3 rounded-[var(--qio-radius-md)] text-xs cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
                   tab === item.id
@@ -225,7 +236,7 @@ export function SettingsView({
       <main className="flex-1 min-w-0 min-h-0 flex flex-col">
         {!compact && (
           <header className="h-12 shrink-0 px-6 border-b border-[var(--qio-line-subtle)] flex items-center justify-between">
-            <h1 className="text-[var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
+            <h1 className="text-[length:var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
               {navItems.find((n) => n.id === tab)?.label}
             </h1>
             <button
@@ -242,7 +253,7 @@ export function SettingsView({
         <div key={tab} className={`flex-1 min-h-0 overflow-y-auto qio-scrollbar ${compact ? "p-4 sm:p-6" : "px-6 py-6 min-[1050px]:px-10"}`}>
           <div className={compact ? "max-w-[740px] mx-auto" : "max-w-[940px] mx-auto"}>
             {tab === "preferences" && (
-              <div className="w-full max-w-[640px] space-y-4 text-[var(--qio-font-xs)]">
+              <div className="w-full max-w-[640px] space-y-4 text-[length:var(--qio-font-xs)]">
                 <section className="@container space-y-2">
                   <div id={themeLabelId} className="text-[length:var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
                     {t("Brand Theme", "主题配色")}

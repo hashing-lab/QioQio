@@ -97,6 +97,21 @@ fn parses_stream_json_reasoning_text_tool_and_final_result() {
                 && entry.status == ToolStatus::Running
     ));
 
+    let planned = parse_stream_json_line(
+        r#"{"type":"tool_call_planned","call_id":"c3","name":"bash_pty","arguments":{"command":"forge test --match-contract BridgeLockRootCause -vvv"}}"#,
+        "t1",
+        "turn1",
+    )
+    .expect("tool_call_planned");
+    assert!(matches!(
+        planned,
+        LiveTurnEvent::ToolUpdate { entry, .. }
+            if entry.id == "c3"
+                && entry.kind == ToolKind::Bash
+                && entry.target == "forge test --match-contract BridgeLockRootCause -vvv"
+                && entry.status == ToolStatus::Running
+    ));
+
     let res = parse_stream_json_line(
         r#"{"type":"tool_result","call_id":"c2","name":"bash","is_error":false,"duration_ms":24,"output":"Tue Dec 8 18:31:18 CST 2026"}"#,
         "t1",
@@ -423,4 +438,15 @@ fn parses_stream_json_scenario_update_and_final_result_scenario() {
         parse_stream_json_line(final_line, "th-1", "turn-1"),
         Some(LiveTurnEvent::TurnComplete { .. })
     ));
+
+    let blocked_empty = r#"{"type":"final_result","result":{"final_output":"","verified":false,"termination":{"kind":"blocked","reason":"ACP agent ended without output after permission denial: denied"}}}"#;
+    let Some(LiveTurnEvent::TurnError { message, .. }) =
+        parse_stream_json_line(blocked_empty, "th-1", "turn-1")
+    else {
+        panic!("expected TurnError for empty blocked final_result");
+    };
+    assert!(
+        message.contains("permission denial"),
+        "expected blocked reason in TurnError, got: {message}"
+    );
 }

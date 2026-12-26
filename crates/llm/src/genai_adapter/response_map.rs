@@ -33,6 +33,21 @@ fn map_usage(usage: &Usage) -> TokenUsage {
     }
 }
 
+fn is_structured_refusal_stop_reason(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "refusal"
+            | "content_filter"
+            | "content-filter"
+            | "safety"
+            | "prohibited_content"
+            | "recitation"
+            | "blocklist"
+            | "spii"
+            | "sensitive"
+    )
+}
+
 fn map_stop_reason(stop_reason: Option<StopReason>, has_tool_calls: bool) -> FinishReason {
     match stop_reason {
         Some(StopReason::Completed(_)) => {
@@ -46,6 +61,9 @@ fn map_stop_reason(stop_reason: Option<StopReason>, has_tool_calls: bool) -> Fin
         Some(StopReason::MaxTokens(_)) => FinishReason::Length,
         Some(StopReason::ContentFilter(_)) => FinishReason::ContentFilter,
         Some(StopReason::StopSequence(s)) => FinishReason::Other(format!("stop_sequence:{s}")),
+        Some(StopReason::Other(s)) if is_structured_refusal_stop_reason(&s) => {
+            FinishReason::ContentFilter
+        }
         Some(StopReason::Other(s)) => FinishReason::Other(s),
         None => {
             if has_tool_calls {

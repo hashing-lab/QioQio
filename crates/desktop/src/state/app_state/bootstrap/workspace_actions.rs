@@ -379,20 +379,188 @@ impl DesktopStore {
     /// Loads a bounded UTF-8 preview for `rel_path` inside the active workspace (for File Tree drawer).
     pub fn open_file_tree_preview(&mut self, rel_path: &str) {
         self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::File(rel_path.to_owned()));
+        self.set_dock_file_highlight_lines(rel_path, Vec::new());
+    }
+
+    /// Opens a workspace file in preview, preferring source view and scrolling/highlighting when
+    /// an explicit line number is targeted.
+    pub fn open_file_tree_preview_with_line(&mut self, rel_path: &str, line: Option<usize>) {
+        let ranges = line.map(|l| [std::ops::RangeInclusive::new(l, l)]);
+        self.open_file_tree_preview_with_lines(
+            rel_path,
+            ranges.as_ref().map_or(&[][..], |r| r.as_slice()),
+        );
+    }
+
+    /// Opens a file or directory target (workspace-relative, workspace-absolute, or an explicit
+    /// absolute local file path with optional `:line` / `:start-end` suffix) in the right dock.
+    ///
+    /// Workspace-internal absolute paths are normalized to workspace-relative keys so tabs
+    /// deduplicate with File Tree and Markdown clicks. Relative `..` traversal stays rejected.
+    pub fn open_path_in_right_dock(&mut self, raw_target: &str) -> bool {
+        use std::path::{Component, Path};
+
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+            || trimmed.contains("://")
+        {
+            return false;
+        }
+        let (path_part, _, line_ranges, _) =
+            crate::ui::messages_timeline::path_links::split_optional_line_suffix(trimmed);
+        let p = Path::new(path_part);
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return false;
+        }
+
+        let canon_root = self.active_workdir().and_then(|r| r.canonicalize().ok());
+        if p.is_absolute() {
+            let Ok(canon_target) = p.canonicalize() else {
+                return false;
+            };
+            if let Some(ref root) = canon_root
+                && canon_target.starts_with(root)
+                && let Ok(rel) = canon_target.strip_prefix(root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if rel_str.is_empty() {
+                    return false;
+                }
+                if canon_target.is_dir() {
+                    self.open_directory_in_file_tree(&rel_str);
+                    return true;
+                }
+                if canon_target.is_file() {
+                    self.open_file_tree_preview_with_lines(&rel_str, &line_ranges);
+                    return true;
+                }
+                return false;
+            }
+            if canon_target.is_file() {
+                let abs_key = canon_target.to_string_lossy().into_owned();
+                self.open_file_tree_preview_with_lines(&abs_key, &line_ranges);
+                return true;
+            }
+            return false;
+        }
+
+        let rel_clean = path_part.trim_start_matches("./").trim_end_matches('/');
+        if rel_clean.is_empty()
+            || !Path::new(rel_clean)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return false;
+        }
+        if let Some(ref root) = canon_root
+            && let Ok(canon_target) = root.join(rel_clean).canonicalize()
+            && canon_target.starts_with(root)
+            && let Ok(rel) = canon_target.strip_prefix(root)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() {
+                if canon_target.is_dir() {
+                    self.open_directory_in_file_tree(&rel_str);
+                    return true;
+                }
+                if canon_target.is_file() {
+                    self.open_file_tree_preview_with_lines(&rel_str, &line_ranges);
+                    return true;
+                }
+            }
+        }
+        self.open_file_tree_preview_with_lines(rel_clean, &line_ranges);
+        true
+    }
+
+    /// Opens a workspace file in preview, expanding preview bounds when needed, switching rich
+    /// files to source view, highlighting `line_ranges`, and triggering auto-scroll to the first line.
+    pub fn open_file_tree_preview_with_lines(
+        &mut self,
+        rel_path: &str,
+        line_ranges: &[std::ops::RangeInclusive<usize>],
+    ) {
+        self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::File(
+            rel_path.to_owned(),
+        ));
+        if !line_ranges.is_empty() {
+            let max_end = line_ranges.iter().map(|r| *r.end()).max();
+            self.load_file_tree_preview_for_line(rel_path, max_end);
+            self.set_dock_file_prefers_source(rel_path, true);
+        }
+        self.set_dock_file_highlight_lines(rel_path, line_ranges.to_vec());
+    }
+
+    /// Opens the right-dock Files panel directly focused on directory `rel_dir` (listing its
+    /// immediate subdirectories and files cleanly with breadcrumb navigation).
+    pub fn open_directory_in_file_tree(&mut self, rel_dir: &str) {
+        use std::path::{Component, Path};
+        let norm = rel_dir.trim().trim_start_matches("./").trim_end_matches('/');
+        if norm.is_empty()
+            || !Path::new(norm)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return;
+        }
+        let mut prefix = String::new();
+        for seg in norm.split('/').filter(|s| !s.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            self.file_tree_expanded_dirs.insert(prefix.clone());
+        }
+        self.file_tree_search.clear();
+        self.file_tree_focus_dir = Some(norm.to_owned());
+        self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::Tool(
+            RightDockTab::Files,
+        ));
     }
 
     pub(crate) fn load_file_tree_preview(&mut self, rel_path: &str) {
-        use crate::ui::composer::attachments::{AttachmentPreviewData, load_local_preview};
+        let max_line = self
+            .dock_file_highlight_lines(rel_path)
+            .iter()
+            .map(|r| *r.end())
+            .max();
+        self.load_file_tree_preview_for_line(rel_path, max_line);
+    }
+
+    pub(crate) fn load_file_tree_preview_for_line(
+        &mut self,
+        rel_path: &str,
+        target_end_line: Option<usize>,
+    ) {
+        use crate::ui::composer::attachments::{AttachmentPreviewData, load_local_preview_for_line};
         use std::path::{Component, Path};
         self.file_tree_preview_path = Some(rel_path.to_owned());
         let preview = (|| {
-            if !Path::new(rel_path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+            let p = Path::new(rel_path);
+            if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                return None;
+            }
+            if p.is_absolute() {
+                let target = p.canonicalize().ok()?;
+                if !target.is_file() {
+                    return None;
+                }
+                return Some(load_local_preview_for_line(target, target_end_line));
+            }
+            if !p
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            {
                 return None;
             }
             let root = self.active_workdir()?.canonicalize().ok()?;
             let target = root.join(rel_path).canonicalize().ok()?;
-            if !target.starts_with(&root) || !target.is_file() { return None; }
-            Some(load_local_preview(target))
+            if !target.starts_with(&root) || !target.is_file() {
+                return None;
+            }
+            Some(load_local_preview_for_line(target, target_end_line))
         })();
         // Preserve the legacy text accessor; never make a diagnostic or binary
         // blob look like an editable source file.
@@ -455,13 +623,8 @@ impl DesktopStore {
     /// never leaks Native's default `claude-sonnet-4-5` onto a Codex/Antigravity/ZCode ACP turn.
     #[must_use]
     pub fn effective_turn_model_id(&self, thread_id: &str, backend: AgentBackend) -> String {
-        let raw = self
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .map(|t| t.model_id.as_str())
-            .unwrap_or("")
-            .trim();
+        let thread = self.threads.iter().find(|t| t.id == thread_id);
+        let raw = thread.map(|t| t.model_id.as_str()).unwrap_or("").trim();
         if backend == AgentBackend::Native {
             if raw.is_empty() {
                 return self.config.default_model_id.clone();
@@ -483,6 +646,16 @@ impl DesktopStore {
             })
         });
         let Some(model_opt) = live_opts else {
+            // Preserve a previously verified ACP model persisted on this thread while the
+            // background ACP capability probe is still warming up (e.g. right after Desktop
+            // restart), while still preventing leaked Native default models.
+            if !raw.is_empty()
+                && thread.is_some_and(|t| t.agent_backend == backend)
+                && raw != self.config.default_model_id
+                && !self.has_gateway_pool_model(raw)
+            {
+                return raw.to_owned();
+            }
             return String::new();
         };
         if !raw.is_empty() && model_opt.choices.iter().any(|c| c.value == raw) {

@@ -25,10 +25,22 @@ export interface SchedulesViewProps {
   onBack?: () => void;
 }
 
-function fmtTs(ms: number | null | undefined): string {
+function runStatusLabel(status: string, t: (en: string, zh: string) => string): string {
+  switch (status) {
+    case "running": return t("Running", "运行中");
+    case "succeeded": return t("Succeeded", "成功");
+    case "failed": return t("Failed", "失败");
+    case "missed": return t("Missed", "错过");
+    case "queued": return t("Queued", "排队中");
+    case "idle": return t("Ready", "待运行");
+    default: return status;
+  }
+}
+
+function fmtTs(ms: number | null | undefined, locale: string): string {
   if (!ms) return "—";
   try {
-    return new Date(ms).toLocaleString(undefined, {
+    return new Date(ms).toLocaleString(locale, {
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
@@ -46,7 +58,7 @@ export function SchedulesView({
   activeThreadId,
   onBack,
 }: SchedulesViewProps) {
-  const { t } = useUiPrefs();
+  const { t, locale } = useUiPrefs();
   const isAdmin = role === "admin";
 
   const [editing, setEditing] = useState(false);
@@ -122,7 +134,7 @@ export function SchedulesView({
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-[var(--qio-canvas)] text-[var(--qio-text)]">
+    <div className="qio-schedules-pane flex-1 min-h-0 flex flex-col bg-[var(--qio-canvas)] text-[var(--qio-text)]">
       <header className="h-12 shrink-0 px-4 border-b border-[var(--qio-line-subtle)] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           {(showEditor || onBack) && (
@@ -372,7 +384,7 @@ export function SchedulesView({
 
                   <div className="flex items-center gap-3 flex-wrap font-mono text-[11px] text-[var(--qio-muted)]">
                     <span>
-                      {t("Next", "下次")}: {fmtTs(sc.next_run_at_ms)}
+                      {t("Next", "下次")}: {!sc.enabled ? t("Paused", "已暂停") : sc.next_run_at_ms == null ? t("No upcoming run", "没有下一次运行") : fmtTs(sc.next_run_at_ms, locale)}
                     </span>
                     <span>
                       {t("Runs", "已执行")}: {sc.run_count ?? 0}
@@ -400,7 +412,7 @@ export function SchedulesView({
                 {state.recentRuns.map((run) => (
                   <div
                     key={run.run_id}
-                    className="rounded-[10px] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-3 py-2 flex items-center justify-between gap-2 text-[var(--qio-font-xs)]"
+                    className="qio-history-row rounded-[10px] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-3 py-2 flex items-center justify-between gap-2 text-[var(--qio-font-xs)]"
                   >
                     <div className="min-w-0">
                       <div className="font-medium text-[var(--qio-text)] truncate">
@@ -417,10 +429,10 @@ export function SchedulesView({
                       )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0 font-mono text-[11px]">
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] text-[var(--qio-secondary)]">
-                        {run.status}
+                      <span data-run-status={run.status} className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] text-[var(--qio-secondary)]">
+                        {runStatusLabel(run.status, t)}
                       </span>
-                      <span className="text-[var(--qio-muted)]">{fmtTs(run.started_at_ms)}</span>
+                      <span className="text-[var(--qio-muted)]">{fmtTs(run.started_at_ms, locale)}</span>
                     </div>
                   </div>
                 ))}

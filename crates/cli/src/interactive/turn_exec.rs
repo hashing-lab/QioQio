@@ -27,10 +27,9 @@ use crate::policy::{EventEnrichingSession, SecretRedactor};
 use crate::progress::ProgressReporter;
 use crate::wiring::llm::RoleLlmWithGuard;
 use crate::wiring::{
-    build_acp_executor, build_generic_cli_executor, build_llm_for_role,
-    build_llm_for_role_with_guard_and_tracker, execute_external_with_guards,
-    is_external_executor,
-    make_agent_task, run_coordinated_group_debate, run_hybrid_orchestration,
+    AcpLiveRuntime, build_acp_executor_with_runtime, build_generic_cli_executor,
+    build_llm_for_role, build_llm_for_role_with_guard_and_tracker, execute_external_with_guards,
+    is_external_executor, make_agent_task, run_coordinated_group_debate, run_hybrid_orchestration,
 };
 
 /// Reuse the interactive preview redaction for headless native model updates.
@@ -199,6 +198,7 @@ pub(crate) fn build_role_executors_with_guards(
     dispatcher: &Arc<dyn ToolDispatcher>,
     executor_registry: &Arc<ExecutorRegistry>,
     hitl: &Arc<dyn HitlApprover>,
+    acp_runtime: &AcpLiveRuntime,
     mock_script: Option<&Arc<ScriptedMockLlm>>,
     role_llms: &mut BTreeMap<String, RoleLlmWithGuard>,
     llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
@@ -254,7 +254,7 @@ pub(crate) fn build_role_executors_with_guards(
                     Some(Arc::clone(dispatcher)),
                 ))
             }
-            ExecutorKindTag::Acp => build_acp_executor(
+            ExecutorKindTag::Acp => build_acp_executor_with_runtime(
                 &role_name,
                 &binding,
                 profile,
@@ -264,6 +264,7 @@ pub(crate) fn build_role_executors_with_guards(
                 exe_path,
                 bb_backend,
                 bb_path,
+                acp_runtime.clone(),
             )?,
             ExecutorKindTag::GenericCli => {
                 build_generic_cli_executor(&role_name, &binding, exe_path)?

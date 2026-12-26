@@ -13,6 +13,7 @@ pub const LATIN_RECOMMENDED_CANDIDATES: &[&str] = &[
     "Segoe UI Variable",
     "Segoe UI",
     "Noto Sans",
+    "Source Sans 3",
     "Geist Sans",
     "IBM Plex Sans",
     "Adwaita Sans",
@@ -161,6 +162,10 @@ pub struct FontInventory {
     pub generation: u64,
     pub installed_families: Vec<String>,
     pub cjk_capable_families: HashSet<String>,
+    /// Families whose loaded GPUI faces expose only a single weight (e.g. variable-only TTF/OTF
+    /// files on Linux where `CosmicTextSystem` maps `NORMAL` and `BOLD` to the same static face,
+    /// collapsing both Latin and CJK fallback headings/bold spans to weight 400).
+    pub single_weight_families: HashSet<String>,
     pub system_probe: SystemFontProbe,
 }
 
@@ -214,6 +219,20 @@ pub(super) fn pick_first_installed(installed: &[String], candidates: &[&str]) ->
         .find_map(|c| find_installed_ci(installed, c))
 }
 
+fn pick_preferred_latin(
+    installed: &[String],
+    single_weight: &HashSet<String>,
+    candidates: &[&str],
+) -> Option<String> {
+    if let Some(multi_weight) = candidates.iter().find_map(|c| {
+        let exact = find_installed_ci(installed, c)?;
+        (!single_weight.contains(&exact)).then_some(exact)
+    }) {
+        return Some(multi_weight);
+    }
+    pick_first_installed(installed, candidates)
+}
+
 pub(super) fn sorted_cjk_families(cjk_capable: &HashSet<String>) -> Vec<String> {
     let mut list: Vec<String> = cjk_capable.iter().cloned().collect();
     list.sort_by_key(|a| a.to_ascii_lowercase());
@@ -236,7 +255,7 @@ pub(super) fn is_likely_cjk_family(name: &str) -> bool {
         || lower.contains("simhei")
 }
 
-fn platform_latin_chain(platform: HostFontPlatform) -> &'static [&'static str] {
+pub(super) fn platform_latin_chain(platform: HostFontPlatform) -> &'static [&'static str] {
     match platform {
         HostFontPlatform::MacOs => &[
             "SF Pro",
@@ -249,12 +268,14 @@ fn platform_latin_chain(platform: HostFontPlatform) -> &'static [&'static str] {
         HostFontPlatform::Windows10 => &["Segoe UI", "Noto Sans", "Arial"],
         HostFontPlatform::Linux => &[
             "Inter",
-            "Adwaita Sans",
+            "Source Sans 3",
             "Noto Sans",
+            "IBM Plex Sans",
             "Ubuntu Sans",
+            "Adwaita Sans",
             "Cantarell",
-            "DejaVu Sans",
             "Liberation Sans",
+            "DejaVu Sans",
             "Droid Sans",
         ],
     }
@@ -310,10 +331,13 @@ fn resolve_auto_latin(
             let chain = platform_latin_chain(platform);
             if let Some(first_expected) = chain.first()
                 && let Some(exact) = find_installed_ci(installed, first_expected)
+                && !inventory.single_weight_families.contains(&exact)
             {
                 return (exact.clone(), exact, false);
             }
-            if let Some(fb) = pick_first_installed(installed, chain) {
+            if let Some(fb) =
+                pick_preferred_latin(installed, &inventory.single_weight_families, chain)
+            {
                 return (fb.clone(), fb, true);
             }
         }

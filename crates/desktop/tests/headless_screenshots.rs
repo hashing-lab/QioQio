@@ -3796,3 +3796,568 @@ fn capture_control_matrix(theme: ThemePreference, _theme_title: &'static str, ou
     img.save(out_path).expect("save control matrix PNG");
     println!("CAPTURED {} ({w}x{h})", out_path.display());
 }
+
+#[test]
+#[ignore = "Requires GPU offscreen renderer; run via capture-headless.sh"]
+fn capture_thread_search_bar_shots() {
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-search-shots".to_owned()),
+    );
+    let viewport = size(px(1360.0), px(820.0));
+    for (theme, suffix) in [
+        (ThemePreference::QioQioCream, "cream"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        let shell = h.shell.clone();
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            let tid = s.active_thread_id.clone().unwrap();
+            s.timelines.insert(
+                tid,
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "shot-u1".into(),
+                        text: "对 ButterRouterV3 合约中的 `nonReentrant` 和 `transferFrom` 做安全审计".into(),
+                        chips: vec![],
+                        timestamp: "19:28".into(),
+                        target_member_handles: vec![],
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "shot-a1".into(),
+                        model_id: "gemini-neon".into(),
+                        agent_backend: Some(AgentBackend::AcpAntigravity),
+                        participant: None,
+                        task_worktree_id: None,
+                        thinking: None,
+                        work_log: vec![],
+                        work_log_collapsed: true,
+                        markdown: String::new(),
+                        segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                            id: "seg-1".into(),
+                            text: concat!(
+                                "## 关键发现与正面确认\n\n",
+                                "- **M-05**：USDT 等非标代币与 `safeApprove` 组合存在残留额度风险；`transferFrom` 需检查授权。\n",
+                                "- **正面确认**：三个入口均有 `nonReentrant` 防重入保护，`remoteSwap` 强制 `SELF_ONLY`。\n\n",
+                                "```solidity\n",
+                                "function swapAndCall(address token, uint256 amount) external nonReentrant {\n",
+                                "    IERC20(token).transferFrom(msg.sender, address(this), amount);\n",
+                                "}\n",
+                                "```\n"
+                            ).into(),
+                        }],
+                        is_streaming: false,
+                        duration_ms: 1840,
+                        tokens_in: 1200,
+                        tokens_out: 480,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+            s.open_thread_search();
+            s.set_thread_search_query("nonReentrant".into());
+            s.step_thread_search(1); // Highlight the 2nd occurrence (in prose) as vivid active!
+        });
+        h.cx.update_window(h.handle, |_, window, cx| {
+            let inp = shell.read(cx).thread_search_input();
+            inp.update(cx, |i, cx| {
+                i.set_value("nonReentrant", window, cx);
+                i.focus(window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .expect("sync thread search input for screenshot");
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("thread_search_{suffix}.png")));
+    }
+}
+
+#[test]
+#[ignore = "Requires GPU offscreen renderer; run via capture-headless.sh"]
+fn capture_markdown_outline_hierarchy_shots() {
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-outline-shots".to_owned()),
+    );
+    let tmp_ws = TempDir::new().expect("temp workspace for outline shot");
+    let src_dir = tmp_ws.path().join("audit_0xEE030/src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("SwapCall.sol"),
+        concat!(
+            "// SPDX-License-Identifier: UNLICENSED — ButterRouterV3 SwapCall long header comment that wraps cleanly inside narrow dock panels\n",
+            "pragma solidity 0.8.20;\n\n",
+            "import \"@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol\";\n",
+            "import \"@openzeppelin/contracts/utils/Address.sol\";\n",
+            "import \"../lib/Errors.sol\";\n\n",
+            "abstract contract SwapCall {\n",
+            "    using SafeERC20 for IERC20;\n",
+            "    address internal constant ZERO_ADDRESS = address(0x0000000000000000000000000000000000000000);\n",
+            "    mapping(address => bool) public approved;\n",
+            "    mapping(bytes4 => bool) public funcBlackList;\n",
+            "    event EditFuncBlackList(bytes4 _func, bool _flag, address indexed _operator);\n",
+            "    function _checkApprove(address _callTo, bytes memory _calldata) private view {\n",
+            "        if (_callTo != wTokenAddr && (!approved[_callTo])) revert Errors.NO_APPROVE();\n",
+            "        bytes4 sig = _getFirst4Bytes(_calldata);\n",
+            "        if (funcBlackList[sig]) revert Errors.CALL_FUNC_BLACK_LIST();\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(src_dir.join("ButterRouterV3.sol"), "pragma solidity 0.8.20;\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/AUDIT_REPORT.md"), "# Report\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/engine.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/DiffPanel.tsx"), "export {};\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/deploy.py"), "print('ok')\n").unwrap();
+    std::fs::write(tmp_ws.path().join("audit_0xEE030/metadata.json"), "{}\n").unwrap();
+
+    let viewport = size(px(1360.0), px(880.0));
+    let report_md = concat!(
+        "## 一、总体结论：🔴 严重 — 立即在所有链上撤销对该合约的 ERC-20 授权\n\n",
+        "## 二、关键发现（附源码证据，全部经本会话独立验证）\n\n",
+        "### C-01 严重 — 无上界 `offset` 的 `mstore` → EVM 内存损坏\n\n",
+        "`audit_0xEE030/src/SwapCall.sol:14-18`（目录 `audit_0xEE030/src/`、完整报告 `audit_0xEE030/AUDIT_REPORT.md`、配套脚本 `audit_0xEE030/engine.rs`、`audit_0xEE030/DiffPanel.tsx`、`audit_0xEE030/deploy.py`、`audit_0xEE030/metadata.json`）：\n\n",
+        "```solidity\n",
+        "function _checkApprove(address _callTo, bytes memory _calldata) private view {\n",
+        "    if (_callTo != wTokenAddr && (!approved[_callTo])) revert Errors.NO_APPROVE();\n",
+        "    bytes4 sig = _getFirst4Bytes(_calldata);\n",
+        "    if (funcBlackList[sig]) revert Errors.CALL_FUNC_BLACK_LIST();\n",
+        "}\n",
+        "```\n\n",
+        "- `offset` 为 `uint256`、调用者完全可控，仅检查 `> 35`，无 `offset <= callPayload.length` 上界校验。\n",
+        "- 主合约 `audit_0xEE030/src/ButterRouterV3.sol:62-69` 中 `setAuthorization` 仅要求 `isContract()`。\n\n",
+        "### C-02 高危 — 授权额度未按单次调用隔离\n\n",
+        "- 建议将合约内残留授权全部撤销，并改为 Permit2 一次性签名。\n",
+        "  - 优先撤销高余额 ERC-20（USDC / USDT / WETH）。\n",
+        "  - 核查历史回调交易是否存在异常滑点。\n"
+    );
+
+    for (theme, suffix) in [
+        (ThemePreference::Light, "light"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        let root_str = tmp_ws.path().to_string_lossy().into_owned();
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.config.summary_panel_mode = SummaryPanelMode::Hidden;
+            if let Some(tid) = s.active_thread_id.clone()
+                && let Some(pid) = s
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .map(|t| t.project_id.clone())
+                && let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid)
+            {
+                proj.root_path = root_str.clone();
+            }
+            let tid = s.active_thread_id.clone().unwrap();
+            s.timelines.insert(
+                tid,
+                vec![TimelineItem::AssistantTurn {
+                    id: "outline-a1".into(),
+                    model_id: "gemini-neon".into(),
+                    agent_backend: Some(AgentBackend::AcpAntigravity),
+                    participant: None,
+                    task_worktree_id: None,
+                    thinking: None,
+                    work_log: vec![],
+                    work_log_collapsed: true,
+                    markdown: String::new(),
+                    segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-1".into(),
+                        text: report_md.into(),
+                    }],
+                    is_streaming: false,
+                    duration_ms: 2100,
+                    tokens_in: 1400,
+                    tokens_out: 620,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                }],
+            );
+            s.open_file_tree_preview("audit_0xEE030/src/SwapCall.sol");
+            s.pending_scroll_to_bottom = false;
+            s.pending_restore_scroll_y = Some(0.0);
+            s.timeline_scrolled_up = true;
+        });
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("outline_hierarchy_{suffix}.png")));
+    }
+}
+
+/// Captures Light + Midnight screenshots of the upgraded Overview Summary Panel (Review +diff,
+/// Files, highlighted active Terminal, Plugins >, Subagents with status dots + See all, Background
+/// Tasks with live mux job, and Artifacts with Markdown H1 titles + file-type SVG icons).
+#[test]
+#[ignore]
+fn capture_overview_panel_parity() {
+    use qioqio_daemon::local_session::LocalBackgroundJob;
+    use qioqio_desktop::domain::{
+        DiffFile, DiffHunk, DiffLine, DiffLineKind, FileChangeStatus, MilestoneSource,
+        MilestoneStatus, PlanStatus, PlanStep, ThreadMilestone, TimelineItem, ToolKind, ToolStatus,
+        WorkLogEntry,
+    };
+    use qioqio_desktop::infra::service::{AgentBackend, LocalSkillInfo};
+
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-overview-shots".into()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let tmp_ws = tempfile::tempdir().expect("temp ws");
+    std::fs::write(
+        tmp_ws.path().join("AUDIT_REPORT.md"),
+        "# Track2 0day Autonomy Plan\n\nSummary of findings.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_ws.path().join("TEAMWORK_PROMPT.md"),
+        "# Teamwork Prompt F4e5a186 Dee4\n\nSwarm coordination.\n",
+    )
+    .unwrap();
+
+    let viewport = gpui_kit::size(px(1440.0), px(900.0));
+    for (theme, suffix) in [
+        (ThemePreference::Light, "light"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.sidebar_open = true;
+            s.right_dock_open = false;
+            s.terminal_open = theme == ThemePreference::QioQioMidnight;
+            s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Expanded;
+            let tid = s.active_thread_id.clone().unwrap();
+            let pid = s.active_thread().unwrap().project_id.clone();
+            if let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid) {
+                proj.root_path = tmp_ws.path().to_string_lossy().into_owned();
+            }
+            s.set_thread_agent_backend(&tid, AgentBackend::AcpAntigravity);
+            s.local_skills = vec![
+                LocalSkillInfo {
+                    name: "smart-contract-audit".into(),
+                    description: "Audit EVM contracts".into(),
+                    source_label: "workspace".into(),
+                    path: tmp_ws.path().join("SKILL.md"),
+                },
+                LocalSkillInfo {
+                    name: "reverse-engineer-anything".into(),
+                    description: "Binary/protocol RE".into(),
+                    source_label: "global".into(),
+                    path: tmp_ws.path().join("SKILL2.md"),
+                },
+            ];
+            s.diffs.insert(
+                tid.clone(),
+                vec![DiffFile {
+                    id: "df-1".into(),
+                    path: "contracts/SwapCall.sol".into(),
+                    status: FileChangeStatus::Modified,
+                    staged: false,
+                    language: "solidity".into(),
+                    added: 386,
+                    removed: 25,
+                    hunks: vec![DiffHunk {
+                        id: "h-1".into(),
+                        header: "@@ -1,3 +1,3 @@".into(),
+                        staged: false,
+                        lines: vec![DiffLine {
+                            kind: DiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(1),
+                            content: "require(offset <= callPayload.length);".into(),
+                        }],
+                    }],
+                    checkpoint_turn: None,
+                }],
+            );
+            s.local_background_jobs.insert(
+                tid.clone(),
+                vec![
+                    LocalBackgroundJob {
+                        id: "bg_1".into(),
+                        command: "forge test --fork-url $ETH_RPC -vvv".into(),
+                        alive: true,
+                        exit_code: None,
+                        created_at_ms: 1_700_000_000_000,
+                        finished_at_ms: None,
+                        last_line: "Running 24 tests".into(),
+                        is_auto_background: true,
+                    },
+                    LocalBackgroundJob {
+                        id: "bg_2".into(),
+                        command: "slither contracts/ --json out.json".into(),
+                        alive: false,
+                        exit_code: Some(0),
+                        created_at_ms: 1_700_000_000_000,
+                        finished_at_ms: Some(1_700_000_012_000),
+                        last_line: "Analyzed 14 contracts".into(),
+                        is_auto_background: true,
+                    },
+                ],
+            );
+            s.timelines.insert(
+                tid.clone(),
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "ov-u1".into(),
+                        text: "对 ButterRouterV3 全面做多波次安全审计并生成修复方案".into(),
+                        chips: vec![],
+                        timestamp: "01:40".into(),
+                        target_member_handles: vec![],
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "ov-a1".into(),
+                        model_id: "gemini-neon".into(),
+                        agent_backend: Some(AgentBackend::AcpAntigravity),
+                        participant: None,
+                        task_worktree_id: None,
+                        thinking: None,
+                        work_log: vec![
+                            WorkLogEntry {
+                                id: "s1".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "HTTP 429 Retry Harness Fixer".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 8200,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s2".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Wave-1 Liquidity & Intent Auditor".into(),
+                                status: ToolStatus::Running,
+                                duration_ms: 14500,
+                                summary: "Scanning swap paths".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s3".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Wave-1 Messaging Auditor".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 9100,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s4".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Wave-1 L2 Rollup Auditor".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 7300,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s5".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "Taiko High-Candidate Verifier".into(),
+                                status: ToolStatus::Failed,
+                                duration_ms: 3400,
+                                summary: "RPC timeout".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "s6".into(),
+                                kind: ToolKind::SubAgent,
+                                title: "invoke_subagent".into(),
+                                target: "EVM Bridge Registry Builder".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 6100,
+                                summary: "Done".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "w1".into(),
+                                kind: ToolKind::Edit,
+                                title: "write_file".into(),
+                                target: "AUDIT_REPORT.md".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 100,
+                                summary: "Wrote audit report".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: Some((120, 0)),
+                                delegated_agent: None,
+                            },
+                            WorkLogEntry {
+                                id: "w2".into(),
+                                kind: ToolKind::Edit,
+                                title: "write_file".into(),
+                                target: "TEAMWORK_PROMPT.md".into(),
+                                status: ToolStatus::Success,
+                                duration_ms: 80,
+                                summary: "Wrote prompt".into(),
+                                detail_output: String::new(),
+                                expanded: false,
+                                diff_stats: Some((45, 0)),
+                                delegated_agent: None,
+                            },
+                        ],
+                        work_log_collapsed: true,
+                        markdown: String::new(),
+                        segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                            id: "seg-1".into(),
+                            text: "## 审计概览\n\n已完成多波次子代理并发审计，详细结论见 `AUDIT_REPORT.md` 与右侧 Overview 面板。".into(),
+                        }],
+                        is_streaming: false,
+                        duration_ms: 14500,
+                        tokens_in: 2400,
+                        tokens_out: 850,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    },
+                    TimelineItem::ProposedPlanCard {
+                        id: "plan-1".into(),
+                        title: "Remediation Rollout Plan".into(),
+                        markdown: "# Remediation Rollout Plan\n".into(),
+                        steps: vec![PlanStep {
+                            id: "p1".into(),
+                            title: "Patch mstore bounds check".into(),
+                            completed: false,
+                        }],
+                        status: PlanStatus::Pending,
+                    },
+                ],
+            );
+            s.thread_milestones.insert(
+                tid.clone(),
+                vec![ThreadMilestone {
+                    id: "ms-1".into(),
+                    thread_id: tid,
+                    title: "完成 PoC 验证与修复回归".into(),
+                    status: MilestoneStatus::Planned,
+                    source: MilestoneSource::Agent,
+                    reached_at_ms: None,
+                    checkpoint_git_ref: None,
+                }],
+            );
+        });
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("overview_parity_{suffix}.png")));
+    }
+}
+
+/// Captures Light + Midnight screenshots of file preview auto-scrolled to and highlighting
+/// a targeted line range (`SwapCall.sol:148-153`) with full-width band, left accent bar,
+/// highlighted gutter numbers, and toolbar `L148-153` jump badge.
+#[test]
+#[ignore]
+fn capture_file_preview_line_highlight() {
+    use qioqio_desktop::domain::TimelineItem;
+    use qioqio_desktop::infra::service::AgentBackend;
+
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-linehl-shots".into()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let tmp_ws = tempfile::tempdir().expect("temp ws");
+    let src_dir = tmp_ws.path().join("audit_0xEE030/src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let mut lines = Vec::with_capacity(210);
+    lines.push("// SPDX-License-Identifier: UNLICENSED".to_owned());
+    lines.push("pragma solidity 0.8.20;".to_owned());
+    lines.push("abstract contract SwapCall {".to_owned());
+    for i in 4..=210 {
+        match i {
+            147 => lines.push("    function _patchCalldata(bytes memory callPayload, uint256 offset, uint256 _amount) internal pure {".to_owned()),
+            148 => lines.push("        if (offset > 35) {".to_owned()),
+            149 => lines.push("            // 32 length + 4 funcSig — missing upper bound check against callPayload.length!".to_owned()),
+            150 => lines.push("            assembly {".to_owned()),
+            151 => lines.push("                mstore(add(callPayload, offset), _amount)".to_owned()),
+            152 => lines.push("            }".to_owned()),
+            153 => lines.push("        }".to_owned()),
+            154 => lines.push("    }".to_owned()),
+            _ => lines.push(format!("    uint256 internal constant CHECK_{i} = {i};")),
+        }
+    }
+    std::fs::write(src_dir.join("SwapCall.sol"), lines.join("\n")).unwrap();
+
+    let viewport = gpui_kit::size(px(1440.0), px(900.0));
+    for (theme, suffix) in [
+        (ThemePreference::Light, "light"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        let root_str = tmp_ws.path().to_string_lossy().into_owned();
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Hidden;
+            let tid = s.active_thread_id.clone().unwrap();
+            let pid = s.active_thread().unwrap().project_id.clone();
+            if let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid) {
+                proj.root_path = root_str.clone();
+            }
+            s.timelines.insert(
+                tid,
+                vec![TimelineItem::AssistantTurn {
+                    id: "hl-a1".into(),
+                    model_id: "gemini-neon".into(),
+                    agent_backend: Some(AgentBackend::AcpAntigravity),
+                    participant: None,
+                    task_worktree_id: None,
+                    thinking: None,
+                    work_log: vec![],
+                    work_log_collapsed: true,
+                    markdown: String::new(),
+                    segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-1".into(),
+                        text: "## C-01 严重 — 无上界 `offset` 的 `mstore`\n\n定位 `audit_0xEE030/src/SwapCall.sol:148-153`：点击可直接跳转并高亮 148–153 行。".into(),
+                    }],
+                    is_streaming: false,
+                    duration_ms: 1200,
+                    tokens_in: 600,
+                    tokens_out: 240,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                }],
+            );
+            s.open_file_tree_preview_with_lines(
+                "audit_0xEE030/src/SwapCall.sol",
+                &[std::ops::RangeInclusive::new(148, 153)],
+            );
+        });
+        h.settle_frames();
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("line_highlight_{suffix}.png")));
+    }
+}

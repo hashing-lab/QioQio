@@ -55,6 +55,9 @@ pub enum Commands {
     /// Serve the shared blackboard over MCP stdio (NDJSON-RPC 2.0)
     #[command(name = "bb-mcp")]
     BbMcp(BbMcpArgs),
+    /// Serve live QioQio harness control tools (switch_scenario, harness_status, todo, update_plan) over MCP stdio
+    #[command(name = "harness-mcp")]
+    HarnessMcp(HarnessMcpArgs),
     /// Manage the local OpenFact cross-session Fact Cloud (search, add, revise, harvest, export, import, stats)
     Fact(Box<FactArgs>),
     /// Serve the local OpenFact Fact Cloud over MCP stdio (NDJSON-RPC 2.0)
@@ -676,6 +679,21 @@ pub struct BbMcpArgs {
     /// Default lock lease duration in seconds when bb_claim_intent omits lease_secs
     #[arg(long, env = "QIOQIO_DEFAULT_LEASE_SECS", default_value_t = 120)]
     pub default_lease_secs: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct HarnessMcpArgs {
+    /// Loopback control bridge address (host:port)
+    #[arg(long, env = "QIOQIO_HARNESS_MCP_ADDR")]
+    pub addr: String,
+
+    /// Per-session bearer token for authenticating against the parent control bridge
+    #[arg(long, env = "QIOQIO_HARNESS_MCP_TOKEN", hide_env_values = true)]
+    pub token: String,
+
+    /// Agent ID recorded on control tool invocations
+    #[arg(long, env = "QIOQIO_AGENT_ID", default_value = "acp")]
+    pub agent_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

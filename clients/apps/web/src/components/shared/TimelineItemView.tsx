@@ -89,7 +89,7 @@ export const TimelineItemView = memo(function TimelineItemView({
             </div>
           )}
           {(chips.length === 0 || item.text.length > 0) && (
-            <div className="w-fit min-w-0 max-w-[min(100%,600px)] rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-hover)] px-4 py-3 text-[var(--qio-font-body)] leading-[1.6] text-[var(--qio-text)] whitespace-pre-wrap wrap-anywhere">
+            <div data-search-body="" className="w-fit min-w-0 max-w-[min(100%,600px)] rounded-[var(--qio-radius-composer)] border border-[var(--qio-line-subtle)] bg-[var(--qio-hover)] px-4 py-3 text-[var(--qio-font-body)] leading-[1.6] text-[var(--qio-text)] whitespace-pre-wrap wrap-anywhere">
               {item.text}
             </div>
           )}

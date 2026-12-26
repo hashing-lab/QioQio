@@ -558,6 +558,9 @@ impl ActorState {
             if let Ok(mut g) = self.shared_telemetry.write() {
                 *g = assembled.telemetry;
             }
+            if let Ok(mut g) = self.shared_mux.write() {
+                *g = assembled.mux_manager;
+            }
             let was_locked = self.scenario_switch.is_user_locked();
             assembled
                 .scenario_switch
@@ -569,6 +572,13 @@ impl ActorState {
             self.scenario_switch = assembled.scenario_switch;
             self.base_ctx.plugin_manager = Some(Arc::clone(&plugins));
             self.base_ctx.tool_registry = Some(Arc::clone(&tool_registry));
+            self.harness_mcp_bridge = crate::wiring::harness_mcp::HarnessMcpBridge::try_start(
+                Arc::clone(&tool_registry),
+                Arc::clone(&self.base_ctx.session),
+                self.base_ctx.workspace_root.clone(),
+                Some(self.session_dir.clone()),
+                self.session_id.clone(),
+            )?;
             self.backend_hook
                 .bind_live_runtime(crate::interactive::backend_hook::LiveBackendBinding {
                     orchestrator: self.orchestrator.clone(),
@@ -604,6 +614,10 @@ impl ActorState {
             );
 
             let def_role = self.profile.scenario.default_role.clone();
+            let acp_runtime = crate::wiring::AcpLiveRuntime {
+                runtime_policy: self.runtime_policy.clone(),
+                harness_mcp: self.harness_mcp_bridge.clone(),
+            };
             self.role_executors = build_role_executors_with_guards(
                 &self.profile,
                 &def_role,
@@ -619,6 +633,7 @@ impl ActorState {
                 &self.dispatcher,
                 &self.executor_registry,
                 &self.hitl,
+                &acp_runtime,
                 self.mock_script.as_ref(),
                 &mut self.role_llms,
                 Some(&self.llm_trace),
@@ -631,6 +646,10 @@ impl ActorState {
             let engine_config =
                 crate::policy::telemetry::effective_engine_config_for_profile(&self.profile, None);
             let def_role = self.profile.scenario.default_role.clone();
+            let acp_runtime = crate::wiring::AcpLiveRuntime {
+                runtime_policy: self.runtime_policy.clone(),
+                harness_mcp: self.harness_mcp_bridge.clone(),
+            };
             self.role_executors = build_role_executors_with_guards(
                 &self.profile,
                 &def_role,
@@ -646,6 +665,7 @@ impl ActorState {
                 &self.dispatcher,
                 &self.executor_registry,
                 &self.hitl,
+                &acp_runtime,
                 self.mock_script.as_ref(),
                 &mut self.role_llms,
                 Some(&self.llm_trace),

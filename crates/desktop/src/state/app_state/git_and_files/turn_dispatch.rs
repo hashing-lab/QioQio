@@ -327,6 +327,69 @@ impl AppState {
         }
     }
 
+    /// Retries/continues a failed turn from an `ErrorBanner` without duplicating the user's
+    /// previous message bubble in the timeline.
+    pub fn retry_failed_turn_and_stream(&mut self, banner_id: &str, cx: &mut Context<Self>) {
+        if self.store.active_agent_backend == AgentBackend::Native {
+            let active_model_id = self
+                .store
+                .active_thread()
+                .map(|t| t.model_id.clone())
+                .unwrap_or_else(|| self.store.config.default_model_id.clone());
+            if !self.store.has_gateway_pool_model(&active_model_id)
+                && let Some(owner_acp) = self.store.find_cross_acp_model_owner(&active_model_id)
+            {
+                let locale = self.store.active_locale();
+                let agent_name = owner_acp.short_label();
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("该模型仅支持在 {agent_name} Agent 中使用")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("This model requires the {agent_name} agent")
+                        }
+                    },
+                    Some(match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("请先切换到 {agent_name} Agent，或在模型列表中选择 QioQio 可用的模型。")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("Switch to the {agent_name} agent first, or select a model available in QioQio.")
+                        }
+                    }),
+                );
+                cx.notify();
+                return;
+            }
+        }
+
+        match self.store.prepare_retry_failed_turn(banner_id) {
+            Ok(job) => {
+                self.last_submitted_turn = Some((job.0.clone(), job.1.clone()));
+                cx.notify();
+                self.dispatch_turn_job(job, cx);
+            }
+            Err("no_prompt") => {
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Info,
+                    crate::i18n::tr(
+                        locale,
+                        "No previous prompt to retry",
+                        "没有可重试的上一条提示词",
+                    ),
+                    None,
+                );
+                cx.notify();
+            }
+            Err(_) => {
+                cx.notify();
+            }
+        }
+    }
+
     /// Immediately sends a specific queued message: refuses during in-flight context compaction,
     /// quietly cancels any active streaming/tool turn, restores the queued item's attachments,
     /// and dispatches it right away while preserving the remaining queue order.
@@ -478,7 +541,8 @@ impl AppState {
                     //   ready Keychain/local Gateway provider when on the untouched default), and only
                     //   forward `--effort` when `supported_reasoning_efforts` confirms support.
                     // - ACP: only forward `--model` when it belongs to the active ACP adapter's live
-                    //   model list, and omit `--provider` / Native `--effort`.
+                    //   model list (or cross-agent gateway pool), omit `--provider`, and forward
+                    //   `--effort` whenever the adapter advertises a `thought_level` / reasoning option.
                     if active_backend == AgentBackend::Native
                         && !self.store.has_gateway_pool_model(&raw_model_id)
                         && let Some(owner_acp) =
@@ -534,9 +598,41 @@ impl AppState {
                             let route = self
                                 .store
                                 .resolve_acp_harness_route(active_backend, &raw_model_id);
-                            (active_backend, None, route.model_id, None, route.extra_env)
+                            let acp_opts = self
+                                .store
+                                .acp_config_options
+                                .get(&active_backend)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            let eff = supported_reasoning_efforts(
+                                active_backend,
+                                route.model_id.as_deref().unwrap_or(&raw_model_id),
+                                acp_opts,
+                            )
+                            .map(|sup| {
+                                let chosen = if sup.levels.contains(&active_effort) {
+                                    active_effort
+                                } else {
+                                    sup.default
+                                };
+                                chosen.as_cli_arg().to_owned()
+                            });
+                            (active_backend, None, route.model_id, eff, route.extra_env)
                         };
                     extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
+                    if !extra_env.iter().any(|(k, _)| k == "QIOQIO_LANG") {
+                        extra_env.push((
+                            "QIOQIO_LANG".to_owned(),
+                            self.store.active_locale().tag().to_owned(),
+                        ));
+                    }
+                    if !extra_env
+                        .iter()
+                        .any(|(k, _)| k == "QIOQIO_SCENARIO_CAPABILITIES_JSON")
+                        && let Some(json) = self.store.config.scenario_capabilities_env_json()
+                    {
+                        extra_env.push(("QIOQIO_SCENARIO_CAPABILITIES_JSON".to_owned(), json));
+                    }
                     let session_dir = self.store.thread_session_dir(&thread_id);
                     if let Some(proj) = target_project.as_ref() {
                         extra_env.push((

@@ -10,9 +10,9 @@ use super::*;
 fn editorial_heading_size(level: u8, base: gpui_kit::Pixels) -> gpui_kit::Pixels {
     let base_px = f32::from(base);
     let factor = match level {
-        1 => 1.32,
-        2 => 1.18,
-        3 => 1.07,
+        1 => 1.36,
+        2 => 1.20,
+        3 => 1.08,
         4 => 1.00,
         _ => 0.94,
     };
@@ -30,9 +30,9 @@ fn table_frame_refinement(palette: &DesktopPalette) -> StyleRefinement {
 
 fn table_head_refinement(palette: &DesktopPalette) -> StyleRefinement {
     StyleRefinement::default()
-        .bg(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.6 }))
-        .text_size(palette.fs(11.5))
-        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .bg(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.65 }))
+        .text_size(palette.fs(12.0))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(palette.text_secondary)
 }
 
@@ -40,22 +40,22 @@ fn table_cell_refinement(palette: &DesktopPalette) -> StyleRefinement {
     // Transparent cell border suppresses heavy vertical Excel-style column dividers while
     // preserving clean horizontal hairline row separators from `style.border()`.
     StyleRefinement::default()
-        .px_3()
-        .py_1p5()
-        .text_size(palette.fs(12.5))
+        .px_3p5()
+        .py_2()
+        .text_size(palette.fs(13.0))
         .border_color(gpui_kit::transparent_black())
 }
 
-pub(super) fn markdown_text_view_style(palette: &DesktopPalette) -> TextViewStyle {
+pub(crate) fn markdown_text_view_style(palette: &DesktopPalette) -> TextViewStyle {
     let mut style = TextViewStyle::default()
-        .paragraph_gap(gpui_kit::rems(0.7))
+        .paragraph_gap(gpui_kit::rems(0.78))
         .heading_font_size(editorial_heading_size)
         .table(table_frame_refinement(palette))
         .table_head(table_head_refinement(palette))
         .table_cell(table_cell_refinement(palette))
         .inline_code(HighlightStyle {
-            background_color: Some(palette.bg_code_inline),
-            color: Some(palette.text_primary),
+            background_color: Some(palette.inline_code_bg()),
+            color: Some(palette.inline_code_fg()),
             ..Default::default()
         });
     style.heading_base_font_size = palette.fonts.body;
@@ -72,41 +72,59 @@ fn base_markdown_text_view_style(
     BaseTextViewStyle::default()
         .with_foreground(text_color)
         .with_muted_foreground(palette.text_muted)
-        .with_link(palette.accent)
+        .with_link(palette.markdown_link_fg())
         .with_selection(palette.accent.opacity(if palette.is_dark { 0.34 } else { 0.22 }))
-        .with_code_background(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.6 }))
+        .with_code_background(palette.bg_sidebar.opacity(if palette.is_dark { 0.8 } else { 0.65 }))
         .with_border(palette.border_subtle)
-        .with_paragraph_gap(gpui_kit::rems(0.7))
+        .with_paragraph_gap(gpui_kit::rems(0.78))
         .with_heading(move |level| {
-            StyleRefinement::default()
-                .text_size(editorial_heading_size(level, font_size))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(heading_fg)
+            let heading_sz = editorial_heading_size(level, font_size);
+            let weight = if level <= 2 {
+                gpui_kit::FontWeight::BOLD
+            } else {
+                gpui_kit::FontWeight::SEMIBOLD
+            };
+            let mut style = StyleRefinement::default()
+                .text_size(heading_sz)
+                .font_weight(weight)
+                .text_color(heading_fg);
+            if level == 1 {
+                style = style.line_height(gpui_kit::relative(1.32));
+            }
+            style
         })
+        .with_list_style(
+            StyleRefinement::default()
+                .min_w(px(22.0))
+                .pr(px(7.0)),
+        )
         .with_table(table_frame_refinement(palette))
         .with_table_head(table_head_refinement(palette))
         .with_table_cell(table_cell_refinement(palette))
         .with_table_row_hover(palette.bg_row_hover.opacity(if palette.is_dark { 0.35 } else { 0.45 }))
         .with_inline_code(HighlightStyle {
-            background_color: Some(palette.bg_code_inline),
-            color: Some(palette.text_primary),
+            background_color: Some(palette.inline_code_bg()),
+            color: Some(palette.inline_code_fg()),
             ..Default::default()
         })
         .with_dark(palette.is_dark)
 }
 
-pub(super) fn markdown_inline_code_refinement(palette: &DesktopPalette) -> StyleRefinement {
+pub(crate) fn markdown_inline_code_refinement(
+    enclosing_font_size: gpui_kit::Pixels,
+    palette: &DesktopPalette,
+) -> StyleRefinement {
     StyleRefinement::default()
         .font_family(palette.mono_font_family)
-        .text_size(palette.fs(12.0))
-        .bg(palette.bg_code_inline)
-        .text_color(palette.text_primary)
+        .text_size(palette.inline_code_font_size(enclosing_font_size))
+        .bg(palette.inline_code_bg())
+        .text_color(palette.inline_code_fg())
         .border_0()
-        .px_1()
-        .rounded(px(4.0))
+        .px(px(5.0))
+        .rounded(px(5.0))
 }
 
-pub(super) fn markdown_blockquote_refinement(palette: &DesktopPalette) -> StyleRefinement {
+pub(crate) fn markdown_blockquote_refinement(palette: &DesktopPalette) -> StyleRefinement {
     StyleRefinement::default()
         .border_l_2()
         .border_color(palette.border)
@@ -125,11 +143,13 @@ pub(crate) fn render_selectable_markdown_chunk(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    render_selectable_markdown_chunk_with_citations(
+    render_selectable_markdown_chunk_with_citations_and_paths(
         app_state,
         id,
         chunk,
         0,
+        None,
+        &[],
         font_size,
         text_color,
         line_height,
@@ -139,33 +159,113 @@ pub(crate) fn render_selectable_markdown_chunk(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_selectable_markdown_chunk_with_citations(
+pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
     app_state: &Entity<AppState>,
     id: &str,
     chunk: String,
     known_source_count: usize,
+    project_root: Option<&str>,
+    workspace_files: &[String],
     font_size: gpui_kit::Pixels,
     text_color: Hsla,
     line_height: gpui_kit::DefiniteLength,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let rendered = crate::state::rewrite_research_citations(&chunk, known_source_count);
+    let with_citations = crate::state::rewrite_research_citations(&chunk, known_source_count);
+    let rendered =
+        path_links::rewrite_markdown_path_links(&with_citations, project_root, workspace_files);
     let st_tbl = app_state.clone();
     let st_link = app_state.clone();
     let pal = *palette;
+    let tip_root = project_root.map(str::to_owned);
+    let click_root = project_root.map(str::to_owned);
+    let is_dark = palette.is_dark;
     BaseTextView::markdown(ElementId::Name(id.to_owned().into()), rendered)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
-        .inline_code_style(markdown_inline_code_refinement(palette))
+        .inline_code_style(markdown_inline_code_refinement(font_size, palette))
         .blockquote_style(markdown_blockquote_refinement(palette))
         .line_height(line_height)
         .text_size(font_size)
         .text_color(text_color)
+        .image_source(move |uri| {
+            if let Some(icon_img) =
+                crate::ui::file_icons::resolve_markdown_icon_image(uri.as_ref(), is_dark)
+            {
+                gpui_kit::ImageSource::Image(icon_img)
+            } else {
+                gpui_kit::ImageSource::from(uri.clone())
+            }
+        })
+        .link_tooltip(move |url, window, cx| {
+            let label = if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
+                match locale {
+                    Locale::EnUs => format!("Source #{source_idx}"),
+                    Locale::ZhCn => format!("来源 #{source_idx}"),
+                }
+            } else if let Some(target) =
+                path_links::parse_workspace_link_url(url.as_ref(), tip_root.as_deref(), &[])
+            {
+                match target {
+                    path_links::WorkspacePathTarget::File {
+                        rel_path,
+                        line_label,
+                        ..
+                    } => {
+                        let full = match line_label {
+                            Some(ll) => format!("{rel_path}:{ll}"),
+                            None => rel_path,
+                        };
+                        match locale {
+                            Locale::EnUs => format!("{full} · Click to preview"),
+                            Locale::ZhCn => format!("{full} · 点击预览"),
+                        }
+                    }
+                    path_links::WorkspacePathTarget::Directory { rel_dir } => match locale {
+                        Locale::EnUs => format!("{rel_dir}/ · Click to list directory"),
+                        Locale::ZhCn => format!("{rel_dir}/ · 点击查看目录"),
+                    },
+                }
+            } else {
+                url.to_string()
+            };
+            Tooltip::new(label).build(window, cx)
+        })
         .on_link_click(move |url, _, _, cx| {
             if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
                 st_link.update(cx, |s, cx| {
                     s.store.open_research_source(source_idx);
+                    cx.notify();
+                });
+                return;
+            }
+            let workspace_files_snap = st_link.read(cx).store.workspace_files.clone();
+            let active_root = st_link
+                .read(cx)
+                .store
+                .active_workdir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| click_root.clone());
+            if let Some(target) = path_links::parse_workspace_link_url(
+                url.as_ref(),
+                active_root.as_deref(),
+                &workspace_files_snap,
+            ) {
+                st_link.update(cx, |s, cx| {
+                    match target {
+                        path_links::WorkspacePathTarget::File {
+                            rel_path,
+                            line_ranges,
+                            ..
+                        } => {
+                            s.store
+                                .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
+                        }
+                        path_links::WorkspacePathTarget::Directory { rel_dir } => {
+                            s.store.open_directory_in_file_tree(&rel_dir);
+                        }
+                    }
                     cx.notify();
                 });
             } else {
@@ -212,4 +312,224 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations(
                     .test_support(),
             )
         })
+}
+
+/// Timeline-aware Markdown renderer backed by a keyed `TextViewState` so `Ctrl+F` / `Cmd+F`
+/// in-conversation search can paint `RangeHighlight` spans (including across inline code and
+/// folded path links) and reveal exact lines via `on_reveal`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_searchable_markdown_chunk(
+    app_state: &Entity<AppState>,
+    id: &str,
+    chunk: String,
+    known_source_count: usize,
+    project_root: Option<&str>,
+    workspace_files: &[String],
+    font_size: gpui_kit::Pixels,
+    text_color: Hsla,
+    line_height: gpui_kit::DefiniteLength,
+    search: Option<thread_search::TextSearchHighlight<'_>>,
+    scroll_handle: &ScrollHandle,
+    palette: &DesktopPalette,
+    locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let with_citations = crate::state::rewrite_research_citations(&chunk, known_source_count);
+    let rendered =
+        path_links::rewrite_markdown_path_links(&with_citations, project_root, workspace_files);
+    let state = thread_search::sync_text_view_search_highlights(
+        id,
+        &rendered,
+        search,
+        palette,
+        window,
+        cx,
+    );
+    let st_tbl = app_state.clone();
+    let st_link = app_state.clone();
+    let pal = *palette;
+    let tip_root = project_root.map(str::to_owned);
+    let click_root = project_root.map(str::to_owned);
+    let reveal_handler =
+        thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
+    let is_dark = palette.is_dark;
+    BaseTextView::new(&state)
+        .selectable(true)
+        .style(base_markdown_text_view_style(font_size, text_color, palette))
+        .inline_code_style(markdown_inline_code_refinement(font_size, palette))
+        .blockquote_style(markdown_blockquote_refinement(palette))
+        .line_height(line_height)
+        .text_size(font_size)
+        .text_color(text_color)
+        .image_source(move |uri| {
+            if let Some(icon_img) =
+                crate::ui::file_icons::resolve_markdown_icon_image(uri.as_ref(), is_dark)
+            {
+                gpui_kit::ImageSource::Image(icon_img)
+            } else {
+                gpui_kit::ImageSource::from(uri.clone())
+            }
+        })
+        .on_reveal(reveal_handler)
+        .link_tooltip(move |url, window, cx| {
+            let label = if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
+                match locale {
+                    Locale::EnUs => format!("Source #{source_idx}"),
+                    Locale::ZhCn => format!("来源 #{source_idx}"),
+                }
+            } else if let Some(target) =
+                path_links::parse_workspace_link_url(url.as_ref(), tip_root.as_deref(), &[])
+            {
+                match target {
+                    path_links::WorkspacePathTarget::File {
+                        rel_path,
+                        line_label,
+                        ..
+                    } => {
+                        let full = match line_label {
+                            Some(ll) => format!("{rel_path}:{ll}"),
+                            None => rel_path,
+                        };
+                        match locale {
+                            Locale::EnUs => format!("{full} · Click to preview"),
+                            Locale::ZhCn => format!("{full} · 点击预览"),
+                        }
+                    }
+                    path_links::WorkspacePathTarget::Directory { rel_dir } => match locale {
+                        Locale::EnUs => format!("{rel_dir}/ · Click to list directory"),
+                        Locale::ZhCn => format!("{rel_dir}/ · 点击查看目录"),
+                    },
+                }
+            } else {
+                url.to_string()
+            };
+            Tooltip::new(label).build(window, cx)
+        })
+        .on_link_click(move |url, _, _, cx| {
+            if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
+                st_link.update(cx, |s, cx| {
+                    s.store.open_research_source(source_idx);
+                    cx.notify();
+                });
+                return;
+            }
+            let workspace_files_snap = st_link.read(cx).store.workspace_files.clone();
+            let active_root = st_link
+                .read(cx)
+                .store
+                .active_workdir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| click_root.clone());
+            if let Some(target) = path_links::parse_workspace_link_url(
+                url.as_ref(),
+                active_root.as_deref(),
+                &workspace_files_snap,
+            ) {
+                st_link.update(cx, |s, cx| {
+                    match target {
+                        path_links::WorkspacePathTarget::File {
+                            rel_path,
+                            line_ranges,
+                            ..
+                        } => {
+                            s.store
+                                .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
+                        }
+                        path_links::WorkspacePathTarget::Directory { rel_dir } => {
+                            s.store.open_directory_in_file_tree(&rel_dir);
+                        }
+                    }
+                    cx.notify();
+                });
+            } else {
+                cx.open_url(url.as_ref());
+            }
+        })
+        .table_actions(move |table: &TableData, _, _| {
+            let md = table.markdown.clone();
+            let st_cp = st_tbl.clone();
+            h_flex().w_full().justify_end().child(
+                h_flex()
+                    .id("copy-table-btn")
+                    .cursor_pointer()
+                    .h(px(22.0))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .rounded_md()
+                    .hover(move |s| s.bg(pal.bg_row_hover))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
+                        st_cp.update(cx, |s, cx| {
+                            s.store.push_toast(
+                                ToastLevel::Info,
+                                tr(locale, "Copied table", "已复制表格"),
+                                None,
+                            );
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        Icon::new(LucideIcon::Copy)
+                            .size(pal.icon(11.0))
+                            .text_color(pal.text_muted),
+                    )
+                    .child(
+                        inline_label(
+                            tr(locale, "Copy table", "复制表格"),
+                            pal.fonts.micro,
+                            &pal,
+                        )
+                        .text_color(pal.text_muted),
+                    )
+                    .test_support(),
+            )
+        })
+}
+
+/// Renders plain Markdown (user messages, expanded thinking) with `Ctrl+F` range highlight support.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_searchable_plain_markdown(
+    app_state: &Entity<AppState>,
+    id: &str,
+    markdown: String,
+    font_size: gpui_kit::Pixels,
+    text_color: Hsla,
+    line_height: gpui_kit::DefiniteLength,
+    search: Option<thread_search::TextSearchHighlight<'_>>,
+    scroll_handle: &ScrollHandle,
+    palette: &DesktopPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let state = thread_search::sync_text_view_search_highlights(
+        id,
+        &markdown,
+        search,
+        palette,
+        window,
+        cx,
+    );
+    let reveal_handler =
+        thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
+    let is_dark = palette.is_dark;
+    BaseTextView::new(&state)
+        .selectable(true)
+        .style(base_markdown_text_view_style(font_size, text_color, palette))
+        .inline_code_style(markdown_inline_code_refinement(font_size, palette))
+        .blockquote_style(markdown_blockquote_refinement(palette))
+        .line_height(line_height)
+        .text_size(font_size)
+        .text_color(text_color)
+        .image_source(move |uri| {
+            if let Some(icon_img) =
+                crate::ui::file_icons::resolve_markdown_icon_image(uri.as_ref(), is_dark)
+            {
+                gpui_kit::ImageSource::Image(icon_img)
+            } else {
+                gpui_kit::ImageSource::from(uri.clone())
+            }
+        })
+        .on_reveal(reveal_handler)
 }

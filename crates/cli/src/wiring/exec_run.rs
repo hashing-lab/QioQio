@@ -32,7 +32,9 @@ use crate::policy::{
 };
 use crate::progress::ProgressReporter;
 use super::DEFAULT_STATIC_PREFIX;
-use super::acp_exec::{build_acp_executor, build_generic_cli_executor};
+use super::acp_exec::{
+    AcpLiveRuntime, build_acp_executor_with_runtime, build_generic_cli_executor,
+};
 use super::assembly::assemble_plugins_and_tools_with_handles;
 use super::blackboard::{open_blackboard_store, resolve_blackboard_path};
 use super::driver_frontier::{FrontierDriver, FrontierDriverConfig};
@@ -77,6 +79,25 @@ pub(crate) fn make_agent_task(
     let mut metadata = BTreeMap::new();
     metadata.insert("role".to_owned(), json!(role));
     metadata.insert("scenario_id".to_owned(), json!(profile.scenario.id));
+    let role_explicit_model = role_binding
+        .and_then(|r| r.model.as_deref())
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+    if role_explicit_model {
+        metadata.insert("explicit_model".to_owned(), json!(true));
+    }
+    if role_binding.is_some_and(|r| r.executor == ExecutorKindTag::Acp)
+        && let Some(eff) = role_binding.and_then(|r| r.reasoning_effort)
+    {
+        let eff_str = match eff {
+            qioqio_core::ReasoningEffort::Zero => "none",
+            qioqio_core::ReasoningEffort::Minimal | qioqio_core::ReasoningEffort::Low => "low",
+            qioqio_core::ReasoningEffort::Medium => "medium",
+            qioqio_core::ReasoningEffort::High => "high",
+            qioqio_core::ReasoningEffort::Max => "max",
+        };
+        metadata.insert("reasoning_effort".to_owned(), json!(eff_str));
+    }
     if crate::interactive::mode_switch::is_untrusted_env() || profile.sandbox.read_only_rootfs {
         metadata.insert("untrusted_repo".to_owned(), json!(true));
     }
@@ -358,6 +379,13 @@ pub(super) async fn exec_run_inner(
         args.untrusted_repo,
         args.no_sandbox,
     );
+    if let Some(m) = args.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for binding in profile.roles.values_mut() {
+            if binding.executor == ExecutorKindTag::Acp && binding.model.is_none() {
+                binding.model = Some(m.to_owned());
+            }
+        }
+    }
 
     let env_adaptive = std::env::var("QIOQIO_ADAPTIVE_PLUGINS")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
@@ -797,6 +825,28 @@ pub(super) async fn exec_run_inner(
             )
         });
 
+    let has_acp_role = active_roles.iter().any(|role_name| {
+        profile
+            .roles
+            .get(role_name)
+            .is_some_and(|b| b.executor == ExecutorKindTag::Acp)
+    });
+    let harness_mcp_bridge = if has_acp_role {
+        super::harness_mcp::HarnessMcpBridge::try_start(
+            Arc::clone(&tool_registry),
+            Arc::clone(&session),
+            workspace_root.clone(),
+            Some(session_dir.clone()),
+            session_id.clone(),
+        )?
+    } else {
+        None
+    };
+    let acp_runtime = AcpLiveRuntime {
+        runtime_policy: assembled.runtime_policy.clone(),
+        harness_mcp: harness_mcp_bridge,
+    };
+
     let mut role_executors: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
     for role_name in active_roles {
         let binding = profile
@@ -867,7 +917,7 @@ pub(super) async fn exec_run_inner(
                 }
             }
             ExecutorKindTag::Acp => {
-                build_acp_executor(
+                build_acp_executor_with_runtime(
                     &role_name,
                     &binding,
                     &profile,
@@ -877,6 +927,7 @@ pub(super) async fn exec_run_inner(
                     exe_path.as_deref(),
                     bb_backend,
                     &bb_path,
+                    acp_runtime.clone(),
                 )?
             }
             ExecutorKindTag::GenericCli => {

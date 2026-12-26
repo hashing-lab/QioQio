@@ -76,6 +76,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             LiveTurnEvent::MarkdownChunk {
@@ -128,6 +133,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             LiveTurnEvent::ToolUpdate {
@@ -168,7 +178,7 @@ impl DesktopStore {
                 {
                     self.refresh_assets_snapshot();
                 }
-                if entry.title == "switch_scenario"
+                if is_switch_scenario_tool_title(&entry.title)
                     && entry.status == ToolStatus::Success
                     && let Some(sc) = extract_switch_scenario_from_output(&entry.detail_output)
                 {
@@ -206,6 +216,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             LiveTurnEvent::AcpCapabilities {
@@ -307,6 +322,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                     for item in items.iter_mut() {
                         if let TimelineItem::SessionHandoff { status, .. } = item
                             && *status == HandoffStatus::Pending
@@ -407,6 +427,11 @@ impl DesktopStore {
                         recoverable: true,
                         dismissed: false,
                     });
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                     for item in items.iter_mut() {
                         if let TimelineItem::SessionHandoff { status, .. } = item
                             && *status == HandoffStatus::Pending

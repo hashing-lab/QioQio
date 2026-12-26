@@ -315,6 +315,9 @@ fn inline_tr_and_localized_domain_infra_helpers_return_bilingual_text() {
         assert!(!ToolKind::Bash.label_for(loc).is_empty());
         assert!(!ToolStatus::Running.label_for(loc).is_empty());
         assert!(!ApprovalDecision::AllowOnce.label_for(loc).is_empty());
+        assert!(!ApprovalDecision::AllowSession.label_for(loc).is_empty());
+        assert!(!ApprovalDecision::AllowSessionAll.label_for(loc).is_empty());
+        assert!(!ApprovalDecision::Deny.label_for(loc).is_empty());
         assert!(!PlanStatus::Approved.label_for(loc).is_empty());
         assert!(!ErrorKind::RateLimit429.badge_for(loc).is_empty());
         assert!(!ErrorKind::ExecutionFailed.badge_for(loc).is_empty());

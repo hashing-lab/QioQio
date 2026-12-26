@@ -67,7 +67,11 @@ impl SummaryPanelExpandState {
                     }
                 }
             }
-            SummarySectionKind::Diff | SummarySectionKind::CurrentTask => {}
+            SummarySectionKind::Diff
+            | SummarySectionKind::CurrentTask
+            | SummarySectionKind::Subagents
+            | SummarySectionKind::BackgroundTasks
+            | SummarySectionKind::Artifacts => {}
         }
     }
 
@@ -114,7 +118,11 @@ impl SummaryPanelExpandState {
                     self.next_steps_expanded = false;
                 }
             }
-            SummarySectionKind::Diff | SummarySectionKind::CurrentTask => {}
+            SummarySectionKind::Diff
+            | SummarySectionKind::CurrentTask
+            | SummarySectionKind::Subagents
+            | SummarySectionKind::BackgroundTasks
+            | SummarySectionKind::Artifacts => {}
         }
     }
 }
@@ -125,6 +133,9 @@ pub enum SummarySectionKind {
     Diff,
     CurrentTask,
     MissionQueue,
+    Subagents,
+    BackgroundTasks,
+    Artifacts,
     Schedule,
     NextSteps,
     Milestones,
@@ -327,6 +338,9 @@ impl DesktopStore {
             SummarySectionKind::Diff => s.diff = !s.diff,
             SummarySectionKind::CurrentTask => s.current_task = !s.current_task,
             SummarySectionKind::MissionQueue => s.mission_queue = !s.mission_queue,
+            SummarySectionKind::Subagents => s.subagents = !s.subagents,
+            SummarySectionKind::BackgroundTasks => s.background_tasks = !s.background_tasks,
+            SummarySectionKind::Artifacts => s.artifacts = !s.artifacts,
             SummarySectionKind::Schedule => s.schedule = !s.schedule,
             SummarySectionKind::NextSteps => s.next_steps = !s.next_steps,
             SummarySectionKind::Milestones => s.milestones = !s.milestones,

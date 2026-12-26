@@ -35,6 +35,24 @@ impl ProfileConfig {
             ));
         }
 
+        let refusal = &self.model.failover.refusal;
+        if !refusal.min_judge_confidence.is_finite()
+            || !(0.0..=1.0).contains(&refusal.min_judge_confidence)
+        {
+            return Err(ProfileError::validation(
+                "model.failover.refusal.min_judge_confidence",
+                "min_judge_confidence must be finite and within 0.0..=1.0",
+            ));
+        }
+        if !refusal.retry_temperature_bump.is_finite()
+            || !(0.0..=1.0).contains(&refusal.retry_temperature_bump)
+        {
+            return Err(ProfileError::validation(
+                "model.failover.refusal.retry_temperature_bump",
+                "retry_temperature_bump must be finite and within 0.0..=1.0",
+            ));
+        }
+
         if let Some(window) = self.model.context_window
             && window == 0
         {

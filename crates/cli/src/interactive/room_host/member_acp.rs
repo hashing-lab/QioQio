@@ -116,6 +116,14 @@ pub(super) async fn execute_acp_member_turn(
         let mut metadata = BTreeMap::new();
         metadata.insert("persistent_session".to_owned(), json!(true));
         metadata.insert("raw_user_prompt".to_owned(), json!(current_prompt));
+        if acp
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        {
+            metadata.insert("explicit_model".to_owned(), json!(true));
+        }
 
         let task = AgentTask {
             task_id: TaskId::new(),

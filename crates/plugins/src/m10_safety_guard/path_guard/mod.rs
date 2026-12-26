@@ -8,7 +8,9 @@ pub use ai_ignore::{
 };
 pub use canonicalize::canonicalize_with_nonexistent_tail;
 pub use checks::{
-    STRUCTURED_FILE_TOOLS, WRITE_FILE_TOOLS, check_structured_tool_paths,
-    check_structured_tool_paths_with_options, extract_structured_tool_paths,
+    OutOfScopeReadTarget, READ_SCOPE_APPROVAL_PREFIX, STRUCTURED_FILE_TOOLS, WRITE_FILE_TOOLS,
+    check_structured_tool_paths, check_structured_tool_paths_with_options,
+    extract_structured_tool_paths, inspect_structured_tool_paths_with_options,
+    parse_read_scope_approval_question,
 };
 pub use search_filter::{filter_search_output_ai_ignore, filter_search_output_ai_ignore_with_args};

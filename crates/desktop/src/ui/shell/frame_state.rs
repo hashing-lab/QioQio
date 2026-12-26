@@ -78,6 +78,9 @@ fn active_timeline_scroll_sig(
                         TurnSegment::Markdown { text, .. } => {
                             tail_md = tail_md.saturating_add(text.len());
                         }
+                        TurnSegment::Interaction { item_id } => {
+                            tail_work = tail_work.saturating_add(item_id.len());
+                        }
                     }
                 }
                 any_streaming |= *is_streaming;
@@ -301,6 +304,136 @@ impl DesktopShell {
             if ui_typo_changed {
                 self.cached_optical_text_metrics =
                     probe_optical_text_metrics(&resolved_ui_typography, window);
+            }
+        }
+        // Synchronize in-conversation search input, focus restoration, and match scrolling.
+        {
+            let (
+                in_ws,
+                ts_open,
+                ts_query,
+                ts_sync_seq,
+                ts_scroll_seq,
+                active_tid,
+                active_match,
+            ) = {
+                let store = &self.app_state.read(cx).store;
+                let active_match = (store.primary_mode == PrimaryMode::Workspace
+                    && store.thread_search.open
+                    && store.thread_search.scroll_request_seq != self.last_thread_search_scroll_seq)
+                    .then(|| store.active_thread_search_results().active_match().cloned())
+                    .flatten();
+                (
+                    store.primary_mode == PrimaryMode::Workspace,
+                    store.thread_search.open,
+                    store.thread_search.query.clone(),
+                    store.thread_search.input_sync_seq,
+                    store.thread_search.scroll_request_seq,
+                    store.active_thread_id.clone(),
+                    active_match,
+                )
+            };
+            if ts_sync_seq != self.last_thread_search_input_sync_seq {
+                self.last_thread_search_input_sync_seq = ts_sync_seq;
+                if self.thread_search_input.read(cx).value().as_str() != ts_query.as_str() {
+                    self.thread_search_input
+                        .update(cx, |i, cx| i.set_value(ts_query, window, cx));
+                }
+            }
+            if !ts_open && self.last_thread_search_open {
+                let origin = self.thread_search_composer_origin.take();
+                let resume_composer = in_ws && origin.is_some() && origin == active_tid;
+                if window.focused(cx).is_none()
+                    || self
+                        .thread_search_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                {
+                    if resume_composer {
+                        self.composer_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .focus(window, cx);
+                    } else {
+                        self.focus_handle.focus(window, cx);
+                    }
+                }
+            }
+            self.last_thread_search_open = ts_open;
+
+            if ts_scroll_seq != self.last_thread_search_scroll_seq {
+                self.last_thread_search_scroll_seq = ts_scroll_seq;
+                if in_ws
+                    && ts_open
+                    && let Some(matched) = active_match
+                {
+                    let viewport = self.timeline_scroll.bounds();
+                    let cur_off_y = f32::from(self.timeline_scroll.offset().y);
+                    let item_in_view = self
+                        .timeline_scroll
+                        .bounds_for_item(matched.visible_scroll_idx)
+                        .is_some_and(|b| {
+                            let vp_h = f32::from(viewport.size.height);
+                            if vp_h <= 1.0 {
+                                return false;
+                            }
+                            let item_top = f32::from(b.top()) + cur_off_y;
+                            let item_bottom = f32::from(b.bottom()) + cur_off_y;
+                            item_bottom > f32::from(viewport.top()) + 72.0
+                                && item_top < f32::from(viewport.bottom()) - 40.0
+                        });
+                    if matched.supports_range_reveal() {
+                        if !item_in_view {
+                            let next_up = crate::ui::messages_timeline::scroll_timeline_to_anchor(
+                                &self.timeline_scroll,
+                                matched.visible_scroll_idx,
+                                88.0,
+                            );
+                            self.timeline_auto_follow = false;
+                            self.timeline_smooth_scroll = None;
+                            self.timeline_scroll_follow_pending = false;
+                            self.last_timeline_scroll_y =
+                                f32::from(self.timeline_scroll.offset().y);
+                            self.app_state.update(cx, |s, _| {
+                                s.store.pending_scroll_to_bottom = false;
+                                s.store.pending_smooth_scroll_to_bottom = false;
+                                s.store.pending_smooth_scroll_target_y = None;
+                                s.store.timeline_scrolled_up = next_up;
+                            });
+                        }
+                    } else {
+                        let (smooth_y, next_up) =
+                            match crate::ui::messages_timeline::compute_timeline_anchor_target(
+                                &self.timeline_scroll,
+                                matched.visible_scroll_idx,
+                                88.0,
+                            ) {
+                                Some((y, up)) => (Some(y), up),
+                                None => (
+                                    None,
+                                    crate::ui::messages_timeline::scroll_timeline_to_anchor(
+                                        &self.timeline_scroll,
+                                        matched.visible_scroll_idx,
+                                        88.0,
+                                    ),
+                                ),
+                            };
+                        self.timeline_auto_follow = false;
+                        self.timeline_scroll_follow_pending = false;
+                        if smooth_y.is_none() {
+                            self.timeline_smooth_scroll = None;
+                            self.last_timeline_scroll_y =
+                                f32::from(self.timeline_scroll.offset().y);
+                        }
+                        self.app_state.update(cx, |s, _| {
+                            s.store.pending_scroll_to_bottom = false;
+                            s.store.pending_smooth_scroll_to_bottom = false;
+                            s.store.pending_smooth_scroll_target_y = smooth_y;
+                            s.store.timeline_scrolled_up = next_up;
+                        });
+                    }
+                }
             }
         }
         let (
@@ -1077,6 +1210,17 @@ impl DesktopShell {
                     locale,
                     "Search call trace content...",
                     "搜索调用轨迹内容...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.thread_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Search in conversation...",
+                    "在当前会话中搜索…",
                 ),
                 window,
                 cx,

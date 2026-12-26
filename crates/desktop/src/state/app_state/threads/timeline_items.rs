@@ -30,6 +30,8 @@ impl DesktopStore {
     }
 
     pub fn toggle_thinking_expanded(&mut self, item_id: &str) {
+        self.user_toggled_thinking
+            .insert((item_id.to_owned(), None));
         if let Some(tid) = self.active_thread_id.clone() {
             if let Some(items) = self.timelines.get_mut(&tid) {
                 for item in items {
@@ -71,6 +73,8 @@ impl DesktopStore {
     }
 
     pub fn toggle_thinking_segment_expanded(&mut self, turn_id: &str, seg_idx: usize) {
+        self.user_toggled_thinking
+            .insert((turn_id.to_owned(), Some(seg_idx)));
         if let Some(tid) = self.active_thread_id.clone() {
             if let Some(items) = self.timelines.get_mut(&tid) {
                 for item in items {
@@ -277,7 +281,10 @@ impl DesktopStore {
     }
 
     pub fn resolve_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
-        if card_id.starts_with("local-hitl-") {
+        if self.local_approvals.contains_key(card_id)
+            || card_id.starts_with("local-hitl-")
+            || card_id.starts_with("room-hitl-")
+        {
             self.resolve_local_approval(card_id, decision);
             return;
         }
@@ -294,9 +301,9 @@ impl DesktopStore {
         }
         let next_status = match decision {
             ApprovalDecision::Deny => SessionStatus::Idle,
-            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
-                SessionStatus::Completed
-            }
+            ApprovalDecision::AllowOnce
+            | ApprovalDecision::AllowSession
+            | ApprovalDecision::AllowSessionAll => SessionStatus::Completed,
         };
         if let Some(bridge) = &self.active_harness_bridge {
             let approved = !matches!(decision, ApprovalDecision::Deny);
@@ -371,7 +378,10 @@ impl DesktopStore {
     }
 
     pub fn submit_ask_user(&mut self, card_id: &str) {
-        if card_id.starts_with("local-hitl-") {
+        if self.local_approvals.contains_key(card_id)
+            || card_id.starts_with("local-hitl-")
+            || card_id.starts_with("room-hitl-")
+        {
             self.submit_local_answer(card_id);
             return;
         }

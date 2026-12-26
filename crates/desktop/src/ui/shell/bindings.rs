@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     App, Context, Div, EntityInputHandler as _, Focusable as _, InteractiveElement as _, KeyBinding,
-    KeyDownEvent,
+    KeyDownEvent, Window,
 };
 
 use crate::domain::RightDockTab;
@@ -116,6 +116,96 @@ fn change_interface_scale(this: &DesktopShell, step: Option<f32>, cx: &mut Conte
     });
 }
 
+fn trigger_find_in_view(
+    this: &mut DesktopShell,
+    window: &mut Window,
+    cx: &mut Context<DesktopShell>,
+) {
+    match this.app_state.read(cx).store.primary_mode {
+        PrimaryMode::Workspace => {
+            let (already_open, active_tid) = {
+                let store = &this.app_state.read(cx).store;
+                (store.thread_search.open, store.active_thread_id.clone())
+            };
+            if !already_open {
+                this.thread_search_composer_origin = if this
+                    .composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    active_tid
+                } else {
+                    None
+                };
+            }
+            this.app_state.update(cx, |s, cx| {
+                s.store.open_thread_search();
+                cx.notify();
+            });
+            this.thread_search_input.update(cx, |i, cx| {
+                i.focus(window, cx);
+                if !i.value().is_empty() {
+                    i.select_all(window, cx);
+                }
+            });
+        }
+        PrimaryMode::CallTrace => {
+            this.app_state.update(cx, |s, cx| {
+                s.store.open_call_trace_search();
+                cx.notify();
+            });
+            this.trace_search_input
+                .update(cx, |i, cx| i.focus(window, cx));
+        }
+        PrimaryMode::Assets => {
+            this.assets_search_input
+                .update(cx, |i, cx| i.focus(window, cx));
+        }
+        PrimaryMode::FactCloud => {
+            this.fact_cloud_search_input
+                .update(cx, |i, cx| i.focus(window, cx));
+        }
+        PrimaryMode::Settings => {
+            if !this.app_state.read(cx).store.sidebar_open {
+                this.app_state.update(cx, |s, cx| {
+                    s.store.sidebar_open = true;
+                    cx.notify();
+                });
+            }
+            this.settings_search_input
+                .update(cx, |i, cx| i.focus(window, cx));
+        }
+        _ => {}
+    }
+}
+
+fn dismiss_thread_search_and_restore_focus(
+    this: &mut DesktopShell,
+    window: &mut Window,
+    cx: &mut Context<DesktopShell>,
+) {
+    this.app_state.update(cx, |s, cx| {
+        s.store.close_thread_search(false);
+        cx.notify();
+    });
+    let origin = this.thread_search_composer_origin.take();
+    let resume_composer = {
+        let store = &this.app_state.read(cx).store;
+        origin.is_some()
+            && store.primary_mode == PrimaryMode::Workspace
+            && origin == store.active_thread_id
+    };
+    if resume_composer {
+        this.composer_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    } else {
+        this.focus_handle.focus(window, cx);
+    }
+}
+
 pub(super) fn with_shell_actions(
     shell: Div,
     dock_review_expanded: bool,
@@ -220,35 +310,7 @@ pub(super) fn with_shell_actions(
             }
         }))
         .on_action(cx.listener(|this, _: &FindInView, window, cx| {
-            match this.app_state.read(cx).store.primary_mode {
-                PrimaryMode::CallTrace => {
-                    this.app_state.update(cx, |s, cx| {
-                        s.store.open_call_trace_search();
-                        cx.notify();
-                    });
-                    this.trace_search_input
-                        .update(cx, |i, cx| i.focus(window, cx));
-                }
-                PrimaryMode::Assets => {
-                    this.assets_search_input
-                        .update(cx, |i, cx| i.focus(window, cx));
-                }
-                PrimaryMode::FactCloud => {
-                    this.fact_cloud_search_input
-                        .update(cx, |i, cx| i.focus(window, cx));
-                }
-                PrimaryMode::Settings => {
-                    if !this.app_state.read(cx).store.sidebar_open {
-                        this.app_state.update(cx, |s, cx| {
-                            s.store.sidebar_open = true;
-                            cx.notify();
-                        });
-                    }
-                    this.settings_search_input
-                        .update(cx, |i, cx| i.focus(window, cx));
-                }
-                _ => {}
-            }
+            trigger_find_in_view(this, window, cx);
         }))
         .on_action(cx.listener(|this, _: &NewThread, _, cx| {
             this.app_state.update(cx, |s, cx| {
@@ -354,6 +416,14 @@ pub(super) fn with_shell_actions(
                 )
             };
             if !had_overlay {
+                let thread_search_open = {
+                    let store = &this.app_state.read(cx).store;
+                    store.primary_mode == PrimaryMode::Workspace && store.thread_search.open
+                };
+                if thread_search_open {
+                    dismiss_thread_search_and_restore_focus(this, window, cx);
+                    return;
+                }
                 if this.app_state.read(cx).store.active_child().is_some() {
                     this.app_state.update(cx, |s, cx| {
                         if s.store.child_review_expanded {
@@ -630,6 +700,103 @@ pub(super) fn with_shell_actions(
                     cx.stop_propagation();
                 }
                 return;
+            }
+            // Global `Ctrl+F` (Linux/Windows) / `Cmd+F` (macOS) capture so focused `Input` /
+            // `Textarea` controls (such as the chat composer or search field itself) cannot
+            // swallow the shortcut into their private editor `Search` action.
+            {
+                let mods = event.keystroke.modifiers;
+                let find_shortcut = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        mods.platform
+                            && !mods.control
+                            && !mods.alt
+                            && !mods.shift
+                            && event.keystroke.key == "f"
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        mods.control
+                            && !mods.platform
+                            && !mods.alt
+                            && !mods.shift
+                            && event.keystroke.key == "f"
+                    }
+                };
+                if find_shortcut {
+                    let blocked_by_modal = {
+                        let s = &this.app_state.read(cx).store;
+                        s.command_palette_open
+                            || s.settings_open
+                            || s.git_modal_open
+                            || s.feedback_modal.open
+                            || s.onboarding_open
+                            || s.remote_ssh_modal.open
+                            || s.remote_access_modal_open
+                            || s.new_project_modal.open
+                            || s.add_provider_open
+                            || s.delete_confirm_modal.is_some()
+                            || s.active_context_menu.is_some()
+                            || s.pending_undo_confirm.is_some()
+                    };
+                    if !blocked_by_modal {
+                        trigger_find_in_view(this, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+            let thread_search_open = {
+                let s = &this.app_state.read(cx).store;
+                s.primary_mode == PrimaryMode::Workspace && s.thread_search.open
+            };
+            if thread_search_open {
+                let mods = event.keystroke.modifiers;
+                let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+                let search_focused = this
+                    .thread_search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                let ime_composing = search_focused
+                    && this
+                        .thread_search_input
+                        .update(cx, |i, cx| i.marked_text_range(window, cx).is_some());
+                if !ime_composing {
+                    if unmodified && event.keystroke.key == "escape" {
+                        dismiss_thread_search_and_restore_focus(this, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let step_next = (unmodified && event.keystroke.key == "f3")
+                        || (cfg!(target_os = "macos")
+                            && mods.platform
+                            && !mods.control
+                            && !mods.alt
+                            && !mods.shift
+                            && event.keystroke.key == "g");
+                    let step_prev = (mods.shift
+                        && !mods.control
+                        && !mods.platform
+                        && !mods.alt
+                        && event.keystroke.key == "f3")
+                        || (cfg!(target_os = "macos")
+                            && mods.platform
+                            && mods.shift
+                            && !mods.control
+                            && !mods.alt
+                            && event.keystroke.key == "g");
+                    if step_next || step_prev {
+                        let delta = if step_prev { -1 } else { 1 };
+                        this.app_state.update(cx, |s, cx| {
+                            s.store.step_thread_search(delta);
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
             }
             // Assets Space multi-select keyboard shortcuts: Ctrl/Cmd+A selects all visible items,
             // Delete/Backspace opens batch delete confirmation when 2+ items are selected.

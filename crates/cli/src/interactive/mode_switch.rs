@@ -448,7 +448,7 @@ pub(crate) fn apply_scenario_profile_preserving_prefix(target: &mut ProfileConfi
             entry.role_prompt = binding.role_prompt;
         }
         entry.visible_tools = binding.visible_tools;
-        if binding.reasoning_effort.is_some() {
+        if binding.reasoning_effort.is_some() && entry.executor == binding.executor {
             entry.reasoning_effort = binding.reasoning_effort;
         }
     }
@@ -456,5 +456,7 @@ pub(crate) fn apply_scenario_profile_preserving_prefix(target: &mut ProfileConfi
     target.sandbox.writable_paths = preset.sandbox.writable_paths;
     target.sandbox.denied_paths = preset.sandbox.denied_paths;
     target.sandbox.network_allowed = preset.sandbox.network_allowed;
+    target.sandbox.allow_shell = preset.sandbox.allow_shell;
+    target.sandbox.allow_external_reads = preset.sandbox.allow_external_reads;
     target.safety = preset.safety;
 }

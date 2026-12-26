@@ -253,9 +253,9 @@ fn short_tool_target(entry: &WorkLogEntry, max_chars: usize) -> String {
 struct StepRowParts {
     verb: &'static str,
     target: String,
-    /// Present for modified-file steps (`Edit` / `Write`) so a semantic file-type icon renders
-    /// directly in front of the filename.
-    modified_file_path: Option<String>,
+    /// Present for file steps (`Read` / `Edit` / `Write`) with a target path so a semantic
+    /// file-type icon renders directly before the filename and clicking opens it in the right dock.
+    preview_file_path: Option<String>,
 }
 
 fn strip_leading_action_prefix<'a>(raw: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -346,7 +346,10 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
                 | "tool"
         );
 
-    let fallback_target = short_tool_target(entry, 64);
+    let fallback_target = short_tool_target(
+        entry,
+        if entry.kind == ToolKind::Bash { 240 } else { 64 },
+    );
     let stripped_title = match entry.kind {
         ToolKind::Read => {
             strip_leading_action_prefix(raw_title, &["read ", "reading ", "已读取 ", "读取 "])
@@ -369,14 +372,19 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         ToolKind::Blackboard | ToolKind::Mcp => None,
     };
 
-    let target = if let Some(rest) = stripped_title {
-        short_str(rest, 68)
+    let bash_title_is_truncated_target = entry.kind == ToolKind::Bash
+        && !entry.target.trim().is_empty()
+        && !raw_title.is_empty()
+        && (raw_title == entry.target.trim() || entry.target.trim().starts_with(raw_title));
+
+    let target = if entry.kind == ToolKind::Bash && entry.target.trim().is_empty() && is_generic_name {
+        tr(locale, "Preparing command…", "正在准备命令…").to_owned()
+    } else if bash_title_is_truncated_target && !fallback_target.is_empty() {
+        fallback_target
+    } else if let Some(rest) = stripped_title {
+        short_str(rest, 120)
     } else if !is_generic_name {
-        if entry.kind == ToolKind::Bash && raw_title == entry.target.trim() {
-            fallback_target
-        } else {
-            short_str(raw_title, 72)
-        }
+        short_str(raw_title, 120)
     } else if !fallback_target.is_empty() {
         fallback_target
     } else if !raw_title.is_empty() {
@@ -385,19 +393,34 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         tr(locale, "step", "步骤").to_owned()
     };
 
-    let modified_file_path = matches!(entry.kind, ToolKind::Edit | ToolKind::Write).then(|| {
-        let raw_path = entry.target.trim();
-        if !raw_path.is_empty() {
-            strip_path_line_suffix(raw_path).to_owned()
-        } else {
-            target.clone()
-        }
-    });
+    let preview_file_path =
+        matches!(entry.kind, ToolKind::Read | ToolKind::Edit | ToolKind::Write)
+            .then(|| {
+                if is_screenshot {
+                    return None;
+                }
+                let raw_path = entry.target.trim();
+                let candidate = if !raw_path.is_empty() {
+                    raw_path
+                } else {
+                    stripped_title
+                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))?
+                };
+                if candidate.contains('\n')
+                    || candidate.contains('\r')
+                    || candidate.contains("://")
+                    || candidate == "."
+                {
+                    return None;
+                }
+                Some(candidate.to_owned())
+            })
+            .flatten();
 
     StepRowParts {
         verb,
         target,
-        modified_file_path,
+        preview_file_path,
     }
 }
 
@@ -638,6 +661,16 @@ pub(super) fn render_tool_group(
     let turn_id_toggle = turn_id.to_owned();
     let group_id_toggle = group_id.map(str::to_owned);
     let st_toggle = app_state.clone();
+    let turn_id_footer_toggle = turn_id.to_owned();
+    let group_id_footer_toggle = group_id.map(str::to_owned);
+    let st_footer_toggle = app_state.clone();
+    let show_group_bottom_collapse =
+        entries.len() > 1 || entries.iter().any(|e| e.expanded);
+    let grp_collapse_id: SharedString = format!(
+        "{id_prefix}wl-grp-collapse-{turn_id}-{}",
+        group_id.unwrap_or("primary")
+    )
+    .into();
     let body_anim_id: SharedString =
         format!("{id_prefix}anim-wl-body-{turn_id}-{}", group_id.unwrap_or("primary")).into();
 
@@ -737,7 +770,53 @@ pub(super) fn render_tool_group(
                             palette,
                             locale,
                         )
-                    })),
+                    }))
+                    .when(show_group_bottom_collapse, |list| {
+                        let tid_f = turn_id_footer_toggle.clone();
+                        let gid_f = group_id_footer_toggle.clone();
+                        let st_f = st_footer_toggle.clone();
+                        list.child(
+                            h_flex().pt_0p5().child(
+                                h_flex()
+                                    .id(ElementId::Name(grp_collapse_id.clone()))
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py(px(2.0))
+                                    .rounded_md()
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| {
+                                        s.bg(palette.bg_row_hover.opacity(0.65))
+                                            .text_color(palette.text_primary)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let tid = tid_f.clone();
+                                        let gid = gid_f.clone();
+                                        st_f.update(cx, |s, cx| {
+                                            if let Some(ref g) = gid {
+                                                s.store.toggle_tool_group_collapsed(&tid, g);
+                                            } else {
+                                                s.store.toggle_work_log_collapsed(&tid);
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::ChevronUp)
+                                            .size(palette.icon(11.5))
+                                            .text_color(palette.text_muted.opacity(0.8)),
+                                    )
+                                    .child(inline_label(
+                                        tr(locale, "Collapse steps", "收起执行记录"),
+                                        palette.fonts.xs,
+                                        palette,
+                                    ))
+                                    .test_support(),
+                            ),
+                        )
+                    }),
                 ElementId::Name(body_anim_id),
             ))
         })
@@ -798,9 +877,16 @@ fn render_tool_step_row(
     let st = app_state.clone();
     let st_diff = app_state.clone();
     let st_bb = app_state.clone();
+    let st_open_row = app_state.clone();
+    let st_open_card_btn = app_state.clone();
+    let st_open_card_icon = app_state.clone();
+    let st_collapse_card = app_state.clone();
+    let tid_collapse = turn_id.to_owned();
+    let eid_collapse = entry.id.clone();
     let is_blackboard = entry.kind == ToolKind::Blackboard;
     let bb_target_key = entry.target.trim().to_owned();
     let parts = step_row_parts(&entry, locale);
+    let card_preview_path = parts.preview_file_path.clone();
     let is_running = entry.status == ToolStatus::Running;
     let is_failed = entry.status == ToolStatus::Failed;
     let has_detail = !entry.target.trim().is_empty()
@@ -809,8 +895,9 @@ fn render_tool_step_row(
     let row_tooltip = {
         let mut tip_parts = Vec::new();
         let target_raw = entry.target.trim();
+        let tip_cap = if entry.kind == ToolKind::Bash { 400 } else { 120 };
         if !target_raw.is_empty() && target_raw != parts.target {
-            tip_parts.push(short_str(target_raw, 120));
+            tip_parts.push(short_str(target_raw, tip_cap));
         }
         if let Some(dur) = format_duration_hint(entry.duration_ms) {
             tip_parts.push(dur);
@@ -905,19 +992,68 @@ fn render_tool_step_row(
                     inline_label(parts.verb, palette.fonts.body, palette)
                         .flex_shrink_0(),
                 )
-                .when_some(parts.modified_file_path, |row, file_path| {
-                    row.child(render_file_type_icon(
-                        &file_path,
-                        palette.icon(13.0),
-                        palette,
-                    ))
+                .when_some(parts.preview_file_path.clone(), |row, file_path| {
+                    let open_path = file_path.clone();
+                    let st_open = st_open_row.clone();
+                    let icon_path = strip_path_line_suffix(&file_path).to_owned();
+                    let link_tip = match locale {
+                        Locale::EnUs => format!("{file_path} · Click to preview in right panel"),
+                        Locale::ZhCn => format!("{file_path} · 点击在右侧预览"),
+                    };
+                    row.child(
+                        h_flex()
+                            .id(ElementId::Name(
+                                format!("{id_prefix}wl-open-file-{turn_id}-{}", entry.id).into(),
+                            ))
+                            .cursor_pointer()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_sm()
+                            .bg(palette.bg_row_hover.opacity(0.6))
+                            .text_color(if is_failed {
+                                palette.danger
+                            } else {
+                                palette.text_primary
+                            })
+                            .hover(|s| {
+                                s.bg(palette.accent_soft)
+                                    .text_color(palette.accent)
+                            })
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(link_tip.clone()).build(window, cx)
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let p = open_path.clone();
+                                st_open.update(cx, |s, cx| {
+                                    s.store.open_path_in_right_dock(&p);
+                                    cx.notify();
+                                });
+                            })
+                            .child(div().flex_shrink_0().child(render_file_type_icon(
+                                &icon_path,
+                                palette.icon(13.0),
+                                palette,
+                            )))
+                            .child(
+                                inline_label(parts.target.clone(), palette.fonts.body, palette)
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .test_support(),
+                    )
                 })
-                .child(
-                    inline_label(parts.target, palette.fonts.body, palette)
-                        .min_w_0()
-                        .truncate()
-                        .text_color(target_color),
-                )
+                .when(parts.preview_file_path.is_none(), |row| {
+                    row.child(
+                        inline_label(parts.target.clone(), palette.fonts.body, palette)
+                            .min_w_0()
+                            .truncate()
+                            .text_color(target_color),
+                    )
+                })
                 .when_some(entry.diff_stats, |row, (add, del)| {
                     row.child(
                         h_flex()
@@ -1010,33 +1146,114 @@ fn render_tool_step_row(
                                             )
                                         })
                                         .when(is_file_step, |row| {
-                                            row.child(div().pt(px(2.0)).child(
-                                                render_file_type_icon(
-                                                    &entry.target,
-                                                    palette.icon(12.5),
-                                                    palette,
-                                                ),
-                                            ))
+                                            let open_opt = card_preview_path.clone();
+                                            let st_icon = st_open_card_icon.clone();
+                                            let icon_path =
+                                                strip_path_line_suffix(&entry.target).to_owned();
+                                            let icon_tip =
+                                                tr(locale, "Preview in right panel", "在右侧预览");
+                                            row.child(
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("wl-card-icon-{key}").into(),
+                                                    ))
+                                                    .pt(px(2.0))
+                                                    .when(open_opt.is_some(), |el| {
+                                                        let open_path = open_opt.unwrap_or_default();
+                                                        el.cursor_pointer()
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(icon_tip)
+                                                                    .build(window, cx)
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                let p = open_path.clone();
+                                                                st_icon.update(cx, |s, cx| {
+                                                                    s.store
+                                                                        .open_path_in_right_dock(&p);
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                    })
+                                                    .child(render_file_type_icon(
+                                                        &icon_path,
+                                                        palette.icon(12.5),
+                                                        palette,
+                                                    )),
+                                            )
                                         })
-                                        .child(render_selectable_terminal_text(
-                                            &format!("wl-input-{key}"),
-                                            if is_bash { "bash" } else { "" },
-                                            &entry.target,
-                                            palette.text_primary,
-                                            palette.fonts.body,
-                                            false,
-                                            palette,
-                                        )),
+                                        .child({
+                                            let is_long_target = entry.target.lines().count() > 10
+                                                || entry.target.chars().count() > 600;
+                                            let text_el = render_selectable_terminal_text(
+                                                &format!("wl-input-{key}"),
+                                                if is_bash { "bash" } else { "" },
+                                                &entry.target,
+                                                palette.text_primary,
+                                                palette.fonts.body,
+                                                false,
+                                                palette,
+                                            );
+                                            if is_long_target {
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("wl-input-scroll-{key}").into(),
+                                                    ))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .max_h(px(260.0))
+                                                    .overflow_y_scrollbar()
+                                                    .child(text_el)
+                                                    .into_any_element()
+                                            } else {
+                                                text_el
+                                            }
+                                        }),
                                 )
                                 .when(!is_bash, |row| {
-                                    row.child(render_subtle_copy_button(
-                                        app_state,
-                                        format!("wl-copy-command-{key}"),
-                                        tr(locale, "Copy target", "复制目标"),
-                                        entry.target.clone(),
-                                        locale,
-                                        palette,
-                                    ))
+                                    let open_opt = card_preview_path.clone();
+                                    let st_btn = st_open_card_btn.clone();
+                                    let preview_label =
+                                        tr(locale, "Preview in right panel", "在右侧预览");
+                                    row.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .when_some(open_opt, |actions, open_path| {
+                                                actions.child(
+                                                    crate::ui::controls::icon_button(
+                                                        ElementId::Name(
+                                                            format!("wl-card-open-file-{key}")
+                                                                .into(),
+                                                        ),
+                                                        LucideIcon::PanelRight,
+                                                        crate::ui::controls::ControlSize::Compact,
+                                                        palette,
+                                                    )
+                                                    .size(px(22.0))
+                                                    .flex_shrink_0()
+                                                    .accessibility_label(preview_label)
+                                                    .tooltip(preview_label)
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let p = open_path.clone();
+                                                        st_btn.update(cx, |s, cx| {
+                                                            s.store.open_path_in_right_dock(&p);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                            })
+                                            .child(render_subtle_copy_button(
+                                                app_state,
+                                                format!("wl-copy-command-{key}"),
+                                                tr(locale, "Copy target", "复制目标"),
+                                                entry.target.clone(),
+                                                locale,
+                                                palette,
+                                            )),
+                                    )
                                 }),
                         )
                     })
@@ -1069,54 +1286,80 @@ fn render_tool_step_row(
                                 }),
                         )
                     })
-                    .when(is_blackboard, |card| {
-                        let key_jump = bb_target_key.clone();
-                        card.child(
-                            h_flex().pt_0p5().justify_end().child(
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(palette.border_subtle.opacity(0.6))
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .when(is_blackboard, |bar| {
+                                let key_jump = bb_target_key.clone();
+                                bar.child(
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("{id_prefix}wl-open-bb-{}", entry.id).into(),
+                                        ),
+                                        tr(locale, "Open in Blackboard", "在黑板中查看"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::Database))
+                                    .on_click(move |_, _, cx| {
+                                        let opt_key =
+                                            (!key_jump.is_empty()).then_some(key_jump.as_str());
+                                        st_bb.update(cx, |s, cx| {
+                                            s.store.open_blackboard_at_key(opt_key);
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .when(entry.diff_stats.is_some(), |bar| {
+                                bar.child(
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("{id_prefix}wl-open-diff-{}", entry.id).into(),
+                                        ),
+                                        tr(locale, "View in Diff", "查看变更"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::FileDiff))
+                                    .on_click(move |_, _, cx| {
+                                        st_diff.update(cx, |s, cx| {
+                                            s.store.right_dock_open = true;
+                                            s.store.right_dock_tab = RightDockTab::Diff;
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
                                 action_button(
-                                    ElementId::Name(
-                                        format!("{id_prefix}wl-open-bb-{}", entry.id).into(),
-                                    ),
-                                    tr(locale, "Open in Blackboard", "在黑板中查看"),
+                                    ElementId::Name(format!("wl-card-collapse-{key}").into()),
+                                    tr(locale, "Collapse", "收起"),
                                     ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
-                                .icon(Icon::new(LucideIcon::Database))
+                                .icon(Icon::new(LucideIcon::ChevronUp))
+                                .tooltip(tr(locale, "Collapse details", "收起详情"))
                                 .on_click(move |_, _, cx| {
-                                    let opt_key =
-                                        (!key_jump.is_empty()).then_some(key_jump.as_str());
-                                    st_bb.update(cx, |s, cx| {
-                                        s.store.open_blackboard_at_key(opt_key);
+                                    cx.stop_propagation();
+                                    let t = tid_collapse.clone();
+                                    let e = eid_collapse.clone();
+                                    st_collapse_card.update(cx, |s, cx| {
+                                        s.store.toggle_work_log_entry_expanded(&t, &e);
                                         cx.notify();
                                     });
                                 }),
                             ),
-                        )
-                    })
-                    .when(entry.diff_stats.is_some(), |card| {
-                        card.child(
-                            h_flex().pt_0p5().justify_end().child(
-                                action_button(
-                                    ElementId::Name(
-                                        format!("{id_prefix}wl-open-diff-{}", entry.id).into(),
-                                    ),
-                                    tr(locale, "View in Diff", "查看变更"),
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                .icon(Icon::new(LucideIcon::FileDiff))
-                                .on_click(move |_, _, cx| {
-                                    st_diff.update(cx, |s, cx| {
-                                        s.store.right_dock_open = true;
-                                        s.store.right_dock_tab = RightDockTab::Diff;
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                        )
-                    })
+                    )
                     .test_support(),
             )
         })

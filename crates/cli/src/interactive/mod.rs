@@ -271,7 +271,9 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     };
     let (loaded_profile, user_aux, has_overlays) = load_scenario(effective_scenario)?;
     let mut profile = loaded_profile;
-    if let Some(raw_effort) = args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_effort = if let Some(raw_effort) =
+        args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
         let norm = match raw_effort.to_ascii_lowercase().as_str() {
             "low" => qioqio_core::ReasoningEffort::Low,
             "medium" | "med" => qioqio_core::ReasoningEffort::Medium,
@@ -280,7 +282,19 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
             other => anyhow::bail!("invalid --effort '{other}'; expected low | medium | high | max"),
         };
         profile.model.reasoning_effort = Some(norm);
-    }
+        for binding in profile.roles.values_mut() {
+            binding.reasoning_effort = Some(norm);
+        }
+        let default_role = profile.scenario.default_role.clone();
+        profile
+            .roles
+            .entry(default_role)
+            .or_default()
+            .reasoning_effort = Some(norm);
+        Some(norm)
+    } else {
+        None
+    };
     if let Some(extra_sys) = args
         .append_system_prompt
         .as_deref()
@@ -289,6 +303,12 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     {
         profile.safety.pinned_constraints.push(extra_sys.to_owned());
     }
+    let explicit_model_arg = args
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     if let Some(exec_raw) = args
         .executor
         .as_deref()
@@ -306,6 +326,14 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
             .or_default();
         binding.executor = kind;
         binding.acp_template = tpl;
+        if kind == qioqio_core::ExecutorKindTag::Acp {
+            if let Some(model) = explicit_model_arg.as_ref() {
+                binding.model = Some(model.clone());
+            }
+            // Clear CORE_DEFAULTS_TOML's Native default ("medium") unless the user
+            // explicitly passed `--effort`, so ACP agents keep their own default level.
+            binding.reasoning_effort = explicit_effort;
+        }
     }
 
     let effective_ui_arg = match (args.ui, user_aux.default_ui.as_deref()) {
@@ -400,6 +428,18 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         for &scenario in qioqio_profiles::CANONICAL_SCENARIOS {
             let (mut scenario_profile, _, _) = load_scenario(scenario)?;
             scenario_profile.scenario.id = scenario.to_owned();
+            if let Some(eff) = explicit_effort {
+                scenario_profile.model.reasoning_effort = Some(eff);
+                for binding in scenario_profile.roles.values_mut() {
+                    binding.reasoning_effort = Some(eff);
+                }
+                let default_role = scenario_profile.scenario.default_role.clone();
+                scenario_profile
+                    .roles
+                    .entry(default_role)
+                    .or_default()
+                    .reasoning_effort = Some(eff);
+            }
             profiles.insert(scenario.to_owned(), scenario_profile);
         }
         return hosted_session::serve(cfg, spawn_opts, profiles).await;

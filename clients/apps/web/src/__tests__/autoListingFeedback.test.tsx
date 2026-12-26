@@ -1,0 +1,24 @@
+import {act,fireEvent,render,screen} from "@testing-library/react";
+import {expect,test,vi} from "vitest";
+import {ThreadDockPanel} from "../components/dock/ThreadDockPanel";
+vi.mock("../hooks/useThemeAndLocale",()=>({useUiPrefs:()=>({t:(x:string)=>x})}));
+vi.mock("../components/dock/GitDiffDockTab",()=>({GitDiffDockTab:()=>null}));
+test("automatic file listings share manual retry and ignore superseded responses",async()=>{
+ const listFiles=vi.fn().mockResolvedValue(true);
+ const dock:any={blackboard:[],tasks:[],files:[],currentDir:"",openFile:null,listFiles,refreshGitStatus:vi.fn()};
+ const panel=(id:string)=><ThreadDockPanel snapshot={{thread:{id},diffs:[],timeline:[]} as any} dock={dock} role={null}/>;
+ const view=render(panel("a"));
+ expect(listFiles).not.toHaveBeenCalled();
+ listFiles.mockResolvedValueOnce(false);
+ fireEvent.click(screen.getByRole("button",{name:"Files"}));
+ expect(await screen.findByRole("alert")).toHaveTextContent("Could not send");
+ await act(async()=>fireEvent.click(screen.getByRole("button",{name:"Refresh files"})));
+ expect(screen.queryByRole("alert")).toBeNull();
+ let finish!:(v:boolean)=>void;
+ listFiles.mockImplementationOnce(()=>new Promise<boolean>(r=>{finish=r}));
+ view.rerender(panel("b"));
+ await act(async()=>fireEvent.click(screen.getByRole("button",{name:"Refresh files"})));
+ await act(async()=>finish(false));
+ expect(screen.queryByRole("alert")).toBeNull();
+ expect(listFiles).toHaveBeenCalledTimes(4);
+});

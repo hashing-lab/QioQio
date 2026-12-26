@@ -122,6 +122,19 @@ impl Default for AutoDetachConfig {
     }
 }
 
+/// Structured snapshot of a managed background job or mux session for UI inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJobSnapshot {
+    pub id: String,
+    pub command: String,
+    pub alive: bool,
+    pub exit_code: Option<i32>,
+    pub created_at_ms: u64,
+    pub finished_at_ms: Option<u64>,
+    pub last_line: String,
+    pub is_auto_background: bool,
+}
+
 /// Result of running a `bash_pty` command through the detachable PTY runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BashRunOrDetach {
@@ -564,6 +577,67 @@ impl MuxSessionManager {
         } else {
             Some(format!("[Background Jobs]\n{}", lines.join("\n")))
         }
+    }
+
+    /// Returns a structured, read-only snapshot of all managed background jobs and mux sessions
+    /// visible to `owner_session` (newest first, running before finished).
+    pub async fn list_background_jobs_for_session(
+        &self,
+        owner_session: Option<&str>,
+    ) -> Vec<BackgroundJobSnapshot> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        {
+            let mut sessions = self.builtin_sessions.lock().await;
+            for (id, sess) in sessions.iter_mut() {
+                if let Some(owner) = owner_session
+                    && let Some(job_owner) = sess.owner_session.as_deref()
+                    && job_owner != owner
+                {
+                    continue;
+                }
+                let alive = sess.check_alive();
+                let last_line = sess
+                    .output
+                    .lock()
+                    .map(|g| g.last_non_empty_line(140))
+                    .unwrap_or_default();
+                seen.insert(id.clone());
+                out.push(BackgroundJobSnapshot {
+                    id: id.clone(),
+                    command: sess.info.command.clone(),
+                    alive,
+                    exit_code: sess.exit_code,
+                    created_at_ms: sess.info.created_at_ms,
+                    finished_at_ms: sess.finished_at_ms,
+                    last_line,
+                    is_auto_background: sess.is_auto_background,
+                });
+            }
+        }
+        if let Ok(external) = self.list_sessions_for_session(owner_session).await {
+            for info in external {
+                if seen.insert(info.id.clone()) {
+                    out.push(BackgroundJobSnapshot {
+                        id: info.id,
+                        command: info.command,
+                        alive: info.alive,
+                        exit_code: None,
+                        created_at_ms: info.created_at_ms,
+                        finished_at_ms: None,
+                        last_line: String::new(),
+                        is_auto_background: false,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.alive
+                .cmp(&a.alive)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
     }
 }
 

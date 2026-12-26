@@ -441,9 +441,9 @@ impl AppState {
         }
         let next_status = match mapped {
             ApprovalDecision::Deny => SessionStatus::Idle,
-            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
-                SessionStatus::Completed
-            }
+            ApprovalDecision::AllowOnce
+            | ApprovalDecision::AllowSession
+            | ApprovalDecision::AllowSessionAll => SessionStatus::Completed,
         };
         self.set_thread_status_by_id(thread_id, next_status);
         Ok(())

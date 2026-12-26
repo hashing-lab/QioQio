@@ -223,6 +223,7 @@ pub struct InteractiveSessionController {
     pub(super) shared_mode: Arc<StdRwLock<InteractionMode>>,
     pub(super) shared_guards: Arc<StdRwLock<Vec<Arc<PrefixStabilityGuard>>>>,
     pub(super) shared_telemetry: Arc<StdRwLock<Arc<HarnessTelemetryCollector>>>,
+    pub(super) shared_mux: Arc<StdRwLock<Arc<qioqio_tools::MuxSessionManager>>>,
     pub(super) backend_hook: Arc<dyn ControllerBackendHook>,
     pub(super) shared_untrusted: Arc<AtomicBool>,
     pub(super) shared_explicit_untrusted: Arc<AtomicBool>,
@@ -388,6 +389,12 @@ impl InteractiveSessionController {
             None => unreachable!("shared_telemetry is always initialized"),
         }
     }
+    pub fn mux_manager(&self) -> Arc<qioqio_tools::MuxSessionManager> {
+        self.shared_mux
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()))
+    }
     pub async fn active_history_snapshot(&self) -> Vec<ChatMessage> {
         self.history_plugin.history_handle().read().await.clone()
     }
@@ -453,8 +460,10 @@ pub(super) struct ActorState {
     pub(super) output_compressor: Option<Arc<OutputCompressorPlugin>>,
     pub(super) telemetry: Arc<HarnessTelemetryCollector>,
     pub(super) shared_telemetry: Arc<StdRwLock<Arc<HarnessTelemetryCollector>>>,
+    pub(super) shared_mux: Arc<StdRwLock<Arc<qioqio_tools::MuxSessionManager>>>,
     pub(super) scenario_switch: Arc<ScenarioSwitchController>,
     pub(super) scenario_tx: mpsc::UnboundedSender<crate::policy::ScenarioSwitchEvent>,
+    pub(super) harness_mcp_bridge: Option<Arc<crate::wiring::harness_mcp::HarnessMcpBridge>>,
     pub(super) proxy_source: SandboxProxySource,
     pub(super) proxy_reg_tx: ProxyObserverTx,
     pub(super) active_proxy: Option<Arc<ScopedNetProxy>>,

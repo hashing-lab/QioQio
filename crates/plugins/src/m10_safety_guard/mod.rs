@@ -26,8 +26,8 @@ use tokio::sync::Mutex;
 pub use guards::AskUserTool;
 pub use hitl::{default_high_risk_command_patterns, ensure_policy_block_prefix};
 pub use path_guard::{
-    AI_IGNORE_FILES, AiIgnoreRules, canonicalize_with_nonexistent_tail,
-    default_sensitive_file_globs,
+    AI_IGNORE_FILES, AiIgnoreRules, READ_SCOPE_APPROVAL_PREFIX, canonicalize_with_nonexistent_tail,
+    default_sensitive_file_globs, parse_read_scope_approval_question,
 };
 pub use redaction::{Redactor, collect_workspace_env_secrets, is_valid_explicit_secret};
 
@@ -201,6 +201,8 @@ pub struct SafetyGuardPlugin {
     pub(super) denied_command_regexes: Vec<Regex>,
     pub(super) redactor: Arc<redaction::Redactor>,
     pub(super) tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
+    pub(super) session_created_files: Mutex<BTreeMap<SessionId, BTreeSet<PathBuf>>>,
+    pub(super) read_approval_gate: Mutex<()>,
     pub(super) compile_error: Option<String>,
     pub(super) untrusted_flag: AtomicBool,
 }
@@ -250,6 +252,8 @@ impl SafetyGuardPlugin {
             hitl: hitl.unwrap_or_else(|| Arc::new(FailClosedHitlApprover)),
             sensitive_globset,
             tool_calls_by_session: Mutex::new(BTreeMap::new()),
+            session_created_files: Mutex::new(BTreeMap::new()),
+            read_approval_gate: Mutex::new(()),
             compile_error: compile_error.clone(),
             untrusted_flag: AtomicBool::new(false),
         };
@@ -299,6 +303,22 @@ impl SafetyGuardPlugin {
         &self.options
     }
 
+    /// Registers files that were created by this session (e.g. restored from `events.jsonl`
+    /// on session resume) so `protect_existing_tests` does not treat agent-authored test/PoC
+    /// files as pre-existing repository tests.
+    pub async fn register_session_created_files(
+        &self,
+        session_id: &SessionId,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let mut guard = self.session_created_files.lock().await;
+        let set = guard.entry(session_id.clone()).or_default();
+        for path in paths {
+            let norm = canonicalize_with_nonexistent_tail(&path).unwrap_or(path);
+            set.insert(norm);
+        }
+    }
+
     pub fn redactor(&self) -> &Redactor {
         &self.redactor
     }
@@ -318,6 +338,83 @@ impl SafetyGuardPlugin {
 
     pub fn is_untrusted_repo(&self) -> bool {
         self.untrusted_flag.load(Ordering::Relaxed)
+    }
+
+    async fn escalate_out_of_scope_reads(
+        &self,
+        ctx: &PluginContext,
+        tool_name: &str,
+        targets: &[path_guard::OutOfScopeReadTarget],
+    ) -> CoreResult<Vec<PathBuf>> {
+        // Serialize concurrent out-of-workspace read prompts (e.g. parallel `read` calls
+        // for sibling files in the same turn) so a session-level grant on the first file
+        // immediately satisfies sibling calls without spamming duplicate approval cards.
+        let _gate = self.read_approval_gate.lock().await;
+        let mut one_shot_paths = Vec::new();
+        for target in targets {
+            if qioqio_tools::explicit_read_grants::is_external_read_scope_allowed(
+                &ctx.session_id,
+                &target.canonical,
+            ) {
+                continue;
+            }
+            let grant_dir = if target.canonical.is_dir() {
+                target.canonical.clone()
+            } else {
+                target
+                    .canonical
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| target.canonical.clone())
+            };
+            let question = format!(
+                "{READ_SCOPE_APPROVAL_PREFIX}'{tool_name}' requests read-only access to {}. Allow?",
+                target.canonical.display()
+            );
+            let options = vec![
+                "1) Allow once".to_owned(),
+                format!("2) Allow reading {} for this session", grant_dir.display()),
+                "3) Allow all external reads for this session".to_owned(),
+                "4) Deny".to_owned(),
+            ];
+            let resp = self
+                .hitl
+                .ask_user(AskUserRequest {
+                    session_id: ctx.session_id.clone(),
+                    agent_id: ctx.agent_id.clone(),
+                    question,
+                    options,
+                    default_option: Some("1) Allow once".to_owned()),
+                    high_risk: false,
+                })
+                .await?;
+            let deny_err = || {
+                CoreError::SafetyViolation(format_harness_policy_block(&format!(
+                    "path '{}' (resolved '{}') escapes allowed scope",
+                    target.raw,
+                    target.canonical.display()
+                )))
+            };
+            if !resp.answered {
+                return Err(deny_err());
+            }
+            let answer = resp.answer.trim().to_ascii_lowercase();
+            if answer.starts_with('1') || answer.contains("allow once") {
+                one_shot_paths.push(target.canonical.clone());
+            } else if answer.starts_with('2') || answer.contains("allow reading ") {
+                qioqio_tools::explicit_read_grants::grant_session_external_read_paths(
+                    &ctx.session_id,
+                    [grant_dir],
+                );
+            } else if answer.starts_with('3') || answer.contains("allow all external reads") {
+                qioqio_tools::explicit_read_grants::grant_session_external_reads_all(
+                    &ctx.session_id,
+                );
+            } else {
+                return Err(deny_err());
+            }
+        }
+        Ok(one_shot_paths)
     }
 }
 
@@ -440,7 +537,7 @@ impl HarnessPlugin for SafetyGuardPlugin {
                 return Err(CoreError::BudgetExceeded(reason));
             }
         }
-        if let Err(err) = path_guard::check_structured_tool_paths_with_options(
+        let out_of_scope_reads = match path_guard::inspect_structured_tool_paths_with_options(
             ctx,
             tool_ctx,
             &call.name,
@@ -451,10 +548,38 @@ impl HarnessPlugin for SafetyGuardPlugin {
             &self.sensitive_globset,
             self.options.enforce_ai_ignore_files,
         ) {
-            self.log_hook_decision(ctx, HookStage::WrapToolCall, "safety_violation", err.to_string())
+            Ok(targets) => targets,
+            Err(err) => {
+                self.log_hook_decision(
+                    ctx,
+                    HookStage::WrapToolCall,
+                    "safety_violation",
+                    err.to_string(),
+                )
                 .await;
-            return Err(err);
-        }
+                return Err(err);
+            }
+        };
+        let one_shot_reads = if out_of_scope_reads.is_empty() {
+            Vec::new()
+        } else {
+            match self
+                .escalate_out_of_scope_reads(ctx, &call.name, &out_of_scope_reads)
+                .await
+            {
+                Ok(paths) => paths,
+                Err(err) => {
+                    self.log_hook_decision(
+                        ctx,
+                        HookStage::WrapToolCall,
+                        "safety_violation",
+                        err.to_string(),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        };
         self.check_test_tamper_protection(ctx, tool_ctx, &call).await?;
         if let Err(err) = hitl::check_denied_and_hitl(
             ctx,
@@ -487,7 +612,28 @@ impl HarnessPlugin for SafetyGuardPlugin {
         } else {
             None
         };
-        let mut out = next.call(call).await?;
+        let mut pending_created_paths = guards::collect_pending_created_paths(tool_ctx, &call);
+        let mut out = if one_shot_reads.is_empty() {
+            next.call(call).await?
+        } else {
+            qioqio_tools::explicit_read_grants::with_approved_read_scope(
+                &ctx.session_id,
+                one_shot_reads,
+                next.call(call),
+            )
+            .await?
+        };
+        if !out.is_error {
+            if out.metadata.get("created").and_then(Value::as_bool) == Some(true)
+                && let Some(path) = out.metadata.get("path").and_then(Value::as_str)
+            {
+                pending_created_paths.push(PathBuf::from(path));
+            }
+            if !pending_created_paths.is_empty() {
+                self.register_session_created_files(&ctx.session_id, pending_created_paths)
+                    .await;
+            }
+        }
         if let Some(ref bargs) = bash_retry_args
             && out.is_error
             && crate::m07_deterministic_verifier::is_sandbox_permission_denial(&out.content)

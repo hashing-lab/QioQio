@@ -597,45 +597,8 @@ pub(super) fn render_milestones_section(
     let expanded = store.summary_expand.milestones_expanded;
     let adding_ms =
         store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Milestone);
-    let st_add = app_state.clone();
-    let add_tip = tr(locale, "Add milestone", "新增里程碑");
     let count_badge = (snap.milestones_total > 0)
         .then(|| format!("{}/{}", snap.milestones_reached, snap.milestones_total));
-
-    let add_btn = h_flex()
-        .id("summary-milestone-add")
-        .cursor_pointer()
-        .size(px(20.0))
-        .rounded_sm()
-        .items_center()
-        .justify_center()
-        .bg(if adding_ms {
-            palette.bg_row_active
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .hover(|s| s.bg(palette.bg_row_hover))
-        .tooltip(move |window, cx| Tooltip::new(add_tip).build(window, cx))
-        .on_click(move |_, _, cx| {
-            st_add.update(cx, |s, cx| {
-                if s.store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Milestone)
-                {
-                    s.store.summary_expand.quick_add_target = None;
-                } else {
-                    s.store.summary_expand.milestones_collapsed = false;
-                    s.store.summary_expand.quick_add_target =
-                        Some(SummaryQuickAddTarget::Milestone);
-                }
-                cx.notify();
-            });
-        })
-        .child(
-            Icon::new(LucideIcon::Plus)
-                .size(palette.icon(12.5))
-                .text_color(palette.text_muted),
-        )
-        .test_support()
-        .into_any_element();
 
     let mut sec = v_flex()
         .id("summary-sec-milestones")
@@ -649,7 +612,7 @@ pub(super) fn render_milestones_section(
             LucideIcon::Milestone,
             tr(locale, "Milestones", "里程碑"),
             count_badge,
-            Some(add_btn),
+            None,
             app_state,
             locale,
             palette,
@@ -701,8 +664,11 @@ pub(super) fn render_milestones_section(
             budget.preview_limit.min(total)
         };
         for ms in snap.milestones.iter().take(limit) {
-            let editable_id = ms.editable_milestone_id.clone();
-            let st_cyc = app_state.clone();
+            let status_label = ms.status.label_for(locale);
+            let row_tip = match locale {
+                Locale::EnUs => format!("{} · {status_label} (managed by Agent)", ms.title),
+                Locale::ZhCn => format!("{} · {status_label}（由 Agent 管理）", ms.title),
+            };
             let status_icon: AnyElement = match ms.status {
                 MilestoneStatus::Reached => Icon::new(LucideIcon::CircleCheck)
                     .size(palette.icon(13.0))
@@ -731,17 +697,7 @@ pub(super) fn render_milestones_section(
                     .gap_1p5()
                     .items_center()
                     .rounded_md()
-                    .when(editable_id.is_some(), |r| {
-                        r.cursor_pointer().hover(|s| s.bg(palette.bg_row_hover))
-                    })
-                    .on_click(move |_, _, cx| {
-                        if let Some(ref mid) = editable_id {
-                            st_cyc.update(cx, |s, cx| {
-                                s.store.cycle_milestone_status(mid);
-                                cx.notify();
-                            });
-                        }
-                    })
+                    .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
                     .child(div().flex_shrink_0().child(status_icon))
                     .child(
                         inline_label(ms.title.clone(), palette.fonts.xs, palette)
@@ -755,9 +711,13 @@ pub(super) fn render_milestones_section(
                             }),
                     )
                     .child(
-                        inline_label(ms.status.label_for(locale), palette.fonts.micro, palette)
+                        inline_label(status_label, palette.fonts.micro, palette)
                             .flex_shrink_0()
-                            .text_color(palette.text_muted),
+                            .text_color(if ms.status == MilestoneStatus::Active {
+                                palette.accent
+                            } else {
+                                palette.text_muted
+                            }),
                     )
                     .test_support(),
             );

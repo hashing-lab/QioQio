@@ -1650,7 +1650,8 @@ fn live_turn_tracks_timings_filters_heartbeat_thinking_and_auto_collapses() {
     assert!(active_tb.expanded);
     assert!(active_tb.is_active);
 
-    // First markdown chunk auto-collapses thinking and stamps real thinking duration
+    // First markdown chunk finishes active thinking (stamps real thinking duration) while
+    // keeping it expanded until 5 subsequent content items have been emitted.
     store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
         thread_id: tid.clone(),
         turn_id: turn2.clone(),
@@ -1675,12 +1676,127 @@ fn live_turn_tracks_timings_filters_heartbeat_thinking_and_auto_collapses() {
         } => {
             assert_eq!(tb.text, "Run date command.");
             assert!(!tb.is_active);
-            assert!(!tb.expanded, "completed thinking must default to collapsed");
+            assert!(
+                tb.expanded,
+                "thinking must remain expanded with only 1 subsequent item (< 5)"
+            );
             assert!(tb.duration_ms >= 200, "expected real thinking duration_ms, got {}", tb.duration_ms);
             assert!(*duration_ms >= 350, "expected real turn duration_ms, got {duration_ms}");
         }
         other => panic!("expected AssistantTurn with sanitized ThinkingBlock, got {other:?}"),
     }
+}
+
+#[test]
+fn thinking_auto_collapses_only_after_five_subsequent_items_and_respects_manual_toggle() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Thinking Collapse Delay".into()));
+    let (_, turn_id, _) = store
+        .submit_composer_text("run multi-step audit")
+        .expect("submit turn");
+
+    // Segment 0: Thinking #1
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "First reasoning burst.".to_owned(),
+    });
+    let seg_expanded = |s: &DesktopStore, idx: usize| -> bool {
+        s.timelines[&tid]
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::AssistantTurn { id, segments, .. } if id == &turn_id => {
+                    match segments.get(idx) {
+                        Some(TurnSegment::Thinking(tb)) => Some(tb.expanded),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("thinking segment")
+    };
+    assert!(seg_expanded(&store, 0));
+
+    // Subsequent item #1: Markdown
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "Step 1 note.".to_owned(),
+    });
+    assert!(seg_expanded(&store, 0), "still expanded after 1 item");
+
+    // Subsequent item #2: ToolGroup (even multiple parallel tools count as 1 block)
+    for cid in ["c1", "c2"] {
+        store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+            thread_id: tid.clone(),
+            turn_id: turn_id.clone(),
+            entry: WorkLogEntry {
+                id: cid.to_owned(),
+                kind: ToolKind::Bash,
+                title: "bash_pty".to_owned(),
+                target: format!("echo {cid}"),
+                status: ToolStatus::Success,
+                duration_ms: 10,
+                summary: String::new(),
+                detail_output: cid.to_owned(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            },
+        });
+    }
+    assert!(seg_expanded(&store, 0), "still expanded after 2 items");
+
+    // Subsequent item #3: Thinking #2
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "Second reasoning burst.".to_owned(),
+    });
+    assert!(seg_expanded(&store, 0), "still expanded after 3 items");
+    assert!(seg_expanded(&store, 3), "second thinking starts expanded");
+
+    // Subsequent item #4: ToolGroup #2
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "c3".to_owned(),
+            kind: ToolKind::Read,
+            title: "read".to_owned(),
+            target: "src/lib.rs".to_owned(),
+            status: ToolStatus::Success,
+            duration_ms: 5,
+            summary: String::new(),
+            detail_output: "fn main() {}".to_owned(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    assert!(seg_expanded(&store, 0), "still expanded after 4 items");
+
+    // Subsequent item #5: Markdown #2 -> NOW Thinking #1 auto-collapses while Thinking #2 stays open!
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "Fifth item arrives.".to_owned(),
+    });
+    assert!(!seg_expanded(&store, 0), "Thinking #1 must auto-collapse after 5 subsequent items");
+    assert!(seg_expanded(&store, 3), "Thinking #2 has only 2 subsequent items and must stay open");
+
+    // If user manually re-expands Thinking #1, further output must NOT auto-collapse it again.
+    store.toggle_thinking_segment_expanded(&turn_id, 0);
+    assert!(seg_expanded(&store, 0));
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "Third reasoning burst.".to_owned(),
+    });
+    assert!(
+        seg_expanded(&store, 0),
+        "user-re-expanded thinking block must not be auto-collapsed again"
+    );
 }
 
 #[test]
@@ -2177,4 +2293,283 @@ fn corrupt_workspace_storage_keeps_original_and_blocks_submit() {
     assert!(store.workspace_storage_error.is_some());
     assert!(store.submit_composer_text("Local fixture").is_none());
     assert_eq!(std::fs::read(path).unwrap(), marker);
+}
+
+#[test]
+fn retry_failed_turn_continues_without_duplicating_user_message() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Retry Continue".into()));
+    let (_, turn_id, _) = store
+        .submit_composer_text("Audit contract 0xEE030ec6")
+        .expect("initial turn submitted");
+
+    // Simulate partial tool progress followed by a recoverable turn error.
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "tool-1".into(),
+            kind: ToolKind::Read,
+            title: "read_file".into(),
+            target: "Router.sol".into(),
+            summary: "Read Router.sol".into(),
+            detail_output: "contract ButterRouterV3 {}".into(),
+            status: ToolStatus::Success,
+            duration_ms: 12,
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    store.apply_live_turn_event(LiveTurnEvent::TurnError {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        message: "max_wall_secs (600) exceeded".into(),
+    });
+    let banner_id = store.timelines[&tid]
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::ErrorBanner { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("error banner created");
+
+    // Create a persisted events.jsonl so retry knows prior work is in session history.
+    let session_dir = store.thread_session_dir(&tid);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(session_dir.join("events.jsonl"), "{}\n").unwrap();
+
+    let (retry_tid, retry_turn_id, retry_prompt) = store
+        .prepare_retry_failed_turn(&banner_id)
+        .expect("retry should prepare continuation turn");
+    assert_eq!(retry_tid, tid);
+    assert_ne!(retry_turn_id, turn_id);
+    assert!(
+        retry_prompt.contains("Continue directly from where the previous turn stopped"),
+        "expected continuation instruction when prior progress exists, got: {retry_prompt}"
+    );
+    assert!(retry_prompt.contains("Audit contract 0xEE030ec6"));
+
+    let items = &store.timelines[&tid];
+    let user_count = items
+        .iter()
+        .filter(|i| matches!(i, TimelineItem::UserMessage { .. }))
+        .count();
+    assert_eq!(user_count, 1, "retry must NOT append a duplicate UserMessage");
+    let dismissed = items.iter().find_map(|i| match i {
+        TimelineItem::ErrorBanner { id, dismissed, .. } if id == &banner_id => Some(*dismissed),
+        _ => None,
+    });
+    assert_eq!(dismissed, Some(true), "retry must dismiss the error banner");
+    assert!(matches!(
+        items.last(),
+        Some(TimelineItem::AssistantTurn { id, is_streaming: true, .. }) if id == &retry_turn_id
+    ));
+}
+
+#[test]
+fn effective_turn_model_id_preserves_persisted_acp_model_before_probe() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("ACP Persisted Model".into()));
+    store.active_agent_backend = AgentBackend::AcpAntigravity;
+    store.acp_config_options.remove(&AgentBackend::AcpAntigravity);
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.agent_backend = AgentBackend::AcpAntigravity;
+        t.model_id = "gemini-4-neon".to_owned();
+    }
+    assert_eq!(
+        store.effective_turn_model_id(&tid, AgentBackend::AcpAntigravity),
+        "gemini-4-neon",
+        "persisted ACP thread model must not be wiped to empty before probe completes"
+    );
+
+    // Native default model must STILL never leak onto an unprobed ACP thread.
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.model_id = store.config.default_model_id.clone();
+    }
+    assert_eq!(
+        store.effective_turn_model_id(&tid, AgentBackend::AcpAntigravity),
+        "",
+        "Native default model must never leak onto unprobed ACP turns"
+    );
+}
+
+#[test]
+fn external_read_local_approval_exposes_dir_and_always_read_session_options() {
+    use qioqio_daemon::local_session::{LocalApproval, LocalSessionOutput};
+
+    let mut store = test_store();
+    let tid = store.active_thread_id.clone().expect("active thread");
+    let card_id = "local-hitl-ext-read-1".to_owned();
+    let approval = LocalApproval {
+        id: card_id.clone(),
+        high_risk: false,
+        tool: Some("read".to_owned()),
+        question: "Read access outside workspace: 'read' requests read-only access to /data/evm-bridge-audit/reports/kinto.md. Allow?".to_owned(),
+        target: Some("/data/evm-bridge-audit/reports/kinto.md".to_owned()),
+        options: vec![
+            "1) Allow once".to_owned(),
+            "2) Allow reading /data/evm-bridge-audit/reports for this session".to_owned(),
+            "3) Allow all external reads for this session".to_owned(),
+            "4) Deny".to_owned(),
+        ],
+        default_choice: Some(0),
+        allow_once_choice: Some(0),
+        member_id: None,
+        member_handle: None,
+    };
+    assert_eq!(approval.allow_session_choice(), Some(1));
+    assert_eq!(approval.allow_session_all_choice(), Some(2));
+
+    store.apply_local_session_output(&tid, LocalSessionOutput::LocalApproval { approval });
+
+    assert!(store.supports_session_approval(&card_id));
+    assert!(store.supports_session_all_approval(&card_id));
+    assert!(store.approvals_drawer_open);
+    let found = store.active_timeline().iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::ApprovalCard {
+                id,
+                tier: ApprovalTier::Standard,
+                tool_name,
+                target,
+                resolution: None,
+                ..
+            } if id == &card_id
+                && tool_name == "read"
+                && target == "/data/evm-bridge-audit/reports/kinto.md"
+        )
+    });
+    assert!(found, "expected ApprovalCard for external read");
+}
+
+#[test]
+fn desktop_config_scenario_capabilities_defaults_overrides_and_reset() {
+    use crate::infra::config::{DesktopConfig, ScenarioCapabilityKind};
+
+    let mut cfg = DesktopConfig::default();
+
+    // Cyber & code-audit default to full practical capabilities (Shell + Write + External Reads + Network).
+    let cyber_def = cfg.effective_scenario_capabilities("cyber");
+    assert!(cyber_def.allow_shell);
+    assert!(cyber_def.allow_workspace_write);
+    assert!(cyber_def.allow_external_reads);
+    assert!(cyber_def.allow_network);
+    assert!(!cfg.has_scenario_capability_override("cyber"));
+    assert!(cfg.scenario_capabilities_env_json().is_none());
+
+    // Collab defaults to read-only without Shell.
+    let collab_def = cfg.effective_scenario_capabilities("general-collab-proposal");
+    assert!(!collab_def.allow_shell);
+    assert!(!collab_def.allow_workspace_write);
+    assert!(collab_def.allow_network);
+
+    // Setting a non-default value stores an explicit override and emits env JSON.
+    cfg.set_scenario_capability("cyber", ScenarioCapabilityKind::Shell, false);
+    assert!(cfg.has_scenario_capability_override("cyber"));
+    assert!(!cfg.effective_scenario_capabilities("cyber").allow_shell);
+    let json = cfg
+        .scenario_capabilities_env_json()
+        .expect("override env json");
+    assert!(json.contains("\"cyber\"") && json.contains("\"allow_shell\":false"));
+
+    // Setting back to default automatically prunes empty overrides.
+    cfg.set_scenario_capability("cyber", ScenarioCapabilityKind::Shell, true);
+    assert!(!cfg.has_scenario_capability_override("cyber"));
+    assert!(cfg.scenario_capabilities_env_json().is_none());
+
+    // Enabling Shell on collab persists and resets cleanly.
+    cfg.set_scenario_capability(
+        "general-collab-proposal",
+        ScenarioCapabilityKind::Shell,
+        true,
+    );
+    assert!(cfg.effective_scenario_capabilities("general-collab-proposal").allow_shell);
+    cfg.reset_scenario_capabilities("general-collab-proposal");
+    assert!(!cfg.effective_scenario_capabilities("general-collab-proposal").allow_shell);
+}
+
+#[test]
+fn mid_turn_approval_anchors_chronologically_and_orphaned_card_resolves_cleanly() {
+    use qioqio_daemon::local_session::{LocalApproval, LocalSessionOutput};
+
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Chronological Approval".into()));
+    let turn_id = "turn-mid-appr-1".to_owned();
+    store.timelines.entry(tid.clone()).or_default().push(
+        TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id: "glm-5.4".to_owned(),
+            agent_backend: None,
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: "Step 1 before approval.".to_owned(),
+            segments: vec![TurnSegment::Markdown {
+                id: "md-1".to_owned(),
+                text: "Step 1 before approval.".to_owned(),
+            }],
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        },
+    );
+
+    let card_id = "local-hitl-mid-1".to_owned();
+    store.apply_local_session_output(
+        &tid,
+        LocalSessionOutput::LocalApproval {
+            approval: LocalApproval {
+                id: card_id.clone(),
+                high_risk: false,
+                tool: Some("read".to_owned()),
+                question: "Read access outside workspace: 'read' requests read-only access to /data/report.md. Allow?".to_owned(),
+                target: Some("/data/report.md".to_owned()),
+                options: vec!["1) Allow once".to_owned(), "2) Deny".to_owned()],
+                default_choice: Some(0),
+                allow_once_choice: Some(0),
+                member_id: None,
+                member_handle: None,
+            },
+        },
+    );
+
+    // Resolving even when no live subprocess is registered must NOT leave the card stuck pending.
+    store.resolve_approval(&card_id, ApprovalDecision::AllowOnce);
+
+    // Subsequent streamed text appends AFTER the interaction anchor.
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "Step 2 after approval.".to_owned(),
+    });
+
+    let items = store.timelines.get(&tid).expect("timeline");
+    let segs = items
+        .iter()
+        .find_map(|i| match i {
+            TimelineItem::AssistantTurn { id, segments, .. } if id == &turn_id => Some(segments),
+            _ => None,
+        })
+        .expect("assistant turn");
+    assert_eq!(segs.len(), 3, "expected [md-1, Interaction, md-2], got {segs:?}");
+    assert!(matches!(&segs[0], TurnSegment::Markdown { text, .. } if text.contains("Step 1")));
+    assert!(matches!(&segs[1], TurnSegment::Interaction { item_id } if item_id == &card_id));
+    assert!(matches!(&segs[2], TurnSegment::Markdown { text, .. } if text.contains("Step 2")));
+
+    let card_resolution = items.iter().find_map(|i| match i {
+        TimelineItem::ApprovalCard { id, resolution, .. } if id == &card_id => *resolution,
+        _ => None,
+    });
+    assert_eq!(
+        card_resolution,
+        Some(ApprovalDecision::AllowOnce),
+        "orphaned or live local approval must settle cleanly upon user decision"
+    );
 }

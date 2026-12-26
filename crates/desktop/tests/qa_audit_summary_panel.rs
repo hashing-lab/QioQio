@@ -142,6 +142,9 @@ fn ui_summary_overview_uses_scoped_records_and_only_shows_more_when_needed(cx: &
             ("worker-1", ToolKind::SubAgent, ToolStatus::Success, "Check headings"),
             ("worker-2", ToolKind::SubAgent, ToolStatus::Running, "Check links"),
             ("worker-3", ToolKind::SubAgent, ToolStatus::Success, "Review wording"),
+            ("worker-4", ToolKind::SubAgent, ToolStatus::Success, "Verify tables"),
+            ("worker-5", ToolKind::SubAgent, ToolStatus::Success, "Audit links"),
+            ("worker-6", ToolKind::SubAgent, ToolStatus::Success, "Check footnotes"),
             ("written", ToolKind::Write, ToolStatus::Success, "/work/summary/docs/notes.md"),
             ("failed", ToolKind::Write, ToolStatus::Failed, "docs/failed.md"),
             ("unknown", ToolKind::Write, ToolStatus::Success, "docs/missing.md"),
@@ -166,7 +169,7 @@ fn ui_summary_overview_uses_scoped_records_and_only_shows_more_when_needed(cx: &
     });
     ui.assert_visible(cx, "summary-overview-files");
     ui.assert_visible(cx, "summary-overview-plugins");
-    ui.assert_absent(cx, "summary-overview-terminal");
+    ui.assert_visible(cx, "summary-overview-terminal");
     ui.assert_visible(cx, "summary-sec-subagents");
     ui.assert_visible(cx, "summary-subagents-all");
     ui.assert_visible(cx, "summary-sec-background");
@@ -187,6 +190,7 @@ fn ui_summary_overview_uses_scoped_records_and_only_shows_more_when_needed(cx: &
         s.scheduled_tasks[0].last_status = ScheduleRunStatus::Succeeded;
     });
     ui.assert_absent(cx, "summary-overview-files");
+    ui.assert_absent(cx, "summary-overview-terminal");
     ui.assert_absent(cx, "summary-sec-artifacts");
     ui.assert_absent(cx, "summary-sec-background");
     ui.assert_visible(cx, "summary-sec-schedule");
@@ -438,10 +442,10 @@ fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut Te
     ui.click(cx, "summary-sec-next-toggle");
     ui.assert_visible(cx, "sum-next-t-live-2");
 
-    // Click milestone to advance Active -> Reached and verify persisted to SQLite
+    // Milestones are agent-managed: clicking a row must NOT mutate its status.
     ui.click(cx, "sum-ms-m-live-1");
     let persisted_ms = ui.store_read(cx, |s| s.db.load_all_thread_milestones().unwrap());
-    assert_eq!(persisted_ms[&tid][0].status, MilestoneStatus::Reached);
+    assert_eq!(persisted_ms[&tid][0].status, MilestoneStatus::Active);
 
     // Inline quick-add a user task
     ui.click(cx, "summary-task-add");
@@ -1881,4 +1885,193 @@ fn ui_conversational_schedule_creation_locked_tag_review_card_and_confirm(
     assert_eq!(slash_draft.trigger_kind, "interval");
     assert_eq!(slash_draft.trigger_expr, "30m");
     assert!(slash_draft.reuse_current_thread);
+}
+
+/// End-to-end Overview parity audit covering:
+/// 1. Top nav toggles (`Terminal` / `Files`) with workspace presence;
+/// 2. ACP `Plugins >` in-session dialog (Skills + MCP) + Settings shortcut;
+/// 3. ACP `Subagents` (`invoke_subagent`) + detail inspector dialog + timeline jump;
+/// 4. Live `LocalBackgroundJob` + independent `Schedule` coexistence + inspector dialog;
+/// 5. ACP `ToolKind::Edit` real-disk Markdown artifact (`# H1` title) + `ProposedPlanCard`;
+/// 6. `⋮` menu toggles for Subagents / Background Tasks / Artifacts persisted to `desktop.toml`.
+#[gpui_kit::test]
+fn ui_summary_overview_full_parity_nav_acp_subagents_bg_jobs_and_artifacts(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_daemon::local_session::LocalBackgroundJob;
+    use qioqio_desktop::domain::{PlanStatus, PlanStep, ToolKind, ToolStatus, WorkLogEntry};
+    use qioqio_desktop::infra::service::{AgentBackend, LocalSkillInfo};
+    use qioqio_desktop::state::{IntegrationsTab, PrimaryMode, SettingsTab};
+
+    let tmp_ws = tempfile::tempdir().expect("temp workspace");
+    let report_path = tmp_ws.path().join("AUDIT_REPORT.md");
+    std::fs::write(&report_path, "# Track2 0day Autonomy Plan\n\nDetailed findings.").unwrap();
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let (_uid, turn_id) = ui.seed_completed_turn(
+        cx,
+        "Audit the router contract in parallel",
+        "All subagents finished and wrote AUDIT_REPORT.md.",
+    );
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().unwrap();
+        let pid = s.active_thread().unwrap().project_id.clone();
+        if let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid) {
+            proj.root_path = tmp_ws.path().to_string_lossy().into_owned();
+        }
+        // Switch active thread to external ACP backend and seed skills
+        s.set_thread_agent_backend(&tid, AgentBackend::AcpAntigravity);
+        s.local_skills = vec![LocalSkillInfo {
+            name: "smart-contract-audit".into(),
+            description: "EVM security audit playbook".into(),
+            source_label: "workspace".into(),
+            path: tmp_ws.path().join("skills/smart-contract-audit/SKILL.md"),
+        }];
+        // Seed live LocalBackgroundJob + an idle enabled schedule (must stay in separate Schedule section)
+        s.local_background_jobs.insert(
+            tid.clone(),
+            vec![LocalBackgroundJob {
+                id: "bg_42".into(),
+                command: "cargo test --workspace".into(),
+                alive: true,
+                exit_code: None,
+                created_at_ms: 1_700_000_000_000,
+                finished_at_ms: None,
+                last_line: "running 18 tests".into(),
+                is_auto_background: true,
+            }],
+        );
+        s.upsert_local_schedule(ScheduledTask {
+            id: "idle-cron-1".into(),
+            project_id: pid,
+            project_root: Some(tmp_ws.path().to_string_lossy().into_owned()),
+            thread_id: Some(tid.clone()),
+            session_dir: None,
+            session_mode: None,
+            title: "Nightly audit sweep".into(),
+            prompt: "Run sweep".into(),
+            trigger: ScheduleTrigger::Cron {
+                expr: "*/20 * * * *".into(),
+            },
+            work_mode: ScheduleWorkMode::Act,
+            enabled: true,
+            tz_offset_secs: 0,
+            next_run_at_ms: Some(Utc::now().timestamp_millis() + 1_200_000),
+            last_run_at_ms: None,
+            active_run_id: None,
+            last_status: ScheduleRunStatus::Idle,
+            last_error: None,
+            run_count: 0,
+            max_runs: None,
+            model: None,
+            provider: None,
+            profile: None,
+            executor: None,
+            max_retries: 0,
+            retry_count: 0,
+            retry_backoff_secs: None,
+            webhook_url: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        });
+        let timeline = s.timelines.get_mut(&tid).unwrap();
+        if let Some(TimelineItem::AssistantTurn { work_log, .. }) =
+            timeline.iter_mut().find(|it| it.id() == turn_id)
+        {
+            // ACP subagent (not named spawn_subagent!) + ACP Edit creating real-disk AUDIT_REPORT.md
+            work_log.push(WorkLogEntry {
+                id: "acp-sub-1".into(),
+                kind: ToolKind::SubAgent,
+                title: "invoke_subagent".into(),
+                target: "Wave-1 Liquidity & Intent Auditor".into(),
+                status: ToolStatus::Success,
+                duration_ms: 4_200,
+                summary: "Verified swap routing invariants".into(),
+                detail_output: "Found critical unchecked mstore offset.".into(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            });
+            work_log.push(WorkLogEntry {
+                id: "acp-edit-report".into(),
+                kind: ToolKind::Edit,
+                title: "write_file".into(),
+                target: "AUDIT_REPORT.md".into(),
+                status: ToolStatus::Success,
+                duration_ms: 120,
+                summary: "Wrote audit report".into(),
+                detail_output: String::new(),
+                expanded: false,
+                diff_stats: Some((45, 0)),
+                delegated_agent: None,
+            });
+        }
+        timeline.push(TimelineItem::ProposedPlanCard {
+            id: "plan-audit-1".into(),
+            title: "Remediation Rollout Plan".into(),
+            markdown: "# Remediation Rollout Plan\n\n- Patch mstore bounds.".into(),
+            steps: vec![PlanStep {
+                id: "step-1".into(),
+                title: "Add bounds check".into(),
+                completed: false,
+            }],
+            status: PlanStatus::Pending,
+        });
+    });
+
+    // 1. Top nav rows visible & Terminal toggles on/off cleanly
+    ui.assert_visible(cx, "summary-overview-files");
+    ui.assert_visible(cx, "summary-overview-terminal");
+    ui.assert_visible(cx, "summary-overview-plugins");
+    assert!(!ui.store_read(cx, |s| s.terminal_open));
+    ui.click(cx, "summary-overview-terminal");
+    assert!(ui.store_read(cx, |s| s.terminal_open));
+    ui.click(cx, "summary-overview-terminal");
+    assert!(!ui.store_read(cx, |s| s.terminal_open));
+
+    // 2. Both Background Tasks (live bg_42) and independent Schedule (idle-cron-1) coexist
+    ui.assert_visible(cx, "summary-sec-background");
+    ui.assert_visible(cx, "summary-background-bg_42");
+    ui.assert_visible(cx, "summary-sec-schedule");
+    ui.click(cx, "summary-background-bg_42");
+    ui.assert_visible(cx, "summary-bg-job-dialog");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "summary-bg-job-dialog");
+
+    // 3. ACP Subagent collected & opens detail dialog
+    let sub_row_id = format!("summary-subagents-{turn_id}-acp-sub-1");
+    ui.assert_visible(cx, "summary-sec-subagents");
+    ui.assert_visible(cx, ElementId::Name(sub_row_id.clone().into()));
+    ui.click(cx, ElementId::Name(sub_row_id.into()));
+    ui.assert_visible(cx, "summary-subagent-detail-dialog");
+    ui.click(cx, "summary-subagent-jump-timeline");
+    ui.assert_absent(cx, "summary-subagent-detail-dialog");
+
+    // 4. Artifacts: real-disk ACP Edit Markdown + ProposedPlanCard
+    ui.assert_visible(cx, "summary-sec-artifacts");
+    ui.assert_visible(cx, "summary-artifacts-AUDIT_REPORT.md");
+    ui.assert_visible(cx, "summary-artifacts-plan-plan-audit-1");
+
+    // 5. `⋮` menu toggles hide/restore new Overview sections and persist
+    ui.click(cx, "summary-more-menu");
+    ui.assert_visible(cx, "ctx-item-sum-sec-toggle-subagents");
+    ui.assert_visible(cx, "ctx-item-sum-sec-toggle-background");
+    ui.assert_visible(cx, "ctx-item-sum-sec-toggle-artifacts");
+    ui.click(cx, "ctx-item-sum-sec-toggle-subagents");
+    ui.assert_absent(cx, "summary-sec-subagents");
+    let cfg_path = ui.store_read(cx, |s| s.config_path.clone());
+    let reloaded = DesktopConfig::load_or_default(&cfg_path).expect("reload config");
+    assert!(!reloaded.summary_sections.subagents);
+
+    // 6. ACP Plugins > opens in-session dialog and links directly to Settings -> Extensions -> Capabilities
+    ui.click(cx, "summary-overview-plugins");
+    ui.assert_visible(cx, "summary-acp-plugins-dialog");
+    ui.click(cx, "summary-acp-plugins-open-settings");
+    ui.assert_absent(cx, "summary-acp-plugins-dialog");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::Extensions);
+    assert_eq!(
+        ui.store_read(cx, |s| s.integrations_tab),
+        IntegrationsTab::Capabilities
+    );
 }

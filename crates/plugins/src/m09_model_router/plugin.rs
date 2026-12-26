@@ -213,13 +213,20 @@ fn resolve_stage(ctx: &PluginContext, model_ctx: &ModelHookContext<'_>) -> Workf
 }
 
 fn is_non_retryable(err: &CoreError) -> bool {
-    matches!(
-        err,
+    match err {
         CoreError::Cancelled
-            | CoreError::SafetyViolation(_)
-            | CoreError::BudgetExceeded(_)
-            | CoreError::HookBlocked { .. }
-    )
+        | CoreError::SafetyViolation(_)
+        | CoreError::BudgetExceeded(_)
+        | CoreError::HookBlocked { .. } => true,
+        // Content-policy / refusal errors are handled inside FailoverProviderPool without
+        // cooling down healthy nodes; M09 must never double-retry or cool down models on them.
+        CoreError::Model(msg) => {
+            msg.contains("[policy:content_filter]")
+                || msg.contains("[policy:soft_refusal]")
+                || msg.contains("[policy:refusal_exhausted]")
+        }
+        _ => false,
+    }
 }
 
 #[async_trait]

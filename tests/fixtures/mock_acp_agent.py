@@ -236,9 +236,15 @@ class McpStdioClient:
 
 
 class MockAcpAgent:
-    def __init__(self, default_mode: str, strict_batch: bool = True) -> None:
+    def __init__(
+        self,
+        default_mode: str,
+        strict_batch: bool = True,
+        advertise_config_options: bool = False,
+    ) -> None:
         self.default_mode = default_mode
         self.strict_batch = strict_batch
+        self.advertise_config_options = advertise_config_options
         self.write_lock = threading.Lock()
         self.state_lock = threading.Lock()
         self.initialized = False
@@ -428,10 +434,56 @@ class MockAcpAgent:
                 "cwd": cwd or os.getcwd(),
                 "stdio_servers": stdio_servers,
                 "raw_mcp_servers": raw_servers,
+                "config_values": {"model": "gemini-4-neon", "thought_level": "high"},
             }
             self.cancel_events[session_id] = threading.Event()
 
-        self.send_result(req_id, {"sessionId": session_id})
+        result: dict[str, Any] = {"sessionId": session_id}
+        if self.advertise_config_options:
+            result["configOptions"] = self._build_config_options(session_id)
+        self.send_result(req_id, result)
+
+    def _build_config_options(self, session_id: str) -> list[dict[str, Any]]:
+        cfg = self.sessions.get(session_id, {}).get("config_values", {})
+        return [
+            {
+                "type": "select",
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": cfg.get("model", "gemini-4-neon"),
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                    {"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+                ],
+            },
+            {
+                "type": "select",
+                "id": "thought_level",
+                "name": "Thinking",
+                "category": "thought_level",
+                "currentValue": cfg.get("thought_level", "high"),
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "xhigh", "name": "Extra High"},
+                ],
+            },
+        ]
+
+    def handle_set_config_option(self, req_id: Any, params: dict[str, Any]) -> None:
+        sid = params.get("sessionId")
+        config_id = params.get("configId")
+        value = params.get("value")
+        with self.state_lock:
+            session = self.sessions.get(sid) if isinstance(sid, str) else None
+            if session is None or not isinstance(config_id, str) or not isinstance(value, str):
+                self.send_error(req_id, -32602, "Invalid set_config_option params")
+                return
+            session.setdefault("config_values", {})[config_id] = value
+            opts = self._build_config_options(sid)
+        self.send_result(req_id, {"configOptions": opts})
 
     def _effective_mode(self, prompt_text: str) -> str:
         m = MODE_DIRECTIVE_RE.search(prompt_text)
@@ -979,6 +1031,155 @@ class MockAcpAgent:
         )
         return {"stopReason": "end_turn"}
 
+    def _run_harness_mcp_mode(
+        self,
+        session_id: str,
+        session: dict[str, Any],
+        cancel_ev: threading.Event,
+        directives: dict[str, str],
+    ) -> dict[str, Any]:
+        servers = session.get("stdio_servers", [])
+        target_srv = None
+        for srv in servers:
+            if isinstance(srv, dict) and srv.get("name") == "qioqio-harness":
+                target_srv = srv
+                break
+        if target_srv is None:
+            raise RuntimeError(
+                f"qioqio-harness MCP server not injected; saw {[s.get('name') for s in servers if isinstance(s, dict)]}"
+            )
+
+        target_scenario = directives.get("switch_to", "code-audit")
+        reason = directives.get("switch_reason", "live ACP MCP scenario switch")
+        call_todo = directives.get("call_todo", "1") != "0"
+        call_plan = directives.get("call_plan", "1") != "0"
+
+        # 1. Ask ACP host permission for the MCP switch_scenario tool call first (verifies guard allowlist).
+        perm_status, perm_resp = self.send_client_request(
+            "session/request_permission",
+            {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "harness-mcp-perm-1",
+                    "title": "Run mcp_qioqio-harness_switch_scenario",
+                    "name": "mcp_qioqio-harness_switch_scenario",
+                    "kind": "other",
+                    "rawInput": {"scenario": target_scenario, "reason": reason},
+                },
+                "options": [
+                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                ],
+            },
+            cancel_ev,
+        )
+        if perm_status != "ok" or perm_resp is None:
+            raise RuntimeError(f"switch_scenario permission failed: status={perm_status}")
+        switch_perm_option = (
+            (perm_resp.get("result") or {}).get("outcome", {}).get("optionId")
+        )
+
+        # 2. Connect to qioqio-harness MCP server over stdio and exercise all control tools.
+        with McpStdioClient(
+            target_srv["command"],
+            target_srv["args"],
+            target_srv["env"],
+            session.get("cwd"),
+        ) as client:
+            with self.state_lock:
+                self.active_children.append(client)
+            try:
+                tool_names = client.handshake_and_list_tools()
+                status_before = client.call_tool("harness_status", {"section": "modules"})
+                switch_res = client.call_tool(
+                    "switch_scenario",
+                    {"scenario": target_scenario, "reason": reason},
+                )
+                status_after = client.call_tool("harness_status", {"section": "modules"})
+                todo_res = None
+                if call_todo and "todo" in tool_names:
+                    todo_res = client.call_tool(
+                        "todo",
+                        {
+                            "action": "write",
+                            "todos": [
+                                {
+                                    "id": "t1",
+                                    "content": "Inspect target contract",
+                                    "status": "completed",
+                                },
+                                {
+                                    "id": "t2",
+                                    "content": "Write audit report",
+                                    "status": "in_progress",
+                                },
+                            ],
+                        },
+                    )
+                plan_res = None
+                if call_plan and "update_plan" in tool_names:
+                    plan_res = client.call_tool(
+                        "update_plan",
+                        {
+                            "current_task": "Write audit report",
+                            "steps": [
+                                {"id": "s1", "title": "Fetch source", "status": "completed"},
+                                {"id": "s2", "title": "Draft report", "status": "in_progress"},
+                            ],
+                            "milestones": [
+                                {"id": "m1", "title": "Audit complete", "status": "active"}
+                            ],
+                        },
+                    )
+            finally:
+                with self.state_lock:
+                    if client in self.active_children:
+                        self.active_children.remove(client)
+
+        # 3. Optional follow-up permission probe in the SAME turn to verify dynamic AcpPolicyGuard reload.
+        followup_option = None
+        if "after_perm_json" in directives:
+            case = json.loads(directives["after_perm_json"])
+            tc = self._build_perm_tool_call(case, "after-switch-perm-1")
+            f_status, f_resp = self.send_client_request(
+                "session/request_permission",
+                {
+                    "sessionId": session_id,
+                    "toolCall": tc,
+                    "options": [
+                        {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject-once", "name": "Reject once", "kind": "reject_once"},
+                    ],
+                },
+                cancel_ev,
+            )
+            if f_status != "ok" or f_resp is None:
+                raise RuntimeError(f"follow-up permission failed: status={f_status}")
+            followup_option = (
+                (f_resp.get("result") or {}).get("outcome", {}).get("optionId")
+            )
+
+        self.emit_message(
+            session_id,
+            json.dumps(
+                {
+                    "mode": "harness_mcp",
+                    "serverNames": [
+                        s.get("name") for s in servers if isinstance(s, dict)
+                    ],
+                    "tools": tool_names,
+                    "switchPermOption": switch_perm_option,
+                    "statusBefore": status_before,
+                    "switchResult": switch_res,
+                    "statusAfter": status_after,
+                    "todoResult": todo_res,
+                    "planResult": plan_res,
+                    "followupOptionId": followup_option,
+                }
+            ),
+        )
+        return {"stopReason": "end_turn"}
+
     def _run_cancel_slow_mode(
         self, session_id: str, cancel_ev: threading.Event, directives: dict[str, str]
     ) -> dict[str, Any]:
@@ -1060,6 +1261,8 @@ class MockAcpAgent:
                 result = {"stopReason": "end_turn"}
             elif mode == "bb_mcp":
                 result = self._run_bb_mcp_mode(session_id, session, directives)
+            elif mode == "harness_mcp":
+                result = self._run_harness_mcp_mode(session_id, session, cancel_ev, directives)
             elif mode == "cli_bb_fallback":
                 result = self._run_cli_bb_fallback(session_id, session, directives)
             elif mode == "bb_conflict":
@@ -1165,6 +1368,8 @@ class MockAcpAgent:
             self.handle_authenticate(req_id, params)
         elif method == "session/new":
             self.handle_session_new(req_id, params)
+        elif method == "session/set_config_option":
+            self.handle_set_config_option(req_id, params)
         elif method == "session/prompt":
             t = threading.Thread(
                 target=self.handle_session_prompt, args=(req_id, params), daemon=True
@@ -1204,8 +1409,16 @@ def main() -> int:
         or "echo",
         help="Default mock ACP behavior mode",
     )
+    parser.add_argument(
+        "--advertise-config-options",
+        action="store_true",
+        help="Advertise model and thought_level configOptions from session/new",
+    )
     args = parser.parse_args()
-    agent = MockAcpAgent(default_mode=args.mode)
+    agent = MockAcpAgent(
+        default_mode=args.mode,
+        advertise_config_options=args.advertise_config_options,
+    )
     return agent.run()
 
 

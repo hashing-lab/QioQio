@@ -255,7 +255,14 @@ impl DesktopStore {
                         ToolStatus::Unconfirmed,
                     );
                     turn.thinking_active = false;
-                    turn.thinking_expanded = false;
+                    if let Some(exp) = auto_collapse_aged_thinking_segments(
+                        &turn.id,
+                        &mut turn.segments,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    ) {
+                        turn.thinking_expanded = exp;
+                    }
                     if let Some(tb) = top_thinking {
                         turn.thinking = tb.text;
                         turn.thinking_duration_ms = tb.duration_ms;
@@ -275,7 +282,14 @@ impl DesktopStore {
                         ToolStatus::Unconfirmed,
                     );
                     turn.thinking_active = false;
-                    turn.thinking_expanded = false;
+                    if let Some(exp) = auto_collapse_aged_thinking_segments(
+                        &turn.id,
+                        &mut turn.segments,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    ) {
+                        turn.thinking_expanded = exp;
+                    }
                 }
                 if !final_text.is_empty() {
                     let streamed_tail = match turn.segments.last() {
@@ -381,6 +395,11 @@ impl DesktopStore {
                     dismissed: false,
                 });
             }
+            auto_collapse_aged_thinking(
+                items,
+                &self.user_toggled_thinking,
+                THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+            );
         }
 
         self.refresh_room_aggregate_status(thread_id);
@@ -576,8 +595,17 @@ impl DesktopStore {
                 );
                 turn.thinking = cleaned.to_owned();
                 turn.thinking_active = true;
+                turn.thinking_expanded = true;
                 turn.thinking_duration_ms = duration_ms;
                 upsert_thinking_segment(&mut turn.segments, cleaned.to_owned(), duration_ms);
+                if let Some(exp) = auto_collapse_aged_thinking_segments(
+                    &turn.id,
+                    &mut turn.segments,
+                    &self.user_toggled_thinking,
+                    THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                ) {
+                    turn.thinking_expanded = exp;
+                }
             }
         }
         true
@@ -611,7 +639,6 @@ impl DesktopStore {
                     &mut turn.segments,
                 );
                 turn.thinking_active = false;
-                turn.thinking_expanded = false;
                 if let Some(ms) = think_ms
                     && ms > 0
                 {
@@ -628,6 +655,14 @@ impl DesktopStore {
                 }
                 turn.markdown.push_str(chunk);
                 append_markdown_segment(&mut turn.segments, chunk);
+                if let Some(exp) = auto_collapse_aged_thinking_segments(
+                    &turn.id,
+                    &mut turn.segments,
+                    &self.user_toggled_thinking,
+                    THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                ) {
+                    turn.thinking_expanded = exp;
+                }
             }
         }
         true
@@ -656,13 +691,20 @@ impl DesktopStore {
             });
             collapse_active_thinking(&mut top_thinking, &mut turn.segments, think_ms);
             turn.thinking_active = false;
-            turn.thinking_expanded = false;
             if let Some(ms) = think_ms
                 && ms > 0
             {
                 turn.thinking_duration_ms = ms;
             }
             upsert_work_log_and_segment(&mut turn.tools, &mut turn.segments, entry.clone());
+            if let Some(exp) = auto_collapse_aged_thinking_segments(
+                &turn.id,
+                &mut turn.segments,
+                &self.user_toggled_thinking,
+                THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+            ) {
+                turn.thinking_expanded = exp;
+            }
         }
         true
     }

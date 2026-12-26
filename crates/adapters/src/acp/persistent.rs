@@ -36,9 +36,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::adapter::{AcpAgentAdapter, RunResultSlot, StreamItem};
 use super::executor_connect::{
-    ActiveToolMap, apply_session_model_best_effort, capability_snapshot,
-    dispatch_session_notification, emit_capability_event, extract_explicit_model,
-    resolve_model_config_id, run_prompt_turn,
+    ActiveToolMap, apply_session_config_option_best_effort, capability_snapshot,
+    dispatch_session_notification, emit_capability_event, extract_explicit_effort,
+    extract_explicit_model, resolve_session_config_updates, run_prompt_turn,
 };
 use super::executor_phases::{ExecPhaseState, OuterConnectOutcome};
 use super::policy::{evaluate_sync_policy, resolve_permission_outcome, to_permission_view};
@@ -60,6 +60,7 @@ struct PersistentTurnRequest {
     first_turn_prompt: String,
     followup_prompt: String,
     explicit_model: Option<String>,
+    explicit_effort: Option<String>,
     sink: ActiveTurnSink,
     task_token: CancellationToken,
     budget_rx: watch::Receiver<Option<String>>,
@@ -271,9 +272,9 @@ impl AcpAgentAdapter {
                         }
                     };
                     let acp_session_id = new_sess.session_id.clone();
-                    let model_config_id =
-                        resolve_model_config_id(new_sess.config_options.as_deref());
+                    let config_options = new_sess.config_options.clone();
                     let mut applied_model: Option<String> = None;
+                    let mut applied_thought_level: Option<String> = None;
 
                     // Capability negotiation record: persisted once per worker
                     // (per subprocess) into the first turn's event stream.
@@ -283,7 +284,7 @@ impl AcpAgentAdapter {
                         emit_capability_event(
                             &sink.stream_tx,
                             &sink.executor_id,
-                            capability_snapshot(&init_resp, new_sess.config_options.as_deref()),
+                            capability_snapshot(&init_resp, config_options.as_deref()),
                         );
                     }
 
@@ -293,16 +294,41 @@ impl AcpAgentAdapter {
                             *g = None;
                         }
                     } else {
-                        if let Some(ref model) = first_req.explicit_model {
-                            let applied = apply_session_model_best_effort(
+                        let resolved_cfg = resolve_session_config_updates(
+                            config_options.as_deref(),
+                            first_req.explicit_model.as_deref(),
+                            first_req.explicit_effort.as_deref(),
+                        );
+                        if let Some((config_id, model)) = resolved_cfg.model {
+                            let applied = apply_session_config_option_best_effort(
                                 &cx,
                                 &acp_session_id,
-                                model_config_id.clone(),
-                                model,
+                                config_id,
+                                &model,
                             )
                             .await;
-                            emit_set_model_event(&active_sink, model, applied);
-                            applied_model = Some(model.clone());
+                            emit_set_model_event(&active_sink, &model, applied);
+                            applied_model = Some(model);
+                        }
+                        if let Some((config_id, requested_effort, value)) =
+                            resolved_cfg.thought_level
+                        {
+                            let config_label = config_id.0.to_string();
+                            let applied = apply_session_config_option_best_effort(
+                                &cx,
+                                &acp_session_id,
+                                config_id,
+                                &value,
+                            )
+                            .await;
+                            emit_set_thought_level_event(
+                                &active_sink,
+                                &config_label,
+                                &requested_effort,
+                                &value,
+                                applied,
+                            );
+                            applied_thought_level = Some(value);
                         }
                         run_prompt_turn(
                             &cx,
@@ -333,18 +359,44 @@ impl AcpAgentAdapter {
                         if let Ok(mut g) = active_sink.lock() {
                             *g = Some(req.sink);
                         }
-                        if let Some(ref model) = req.explicit_model
+                        let resolved_cfg = resolve_session_config_updates(
+                            config_options.as_deref(),
+                            req.explicit_model.as_deref(),
+                            req.explicit_effort.as_deref(),
+                        );
+                        if let Some((config_id, model)) = resolved_cfg.model
                             && applied_model.as_deref() != Some(model.as_str())
                         {
-                            let applied = apply_session_model_best_effort(
+                            let applied = apply_session_config_option_best_effort(
                                 &cx,
                                 &acp_session_id,
-                                model_config_id.clone(),
-                                model,
+                                config_id,
+                                &model,
                             )
                             .await;
-                            emit_set_model_event(&active_sink, model, applied);
-                            applied_model = Some(model.clone());
+                            emit_set_model_event(&active_sink, &model, applied);
+                            applied_model = Some(model);
+                        }
+                        if let Some((config_id, requested_effort, value)) =
+                            resolved_cfg.thought_level
+                            && applied_thought_level.as_deref() != Some(value.as_str())
+                        {
+                            let config_label = config_id.0.to_string();
+                            let applied = apply_session_config_option_best_effort(
+                                &cx,
+                                &acp_session_id,
+                                config_id,
+                                &value,
+                            )
+                            .await;
+                            emit_set_thought_level_event(
+                                &active_sink,
+                                &config_label,
+                                &requested_effort,
+                                &value,
+                                applied,
+                            );
+                            applied_thought_level = Some(value);
                         }
                         run_prompt_turn(
                             &cx,
@@ -399,12 +451,14 @@ impl AcpAgentAdapter {
             .map(str::to_owned)
             .unwrap_or_else(|| first_turn_prompt.clone());
         let explicit_model = extract_explicit_model(task);
+        let explicit_effort = extract_explicit_effort(task);
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let req = PersistentTurnRequest {
             first_turn_prompt,
             followup_prompt,
             explicit_model,
+            explicit_effort,
             sink: ActiveTurnSink {
                 stream_tx: st.stream_tx.clone(),
                 executor_id: st.executor_id.clone(),
@@ -522,6 +576,30 @@ fn emit_set_model_event(
             &sink.stream_tx,
             &sink.executor_id,
             json!({ "type": "set_model", "model": model, "applied": applied }),
+        );
+    }
+}
+
+fn emit_set_thought_level_event(
+    active_sink: &Arc<Mutex<Option<ActiveTurnSink>>>,
+    config_id: &str,
+    effort: &str,
+    value: &str,
+    applied: bool,
+) {
+    if let Ok(guard) = active_sink.lock()
+        && let Some(sink) = guard.as_ref()
+    {
+        emit_capability_event(
+            &sink.stream_tx,
+            &sink.executor_id,
+            json!({
+                "type": "set_thought_level",
+                "config_id": config_id,
+                "effort": effort,
+                "value": value,
+                "applied": applied,
+            }),
         );
     }
 }

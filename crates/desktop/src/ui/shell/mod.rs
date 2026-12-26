@@ -27,6 +27,7 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 use crate::ui::lens_rings::{RingArtwork, SessionRings};
 use crate::ui::messages_timeline::{
     render_empty_hero_header, render_empty_quick_actions, render_messages_timeline,
+    render_thread_search_bar,
 };
 use crate::ui::motion;
 use crate::ui::sidebar::render_sidebar;
@@ -146,6 +147,7 @@ pub struct DesktopShell {
     diff_filter_input: Entity<InputState>,
     diff_review_note_input: Entity<InputState>,
     trace_search_input: Entity<InputState>,
+    thread_search_input: Entity<InputState>,
     fact_cloud_search_input: Entity<InputState>,
     fact_cloud_version_input: Entity<InputState>,
     assets_search_input: Entity<InputState>,
@@ -163,6 +165,10 @@ pub struct DesktopShell {
     last_applied_locale: Option<Locale>,
     last_command_palette_open: bool,
     quick_search_composer_origin: Option<String>,
+    last_thread_search_open: bool,
+    thread_search_composer_origin: Option<String>,
+    last_thread_search_scroll_seq: u64,
+    last_thread_search_input_sync_seq: u64,
     last_model_picker_open: bool,
     last_project_switcher_open: bool,
     last_branch_switcher_open: bool,
@@ -208,6 +214,11 @@ impl DesktopShell {
     #[doc(hidden)]
     pub fn review_note_input(&self) -> Entity<InputState> {
         self.diff_review_note_input.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn thread_search_input(&self) -> Entity<InputState> {
+        self.thread_search_input.clone()
     }
 
     #[doc(hidden)]
@@ -473,6 +484,7 @@ impl Render for DesktopShell {
         let chat_pane = if is_empty_thread {
             v_flex()
                 .id("ws-chat-drop-zone")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -529,6 +541,22 @@ impl Render for DesktopShell {
                     cx,
                 ))
                 .child(render_empty_quick_actions(&self.app_state, &palette, cx))
+                .when(self.app_state.read(cx).store.thread_search.open, |col| {
+                    let empty_results = crate::state::app_state::ThreadSearchResults::default();
+                    col.child(
+                        div()
+                            .absolute()
+                            .top_3()
+                            .right_5()
+                            .child(render_thread_search_bar(
+                                &self.app_state,
+                                &self.thread_search_input,
+                                &empty_results,
+                                &palette,
+                                cx,
+                            )),
+                    )
+                })
         } else {
             v_flex()
                 .id("ws-chat-drop-zone")
@@ -567,6 +595,7 @@ impl Render for DesktopShell {
                     &self.app_state,
                     &self.composer_input,
                     &self.summary_quick_add_input,
+                    &self.thread_search_input,
                     &self.timeline_scroll,
                     timeline_scrolling_to_bottom,
                     timeline_alpha,

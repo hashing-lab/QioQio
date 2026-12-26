@@ -197,6 +197,74 @@ fn search_file_contents(
     out
 }
 
+fn build_focused_dir_entries(
+    workdir: Option<&Path>,
+    focus_dir: &str,
+    workspace_paths: &[String],
+) -> Vec<TreeEntry> {
+    let norm = focus_dir.trim().trim_start_matches("./").trim_end_matches('/');
+    let mut dirs: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<(String, String)> = Vec::new();
+
+    if let Some(root) = workdir {
+        let abs = root.join(norm);
+        if let Ok(read_dir) = std::fs::read_dir(&abs) {
+            for entry in read_dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.is_empty() || should_skip_path(&name) {
+                    continue;
+                }
+                let rel = format!("{norm}/{name}");
+                let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                if is_dir {
+                    dirs.push((name, rel));
+                } else {
+                    files.push((name, rel));
+                }
+            }
+        }
+    }
+
+    if dirs.is_empty() && files.is_empty() {
+        let prefix = format!("{norm}/");
+        let mut seen_dirs = HashSet::new();
+        for p in workspace_paths {
+            let Some(rest) = p.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Some((sub, _)) = rest.split_once('/') {
+                if seen_dirs.insert(sub.to_owned()) {
+                    dirs.push((sub.to_owned(), format!("{norm}/{sub}")));
+                }
+            } else if !rest.is_empty() {
+                files.push((rest.to_owned(), p.clone()));
+            }
+        }
+    }
+
+    dirs.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+    files.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+
+    let mut out = Vec::with_capacity(dirs.len() + files.len());
+    for (name, full_path) in dirs {
+        out.push(TreeEntry::Dir {
+            full_path,
+            name,
+            depth: 0,
+            expanded: false,
+        });
+    }
+    for (name, rel_path) in files {
+        out.push(TreeEntry::File {
+            rel_path,
+            name,
+            depth: 0,
+            snippet: None,
+        });
+    }
+    out
+}
+
 pub fn render_file_tree_panel(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
@@ -212,6 +280,7 @@ pub fn render_file_tree_panel(
     let query = store.file_tree_search.trim().to_owned();
     let query_lower = query.to_lowercase();
     let expanded = store.file_tree_expanded_dirs.clone();
+    let focus_dir = store.file_tree_focus_dir.clone();
     let preview_path = store.file_tree_preview_path.clone();
     if let Some(path) = preview_path.clone() {
         return render_file_document(app_state, composer_input, path, palette, cx).into_any_element();
@@ -219,7 +288,12 @@ pub fn render_file_tree_panel(
     let all_paths = collect_workspace_paths(app_ref);
     let workdir = store.active_workdir();
 
-    let entries: Vec<TreeEntry> = if query_lower.is_empty() {
+    let is_focused_dir = focus_dir.is_some() && query_lower.is_empty();
+    let entries: Vec<TreeEntry> = if let Some(ref dir) = focus_dir
+        && query_lower.is_empty()
+    {
+        build_focused_dir_entries(workdir.as_deref(), dir, &all_paths)
+    } else if query_lower.is_empty() {
         build_tree_entries(&all_paths, &expanded)
     } else if mode == FileTreeSearchMode::Content {
         search_file_contents(workdir.as_deref(), &all_paths, &query_lower)
@@ -341,6 +415,104 @@ pub fn render_file_tree_panel(
                 ))
                 .test_support(),
         )
+        // Focused directory breadcrumb bar (when opened from a Markdown directory link)
+        .when_some(focus_dir.clone(), |col, cur_dir| {
+            let st_all = app_state.clone();
+            let st_up = app_state.clone();
+            let parent_dir = cur_dir
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_owned())
+                .filter(|p| !p.is_empty());
+            col.child(
+                h_flex()
+                    .id("ft-focus-dir-bar")
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.bg_surface)
+                    .child(
+                        h_flex()
+                            .id("ft-focus-dir-back")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py_0p5()
+                            .gap_1()
+                            .items_center()
+                            .rounded_sm()
+                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .on_click(move |_, _, cx| {
+                                st_all.update(cx, |s, cx| {
+                                    s.store.file_tree_focus_dir = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                Icon::new(LucideIcon::ArrowLeft)
+                                    .size(palette.icon(11.5))
+                                    .text_color(palette.text_muted),
+                            )
+                            .child(
+                                crate::ui::controls::inline_label(
+                                    tr(locale, "All", "全部"),
+                                    palette.fonts.micro,
+                                    palette,
+                                )
+                                .text_color(palette.text_secondary),
+                            )
+                            .test_support(),
+                    )
+                    .when_some(parent_dir, |row, parent| {
+                        row.child(
+                            h_flex()
+                                .id("ft-focus-dir-up")
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .px_1()
+                                .py_0p5()
+                                .items_center()
+                                .rounded_sm()
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .on_click(move |_, _, cx| {
+                                    let p = parent.clone();
+                                    st_up.update(cx, |s, cx| {
+                                        s.store.file_tree_focus_dir = Some(p);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::CornerLeftUp)
+                                        .size(palette.icon(11.5))
+                                        .text_color(palette.text_muted),
+                                )
+                                .test_support(),
+                        )
+                    })
+                    .child(
+                        Icon::new(LucideIcon::FolderOpen)
+                            .size(palette.icon(12.5))
+                            .text_color(palette.accent),
+                    )
+                    .child(
+                        crate::ui::controls::inline_label(
+                            format!("{cur_dir}/"),
+                            palette.fonts.micro,
+                            palette,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary),
+                    )
+                    .test_support(),
+            )
+        })
         // Tree / Search Result List
         .child(
             div()
@@ -397,7 +569,9 @@ pub fn render_file_tree_panel(
                                     .on_click(move |_, _, cx| {
                                         let key = dir_key.clone();
                                         st_dir.update(cx, |s, cx| {
-                                            if !s.store.file_tree_expanded_dirs.remove(&key) {
+                                            if is_focused_dir {
+                                                s.store.open_directory_in_file_tree(&key);
+                                            } else if !s.store.file_tree_expanded_dirs.remove(&key) {
                                                 s.store.file_tree_expanded_dirs.insert(key);
                                             }
                                             cx.notify();

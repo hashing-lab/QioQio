@@ -329,3 +329,351 @@ async fn m10_explicit_short_secret_redacts_four_plus_chars_and_skips_boolean_lit
     );
     let _ = TaskId::new();
 }
+
+#[tokio::test]
+async fn m10_out_of_workspace_read_escalates_hitl_and_enforces_scope_grants() {
+    use std::sync::Mutex;
+    use qioqio_plugins::m10_safety_guard::{
+        ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
+        SafetyGuardConfig, parse_read_scope_approval_question,
+    };
+
+    struct ScriptedApprover {
+        answers: Mutex<Vec<AskUserResponse>>,
+        questions: Mutex<Vec<AskUserRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HitlApprover for ScriptedApprover {
+        async fn request_approval(
+            &self,
+            _req: ApprovalRequest,
+        ) -> qioqio_core::CoreResult<ApprovalResponse> {
+            Ok(ApprovalResponse {
+                approved: false,
+                note: None,
+            })
+        }
+
+        async fn ask_user(&self, req: AskUserRequest) -> qioqio_core::CoreResult<AskUserResponse> {
+            self.questions.lock().unwrap().push(req);
+            Ok(self.answers.lock().unwrap().remove(0))
+        }
+    }
+
+    let root = TempDir::new().unwrap();
+    let ws = root.path().join("ws");
+    let ext_a = root.path().join("ext_a");
+    let ext_b = root.path().join("ext_b");
+    let ext_c = root.path().join("ext_c");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&ext_a).unwrap();
+    std::fs::create_dir_all(&ext_b).unwrap();
+    std::fs::create_dir_all(&ext_c).unwrap();
+    let a1 = ext_a.join("kinto.md");
+    let a2 = ext_a.join("wave4a.md");
+    let a_env = ext_a.join(".env");
+    let b1 = ext_b.join("other.md");
+    let c1 = ext_c.join("third.md");
+    let c_env = ext_c.join(".env");
+    std::fs::write(&a1, "KINTO-H01 details\n").unwrap();
+    std::fs::write(&a2, "WAVE4A verification\n").unwrap();
+    std::fs::write(&a_env, "SECRET=topsecret\n").unwrap();
+    std::fs::write(&b1, "OTHER report\n").unwrap();
+    std::fs::write(&c1, "THIRD report\n").unwrap();
+    std::fs::write(&c_env, "SECRET2=topsecret\n").unwrap();
+
+    let (_log, ctx) = make_exec_ctx(&ws);
+    let session_id = SessionId::from_string("sess-m10-out-of-scope-read");
+    qioqio_tools::explicit_read_grants::clear_session_read_grants(&session_id);
+    let pctx = PluginContext {
+        session_id: session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.clone(),
+        work_dir: ws.clone(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(session_id.clone(), ctx.agent_id.clone(), ws.clone());
+
+    let approver = Arc::new(ScriptedApprover {
+        answers: Mutex::new(vec![
+            AskUserResponse {
+                answered: true,
+                answer: "4) Deny".to_owned(),
+            },
+            AskUserResponse {
+                answered: true,
+                answer: "1) Allow once".to_owned(),
+            },
+            AskUserResponse {
+                answered: true,
+                answer: format!("2) Allow reading {} for this session", ext_a.display()),
+            },
+            AskUserResponse {
+                answered: true,
+                answer: "3) Allow all external reads for this session".to_owned(),
+            },
+        ]),
+        questions: Mutex::new(Vec::new()),
+    });
+    let m10 = SafetyGuardPlugin::new(SafetyGuardConfig::default(), Some(approver.clone()));
+    let read_tool = Arc::new(qioqio_tools::ReadTool::new());
+
+    let run_read = |path: &std::path::Path| {
+        let m10 = &m10;
+        let pctx = &pctx;
+        let tctx = &tctx;
+        let rt = Arc::clone(&read_tool);
+        let p = path.display().to_string();
+        async move {
+            let tc = tctx.clone();
+            m10.wrap_tool_call(
+                pctx,
+                tctx,
+                ToolCallSpec::new(ToolCallId::new(), "read", json!({ "path": p })),
+                ToolCallNext::new(move |c| {
+                    let (rt, tc) = (Arc::clone(&rt), tc.clone());
+                    Box::pin(async move { rt.execute(c.arguments, &tc).await })
+                }),
+            )
+            .await
+        }
+    };
+
+    // 1. Deny -> returns escapes allowed scope error.
+    let err = run_read(&a1).await.unwrap_err().to_string();
+    assert!(err.contains("escapes allowed scope"), "unexpected deny error: {err}");
+    {
+        let qs = approver.questions.lock().unwrap();
+        assert_eq!(qs.len(), 1);
+        assert!(!qs[0].high_risk);
+        let parsed = parse_read_scope_approval_question(&qs[0].question).expect("parse question");
+        assert_eq!(parsed.0, "read");
+        assert!(parsed.1.ends_with("kinto.md"));
+        assert_eq!(qs[0].options.len(), 4);
+    }
+
+    // 2. Allow once -> reads a1 via one-shot task-local grant, does NOT persist for next call.
+    let out_once = run_read(&a1).await.unwrap();
+    assert!(!out_once.is_error);
+    assert!(out_once.content.contains("KINTO-H01 details"));
+    assert_eq!(approver.questions.lock().unwrap().len(), 2);
+
+    // 3. Allow reading ext_a for this session -> reads a1 AND sibling a2 without re-prompting.
+    let out_dir1 = run_read(&a1).await.unwrap();
+    assert!(out_dir1.content.contains("KINTO-H01 details"));
+    assert_eq!(approver.questions.lock().unwrap().len(), 3);
+    let out_dir2 = run_read(&a2).await.unwrap();
+    assert!(out_dir2.content.contains("WAVE4A verification"));
+    assert_eq!(
+        approver.questions.lock().unwrap().len(),
+        3,
+        "sibling file in granted directory must not re-prompt"
+    );
+
+    // Sensitive file inside granted directory MUST still fail immediately without prompting.
+    let env_err = run_read(&a_env).await.unwrap_err().to_string();
+    assert!(env_err.contains("sensitive file"), "unexpected env error: {env_err}");
+    assert_eq!(approver.questions.lock().unwrap().len(), 3);
+
+    // Writes to granted read directory MUST remain blocked (never exempted by read grants).
+    let write_err = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "write",
+                json!({ "path": ext_a.join("evil.txt").display().to_string(), "content": "x" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("written")) })),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(write_err.contains("escapes allowed scope"), "write not blocked: {write_err}");
+
+    // 4. Allow all external reads for this session -> reads b1 AND c1 without further prompts.
+    let out_b = run_read(&b1).await.unwrap();
+    assert!(out_b.content.contains("OTHER report"));
+    assert_eq!(approver.questions.lock().unwrap().len(), 4);
+    let out_c = run_read(&c1).await.unwrap();
+    assert!(out_c.content.contains("THIRD report"));
+    assert_eq!(
+        approver.questions.lock().unwrap().len(),
+        4,
+        "session-wide external read grant must allow other external dirs without re-prompting"
+    );
+
+    // Sensitive files and docker.sock MUST still be blocked even with session-wide external reads.
+    let c_env_err = run_read(&c_env).await.unwrap_err().to_string();
+    assert!(c_env_err.contains("sensitive file"), "env bypassed: {c_env_err}");
+    let sock_err = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "read",
+                json!({ "path": "/var/run/docker.sock" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("sock")) })),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(sock_err.contains("docker.sock"), "docker.sock bypassed: {sock_err}");
+
+    qioqio_tools::explicit_read_grants::clear_session_read_grants(&session_id);
+}
+
+#[tokio::test]
+async fn m10_test_guard_returns_recoverable_conflict_and_exempts_session_created_tests() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("tests")).unwrap();
+    std::fs::write(
+        ws.join("tests/existing.t.sol"),
+        "contract Existing {\n    function test_ok() public {\n        assertEq(1, 1);\n    }\n}\n",
+    )
+    .unwrap();
+
+    let (_log, ctx) = make_exec_ctx(ws);
+    let pctx = PluginContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.to_path_buf(),
+        work_dir: ws.to_path_buf(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(ctx.session_id.clone(), ctx.agent_id.clone(), ws.to_path_buf());
+    let m10 = SafetyGuardPlugin::default();
+
+    // 1. An `edit` with unmatched old_text on a pre-existing `.t.sol` file MUST return a
+    // recoverable `CoreError::Conflict`, NEVER a fatal `CoreError::SafetyViolation`.
+    let conflict_err = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("edit-miss"),
+                "edit",
+                json!({
+                    "path": "tests/existing.t.sol",
+                    "edits": [{ "old_text": "function nonexistent()", "new_text": "function nope()" }]
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(conflict_err, qioqio_core::CoreError::Conflict(_)),
+        "edit mismatch must be a recoverable Conflict, not SafetyViolation: {conflict_err:?}"
+    );
+    assert!(
+        !conflict_err.to_string().contains(HARNESS_POLICY_BLOCK_PREFIX),
+        "edit mismatch must not carry HARNESS_POLICY_BLOCK prefix: {conflict_err}"
+    );
+
+    // 2. Creating a brand-new `.t.sol` PoC in this session and then modifying its assertions
+    // via `edit` / `write` must NOT trigger `protect_existing_tests`.
+    let poc_rel = "pocs/asr/test/ASRLiveFork.t.sol";
+    let poc_abs = ws.join(poc_rel);
+    std::fs::create_dir_all(poc_abs.parent().unwrap()).unwrap();
+    let initial_poc = "contract ASRLiveForkTest {\n    function test_fork() public {\n        assertEq(1, 1);\n    }\n}\n";
+    let poc_abs_for_write = poc_abs.clone();
+    m10.wrap_tool_call(
+        &pctx,
+        &tctx,
+        ToolCallSpec::new(
+            ToolCallId::from_string("create-poc"),
+            "write",
+            json!({ "path": poc_rel, "content": initial_poc }),
+        ),
+        ToolCallNext::new(move |_| {
+            let p = poc_abs_for_write.clone();
+            Box::pin(async move {
+                std::fs::write(&p, initial_poc).unwrap();
+                Ok(ToolOutput::ok("wrote")
+                    .with_metadata("path", json!(p.display().to_string()))
+                    .with_metadata("created", json!(true)))
+            })
+        }),
+    )
+    .await
+    .unwrap();
+
+    let edit_ok = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("edit-poc-assert"),
+                "edit",
+                json!({
+                    "path": poc_rel,
+                    "edits": [{ "old_text": "assertEq(1, 1);", "new_text": "assertEq(2, 2);" }]
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("edited")) })),
+        )
+        .await
+        .expect("editing assertions in session-created PoC test must succeed without HITL block");
+    assert_eq!(edit_ok.content, "edited");
+
+    // 3. Pre-existing test file remains protected.
+    let pre_err = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("tamper-existing"),
+                "edit",
+                json!({
+                    "path": "tests/existing.t.sol",
+                    "edits": [{ "old_text": "        assertEq(1, 1);\n", "new_text": "" }]
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(pre_err, qioqio_core::CoreError::HookBlocked { .. }),
+        "pre-existing test file must stay protected: {pre_err:?}"
+    );
+
+    // 4. Fresh SafetyGuardPlugin (simulating session resume) with rehydrated created files
+    // also allows editing the previously created PoC test.
+    let resumed_m10 = SafetyGuardPlugin::default();
+    resumed_m10
+        .register_session_created_files(&ctx.session_id, [poc_abs.clone()])
+        .await;
+    let resumed_ok = resumed_m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("resumed-edit-poc"),
+                "write",
+                json!({ "path": poc_rel, "content": "contract ASRLiveForkTest {}\n" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("rewritten")) })),
+        )
+        .await
+        .expect("rehydrated session-created test file must stay editable after resume");
+    assert_eq!(resumed_ok.content, "rewritten");
+}

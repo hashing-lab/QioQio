@@ -216,6 +216,75 @@ impl WebResearchDesktopSettings {
     }
 }
 
+/// Per-scenario capability overrides persisted in `desktop.toml` and propagated to
+/// hosted `qioqio-harness` sessions via `QIOQIO_SCENARIO_CAPABILITIES_JSON`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScenarioCapabilityOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_shell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_workspace_write: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_external_reads: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_network: Option<bool>,
+}
+
+impl ScenarioCapabilityOverride {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.allow_shell.is_none()
+            && self.allow_workspace_write.is_none()
+            && self.allow_external_reads.is_none()
+            && self.allow_network.is_none()
+    }
+}
+
+/// Resolved effective capability booleans for a Desktop hosted scenario.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveScenarioCapabilities {
+    pub allow_shell: bool,
+    pub allow_workspace_write: bool,
+    pub allow_external_reads: bool,
+    pub allow_network: bool,
+}
+
+/// Built-in Desktop hosted defaults for each canonical scenario (mirrors `hosted_state.rs`).
+#[must_use]
+pub fn default_scenario_capabilities(scenario_id: &str) -> EffectiveScenarioCapabilities {
+    let norm = crate::domain::normalize_desktop_scenario_id(scenario_id);
+    match norm.as_str() {
+        "cyber" | "code-audit" => EffectiveScenarioCapabilities {
+            allow_shell: true,
+            allow_workspace_write: true,
+            allow_external_reads: true,
+            allow_network: true,
+        },
+        "general-collab-proposal" => EffectiveScenarioCapabilities {
+            allow_shell: false,
+            allow_workspace_write: false,
+            allow_external_reads: false,
+            allow_network: true,
+        },
+        _ => EffectiveScenarioCapabilities {
+            allow_shell: true,
+            allow_workspace_write: true,
+            allow_external_reads: false,
+            allow_network: true,
+        },
+    }
+}
+
+/// Individual capability toggle field on a scenario configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenarioCapabilityKind {
+    Shell,
+    WorkspaceWrite,
+    ExternalReads,
+    Network,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -266,6 +335,9 @@ pub struct DesktopConfig {
     /// Global per-module option overrides (`"<module_id>.<toml_key>" -> bool`).
     #[serde(default)]
     pub module_option_overrides: BTreeMap<String, bool>,
+    /// Per-scenario capability overrides (`scenario_id -> ScenarioCapabilityOverride`).
+    #[serde(default)]
+    pub scenario_capabilities: BTreeMap<String, ScenarioCapabilityOverride>,
     pub mock_stream_delay_ms: u64,
     pub mock_network_latency_ms: u64,
     pub default_preset: PresetId,
@@ -381,6 +453,7 @@ impl Default for DesktopConfig {
             adaptive_plugin_routing: false,
             module_overrides: BTreeMap::new(),
             module_option_overrides: BTreeMap::new(),
+            scenario_capabilities: BTreeMap::new(),
             mock_stream_delay_ms: 45,
             mock_network_latency_ms: 120,
             default_preset: PresetId::IdleWorkspace,
@@ -403,6 +476,84 @@ impl Default for DesktopConfig {
 }
 
 impl DesktopConfig {
+    /// Resolves effective capabilities for `scenario_id` after applying saved overrides.
+    #[must_use]
+    pub fn effective_scenario_capabilities(&self, scenario_id: &str) -> EffectiveScenarioCapabilities {
+        let norm = crate::domain::normalize_desktop_scenario_id(scenario_id);
+        let mut eff = default_scenario_capabilities(&norm);
+        if let Some(ov) = self.scenario_capabilities.get(&norm) {
+            if let Some(v) = ov.allow_shell {
+                eff.allow_shell = v;
+            }
+            if let Some(v) = ov.allow_workspace_write {
+                eff.allow_workspace_write = v;
+            }
+            if let Some(v) = ov.allow_external_reads {
+                eff.allow_external_reads = v;
+            }
+            if let Some(v) = ov.allow_network {
+                eff.allow_network = v;
+            }
+        }
+        eff
+    }
+
+    #[must_use]
+    pub fn has_scenario_capability_override(&self, scenario_id: &str) -> bool {
+        let norm = crate::domain::normalize_desktop_scenario_id(scenario_id);
+        self.scenario_capabilities
+            .get(&norm)
+            .is_some_and(|ov| !ov.is_empty())
+    }
+
+    pub fn set_scenario_capability(
+        &mut self,
+        scenario_id: &str,
+        kind: ScenarioCapabilityKind,
+        enabled: bool,
+    ) {
+        let norm = crate::domain::normalize_desktop_scenario_id(scenario_id);
+        let defaults = default_scenario_capabilities(&norm);
+        let entry = self.scenario_capabilities.entry(norm.clone()).or_default();
+        match kind {
+            ScenarioCapabilityKind::Shell => {
+                entry.allow_shell = (enabled != defaults.allow_shell).then_some(enabled);
+            }
+            ScenarioCapabilityKind::WorkspaceWrite => {
+                entry.allow_workspace_write =
+                    (enabled != defaults.allow_workspace_write).then_some(enabled);
+            }
+            ScenarioCapabilityKind::ExternalReads => {
+                entry.allow_external_reads =
+                    (enabled != defaults.allow_external_reads).then_some(enabled);
+            }
+            ScenarioCapabilityKind::Network => {
+                entry.allow_network = (enabled != defaults.allow_network).then_some(enabled);
+            }
+        }
+        if entry.is_empty() {
+            self.scenario_capabilities.remove(&norm);
+        }
+    }
+
+    pub fn reset_scenario_capabilities(&mut self, scenario_id: &str) {
+        let norm = crate::domain::normalize_desktop_scenario_id(scenario_id);
+        self.scenario_capabilities.remove(&norm);
+    }
+
+    #[must_use]
+    pub fn scenario_capabilities_env_json(&self) -> Option<String> {
+        let active: BTreeMap<&String, &ScenarioCapabilityOverride> = self
+            .scenario_capabilities
+            .iter()
+            .filter(|(_, ov)| !ov.is_empty())
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&active).ok()
+    }
+
     /// Resolves the shared QioQio home directory (`$QIOQIO_HOME`, else `$HOME/.qioqio`).
     #[must_use]
     pub fn qioqio_home_dir() -> PathBuf {

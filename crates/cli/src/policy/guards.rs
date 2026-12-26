@@ -350,7 +350,11 @@ pub(crate) fn policy_path_within_writable(
         }
     }
     let resolved = policy_canonicalize_nearest(&cur);
-    resolved.starts_with(effective_root) && resolved_writable.iter().any(|wp| resolved.starts_with(wp))
+    resolved_writable.iter().any(|wp| {
+        let wp_canon = policy_canonicalize_nearest(wp);
+        resolved.starts_with(&wp_canon)
+            && (resolved.starts_with(effective_root) || !wp_canon.starts_with(effective_root))
+    })
 }
 
 fn clean_policy_diff_header_path(raw: &str, strip_prefix: usize) -> Option<String> {

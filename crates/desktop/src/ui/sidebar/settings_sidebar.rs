@@ -61,7 +61,7 @@ const RUNTIME_ITEMS: &[SettingsNavEntry] = &[
     SettingsNavEntry {
         tab: SettingsTab::Gateway,
         icon: LucideIcon::Shield,
-        keywords: "security approval policy sandbox hitl 安全 审批 权限 沙箱",
+        keywords: "security approval policy sandbox hitl scenario scenarios cyber shell read write network permissions 安全 审批 权限 沙箱 场景 安全研究 终端 写入 读取 联网",
     },
     SettingsNavEntry {
         tab: SettingsTab::Models,
