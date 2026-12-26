@@ -620,6 +620,12 @@ impl AppState {
                             (active_backend, None, route.model_id, eff, route.extra_env)
                         };
                     extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
+                    if !extra_env.iter().any(|(k, _)| k == "QIOQIO_LANG") {
+                        extra_env.push((
+                            "QIOQIO_LANG".to_owned(),
+                            self.store.active_locale().tag().to_owned(),
+                        ));
+                    }
                     let session_dir = self.store.thread_session_dir(&thread_id);
                     if let Some(proj) = target_project.as_ref() {
                         extra_env.push((

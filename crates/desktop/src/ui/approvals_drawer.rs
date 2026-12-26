@@ -275,13 +275,17 @@ pub fn render_approvals_drawer(
                             .when(
                                 !reason.trim().is_empty() && reason.trim() != target.trim(),
                                 |card| {
+                                    let localized = crate::ui::messages_timeline::cards::localize_approval_reason(
+                                        &reason, locale,
+                                    );
                                     card.child(
                                         div()
                                             .w_full()
                                             .min_w_0()
                                             .text_size(palette.fs(11.5))
+                                            .line_height(gpui_kit::relative(1.45))
                                             .text_color(palette.text_muted)
-                                            .child(reason),
+                                            .child(localized),
                                     )
                                 },
                             )

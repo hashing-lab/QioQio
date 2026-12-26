@@ -603,6 +603,13 @@ impl AppState {
             .materialize_thread_module_overlay(&thread_id)
             .into_iter()
             .collect();
+        let mut extra_env = self.store.live_turn_env_overrides.clone();
+        if !extra_env.iter().any(|(k, _)| k == "QIOQIO_LANG") {
+            extra_env.push((
+                "QIOQIO_LANG".to_owned(),
+                self.store.active_locale().tag().to_owned(),
+            ));
+        }
         let req = LiveTurnRequest {
             harness_bin,
             workdir,
@@ -618,7 +625,7 @@ impl AppState {
             profile_overlays,
             mock_script: None,
             adaptive_plugins: false,
-            extra_env: self.store.live_turn_env_overrides.clone(),
+            extra_env,
         };
         let (handle, mut events) =
             spawn_local_harness_action(&self.store.runtime, req, mode, action);

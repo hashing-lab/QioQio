@@ -1,5 +1,36 @@
 use super::*;
 
+pub(crate) fn localize_approval_reason(reason: &str, locale: Locale) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("Read access outside workspace:") {
+        return match locale {
+            Locale::ZhCn => {
+                "请求只读访问工作区外路径，请确认是否允许（可选择仅允许本次、本会话允许此目录，或当前会话永远允许读取）。"
+                    .to_owned()
+            }
+            Locale::EnUs => {
+                "Requests read-only access outside the workspace. Allow once, allow this directory for this session, or always allow external reads for this session."
+                    .to_owned()
+            }
+        };
+    }
+    if locale == Locale::ZhCn {
+        if let Some(rest) = trimmed.strip_prefix("Sandbox HIGH-RISK escalation:") {
+            return format!("沙箱高风险提权确认：{rest}");
+        }
+        if let Some(rest) = trimmed.strip_prefix("Sandbox guard escalation:") {
+            return format!("沙箱边界确认：{rest}");
+        }
+        if trimmed.starts_with("SECOND CONFIRMATION") {
+            return format!("二次确认（高风险授权）：{trimmed}");
+        }
+    }
+    trimmed.to_owned()
+}
+
 fn compact_one_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -34,9 +65,10 @@ fn render_resolved_approval_row(
         palette.text_secondary
     };
 
+    let localized_reason = localize_approval_reason(reason, locale);
     let target_trim = target.trim();
     let preview_trim = preview.trim();
-    let reason_trim = reason.trim();
+    let reason_trim = localized_reason.trim();
     let has_target = !target_trim.is_empty();
     let has_preview = !preview_trim.is_empty() && preview_trim != target_trim;
     let has_reason = !reason_trim.is_empty() && reason_trim != target_trim;
@@ -204,14 +236,146 @@ fn render_resolved_approval_row(
                                 .w_full()
                                 .min_w_0()
                                 .text_size(palette.fonts.micro)
+                                .line_height(gpui_kit::relative(1.45))
                                 .text_color(palette.text_muted)
-                                .child(reason.to_string()),
+                                .child(localized_reason.clone()),
                         )
                     }),
             )
         })
         .test_support()
         .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui::messages_timeline) fn render_approval_card_footer(
+    app_state: &Entity<AppState>,
+    id: &str,
+    tier: ApprovalTier,
+    allow_session: bool,
+    allow_session_all: bool,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> gpui_kit::Div {
+    let is_high = tier == ApprovalTier::HighRisk;
+    let id_once = id.to_string();
+    let id_sess = id.to_string();
+    let id_sess_all = id.to_string();
+    let id_deny = id.to_string();
+    let st_once = app_state.clone();
+    let st_sess = app_state.clone();
+    let st_sess_all = app_state.clone();
+    let st_deny = app_state.clone();
+
+    interaction_footer()
+        .child(if is_high {
+            action_button(
+                ElementId::Name(format!("appr-deny-{id}").into()),
+                tr(locale, "Deny (Safe default)", "拒绝（安全默认）"),
+                ControlTone::Secondary,
+                ControlSize::Compact,
+                palette,
+            )
+            .on_click(move |_, _, cx| {
+                let cid = id_deny.clone();
+                st_deny.update(cx, |s, cx| {
+                    s.store.resolve_approval(&cid, ApprovalDecision::Deny);
+                    cx.notify();
+                });
+            })
+        } else {
+            action_button(
+                ElementId::Name(format!("appr-deny-{id}").into()),
+                tr(locale, "Deny", "拒绝"),
+                ControlTone::Secondary,
+                ControlSize::Compact,
+                palette,
+            )
+            .on_click(move |_, _, cx| {
+                let cid = id_deny.clone();
+                st_deny.update(cx, |s, cx| {
+                    s.store.resolve_approval(&cid, ApprovalDecision::Deny);
+                    cx.notify();
+                });
+            })
+        })
+        .child(if is_high {
+            action_button(
+                ElementId::Name(format!("appr-once-{id}").into()),
+                tr(locale, "Confirm High-Risk Allow", "确认允许高风险操作"),
+                ControlTone::Danger,
+                ControlSize::Compact,
+                palette,
+            )
+            .on_click(move |_, _, cx| {
+                let cid = id_once.clone();
+                st_once.update(cx, |s, cx| {
+                    s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
+                    cx.notify();
+                });
+            })
+        } else {
+            action_button(
+                ElementId::Name(format!("appr-once-{id}").into()),
+                tr(locale, "Allow Once", "仅允许本次"),
+                ControlTone::Primary,
+                ControlSize::Compact,
+                palette,
+            )
+            .on_click(move |_, _, cx| {
+                let cid = id_once.clone();
+                st_once.update(cx, |s, cx| {
+                    s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
+                    cx.notify();
+                });
+            })
+        })
+        .when(!is_high && allow_session, |row| {
+            row.child(
+                action_button(
+                    ElementId::Name(format!("appr-sess-{id}").into()),
+                    if allow_session_all {
+                        tr(locale, "Allow Dir (Session)", "本会话允许此目录")
+                    } else {
+                        tr(locale, "Allow for Session", "本会话均允许")
+                    },
+                    ControlTone::Secondary,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .on_click(move |_, _, cx| {
+                    let cid = id_sess.clone();
+                    st_sess.update(cx, |s, cx| {
+                        s.store
+                            .resolve_approval(&cid, ApprovalDecision::AllowSession);
+                        cx.notify();
+                    });
+                }),
+            )
+        })
+        .when(!is_high && allow_session_all, |row| {
+            row.child(
+                action_button(
+                    ElementId::Name(format!("appr-sess-all-{id}").into()),
+                    tr(
+                        locale,
+                        "Always Allow Reads (Session)",
+                        "当前会话永远允许读取",
+                    ),
+                    ControlTone::Secondary,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .on_click(move |_, _, cx| {
+                    let cid = id_sess_all.clone();
+                    st_sess_all.update(cx, |s, cx| {
+                        s.store
+                            .resolve_approval(&cid, ApprovalDecision::AllowSessionAll);
+                        cx.notify();
+                    });
+                }),
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,21 +405,13 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
 
     let is_high = tier == ApprovalTier::HighRisk;
     let is_external_read = reason.starts_with("Read access outside workspace:");
+    let localized_reason = localize_approval_reason(reason, locale);
     let accent = if is_high { palette.danger } else { palette.warning };
     let soft = if is_high {
         palette.danger_soft
     } else {
         palette.warning_soft
     };
-
-    let id_once = id.to_string();
-    let id_sess = id.to_string();
-    let id_sess_all = id.to_string();
-    let id_deny = id.to_string();
-    let st_once = app_state.clone();
-    let st_sess = app_state.clone();
-    let st_sess_all = app_state.clone();
-    let st_deny = app_state.clone();
 
     let surface = if docked {
         interaction_body()
@@ -266,10 +422,17 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
     surface
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
@@ -306,6 +469,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_1p5()
                                 .py(px(1.0))
                                 .rounded_sm()
@@ -319,6 +483,8 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                 .when_some(resolution, |this, dec| {
                     this.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -343,6 +509,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                     .border_color(palette.border_subtle)
                     .font_family(palette.mono_font_family)
                     .text_size(palette.fonts.xs)
+                    .line_height(gpui_kit::relative(1.45))
                     .text_color(palette.text_primary)
                     .child(target.to_string())
                     .test_support(),
@@ -356,132 +523,36 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                         .w_full()
                         .min_w_0()
                         .text_size(palette.fonts.xs)
+                        .line_height(gpui_kit::relative(1.45))
                         .text_color(palette.text_secondary)
                         .child(preview.to_string()),
                 )
             },
         )
         .when(
-            !reason.trim().is_empty() && reason.trim() != target.trim(),
+            !localized_reason.trim().is_empty() && localized_reason.trim() != target.trim(),
             |card| {
                 card.child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(palette.fonts.micro)
+                        .text_size(palette.fonts.xs)
+                        .line_height(gpui_kit::relative(1.45))
                         .text_color(palette.text_muted)
-                        .child(reason.to_string()),
+                        .child(localized_reason),
                 )
             },
         )
-        .when(resolution.is_none(), |this| {
-            this.child(
-                interaction_footer()
-                    .child(if is_high {
-                        action_button(
-                            ElementId::Name(format!("appr-deny-{id}").into()),
-                            tr(locale, "Deny (Safe default)", "拒绝（安全默认）"),
-                            ControlTone::Secondary,
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let cid = id_deny.clone();
-                            st_deny.update(cx, |s, cx| {
-                                s.store.resolve_approval(&cid, ApprovalDecision::Deny);
-                                cx.notify();
-                            });
-                        })
-                    } else {
-                        action_button(
-                            ElementId::Name(format!("appr-deny-{id}").into()),
-                            tr(locale, "Deny", "拒绝"),
-                            ControlTone::Secondary,
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let cid = id_deny.clone();
-                            st_deny.update(cx, |s, cx| {
-                                s.store.resolve_approval(&cid, ApprovalDecision::Deny);
-                                cx.notify();
-                            });
-                        })
-                    })
-                    .child(if is_high {
-                        action_button(
-                            ElementId::Name(format!("appr-once-{id}").into()),
-                            tr(locale, "Confirm High-Risk Allow", "确认允许高风险操作"),
-                            ControlTone::Danger,
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let cid = id_once.clone();
-                            st_once.update(cx, |s, cx| {
-                                s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
-                                cx.notify();
-                            });
-                        })
-                    } else {
-                        action_button(
-                            ElementId::Name(format!("appr-once-{id}").into()),
-                            tr(locale, "Allow Once", "仅允许本次"),
-                            ControlTone::Primary,
-                            ControlSize::Compact,
-                            palette,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let cid = id_once.clone();
-                            st_once.update(cx, |s, cx| {
-                                s.store.resolve_approval(&cid, ApprovalDecision::AllowOnce);
-                                cx.notify();
-                            });
-                        })
-                    })
-                    .when(!is_high && allow_session, |row| {
-                        row.child(
-                            action_button(
-                                ElementId::Name(format!("appr-sess-{id}").into()),
-                                if allow_session_all {
-                                    tr(locale, "Allow Dir (Session)", "本会话允许此目录")
-                                } else {
-                                    tr(locale, "Allow for Session", "本会话均允许")
-                                },
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                let cid = id_sess.clone();
-                                st_sess.update(cx, |s, cx| {
-                                    s.store
-                                        .resolve_approval(&cid, ApprovalDecision::AllowSession);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                    })
-                    .when(!is_high && allow_session_all, |row| {
-                        row.child(
-                            action_button(
-                                ElementId::Name(format!("appr-sess-all-{id}").into()),
-                                tr(locale, "Always Allow Reads (Session)", "当前会话永远允许读取"),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                let cid = id_sess_all.clone();
-                                st_sess_all.update(cx, |s, cx| {
-                                    s.store
-                                        .resolve_approval(&cid, ApprovalDecision::AllowSessionAll);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                    }),
-            )
+        .when(resolution.is_none() && !docked, |this| {
+            this.child(render_approval_card_footer(
+                app_state,
+                id,
+                tier,
+                allow_session,
+                allow_session_all,
+                palette,
+                locale,
+            ))
         })
         .into_any_element()
 }

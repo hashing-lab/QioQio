@@ -232,6 +232,30 @@ async fn spawn_controller_with_role_llms(
     if is_resumed {
         validate_event_log_integrity(event_log.as_ref(), &log_path).await?;
     }
+    let explicit_lang = std::env::var("QIOQIO_LANG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| user_aux.language.clone().filter(|s| !s.trim().is_empty()));
+    if let Some(raw_lang) = explicit_lang
+        && let Some(locale) = crate::i18n::Locale::parse(&raw_lang)
+    {
+        let directive = match locale {
+            crate::i18n::Locale::ZhCn => {
+                "Language preference: respond to the user and phrase any `ask_user` questions and options in Simplified Chinese (简体中文), matching the user's language unless they explicitly request another language."
+            }
+            crate::i18n::Locale::EnUs => {
+                "Language preference: respond to the user and phrase any `ask_user` questions and options in English, matching the user's language unless they explicitly request another language."
+            }
+        };
+        if !profile
+            .safety
+            .pinned_constraints
+            .iter()
+            .any(|c| c.starts_with("Language preference:"))
+        {
+            profile.safety.pinned_constraints.push(directive.to_owned());
+        }
+    }
     let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         session_id.clone(),
         Arc::clone(&event_log),

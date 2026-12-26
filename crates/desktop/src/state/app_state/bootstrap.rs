@@ -441,6 +441,7 @@ impl DesktopStore {
             file_tree_expanded_dirs: std::collections::HashSet::new(),
             file_tree_focus_dir: None,
             expanded_resolved_approvals: std::collections::HashSet::new(),
+            expanded_submitted_ask_users: std::collections::HashSet::new(),
             session_changes_collapsed: std::collections::HashSet::new(),
             file_tree_preview_path: None,
             file_tree_preview_content: None,

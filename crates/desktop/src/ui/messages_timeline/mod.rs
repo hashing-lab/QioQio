@@ -43,7 +43,7 @@ use crate::ui::summary_panel::{
     compute_summary_layout, render_thread_summary_overlay, timeline_has_turn_action,
 };
 
-mod cards;
+pub(crate) mod cards;
 pub(crate) use cards::render_pending_dock;
 pub(crate) mod code_block;
 mod file_changes_card;
@@ -461,6 +461,7 @@ pub fn render_messages_timeline(
         locale,
         active_thread_id,
         expanded_resolved_approvals,
+        expanded_submitted_ask_users,
         session_changes_collapsed,
         active_diffs,
         workspace_files,
@@ -486,6 +487,7 @@ pub fn render_messages_timeline(
         let locale = store.active_locale();
         let active_thread_id = store.active_thread_id.clone();
         let expanded_resolved_approvals = store.expanded_resolved_approvals.clone();
+        let expanded_submitted_ask_users = store.expanded_submitted_ask_users.clone();
         let session_changes_collapsed = active_thread_id
             .as_deref()
             .is_some_and(|tid| store.session_changes_collapsed.contains(tid));
@@ -529,6 +531,7 @@ pub fn render_messages_timeline(
             locale,
             active_thread_id,
             expanded_resolved_approvals,
+            expanded_submitted_ask_users,
             session_changes_collapsed,
             active_diffs,
             workspace_files,
@@ -942,6 +945,7 @@ pub fn render_messages_timeline(
                             report_cta_turn_id.as_deref(),
                             final_completed_assistant_id.as_deref(),
                             &expanded_resolved_approvals,
+                            &expanded_submitted_ask_users,
                             Some(&search_ctx),
                             &highlighter,
                             palette,
@@ -1427,6 +1431,7 @@ fn render_timeline_item(
     report_cta_turn_id: Option<&str>,
     session_changes_turn_id: Option<&str>,
     expanded_resolved_approvals: &std::collections::HashSet<String>,
+    expanded_submitted_ask_users: &std::collections::HashSet<String>,
     search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
@@ -1628,6 +1633,7 @@ fn render_timeline_item(
             question,
             options,
             selected_ids,
+            multi_select,
             submitted,
             participant,
             ..
@@ -1637,12 +1643,13 @@ fn render_timeline_item(
             &question,
             &options,
             &selected_ids,
+            multi_select,
             submitted,
             participant.as_ref(),
+            expanded_submitted_ask_users.contains(&id),
             palette,
             locale,
-        )
-        .into_any_element(),
+        ),
         TimelineItem::ProposedPlanCard {
             id,
             title,

@@ -493,6 +493,91 @@ fn qa_timeline_askuser_options_and_submit(cx: &mut gpui_kit::TestAppContext) {
     });
     assert_eq!(submitted, Some(true), "submit must mark the card answered");
     ui.assert_absent(cx, eid(format!("ask-submit-{id}")));
+    // Submitted AskUserCard must collapse into a compact 1-line expandable row (<= 48px).
+    let b_collapsed = ui.bounds(cx, eid(format!("ask-submitted-{id}")));
+    assert!(
+        f32::from(b_collapsed.size.height) <= 48.0,
+        "submitted AskUserCard should collapse to a compact row, got h={:.1}",
+        f32::from(b_collapsed.size.height),
+    );
+    ui.assert_absent(cx, eid(format!("ask-question-{id}")));
+    ui.click(cx, eid(format!("ask-submitted-toggle-{id}")));
+    ui.render(cx);
+    assert!(
+        ui.exists(cx, eid(format!("ask-question-{id}"))),
+        "clicking collapsed answered row must expand full question and options"
+    );
+    ui.click(cx, eid(format!("ask-submitted-toggle-{id}")));
+    ui.render(cx);
+    ui.assert_absent(cx, eid(format!("ask-question-{id}")));
+
+    // Long-question AskUserCard in pending-dock: must wrap within dock width (no right overflow),
+    // render compact option rows (no blank description line), and keep Submit fully unclipped.
+    let long_id = "ask-long-overflow-check".to_owned();
+    ui.store_update(cx, |s| {
+        if let Some(tid) = s.active_thread_id.clone() {
+            s.timelines.entry(tid).or_default().push(TimelineItem::AskUserCard {
+                id: long_id.clone(),
+                question: "Both reads of /data/evm-bridge-audit/reports/kinto.md and /data/evm-bridge-audit/reports/wave4a_verification.md were blocked by the harness sandbox guardrail (path escapes allowed workspace scope). How would you like to proceed?".to_owned(),
+                options: vec![
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "0".into(),
+                        label: "Copy the two report files into the workspace, then I'll read them in-scope".into(),
+                        description: String::new(),
+                    },
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "1".into(),
+                        label: "Operator grants read scope for /data/evm-bridge-audit/reports/".into(),
+                        description: String::new(),
+                    },
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "2".into(),
+                        label: "I'll paste the KINTO-H01 section directly in chat".into(),
+                        description: String::new(),
+                    },
+                    qioqio_desktop::domain::QuestionOption {
+                        id: "3".into(),
+                        label: "Proceed using only the in-scope audit_0xEE030... (ButterRouterV3) material instead".into(),
+                        description: String::new(),
+                    },
+                ],
+                multi_select: false,
+                selected_ids: vec!["0".into()],
+                custom_note: String::new(),
+                submitted: false,
+                participant: None,
+            });
+        }
+    });
+    ui.render(cx);
+    let b_dock = ui.bounds(cx, "pending-dock");
+    let b_q = ui.bounds(cx, eid(format!("ask-question-{long_id}")));
+    let b_opt0 = ui.bounds(cx, eid(format!("ask-{long_id}-0")));
+    let b_opt2 = ui.bounds(cx, eid(format!("ask-{long_id}-2")));
+    let b_sub = ui.bounds(cx, eid(format!("ask-submit-{long_id}")));
+    assert!(
+        f32::from(b_q.right()) <= f32::from(b_dock.right()) - 4.0,
+        "AskUser question overflowed pending-dock right edge: q_right={:.1} dock_right={:.1}",
+        f32::from(b_q.right()),
+        f32::from(b_dock.right()),
+    );
+    assert!(
+        f32::from(b_opt0.right()) <= f32::from(b_dock.right()) - 4.0,
+        "AskUser option row overflowed pending-dock right edge: opt_right={:.1} dock_right={:.1}",
+        f32::from(b_opt0.right()),
+        f32::from(b_dock.right()),
+    );
+    assert!(
+        f32::from(b_opt2.size.height) <= 44.0,
+        "Single-line option with empty description must stay compact (no dead gap): h={:.1}",
+        f32::from(b_opt2.size.height),
+    );
+    assert!(
+        f32::from(b_sub.bottom()) <= f32::from(b_dock.bottom()) - 4.0,
+        "Submit button clipped at pending-dock bottom: sub_bottom={:.1} dock_bottom={:.1}",
+        f32::from(b_sub.bottom()),
+        f32::from(b_dock.bottom()),
+    );
     qa.pass();
 }
 

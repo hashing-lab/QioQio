@@ -276,7 +276,7 @@ impl Tool for AskUserTool {
         s.insert("required".to_owned(), json!(["question"]));
         ToolSpec::new(
             "ask_user",
-            "Requests interactive clarification or confirmation from the human operator via HitlApprover.",
+            "Requests interactive clarification or confirmation from the human operator via HitlApprover. Write 'question' and every entry in 'options' in the user's preferred language (matching the user's messages and UI locale).",
             s,
         )
         .with_read_only(true)

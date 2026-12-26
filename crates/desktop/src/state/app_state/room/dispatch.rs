@@ -397,6 +397,12 @@ impl DesktopStore {
 
     fn collect_room_host_extra_env(&self, thread_id: &str) -> Vec<(String, String)> {
         let mut extra_env = self.live_turn_env_overrides.clone();
+        if !extra_env.iter().any(|(k, _)| k == "QIOQIO_LANG") {
+            extra_env.push((
+                "QIOQIO_LANG".to_owned(),
+                self.active_locale().tag().to_owned(),
+            ));
+        }
         if let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) {
             // Only Native members route through loopback Gateway proxy env vars.
             // Antigravity members strictly run official local `agy acp`.

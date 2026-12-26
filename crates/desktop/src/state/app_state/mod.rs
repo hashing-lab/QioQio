@@ -717,6 +717,7 @@ pub struct DesktopStore {
     pub file_tree_expanded_dirs: std::collections::HashSet<String>,
     pub file_tree_focus_dir: Option<String>,
     pub expanded_resolved_approvals: std::collections::HashSet<String>,
+    pub expanded_submitted_ask_users: std::collections::HashSet<String>,
     pub session_changes_collapsed: std::collections::HashSet<ThreadId>,
     pub file_tree_preview_path: Option<String>,
     pub file_tree_preview_content: Option<String>,
