@@ -4273,3 +4273,88 @@ fn capture_overview_panel_parity() {
         h.capture_png(&out_dir.join(format!("overview_parity_{suffix}.png")));
     }
 }
+
+/// Captures Light + Midnight screenshots of file preview auto-scrolled to and highlighting
+/// a targeted line range (`SwapCall.sol:148-153`) with full-width band, left accent bar,
+/// highlighted gutter numbers, and toolbar `L148-153` jump badge.
+#[test]
+#[ignore]
+fn capture_file_preview_line_highlight() {
+    use qioqio_desktop::domain::TimelineItem;
+    use qioqio_desktop::infra::service::AgentBackend;
+
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-linehl-shots".into()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let tmp_ws = tempfile::tempdir().expect("temp ws");
+    let src_dir = tmp_ws.path().join("audit_0xEE030/src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let mut lines = Vec::with_capacity(210);
+    lines.push("// SPDX-License-Identifier: UNLICENSED".to_owned());
+    lines.push("pragma solidity 0.8.20;".to_owned());
+    lines.push("abstract contract SwapCall {".to_owned());
+    for i in 4..=210 {
+        match i {
+            147 => lines.push("    function _patchCalldata(bytes memory callPayload, uint256 offset, uint256 _amount) internal pure {".to_owned()),
+            148 => lines.push("        if (offset > 35) {".to_owned()),
+            149 => lines.push("            // 32 length + 4 funcSig — missing upper bound check against callPayload.length!".to_owned()),
+            150 => lines.push("            assembly {".to_owned()),
+            151 => lines.push("                mstore(add(callPayload, offset), _amount)".to_owned()),
+            152 => lines.push("            }".to_owned()),
+            153 => lines.push("        }".to_owned()),
+            154 => lines.push("    }".to_owned()),
+            _ => lines.push(format!("    uint256 internal constant CHECK_{i} = {i};")),
+        }
+    }
+    std::fs::write(src_dir.join("SwapCall.sol"), lines.join("\n")).unwrap();
+
+    let viewport = gpui_kit::size(px(1440.0), px(900.0));
+    for (theme, suffix) in [
+        (ThemePreference::Light, "light"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        let root_str = tmp_ws.path().to_string_lossy().into_owned();
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Hidden;
+            let tid = s.active_thread_id.clone().unwrap();
+            let pid = s.active_thread().unwrap().project_id.clone();
+            if let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid) {
+                proj.root_path = root_str.clone();
+            }
+            s.timelines.insert(
+                tid,
+                vec![TimelineItem::AssistantTurn {
+                    id: "hl-a1".into(),
+                    model_id: "gemini-neon".into(),
+                    agent_backend: Some(AgentBackend::AcpAntigravity),
+                    participant: None,
+                    task_worktree_id: None,
+                    thinking: None,
+                    work_log: vec![],
+                    work_log_collapsed: true,
+                    markdown: String::new(),
+                    segments: vec![qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-1".into(),
+                        text: "## C-01 严重 — 无上界 `offset` 的 `mstore`\n\n定位 `audit_0xEE030/src/SwapCall.sol:148-153`：点击可直接跳转并高亮 148–153 行。".into(),
+                    }],
+                    is_streaming: false,
+                    duration_ms: 1200,
+                    tokens_in: 600,
+                    tokens_out: 240,
+                    cached_tokens: 0,
+                    cost_usd: 0.0,
+                }],
+            );
+            s.open_file_tree_preview_with_lines("audit_0xEE030/src/SwapCall.sol", &[148..=153]);
+        });
+        h.settle_frames();
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("line_highlight_{suffix}.png")));
+    }
+}

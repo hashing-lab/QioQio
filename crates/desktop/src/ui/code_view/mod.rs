@@ -9,7 +9,8 @@ pub mod json_tree;
 pub mod json_viewer;
 
 pub use code_block::{
-    render_code_card_with_header, render_selectable_code_body, render_selectable_code_body_compact,
+    CodeLineHighlight, render_code_card_with_header, render_selectable_code_body,
+    render_selectable_code_body_compact, render_selectable_code_body_with_highlight,
     render_selectable_terminal_text, render_treesitter_code_card,
 };
 pub use json_tree::{format_collapsed_preview, json_path_child, try_parse_json_structure};

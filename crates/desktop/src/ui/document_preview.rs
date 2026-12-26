@@ -14,7 +14,7 @@ use gpui_kit::{
 use std::sync::Arc;
 
 use super::controls::{ControlSize, SegmentedOption, segmented_control};
-use super::messages_timeline::render_selectable_code_body;
+use super::messages_timeline::{CodeLineHighlight, render_selectable_code_body_with_highlight};
 use crate::domain::ThreadId;
 use crate::state::AppState;
 use crate::i18n::{Locale, tr};
@@ -86,6 +86,69 @@ impl RenderOnce for DocumentPreview {
         let rendered_scroll = dock_mode.as_ref().and_then(|tab| {
             tab.app.read(cx).store.dock_file_rendered_scroll(&tab.path)
         });
+        let highlight_ranges = dock_mode
+            .as_ref()
+            .map(|tab| tab.app.read(cx).store.dock_file_highlight_lines(&tab.path))
+            .unwrap_or_default();
+        let scroll_target = dock_mode
+            .as_ref()
+            .and_then(|tab| tab.app.read(cx).store.dock_file_scroll_target(&tab.path));
+        let applied_scroll_gen =
+            window.use_keyed_state((document.clone(), "jump-gen"), cx, |_, _| 0u64);
+        let line_badge_label = format_highlight_line_ranges(&highlight_ranges);
+        let line_badge = if !rendered
+            && let Some(label) = line_badge_label
+            && let Some(tab) = dock_mode.as_ref()
+        {
+            let app_jump = tab.app.clone();
+            let thread_jump = tab.thread.clone();
+            let path_jump = tab.path.clone();
+            let accent = palette.markdown_link_fg();
+            let badge_tip = tr(
+                locale,
+                "Jump to highlighted lines",
+                "定位到高亮行",
+            );
+            Some(
+                h_flex()
+                    .id(id("line-badge"))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(accent.opacity(if palette.is_dark { 0.18 } else { 0.12 }))
+                    .border_1()
+                    .border_color(accent.opacity(0.35))
+                    .hover(move |s| {
+                        s.bg(accent.opacity(if palette.is_dark { 0.26 } else { 0.18 }))
+                    })
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(badge_tip).build(window, cx)
+                    })
+                    .on_click(move |_, window, cx| {
+                        app_jump.update(cx, |app, cx| {
+                            if app.store.active_thread_id == thread_jump {
+                                app.store.trigger_dock_file_scroll_to_highlight(&path_jump);
+                                cx.notify();
+                            }
+                        });
+                        window.refresh();
+                    })
+                    .child(
+                        div()
+                            .font_family(palette.mono_font_family)
+                            .text_size(palette.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(accent)
+                            .child(label),
+                    )
+                    .test_support()
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let mut panel = v_flex()
             .w_full()
             .min_w_0()
@@ -136,7 +199,7 @@ impl RenderOnce for DocumentPreview {
         } else {
             None
         };
-        if selector.is_some() || actions.is_some() {
+        if selector.is_some() || actions.is_some() || line_badge.is_some() {
             let detail = if rendered && html {
                 tr(locale, "Static HTML", "静态 HTML").to_owned()
             } else if selector.is_none() {
@@ -154,10 +217,11 @@ impl RenderOnce for DocumentPreview {
             } else {
                 String::new()
             };
-            panel = panel.child(preview_toolbar(
+            panel = panel.child(preview_toolbar_with_badge(
                 id("toolbar"),
                 selector,
                 detail,
+                line_badge,
                 actions,
                 &palette,
             ));
@@ -226,15 +290,34 @@ impl RenderOnce for DocumentPreview {
             }
         } else {
             // Soft-wrap source lines inside the preview viewport so narrow dock panels never clip
-            // long statements while `WrappedCodeWithGutter` keeps real file line numbers aligned.
+            // long statements while `WrappedCodeWithGutter` keeps real file line numbers aligned,
+            // highlights targeted line ranges, and auto-scrolls on link jump.
             let key = format!("{surface}-preview");
+            let highlight = (!highlight_ranges.is_empty()).then(|| {
+                let accent = palette.markdown_link_fg();
+                CodeLineHighlight {
+                    ranges: highlight_ranges,
+                    scroll_target,
+                    scroll_handle: Some(source_scroll.clone()),
+                    applied_scroll_gen: Some(applied_scroll_gen),
+                    bg: accent.opacity(if palette.code_theme.is_dark { 0.18 } else { 0.12 }),
+                    accent_bar: accent,
+                    line_number_fg: accent,
+                }
+            });
             let wrapped = v_flex()
                 .id(id("source-body"))
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
                 .p_3()
-                .child(render_selectable_code_body(&key, &ext, &content, &palette))
+                .child(render_selectable_code_body_with_highlight(
+                    &key,
+                    &ext,
+                    &content,
+                    highlight,
+                    &palette,
+                ))
                 .test_support();
             v_flex()
                 .relative()
@@ -303,12 +386,40 @@ impl RenderOnce for DocumentPreview {
     }
 }
 
+fn format_highlight_line_ranges(ranges: &[std::ops::RangeInclusive<usize>]) -> Option<String> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = ranges
+        .iter()
+        .map(|r| {
+            if r.start() == r.end() {
+                format!("L{}", r.start())
+            } else {
+                format!("L{}-{}", r.start(), r.end())
+            }
+        })
+        .collect();
+    Some(parts.join(", "))
+}
+
 /// In the dock, the active tab already carries the file name and path tooltip.
 /// Keep the format or view selector and the file actions in one compact row.
 pub(super) fn preview_toolbar(
     id: impl Into<ElementId>,
     selector: Option<gpui_kit::AnyElement>,
     detail: String,
+    actions: Option<gpui_kit::AnyElement>,
+    palette: &DesktopPalette,
+) -> impl IntoElement {
+    preview_toolbar_with_badge(id, selector, detail, None, actions, palette)
+}
+
+fn preview_toolbar_with_badge(
+    id: impl Into<ElementId>,
+    selector: Option<gpui_kit::AnyElement>,
+    detail: String,
+    badge: Option<gpui_kit::AnyElement>,
     actions: Option<gpui_kit::AnyElement>,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
@@ -324,13 +435,20 @@ pub(super) fn preview_toolbar(
         .bg(palette.bg_canvas)
         .children(selector)
         .child(
-            div()
+            h_flex()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(palette.fonts.micro)
-                .text_color(palette.text_muted)
-                .child(detail),
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .child(detail),
+                )
+                .children(badge),
         )
         .children(actions)
         .test_support()

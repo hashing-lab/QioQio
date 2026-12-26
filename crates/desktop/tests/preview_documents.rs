@@ -256,3 +256,112 @@ fn preview_attachment_source_modal_fits_short_window(cx: &mut TestAppContext) {
     ui.assert_absent(cx, "att-preview-modal");
     assert_eq!(ui.composer_text(cx), draft);
 }
+
+#[gpui_kit::test]
+fn file_preview_jumps_and_highlights_line_range_including_deep_lines(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let sol_path = dir.path().join("SwapCall.sol");
+    let mut lines = Vec::with_capacity(520);
+    lines.push("// SPDX-License-Identifier: UNLICENSED".to_owned());
+    lines.push("pragma solidity 0.8.20;".to_owned());
+    lines.push("abstract contract SwapCall {".to_owned());
+    for i in 4..=520 {
+        if (148..=153).contains(&i) {
+            lines.push(format!("    // VULNERABLE_MSTORE_LINE_{i}: mstore(add(payload, offset), amt);"));
+        } else if (460..=465).contains(&i) {
+            lines.push(format!("    // DEEP_AUDIT_LINE_{i}: unchecked balance delta check;"));
+        } else {
+            lines.push(format!("    uint256 internal slot_{i} = {i};"));
+        }
+    }
+    fs::write(&sol_path, lines.join("\n")).unwrap();
+
+    let ui = UiDriver::launch_with_size(cx, gpui_kit::size(px(1280.), px(760.)));
+    ui.store_update(cx, |s| {
+        let pid = s.active_thread().unwrap().project_id.clone();
+        if let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid) {
+            proj.root_path = dir.path().to_string_lossy().into_owned();
+        }
+        s.open_file_tree_preview_with_lines("SwapCall.sol", &[148..=153]);
+    });
+    // Let BaseTextView's async parser for large files finish and settle one-shot auto-scroll.
+    for _ in 0..4 {
+        cx.run_until_parked();
+        ui.render(cx);
+    }
+
+    ui.assert_visible(cx, "ft-preview-line-badge");
+    let offset_148 = ui.store_read(cx, |s| {
+        s.file_tree_preview_content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("VULNERABLE_MSTORE_LINE_148")
+    });
+    assert!(offset_148, "loaded preview must contain line 148");
+
+    let body_b = ui.bounds(cx, "ft-preview-source-body");
+    let tb_b = ui.bounds(cx, "ft-preview-toolbar");
+    let scroll_y_148 = f32::from(body_b.top() - tb_b.bottom());
+    assert!(
+        scroll_y_148 < -500.0,
+        "preview must auto-scroll down to line 148, got top delta {scroll_y_148}, body={body_b:?}, tb={tb_b:?}"
+    );
+
+    // Jumping to a deep line beyond the default 400-line cap must expand preview bounds & scroll further.
+    ui.store_update(cx, |s| {
+        s.open_file_tree_preview_with_lines("SwapCall.sol", &[460..=465]);
+    });
+    for _ in 0..4 {
+        cx.run_until_parked();
+        ui.render(cx);
+    }
+
+    assert!(
+        ui.store_read(cx, |s| s
+            .file_tree_preview_content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("DEEP_AUDIT_LINE_465")),
+        "targeted deep line jump (>400) must load lines through 465"
+    );
+    ui.assert_visible(cx, "ft-preview-line-badge");
+    let scroll_y_460 = f32::from(
+        ui.bounds(cx, "ft-preview-source-body").top()
+            - ui.bounds(cx, "ft-preview-toolbar").bottom(),
+    );
+    assert!(
+        scroll_y_460 < scroll_y_148 - 1000.0,
+        "jumping to line 460 must scroll much deeper than line 148 ({scroll_y_460} vs {scroll_y_148})"
+    );
+
+    // Clicking the toolbar line badge after scrolling away snaps back to the highlighted range.
+    ui.scroll(cx, "ft-preview-card", 20_000.0);
+    let after_manual_scroll_up = f32::from(
+        ui.bounds(cx, "ft-preview-source-body").top()
+            - ui.bounds(cx, "ft-preview-toolbar").bottom(),
+    );
+    assert!(
+        after_manual_scroll_up > scroll_y_460 + 500.0,
+        "manual scroll up should move viewport above line 460"
+    );
+    ui.click(cx, "ft-preview-line-badge");
+    for _ in 0..3 {
+        cx.run_until_parked();
+        ui.render(cx);
+    }
+    let after_rejump = f32::from(
+        ui.bounds(cx, "ft-preview-source-body").top()
+            - ui.bounds(cx, "ft-preview-toolbar").bottom(),
+    );
+    assert!(
+        (after_rejump - scroll_y_460).abs() < 40.0,
+        "clicking line badge must snap back to line 460 (got {after_rejump} vs {scroll_y_460})"
+    );
+
+    // Re-opening without line numbers clears the highlight badge.
+    ui.store_update(cx, |s| {
+        s.open_file_tree_preview("SwapCall.sol");
+    });
+    ui.render(cx);
+    ui.assert_absent(cx, "ft-preview-line-badge");
+}

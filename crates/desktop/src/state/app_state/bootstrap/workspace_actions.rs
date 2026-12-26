@@ -375,14 +375,32 @@ impl DesktopStore {
     /// Loads a bounded UTF-8 preview for `rel_path` inside the active workspace (for File Tree drawer).
     pub fn open_file_tree_preview(&mut self, rel_path: &str) {
         self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::File(rel_path.to_owned()));
+        self.set_dock_file_highlight_lines(rel_path, Vec::new());
     }
 
-    /// Opens a workspace file in preview, preferring source view when an explicit line number is targeted.
+    /// Opens a workspace file in preview, preferring source view and scrolling/highlighting when
+    /// an explicit line number is targeted.
     pub fn open_file_tree_preview_with_line(&mut self, rel_path: &str, line: Option<usize>) {
-        self.open_file_tree_preview(rel_path);
-        if line.is_some() {
+        let ranges = line.map(|l| vec![l..=l]).unwrap_or_default();
+        self.open_file_tree_preview_with_lines(rel_path, &ranges);
+    }
+
+    /// Opens a workspace file in preview, expanding preview bounds when needed, switching rich
+    /// files to source view, highlighting `line_ranges`, and triggering auto-scroll to the first line.
+    pub fn open_file_tree_preview_with_lines(
+        &mut self,
+        rel_path: &str,
+        line_ranges: &[std::ops::RangeInclusive<usize>],
+    ) {
+        self.activate_dock_item(crate::state::app_state::right_tabs::DockItem::File(
+            rel_path.to_owned(),
+        ));
+        if !line_ranges.is_empty() {
+            let max_end = line_ranges.iter().map(|r| *r.end()).max();
+            self.load_file_tree_preview_for_line(rel_path, max_end);
             self.set_dock_file_prefers_source(rel_path, true);
         }
+        self.set_dock_file_highlight_lines(rel_path, line_ranges.to_vec());
     }
 
     /// Opens the right-dock Files panel directly focused on directory `rel_dir` (listing its
@@ -413,7 +431,20 @@ impl DesktopStore {
     }
 
     pub(crate) fn load_file_tree_preview(&mut self, rel_path: &str) {
-        use crate::ui::composer::attachments::{AttachmentPreviewData, load_local_preview};
+        let max_line = self
+            .dock_file_highlight_lines(rel_path)
+            .iter()
+            .map(|r| *r.end())
+            .max();
+        self.load_file_tree_preview_for_line(rel_path, max_line);
+    }
+
+    pub(crate) fn load_file_tree_preview_for_line(
+        &mut self,
+        rel_path: &str,
+        target_end_line: Option<usize>,
+    ) {
+        use crate::ui::composer::attachments::{AttachmentPreviewData, load_local_preview_for_line};
         use std::path::{Component, Path};
         self.file_tree_preview_path = Some(rel_path.to_owned());
         let preview = (|| {
@@ -423,7 +454,7 @@ impl DesktopStore {
             let root = self.active_workdir()?.canonicalize().ok()?;
             let target = root.join(rel_path).canonicalize().ok()?;
             if !target.starts_with(&root) || !target.is_file() { return None; }
-            Some(load_local_preview(target))
+            Some(load_local_preview_for_line(target, target_end_line))
         })();
         // Preserve the legacy text accessor; never make a diagnostic or binary
         // blob look like an editable source file.

@@ -254,8 +254,13 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
             ) {
                 st_link.update(cx, |s, cx| {
                     match target {
-                        path_links::WorkspacePathTarget::File { rel_path, line, .. } => {
-                            s.store.open_file_tree_preview_with_line(&rel_path, line);
+                        path_links::WorkspacePathTarget::File {
+                            rel_path,
+                            line_ranges,
+                            ..
+                        } => {
+                            s.store
+                                .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
                         }
                         path_links::WorkspacePathTarget::Directory { rel_dir } => {
                             s.store.open_directory_in_file_tree(&rel_dir);
@@ -423,8 +428,13 @@ pub(crate) fn render_searchable_markdown_chunk(
             ) {
                 st_link.update(cx, |s, cx| {
                     match target {
-                        path_links::WorkspacePathTarget::File { rel_path, line, .. } => {
-                            s.store.open_file_tree_preview_with_line(&rel_path, line);
+                        path_links::WorkspacePathTarget::File {
+                            rel_path,
+                            line_ranges,
+                            ..
+                        } => {
+                            s.store
+                                .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
                         }
                         path_links::WorkspacePathTarget::Directory { rel_dir } => {
                             s.store.open_directory_in_file_tree(&rel_dir);

@@ -7,6 +7,7 @@
 //! `qioqio-dir://` URIs so hovering reveals the full path and clicking immediately previews
 //! the file or opens the directory listing in the right dock.
 
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) const QIOQIO_FILE_SCHEME: &str = "qioqio-file://";
@@ -17,6 +18,7 @@ pub(crate) enum WorkspacePathTarget {
     File {
         rel_path: String,
         line: Option<usize>,
+        line_ranges: Vec<RangeInclusive<usize>>,
         line_label: Option<String>,
     },
     Directory {
@@ -56,48 +58,75 @@ fn percent_decode_uri_path(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn split_optional_line_suffix(raw: &str) -> (&str, Option<usize>, Option<String>) {
-    if let Some((head, tail)) = raw.rsplit_once(':')
-        && !head.is_empty()
-        && !tail.is_empty()
-    {
-        let normalized = tail
+fn parse_line_spec_ranges(raw: &str) -> Option<(Vec<RangeInclusive<usize>>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<RangeInclusive<usize>> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    for segment in trimmed.split(',') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            return None;
+        }
+        let normalized = seg
             .trim_start_matches(['L', 'l'])
             .replace("-L", "-")
             .replace("-l", "-");
-        if !normalized.is_empty()
-            && normalized.chars().all(|c| c.is_ascii_digit() || c == '-')
-            && normalized.chars().next().is_some_and(|c| c.is_ascii_digit())
+        if normalized.is_empty()
+            || !normalized.chars().all(|c| c.is_ascii_digit() || c == '-')
+            || !normalized
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
         {
-            let start_str = normalized.split('-').next().unwrap_or(&normalized);
-            if let Ok(line) = start_str.parse::<usize>()
-                && line > 0
-            {
-                return (head, Some(line), Some(normalized));
+            return None;
+        }
+        if let Some((a, b)) = normalized.split_once('-') {
+            if b.contains('-') || a.is_empty() || b.is_empty() {
+                return None;
             }
+            let start = a.parse::<usize>().ok().filter(|&n| n > 0)?;
+            let end = b.parse::<usize>().ok().filter(|&n| n > 0)?;
+            let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+            ranges.push(lo..=hi);
+            labels.push(format!("{lo}-{hi}"));
+        } else {
+            let line = normalized.parse::<usize>().ok().filter(|&n| n > 0)?;
+            ranges.push(line..=line);
+            labels.push(line.to_string());
         }
     }
-    (raw, None, None)
+    if ranges.is_empty() {
+        return None;
+    }
+    Some((ranges, labels.join(",")))
 }
 
-fn parse_hash_line_fragment(frag: &str) -> (Option<usize>, Option<String>) {
-    let clean = frag.trim_start_matches('L').trim_start_matches('l');
-    if clean.is_empty() {
-        return (None, None);
-    }
-    let normalized = clean.replace("-L", "-").replace("-l", "-");
-    if !normalized
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '-')
+fn split_optional_line_suffix(
+    raw: &str,
+) -> (&str, Option<usize>, Vec<RangeInclusive<usize>>, Option<String>) {
+    if let Some((head, tail)) = raw.rsplit_once(':')
+        && !head.is_empty()
+        && !tail.is_empty()
+        && let Some((ranges, label)) = parse_line_spec_ranges(tail)
     {
-        return (None, None);
+        let start = ranges.first().map(|r| *r.start());
+        return (head, start, ranges, Some(label));
     }
-    let start = normalized
-        .split('-')
-        .next()
-        .and_then(|n| n.parse::<usize>().ok())
-        .filter(|&n| n > 0);
-    (start, start.map(|_| normalized))
+    (raw, None, Vec::new(), None)
+}
+
+fn parse_hash_line_fragment(
+    frag: &str,
+) -> (Option<usize>, Vec<RangeInclusive<usize>>, Option<String>) {
+    if let Some((ranges, label)) = parse_line_spec_ranges(frag) {
+        let start = ranges.first().map(|r| *r.start());
+        (start, ranges, Some(label))
+    } else {
+        (None, Vec::new(), None)
+    }
 }
 
 fn looks_like_plausible_path(path_part: &str) -> bool {
@@ -138,7 +167,7 @@ fn resolve_candidate_path(
     workspace_files: &[String],
 ) -> Option<WorkspacePathTarget> {
     let trimmed = raw_token.trim();
-    let (path_part, line, line_label) = split_optional_line_suffix(trimmed);
+    let (path_part, line, line_ranges, line_label) = split_optional_line_suffix(trimmed);
     if !looks_like_plausible_path(path_part) {
         return None;
     }
@@ -172,6 +201,7 @@ fn resolve_candidate_path(
                     return Some(WorkspacePathTarget::File {
                         rel_path: rel_str,
                         line,
+                        line_ranges,
                         line_label,
                     });
                 }
@@ -187,6 +217,7 @@ fn resolve_candidate_path(
                 return Some(WorkspacePathTarget::File {
                     rel_path: norm.to_owned(),
                     line,
+                    line_ranges,
                     line_label,
                 });
             }
@@ -201,6 +232,7 @@ fn resolve_candidate_path(
                     return Some(WorkspacePathTarget::File {
                         rel_path: first.clone(),
                         line,
+                        line_ranges,
                         line_label,
                     });
                 }
@@ -361,10 +393,13 @@ pub(crate) fn parse_workspace_link_url(
         if !is_safe_relative_path(&rel_path) {
             return None;
         }
-        let (line, line_label) = frag.map(parse_hash_line_fragment).unwrap_or((None, None));
+        let (line, line_ranges, line_label) = frag
+            .map(parse_hash_line_fragment)
+            .unwrap_or((None, Vec::new(), None));
         return Some(WorkspacePathTarget::File {
             rel_path,
             line,
+            line_ranges,
             line_label,
         });
     }
@@ -387,14 +422,16 @@ pub(crate) fn parse_workspace_link_url(
             resolve_candidate_path(&decoded, root_path, canon_root.as_deref(), workspace_files)?;
         if let WorkspacePathTarget::File {
             ref mut line,
+            ref mut line_ranges,
             ref mut line_label,
             ..
         } = resolved
             && line.is_none()
             && let Some(f) = frag
         {
-            let (l, ll) = parse_hash_line_fragment(f);
+            let (l, lr, ll) = parse_hash_line_fragment(f);
             *line = l;
+            *line_ranges = lr;
             *line_label = ll;
         }
         return Some(resolved);
@@ -445,7 +482,21 @@ mod tests {
             Some(WorkspacePathTarget::File {
                 rel_path: "audit/SwapCall.sol".into(),
                 line: Some(148),
+                line_ranges: vec![148..=160],
                 line_label: Some("148-160".into()),
+            })
+        );
+        assert_eq!(
+            parse_workspace_link_url(
+                "qioqio-file://audit/FeeManager.sol#L59,71",
+                None,
+                &[]
+            ),
+            Some(WorkspacePathTarget::File {
+                rel_path: "audit/FeeManager.sol".into(),
+                line: Some(59),
+                line_ranges: vec![59..=59, 71..=71],
+                line_label: Some("59,71".into()),
             })
         );
         assert_eq!(
@@ -454,6 +505,15 @@ mod tests {
                 rel_dir: "audit/src".into(),
             })
         );
+    }
+
+    #[test]
+    fn folds_comma_separated_line_references() {
+        let files = vec!["src/FeeManager.sol".to_owned()];
+        let md = "检查 `FeeManager.sol:59,71` 与 `FeeManager.sol:148-153`。";
+        let out = rewrite_markdown_path_links(md, None, &files);
+        assert!(out.contains("[![](qioqio-icon://sol)FeeManager.sol:59,71](qioqio-file://src/FeeManager.sol#L59,71)"));
+        assert!(out.contains("[![](qioqio-icon://sol)FeeManager.sol:148-153](qioqio-file://src/FeeManager.sol#L148-153)"));
     }
 
     #[test]

@@ -29,7 +29,10 @@ use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{AppState, PrimaryMode, ResourcesTab, SettingsTab};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::{BrandIcon, render_agent_runtime_icon, render_brand_icon};
-pub use crate::ui::code_view::{render_selectable_code_body, render_treesitter_code_card};
+pub use crate::ui::code_view::{
+    CodeLineHighlight, render_selectable_code_body, render_selectable_code_body_with_highlight,
+    render_treesitter_code_card,
+};
 use crate::ui::controls::{
     ControlSize, ControlTone, action_button, floating_bubble_border, floating_bubble_shadow,
     inline_label,

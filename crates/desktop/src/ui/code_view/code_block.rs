@@ -1,7 +1,7 @@
 //! Shared syntax-highlighted selectable code blocks with soft-wrap-aware line gutters.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -14,10 +14,10 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AlignItems, AnyElement, App, Bounds, ClipboardItem, DefiniteLength, Display, Element,
-    ElementId, Entity, FlexDirection, FontStyle, GlobalElementId, HighlightStyle, Hsla,
+    ElementId, Entity, FlexDirection, FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Length, ParentElement as _,
-    Pixels, ShapedLine, SharedString, Size, StatefulInteractiveElement as _, Style,
-    StyleRefinement, Styled as _, TextAlign, Window, div, point, px, relative,
+    Pixels, ScrollHandle, ShapedLine, SharedString, Size, StatefulInteractiveElement as _, Style,
+    StyleRefinement, Styled as _, TextAlign, Window, div, fill, point, px, relative, size,
 };
 
 use crate::domain::ToastLevel;
@@ -74,16 +74,36 @@ pub(crate) fn cached_code_highlighter(
         .clone()
 }
 
+/// Line-range highlight and one-shot auto-scroll configuration for [`render_selectable_code_body_with_highlight`].
+#[derive(Clone)]
+pub struct CodeLineHighlight {
+    pub ranges: Vec<RangeInclusive<usize>>,
+    pub scroll_target: Option<(usize, u64)>,
+    pub scroll_handle: Option<ScrollHandle>,
+    pub applied_scroll_gen: Option<Entity<u64>>,
+    pub bg: Hsla,
+    pub accent_bar: Hsla,
+    pub line_number_fg: Hsla,
+}
+
+impl CodeLineHighlight {
+    fn contains_line(&self, line_num: usize) -> bool {
+        self.ranges.iter().any(|r| r.contains(&line_num))
+    }
+}
+
 struct WrappedGutterPrepaint {
     gutter_bounds: Bounds<Pixels>,
-    code_top: Pixels,
+    code_bounds: Bounds<Pixels>,
     line_height: Pixels,
     visible_numbers: Vec<(Pixels, ShapedLine)>,
+    highlighted_bands: Vec<(Pixels, Pixels)>,
+    highlight_colors: Option<(Hsla, Hsla)>,
 }
 
 /// Lays out a non-selectable line-number gutter next to a soft-wrapping
-/// `BaseTextView::markdown` code block and paints each logical line number at
-/// the top visual row of its corresponding wrapped line.
+/// `BaseTextView::markdown` code block, paints optional highlighted line bands,
+/// and paints each logical line number at the top visual row of its wrapped line.
 struct WrappedCodeWithGutter {
     gutter_w: Pixels,
     gap: Pixels,
@@ -91,6 +111,7 @@ struct WrappedCodeWithGutter {
     mono_font_family: SharedString,
     font_size: Pixels,
     line_number_color: Hsla,
+    highlight: Option<CodeLineHighlight>,
     code_el: AnyElement,
 }
 
@@ -175,20 +196,47 @@ impl Element for WrappedCodeWithGutter {
         let clip = window.content_mask().bounds;
         let wrap_width = (code_bounds.size.width > px(1.0)).then_some(code_bounds.size.width);
         let mut visible_numbers = Vec::new();
+        let mut highlighted_bands = Vec::new();
+        let mut target_y_offset: Option<Pixels> = None;
         let text_system = window.text_system().clone();
+        let target_line = self
+            .highlight
+            .as_ref()
+            .and_then(|h| h.scroll_target.map(|(line, _)| line));
+        let mut ts_hl = ts.clone();
+        if let Some(hl) = &self.highlight {
+            ts_hl.color = hl.line_number_fg;
+            ts_hl.font_weight = FontWeight::SEMIBOLD;
+        }
 
-        if self.code_text.is_empty() {
-            let line_top = code_bounds.top();
-            if line_top + line_height >= clip.top() && line_top <= clip.bottom() {
-                let label: SharedString = "1".into();
+        let mut push_line = |line_num: usize, y_off: Pixels, visual_h: Pixels| {
+            if target_line == Some(line_num) && target_y_offset.is_none() {
+                target_y_offset = Some(y_off);
+            }
+            let is_hl = self
+                .highlight
+                .as_ref()
+                .is_some_and(|h| h.contains_line(line_num));
+            let line_top = code_bounds.top() + y_off;
+            if line_top + visual_h >= clip.top() && line_top <= clip.bottom() {
+                if is_hl {
+                    highlighted_bands.push((y_off, visual_h));
+                }
+                let label: SharedString = format!("{line_num}").into();
+                let style = if is_hl { &ts_hl } else { &ts };
                 let shaped = text_system.shape_line(
                     label.clone(),
                     self.font_size,
-                    &[ts.to_run(label.len())],
+                    &[style.to_run(label.len())],
                     None,
                 );
-                visible_numbers.push((px(0.0), shaped));
+                visible_numbers.push((y_off, shaped));
             }
+        };
+
+        let total_h = if self.code_text.is_empty() {
+            push_line(1, px(0.0), line_height);
+            line_height
         } else if let Ok(wrapped_lines) = text_system.shape_text(
             self.code_text.clone(),
             self.font_size,
@@ -198,42 +246,67 @@ impl Element for WrappedCodeWithGutter {
         ) {
             let mut y_offset = px(0.0);
             for (idx, wrapped) in wrapped_lines.into_iter().enumerate() {
-                let line_top = code_bounds.top() + y_offset;
-                if line_top + line_height >= clip.top() && line_top <= clip.bottom() {
-                    let label: SharedString = format!("{}", idx + 1).into();
-                    let shaped = text_system.shape_line(
-                        label.clone(),
-                        self.font_size,
-                        &[ts.to_run(label.len())],
-                        None,
-                    );
-                    visible_numbers.push((y_offset, shaped));
-                }
-                y_offset += line_height * (wrapped.wrap_boundaries().len() + 1) as f32;
+                let visual_h = line_height * (wrapped.wrap_boundaries().len() + 1) as f32;
+                push_line(idx + 1, y_offset, visual_h);
+                y_offset += visual_h;
             }
+            y_offset
         } else {
             let mut y_offset = px(0.0);
             for (idx, _) in self.code_text.split('\n').enumerate() {
-                let line_top = code_bounds.top() + y_offset;
-                if line_top + line_height >= clip.top() && line_top <= clip.bottom() {
-                    let label: SharedString = format!("{}", idx + 1).into();
-                    let shaped = text_system.shape_line(
-                        label.clone(),
-                        self.font_size,
-                        &[ts.to_run(label.len())],
-                        None,
-                    );
-                    visible_numbers.push((y_offset, shaped));
-                }
+                push_line(idx + 1, y_offset, line_height);
                 y_offset += line_height;
             }
+            y_offset
+        };
+
+        let min_ready_h = (f32::from(total_h) * 0.88).max(f32::from(line_height));
+        if let Some(hl) = &self.highlight
+            && let Some((_, scroll_gen)) = hl.scroll_target
+            && let (Some(scroll), Some(applied)) = (&hl.scroll_handle, &hl.applied_scroll_gen)
+            && *applied.read(cx) != scroll_gen
+            && f32::from(code_bounds.size.height) >= min_ready_h
+        {
+            let y_px = target_y_offset.unwrap_or_else(|| (total_h - line_height).max(px(0.0)));
+            let content_h = f32::from(total_h) + 24.0;
+            let scroll = scroll.clone();
+            let applied = applied.clone();
+            // Defer until after the enclosing `track_scroll` finishes prepaint so it has
+            // finalized `bounds()` and `max_offset()` and won't overwrite our new offset.
+            window.defer(cx, move |window, cx| {
+                if *applied.read(cx) == scroll_gen {
+                    return;
+                }
+                let vp_h = f32::from(scroll.bounds().size.height);
+                if vp_h <= 1.0 {
+                    window.refresh();
+                    return;
+                }
+                let max_y = f32::from(scroll.max_offset().y);
+                let expected_max_y = (content_h * 0.88 - vp_h).max(0.0);
+                if expected_max_y > 2.0 && max_y < expected_max_y {
+                    window.refresh();
+                    return;
+                }
+                let desired = (f32::from(y_px) + 12.0 - vp_h * 0.28).max(0.0);
+                let clamped = if max_y > 0.0 {
+                    desired.min(max_y)
+                } else {
+                    0.0
+                };
+                scroll.set_offset(point(px(0.0), px(-clamped)));
+                applied.update(cx, |saved, _| *saved = scroll_gen);
+                window.refresh();
+            });
         }
 
         WrappedGutterPrepaint {
             gutter_bounds,
-            code_top: code_bounds.top(),
+            code_bounds,
             line_height,
             visible_numbers,
+            highlighted_bands,
+            highlight_colors: self.highlight.as_ref().map(|h| (h.bg, h.accent_bar)),
         }
     }
 
@@ -247,9 +320,28 @@ impl Element for WrappedCodeWithGutter {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some((bg_color, bar_color)) = prepaint.highlight_colors {
+            let band_left = prepaint.gutter_bounds.left() - px(12.0);
+            let band_right = prepaint.code_bounds.right() + px(12.0);
+            let band_w = (band_right - band_left).max(px(0.0));
+            for (y_offset, visual_h) in &prepaint.highlighted_bands {
+                let y = prepaint.code_bounds.top() + *y_offset;
+                window.paint_quad(fill(
+                    Bounds::new(point(band_left, y), size(band_w, *visual_h)),
+                    bg_color,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(band_left, y), size(px(3.0), *visual_h)),
+                    bar_color,
+                ));
+            }
+        }
         for (y_offset, shaped) in &prepaint.visible_numbers {
             _ = shaped.paint(
-                point(prepaint.gutter_bounds.left(), prepaint.code_top + *y_offset),
+                point(
+                    prepaint.gutter_bounds.left(),
+                    prepaint.code_bounds.top() + *y_offset,
+                ),
                 prepaint.line_height,
                 TextAlign::Right,
                 Some(prepaint.gutter_bounds.size.width),
@@ -318,6 +410,18 @@ pub fn render_selectable_code_body(
     code: &str,
     palette: &DesktopPalette,
 ) -> AnyElement {
+    render_selectable_code_body_with_highlight(key, language, code, None, palette)
+}
+
+/// Renders a selectable syntax-highlighted code body with soft-wrap-aware line numbers,
+/// optional highlighted line bands + left accent bar, and one-shot auto-scroll to a target line.
+pub fn render_selectable_code_body_with_highlight(
+    key: &str,
+    language: &str,
+    code: &str,
+    highlight: Option<CodeLineHighlight>,
+    palette: &DesktopPalette,
+) -> AnyElement {
     let ct = palette.code_theme;
     let body = code.strip_suffix('\n').unwrap_or(code);
     let line_count = body.split('\n').count().max(1);
@@ -337,6 +441,7 @@ pub fn render_selectable_code_body(
         mono_font_family: SharedString::from(palette.mono_font_family),
         font_size: palette.code_font_size,
         line_number_color: ct.line_number,
+        highlight,
         code_el,
     }
     .into_any_element()
