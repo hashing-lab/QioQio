@@ -130,3 +130,26 @@ describe("Desktop vs Mobile Composer Enter behavior & Paste Pill", () => {
     expect(setConfigSpy).toHaveBeenCalledWith("t-1", { work_mode: "plan" });
   });
 });
+
+it.each(["desktop", "mobile"] as const)("preserves native paste into an existing %s draft", (mode) => {
+  const handlePaste = vi.fn(() => ({ folded: true }));
+  const submit = vi.fn();
+  const props = (text: string) => ({
+    role: "operator" as const,
+    activeThread: { snapshot: null } as ReturnType<typeof useActiveThread>,
+    composer: { text, chips: [], pills: [], handlePaste, submit } as unknown as ReturnType<typeof useComposer>,
+  });
+  const view = (text: string) => mode === "desktop"
+    ? <DesktopComposer {...props(text)} threadId="t-1" workspace={{ catalog: null, searchEntries: [] } as unknown as ReturnType<typeof useWorkspace>} />
+    : <MobileComposerDock {...props(text)} onOpenQuickDrawer={() => {}} />;
+  const { rerender } = render(view(""));
+  const field = screen.getByRole("textbox") as HTMLTextAreaElement;
+  const paste = () => fireEvent.paste(field, { clipboardData: { getData: () => "一\n二\n三🙂\n四\n五" } });
+  expect(paste()).toBe(false);
+  expect(handlePaste).toHaveBeenCalledTimes(1);
+  rerender(view("前中后"));
+  field.setSelectionRange(1, 2);
+  expect(paste()).toBe(true);
+  expect(handlePaste).toHaveBeenCalledTimes(1);
+  expect(submit).not.toHaveBeenCalled();
+});

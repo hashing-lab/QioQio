@@ -216,6 +216,8 @@ export function DesktopComposer({
   }
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    // A detached paste pill cannot preserve a selection inside existing text.
+    if (e.currentTarget.value.length > 0) return;
     const pasted = e.clipboardData.getData("text/plain");
     if (!pasted) return;
     const outcome = composer.handlePaste(
