@@ -35,7 +35,7 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
         {messages.map((qm) => (
           <div
             key={qm.id}
-            className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[var(--qio-font-xs)]"
+            className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[length:var(--qio-font-xs)]"
           >
             <div className="flex min-w-0 flex-[1_1_8rem] items-center gap-1.5 text-[var(--qio-text)]">
               <span className="min-w-0 truncate" title={qm.text}>{qm.text}</span>
