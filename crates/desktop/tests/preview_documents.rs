@@ -365,3 +365,168 @@ fn file_preview_jumps_and_highlights_line_range_including_deep_lines(cx: &mut Te
     ui.render(cx);
     ui.assert_absent(cx, "ft-preview-line-badge");
 }
+
+#[gpui_kit::test]
+fn work_log_read_write_edit_files_open_in_right_dock_including_external_paths(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::{
+        TimelineItem, ToolKind, ToolStatus, TurnSegment, WorkLogEntry,
+    };
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let root_dir = tempfile::tempdir().unwrap();
+    let workspace = root_dir.path().join("workspace");
+    let external = root_dir.path().join("external_disclosures");
+    fs::create_dir_all(workspace.join("pocs")).unwrap();
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(&external).unwrap();
+
+    let ext_md = external.join("optimism_asr_v5_1_0_immunefi_draft.md");
+    fs::write(&ext_md, "# Optimism ASR Disclosure\n\nExternal markdown body.\n").unwrap();
+    let poc_sol = workspace.join("pocs/ASRPoC.t.sol");
+    fs::write(&poc_sol, "contract ASRPoC {\n    function test_poc() public {}\n}\n").unwrap();
+    let anchor_sol = workspace.join("src/Anchor.sol");
+    fs::write(
+        &anchor_sol,
+        "contract Anchor {\n    uint256 public v1;\n    uint256 public v2;\n}\n",
+    )
+    .unwrap();
+
+    let ui = UiDriver::launch_live_workdir(cx, &workspace);
+    let ext_md_str = ext_md.canonicalize().unwrap().to_string_lossy().into_owned();
+    let anchor_abs_with_lines = format!(
+        "{}:2-3",
+        anchor_sol.canonicalize().unwrap().to_string_lossy()
+    );
+
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        s.right_dock_open = false;
+        s.timelines.insert(
+            tid,
+            vec![TimelineItem::AssistantTurn {
+                id: "t-wl-preview".to_owned(),
+                model_id: "glm-5.4".to_owned(),
+                agent_backend: None,
+                participant: None,
+                task_worktree_id: None,
+                thinking: None,
+                work_log: vec![
+                    WorkLogEntry {
+                        id: "e-ext-read".to_owned(),
+                        kind: ToolKind::Read,
+                        title: "read".to_owned(),
+                        target: ext_md_str.clone(),
+                        status: ToolStatus::Success,
+                        duration_ms: 12,
+                        summary: String::new(),
+                        detail_output: "1:abc| # Optimism ASR Disclosure".to_owned(),
+                        expanded: false,
+                        diff_stats: None,
+                        delegated_agent: None,
+                    },
+                    WorkLogEntry {
+                        id: "e-ws-write".to_owned(),
+                        kind: ToolKind::Write,
+                        title: "write".to_owned(),
+                        target: "pocs/ASRPoC.t.sol".to_owned(),
+                        status: ToolStatus::Success,
+                        duration_ms: 18,
+                        summary: String::new(),
+                        detail_output: "wrote pocs/ASRPoC.t.sol".to_owned(),
+                        expanded: false,
+                        diff_stats: Some((3, 0)),
+                        delegated_agent: None,
+                    },
+                    WorkLogEntry {
+                        id: "e-ws-edit".to_owned(),
+                        kind: ToolKind::Edit,
+                        title: "edit".to_owned(),
+                        target: anchor_abs_with_lines.clone(),
+                        status: ToolStatus::Success,
+                        duration_ms: 14,
+                        summary: String::new(),
+                        detail_output: "applied 1 edit".to_owned(),
+                        expanded: false,
+                        diff_stats: Some((1, 1)),
+                        delegated_agent: None,
+                    },
+                ],
+                work_log_collapsed: false,
+                markdown: "Done.".to_owned(),
+                segments: vec![TurnSegment::ToolGroup {
+                    id: "grp-0".to_owned(),
+                    entry_ids: vec![
+                        "e-ext-read".to_owned(),
+                        "e-ws-write".to_owned(),
+                        "e-ws-edit".to_owned(),
+                    ],
+                    collapsed: false,
+                }],
+                is_streaming: false,
+                duration_ms: 120,
+                tokens_in: 100,
+                tokens_out: 20,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            }],
+        );
+    });
+
+    // 1. Clicking the Read filename chip opens the external absolute Markdown file in right dock
+    //    without expanding the inline card.
+    ui.assert_visible(cx, "wl-open-file-t-wl-preview-e-ext-read");
+    ui.click(cx, "wl-open-file-t-wl-preview-e-ext-read");
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()),
+        Some(ext_md_str.clone())
+    );
+    assert!(
+        ui.store_read(cx, |s| s
+            .file_tree_preview_content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("External markdown body.")),
+        "external absolute read file must load in right-dock preview"
+    );
+    ui.assert_visible(cx, "ft-preview-document");
+    ui.assert_absent(cx, "wl-card-t-wl-preview-e-ext-read");
+
+    // 2. Clicking the Write filename chip opens the workspace-relative file in right dock.
+    ui.click(cx, "wl-open-file-t-wl-preview-e-ws-write");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()),
+        Some("pocs/ASRPoC.t.sol".to_owned())
+    );
+    assert!(
+        ui.store_read(cx, |s| s
+            .file_tree_preview_content
+            .as_deref()
+            .unwrap_or_default()
+            .contains("contract ASRPoC")),
+        "workspace-relative written file must load in right-dock preview"
+    );
+
+    // 3. Clicking the Edit filename chip with workspace-absolute path + `:2-3` normalizes to
+    //    workspace-relative path and highlights lines 2..=3.
+    ui.click(cx, "wl-open-file-t-wl-preview-e-ws-edit");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()),
+        Some("src/Anchor.sol".to_owned())
+    );
+    ui.assert_visible(cx, "ft-preview-line-badge");
+    ui.assert_visible(cx, "ft-preview-source-body");
+
+    // 4. Expanding a file row outside its filename chip reveals the inline card with its
+    //    dedicated right-panel preview icon button, which also opens the file in the right dock.
+    ui.click(cx, "wl-row-t-wl-preview-e-ws-write");
+    ui.assert_visible(cx, "wl-card-t-wl-preview-e-ws-write");
+    ui.assert_visible(cx, "wl-card-open-file-t-wl-preview-e-ws-write");
+    ui.click(cx, "wl-card-open-file-t-wl-preview-e-ws-write");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()),
+        Some("pocs/ASRPoC.t.sol".to_owned())
+    );
+}

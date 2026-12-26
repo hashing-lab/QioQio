@@ -381,8 +381,94 @@ impl DesktopStore {
     /// Opens a workspace file in preview, preferring source view and scrolling/highlighting when
     /// an explicit line number is targeted.
     pub fn open_file_tree_preview_with_line(&mut self, rel_path: &str, line: Option<usize>) {
-        let ranges = line.map(|l| vec![l..=l]).unwrap_or_default();
-        self.open_file_tree_preview_with_lines(rel_path, &ranges);
+        let ranges = line.map(|l| [l..=l]);
+        self.open_file_tree_preview_with_lines(
+            rel_path,
+            ranges.as_ref().map_or(&[][..], |r| r.as_slice()),
+        );
+    }
+
+    /// Opens a file or directory target (workspace-relative, workspace-absolute, or an explicit
+    /// absolute local file path with optional `:line` / `:start-end` suffix) in the right dock.
+    ///
+    /// Workspace-internal absolute paths are normalized to workspace-relative keys so tabs
+    /// deduplicate with File Tree and Markdown clicks. Relative `..` traversal stays rejected.
+    pub fn open_path_in_right_dock(&mut self, raw_target: &str) -> bool {
+        use std::path::{Component, Path};
+
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+            || trimmed.contains("://")
+        {
+            return false;
+        }
+        let (path_part, _, line_ranges, _) =
+            crate::ui::messages_timeline::path_links::split_optional_line_suffix(trimmed);
+        let p = Path::new(path_part);
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return false;
+        }
+
+        let canon_root = self.active_workdir().and_then(|r| r.canonicalize().ok());
+        if p.is_absolute() {
+            let Ok(canon_target) = p.canonicalize() else {
+                return false;
+            };
+            if let Some(ref root) = canon_root
+                && canon_target.starts_with(root)
+                && let Ok(rel) = canon_target.strip_prefix(root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if rel_str.is_empty() {
+                    return false;
+                }
+                if canon_target.is_dir() {
+                    self.open_directory_in_file_tree(&rel_str);
+                    return true;
+                }
+                if canon_target.is_file() {
+                    self.open_file_tree_preview_with_lines(&rel_str, &line_ranges);
+                    return true;
+                }
+                return false;
+            }
+            if canon_target.is_file() {
+                let abs_key = canon_target.to_string_lossy().into_owned();
+                self.open_file_tree_preview_with_lines(&abs_key, &line_ranges);
+                return true;
+            }
+            return false;
+        }
+
+        let rel_clean = path_part.trim_start_matches("./").trim_end_matches('/');
+        if rel_clean.is_empty()
+            || !Path::new(rel_clean)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return false;
+        }
+        if let Some(ref root) = canon_root
+            && let Ok(canon_target) = root.join(rel_clean).canonicalize()
+            && canon_target.starts_with(root)
+            && let Ok(rel) = canon_target.strip_prefix(root)
+        {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() {
+                if canon_target.is_dir() {
+                    self.open_directory_in_file_tree(&rel_str);
+                    return true;
+                }
+                if canon_target.is_file() {
+                    self.open_file_tree_preview_with_lines(&rel_str, &line_ranges);
+                    return true;
+                }
+            }
+        }
+        self.open_file_tree_preview_with_lines(rel_clean, &line_ranges);
+        true
     }
 
     /// Opens a workspace file in preview, expanding preview bounds when needed, switching rich
@@ -448,12 +534,28 @@ impl DesktopStore {
         use std::path::{Component, Path};
         self.file_tree_preview_path = Some(rel_path.to_owned());
         let preview = (|| {
-            if !Path::new(rel_path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+            let p = Path::new(rel_path);
+            if p.components().any(|c| matches!(c, Component::ParentDir)) {
+                return None;
+            }
+            if p.is_absolute() {
+                let target = p.canonicalize().ok()?;
+                if !target.is_file() {
+                    return None;
+                }
+                return Some(load_local_preview_for_line(target, target_end_line));
+            }
+            if !p
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            {
                 return None;
             }
             let root = self.active_workdir()?.canonicalize().ok()?;
             let target = root.join(rel_path).canonicalize().ok()?;
-            if !target.starts_with(&root) || !target.is_file() { return None; }
+            if !target.starts_with(&root) || !target.is_file() {
+                return None;
+            }
             Some(load_local_preview_for_line(target, target_end_line))
         })();
         // Preserve the legacy text accessor; never make a diagnostic or binary

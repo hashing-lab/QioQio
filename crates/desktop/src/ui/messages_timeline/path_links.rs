@@ -104,7 +104,7 @@ fn parse_line_spec_ranges(raw: &str) -> Option<(Vec<RangeInclusive<usize>>, Stri
     Some((ranges, labels.join(",")))
 }
 
-fn split_optional_line_suffix(
+pub(crate) fn split_optional_line_suffix(
     raw: &str,
 ) -> (&str, Option<usize>, Vec<RangeInclusive<usize>>, Option<String>) {
     if let Some((head, tail)) = raw.rsplit_once(':')
