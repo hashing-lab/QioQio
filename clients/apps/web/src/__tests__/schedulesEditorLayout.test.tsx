@@ -56,3 +56,10 @@ it("labels known history states and preserves unknown status for viewers", () =>
   }
   expect(save).not.toHaveBeenCalled();
 });
+it("does not advertise a cached next time for a paused plan", () => {
+  const plan = {id:"p",title:"Example",prompt:"Review",trigger_kind:"interval",trigger_expr:"30m",work_mode:"plan"};
+  const save = setup("viewer", [{...plan,enabled:false,next_run_at_ms:123456789}, {...plan,id:"e",enabled:true,next_run_at_ms:null}]);
+  expect(screen.getByText("Next: Paused")).toBeTruthy();
+  expect(screen.getByText("Next: No upcoming run")).toBeTruthy();
+  expect(save).not.toHaveBeenCalled();
+});

@@ -384,7 +384,7 @@ export function SchedulesView({
 
                   <div className="flex items-center gap-3 flex-wrap font-mono text-[11px] text-[var(--qio-muted)]">
                     <span>
-                      {t("Next", "下次")}: {fmtTs(sc.next_run_at_ms)}
+                      {t("Next", "下次")}: {!sc.enabled ? t("Paused", "已暂停") : sc.next_run_at_ms == null ? t("No upcoming run", "没有下一次运行") : fmtTs(sc.next_run_at_ms)}
                     </span>
                     <span>
                       {t("Runs", "已执行")}: {sc.run_count ?? 0}
