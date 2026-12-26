@@ -525,6 +525,7 @@ impl DesktopStore {
             remote_access_modal_open: false,
             remote_hub_advanced_open: false,
             active_turn_timings: HashMap::new(),
+            user_toggled_thinking: HashSet::new(),
             compaction_in_flight: None,
             unpersisted_compaction_projections: HashMap::new(),
             pending_initial_daemon_sync: HashMap::new(),

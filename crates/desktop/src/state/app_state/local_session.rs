@@ -316,6 +316,11 @@ impl DesktopStore {
         let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
         super::turn_projection::anchor_interaction_in_active_turn(timeline, member_id_ref, &id);
         timeline.push(item);
+        super::turn_projection::auto_collapse_aged_thinking(
+            timeline,
+            &self.user_toggled_thinking,
+            super::turn_projection::THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+        );
         let _ = self.db.replace_thread_timeline(thread_id, timeline);
         self.refresh_local_approval_status(thread_id);
         if requires_approval {

@@ -297,6 +297,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             HarnessUiDelta::ToolUpdate {
@@ -350,6 +355,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                 }
             }
             HarnessUiDelta::ApprovalRequested {
@@ -379,6 +389,11 @@ impl DesktopStore {
                     resolution: None,
                     participant: None,
                 });
+                auto_collapse_aged_thinking(
+                    items,
+                    &self.user_toggled_thinking,
+                    THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                );
             }
             HarnessUiDelta::Notice { kind, message } => {
                 if (kind == "compact_noop" || kind == "error:compact_failed")
@@ -481,6 +496,11 @@ impl DesktopStore {
                             break;
                         }
                     }
+                    auto_collapse_aged_thinking(
+                        items,
+                        &self.user_toggled_thinking,
+                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                    );
                     for item in items.iter_mut() {
                         if let TimelineItem::SessionHandoff { status, .. } = item
                             && *status == HandoffStatus::Pending

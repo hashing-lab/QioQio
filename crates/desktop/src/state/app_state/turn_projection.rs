@@ -1,5 +1,9 @@
 use super::*;
 
+/// Number of subsequent content items emitted after a completed thinking block before it
+/// auto-collapses, giving the user time to read reasoning before it folds away.
+pub const THINKING_AUTO_COLLAPSE_AFTER_ITEMS: usize = 5;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveTurnTiming {
     pub started_at: std::time::Instant,
@@ -104,6 +108,10 @@ pub(crate) fn upsert_thinking_segment(
     }));
 }
 
+/// Marks any currently streaming thinking block as finished (`is_active = false`) and stamps
+/// its wall-clock duration while keeping it expanded so the user can finish reading it.
+/// Automatic folding is handled by [`auto_collapse_aged_thinking`] once
+/// [`THINKING_AUTO_COLLAPSE_AFTER_ITEMS`] subsequent content items have been emitted.
 pub(crate) fn collapse_active_thinking(
     thinking: &mut Option<ThinkingBlock>,
     segments: &mut [TurnSegment],
@@ -113,7 +121,6 @@ pub(crate) fn collapse_active_thinking(
         && tb.is_active
     {
         tb.is_active = false;
-        tb.expanded = false;
         if let Some(ms) = duration_override_ms.filter(|&m| m > 0) {
             tb.duration_ms = ms;
         }
@@ -123,9 +130,173 @@ pub(crate) fn collapse_active_thinking(
             && tb.is_active
         {
             tb.is_active = false;
-            tb.expanded = false;
             if let Some(ms) = duration_override_ms.filter(|&m| m > 0) {
                 tb.duration_ms = ms;
+            }
+        }
+    }
+}
+
+/// Auto-collapses finished, non-user-toggled thinking blocks in `segments` once at least
+/// `after_items` subsequent content segments have been emitted after them.
+pub(crate) fn auto_collapse_aged_thinking_segments(
+    turn_id: &str,
+    segments: &mut [TurnSegment],
+    user_toggled: &HashSet<(String, Option<usize>)>,
+    after_items: usize,
+) -> Option<bool> {
+    let mut following = 0usize;
+    let mut last_thinking_expanded = None;
+    for (seg_idx, seg) in segments.iter_mut().enumerate().rev() {
+        match seg {
+            TurnSegment::Thinking(tb) => {
+                if !tb.is_active
+                    && tb.expanded
+                    && following >= after_items
+                    && !user_toggled.contains(&(turn_id.to_owned(), Some(seg_idx)))
+                    && !user_toggled.contains(&(turn_id.to_owned(), None))
+                {
+                    tb.expanded = false;
+                }
+                if last_thinking_expanded.is_none() {
+                    last_thinking_expanded = Some(tb.expanded);
+                }
+                if !sanitize_thinking_text(&tb.text).is_empty() {
+                    following += 1;
+                }
+            }
+            TurnSegment::Markdown { text, .. } => {
+                if !text.trim().is_empty() {
+                    following += 1;
+                }
+            }
+            TurnSegment::ToolGroup { entry_ids, .. } => {
+                if !entry_ids.is_empty() {
+                    following += 1;
+                }
+            }
+            TurnSegment::Interaction { item_id } => {
+                if !item_id.is_empty() {
+                    following += 1;
+                }
+            }
+        }
+    }
+    last_thinking_expanded
+}
+
+/// Auto-collapses finished, non-user-toggled thinking blocks across a thread's entire timeline
+/// once at least `after_items` subsequent content items (segments or later timeline entries)
+/// have been emitted after them.
+pub(crate) fn auto_collapse_aged_thinking(
+    items: &mut [TimelineItem],
+    user_toggled: &HashSet<(String, Option<usize>)>,
+    after_items: usize,
+) {
+    let mut anchored_ids: HashSet<String> = HashSet::new();
+    for item in items.iter() {
+        if let TimelineItem::AssistantTurn { segments, .. } = item {
+            for seg in segments {
+                if let TurnSegment::Interaction { item_id } = seg {
+                    anchored_ids.insert(item_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut following = 0usize;
+    for item in items.iter_mut().rev() {
+        match item {
+            TimelineItem::AssistantTurn {
+                id,
+                thinking,
+                work_log,
+                markdown,
+                segments,
+                ..
+            } => {
+                if !segments.is_empty() {
+                    let mut latest_tb_expanded = None;
+                    for (seg_idx, seg) in segments.iter_mut().enumerate().rev() {
+                        match seg {
+                            TurnSegment::Thinking(tb) => {
+                                if !tb.is_active
+                                    && tb.expanded
+                                    && following >= after_items
+                                    && !user_toggled.contains(&(id.clone(), Some(seg_idx)))
+                                    && !user_toggled.contains(&(id.clone(), None))
+                                {
+                                    tb.expanded = false;
+                                }
+                                if latest_tb_expanded.is_none() {
+                                    latest_tb_expanded = Some(tb.expanded);
+                                }
+                                if !sanitize_thinking_text(&tb.text).is_empty() {
+                                    following += 1;
+                                }
+                            }
+                            TurnSegment::Markdown { text, .. } => {
+                                if !text.trim().is_empty() {
+                                    following += 1;
+                                }
+                            }
+                            TurnSegment::ToolGroup { entry_ids, .. } => {
+                                if !entry_ids.is_empty() {
+                                    following += 1;
+                                }
+                            }
+                            TurnSegment::Interaction { item_id } => {
+                                if !item_id.is_empty() {
+                                    following += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(top) = thinking.as_mut() {
+                        if let Some(exp) = latest_tb_expanded {
+                            top.expanded = exp;
+                        } else if !top.is_active
+                            && top.expanded
+                            && following >= after_items
+                            && !user_toggled.contains(&(id.clone(), None))
+                        {
+                            top.expanded = false;
+                        }
+                    }
+                } else {
+                    if !markdown.trim().is_empty() {
+                        following += 1;
+                    }
+                    if !work_log.is_empty() {
+                        following += 1;
+                    }
+                    if let Some(tb) = thinking.as_mut() {
+                        if !tb.is_active
+                            && tb.expanded
+                            && following >= after_items
+                            && !user_toggled.contains(&(id.clone(), None))
+                        {
+                            tb.expanded = false;
+                        }
+                        if !sanitize_thinking_text(&tb.text).is_empty() {
+                            following += 1;
+                        }
+                    }
+                }
+            }
+            TimelineItem::UserMessage { .. }
+            | TimelineItem::SessionHandoff { .. }
+            | TimelineItem::ContextCompaction { .. }
+            | TimelineItem::ProposedPlanCard { .. }
+            | TimelineItem::ScheduleProposalCard { .. }
+            | TimelineItem::CheckpointMarker { .. }
+            | TimelineItem::ErrorBanner { .. } => {
+                following += 1;
+            }
+            TimelineItem::ApprovalCard { id, .. } | TimelineItem::AskUserCard { id, .. } => {
+                if !anchored_ids.contains(id) {
+                    following += 1;
+                }
             }
         }
     }
@@ -282,10 +453,7 @@ pub(crate) fn finalize_turn_segments(
             *thinking = None;
         } else {
             tb.text = cleaned;
-            if tb.is_active {
-                tb.is_active = false;
-                tb.expanded = false;
-            }
+            tb.is_active = false;
         }
     }
     for entry in work_log.iter_mut() {
@@ -303,10 +471,7 @@ pub(crate) fn finalize_turn_segments(
                 false
             } else {
                 tb.text = cleaned;
-                if tb.is_active {
-                    tb.is_active = false;
-                    tb.expanded = false;
-                }
+                tb.is_active = false;
                 true
             }
         }

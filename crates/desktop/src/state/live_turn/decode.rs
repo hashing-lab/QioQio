@@ -99,7 +99,7 @@ pub fn parse_stream_json_value(
                 },
             })
         }
-        "tool_call" => {
+        "tool_call" | "tool_call_planned" => {
             let name = val
                 .get("name")
                 .and_then(Value::as_str)
@@ -451,14 +451,17 @@ fn first_patch_target(patch: &str) -> Option<String> {
 
 fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String {
     match kind {
-        ToolKind::Bash => arg_str(args, &["command", "cmd", "CommandLine", "script", "session_id"])
-            .map(str::to_owned)
-            .or_else(|| {
-                arg_str(args, &["_acp_title"])
-                    .filter(|t| !t.eq_ignore_ascii_case(name))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default(),
+        ToolKind::Bash => arg_str(
+            args,
+            &["command", "cmd", "CommandLine", "script", "input", "stdin", "session_id"],
+        )
+        .map(str::to_owned)
+        .or_else(|| {
+            arg_str(args, &["_acp_title"])
+                .filter(|t| !t.eq_ignore_ascii_case(name))
+                .map(str::to_owned)
+        })
+        .unwrap_or_default(),
         ToolKind::Read | ToolKind::Write | ToolKind::Edit => {
             if let Some(path) = arg_str(
                 args,

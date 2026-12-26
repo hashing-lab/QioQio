@@ -250,6 +250,11 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
+        auto_collapse_aged_thinking(
+            timeline,
+            &self.user_toggled_thinking,
+            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+        );
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -418,6 +423,11 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
+        auto_collapse_aged_thinking(
+            timeline,
+            &self.user_toggled_thinking,
+            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+        );
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
@@ -510,6 +520,11 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
+        auto_collapse_aged_thinking(
+            timeline,
+            &self.user_toggled_thinking,
+            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+        );
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
 
@@ -632,6 +647,11 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
+        auto_collapse_aged_thinking(
+            timeline,
+            &self.user_toggled_thinking,
+            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+        );
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
 

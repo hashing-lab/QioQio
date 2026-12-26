@@ -346,7 +346,10 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
                 | "tool"
         );
 
-    let fallback_target = short_tool_target(entry, 64);
+    let fallback_target = short_tool_target(
+        entry,
+        if entry.kind == ToolKind::Bash { 240 } else { 64 },
+    );
     let stripped_title = match entry.kind {
         ToolKind::Read => {
             strip_leading_action_prefix(raw_title, &["read ", "reading ", "已读取 ", "读取 "])
@@ -369,14 +372,19 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         ToolKind::Blackboard | ToolKind::Mcp => None,
     };
 
-    let target = if let Some(rest) = stripped_title {
-        short_str(rest, 68)
+    let bash_title_is_truncated_target = entry.kind == ToolKind::Bash
+        && !entry.target.trim().is_empty()
+        && !raw_title.is_empty()
+        && (raw_title == entry.target.trim() || entry.target.trim().starts_with(raw_title));
+
+    let target = if entry.kind == ToolKind::Bash && entry.target.trim().is_empty() && is_generic_name {
+        tr(locale, "Preparing command…", "正在准备命令…").to_owned()
+    } else if bash_title_is_truncated_target && !fallback_target.is_empty() {
+        fallback_target
+    } else if let Some(rest) = stripped_title {
+        short_str(rest, 120)
     } else if !is_generic_name {
-        if entry.kind == ToolKind::Bash && raw_title == entry.target.trim() {
-            fallback_target
-        } else {
-            short_str(raw_title, 72)
-        }
+        short_str(raw_title, 120)
     } else if !fallback_target.is_empty() {
         fallback_target
     } else if !raw_title.is_empty() {
@@ -653,6 +661,16 @@ pub(super) fn render_tool_group(
     let turn_id_toggle = turn_id.to_owned();
     let group_id_toggle = group_id.map(str::to_owned);
     let st_toggle = app_state.clone();
+    let turn_id_footer_toggle = turn_id.to_owned();
+    let group_id_footer_toggle = group_id.map(str::to_owned);
+    let st_footer_toggle = app_state.clone();
+    let show_group_bottom_collapse =
+        entries.len() > 1 || entries.iter().any(|e| e.expanded);
+    let grp_collapse_id: SharedString = format!(
+        "{id_prefix}wl-grp-collapse-{turn_id}-{}",
+        group_id.unwrap_or("primary")
+    )
+    .into();
     let body_anim_id: SharedString =
         format!("{id_prefix}anim-wl-body-{turn_id}-{}", group_id.unwrap_or("primary")).into();
 
@@ -752,7 +770,53 @@ pub(super) fn render_tool_group(
                             palette,
                             locale,
                         )
-                    })),
+                    }))
+                    .when(show_group_bottom_collapse, |list| {
+                        let tid_f = turn_id_footer_toggle.clone();
+                        let gid_f = group_id_footer_toggle.clone();
+                        let st_f = st_footer_toggle.clone();
+                        list.child(
+                            h_flex().pt_0p5().child(
+                                h_flex()
+                                    .id(ElementId::Name(grp_collapse_id.clone()))
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py(px(2.0))
+                                    .rounded_md()
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(palette.text_muted)
+                                    .hover(|s| {
+                                        s.bg(palette.bg_row_hover.opacity(0.65))
+                                            .text_color(palette.text_primary)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let tid = tid_f.clone();
+                                        let gid = gid_f.clone();
+                                        st_f.update(cx, |s, cx| {
+                                            if let Some(ref g) = gid {
+                                                s.store.toggle_tool_group_collapsed(&tid, g);
+                                            } else {
+                                                s.store.toggle_work_log_collapsed(&tid);
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::ChevronUp)
+                                            .size(palette.icon(11.5))
+                                            .text_color(palette.text_muted.opacity(0.8)),
+                                    )
+                                    .child(inline_label(
+                                        tr(locale, "Collapse steps", "收起执行记录"),
+                                        palette.fonts.xs,
+                                        palette,
+                                    ))
+                                    .test_support(),
+                            ),
+                        )
+                    }),
                 ElementId::Name(body_anim_id),
             ))
         })
@@ -816,6 +880,9 @@ fn render_tool_step_row(
     let st_open_row = app_state.clone();
     let st_open_card_btn = app_state.clone();
     let st_open_card_icon = app_state.clone();
+    let st_collapse_card = app_state.clone();
+    let tid_collapse = turn_id.to_owned();
+    let eid_collapse = entry.id.clone();
     let is_blackboard = entry.kind == ToolKind::Blackboard;
     let bb_target_key = entry.target.trim().to_owned();
     let parts = step_row_parts(&entry, locale);
@@ -828,8 +895,9 @@ fn render_tool_step_row(
     let row_tooltip = {
         let mut tip_parts = Vec::new();
         let target_raw = entry.target.trim();
+        let tip_cap = if entry.kind == ToolKind::Bash { 400 } else { 120 };
         if !target_raw.is_empty() && target_raw != parts.target {
-            tip_parts.push(short_str(target_raw, 120));
+            tip_parts.push(short_str(target_raw, tip_cap));
         }
         if let Some(dur) = format_duration_hint(entry.duration_ms) {
             tip_parts.push(dur);
@@ -1114,15 +1182,33 @@ fn render_tool_step_row(
                                                     )),
                                             )
                                         })
-                                        .child(render_selectable_terminal_text(
-                                            &format!("wl-input-{key}"),
-                                            if is_bash { "bash" } else { "" },
-                                            &entry.target,
-                                            palette.text_primary,
-                                            palette.fonts.body,
-                                            false,
-                                            palette,
-                                        )),
+                                        .child({
+                                            let is_long_target = entry.target.lines().count() > 10
+                                                || entry.target.chars().count() > 600;
+                                            let text_el = render_selectable_terminal_text(
+                                                &format!("wl-input-{key}"),
+                                                if is_bash { "bash" } else { "" },
+                                                &entry.target,
+                                                palette.text_primary,
+                                                palette.fonts.body,
+                                                false,
+                                                palette,
+                                            );
+                                            if is_long_target {
+                                                div()
+                                                    .id(ElementId::Name(
+                                                        format!("wl-input-scroll-{key}").into(),
+                                                    ))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .max_h(px(260.0))
+                                                    .overflow_y_scrollbar()
+                                                    .child(text_el)
+                                                    .into_any_element()
+                                            } else {
+                                                text_el
+                                            }
+                                        }),
                                 )
                                 .when(!is_bash, |row| {
                                     let open_opt = card_preview_path.clone();
@@ -1200,54 +1286,80 @@ fn render_tool_step_row(
                                 }),
                         )
                     })
-                    .when(is_blackboard, |card| {
-                        let key_jump = bb_target_key.clone();
-                        card.child(
-                            h_flex().pt_0p5().justify_end().child(
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(palette.border_subtle.opacity(0.6))
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .when(is_blackboard, |bar| {
+                                let key_jump = bb_target_key.clone();
+                                bar.child(
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("{id_prefix}wl-open-bb-{}", entry.id).into(),
+                                        ),
+                                        tr(locale, "Open in Blackboard", "在黑板中查看"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::Database))
+                                    .on_click(move |_, _, cx| {
+                                        let opt_key =
+                                            (!key_jump.is_empty()).then_some(key_jump.as_str());
+                                        st_bb.update(cx, |s, cx| {
+                                            s.store.open_blackboard_at_key(opt_key);
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .when(entry.diff_stats.is_some(), |bar| {
+                                bar.child(
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("{id_prefix}wl-open-diff-{}", entry.id).into(),
+                                        ),
+                                        tr(locale, "View in Diff", "查看变更"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::FileDiff))
+                                    .on_click(move |_, _, cx| {
+                                        st_diff.update(cx, |s, cx| {
+                                            s.store.right_dock_open = true;
+                                            s.store.right_dock_tab = RightDockTab::Diff;
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
                                 action_button(
-                                    ElementId::Name(
-                                        format!("{id_prefix}wl-open-bb-{}", entry.id).into(),
-                                    ),
-                                    tr(locale, "Open in Blackboard", "在黑板中查看"),
+                                    ElementId::Name(format!("wl-card-collapse-{key}").into()),
+                                    tr(locale, "Collapse", "收起"),
                                     ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
-                                .icon(Icon::new(LucideIcon::Database))
+                                .icon(Icon::new(LucideIcon::ChevronUp))
+                                .tooltip(tr(locale, "Collapse details", "收起详情"))
                                 .on_click(move |_, _, cx| {
-                                    let opt_key =
-                                        (!key_jump.is_empty()).then_some(key_jump.as_str());
-                                    st_bb.update(cx, |s, cx| {
-                                        s.store.open_blackboard_at_key(opt_key);
+                                    cx.stop_propagation();
+                                    let t = tid_collapse.clone();
+                                    let e = eid_collapse.clone();
+                                    st_collapse_card.update(cx, |s, cx| {
+                                        s.store.toggle_work_log_entry_expanded(&t, &e);
                                         cx.notify();
                                     });
                                 }),
                             ),
-                        )
-                    })
-                    .when(entry.diff_stats.is_some(), |card| {
-                        card.child(
-                            h_flex().pt_0p5().justify_end().child(
-                                action_button(
-                                    ElementId::Name(
-                                        format!("{id_prefix}wl-open-diff-{}", entry.id).into(),
-                                    ),
-                                    tr(locale, "View in Diff", "查看变更"),
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                .icon(Icon::new(LucideIcon::FileDiff))
-                                .on_click(move |_, _, cx| {
-                                    st_diff.update(cx, |s, cx| {
-                                        s.store.right_dock_open = true;
-                                        s.store.right_dock_tab = RightDockTab::Diff;
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                        )
-                    })
+                    )
                     .test_support(),
             )
         })

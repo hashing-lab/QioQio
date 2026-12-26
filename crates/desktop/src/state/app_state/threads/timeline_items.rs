@@ -30,6 +30,8 @@ impl DesktopStore {
     }
 
     pub fn toggle_thinking_expanded(&mut self, item_id: &str) {
+        self.user_toggled_thinking
+            .insert((item_id.to_owned(), None));
         if let Some(tid) = self.active_thread_id.clone() {
             if let Some(items) = self.timelines.get_mut(&tid) {
                 for item in items {
@@ -71,6 +73,8 @@ impl DesktopStore {
     }
 
     pub fn toggle_thinking_segment_expanded(&mut self, turn_id: &str, seg_idx: usize) {
+        self.user_toggled_thinking
+            .insert((turn_id.to_owned(), Some(seg_idx)));
         if let Some(tid) = self.active_thread_id.clone() {
             if let Some(items) = self.timelines.get_mut(&tid) {
                 for item in items {

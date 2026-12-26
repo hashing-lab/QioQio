@@ -97,6 +97,21 @@ fn parses_stream_json_reasoning_text_tool_and_final_result() {
                 && entry.status == ToolStatus::Running
     ));
 
+    let planned = parse_stream_json_line(
+        r#"{"type":"tool_call_planned","call_id":"c3","name":"bash_pty","arguments":{"command":"forge test --match-contract BridgeLockRootCause -vvv"}}"#,
+        "t1",
+        "turn1",
+    )
+    .expect("tool_call_planned");
+    assert!(matches!(
+        planned,
+        LiveTurnEvent::ToolUpdate { entry, .. }
+            if entry.id == "c3"
+                && entry.kind == ToolKind::Bash
+                && entry.target == "forge test --match-contract BridgeLockRootCause -vvv"
+                && entry.status == ToolStatus::Running
+    ));
+
     let res = parse_stream_json_line(
         r#"{"type":"tool_result","call_id":"c2","name":"bash","is_error":false,"duration_ms":24,"output":"Tue Dec 8 18:31:18 CST 2026"}"#,
         "t1",

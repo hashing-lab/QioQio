@@ -1650,7 +1650,8 @@ fn live_turn_tracks_timings_filters_heartbeat_thinking_and_auto_collapses() {
     assert!(active_tb.expanded);
     assert!(active_tb.is_active);
 
-    // First markdown chunk auto-collapses thinking and stamps real thinking duration
+    // First markdown chunk finishes active thinking (stamps real thinking duration) while
+    // keeping it expanded until 5 subsequent content items have been emitted.
     store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
         thread_id: tid.clone(),
         turn_id: turn2.clone(),
@@ -1675,12 +1676,127 @@ fn live_turn_tracks_timings_filters_heartbeat_thinking_and_auto_collapses() {
         } => {
             assert_eq!(tb.text, "Run date command.");
             assert!(!tb.is_active);
-            assert!(!tb.expanded, "completed thinking must default to collapsed");
+            assert!(
+                tb.expanded,
+                "thinking must remain expanded with only 1 subsequent item (< 5)"
+            );
             assert!(tb.duration_ms >= 200, "expected real thinking duration_ms, got {}", tb.duration_ms);
             assert!(*duration_ms >= 350, "expected real turn duration_ms, got {duration_ms}");
         }
         other => panic!("expected AssistantTurn with sanitized ThinkingBlock, got {other:?}"),
     }
+}
+
+#[test]
+fn thinking_auto_collapses_only_after_five_subsequent_items_and_respects_manual_toggle() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Thinking Collapse Delay".into()));
+    let (_, turn_id, _) = store
+        .submit_composer_text("run multi-step audit")
+        .expect("submit turn");
+
+    // Segment 0: Thinking #1
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "First reasoning burst.".to_owned(),
+    });
+    let seg_expanded = |s: &DesktopStore, idx: usize| -> bool {
+        s.timelines[&tid]
+            .iter()
+            .find_map(|item| match item {
+                TimelineItem::AssistantTurn { id, segments, .. } if id == &turn_id => {
+                    match segments.get(idx) {
+                        Some(TurnSegment::Thinking(tb)) => Some(tb.expanded),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("thinking segment")
+    };
+    assert!(seg_expanded(&store, 0));
+
+    // Subsequent item #1: Markdown
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "Step 1 note.".to_owned(),
+    });
+    assert!(seg_expanded(&store, 0), "still expanded after 1 item");
+
+    // Subsequent item #2: ToolGroup (even multiple parallel tools count as 1 block)
+    for cid in ["c1", "c2"] {
+        store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+            thread_id: tid.clone(),
+            turn_id: turn_id.clone(),
+            entry: WorkLogEntry {
+                id: cid.to_owned(),
+                kind: ToolKind::Bash,
+                title: "bash_pty".to_owned(),
+                target: format!("echo {cid}"),
+                status: ToolStatus::Success,
+                duration_ms: 10,
+                summary: String::new(),
+                detail_output: cid.to_owned(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            },
+        });
+    }
+    assert!(seg_expanded(&store, 0), "still expanded after 2 items");
+
+    // Subsequent item #3: Thinking #2
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "Second reasoning burst.".to_owned(),
+    });
+    assert!(seg_expanded(&store, 0), "still expanded after 3 items");
+    assert!(seg_expanded(&store, 3), "second thinking starts expanded");
+
+    // Subsequent item #4: ToolGroup #2
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "c3".to_owned(),
+            kind: ToolKind::Read,
+            title: "read".to_owned(),
+            target: "src/lib.rs".to_owned(),
+            status: ToolStatus::Success,
+            duration_ms: 5,
+            summary: String::new(),
+            detail_output: "fn main() {}".to_owned(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    assert!(seg_expanded(&store, 0), "still expanded after 4 items");
+
+    // Subsequent item #5: Markdown #2 -> NOW Thinking #1 auto-collapses while Thinking #2 stays open!
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "Fifth item arrives.".to_owned(),
+    });
+    assert!(!seg_expanded(&store, 0), "Thinking #1 must auto-collapse after 5 subsequent items");
+    assert!(seg_expanded(&store, 3), "Thinking #2 has only 2 subsequent items and must stay open");
+
+    // If user manually re-expands Thinking #1, further output must NOT auto-collapse it again.
+    store.toggle_thinking_segment_expanded(&turn_id, 0);
+    assert!(seg_expanded(&store, 0));
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "Third reasoning burst.".to_owned(),
+    });
+    assert!(
+        seg_expanded(&store, 0),
+        "user-re-expanded thinking block must not be auto-collapsed again"
+    );
 }
 
 #[test]

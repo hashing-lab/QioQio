@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -810,6 +810,9 @@ pub struct DesktopStore {
     pub remote_hub_advanced_open: bool,
     /// In-memory wall-clock timers + raw thinking buffers keyed by active `turn_id`.
     pub(crate) active_turn_timings: HashMap<String, ActiveTurnTiming>,
+    /// Thinking blocks explicitly toggled by the user `(turn_id, seg_idx)` so delayed
+    /// auto-collapse never overrides manual expand/collapse choices.
+    pub(crate) user_toggled_thinking: HashSet<(String, Option<usize>)>,
     pub compaction_in_flight: Option<ThreadId>,
     /// Compaction timeline cards that succeeded in runtime/daemon but failed SQLite persistence.
     /// Held so subsequent standalone `StatusUpdate` / `Welcome` frames cannot persist usage

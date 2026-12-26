@@ -530,3 +530,93 @@ fn work_log_read_write_edit_files_open_in_right_dock_including_external_paths(
         Some("pocs/ASRPoC.t.sol".to_owned())
     );
 }
+
+#[gpui_kit::test]
+fn long_bash_command_card_is_bounded_and_collapses_from_bottom_footer(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{
+        TimelineItem, ToolKind, ToolStatus, TurnSegment, WorkLogEntry,
+    };
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let workspace = tempfile::tempdir().unwrap();
+    let ui = UiDriver::launch_live_workdir(cx, workspace.path());
+    let long_cmd = (1..=30)
+        .map(|i| format!("echo 'long bash heredoc line {i:02} with extra arguments'"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        s.timelines.insert(
+            tid,
+            vec![TimelineItem::AssistantTurn {
+                id: "t-bash-long".to_owned(),
+                model_id: "glm-5.4".to_owned(),
+                agent_backend: None,
+                participant: None,
+                task_worktree_id: None,
+                thinking: None,
+                work_log: vec![
+                    WorkLogEntry {
+                        id: "e-bash-1".to_owned(),
+                        kind: ToolKind::Bash,
+                        title: "bash_pty".to_owned(),
+                        target: long_cmd.clone(),
+                        status: ToolStatus::Success,
+                        duration_ms: 850,
+                        summary: String::new(),
+                        detail_output: "ok".to_owned(),
+                        expanded: true,
+                        diff_stats: None,
+                        delegated_agent: None,
+                    },
+                    WorkLogEntry {
+                        id: "e-bash-2".to_owned(),
+                        kind: ToolKind::Bash,
+                        title: "bash_pty".to_owned(),
+                        target: "forge test -vvv".to_owned(),
+                        status: ToolStatus::Running,
+                        duration_ms: 0,
+                        summary: String::new(),
+                        detail_output: String::new(),
+                        expanded: false,
+                        diff_stats: None,
+                        delegated_agent: None,
+                    },
+                ],
+                work_log_collapsed: false,
+                markdown: String::new(),
+                segments: vec![TurnSegment::ToolGroup {
+                    id: "grp-bash".to_owned(),
+                    entry_ids: vec!["e-bash-1".to_owned(), "e-bash-2".to_owned()],
+                    collapsed: false,
+                }],
+                is_streaming: true,
+                duration_ms: 900,
+                tokens_in: 100,
+                tokens_out: 10,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            }],
+        );
+    });
+
+    // Long bash card renders with bounded height and a bottom collapse button.
+    ui.assert_visible(cx, "wl-card-t-bash-long-e-bash-1");
+    ui.assert_visible(cx, "wl-card-collapse-t-bash-long-e-bash-1");
+    ui.assert_visible(cx, "wl-grp-collapse-t-bash-long-grp-bash");
+    let card_h = ui.bounds(cx, "wl-card-t-bash-long-e-bash-1").size.height;
+    assert!(
+        card_h <= px(460.0),
+        "30-line bash command card must stay bounded with internal scroll, got {card_h:?}"
+    );
+
+    // Clicking the bottom Collapse button folds the card immediately without scrolling up.
+    ui.click(cx, "wl-card-collapse-t-bash-long-e-bash-1");
+    ui.assert_absent(cx, "wl-card-t-bash-long-e-bash-1");
+
+    // Clicking the bottom group collapse control folds the entire tool group.
+    ui.click(cx, "wl-grp-collapse-t-bash-long-grp-bash");
+    ui.assert_absent(cx, "wl-row-t-bash-long-e-bash-1");
+    ui.assert_absent(cx, "wl-grp-collapse-t-bash-long-grp-bash");
+}
