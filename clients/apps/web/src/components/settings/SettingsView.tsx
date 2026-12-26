@@ -207,6 +207,17 @@ export function SettingsView({
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
+                onFocus={(event) => {
+                  const button = event.currentTarget;
+                  const strip = button.parentElement;
+                  if (!strip || !button.matches(":focus-visible")) return;
+                  const bounds = strip.getBoundingClientRect();
+                  const itemBounds = button.getBoundingClientRect();
+                  const delta = itemBounds.left < bounds.left
+                    ? itemBounds.left - bounds.left
+                    : Math.max(0, itemBounds.right - bounds.right);
+                  if (Math.abs(delta) > 0.5) strip.scrollLeft += delta;
+                }}
                 aria-current={tab === item.id ? "page" : undefined}
                 className={`shrink-0 h-8 px-3 rounded-[var(--qio-radius-md)] text-xs cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--qio-focus)] ${
                   tab === item.id

@@ -103,3 +103,17 @@ it("finds Extensions when searching for the agents or skills shown inside it", (
   fireEvent.click(screen.getByRole("button", { name: "扩展" }));
   expect(screen.getByRole("heading", { name: "扩展" })).toBeVisible();
 });
+
+it("reveals a clipped compact category only for keyboard focus", () => {
+  fixture(true);
+  const nav = screen.getByRole("navigation");
+  const button = within(nav).getAllByRole("button").at(-1)!;
+  vi.spyOn(nav, "getBoundingClientRect").mockReturnValue(new DOMRect(12, 0, 296, 32));
+  vi.spyOn(button, "getBoundingClientRect").mockReturnValue(new DOMRect(248, 0, 80, 32));
+  const modality = vi.spyOn(button, "matches").mockReturnValue(false);
+  fireEvent.focus(button);
+  expect(nav.scrollLeft).toBe(0);
+  modality.mockReturnValue(true);
+  fireEvent.focus(button);
+  expect(nav.scrollLeft).toBe(20);
+});
