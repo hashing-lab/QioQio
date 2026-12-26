@@ -134,7 +134,7 @@ export function SchedulesView({
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-[var(--qio-canvas)] text-[var(--qio-text)]">
+    <div className="qio-schedules-pane flex-1 min-h-0 flex flex-col bg-[var(--qio-canvas)] text-[var(--qio-text)]">
       <header className="h-12 shrink-0 px-4 border-b border-[var(--qio-line-subtle)] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           {(showEditor || onBack) && (
@@ -412,7 +412,7 @@ export function SchedulesView({
                 {state.recentRuns.map((run) => (
                   <div
                     key={run.run_id}
-                    className="rounded-[10px] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-3 py-2 flex items-center justify-between gap-2 text-[var(--qio-font-xs)]"
+                    className="qio-history-row rounded-[10px] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-3 py-2 flex items-center justify-between gap-2 text-[var(--qio-font-xs)]"
                   >
                     <div className="min-w-0">
                       <div className="font-medium text-[var(--qio-text)] truncate">
@@ -429,7 +429,7 @@ export function SchedulesView({
                       )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0 font-mono text-[11px]">
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] text-[var(--qio-secondary)]">
+                      <span data-run-status={run.status} className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] text-[var(--qio-secondary)]">
                         {runStatusLabel(run.status, t)}
                       </span>
                       <span className="text-[var(--qio-muted)]">{fmtTs(run.started_at_ms)}</span>

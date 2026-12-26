@@ -285,3 +285,18 @@
   background: transparent;
 }
 ::highlight(qio-thread-search) { background-color: var(--qio-accent); color: var(--qio-surface); }
+
+.qio-schedules-pane { container: schedules / inline-size; }
+.qio-history-row [data-run-status] {
+  max-width: 14ch;
+  overflow-wrap: anywhere;
+}
+@container schedules (min-width: 825px) {
+  .qio-history-row { display: grid; grid-template-columns: minmax(0,1fr) 105px 150px; }
+  .qio-history-row > :last-child { display: contents; }
+  .qio-history-row [data-run-status] { justify-self: start; max-width: 100%; overflow-wrap: anywhere; background: transparent; }
+  .qio-history-row [data-run-status="running"] { color: var(--qio-accent); }
+  .qio-history-row [data-run-status="succeeded"] { color: var(--qio-success); }
+  .qio-history-row [data-run-status="failed"] { color: var(--qio-danger); }
+  .qio-history-row [data-run-status="missed"] { color: var(--qio-warning); }
+}

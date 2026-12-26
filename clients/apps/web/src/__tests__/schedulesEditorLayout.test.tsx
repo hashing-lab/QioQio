@@ -50,6 +50,7 @@ it("exposes paused status and non-default settings when editing without expandin
 it("labels known history states and preserves unknown status for viewers", () => {
   const statuses = ["running", "succeeded", "failed", "missed", "queued", "idle", "future-state"];
   const save = setup("viewer", [], statuses.map(status => ({ run_id: status, schedule_id: "demo", status })));
+  expect(screen.getByText("Failed", { exact: true }).getAttribute("data-run-status")).toBe("failed");
   for (const label of ["Running", "Succeeded", "Failed", "Missed", "Queued", "Ready", "future-state"]) {
     expect(screen.getByText(label, {exact: true})).toBeTruthy();
   }
