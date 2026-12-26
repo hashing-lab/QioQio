@@ -117,3 +117,8 @@ it("reveals a clipped compact category only for keyboard focus", () => {
   fireEvent.focus(button);
   expect(nav.scrollLeft).toBe(20);
 });
+
+it("uses the theme's small preference text scale for general settings", () => {
+  fixture();
+  expect(screen.getByText("语言").closest("section")?.parentElement).toHaveClass("text-[length:var(--qio-font-xs)]");
+});

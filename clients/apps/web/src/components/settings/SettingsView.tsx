@@ -253,7 +253,7 @@ export function SettingsView({
         <div key={tab} className={`flex-1 min-h-0 overflow-y-auto qio-scrollbar ${compact ? "p-4 sm:p-6" : "px-6 py-6 min-[1050px]:px-10"}`}>
           <div className={compact ? "max-w-[740px] mx-auto" : "max-w-[940px] mx-auto"}>
             {tab === "preferences" && (
-              <div className="w-full max-w-[640px] space-y-4 text-[var(--qio-font-xs)]">
+              <div className="w-full max-w-[640px] space-y-4 text-[length:var(--qio-font-xs)]">
                 <section className="@container space-y-2">
                   <div id={themeLabelId} className="text-[length:var(--qio-font-sm)] font-semibold text-[var(--qio-text)]">
                     {t("Brand Theme", "主题配色")}
