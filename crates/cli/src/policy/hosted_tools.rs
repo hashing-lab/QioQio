@@ -175,6 +175,14 @@ impl HostedTools {
             {
                 return false;
             }
+            if matches!(spec.name.as_str(), "bash_pty" | "mux_session") {
+                if profile.sandbox.allow_shell == Some(false) {
+                    return false;
+                }
+                if profile.sandbox.allow_shell == Some(true) && !self.plan.is_active() {
+                    return true;
+                }
+            }
             if profile.sandbox.read_only_rootfs {
                 if matches!(
                     spec.name.as_str(),
@@ -273,6 +281,9 @@ fn is_allowed_hosted_delegation(profile: &ProfileConfig, arguments: &Value) -> b
         .and_then(Value::as_str)
         .unwrap_or("native");
     if executor == "native" {
+        if !profile.sandbox.read_only_rootfs {
+            return true;
+        }
         return arguments
             .get("strategy")
             .is_none_or(|v| v.as_str() == Some("static_search"));

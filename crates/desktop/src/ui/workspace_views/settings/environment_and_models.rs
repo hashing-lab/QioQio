@@ -524,15 +524,18 @@ pub(super) fn render_settings_gateway_tab(
     let _ = app_state;
 
     v_flex()
-        .gap_5()
+        .gap_6()
         .child(flat_section_heading(
             tr(locale, "Security & Approvals", "安全与审批"),
             Some(tr(
                 locale,
-                "M10 safety policies are enforced by the runtime and cannot be bypassed by UI actions.",
-                "M10 安全策略由运行时强制执行，无法通过 UI 操作绕过。",
+                "Configure per-scenario capabilities and review recent approval decisions. Core M10 credential and docker.sock redlines always stay active.",
+                "管理各场景的默认权限与能力，并查看本会话审批历史；核心凭据与 docker.sock 红线始终受 M10 保护。",
             )),
             palette,
+        ))
+        .child(super::scenario_capabilities::render_scenario_capabilities_section(
+            app_state, palette, cx,
         ))
         .child(
             v_flex()

@@ -149,13 +149,13 @@ pub fn scenario_description(id: &str, locale: Locale) -> &'static str {
         ),
         "code-audit" => tr(
             locale,
-            "Code security audit · deep static inspection & findings review",
-            "代码审计场景 · 深度静态分析与漏洞排查",
+            "Code security audit · deep inspection, Shell PoC verification & findings review",
+            "代码审计场景 · 深度静态分析、漏洞排查与 Shell/PoC 验证",
         ),
         "cyber" => tr(
             locale,
-            "Offline defensive review of local code and configuration",
-            "离线审计本地代码与配置",
+            "Security research & vulnerability verification · Shell, PoC execution & audit",
+            "安全研究与漏洞验证 · 开放 Shell、工作区写入、外部读取与 PoC 复现",
         ),
         "general-collab-proposal" => tr(
             locale,

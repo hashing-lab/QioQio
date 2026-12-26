@@ -35,6 +35,11 @@ fn external_reads_all_registry() -> &'static RwLock<BTreeSet<SessionId>> {
     GRANTS.get_or_init(|| RwLock::new(BTreeSet::new()))
 }
 
+fn scenario_external_reads_registry() -> &'static RwLock<BTreeSet<SessionId>> {
+    static GRANTS: OnceLock<RwLock<BTreeSet<SessionId>>> = OnceLock::new();
+    GRANTS.get_or_init(|| RwLock::new(BTreeSet::new()))
+}
+
 /// Expands a leading `~` / `~/` path using `$HOME` (or `%USERPROFILE%`).
 pub fn expand_tilde_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
@@ -181,6 +186,27 @@ pub fn is_session_external_reads_all_granted(session_id: &SessionId) -> bool {
         .is_some_and(|g| g.contains(session_id))
 }
 
+/// Sets whether the active scenario configuration enables non-sensitive external reads
+/// for `session_id` without per-call prompts (kept separate from operator HITL grants so
+/// scenario switches can toggle it dynamically without wiping operator grants).
+pub fn set_session_scenario_external_reads(session_id: &SessionId, allow: bool) {
+    if let Ok(mut guard) = scenario_external_reads_registry().write() {
+        if allow {
+            guard.insert(session_id.clone());
+        } else {
+            guard.remove(session_id);
+        }
+    }
+}
+
+/// Returns `true` when the active scenario configuration allows non-sensitive external reads.
+pub fn is_session_scenario_external_reads_enabled(session_id: &SessionId) -> bool {
+    scenario_external_reads_registry()
+        .read()
+        .ok()
+        .is_some_and(|g| g.contains(session_id))
+}
+
 fn is_session_external_read_path_granted(session_id: &SessionId, candidate: &Path) -> bool {
     let Ok(guard) = external_read_paths_registry().read() else {
         return false;
@@ -211,6 +237,7 @@ fn is_session_external_read_path_granted(session_id: &SessionId, candidate: &Pat
 pub fn is_external_read_scope_allowed(session_id: &SessionId, candidate: &Path) -> bool {
     is_session_read_granted(session_id, candidate)
         || is_session_external_reads_all_granted(session_id)
+        || is_session_scenario_external_reads_enabled(session_id)
         || is_one_shot_read_approved(session_id, candidate)
         || is_session_external_read_path_granted(session_id, candidate)
 }
@@ -224,6 +251,9 @@ pub fn clear_session_read_grants(session_id: &SessionId) {
         guard.remove(session_id);
     }
     if let Ok(mut guard) = external_reads_all_registry().write() {
+        guard.remove(session_id);
+    }
+    if let Ok(mut guard) = scenario_external_reads_registry().write() {
         guard.remove(session_id);
     }
 }

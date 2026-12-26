@@ -403,6 +403,13 @@ impl DesktopStore {
                 self.active_locale().tag().to_owned(),
             ));
         }
+        if !extra_env
+            .iter()
+            .any(|(k, _)| k == "QIOQIO_SCENARIO_CAPABILITIES_JSON")
+            && let Some(json) = self.config.scenario_capabilities_env_json()
+        {
+            extra_env.push(("QIOQIO_SCENARIO_CAPABILITIES_JSON".to_owned(), json));
+        }
         if let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) {
             // Only Native members route through loopback Gateway proxy env vars.
             // Antigravity members strictly run official local `agy acp`.

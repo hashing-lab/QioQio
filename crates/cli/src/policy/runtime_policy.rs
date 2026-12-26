@@ -139,9 +139,23 @@ impl RuntimePolicyPlugin {
     ) -> CoreResult<()> {
         if !matches!(
             call.name.as_str(),
-            "write" | "edit" | "apply_patch" | "bash_pty"
+            "write" | "edit" | "apply_patch" | "bash_pty" | "mux_session"
         ) {
             return Ok(());
+        }
+
+        if matches!(call.name.as_str(), "bash_pty" | "mux_session") {
+            match profile.sandbox.allow_shell {
+                Some(false) => {
+                    return Err(CoreError::SafetyViolation(format!(
+                        "scenario policy disables '{}' shell execution",
+                        call.name
+                    )));
+                }
+                Some(true) => return Ok(()),
+                None if call.name == "mux_session" => return Ok(()),
+                None => {}
+            }
         }
 
         if profile.sandbox.writable_paths.is_empty() {

@@ -168,6 +168,13 @@ pub struct SandboxConfig {
     /// Wall-clock safety cap (secs) for auto-detached background `bash_pty` jobs before reaping.
     #[serde(default = "default_background_job_max_wall_secs")]
     pub background_job_max_wall_secs: u64,
+    /// Explicit shell (`bash_pty` / `mux_session`) permission override (`None` = inherit workspace write policy).
+    #[serde(default)]
+    pub allow_shell: Option<bool>,
+    /// Allow non-sensitive read-only access outside the workspace without per-call HITL prompts
+    /// (NEVER exempts sensitive files, `docker.sock`, `denied_paths`, or writes).
+    #[serde(default)]
+    pub allow_external_reads: bool,
 }
 
 fn default_sandbox_mode() -> String {
@@ -206,6 +213,8 @@ impl Default for SandboxConfig {
             bash_sync_detach_ms: 0,
             max_background_jobs: default_max_background_jobs(),
             background_job_max_wall_secs: default_background_job_max_wall_secs(),
+            allow_shell: None,
+            allow_external_reads: false,
         }
     }
 }

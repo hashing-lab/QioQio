@@ -162,6 +162,7 @@ async fn spawn_controller_with_role_llms(
             std::mem::take(&mut host_options.profiles),
             explicit_untrusted,
         )?);
+        hosted.bind_session_id(session_id.clone());
         hosted.bind_acp_context(workspace_root.clone(), host_options.work_mode, &profile);
         let saved = hosted.snapshot()?;
         if saved.scenario != profile.scenario.id {
@@ -176,6 +177,10 @@ async fn spawn_controller_with_role_llms(
             let hosted_mode = hosted_interaction_mode(host_options.work_mode, &profile);
             constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode, explicit_untrusted);
         }
+        qioqio_tools::explicit_read_grants::set_session_scenario_external_reads(
+            &session_id,
+            profile.sandbox.allow_external_reads,
+        );
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, saved.read_grants);
         qioqio_tools::explicit_read_grants::grant_session_external_read_paths(
             &session_id,

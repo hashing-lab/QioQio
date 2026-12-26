@@ -626,6 +626,13 @@ impl AppState {
                             self.store.active_locale().tag().to_owned(),
                         ));
                     }
+                    if !extra_env
+                        .iter()
+                        .any(|(k, _)| k == "QIOQIO_SCENARIO_CAPABILITIES_JSON")
+                        && let Some(json) = self.store.config.scenario_capabilities_env_json()
+                    {
+                        extra_env.push(("QIOQIO_SCENARIO_CAPABILITIES_JSON".to_owned(), json));
+                    }
                     let session_dir = self.store.thread_session_dir(&thread_id);
                     if let Some(proj) = target_project.as_ref() {
                         extra_env.push((

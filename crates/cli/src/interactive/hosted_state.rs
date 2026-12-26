@@ -30,6 +30,79 @@ pub(crate) struct HostedSessionOptions {
     pub shared_blackboard: Option<(PathBuf, BlackboardBackend, Arc<dyn BlackboardStore>)>,
 }
 
+pub const SCENARIO_CAPABILITIES_ENV: &str = "QIOQIO_SCENARIO_CAPABILITIES_JSON";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedScenarioCapabilityOverride {
+    #[serde(default)]
+    pub allow_shell: Option<bool>,
+    #[serde(default)]
+    pub allow_workspace_write: Option<bool>,
+    #[serde(default)]
+    pub allow_external_reads: Option<bool>,
+    #[serde(default)]
+    pub allow_network: Option<bool>,
+}
+
+pub(crate) fn load_scenario_capability_overrides_from_env()
+-> BTreeMap<String, HostedScenarioCapabilityOverride> {
+    let Ok(raw) = std::env::var(SCENARIO_CAPABILITIES_ENV) else {
+        return BTreeMap::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return BTreeMap::new();
+    }
+    serde_json::from_str::<BTreeMap<String, HostedScenarioCapabilityOverride>>(trimmed)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| {
+            let norm = qioqio_profiles::canonical_scenario_alias(k.trim())
+                .map_or_else(|| k.trim().to_ascii_lowercase(), str::to_owned);
+            (norm, v)
+        })
+        .collect()
+}
+
+/// Resolves `(allow_shell, allow_workspace_write, allow_external_reads, allow_network)`
+/// for a Desktop hosted scenario, combining practical out-of-the-box defaults with
+/// explicit user overrides configured in Desktop Settings (`QIOQIO_SCENARIO_CAPABILITIES_JSON`).
+pub(crate) fn effective_hosted_scenario_capabilities(
+    scenario_id: &str,
+    explicit_untrusted: bool,
+    overrides: &BTreeMap<String, HostedScenarioCapabilityOverride>,
+) -> (bool, bool, bool, bool) {
+    let norm = qioqio_profiles::canonical_scenario_alias(scenario_id.trim())
+        .unwrap_or_else(|| scenario_id.trim());
+    let (mut allow_shell, mut allow_write, mut allow_external_reads, mut allow_network) =
+        if explicit_untrusted {
+            (false, false, false, false)
+        } else {
+            match norm {
+                "cyber" | "code-audit" => (true, true, true, true),
+                "general-collab-proposal" => (false, false, false, true),
+                _ => (true, true, false, true),
+            }
+        };
+    if !explicit_untrusted
+        && let Some(ov) = overrides.get(norm)
+    {
+        if let Some(v) = ov.allow_shell {
+            allow_shell = v;
+        }
+        if let Some(v) = ov.allow_workspace_write {
+            allow_write = v;
+        }
+        if let Some(v) = ov.allow_external_reads {
+            allow_external_reads = v;
+        }
+        if let Some(v) = ov.allow_network {
+            allow_network = v;
+        }
+    }
+    (allow_shell, allow_write, allow_external_reads, allow_network)
+}
+
 #[derive(Clone)]
 struct HostedAcpContext {
     workspace_root: PathBuf,
@@ -45,6 +118,8 @@ pub(crate) struct HostedSessionState {
     settings: Mutex<SessionSettings>,
     profiles: BTreeMap<String, ProfileConfig>,
     untrusted: bool,
+    scenario_overrides: BTreeMap<String, HostedScenarioCapabilityOverride>,
+    session_id: Mutex<Option<SessionId>>,
     acp_context: Mutex<Option<HostedAcpContext>>,
 }
 
@@ -105,8 +180,16 @@ impl HostedSessionState {
             children: Default::default(),
             profiles,
             untrusted,
+            scenario_overrides: load_scenario_capability_overrides_from_env(),
+            session_id: Mutex::new(None),
             acp_context: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn bind_session_id(&self, session_id: SessionId) {
+        if let Ok(mut guard) = self.session_id.lock() {
+            *guard = Some(session_id);
+        }
     }
 
     /// Binds workspace & baseline ACP role policies so subsequent runtime `switch_scenario`
@@ -170,11 +253,17 @@ impl HostedSessionState {
                 self.untrusted,
             );
         }
+        if let Some(sid) = self.session_id.lock().ok().and_then(|g| g.clone()) {
+            qioqio_tools::explicit_read_grants::set_session_scenario_external_reads(
+                &sid,
+                profile.sandbox.allow_external_reads,
+            );
+        }
         Ok(())
     }
 
     pub fn constrain_profile(&self, profile: &mut ProfileConfig) -> Result<()> {
-        constrain_hosted_profile(profile, self.untrusted);
+        constrain_hosted_profile_with_overrides(profile, self.untrusted, &self.scenario_overrides);
         let spill_dir = self.path.with_file_name(".spills");
         fs::create_dir_all(&spill_dir).context("initialize Desktop spill directory")?;
         let spill_dir = spill_dir.to_string_lossy().into_owned();
@@ -265,7 +354,10 @@ pub(crate) fn hosted_interaction_mode(
     mode: LocalWorkMode,
     profile: &ProfileConfig,
 ) -> InteractionMode {
-    if profile.scenario.id == "general-collab-proposal" {
+    if profile.scenario.id == "general-collab-proposal"
+        && profile.sandbox.read_only_rootfs
+        && profile.sandbox.allow_shell != Some(true)
+    {
         return InteractionMode::PlanMode;
     }
     match mode {
@@ -275,7 +367,11 @@ pub(crate) fn hosted_interaction_mode(
     }
 }
 
-pub(crate) fn constrain_hosted_profile(profile: &mut ProfileConfig, untrusted: bool) {
+pub(crate) fn constrain_hosted_profile_with_overrides(
+    profile: &mut ProfileConfig,
+    untrusted: bool,
+    overrides: &BTreeMap<String, HostedScenarioCapabilityOverride>,
+) {
     let cyber = profile.scenario.id == "cyber";
     let isolated = untrusted || is_untrusted_profile(profile);
     for required in ["m06_sandbox_isolation", "m10_safety_guard"] {
@@ -304,19 +400,77 @@ pub(crate) fn constrain_hosted_profile(profile: &mut ProfileConfig, untrusted: b
     if cyber {
         profile.scenario.topology = TopologyKind::Single;
         profile.scenario.default_role = "worker".to_owned();
-        profile.sandbox.network_allowed = false;
-        profile.sandbox.read_only_rootfs = true;
-        profile.sandbox.writable_paths.clear();
-        profile.safety.network_mode = NetworkPolicy::Offline;
-        profile.safety.allowed_cidrs.clear();
-        profile.safety.allowed_domains.clear();
-        profile.safety.pinned_constraints = vec![
-            "Review local source and document evidence and remediation. Keep workspace files read-only.".to_owned(),
-        ];
+        profile.sandbox.kind = qioqio_core::SandboxKind::Local;
         config.m02_progressive_skills.force_enable.clear();
         for binding in profile.roles.values_mut() {
             binding.role_prompt = None;
         }
+    }
+
+    let (allow_shell, allow_write, allow_external_reads, allow_network) =
+        effective_hosted_scenario_capabilities(&profile.scenario.id, untrusted, overrides);
+
+    profile.sandbox.allow_shell = Some(allow_shell);
+    if allow_shell {
+        profile
+            .plugins
+            .disabled_tools
+            .retain(|t| !matches!(t.trim(), "bash_pty" | "mux_session"));
+        profile.safety.hitl_required_actions.retain(|a| {
+            !matches!(
+                a.trim(),
+                "shell_exec" | "network_scan" | "exploit_exec" | "credential_use"
+            )
+        });
+    }
+
+    if allow_write {
+        profile.sandbox.read_only_rootfs = false;
+        let write_roots: &[&str] = if matches!(profile.scenario.id.as_str(), "cyber" | "code-audit")
+        {
+            &[".", "/tmp"]
+        } else {
+            &["."]
+        };
+        for root in write_roots {
+            if !profile.sandbox.writable_paths.iter().any(|p| p == root) {
+                profile.sandbox.writable_paths.push((*root).to_owned());
+            }
+            if !profile.safety.allowed_paths.iter().any(|p| p == root) {
+                profile.safety.allowed_paths.push((*root).to_owned());
+            }
+        }
+        profile
+            .safety
+            .hitl_required_actions
+            .retain(|a| a.trim() != "file_write");
+        if matches!(profile.scenario.id.as_str(), "cyber" | "code-audit") {
+            profile.safety.pinned_constraints.retain(|c| {
+                !c.contains("Keep workspace files read-only")
+                    && !c.contains("Do not mutate repository source files")
+                    && !c.contains("Only target explicitly whitelisted CIDR/domain scope")
+            });
+        }
+    } else {
+        profile.sandbox.read_only_rootfs = true;
+        profile.sandbox.writable_paths.clear();
+        if cyber {
+            profile.safety.pinned_constraints = vec![
+                "Review local source and document evidence and remediation. Keep workspace files read-only.".to_owned(),
+            ];
+        }
+    }
+
+    profile.sandbox.allow_external_reads = allow_external_reads;
+
+    if allow_network {
+        profile.sandbox.network_allowed = true;
+        profile.safety.network_mode = NetworkPolicy::Unrestricted;
+    } else {
+        profile.sandbox.network_allowed = false;
+        profile.safety.network_mode = NetworkPolicy::ScopedWhitelist;
+        profile.safety.allowed_cidrs.clear();
+        profile.safety.allowed_domains.clear();
     }
 }
 
@@ -358,20 +512,6 @@ pub(crate) fn constrain_hosted_acp_profile(
         profile.scenario.default_role = "worker".to_owned();
     }
 
-    // In Desktop hosted Act/Auto sessions (unless explicitly `--untrusted-repo` or Plan mode),
-    // `code-audit` unlocks writable workspace reports and Guard-mode HITL-gated outbound requests
-    // (such as fetching external sources/contracts and writing audit reports) while keeping M10
-    // sensitive-file/metadata/high-risk/out-of-scope hard blocks active.
-    let relax_code_audit_for_acp = profile.scenario.id == "code-audit"
-        && interaction_mode != InteractionMode::PlanMode
-        && !explicit_untrusted;
-    if relax_code_audit_for_acp {
-        profile.sandbox.read_only_rootfs = false;
-        if !profile.sandbox.writable_paths.iter().any(|p| p == ".") {
-            profile.sandbox.writable_paths.push(".".to_owned());
-        }
-    }
-
     let covers_ws = crate::wiring::external_writable_paths_cover_workspace(profile, workspace_root);
     let needs_read_only = interaction_mode == InteractionMode::PlanMode
         || profile.sandbox.read_only_rootfs
@@ -389,8 +529,7 @@ pub(crate) fn constrain_hosted_acp_profile(
                 role.acp_permission_policy = Some(AcpPermissionPolicyConfig::DelegateHitl);
             }
         }
-        let isolated = explicit_untrusted
-            || (!relax_code_audit_for_acp && is_untrusted_profile(profile));
+        let isolated = explicit_untrusted;
         let sandbox_mode = crate::wiring::plugin_configs::resolve_sandbox_mode(profile);
         if !isolated
             && matches!(

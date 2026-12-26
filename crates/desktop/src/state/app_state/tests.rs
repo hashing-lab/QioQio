@@ -2327,3 +2327,49 @@ fn external_read_local_approval_exposes_dir_and_always_read_session_options() {
     });
     assert!(found, "expected ApprovalCard for external read");
 }
+
+#[test]
+fn desktop_config_scenario_capabilities_defaults_overrides_and_reset() {
+    use crate::infra::config::{DesktopConfig, ScenarioCapabilityKind};
+
+    let mut cfg = DesktopConfig::default();
+
+    // Cyber & code-audit default to full practical capabilities (Shell + Write + External Reads + Network).
+    let cyber_def = cfg.effective_scenario_capabilities("cyber");
+    assert!(cyber_def.allow_shell);
+    assert!(cyber_def.allow_workspace_write);
+    assert!(cyber_def.allow_external_reads);
+    assert!(cyber_def.allow_network);
+    assert!(!cfg.has_scenario_capability_override("cyber"));
+    assert!(cfg.scenario_capabilities_env_json().is_none());
+
+    // Collab defaults to read-only without Shell.
+    let collab_def = cfg.effective_scenario_capabilities("general-collab-proposal");
+    assert!(!collab_def.allow_shell);
+    assert!(!collab_def.allow_workspace_write);
+    assert!(collab_def.allow_network);
+
+    // Setting a non-default value stores an explicit override and emits env JSON.
+    cfg.set_scenario_capability("cyber", ScenarioCapabilityKind::Shell, false);
+    assert!(cfg.has_scenario_capability_override("cyber"));
+    assert!(!cfg.effective_scenario_capabilities("cyber").allow_shell);
+    let json = cfg
+        .scenario_capabilities_env_json()
+        .expect("override env json");
+    assert!(json.contains("\"cyber\"") && json.contains("\"allow_shell\":false"));
+
+    // Setting back to default automatically prunes empty overrides.
+    cfg.set_scenario_capability("cyber", ScenarioCapabilityKind::Shell, true);
+    assert!(!cfg.has_scenario_capability_override("cyber"));
+    assert!(cfg.scenario_capabilities_env_json().is_none());
+
+    // Enabling Shell on collab persists and resets cleanly.
+    cfg.set_scenario_capability(
+        "general-collab-proposal",
+        ScenarioCapabilityKind::Shell,
+        true,
+    );
+    assert!(cfg.effective_scenario_capabilities("general-collab-proposal").allow_shell);
+    cfg.reset_scenario_capabilities("general-collab-proposal");
+    assert!(!cfg.effective_scenario_capabilities("general-collab-proposal").allow_shell);
+}

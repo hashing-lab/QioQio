@@ -401,14 +401,15 @@ async fn defensive_cyber_quarantines_workspace_skills_and_approves_downgrades_ma
     assert_eq!(status(&frames).scenario, "cyber");
     let trace = std::fs::read_to_string(ws.session().join("llm_trace.jsonl")).unwrap();
     let last: Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
-    for masked in ["bash_pty", "spawn_subagent", "pump_frontier_wave"] {
-        assert!(
-            !last["request"]["visible_tools"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(masked))
-        );
-    }
+    let visible = last["request"]["visible_tools"].as_array().unwrap();
+    assert!(
+        visible.contains(&json!("bash_pty")),
+        "Desktop cyber scenario must expose bash_pty by default: {visible:?}"
+    );
+    assert!(
+        !visible.contains(&json!("pump_frontier_wave")),
+        "hosted desktop session must still hide frontier pump"
+    );
     assert!(
         !last["request"]["messages"]
             .to_string()
@@ -1306,23 +1307,23 @@ supports_mcp_injection = true
         "todo tool via harness-mcp must persist <session_dir>/todos.json"
     );
 
-    // Turn 2: switch mid-turn from `code-audit` to `cyber` (strict read-only in hosted ACP),
+    // Turn 2: switch mid-turn from `code-audit` to `general-collab-proposal` (read-only by default in hosted ACP),
     // and in the VERY SAME turn attempt `write_file src/lib.rs` -> live AcpPolicyGuard must
     // immediately tighten and reject-once WITHOUT prompting HITL!
-    let prompt_to_cyber = concat!(
-        "[switch_to:cyber] [switch_reason:tighten to read-only cyber] [call_todo:0] [call_plan:0] ",
-        r#"[after_perm_json:{"id":"after-cyber-w","title":"write_file src/lib.rs","name":"write_file","kind":"edit","locations":["src/lib.rs"],"rawInput":{"path":"src/lib.rs","content":"mutated"}}]"#
+    let prompt_to_collab = concat!(
+        "[switch_to:general-collab-proposal] [switch_reason:tighten to read-only collab] [call_todo:0] [call_plan:0] ",
+        r#"[after_perm_json:{"id":"after-collab-w","title":"write_file src/lib.rs","name":"write_file","kind":"edit","locations":["src/lib.rs"],"rawInput":{"path":"src/lib.rs","content":"mutated"}}]"#
     );
     let (st2, frames2, stderr2) = run_desktop_host_raw(
         &ws,
-        turn(prompt_to_cyber),
+        turn(prompt_to_collab),
         LocalWorkMode::Act,
         Some("acp:antigravity"),
         Some(&overlay),
     )
     .await;
-    assert!(st2.success(), "harness_mcp cyber turn failed: {stderr2}");
-    assert_eq!(status(&frames2).scenario, "cyber");
+    assert!(st2.success(), "harness_mcp collab turn failed: {stderr2}");
+    assert_eq!(status(&frames2).scenario, "general-collab-proposal");
     let final_raw2 = frames2
         .iter()
         .find(|f| f["type"] == "final_result")
@@ -1333,12 +1334,18 @@ supports_mcp_injection = true
     assert_eq!(
         parsed2["followupOptionId"].as_str(),
         Some("reject-once"),
-        "live AcpPolicyGuard must immediately deny writes after mid-turn switch_scenario -> cyber"
+        "live AcpPolicyGuard must immediately deny writes after mid-turn switch_scenario -> general-collab-proposal"
     );
     assert_eq!(
-        frames2.iter().filter(|f| f["type"] == "local_approval").count(),
+        frames2
+            .iter()
+            .filter(|f| {
+                f["type"] == "local_approval"
+                    && f["approval"]["tool"].as_str() != Some("switch_scenario")
+            })
+            .count(),
         0,
-        "cyber read-only deny after mid-turn switch must not prompt HITL"
+        "read-only deny after mid-turn switch must not prompt HITL"
     );
 }
 
@@ -1607,5 +1614,152 @@ async fn desktop_full_access_auto_allows_out_of_workspace_read_while_blocking_se
         (!output.status.success() && stderr.contains("sensitive file"))
             || stdout.contains("sensitive file"),
         "sensitive .env must be blocked in Full Access mode: stdout={stdout} stderr={stderr}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_cyber_allows_shell_write_external_read_and_honors_settings_overrides() {
+    let ws = Workspace::new();
+    let ext_dir = ws.0.join("external_audit_reports");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let ext_report = ext_dir.join("kinto.md");
+    std::fs::write(&ext_report, "CYBER_EXTERNAL_READ_OK\n").unwrap();
+
+    // 1. Default Desktop `cyber` unlocks Shell (`bash_pty`), workspace write, and external reads.
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "s1",
+                "switch_scenario",
+                json!({ "scenario": "cyber", "reason": "security research PoC" }),
+            )],
+        ),
+        response(
+            "",
+            vec![
+                tool("r1", "read", json!({ "path": ext_report.display().to_string() })),
+                tool("w1", "write", json!({ "path": "poc_note.txt", "content": "poc ready" })),
+                tool("b1", "bash_pty", json!({ "command": "echo CYBER_SHELL_OK" })),
+            ],
+        ),
+        response("PoC verified.", vec![]),
+    ]);
+    let mut prompts = 0usize;
+    let frames = host(
+        &ws,
+        turn("Verify PoC in cyber scenario"),
+        LocalWorkMode::Act,
+        Some(&script),
+        |_| {
+            prompts += 1;
+            Some(0)
+        },
+    )
+    .await;
+    assert_eq!(prompts, 0, "default cyber scenario should not block shell/write/external-read");
+    assert_eq!(status(&frames).scenario, "cyber");
+    let results: Vec<String> = frames
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results.iter().any(|r| r.contains("CYBER_EXTERNAL_READ_OK")),
+        "cyber external read must succeed: {results:?}"
+    );
+    assert!(
+        results.iter().any(|r| r.contains("CYBER_SHELL_OK")),
+        "cyber bash_pty shell must succeed: {results:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.work().join("poc_note.txt")).unwrap(),
+        "poc ready"
+    );
+
+    // 2. Explicit Desktop Settings override (`QIOQIO_SCENARIO_CAPABILITIES_JSON`) disabling Shell
+    // and Workspace Write for `cyber` immediately hides & blocks `bash_pty`.
+    let ws2 = Workspace::new();
+    let script2 = ws2.script(vec![
+        response(
+            "",
+            vec![tool(
+                "s1",
+                "switch_scenario",
+                json!({ "scenario": "cyber", "reason": "locked down review" }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool("b1", "bash_pty", json!({ "command": "echo SHOULD_BE_BLOCKED" }))],
+        ),
+        response("Shell disabled.", vec![]),
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    cmd.args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(ws2.work())
+        .arg("--session-dir")
+        .arg(ws2.session())
+        .arg("--mock-script")
+        .arg(&script2)
+        .env("QIOQIO_HOME", ws2.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .env(
+            "QIOQIO_SCENARIO_CAPABILITIES_JSON",
+            r#"{"cyber":{"allow_shell":false,"allow_workspace_write":false,"allow_external_reads":false}}"#,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::to_string(&LocalSessionStart {
+                    action: turn("Try shell when disabled"),
+                    work_mode: LocalWorkMode::Act,
+                    previous_scenario: None,
+                })
+                .unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut out_lines = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            out_lines.push(line);
+        }
+    })
+    .await
+    .expect("locked cyber turn finished");
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bash_result = out_lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["type"] == "tool_result" && v["name"] == "bash_pty")
+        .expect("expected bash_pty tool_result");
+    assert_eq!(
+        bash_result["is_error"], true,
+        "bash_pty must be blocked when allow_shell=false override is set: {bash_result}"
+    );
+    assert!(
+        !bash_result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SHOULD_BE_BLOCKED"),
+        "blocked bash_pty must not execute command: {bash_result}"
     );
 }

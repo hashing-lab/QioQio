@@ -175,7 +175,10 @@ impl ScenarioSwitchController {
             return match target {
                 "minimal" => "Answer everyday questions concisely. Switch scenarios for software development, code review, or design.",
                 "code-audit" if !profile.sandbox.read_only_rootfs => {
-                    "Code and security audit mode active: inspect local or external sources, trace concrete exploit paths with exact file:line evidence, and write audit reports in the workspace (mutating and network actions require user confirmation in Act mode)."
+                    "Code and security audit mode active: inspect local or external sources, trace concrete exploit paths with exact file:line evidence, run verification tools/PoCs, and write audit reports in the workspace."
+                }
+                "cyber" if !profile.sandbox.read_only_rootfs => {
+                    "Security research & vulnerability verification mode active: inspect sources, use Shell tools and PoC harnesses to verify findings, and keep credentials/.env/docker.sock protected."
                 }
                 "cyber" | "code-audit" => "Review local code and configuration. Record evidence, risks, and remediations using read-only workspace tools.",
                 _ => scenario_guidelines(target),
@@ -352,7 +355,10 @@ impl ScenarioSwitchController {
             .ok()
             .and_then(|g| g.as_ref().map(|p| p.is_active()))
             .unwrap_or(false);
-        if target == "general-collab-proposal" {
+        if target == "general-collab-proposal"
+            && profile.sandbox.read_only_rootfs
+            && profile.sandbox.allow_shell != Some(true)
+        {
             if let Ok(g) = self.plan_plugin.read()
                 && let Some(plan) = g.as_ref()
                 && !plan.is_active()
@@ -375,7 +381,7 @@ impl ScenarioSwitchController {
             plan_active = false;
         }
 
-        let sandbox_mode = if profile.sandbox.read_only_rootfs || target == "cyber" {
+        let sandbox_mode = if profile.sandbox.read_only_rootfs {
             "strict"
         } else {
             "guard"

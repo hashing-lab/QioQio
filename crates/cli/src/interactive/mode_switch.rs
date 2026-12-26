@@ -415,5 +415,7 @@ pub(crate) fn apply_scenario_profile_preserving_prefix(target: &mut ProfileConfi
     target.sandbox.writable_paths = preset.sandbox.writable_paths;
     target.sandbox.denied_paths = preset.sandbox.denied_paths;
     target.sandbox.network_allowed = preset.sandbox.network_allowed;
+    target.sandbox.allow_shell = preset.sandbox.allow_shell;
+    target.sandbox.allow_external_reads = preset.sandbox.allow_external_reads;
     target.safety = preset.safety;
 }
