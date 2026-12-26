@@ -59,7 +59,7 @@ export function PastePillsRow({ pills, onRemovePill }: PastePillsRowProps) {
       {pills.map((pill) => (
         <span
           key={pill.id}
-          title={pill.content.slice(0, 400)}
+          title={pill.content.length <= 400 ? pill.content : pill.content.slice(0, 399).replace(/[\uD800-\uDBFF]$/, "") + "…"}
           className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--qio-accent)] bg-[var(--qio-selection)] px-2.5 py-1 text-xs font-mono text-[var(--qio-text)]"
         >
           <span>{pill.label}</span>

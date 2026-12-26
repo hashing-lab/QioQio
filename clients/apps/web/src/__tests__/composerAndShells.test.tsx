@@ -1,3 +1,4 @@
+import { PastePillsRow } from "../components/shared/ComposerPillsAndPopovers";
 import {
   MemoryStorageAdapter,
   QioClient,
@@ -170,4 +171,14 @@ it.each(["desktop", "mobile"] as const)("restores the %s text field after keyboa
   fireEvent.click(button, { detail: 0 });
   expect(removePill).toHaveBeenCalledWith("p");
   expect(document.activeElement).toBe(screen.getByRole("textbox"));
+});
+
+it("bounds the paste preview without splitting an emoji", () => {
+  const cases = ["短🙂", "中".repeat(399), "中".repeat(398) + "🙂", "中".repeat(398) + "🙂尾", "a".repeat(399) + "🙂"];
+  for (const content of cases) {
+    const { container, unmount } = render(<PastePillsRow pills={[{ id: "p", label: "p", content, lineCount: 1, charCount: content.length }]} onRemovePill={() => {}} />);
+    const title = container.querySelector("[title]")?.getAttribute("title");
+    expect(title).toBe(content.length <= 400 ? content : content.slice(0, content.startsWith("中") ? 398 : 399) + "…");
+    unmount();
+  }
 });
