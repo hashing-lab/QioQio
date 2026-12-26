@@ -532,3 +532,148 @@ async fn m10_out_of_workspace_read_escalates_hitl_and_enforces_scope_grants() {
 
     qioqio_tools::explicit_read_grants::clear_session_read_grants(&session_id);
 }
+
+#[tokio::test]
+async fn m10_test_guard_returns_recoverable_conflict_and_exempts_session_created_tests() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("tests")).unwrap();
+    std::fs::write(
+        ws.join("tests/existing.t.sol"),
+        "contract Existing {\n    function test_ok() public {\n        assertEq(1, 1);\n    }\n}\n",
+    )
+    .unwrap();
+
+    let (_log, ctx) = make_exec_ctx(ws);
+    let pctx = PluginContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.to_path_buf(),
+        work_dir: ws.to_path_buf(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(ctx.session_id.clone(), ctx.agent_id.clone(), ws.to_path_buf());
+    let m10 = SafetyGuardPlugin::default();
+
+    // 1. An `edit` with unmatched old_text on a pre-existing `.t.sol` file MUST return a
+    // recoverable `CoreError::Conflict`, NEVER a fatal `CoreError::SafetyViolation`.
+    let conflict_err = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("edit-miss"),
+                "edit",
+                json!({
+                    "path": "tests/existing.t.sol",
+                    "edits": [{ "old_text": "function nonexistent()", "new_text": "function nope()" }]
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(conflict_err, qioqio_core::CoreError::Conflict(_)),
+        "edit mismatch must be a recoverable Conflict, not SafetyViolation: {conflict_err:?}"
+    );
+    assert!(
+        !conflict_err.to_string().contains(HARNESS_POLICY_BLOCK_PREFIX),
+        "edit mismatch must not carry HARNESS_POLICY_BLOCK prefix: {conflict_err}"
+    );
+
+    // 2. Creating a brand-new `.t.sol` PoC in this session and then modifying its assertions
+    // via `edit` / `write` must NOT trigger `protect_existing_tests`.
+    let poc_rel = "pocs/asr/test/ASRLiveFork.t.sol";
+    let poc_abs = ws.join(poc_rel);
+    std::fs::create_dir_all(poc_abs.parent().unwrap()).unwrap();
+    let initial_poc = "contract ASRLiveForkTest {\n    function test_fork() public {\n        assertEq(1, 1);\n    }\n}\n";
+    let poc_abs_for_write = poc_abs.clone();
+    m10.wrap_tool_call(
+        &pctx,
+        &tctx,
+        ToolCallSpec::new(
+            ToolCallId::from_string("create-poc"),
+            "write",
+            json!({ "path": poc_rel, "content": initial_poc }),
+        ),
+        ToolCallNext::new(move |_| {
+            let p = poc_abs_for_write.clone();
+            Box::pin(async move {
+                std::fs::write(&p, initial_poc).unwrap();
+                Ok(ToolOutput::ok("wrote")
+                    .with_metadata("path", json!(p.display().to_string()))
+                    .with_metadata("created", json!(true)))
+            })
+        }),
+    )
+    .await
+    .unwrap();
+
+    let edit_ok = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("edit-poc-assert"),
+                "edit",
+                json!({
+                    "path": poc_rel,
+                    "edits": [{ "old_text": "assertEq(1, 1);", "new_text": "assertEq(2, 2);" }]
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("edited")) })),
+        )
+        .await
+        .expect("editing assertions in session-created PoC test must succeed without HITL block");
+    assert_eq!(edit_ok.content, "edited");
+
+    // 3. Pre-existing test file remains protected.
+    let pre_err = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("tamper-existing"),
+                "edit",
+                json!({
+                    "path": "tests/existing.t.sol",
+                    "edits": [{ "old_text": "        assertEq(1, 1);\n", "new_text": "" }]
+                }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) })),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(pre_err, qioqio_core::CoreError::HookBlocked { .. }),
+        "pre-existing test file must stay protected: {pre_err:?}"
+    );
+
+    // 4. Fresh SafetyGuardPlugin (simulating session resume) with rehydrated created files
+    // also allows editing the previously created PoC test.
+    let resumed_m10 = SafetyGuardPlugin::default();
+    resumed_m10
+        .register_session_created_files(&ctx.session_id, [poc_abs.clone()])
+        .await;
+    let resumed_ok = resumed_m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::from_string("resumed-edit-poc"),
+                "write",
+                json!({ "path": poc_rel, "content": "contract ASRLiveForkTest {}\n" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("rewritten")) })),
+        )
+        .await
+        .expect("rehydrated session-created test file must stay editable after resume");
+    assert_eq!(resumed_ok.content, "rewritten");
+}

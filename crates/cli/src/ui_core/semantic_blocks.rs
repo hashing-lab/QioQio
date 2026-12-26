@@ -380,7 +380,6 @@ pub(crate) fn classify_hitl_approval(
 ) -> ApprovalTier {
     if request.arguments.get("downgrade").and_then(serde_json::Value::as_bool) == Some(true)
         || request.reason.starts_with("High-risk action")
-        || request.reason.starts_with("protect_existing_tests:")
         || request.tool_name == "sandbox_bypass"
     {
         ApprovalTier::HighRisk

@@ -443,6 +443,34 @@ async fn spawn_controller_with_role_llms(
         m10.redactor()
             .register_explicit_secrets(explicit_cred_secrets)
             .await;
+        if let Ok(Some(head)) = event_log.head().await
+            && let Ok(lineage) = event_log.lineage(&head).await
+        {
+            let created_paths: Vec<std::path::PathBuf> = lineage
+                .into_iter()
+                .filter_map(|ev| match ev.payload {
+                    qioqio_core::EventPayload::ToolResult { output, .. }
+                        if !output.is_error
+                            && output
+                                .metadata
+                                .get("created")
+                                .and_then(serde_json::Value::as_bool)
+                                == Some(true) =>
+                    {
+                        output
+                            .metadata
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(std::path::PathBuf::from)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !created_paths.is_empty() {
+                m10.register_session_created_files(&session_id, created_paths)
+                    .await;
+            }
+        }
     }
     let orchestrator = assembled.orchestrator;
     let output_compressor = assembled.output_compressor;

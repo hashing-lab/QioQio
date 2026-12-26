@@ -990,8 +990,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 };
                 let approver = Arc::clone(&hitl);
                 let sg = Arc::new(
-                    SafetyGuardPlugin::try_new(cfg, Some(approver))?
-                        .with_options(SafetyGuardOptions::default()),
+                    SafetyGuardPlugin::try_new(cfg, Some(approver))?.with_options(
+                        SafetyGuardOptions::default()
+                            .with_protect_existing_tests(m10.protect_existing_tests),
+                    ),
                 );
                 safety_guard_opt = Some(Arc::clone(&sg));
                 pm.mount(sg, &mut reg)?;

@@ -1763,3 +1763,165 @@ async fn desktop_cyber_allows_shell_write_external_read_and_honors_settings_over
         "blocked bash_pty must not execute command: {bash_result}"
     );
 }
+
+#[tokio::test]
+async fn desktop_session_edit_conflict_on_test_does_not_abort_and_created_poc_is_editable_on_resume()
+{
+    let ws = Workspace::new();
+    std::fs::create_dir_all(ws.work().join("tests")).unwrap();
+    std::fs::write(
+        ws.work().join("tests/repo_existing.t.sol"),
+        "contract RepoExisting {\n    function test_ok() public {\n        assertEq(1, 1);\n    }\n}\n",
+    )
+    .unwrap();
+
+    // Turn 1 (Act mode):
+    // 1. Create a brand-new Foundry PoC test file (`ASRLiveFork.t.sol`).
+    // 2. Call `edit` with unmatched `old_text` on the pre-existing `.t.sol` -> must return a
+    //    normal recoverable tool error, NOT abort the turn with `[HARNESS_POLICY_BLOCK]`.
+    // 3. Edit an `assertEq(...)` line in the newly created `ASRLiveFork.t.sol` -> must succeed
+    //    with zero HITL prompts.
+    let poc_path = "pocs/optimism-asr-5.1.0/test/ASRLiveFork.t.sol";
+    let script1 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "w1",
+                "write",
+                json!({
+                    "path": poc_path,
+                    "content": "contract ASRLiveForkTest {\n    function test_live() public {\n        assertEq(1, 1);\n    }\n}\n"
+                }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool(
+                "e_miss",
+                "edit",
+                json!({
+                    "path": "tests/repo_existing.t.sol",
+                    "edits": [{ "old_text": "function missing_symbol()", "new_text": "function fixed()" }]
+                }),
+            )],
+        ),
+        response(
+            "",
+            vec![tool(
+                "e_poc",
+                "edit",
+                json!({
+                    "path": poc_path,
+                    "edits": [{ "old_text": "assertEq(1, 1);", "new_text": "assertEq(2, 2);" }]
+                }),
+            )],
+        ),
+        response("Turn 1 complete.", vec![]),
+    ]);
+    let mut prompts1 = 0usize;
+    let frames1 = host(
+        &ws,
+        turn("Write and fix Foundry PoC"),
+        LocalWorkMode::Act,
+        Some(&script1),
+        |_| {
+            prompts1 += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts1, 0,
+        "edit mismatch and session-created PoC edits must not prompt HITL"
+    );
+    let miss_res = frames1
+        .iter()
+        .find(|f| f["type"] == "tool_result" && f["call_id"] == "e_miss")
+        .expect("expected tool_result for unmatched edit");
+    assert_eq!(miss_res["is_error"], true);
+    let miss_out = miss_res["output"].as_str().unwrap_or_default();
+    assert!(
+        miss_out.contains("old_text not found") && !miss_out.contains("HARNESS_POLICY_BLOCK"),
+        "edit conflict should surface as normal edit conflict without policy block: {miss_out}"
+    );
+    let poc_text1 = std::fs::read_to_string(ws.work().join(poc_path)).unwrap();
+    assert!(
+        poc_text1.contains("assertEq(2, 2);"),
+        "session-created PoC edit must apply cleanly: {poc_text1}"
+    );
+
+    // Turn 2 (fresh subprocess resuming the same session dir in Act mode, matching Desktop retry):
+    // Rehydrated `created: true` from `events.jsonl` keeps `ASRLiveFork.t.sol` freely editable.
+    let script2 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "e_poc_resume",
+                "edit",
+                json!({
+                    "path": poc_path,
+                    "edits": [{ "old_text": "assertEq(2, 2);", "new_text": "assertTrue(true);" }]
+                }),
+            )],
+        ),
+        response("Turn 2 resumed cleanly.", vec![]),
+    ]);
+    let mut prompts2 = 0usize;
+    let _frames2 = host(
+        &ws,
+        turn("Continue fixing PoC after resume"),
+        LocalWorkMode::Act,
+        Some(&script2),
+        |_| {
+            prompts2 += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts2, 0,
+        "resumed session must still recognize session-created PoC test files"
+    );
+    let poc_text2 = std::fs::read_to_string(ws.work().join(poc_path)).unwrap();
+    assert!(
+        poc_text2.contains("assertTrue(true);"),
+        "resumed edit to session-created PoC must apply cleanly: {poc_text2}"
+    );
+
+    // Turn 3 (Full Access / Auto mode): editing a pre-existing test file passes smoothly.
+    let script3 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "e_existing_auto",
+                "edit",
+                json!({
+                    "path": "tests/repo_existing.t.sol",
+                    "edits": [{ "old_text": "assertEq(1, 1);", "new_text": "assertEq(3, 3);" }]
+                }),
+            )],
+        ),
+        response("Turn 3 auto passed.", vec![]),
+    ]);
+    let mut prompts3 = 0usize;
+    let _frames3 = host(
+        &ws,
+        turn("Update existing test in Full Access mode"),
+        LocalWorkMode::Auto,
+        Some(&script3),
+        |_| {
+            prompts3 += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts3, 0,
+        "Full Access (Auto) mode must auto-approve standard pre-existing test assertion edits"
+    );
+    let existing_text = std::fs::read_to_string(ws.work().join("tests/repo_existing.t.sol")).unwrap();
+    assert!(
+        existing_text.contains("assertEq(3, 3);"),
+        "pre-existing test edit must apply in Auto mode: {existing_text}"
+    );
+}

@@ -201,6 +201,7 @@ pub struct SafetyGuardPlugin {
     pub(super) denied_command_regexes: Vec<Regex>,
     pub(super) redactor: Arc<redaction::Redactor>,
     pub(super) tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
+    pub(super) session_created_files: Mutex<BTreeMap<SessionId, BTreeSet<PathBuf>>>,
     pub(super) read_approval_gate: Mutex<()>,
     pub(super) compile_error: Option<String>,
     pub(super) untrusted_flag: AtomicBool,
@@ -251,6 +252,7 @@ impl SafetyGuardPlugin {
             hitl: hitl.unwrap_or_else(|| Arc::new(FailClosedHitlApprover)),
             sensitive_globset,
             tool_calls_by_session: Mutex::new(BTreeMap::new()),
+            session_created_files: Mutex::new(BTreeMap::new()),
             read_approval_gate: Mutex::new(()),
             compile_error: compile_error.clone(),
             untrusted_flag: AtomicBool::new(false),
@@ -299,6 +301,22 @@ impl SafetyGuardPlugin {
 
     pub fn options(&self) -> &SafetyGuardOptions {
         &self.options
+    }
+
+    /// Registers files that were created by this session (e.g. restored from `events.jsonl`
+    /// on session resume) so `protect_existing_tests` does not treat agent-authored test/PoC
+    /// files as pre-existing repository tests.
+    pub async fn register_session_created_files(
+        &self,
+        session_id: &SessionId,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let mut guard = self.session_created_files.lock().await;
+        let set = guard.entry(session_id.clone()).or_default();
+        for path in paths {
+            let norm = canonicalize_with_nonexistent_tail(&path).unwrap_or(path);
+            set.insert(norm);
+        }
     }
 
     pub fn redactor(&self) -> &Redactor {
@@ -594,6 +612,7 @@ impl HarnessPlugin for SafetyGuardPlugin {
         } else {
             None
         };
+        let mut pending_created_paths = guards::collect_pending_created_paths(tool_ctx, &call);
         let mut out = if one_shot_reads.is_empty() {
             next.call(call).await?
         } else {
@@ -604,6 +623,17 @@ impl HarnessPlugin for SafetyGuardPlugin {
             )
             .await?
         };
+        if !out.is_error {
+            if out.metadata.get("created").and_then(Value::as_bool) == Some(true)
+                && let Some(path) = out.metadata.get("path").and_then(Value::as_str)
+            {
+                pending_created_paths.push(PathBuf::from(path));
+            }
+            if !pending_created_paths.is_empty() {
+                self.register_session_created_files(&ctx.session_id, pending_created_paths)
+                    .await;
+            }
+        }
         if let Some(ref bargs) = bash_retry_args
             && out.is_error
             && crate::m07_deterministic_verifier::is_sandbox_permission_denial(&out.content)

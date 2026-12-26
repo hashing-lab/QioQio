@@ -440,6 +440,18 @@ pub const MODULE_OPTIONS: &[ModuleOptionSpec] = &[
         default_value: true,
     },
     ModuleOptionSpec {
+        key: "m10_safety_guard.protect_existing_tests",
+        module_id: "m10_safety_guard",
+        toml_key: "protect_existing_tests",
+        title_en: "Protect Existing Test Assertions",
+        title_zh: "保护既有测试断言",
+        desc_en: "Require confirmation before weakening or deleting assertions in pre-existing test files (session-created tests are always editable).",
+        desc_zh: "修改或删除仓库既有测试文件中的断言前请求确认（本会话新建的测试/PoC 文件可直接编辑）。",
+        badge_en: None,
+        badge_zh: None,
+        default_value: true,
+    },
+    ModuleOptionSpec {
         key: "m11_multi_agent_orchestrator.subagent_to_leader_messaging",
         module_id: "m11_multi_agent_orchestrator",
         toml_key: "subagent_to_leader_messaging",
